@@ -88,7 +88,9 @@ impl SignedDeviceList {
         out.extend_from_slice(&seq.to_be_bytes());
         for d in devices {
             for field in [&d.device_id, &d.name, &d.platform] {
-                out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                out.extend_from_slice(
+                    &u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes(),
+                );
                 out.extend_from_slice(field.as_bytes());
             }
             out.extend_from_slice(&d.linked_at_millis.to_be_bytes());
@@ -416,7 +418,13 @@ impl SyncDedupe {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {

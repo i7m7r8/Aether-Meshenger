@@ -240,7 +240,7 @@ impl VideoNote {
                 "video note has no VP8 frames".to_string(),
             ));
         }
-        if size == 0 || size % 2 != 0 {
+        if size == 0 || !size.is_multiple_of(2) {
             return Err(MediaError::Invalid(format!(
                 "video-note size must be non-zero and even, got {size}"
             )));

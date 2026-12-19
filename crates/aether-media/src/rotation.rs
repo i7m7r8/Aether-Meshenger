@@ -99,7 +99,9 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
             // SHORT value sits in the first two bytes of the
             // 4-byte value field, in file byte order.
             let value = u16_at(entry + 8)?;
-            return (1..=8).contains(&value).then_some(value as u8);
+            return (1..=8)
+                .contains(&value)
+                .then(|| u8::try_from(value).unwrap_or(0));
         }
     }
     None
@@ -113,7 +115,7 @@ pub fn mp4_rotation_degrees(bytes: &[u8]) -> Option<i32> {
     // Scan every trak; the video track carries the rotation
     // (audio tkhd matrices are identity, so a non-zero wins,
     // otherwise the first tkhd decides).
-    let moov = find_box(bytes, b"moov")?;
+    let moov = find_box(bytes, *b"moov")?;
     let mut first = None;
     let mut at = 0usize;
     while at + 8 <= moov.len() {
@@ -123,7 +125,7 @@ pub fn mp4_rotation_degrees(bytes: &[u8]) -> Option<i32> {
         }
         if &moov[at + 4..at + 8] == b"trak"
             && let Some(degrees) =
-                find_box(&moov[at + 8..at + size], b"tkhd").and_then(tkhd_rotation)
+                find_box(&moov[at + 8..at + size], *b"tkhd").and_then(tkhd_rotation)
         {
             if degrees != 0 {
                 return Some(degrees);
@@ -136,7 +138,7 @@ pub fn mp4_rotation_degrees(bytes: &[u8]) -> Option<i32> {
 }
 
 /// Payload of the first top-level box of `kind` in `bytes`.
-fn find_box<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+fn find_box(bytes: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
     let mut at = 0usize;
     while at + 8 <= bytes.len() {
         let size32 = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?);
@@ -151,7 +153,7 @@ fn find_box<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
         if size < header || at + size > bytes.len() {
             return None;
         }
-        if &bytes[at + 4..at + 8] == kind {
+        if bytes[at + 4..at + 8] == kind {
             return Some(&bytes[at + header..at + size]);
         }
         at += size;
@@ -181,7 +183,10 @@ fn tkhd_rotation(tkhd: &[u8]) -> Option<i32> {
     if (degrees - snapped).abs() > 1.0 {
         return None; // not a right-angle rotation; don't guess
     }
-    Some(((snapped as i32) % 360 + 360) % 360)
+    // Snapped to a right angle above: within -180..=180.
+    #[allow(clippy::cast_possible_truncation)]
+    let snapped_degrees = snapped as i32;
+    Some(snapped_degrees.rem_euclid(360))
 }
 
 /// Apply an EXIF orientation (1..=8) to an RGBA frame.
@@ -235,7 +240,7 @@ pub fn rotate_rgba_degrees(
     height: u32,
     degrees: i32,
 ) -> (Vec<u8>, u32, u32) {
-    let orientation = match ((degrees % 360) + 360) % 360 {
+    let orientation = match degrees.rem_euclid(360) {
         0 => 1,
         90 => 6,
         180 => 3,
@@ -276,7 +281,7 @@ mod tests {
             tiff.extend_from_slice(&0u32.to_be_bytes());
         }
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
-        let segment_len = (tiff.len() + 8) as u16;
+        let segment_len = u16::try_from(tiff.len() + 8).unwrap();
         jpeg.extend_from_slice(&segment_len.to_be_bytes());
         jpeg.extend_from_slice(b"Exif\0\0");
         jpeg.extend_from_slice(&tiff);
@@ -289,11 +294,11 @@ mod tests {
         for orientation in 1..=8u16 {
             assert_eq!(
                 exif_orientation(&jpeg_with_orientation(orientation, true)),
-                Some(orientation as u8)
+                Some(u8::try_from(orientation).unwrap())
             );
             assert_eq!(
                 exif_orientation(&jpeg_with_orientation(orientation, false)),
-                Some(orientation as u8)
+                Some(u8::try_from(orientation).unwrap())
             );
         }
         assert_eq!(exif_orientation(b"not an image"), None);
@@ -308,7 +313,10 @@ mod tests {
         }
         tkhd.extend_from_slice(&[0; 8]); // width/height
         let wrap = |kind: &[u8; 4], payload: &[u8]| {
-            let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            let mut out = u32::try_from(payload.len() + 8)
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
             out.extend_from_slice(kind);
             out.extend_from_slice(payload);
             out

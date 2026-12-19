@@ -323,12 +323,12 @@ impl MeshVpn {
                 "VPN virtual IP outside mesh range or equal to own".into(),
             ));
         }
-        if let Some(existing) = self.peers_by_vip.get(&vip) {
-            if existing.peer_id != peer_id {
-                return Err(MediaError::Invalid(format!(
-                    "virtual IP {vip} already assigned to another peer; negotiate an override"
-                )));
-            }
+        if let Some(existing) = self.peers_by_vip.get(&vip)
+            && existing.peer_id != peer_id
+        {
+            return Err(MediaError::Invalid(format!(
+                "virtual IP {vip} already assigned to another peer; negotiate an override"
+            )));
         }
         // A peer moving to a new vip leaves no stale route.
         self.peers_by_vip.retain(|_, p| p.peer_id != peer_id);
@@ -556,11 +556,11 @@ impl MeshVpn {
         header.extend_from_slice(&counter.to_be_bytes());
         header.extend_from_slice(&own_vip.octets());
         header.extend_from_slice(&peer_vip.octets());
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&session.send_key));
+        let cipher = XChaCha20Poly1305::new(&Key::from(session.send_key));
         let nonce = nonce_for(counter);
         let ciphertext = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: packet,
                     aad: &header,
@@ -611,11 +611,11 @@ impl MeshVpn {
             .peers_by_vip
             .get_mut(&peer_vip)
             .ok_or(VpnDrop::MalformedDatagram)?;
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&session.recv_key));
+        let cipher = XChaCha20Poly1305::new(&Key::from(session.recv_key));
         let nonce = nonce_for(counter);
         let packet = cipher
             .decrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: &datagram[VPN_HEADER_LEN..],
                     aad: &datagram[..VPN_HEADER_LEN],
@@ -768,7 +768,7 @@ pub fn parse_ipv4(packet: &[u8]) -> std::result::Result<Ipv4Info, VpnDrop> {
 
 fn header_checksum_valid(header: &[u8]) -> bool {
     let mut sum: u32 = 0;
-    for pair in header.chunks_exact(2) {
+    for pair in header.as_chunks::<2>().0 {
         sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
     while sum >> 16 != 0 {
@@ -790,7 +790,7 @@ pub fn build_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload: &[
     packet[16..20].copy_from_slice(&dst.octets());
     packet[20..].copy_from_slice(payload);
     let mut sum: u32 = 0;
-    for pair in packet[..20].chunks_exact(2) {
+    for pair in packet[..20].as_chunks::<2>().0 {
         sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
     while sum >> 16 != 0 {

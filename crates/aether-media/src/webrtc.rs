@@ -415,11 +415,6 @@ impl CallEventHandler {
         }
     }
 
-    /// Attach the tokio runtime the remote-track pump is
-    /// spawned on (see the `spawn_handle` field): callers that
-    /// build the handler on a runtime pass its handle here, so
-    /// `on_track` never depends on an ambient tokio context.
-    #[must_use]
     /// Always-relay-calls: only `typ relay` candidates are
     /// signalled; host/srflx candidates never leave the device.
     #[must_use]
@@ -428,6 +423,11 @@ impl CallEventHandler {
         self
     }
 
+    /// Attach the tokio runtime the remote-track pump is
+    /// spawned on (see the `spawn_handle` field): callers that
+    /// build the handler on a runtime pass its handle here, so
+    /// `on_track` never depends on an ambient tokio context.
+    #[must_use]
     pub fn with_spawn_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.spawn_handle = Some(handle);
         self
@@ -798,7 +798,11 @@ pub async fn collect_counter_snapshot(
                 if pair.available_outgoing_bitrate.is_finite()
                     && pair.available_outgoing_bitrate > 0.0
                 {
-                    snapshot.available_outgoing_bps = Some(pair.available_outgoing_bitrate as u64);
+                    // Finite and positive, checked just above;
+                    // a bitrate estimate never nears u64 range.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let bps = pair.available_outgoing_bitrate as u64;
+                    snapshot.available_outgoing_bps = Some(bps);
                 }
                 if snapshot.round_trip_ms.is_none() {
                     snapshot.round_trip_ms = seconds_to_ms(pair.current_round_trip_time);
@@ -821,15 +825,26 @@ pub async fn collect_counter_snapshot(
 /// ICE-restart offer there for the app to forward over
 /// authenticated signalling. Without `restart_tx` the
 /// quality still adapts; only the path recovery is skipped.
-pub async fn run_adaptive_loop<F>(
+///
+/// `budget_cap` is the mesh fan-out accountant: called each
+/// tick with the transport-*reported* available outgoing
+/// bitrate (`None` when unreported — deliberately not the
+/// throughput estimate, which measures one copy and would
+/// double-divide); a returned cap becomes
+/// the encode ceiling (`user_max_bitrate_bps`, tightened
+/// against any user ceiling already in the context). `None`
+/// = no group call live, the 1:1 budget stands.
+pub async fn run_adaptive_loop<F, G>(
     pc: Arc<dyn PeerConnection>,
     pipeline: Arc<crate::pipeline::MediaPipeline>,
     starting_rung: usize,
     context: F,
+    budget_cap: G,
     restart_tx: Option<mpsc::Sender<SdpOffer>>,
     stop: Arc<AtomicBool>,
 ) where
     F: Fn() -> (crate::adaptive::CallContext, Option<String>) + Send,
+    G: Fn(Option<u64>) -> Option<u64> + Send,
 {
     use crate::adaptive::{
         AdaptiveController, AdaptivePolicy, NetworkChangeAction, NetworkChangeDetector, StatsSample,
@@ -847,16 +862,16 @@ pub async fn run_adaptive_loop<F>(
             break;
         }
         let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (call_context, local_addr) = context();
+        let (mut call_context, local_addr) = context();
         if detector.observe(call_context.network, local_addr.as_deref(), now_ms)
             == NetworkChangeAction::IceRestart
         {
             controller.on_network_change();
             previous = None;
-            if let Some(tx) = &restart_tx {
-                if let Ok(offer) = create_ice_restart_offer(&pc).await {
-                    let _ = tx.send(offer).await;
-                }
+            if let Some(tx) = &restart_tx
+                && let Ok(offer) = create_ice_restart_offer(&pc).await
+            {
+                let _ = tx.send(offer).await;
             }
         }
         let snapshot = collect_counter_snapshot(&pc, now_ms).await;
@@ -870,7 +885,15 @@ pub async fn run_adaptive_loop<F>(
                 packet_loss_permille: None,
             },
         };
+        let reported_uplink_bps = snapshot.available_outgoing_bps;
         previous = Some(snapshot);
+        if let Some(cap) = budget_cap(reported_uplink_bps) {
+            call_context.user_max_bitrate_bps = Some(
+                call_context
+                    .user_max_bitrate_bps
+                    .map_or(cap, |user_max| user_max.min(cap)),
+            );
+        }
         let decision = controller.update(&sample, &call_context);
         pipeline.apply_adaptation(decision, sample.packet_loss_permille);
     }
@@ -2265,7 +2288,7 @@ mod tests {
                 .trim()
                 .to_string()
         };
-        assert!(!ufrag(&offer.sdp).is_empty());
+        assert_ne!(ufrag(&offer.sdp), "");
         let restart = create_ice_restart_offer(&initiator).await.unwrap();
         assert_ne!(ufrag(&restart.sdp), ufrag(&offer.sdp));
         // Snapshot on a fresh connection: honest zeros, no panic.
@@ -2371,7 +2394,10 @@ mod tests {
         let mut no_turn = IceConfig::with_opt_in_stun();
         no_turn.relay_only = true;
         assert!(no_turn.use_relay_only());
-        assert!(no_turn.ice_servers().is_empty());
+        assert_eq!(
+            no_turn.ice_servers(),
+            [] as [webrtc::peer_connection::RTCIceServer; 0]
+        );
         assert!(
             !no_turn.candidate_may_be_signalled("candidate:1 1 udp 1 192.168.0.5 5000 typ host")
         );

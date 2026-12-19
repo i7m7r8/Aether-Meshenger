@@ -104,10 +104,10 @@ fn tombstone(store: &Store, record: &mut MessageRecord) -> Result<()> {
         }
     }
     // A deleted message must not stay in the pinned bar.
-    if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) {
-        if let Ok(message_uuid) = Uuid::parse_str(&message_id) {
-            let _ = crate::pins::unpin_message(store, conversation_id, message_uuid);
-        }
+    if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id)
+        && let Ok(message_uuid) = Uuid::parse_str(&message_id)
+    {
+        let _ = crate::pins::unpin_message(store, conversation_id, message_uuid);
     }
     Ok(())
 }

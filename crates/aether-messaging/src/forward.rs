@@ -39,6 +39,7 @@ pub fn kind_str(kind: &MessageKind) -> &'static str {
         MessageKind::File { .. } => "file",
         MessageKind::Gif { .. } => "gif",
         MessageKind::Sticker { .. } => "sticker",
+        MessageKind::Unknown => "unknown",
     }
 }
 
@@ -59,7 +60,7 @@ pub fn body_of(kind: &MessageKind) -> String {
 #[must_use]
 pub fn media_id_of(kind: &MessageKind) -> Option<String> {
     match kind {
-        MessageKind::Text { .. } => None,
+        MessageKind::Text { .. } | MessageKind::Unknown => None,
         MessageKind::Image { media_id, .. }
         | MessageKind::Video { media_id, .. }
         | MessageKind::Voice { media_id, .. }
@@ -90,6 +91,7 @@ pub fn record_for_message(message: &Message) -> MessageRecord {
             DeliveryStatus::Delivered => "delivered",
             DeliveryStatus::Read => "read",
             DeliveryStatus::Failed => "failed",
+            DeliveryStatus::Unknown => "unknown",
         }
         .to_string(),
         edited_millis: message.edited_millis,

@@ -824,4 +824,74 @@ mod tests {
         assert!(back.message.is_none());
         assert!(back.edit.is_none());
     }
+
+    #[test]
+    fn future_envelope_parses_instead_of_dropping_the_frame() {
+        // Forward compatibility: a newer build's envelope
+        // (version bump, unknown top-level field, unknown
+        // message type, unknown delivery status, extra fields
+        // inside known structs) must parse. Before the
+        // `#[serde(other)]` variants this failed wholesale in
+        // `handle_frame` after the ratchet had advanced, so
+        // the message vanished with no placeholder.
+        let conversation_id = ConversationId::now_v7();
+        let future = serde_json::json!({
+            "version": 2,
+            "sender": "peer-a",
+            "conversation_id": conversation_id,
+            "future_frame": {"kind": "hologram", "payload": 1},
+            "message": {
+                "id": Uuid::now_v7(),
+                "conversation_id": conversation_id,
+                "sender_id": "peer-a",
+                "kind": {"type": "hologram", "media_id": "abc", "depth": 3},
+                "reply_to": null,
+                "reactions": [],
+                "sent_millis": 42,
+                "status": "teleported",
+                "future_field": true
+            },
+            "receipt": null,
+            "typing": null
+        });
+        let parsed: Envelope = serde_json::from_value(future).unwrap();
+        let message = parsed.message.unwrap();
+        assert_eq!(message.kind, crate::types::MessageKind::Unknown);
+        assert_eq!(message.status, crate::types::DeliveryStatus::Unknown);
+
+        // An unknown custom kind is carried through untouched
+        // for the app dispatcher to ignore, never an error.
+        let custom = serde_json::json!({
+            "version": 2,
+            "sender": "peer-a",
+            "conversation_id": conversation_id,
+            "message": null,
+            "receipt": null,
+            "typing": null,
+            "custom": {"kind": "future_feature", "payload_json": "{\"x\":1}"}
+        });
+        let parsed: Envelope = serde_json::from_value(custom).unwrap();
+        assert_eq!(parsed.custom.unwrap().kind, "future_feature");
+
+        // An unknown receipt status parses and is then dropped
+        // by receipt handling, not a frame error.
+        let receipt = serde_json::json!({
+            "version": 1,
+            "sender": "peer-a",
+            "conversation_id": conversation_id,
+            "message": null,
+            "receipt": {
+                "message_id": Uuid::now_v7(),
+                "peer_id": "peer-a",
+                "status": "seen_in_dream",
+                "created_millis": 7
+            },
+            "typing": null
+        });
+        let parsed: Envelope = serde_json::from_value(receipt).unwrap();
+        assert_eq!(
+            parsed.receipt.unwrap().status,
+            crate::types::DeliveryStatus::Unknown
+        );
+    }
 }

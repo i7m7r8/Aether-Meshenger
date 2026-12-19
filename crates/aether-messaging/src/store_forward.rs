@@ -378,6 +378,11 @@ pub fn delivery_tags_for(
 /// Returns [`StoreForwardError::Invalid`] for out-of-range arguments
 /// or a malformed recipient identity, and
 /// [`StoreForwardError::Crypto`] if encapsulation or AEAD fails.
+///
+/// # Panics
+///
+/// Panics if the OS random source is unavailable (envelope id
+/// generation); sealing without randomness would be unsafe.
 pub fn seal(
     sender: &Identity,
     recipient: &PublicIdentity,

@@ -260,7 +260,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 fn base64_decode(text: &str) -> Result<Vec<u8>> {
     let bad = || MessagingError::Invalid("story media is not valid base64".to_string());
     let raw = text.as_bytes();
-    if raw.is_empty() || raw.len() % 4 != 0 {
+    if raw.is_empty() || !raw.len().is_multiple_of(4) {
         return Err(bad());
     }
     let val = |c: u8| -> Result<u32> {
@@ -276,7 +276,9 @@ fn base64_decode(text: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len() / 4 * 3);
     for (i, chunk) in raw.chunks(4).enumerate() {
         let last = i == raw.len() / 4 - 1;
-        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        let pad = chunk
+            .iter()
+            .fold(0usize, |n, &c| n + usize::from(c == b'='));
         if pad > 0 && (!last || pad > 2 || chunk[4 - pad..].iter().any(|&c| c != b'=')) {
             return Err(bad());
         }
@@ -333,6 +335,10 @@ pub enum StoryAction {
         /// Unix millis when viewed (viewer clock).
         viewed_millis: u64,
     },
+    /// An action from a newer build (forward compatibility):
+    /// parses, applies as `Ignored`, never an error.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One story wire frame (JSON payload of a [`CustomFrame`]).
@@ -575,6 +581,7 @@ impl StoryBook {
                 self.insert(story, now_millis);
                 StoryOutcome::Posted
             }
+            StoryAction::Unknown => StoryOutcome::Ignored,
             StoryAction::Delete => {
                 let before = self.stories.len();
                 self.stories.retain(|story| {
@@ -695,8 +702,7 @@ impl StoryBook {
         let mut viewers: Vec<(String, u64)> = self
             .viewers
             .get(&story_id)
-            .map(|map| map.iter().map(|(peer, at)| (peer.clone(), *at)).collect())
-            .unwrap_or_default();
+            .map_or_default(|map| map.iter().map(|(peer, at)| (peer.clone(), *at)).collect());
         viewers.sort_by_key(|(_, at)| *at);
         viewers
     }
@@ -808,7 +814,7 @@ mod tests {
             book.own_stories("me", 1_000 + STORY_TTL_MILLIS - 1).len(),
             1
         );
-        assert!(book.own_stories("me", 1_000 + STORY_TTL_MILLIS).is_empty());
+        assert_eq!(book.own_stories("me", 1_000 + STORY_TTL_MILLIS), Vec::new());
         assert_eq!(book.sweep(1_000 + STORY_TTL_MILLIS), 1);
         assert!(book.post_own("me", "   ", 0, 0).is_err());
         assert!(
@@ -905,7 +911,7 @@ mod tests {
             StoryOutcome::Ignored
         );
         assert!(book.delete_own("me", mine.story_id).is_some());
-        assert!(book.viewers_of(mine.story_id).is_empty());
+        assert_eq!(book.viewers_of(mine.story_id), Vec::new());
     }
 
     #[test]
@@ -981,7 +987,7 @@ mod tests {
             peer.apply_remote("me", "bob", &frame, 1_000),
             StoryOutcome::Posted
         );
-        assert!(peer.stories_of("me", 1_000 + STORY_TTL_MILLIS).is_empty());
+        assert_eq!(peer.stories_of("me", 1_000 + STORY_TTL_MILLIS), Vec::new());
         // Empty caption is fine for media.
         assert!(book.post_own_media("me", "", media.clone(), 1_100).is_ok());
         // Tampered payload / bad mime / oversize drop.

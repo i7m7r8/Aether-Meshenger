@@ -72,7 +72,20 @@ pub enum MessageKind {
         /// Media record id / BLAKE3 hash.
         media_id: String,
     },
+    /// A message type from a newer build that this build does
+    /// not know yet (forward compatibility). The envelope
+    /// still parses and the message is stored as an
+    /// unsupported placeholder instead of the whole frame
+    /// being rejected after the ratchet already advanced.
+    /// Never constructed locally.
+    #[serde(other)]
+    Unknown,
 }
+
+/// Placeholder body stored for a [`MessageKind::Unknown`]
+/// message, shown instead of silently dropping it.
+pub const UNKNOWN_MESSAGE_PLACEHOLDER: &str =
+    "Unsupported message \u{2014} update Aether to view it";
 
 /// Delivery status of an outgoing message.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +101,11 @@ pub enum DeliveryStatus {
     Read,
     /// Sending failed (will be retried from the queue).
     Failed,
+    /// A status from a newer build (forward compatibility):
+    /// parses so the envelope survives, then receipt handling
+    /// drops it like any non-delivered/read status.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a forwarded message originally came from.

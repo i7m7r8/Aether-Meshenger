@@ -57,6 +57,13 @@ use crate::{Result, now_millis};
 /// AAD bound into every ratchet-encrypted 1:1 message envelope.
 const RATCHET_MESSAGE_AAD: &[u8] = b"aether ratchet message v1";
 
+/// Maximum incoming text body: 64 KiB, mirroring the app
+/// composer's send limit. The transport frame cap alone is
+/// 16 MiB, so without this a modified client could store
+/// multi-megabyte "text" rows into history and the search
+/// index, one per frame, as a storage flood.
+pub const MAX_INCOMING_TEXT_BYTES: usize = 64 * 1024;
+
 fn status_str(status: DeliveryStatus) -> &'static str {
     match status {
         DeliveryStatus::Queued => "queued",
@@ -64,6 +71,7 @@ fn status_str(status: DeliveryStatus) -> &'static str {
         DeliveryStatus::Delivered => "delivered",
         DeliveryStatus::Read => "read",
         DeliveryStatus::Failed => "failed",
+        DeliveryStatus::Unknown => "unknown",
     }
 }
 
@@ -472,10 +480,10 @@ impl MessagingSession {
             .lock()
             .map_err(|e| lock_error(&e))?
             .insert(peer_id.to_string(), established.into_ratchet());
-        if let Ok(mut peer_keys) = self.peer_keys.lock() {
-            if let Some(keys) = peer_keys.get_mut(peer_id) {
-                keys.handshake_hash = Some(handshake_hash);
-            }
+        if let Ok(mut peer_keys) = self.peer_keys.lock()
+            && let Some(keys) = peer_keys.get_mut(peer_id)
+        {
+            keys.handshake_hash = Some(handshake_hash);
         }
         Ok(())
     }
@@ -497,6 +505,24 @@ impl MessagingSession {
             .and_then(|keys| keys.handshake_hash)
             .ok_or_else(|| {
                 crate::MessagingError::Invalid(format!("no completed session for peer {peer_id}"))
+            })
+    }
+
+    /// Hybrid signing (verifying) key the session with
+    /// `peer_id` was established against. Call signalling
+    /// verifies the peer's detached hybrid signature against
+    /// exactly this key — never a key carried in a frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the peer is unknown.
+    pub fn peer_signing_public(&self, peer_id: &str) -> Result<HybridVerifyingKey> {
+        let peer_keys = self.peer_keys.lock().map_err(|e| lock_error(&e))?;
+        peer_keys
+            .get(peer_id)
+            .map(|keys| keys.sig_public.clone())
+            .ok_or_else(|| {
+                crate::MessagingError::Invalid(format!("no session keys for peer {peer_id}"))
             })
     }
 
@@ -1303,6 +1329,14 @@ impl MessagingSession {
                 "envelope sender does not match message sender".into(),
             ));
         }
+        if message
+            .text_body()
+            .is_some_and(|text| text.len() > MAX_INCOMING_TEXT_BYTES)
+        {
+            return Err(crate::MessagingError::Invalid(format!(
+                "incoming text over the {MAX_INCOMING_TEXT_BYTES}-byte limit"
+            )));
+        }
         self.persist_message(&message, DeliveryStatus::Delivered)?;
         Ok(HandledFrame::with_message(message))
     }
@@ -1318,8 +1352,13 @@ impl MessagingSession {
             MessageKind::File { .. } => "file",
             MessageKind::Gif { .. } => "gif",
             MessageKind::Sticker { .. } => "sticker",
+            MessageKind::Unknown => "unknown",
         };
-        let body = message.text_body().unwrap_or_default().to_string();
+        let body = if matches!(message.kind, MessageKind::Unknown) {
+            crate::types::UNKNOWN_MESSAGE_PLACEHOLDER.to_string()
+        } else {
+            message.text_body().unwrap_or_default().to_string()
+        };
         self.store.put_message(&MessageRecord {
             id: message.id.to_string(),
             conversation_id: message.conversation_id.to_string(),

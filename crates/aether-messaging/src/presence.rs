@@ -50,6 +50,11 @@ pub enum PresenceState {
     Away,
     /// Explicitly going offline (app closing / share turned off).
     Offline,
+    /// A state from a newer build (forward compatibility):
+    /// parses, never displays as online/away (status falls
+    /// back to last-seen), never an error.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Presence privacy setting.
@@ -199,10 +204,10 @@ impl PresenceTracker {
         }
         // An old replayed online frame must not resurrect a peer
         // who has since said offline / been seen more recently.
-        if let Some(existing) = self.entries.get(envelope_sender) {
-            if existing.received_millis > now_millis {
-                return false;
-            }
+        if let Some(existing) = self.entries.get(envelope_sender)
+            && existing.received_millis > now_millis
+        {
+            return false;
         }
         self.entries.insert(
             envelope_sender.to_string(),

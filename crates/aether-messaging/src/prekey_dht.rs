@@ -84,8 +84,8 @@ pub const PREKEY_ADVERTISEMENT_VERSION: u8 = 1;
 pub const RENDEZVOUS_REANNOUNCE_MILLIS: u64 = 15 * 60 * 1000;
 
 const ADVERTISEMENT_MAGIC: &[u8; 6] = b"AEPA01";
-/// magic(6) + version(1) + commitment(32) + signed_prekey_id(4) +
-/// created(8) + expires(8) + one_time_available(1) + reserved(1).
+/// magic(6) + version(1) + commitment(32) + `signed_prekey_id(4)` +
+/// created(8) + expires(8) + `one_time_available(1)` + reserved(1).
 const ADVERTISEMENT_LEN: usize = 6 + 1 + 32 + 4 + 8 + 8 + 1 + 1;
 
 /// Errors from DHT rendezvous / advertisement operations.
@@ -571,7 +571,7 @@ pub fn rendezvous_reannounce_delay_millis(now_millis: u64) -> u64 {
     } else {
         until_boundary
     };
-    until_wake.min(RENDEZVOUS_REANNOUNCE_MILLIS).max(30 * 1000)
+    until_wake.clamp(30 * 1000, RENDEZVOUS_REANNOUNCE_MILLIS)
 }
 
 /// Whether an IPv4 candidate from rendezvous is a LAN address, for

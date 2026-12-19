@@ -131,10 +131,10 @@ pub fn apply_remote_pin_state(store: &Store, frame: &PinStateFrame) -> Result<Ve
         if applied.contains(id) {
             continue;
         }
-        if let Some(message) = store.get_message(id)? {
-            if message.conversation_id == frame.conversation_id.to_string() {
-                applied.push(id.clone());
-            }
+        if let Some(message) = store.get_message(id)?
+            && message.conversation_id == frame.conversation_id.to_string()
+        {
+            applied.push(id.clone());
         }
     }
     record.pinned_message_ids = applied;

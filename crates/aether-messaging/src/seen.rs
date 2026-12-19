@@ -43,8 +43,10 @@ pub const SEEN_EVENT_KIND: &str = "seen_event";
 /// Max accepted peer-clock lead over our clock (5 minutes).
 pub const MAX_CLOCK_SKEW_MILLIS: u64 = 5 * 60 * 1_000;
 
-/// A seen event, weakest to strongest.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+/// A seen event, weakest to strongest (`Unknown` is weakest;
+/// ordering is by [`SeenStatus::strength`], not declaration
+/// order, because `#[serde(other)]` must be the last variant).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SeenStatus {
     /// Message reached the peer device.
@@ -55,9 +57,52 @@ pub enum SeenStatus {
     Viewed,
     /// Voice/video/video-note was played.
     Played,
+    /// An event from a newer build (forward compatibility):
+    /// weakest, never plausible, never recorded as a tick.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Serialize for SeenStatus {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Delivered => "delivered",
+            Self::Read => "read",
+            Self::Viewed => "viewed",
+            Self::Played => "played",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+impl PartialOrd for SeenStatus {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SeenStatus {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.strength().cmp(&other.strength())
+    }
 }
 
 impl SeenStatus {
+    /// Strength rank: `Unknown` weakest, `Played` strongest.
+    #[must_use]
+    pub const fn strength(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Delivered => 1,
+            Self::Read => 2,
+            Self::Viewed => 3,
+            Self::Played => 4,
+        }
+    }
+
     /// From a legacy receipt status (`None` for queued/sent/failed,
     /// which carry no peer seen time).
     #[must_use]
@@ -145,7 +190,10 @@ impl PeerSeen {
 
     fn slot(&mut self, status: SeenStatus) -> &mut Option<u64> {
         match status {
-            SeenStatus::Delivered => &mut self.delivered_millis,
+            // Unknown events are rejected before recording
+            // (`is_plausible`); this arm only keeps the match
+            // total and must never surface as a tick.
+            SeenStatus::Unknown | SeenStatus::Delivered => &mut self.delivered_millis,
             SeenStatus::Read => &mut self.read_millis,
             SeenStatus::Viewed => &mut self.viewed_millis,
             SeenStatus::Played => &mut self.played_millis,
@@ -186,7 +234,7 @@ impl SeenState {
         receipt_millis: u64,
         now_millis: u64,
     ) -> bool {
-        if peer_id.is_empty() || receipt_millis == 0 {
+        if peer_id.is_empty() || receipt_millis == 0 || status == SeenStatus::Unknown {
             return false; // legacy/status-only receipt: no honest time
         }
         let t = receipt_millis
@@ -412,6 +460,7 @@ impl SeenEventFrame {
     #[must_use]
     pub fn is_plausible(&self) -> bool {
         match self.status {
+            SeenStatus::Unknown => false,
             SeenStatus::Played => is_playable_kind(&self.message_kind),
             SeenStatus::Viewed => is_media_kind(&self.message_kind),
             SeenStatus::Read | SeenStatus::Delivered => {
@@ -517,7 +566,7 @@ pub fn should_send_media_event(
     match status {
         SeenStatus::Viewed => is_media_kind(kind),
         SeenStatus::Played => is_playable_kind(kind),
-        SeenStatus::Delivered | SeenStatus::Read => false,
+        SeenStatus::Unknown | SeenStatus::Delivered | SeenStatus::Read => false,
     }
 }
 

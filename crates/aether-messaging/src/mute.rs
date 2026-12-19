@@ -21,6 +21,10 @@ pub const MUTE_ONE_HOUR_MILLIS: u64 = 60 * 60 * 1_000;
 pub const MUTE_EIGHT_HOURS_MILLIS: u64 = 8 * MUTE_ONE_HOUR_MILLIS;
 /// Two days in millis.
 pub const MUTE_TWO_DAYS_MILLIS: u64 = 48 * MUTE_ONE_HOUR_MILLIS;
+/// One day in millis.
+pub const MUTE_ONE_DAY_MILLIS: u64 = 24 * MUTE_ONE_HOUR_MILLIS;
+/// One week in millis.
+pub const MUTE_ONE_WEEK_MILLIS: u64 = 7 * MUTE_ONE_DAY_MILLIS;
 
 /// A mute choice offered in the UI.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,20 +34,50 @@ pub enum MuteDuration {
     OneHour,
     /// Mute for 8 hours.
     EightHours,
-    /// Mute for 2 days.
+    /// Mute for 2 days (kept for stored-state compatibility;
+    /// the Signal preset row offers 1 day / 1 week instead).
     TwoDays,
+    /// Mute for 1 day.
+    OneDay,
+    /// Mute for 1 week.
+    OneWeek,
     /// Mute until manually unmuted.
     Forever,
 }
 
 impl MuteDuration {
-    /// All presets, in UI order.
-    pub const PRESETS: [Self; 4] = [
+    /// All presets, in Signal's UI order:
+    /// 1 hour / 8 hours / 1 day / 1 week / Always.
+    pub const PRESETS: [Self; 5] = [
         Self::OneHour,
         Self::EightHours,
-        Self::TwoDays,
+        Self::OneDay,
+        Self::OneWeek,
         Self::Forever,
     ];
+
+    /// Stable UI code (`"1h"`, `"8h"`, `"1d"`, `"1w"`,
+    /// `"always"`; `"2d"` for the legacy variant).
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::OneHour => "1h",
+            Self::EightHours => "8h",
+            Self::TwoDays => "2d",
+            Self::OneDay => "1d",
+            Self::OneWeek => "1w",
+            Self::Forever => "always",
+        }
+    }
+
+    /// Parse a [`MuteDuration::code`].
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::PRESETS
+            .into_iter()
+            .chain([Self::TwoDays])
+            .find(|duration| duration.code() == code)
+    }
 
     /// Duration in millis (`None` = forever).
     #[must_use]
@@ -52,6 +86,8 @@ impl MuteDuration {
             Self::OneHour => Some(MUTE_ONE_HOUR_MILLIS),
             Self::EightHours => Some(MUTE_EIGHT_HOURS_MILLIS),
             Self::TwoDays => Some(MUTE_TWO_DAYS_MILLIS),
+            Self::OneDay => Some(MUTE_ONE_DAY_MILLIS),
+            Self::OneWeek => Some(MUTE_ONE_WEEK_MILLIS),
             Self::Forever => None,
         }
     }
@@ -63,6 +99,8 @@ impl MuteDuration {
             Self::OneHour => "1 hour",
             Self::EightHours => "8 hours",
             Self::TwoDays => "2 days",
+            Self::OneDay => "1 day",
+            Self::OneWeek => "1 week",
             Self::Forever => "Forever",
         }
     }
@@ -277,10 +315,16 @@ mod tests {
         book.mute("c2", MuteDuration::Forever, 1_000);
         assert!(book.is_muted("c2", u64::MAX - 1));
         assert_eq!(book.state("c2").remaining_millis(1_000), None);
-        // Presets are the documented 1h / 8h / 2d / forever.
+        // Presets are Signal's 1h / 8h / 1d / 1w / Always.
         assert_eq!(MuteDuration::EightHours.millis(), Some(28_800_000));
         assert_eq!(MuteDuration::TwoDays.millis(), Some(172_800_000));
-        assert_eq!(MuteDuration::PRESETS.len(), 4);
+        assert_eq!(MuteDuration::OneDay.millis(), Some(86_400_000));
+        assert_eq!(MuteDuration::OneWeek.millis(), Some(604_800_000));
+        assert_eq!(MuteDuration::PRESETS.len(), 5);
+        for preset in MuteDuration::PRESETS {
+            assert_eq!(MuteDuration::from_code(preset.code()), Some(preset));
+        }
+        assert_eq!(MuteDuration::from_code("bogus"), None);
     }
 
     #[test]

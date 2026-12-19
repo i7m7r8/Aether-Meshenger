@@ -141,6 +141,9 @@ pub struct GroupSession {
 
 impl GroupSession {
     /// Create a group session with a fresh random key, epoch 0.
+    ///
+    /// # Panics
+    /// Panics if the OS random source is unavailable.
     #[must_use]
     pub fn new(group_id: Uuid, members: Vec<String>) -> Self {
         let mut group_key = [0u8; 32];
@@ -156,6 +159,9 @@ impl GroupSession {
     }
 
     /// Rotate to a fresh random group key and bump the epoch.
+    ///
+    /// # Panics
+    /// Panics if the OS random source is unavailable.
     pub fn rotate_key(&mut self) {
         let mut key = [0u8; 32];
         SysRng

@@ -280,10 +280,10 @@ impl PrekeyBundle {
                 self.version
             )));
         }
-        if let Some(expected) = expected_fingerprint {
-            if self.fingerprint() != expected {
-                return Err(invalid("prekey bundle fingerprint mismatch"));
-            }
+        if let Some(expected) = expected_fingerprint
+            && self.fingerprint() != expected
+        {
+            return Err(invalid("prekey bundle fingerprint mismatch"));
         }
         HybridVerifyingKey::from_bytes(&self.identity.signing_public)?;
         HybridKemPublicKey::from_bytes(&self.identity.kem_public)?;
@@ -735,10 +735,10 @@ impl PrekeyStore {
         if self.needs_rotation(now_millis) {
             self.rotate_signed_prekey(now_millis);
         }
-        if let Some(previous) = &self.previous {
-            if now_millis >= previous.retained_until_millis {
-                self.previous = None;
-            }
+        if let Some(previous) = &self.previous
+            && now_millis >= previous.retained_until_millis
+        {
+            self.previous = None;
         }
         self.allocated_at.retain(|id, allocated| {
             self.one_time.contains_key(id)
@@ -880,10 +880,11 @@ impl PrekeyStore {
         if self.signed.id == id {
             return Ok(&self.signed.keypair);
         }
-        if let Some(previous) = &self.previous {
-            if previous.id == id && now_millis < previous.retained_until_millis {
-                return Ok(&previous.keypair);
-            }
+        if let Some(previous) = &self.previous
+            && previous.id == id
+            && now_millis < previous.retained_until_millis
+        {
+            return Ok(&previous.keypair);
         }
         Err(PrekeyError::UnknownPrekey(id))
     }

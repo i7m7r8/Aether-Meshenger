@@ -31,6 +31,20 @@ const SCHEDULED_KINDS: [&str; 8] = [
     "sticker",
 ];
 
+/// Most scheduled messages one conversation may hold
+/// (pending + failed). Bounds local storage and stops a
+/// runaway composer from queueing thousands of sends.
+pub const MAX_SCHEDULED_PER_CONVERSATION: usize = 100;
+
+/// Furthest ahead a message may be scheduled (366 days).
+/// Beyond that the send time is almost certainly a typo, and
+/// a peer/device change would make the message a surprise.
+pub const MAX_SCHEDULE_HORIZON_MILLIS: u64 = 366 * 24 * 60 * 60 * 1000;
+
+/// Largest scheduled body, matching the 64 KiB text limit the
+/// composer enforces for an immediate send.
+pub const MAX_SCHEDULED_BODY_BYTES: usize = 64 * 1024;
+
 /// What one run of the due-message driver did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SendDueReport {
@@ -98,8 +112,42 @@ pub fn schedule_message(
             "scheduled text must not be empty".to_string(),
         ));
     }
+    if body.len() > MAX_SCHEDULED_BODY_BYTES {
+        return Err(MessagingError::Invalid(format!(
+            "scheduled message is {} bytes, over the 64 KiB limit",
+            body.len()
+        )));
+    }
+    if send_at_millis > now_millis().saturating_add(MAX_SCHEDULE_HORIZON_MILLIS) {
+        return Err(MessagingError::Invalid(
+            "scheduled time is more than a year ahead".to_string(),
+        ));
+    }
+    if list_scheduled_for(store, conversation_id)?.len() >= MAX_SCHEDULED_PER_CONVERSATION {
+        return Err(MessagingError::Invalid(format!(
+            "this chat already has {MAX_SCHEDULED_PER_CONVERSATION} scheduled messages"
+        )));
+    }
+    // A media kind without stored media can never send; fail
+    // now, while the user is looking, not at the due time.
+    if kind != "text" {
+        let Some(media_id) = media_id.as_deref() else {
+            return Err(MessagingError::Invalid(format!(
+                "scheduled {kind} has no media"
+            )));
+        };
+        if store.get_media(media_id)?.is_none() {
+            return Err(MessagingError::Invalid(
+                "scheduled media is gone from the store".to_string(),
+            ));
+        }
+    }
     if let Some(reply_to) = reply_to {
-        if store.get_message(&reply_to.to_string())?.is_none() {
+        // The quoted message must exist *in this conversation*;
+        // a reply reference from another chat would quote a
+        // message the peer never saw here.
+        let quoted = store.get_message(&reply_to.to_string())?;
+        if quoted.is_none_or(|message| message.conversation_id != conversation_id.to_string()) {
             return Err(MessagingError::Invalid(format!(
                 "unknown message {reply_to} to reply to"
             )));
@@ -172,6 +220,72 @@ pub fn cancel_scheduled(store: &Store, id: &str) -> Result<bool> {
         return Ok(false);
     }
     store.remove_scheduled_message(id)?;
+    Ok(true)
+}
+
+/// Move a scheduled message to a new send time and re-arm it
+/// (`pending`, error cleared). Works for a pending message the
+/// user wants later/earlier and for a `failed` one being
+/// retried — with `send_at_millis` in the past/now it is due
+/// on the next driver tick ("send now"). Returns `false` when
+/// no row has that id.
+///
+/// # Errors
+///
+/// Returns an error when `send_at_millis` is zero or more than
+/// a year ahead, or when the store itself fails.
+pub fn reschedule_scheduled(store: &Store, id: &str, send_at_millis: u64) -> Result<bool> {
+    if send_at_millis == 0 {
+        return Err(MessagingError::Invalid(
+            "send_at_millis must not be zero".to_string(),
+        ));
+    }
+    if send_at_millis > now_millis().saturating_add(MAX_SCHEDULE_HORIZON_MILLIS) {
+        return Err(MessagingError::Invalid(
+            "scheduled time is more than a year ahead".to_string(),
+        ));
+    }
+    let Some(mut record) = store.get_scheduled_message(id)? else {
+        return Ok(false);
+    };
+    record.send_at_millis = send_at_millis;
+    record.status = "pending".to_string();
+    record.last_error = None;
+    store.put_scheduled_message(&record)?;
+    Ok(true)
+}
+
+/// Replace the body of a scheduled *text* message in place,
+/// keeping its send time, reply reference and status. Media
+/// captions are not edited here (the stored media is the
+/// message). Returns `false` when no row has that id.
+///
+/// # Errors
+///
+/// Returns an error when the row is not text, the new body is
+/// empty or over the 64 KiB limit, or the store itself fails.
+pub fn edit_scheduled_text(store: &Store, id: &str, body: &str) -> Result<bool> {
+    let Some(mut record) = store.get_scheduled_message(id)? else {
+        return Ok(false);
+    };
+    if record.kind != "text" {
+        return Err(MessagingError::Invalid(
+            "only a scheduled text message can be edited".to_string(),
+        ));
+    }
+    if body.trim().is_empty() {
+        return Err(MessagingError::Invalid(
+            "scheduled text must not be empty".to_string(),
+        ));
+    }
+    if body.len() > MAX_SCHEDULED_BODY_BYTES {
+        return Err(MessagingError::Invalid(format!(
+            "scheduled message is {} bytes, over the 64 KiB limit",
+            body.len()
+        )));
+    }
+    record.body = body.to_string();
+    store.put_scheduled_message(&record)?;
     Ok(true)
 }
 
@@ -287,10 +401,32 @@ mod tests {
         );
         assert!(schedule_message(&store, conv, "text", "hi", None, None, 0).is_err());
         assert!(schedule_message(&store, conv, "text", "   ", None, None, 100).is_err());
-        // A media kind may have an empty caption.
+        // A media kind may have an empty caption, but the media
+        // must really be in the store.
+        assert!(
+            schedule_message(&store, conv, "image", "", Some("media-1".into()), None, 100).is_err()
+        );
+        assert!(schedule_message(&store, conv, "image", "", None, None, 100).is_err());
+        store
+            .put_media(&aether_store::records::MediaRecord {
+                id: "media-1".to_string(),
+                kind: "image".to_string(),
+                file_name: Some("a.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                size_bytes: 3,
+                blake3_hex: "abc".to_string(),
+                local_path: Some("/tmp/a.jpg".to_string()),
+            })
+            .unwrap();
         assert!(
             schedule_message(&store, conv, "image", "", Some("media-1".into()), None, 100).is_ok()
         );
+        // More than a year ahead is a typo, not a schedule.
+        let far = now_millis() + MAX_SCHEDULE_HORIZON_MILLIS + 1;
+        assert!(schedule_message(&store, conv, "text", "hi", None, None, far).is_err());
+        // Over the 64 KiB text limit.
+        let big = "x".repeat(MAX_SCHEDULED_BODY_BYTES + 1);
+        assert!(schedule_message(&store, conv, "text", &big, None, None, 100).is_err());
         assert!(
             schedule_message(&store, conv, "text", "hi", None, Some(Uuid::now_v7()), 100).is_err()
         );
@@ -348,6 +484,47 @@ mod tests {
         let report = send_due_with(&store, 300, |_| Ok(())).unwrap();
         assert_eq!(report.sent, [] as [String; 0]);
         assert_eq!(report.failed, [] as [(String, String); 0]);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn failed_row_can_be_retried_edited_and_rescheduled() {
+        let (store, path) = temp_store("retry");
+        let conv = Uuid::now_v7();
+        put_conversation(&store, conv);
+        let due = schedule_message(&store, conv, "text", "now", None, None, 100).unwrap();
+        let report = send_due_with(&store, 200, |_| {
+            Err(MessagingError::Invalid("peer offline".to_string()))
+        })
+        .unwrap();
+        assert_eq!(report.failed.len(), 1);
+        // Edit keeps the failed state; reschedule re-arms it.
+        assert!(edit_scheduled_text(&store, &due.id, "edited").unwrap());
+        assert!(!edit_scheduled_text(&store, "nope", "x").unwrap());
+        assert!(edit_scheduled_text(&store, &due.id, "  ").is_err());
+        assert!(reschedule_scheduled(&store, &due.id, 150).unwrap());
+        assert!(!reschedule_scheduled(&store, "nope", 150).unwrap());
+        assert!(reschedule_scheduled(&store, &due.id, 0).is_err());
+        let row = store.get_scheduled_message(&due.id).unwrap().unwrap();
+        assert_eq!(row.body, "edited");
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.last_error, None);
+        assert_eq!(row.send_at_millis, 150);
+        // Due again, and this time it sends.
+        let report = send_due_with(&store, 200, |_| Ok(())).unwrap();
+        assert_eq!(report.sent, vec![due.id]);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn per_conversation_cap_is_enforced() {
+        let (store, path) = temp_store("cap");
+        let conv = Uuid::now_v7();
+        put_conversation(&store, conv);
+        for _ in 0..MAX_SCHEDULED_PER_CONVERSATION {
+            schedule_message(&store, conv, "text", "hi", None, None, 100).unwrap();
+        }
+        assert!(schedule_message(&store, conv, "text", "one more", None, None, 100).is_err());
         cleanup(&path);
     }
 

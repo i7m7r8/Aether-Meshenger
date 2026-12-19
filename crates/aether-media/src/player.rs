@@ -105,7 +105,11 @@ impl VideoPlayer {
         if self.duration_millis == 0 {
             return 0.0;
         }
-        (self.position_millis as f32 / self.duration_millis as f32).clamp(0.0, 1.0)
+        // Millisecond counts: f32 resolution is far finer
+        // than a seek bar can show.
+        #[allow(clippy::cast_precision_loss)]
+        let progress = self.position_millis as f32 / self.duration_millis as f32;
+        progress.clamp(0.0, 1.0)
     }
 
     /// First frame decoded: buffering ends, playback runs.
@@ -179,6 +183,13 @@ impl VideoPlayer {
             return None;
         }
         self.controls_shown_at_millis = now_millis;
+        // Fraction is clamped to 0..=1 first, so the product
+        // is a non-negative millisecond count within duration.
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
         let target = (fraction.clamp(0.0, 1.0) * self.duration_millis as f32) as u64;
         self.position_millis = target;
         if self.state == PlayerState::Ended && target < self.duration_millis {

@@ -344,7 +344,7 @@ mod tests {
         );
         // The sweep really deleted them: a second sweep is
         // empty and the live messages are untouched.
-        assert!(sweep_expired(&store, 5_000).unwrap().is_empty());
+        assert_eq!(sweep_expired(&store, 5_000).unwrap(), Vec::<String>::new());
         assert!(store.get_message("m-expired").unwrap().is_none());
         assert!(store.get_message("m-live").unwrap().is_some());
         // Before any expiry, nothing is due.

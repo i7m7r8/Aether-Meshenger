@@ -26,14 +26,18 @@
 //! round, 2026-12-02).
 
 pub mod call_history;
+pub mod capabilities;
 pub mod channels;
 pub mod channels_v2;
 pub mod contact;
+pub mod cover;
 pub mod delete;
+pub mod delivery_planner;
 pub mod disappearing;
 pub mod drafts;
 pub mod edit;
 pub mod envelope;
+pub mod ephemeral_room;
 pub mod folders;
 pub mod forward;
 pub mod group;
@@ -45,6 +49,7 @@ pub mod mesh_sync;
 // the unauthenticated encapsulation duplicate that used to be
 // `mesh_vpn` here was deleted — do not re-add a second core.
 pub mod mute;
+pub mod notification_profiles;
 pub mod pins;
 pub mod polls;
 pub mod prekey_dht;
@@ -52,6 +57,7 @@ pub mod prekeys;
 pub mod presence;
 pub mod queue;
 pub mod roles;
+pub mod route_hops;
 pub mod saved;
 pub mod schedule;
 pub mod seen;
@@ -74,9 +80,16 @@ pub use call_history::{
     CallEndReason, CallHistoryBook, CallOutcome, CallRecord, HistoryDirection, HistoryMedia,
     MAX_CALL_HISTORY_RECORDS, derive_outcome,
 };
+pub use capabilities::{
+    CAPABILITIES_FRAME_KIND, CAPABILITY_PROTOCOL, CapabilityFrame, CapabilityGate,
+    LOCAL_CAPABILITIES, PeerCapabilityBook,
+};
 pub use contact::{
     CONTACT_ACCEPT_KIND, CONTACT_BLOCK_KIND, CONTACT_DECLINE_KIND, CONTACT_REQUEST_KIND,
     ContactAction, ContactBook, ContactEntry, ContactFrame, ContactOutcome, ContactState,
+};
+pub use cover::{
+    COVER_DECOY_KIND, CoverGates, CoverLevel, CoverScheduler, decoy_payload_json, is_cover_decoy,
 };
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
 pub use disappearing::{
@@ -86,10 +99,19 @@ pub use disappearing::{
 };
 pub use edit::{EDIT_WINDOW_MILLIS, can_edit, within_edit_window};
 pub use envelope::{Envelope, ReactionFrame, decrypt_envelope, encrypt_envelope, envelope_aad};
+pub use ephemeral_room::{
+    DEFAULT_ROOM_TTL_MILLIS, EPHEMERAL_ROOM_PREFIX, EPHEMERAL_ROOM_REDEEM_KIND, EphemeralRoomBook,
+    EphemeralRoomError, EphemeralRoomInvite, EphemeralRoomOutcome, EphemeralRoomRecord,
+    EphemeralRoomRedeemFrame, EphemeralRoomState, MAX_EPHEMERAL_ROOMS, MAX_ROOM_TTL_MILLIS,
+    MIN_ROOM_TTL_MILLIS, ROOM_TTL_PRESETS_MILLIS, is_room_ttl_preset, room_pseudonym,
+};
 pub use folders::{
-    FILTER_CHANNELS, FILTER_GROUPS, FILTER_PERSONAL, FILTER_UNREAD, FOLDER_NAME_MAX_LEN,
-    FolderSummary, archive_conversation, delete_folder, list_archived, list_folders,
-    matches_filter, move_conversation, rename_folder, validate_folder_name,
+    FILTER_CHANNELS, FILTER_GROUPS, FILTER_PERSONAL, FILTER_UNREAD, FOLDER_MAX_COUNT,
+    FOLDER_NAME_MAX_LEN, FOLDER_TABLE_KEY, FolderDef, FolderRules, FolderSummary, FolderTable,
+    add_to_folder, archive_conversation, create_folder, delete_folder, list_archived, list_folders,
+    load_folder_table, matches_filter, matches_filter_in_table, move_conversation, move_folder_to,
+    remove_from_folder, rename_folder, reorder_folder, save_folder_table, set_folder_pinned,
+    set_folder_rules, validate_folder_name,
 };
 pub use group::GroupSession;
 pub use location::{
@@ -101,6 +123,7 @@ pub use media::{
     derive_group_media_key, derive_media_key, encrypt_media_frame, media_frame_aad,
 };
 pub use mute::{MuteBook, MuteDuration, MuteState};
+pub use notification_profiles::{NotificationProfile, NotificationProfileBook};
 pub use polls::{
     MAX_POLL_OPTION_CHARS, MAX_POLL_OPTIONS, MAX_POLL_QUESTION_CHARS, MIN_POLL_OPTIONS,
     PollOutcome, apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote,
@@ -125,6 +148,10 @@ pub use presence::{
     PresenceHeartbeat, PresencePrivacy, PresenceState, PresenceStatus, PresenceTracker,
 };
 pub use queue::OfflineQueue;
+pub use route_hops::{
+    HOP_RETENTION_MILLIS, HopOutcome, HopScope, MAX_HOPS_PER_MESSAGE, MAX_TRACKED_MESSAGES,
+    MessageHops, RouteHop, RouteHopBook,
+};
 pub use saved::{
     SAVED_MESSAGES_TITLE, ensure_saved_conversation, get_saved_conversation, list_saved,
     send_to_saved,
