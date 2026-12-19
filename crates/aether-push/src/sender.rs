@@ -283,7 +283,7 @@ impl PushManager {
     /// Our `UnifiedPush` registration, for status text:
     /// (distributor package, endpoint URL).
     #[must_use]
-    pub fn unifiedpush_registration(&self) -> Option<(String, String)> {
+    pub fn unifiedpush_registration(&self) -> Option<(String, aether_crypto::SecretString)> {
         self.state.lock().ok().and_then(|guard| {
             match (&guard.unifiedpush_distributor, &guard.unifiedpush_endpoint) {
                 (Some(distributor), Some(endpoint)) => {
@@ -326,7 +326,7 @@ impl PushManager {
     ) -> Result<PushEndpoint, PushError> {
         PushEndpoint::validate_unifiedpush_url(endpoint)?;
         let endpoint = PushEndpoint::UnifiedPush {
-            url: endpoint.to_string(),
+            url: endpoint.into(),
         };
         let mut guard = self
             .state
@@ -366,7 +366,7 @@ impl PushManager {
     /// Our current registration token, if a registration was
     /// attempted or completed.
     #[must_use]
-    pub fn registration_token(&self) -> Option<String> {
+    pub fn registration_token(&self) -> Option<aether_crypto::SecretString> {
         self.state
             .lock()
             .ok()
@@ -576,7 +576,7 @@ impl PushManager {
 
 fn endpoint_url(endpoint: &PushEndpoint) -> &str {
     match endpoint {
-        PushEndpoint::UnifiedPush { url } => url,
+        PushEndpoint::UnifiedPush { url } => url.expose_secret(),
         PushEndpoint::Fcm { .. } => "",
     }
 }
@@ -693,7 +693,7 @@ mod tests {
         assert_eq!(
             endpoint,
             PushEndpoint::UnifiedPush {
-                url: "https://ntfy.example.com/aether-abc123".to_string(),
+                url: "https://ntfy.example.com/aether-abc123".into(),
             }
         );
         assert!(manager.is_registered());
@@ -737,7 +737,7 @@ mod tests {
             "peer-fcm",
             PushEndpoint::Fcm {
                 project_id: "proj".to_string(),
-                token: "tok".to_string(),
+                token: "tok".into(),
             },
         );
         assert_eq!(
@@ -797,7 +797,7 @@ mod tests {
         manager.set_peer_endpoint(
             "peer-up",
             PushEndpoint::UnifiedPush {
-                url: "https://ntfy.example.com/topic".to_string(),
+                url: "https://ntfy.example.com/topic".into(),
             },
         );
         // A success 31 s ago still throttles (5 min interval).

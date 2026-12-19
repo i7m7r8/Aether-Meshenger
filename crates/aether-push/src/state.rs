@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use aether_crypto::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::{PushEndpoint, PushError};
@@ -30,17 +31,17 @@ pub const PUSH_STATE_FILE_NAME: &str = "push-state.json";
 pub struct PushState {
     /// `UnifiedPush` connection token (`UUIDv4`), if registered.
     #[serde(default)]
-    pub unifiedpush_token: Option<String>,
+    pub unifiedpush_token: Option<SecretString>,
     /// Distributor package name (e.g. `io.heckel.ntfy`), if
     /// registered.
     #[serde(default)]
     pub unifiedpush_distributor: Option<String>,
     /// Distributor endpoint URL, if registered.
     #[serde(default)]
-    pub unifiedpush_endpoint: Option<String>,
+    pub unifiedpush_endpoint: Option<SecretString>,
     /// Our FCM registration token, if the SDK ever mints one.
     #[serde(default)]
-    pub fcm_token: Option<String>,
+    pub fcm_token: Option<SecretString>,
     /// Firebase project id for `fcm_token`, if any.
     #[serde(default)]
     pub fcm_project_id: Option<String>,
@@ -71,7 +72,7 @@ impl PushState {
             (Some(project_id), Some(token)) => {
                 let endpoint = PushEndpoint::Fcm {
                     project_id: project_id.clone(),
-                    token: token.clone(),
+                    token: token.expose_secret().into(),
                 };
                 if endpoint.to_user_data_string().is_some() {
                     Some(endpoint)
@@ -91,9 +92,9 @@ impl PushState {
 
     /// Record a successful `UnifiedPush` registration.
     pub fn set_unifiedpush(&mut self, token: &str, distributor: &str, endpoint: &str) {
-        self.unifiedpush_token = Some(token.to_string());
+        self.unifiedpush_token = Some(SecretString::from(token));
         self.unifiedpush_distributor = Some(distributor.to_string());
-        self.unifiedpush_endpoint = Some(endpoint.to_string());
+        self.unifiedpush_endpoint = Some(SecretString::from(endpoint));
     }
 
     /// Record a registration *attempt*: the token and distributor
@@ -102,7 +103,7 @@ impl PushState {
     /// distributor answers `NEW_ENDPOINT`). The token is what the
     /// receiver checks incoming broadcasts against.
     pub fn set_unifiedpush_pending(&mut self, token: &str, distributor: &str) {
-        self.unifiedpush_token = Some(token.to_string());
+        self.unifiedpush_token = Some(SecretString::from(token));
         self.unifiedpush_distributor = Some(distributor.to_string());
     }
 
@@ -198,7 +199,7 @@ mod tests {
         assert_eq!(
             state.our_endpoint().unwrap(),
             PushEndpoint::UnifiedPush {
-                url: "https://ntfy.example.com/aether-abc123".to_string(),
+                url: "https://ntfy.example.com/aether-abc123".into(),
             }
         );
         save_push_state(dir.path(), &state).unwrap();

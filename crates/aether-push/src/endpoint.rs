@@ -33,6 +33,8 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
+use aether_crypto::SecretString;
+
 use crate::PushError;
 
 /// Version prefix for the compact push-endpoint encoding.
@@ -62,7 +64,7 @@ pub enum PushEndpoint {
     UnifiedPush {
         /// Endpoint URL, `https://…` (plain `http://…` only for a
         /// loopback distributor).
-        url: String,
+        url: SecretString,
     },
     /// Firebase Cloud Messaging registration token. The sender
     /// needs an `OAuth2` access token for the recipient's Firebase
@@ -72,7 +74,7 @@ pub enum PushEndpoint {
         /// Firebase project id the token belongs to.
         project_id: String,
         /// FCM registration token for the peer's device.
-        token: String,
+        token: SecretString,
     },
 }
 
@@ -197,11 +199,17 @@ impl PushEndpoint {
         match self {
             Self::UnifiedPush { url } => {
                 Self::validate_unifiedpush_url(url).ok()?;
-                Some(format!("{PUSH_USER_DATA_PREFIX};up={url}"))
+                Some(format!(
+                    "{PUSH_USER_DATA_PREFIX};up={}",
+                    url.expose_secret()
+                ))
             }
             Self::Fcm { project_id, token } => {
                 Self::validate_fcm(project_id, token).ok()?;
-                Some(format!("{PUSH_USER_DATA_PREFIX};fcm={project_id}:{token}"))
+                Some(format!(
+                    "{PUSH_USER_DATA_PREFIX};fcm={project_id}:{}",
+                    token.expose_secret()
+                ))
             }
         }
     }
@@ -247,16 +255,14 @@ impl PushEndpoint {
         let rest = rest.strip_prefix(';')?;
         if let Some(url) = rest.strip_prefix("up=") {
             Self::validate_unifiedpush_url(url).ok()?;
-            return Some(Self::UnifiedPush {
-                url: url.to_string(),
-            });
+            return Some(Self::UnifiedPush { url: url.into() });
         }
         if let Some(fcm) = rest.strip_prefix("fcm=") {
             let (project_id, token) = fcm.split_once(':')?;
             Self::validate_fcm(project_id, token).ok()?;
             return Some(Self::Fcm {
                 project_id: project_id.to_string(),
-                token: token.to_string(),
+                token: token.into(),
             });
         }
         None
@@ -299,9 +305,7 @@ mod tests {
 
     #[test]
     fn unifiedpush_user_data_round_trip() {
-        let endpoint = PushEndpoint::UnifiedPush {
-            url: UP_URL.to_string(),
-        };
+        let endpoint = PushEndpoint::UnifiedPush { url: UP_URL.into() };
         let encoded = endpoint.to_user_data_string().unwrap();
         // The wire form is base64url: it must contain no `=`
         // (iroh-dns TXT parsing drops everything after a second
@@ -321,7 +325,7 @@ mod tests {
         // must still round-trip exactly — this is the regression
         // test for the iroh-dns `=` truncation (see module docs).
         let endpoint = PushEndpoint::UnifiedPush {
-            url: "https://example.com/hook?token=abc123&x=1".to_string(),
+            url: "https://example.com/hook?token=abc123&x=1".into(),
         };
         let encoded = endpoint.to_user_data_string().unwrap();
         assert!(!encoded.contains('='));
@@ -335,7 +339,7 @@ mod tests {
     fn fcm_user_data_round_trip() {
         let endpoint = PushEndpoint::Fcm {
             project_id: FCM_PROJECT.to_string(),
-            token: FCM_TOKEN.to_string(),
+            token: FCM_TOKEN.into(),
         };
         let encoded = endpoint.to_user_data_string().unwrap();
         assert!(!encoded.contains('='));
@@ -348,12 +352,10 @@ mod tests {
     #[test]
     fn invite_segment_round_trip() {
         for endpoint in [
-            PushEndpoint::UnifiedPush {
-                url: UP_URL.to_string(),
-            },
+            PushEndpoint::UnifiedPush { url: UP_URL.into() },
             PushEndpoint::Fcm {
                 project_id: FCM_PROJECT.to_string(),
-                token: FCM_TOKEN.to_string(),
+                token: FCM_TOKEN.into(),
             },
         ] {
             let segment = endpoint.to_invite_segment().unwrap();
@@ -400,9 +402,7 @@ mod tests {
                 PushEndpoint::validate_unifiedpush_url(bad).is_err(),
                 "{bad}"
             );
-            let endpoint = PushEndpoint::UnifiedPush {
-                url: bad.to_string(),
-            };
+            let endpoint = PushEndpoint::UnifiedPush { url: bad.into() };
             assert_eq!(endpoint.to_user_data_string(), None, "{bad}");
         }
         // Loopback http stays valid for a same-device distributor.
@@ -413,7 +413,9 @@ mod tests {
     #[test]
     fn oversized_unifiedpush_url_is_not_published() {
         let long_url = format!("https://example.com/{}", "a".repeat(2000));
-        let endpoint = PushEndpoint::UnifiedPush { url: long_url };
+        let endpoint = PushEndpoint::UnifiedPush {
+            url: long_url.into(),
+        };
         assert_eq!(endpoint.to_user_data_string(), None);
         assert_eq!(endpoint.to_invite_segment(), None);
     }
@@ -441,14 +443,12 @@ mod tests {
 
     #[test]
     fn describe_never_leaks_the_full_token_or_url() {
-        let up = PushEndpoint::UnifiedPush {
-            url: UP_URL.to_string(),
-        };
+        let up = PushEndpoint::UnifiedPush { url: UP_URL.into() };
         assert!(!up.describe().contains("9f2c1a7b"));
         assert!(up.describe().contains("ntfy.example.com"));
         let fcm = PushEndpoint::Fcm {
             project_id: FCM_PROJECT.to_string(),
-            token: FCM_TOKEN.to_string(),
+            token: FCM_TOKEN.into(),
         };
         let description = fcm.describe();
         assert!(description.contains(FCM_PROJECT));

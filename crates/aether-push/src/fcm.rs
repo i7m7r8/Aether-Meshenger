@@ -57,9 +57,9 @@
 //! credential the app does not have, so it is an explicit API,
 //! not a silent background behaviour.
 
+use aether_crypto::SecretString;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
-use zeroize::Zeroize;
 
 use crate::PushError;
 
@@ -102,7 +102,7 @@ pub struct FcmToken {
     /// Firebase project id the token belongs to.
     pub project_id: String,
     /// Registration token for the device.
-    pub token: String,
+    pub token: SecretString,
 }
 
 impl std::fmt::Debug for FcmToken {
@@ -111,12 +111,6 @@ impl std::fmt::Debug for FcmToken {
             .field("project_id", &self.project_id)
             .field("token", &"[redacted]")
             .finish()
-    }
-}
-
-impl Drop for FcmToken {
-    fn drop(&mut self) {
-        self.token.zeroize();
     }
 }
 
@@ -132,7 +126,7 @@ impl FcmToken {
         crate::PushEndpoint::validate_fcm(project_id, token)?;
         Ok(Self {
             project_id: project_id.to_string(),
-            token: token.to_string(),
+            token: SecretString::from(token),
         })
     }
 
@@ -280,16 +274,10 @@ pub struct FcmServiceAccount {
     /// Service-account email (`…@….iam.gserviceaccount.com`).
     pub client_email: String,
     /// PEM-encoded RSA private key (`-----BEGIN PRIVATE KEY-----`).
-    pub private_key: String,
+    pub private_key: SecretString,
     /// `OAuth2` token endpoint; defaults to Google's when absent.
     #[serde(default)]
     pub token_uri: Option<String>,
-}
-
-impl Drop for FcmServiceAccount {
-    fn drop(&mut self) {
-        self.private_key.zeroize();
-    }
 }
 
 impl std::fmt::Debug for FcmServiceAccount {
@@ -309,7 +297,7 @@ impl std::fmt::Debug for FcmServiceAccount {
 #[derive(Clone)]
 pub struct AccessToken {
     /// The bearer token value.
-    pub token: String,
+    pub token: SecretString,
     /// When it stops being valid (local estimate).
     pub expires_at: std::time::Instant,
 }
@@ -319,12 +307,6 @@ impl std::fmt::Debug for AccessToken {
         f.debug_struct("AccessToken")
             .field("token", &"[redacted]")
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for AccessToken {
-    fn drop(&mut self) {
-        self.token.zeroize();
     }
 }
 
@@ -462,7 +444,7 @@ impl FcmServiceAccount {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(3600);
         Ok(AccessToken {
-            token,
+            token: token.into(),
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(expires_in),
         })
     }
@@ -634,7 +616,7 @@ ckfDrS5ydmccK35nHTT69g==
         let account = FcmServiceAccount {
             project_id: "test-project".to_string(),
             client_email: "test@test-project.iam.gserviceaccount.com".to_string(),
-            private_key: pem,
+            private_key: pem.into(),
             token_uri: Some(format!("http://{addr}/token")),
         };
         let token = account
@@ -681,7 +663,7 @@ ckfDrS5ydmccK35nHTT69g==
         let account = FcmServiceAccount {
             project_id: "test-project".to_string(),
             client_email: "test@test-project.iam.gserviceaccount.com".to_string(),
-            private_key: pem,
+            private_key: pem.into(),
             token_uri: Some(GOOGLE_OAUTH2_TOKEN_URL.to_string()),
         };
         let now = 1_800_000_000u64;
@@ -716,7 +698,7 @@ ckfDrS5ydmccK35nHTT69g==
         let bad_key = FcmServiceAccount {
             project_id: "p".to_string(),
             client_email: "e".to_string(),
-            private_key: "not a key".to_string(),
+            private_key: "not a key".into(),
             token_uri: None,
         };
         assert!(bad_key.build_assertion_jwt(now).is_err());
