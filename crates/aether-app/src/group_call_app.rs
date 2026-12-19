@@ -676,7 +676,12 @@ async fn send_frame(state: &AppState, peer_id: &str, frame: &GroupCallFrame) -> 
         warn!("group call frame to {peer_id}: no address known");
         return false;
     };
-    let Ok(bytes) = frame.to_bytes() else {
+    // Sealed sender: roster/host/group/SDP never plaintext.
+    let Some(bytes) = frame
+        .to_bytes()
+        .ok()
+        .and_then(|plain| crate::seal_frame(state, peer_id, &plain))
+    else {
         return false;
     };
     state.send_envelope_async_outcome(&addr, &bytes).await != crate::SendOutcome::Failed
@@ -1094,7 +1099,11 @@ pub fn end_group_call(state: &Arc<AppState>) -> bool {
                     call_id,
                     signal: GroupCallSignal::Leave,
                 };
-                if let Ok(bytes) = frame.to_bytes() {
+                if let Some(bytes) = frame
+                    .to_bytes()
+                    .ok()
+                    .and_then(|plain| crate::seal_frame(&state_for_work, peer, &plain))
+                {
                     state_for_work.send_envelope_async(&addr, &bytes).await;
                 }
             }
