@@ -181,7 +181,7 @@ crates/aether-messaging/src/call_history.rs	868
 crates/aether-messaging/src/capabilities.rs	197
 crates/aether-messaging/src/channel_history.rs	441
 crates/aether-messaging/src/channels.rs	171
-crates/aether-messaging/src/channels_v2.rs	433
+crates/aether-messaging/src/channels_v2.rs	649
 crates/aether-messaging/src/chat_export.rs	455
 crates/aether-messaging/src/chat_organization.rs	226
 crates/aether-messaging/src/contact.rs	428
@@ -189,8 +189,8 @@ crates/aether-messaging/src/cover.rs	149
 crates/aether-messaging/src/delete.rs	295
 crates/aether-messaging/src/delivery_planner.rs	271
 crates/aether-messaging/src/dht_mailbox.rs	1235
-crates/aether-messaging/src/dht_seed_keeper.rs	72
-crates/aether-messaging/src/dht_storage_check.rs	359
+crates/aether-messaging/src/dht_seed_keeper.rs	94
+crates/aether-messaging/src/dht_storage_check.rs	471
 crates/aether-messaging/src/disappearing.rs	189
 crates/aether-messaging/src/drafts.rs	339
 crates/aether-messaging/src/edit.rs	258
@@ -200,7 +200,7 @@ crates/aether-messaging/src/folders.rs	616
 crates/aether-messaging/src/forward.rs	250
 crates/aether-messaging/src/group.rs	368
 crates/aether-messaging/src/group_leave.rs	148
-crates/aether-messaging/src/group_media_mailbox.rs	223
+crates/aether-messaging/src/group_media_mailbox.rs	364
 crates/aether-messaging/src/key_rotation.rs	526
 crates/aether-messaging/src/lib.rs	139
 crates/aether-messaging/src/linked_devices.rs	539
@@ -208,7 +208,7 @@ crates/aether-messaging/src/location.rs	754
 crates/aether-messaging/src/location_trail.rs	1254
 crates/aether-messaging/src/media.rs	218
 crates/aether-messaging/src/media_album.rs	68
-crates/aether-messaging/src/media_mailbox.rs	161
+crates/aether-messaging/src/media_mailbox.rs	294
 crates/aether-messaging/src/mute.rs	184
 crates/aether-messaging/src/notification_profiles.rs	438
 crates/aether-messaging/src/pins.rs	174
@@ -225,9 +225,9 @@ crates/aether-messaging/src/schedule.rs	255
 crates/aether-messaging/src/seen.rs	400
 crates/aether-messaging/src/session.rs	1910
 crates/aether-messaging/src/sos.rs	1013
-crates/aether-messaging/src/sos_mailbox.rs	101
+crates/aether-messaging/src/sos_mailbox.rs	189
 crates/aether-messaging/src/stories.rs	622
-crates/aether-messaging/src/story_dht_mailbox.rs	140
+crates/aether-messaging/src/story_dht_mailbox.rs	218
 crates/aether-messaging/src/transfer.rs	686
 crates/aether-messaging/src/types.rs	188
 crates/aether-messaging/src/typing.rs	267
@@ -238,14 +238,14 @@ crates/aether-messaging/src/view_once.rs	173
 crates/aether-messaging/src/whiteboard.rs	3623
 crates/aether-p2p/src/dht.rs	750
 crates/aether-p2p/src/discovery.rs	615
-crates/aether-p2p/src/endpoints.rs	171
+crates/aether-p2p/src/endpoints.rs	222
 crates/aether-p2p/src/fragment.rs	295
 crates/aether-p2p/src/identity.rs	62
 crates/aether-p2p/src/lib.rs	58
 crates/aether-p2p/src/node.rs	687
 crates/aether-p2p/src/protocol.rs	326
 crates/aether-p2p/src/relay.rs	1734
-crates/aether-p2p/src/relay_router.rs	180
+crates/aether-p2p/src/relay_router.rs	285
 crates/aether-p2p/src/rendezvous.rs	294
 crates/aether-p2p/src/search.rs	149
 crates/aether-p2p/src/strict_verify.rs	115

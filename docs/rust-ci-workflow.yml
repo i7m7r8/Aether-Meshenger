@@ -1,7 +1,9 @@
 # Aether-Meshenger pure-Rust CI + release.
-# Ready file: place at .github/workflows/rust-ci.yml on branch
-# rewrite/pure-rust (repo i7m7r8/Aether-Meshenger). See REPORT.md in
-# this folder for the decisions baked in here:
+# Mirror of .github/workflows/rust-ci.yml (repo
+# i7m7r8/Aether-Meshenger, branch main): the two files must stay
+# byte-identical (feature guard enforces it); the workflow copy
+# can only be landed via the signed-in web editor because the
+# GitHub App has no workflows permission. Decisions baked in:
 #   - applicationId com.aethermesh.p2p.qzkxvm (installs over Kotlin)
 #   - signed with the carried-over committed debug.keystore.base64
 #     (same cert as Kotlin releases; NOT the yzchat keystore)
@@ -25,7 +27,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # release job publishes; other jobs only read
+  contents: read # least privilege; only the release job writes
 
 concurrency:
   group: rust-ci-${{ github.ref }}
@@ -61,6 +63,7 @@ jobs:
   feature-guard:
     name: Feature tombstone guard
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       # A published version is immutable: reusing its tag (or
@@ -84,6 +87,7 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
@@ -96,6 +100,7 @@ jobs:
   clippy:
     name: Clippy (zero warnings)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
@@ -113,6 +118,7 @@ jobs:
   test:
     name: Test (ubuntu)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
@@ -140,6 +146,7 @@ jobs:
   android-check:
     name: Android cross-check (arm64, no Gradle / Kotlin)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
@@ -163,11 +170,19 @@ jobs:
           echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
-      - run: cargo check --workspace --exclude aether-desktop --target aarch64-linux-android
+      - name: Java glue zero warnings (javac -Xlint:all -Werror)
+        run: |
+          mkdir -p "$RUNNER_TEMP/java-check"
+          javac -Xlint:all -Werror \
+            -cp "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" \
+            -d "$RUNNER_TEMP/java-check" \
+            crates/aether-app/android/java/org/aether/*.java
+      - run: cargo check --workspace --all-targets --exclude aether-desktop --target aarch64-linux-android
 
   android-apk:
     name: Android APK (arm64-v8a, release, signed)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: [feature-guard, fmt, clippy, test, android-check]
     outputs:
       version_name: ${{ steps.version.outputs.version_name }}
@@ -280,7 +295,11 @@ jobs:
           echo "libaether.so symbol checks passed"
       - name: Package the release APK
         working-directory: crates/aether-app
-        run: cargo apk2 build --release --lib --target aarch64-linux-android
+        run: |
+          # rust-cache can restore target/ with a stale APK from an
+          # earlier run; never let the verify step pick that up.
+          rm -rf ../../target/release/apk
+          cargo apk2 build --release --lib --target aarch64-linux-android
       - name: Verify APK identity, signature and contents
         env:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
@@ -328,7 +347,8 @@ jobs:
           NAME="AetherMesh-v$VERSION_NAME-arm64-v8a.apk"
           cp "$APK_PATH" "dist/$NAME"
           echo "apk_name=$NAME" >> "$GITHUB_OUTPUT"
-          sha256sum "dist/$NAME"
+          (cd dist && sha256sum "$NAME" > "$NAME.sha256")
+          cat "dist/$NAME.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: AetherMesh-rust-arm64-apk
@@ -338,8 +358,11 @@ jobs:
   release:
     name: Publish GitHub Release (delta + update manifest)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: android-apk
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -366,17 +389,24 @@ jobs:
           if [ -z "$PREV_TAG" ]; then echo "no previous release; full APK only"; exit 0; fi
           mkdir -p prev
           gh release download "$PREV_TAG" --dir prev --pattern "*-arm64-v8a.apk" --pattern "aether-update.json" || true
-          PREV_APK=$(ls prev/*-arm64-v8a.apk 2>/dev/null | head -1)
+          mapfile -t PREV_APKS < <(ls prev/*-arm64-v8a.apk 2>/dev/null)
+          PREV_APK=""
+          [ "${#PREV_APKS[@]}" -eq 1 ] && PREV_APK="${PREV_APKS[0]}"
           if [ -z "$PREV_APK" ] || [ ! -f tools/make_delta.py ]; then
             echo "no previous arm64 APK or make_delta.py; full APK only"; exit 0
           fi
           PREV_CODE=$(python3 -c "import json;print(json.load(open('prev/aether-update.json'))['versionCode'])" 2>/dev/null || echo "")
           DELTA="dist/${APK_NAME%.apk}.aedelta"
           python3 tools/make_delta.py "$PREV_APK" "dist/$APK_NAME" "$DELTA"
-          if [ "$(stat -c%s "$DELTA")" -ge "$(stat -c%s "dist/$APK_NAME")" ]; then
+          if [ -z "$PREV_CODE" ]; then
+            # A delta without its from-version/hash is unusable and
+            # would poison the update manifest; ship full APK only.
+            echo "previous versionCode unknown; dropping delta"
+            rm "$DELTA"
+          elif [ "$(stat -c%s "$DELTA")" -ge "$(stat -c%s "dist/$APK_NAME")" ]; then
             echo "delta not smaller than full APK; dropping it"
             rm "$DELTA"
-          elif [ -n "$PREV_CODE" ]; then
+          else
             echo "DELTA_FROM_VERSION_CODE=$PREV_CODE" >> "$GITHUB_ENV"
             echo "DELTA_FROM_SHA256_arm64_v8a=$(sha256sum "$PREV_APK" | cut -d' ' -f1)" >> "$GITHUB_ENV"
           fi
@@ -407,10 +437,8 @@ jobs:
             echo "::error::Release $TAG already exists; refusing to replace its assets. Bump the version, or delete the partial release manually if publishing failed midway."
             exit 1
           elif [ -f "$NOTES" ]; then
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --notes-file "$NOTES"
-            gh release upload "$TAG" dist/*
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "AetherMesh $TAG" --notes-file "$NOTES"
           else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --generate-notes
-            gh release upload "$TAG" dist/*
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "AetherMesh $TAG" --generate-notes
           fi
           gh release view "$TAG" --json url,assets

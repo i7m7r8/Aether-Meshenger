@@ -2,3 +2,22 @@
 # Warnings are denied in CI (`cargo clippy -- -D warnings`).
 cognitive-complexity-threshold = 30
 too-many-arguments-threshold = 8
+# Product / platform names that are prose, not code identifiers
+# (doc_markdown false positives in app/media/messaging docs).
+doc-valid-idents = [
+    "TalkBack",
+    "DoS",
+    "ChaCha20",
+    "MediaProjection",
+    "MediaStore",
+    "MediaCodec",
+    "MediaExtractor",
+    "NativeActivity",
+    "UnifiedPush",
+    "BitTorrent",
+    "CityHash",
+    "CityHash64",
+    "PiP",
+    "WiFi",
+    "..",
+]

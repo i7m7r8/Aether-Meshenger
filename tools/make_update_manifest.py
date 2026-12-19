@@ -66,12 +66,20 @@ def main(argv):
         delta_name = name[: -len(".apk")] + ".aedelta"
         if delta_name in by_name:
             env_key = "DELTA_FROM_SHA256_" + abi.replace("-", "_").replace(".", "_")
+            from_code = os.environ.get("DELTA_FROM_VERSION_CODE", "")
+            from_sha = os.environ.get(env_key, "")
+            if not from_code.isdigit() or len(from_sha) != 64:
+                raise SystemExit(
+                    f"delta {delta_name} without valid "
+                    "DELTA_FROM_VERSION_CODE/DELTA_FROM_SHA256; "
+                    "refusing to publish an unusable delta"
+                )
             entry["delta"] = {
                 "file": delta_name,
                 "size": os.path.getsize(by_name[delta_name]),
                 "url": url(delta_name),
-                "fromVersionCode": int(os.environ.get("DELTA_FROM_VERSION_CODE", "-1")),
-                "fromSha256": os.environ.get(env_key, ""),
+                "fromVersionCode": int(from_code),
+                "fromSha256": from_sha,
             }
         assets.append(entry)
 
