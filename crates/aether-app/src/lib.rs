@@ -78,7 +78,7 @@ use uuid::Uuid;
 /// Android and unused on host builds by design, so dead-code
 /// warnings for the module are allowed on this declaration rather
 /// than in that file.
-#[allow(dead_code)]
+#[allow(dead_code, unsafe_code)] // Android JNI entry points
 mod android;
 
 /// QR code PNG for the invite link (`src/invite_qr.rs`): pure-Rust
@@ -107,7 +107,7 @@ mod qr_scan;
 /// itself is platform-independent and unit-tested on host. Declared
 /// unconditionally so those tests run, with dead-code warnings
 /// allowed here as for `mod android` above.
-#[allow(dead_code)]
+#[allow(dead_code, unsafe_code)] // exported libc++ shim
 mod libcxx_hash_memory;
 
 /// Push notifications (`src/push.rs`): UnifiedPush distributor
@@ -118,6 +118,7 @@ mod libcxx_hash_memory;
 /// its pure parts (distributor choice, wake throttle) are tested
 /// on host; the JNI bridges are Android-gated inside the module.
 #[allow(dead_code)]
+#[allow(unsafe_code)] // JNI activity bridge
 mod push;
 pub mod update;
 

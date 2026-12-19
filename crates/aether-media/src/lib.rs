@@ -58,6 +58,7 @@
 //!   AEAD-sealed datagrams, anti-spoof + replay rejection.
 //!   Platform TUN/VpnService glue lives in the app.
 
+#[allow(unsafe_code)] // Android MediaCodec JNI/FFI; audited boundary
 pub mod android_vp8;
 pub mod audio;
 pub mod auth_signaling;
@@ -77,8 +78,10 @@ pub mod vpn;
 pub mod webrtc;
 
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)] // AAudio/JNI FFI boundary
 pub mod android_audio;
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)] // Camera2/JNI FFI boundary
 pub mod android_camera;
 
 /// Re-exported so callers can hold a peer connection in shared state.
