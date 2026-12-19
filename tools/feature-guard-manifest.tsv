@@ -200,7 +200,7 @@ crates/aether-messaging/src/folders.rs	616
 crates/aether-messaging/src/forward.rs	250
 crates/aether-messaging/src/group.rs	368
 crates/aether-messaging/src/group_leave.rs	148
-crates/aether-messaging/src/group_media_mailbox.rs	365
+crates/aether-messaging/src/group_media_mailbox.rs	368
 crates/aether-messaging/src/key_rotation.rs	526
 crates/aether-messaging/src/lib.rs	139
 crates/aether-messaging/src/linked_devices.rs	539
