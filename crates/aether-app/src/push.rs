@@ -32,7 +32,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use aether_push::{
-    LocalNotifier, MissedCallLabels, MissedCallRequest, NotificationLabels, NotificationRequest,
+    LocalNotifier, MissedCallLabels, MissedCallRequest, NotificationKind, NotificationLabels,
+    NotificationRequest,
     PushEndpoint, PushManager, RingtonePlayer,
 };
 use tracing::{info, warn};
@@ -538,12 +539,18 @@ pub fn notify_for_incoming_message(
     peer_id: &str,
     group_title: Option<&str>,
 ) {
-    let conversation_open = state
-        .current_conversation
-        .lock()
-        .ok()
-        .and_then(|guard| *guard)
-        .is_some_and(|open| open == conversation_id);
+    // "Open" only suppresses while the app is actually in
+    // the foreground: `current_conversation` stays set after
+    // the user backgrounds the app from inside a chat, and
+    // before this check every later message in that chat was
+    // silently un-notified until another chat was opened.
+    let conversation_open = crate::android::app_in_foreground()
+        && state
+            .current_conversation
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_some_and(|open| open == conversation_id);
     // Per-chat mute (timed durations expire on their own)
     // and any active notification profile silence the
     // notification; profile allowed exceptions still notify.
@@ -593,6 +600,7 @@ pub fn notify_for_incoming_message(
             let is_channel = record.as_ref().is_some_and(|r| r.kind == "channel");
             let app_lock_blocked = crate::app_lock_app::notification_action_blocked(state);
             state.push.notify_request(NotificationRequest {
+                kind: NotificationKind::Message,
                 title,
                 body: crate::tr(state, "New message", "নতুন বার্তা").to_string(),
                 conversation_id: conversation_id.to_string(),
@@ -751,6 +759,7 @@ pub fn notify_geofence_alert(
         GeofenceAlert::Left => crate::tr(state, "Departure alert", "ছাড়ার অ্যালার্ট").to_string(),
     };
     state.push.notify_request(NotificationRequest {
+        kind: NotificationKind::Geofence,
         title: sender_name.clone(),
         body,
         conversation_id: conversation_id.to_string(),
@@ -1550,6 +1559,7 @@ fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uui
         return;
     };
     state.push.notify_request(NotificationRequest {
+                kind: NotificationKind::Message,
         title: record.title.clone(),
         body: crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন").to_string(),
         conversation_id: conversation_id.to_string(),

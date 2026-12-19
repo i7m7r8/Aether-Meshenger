@@ -41,7 +41,7 @@
 //! signed `Join` is that member's own signed statement, not
 //! a host roster claim.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aether_crypto::sig::HybridVerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -201,18 +201,25 @@ impl EquivocationProof {
     /// fields covered by the commitment.
     #[must_use]
     pub fn differing_members(&self) -> (Vec<String>, Vec<String>) {
+        // Set membership, not `Vec::contains` per member:
+        // the banner/proof path runs on whatever roster the
+        // host signed, and a quadratic diff on a huge roster
+        // would hang the warning that exists to protect the
+        // user. Output is unchanged (sorted, deduplicated).
+        let first_set: HashSet<&str> = self.first.members.iter().map(String::as_str).collect();
+        let second_set: HashSet<&str> = self.second.members.iter().map(String::as_str).collect();
         let mut only_first: Vec<String> = self
             .first
             .members
             .iter()
-            .filter(|m| !self.second.members.contains(m))
+            .filter(|m| !second_set.contains(m.as_str()))
             .cloned()
             .collect();
         let mut only_second: Vec<String> = self
             .second
             .members
             .iter()
-            .filter(|m| !self.first.members.contains(m))
+            .filter(|m| !first_set.contains(m.as_str()))
             .cloned()
             .collect();
         only_first.sort();

@@ -54,8 +54,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, AppWindow, NodeRequest, app_weak, display_name_for, is_blocked,
-    now_millis, run_in_background, show_error, tr,
+    AppState, AppWindow, NodeRequest, app_weak, display_name_for, is_blocked, now_millis,
+    run_in_background, show_error, tr,
 };
 
 const CIRCLE_KEY: &str = "sos_circle";
@@ -469,7 +469,8 @@ fn handle_alert(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, alert
         .unwrap_or_default();
     state
         .push
-        .notify_request(aether_push::NotificationRequest::plain(
+        .notify_request(aether_push::NotificationRequest::plain_with_kind(
+            aether_push::NotificationKind::Sos,
             &format!("SOS — {who}"),
             &body,
             &conversation_id,
@@ -512,7 +513,8 @@ fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, canc
         let who = display_name_for(state, &cancel.origin_peer_id);
         state
             .push
-            .notify_request(aether_push::NotificationRequest::plain(
+            .notify_request(aether_push::NotificationRequest::plain_with_kind(
+            aether_push::NotificationKind::Sos,
                 &format!("SOS — {who}"),
                 tr(
                     state,
