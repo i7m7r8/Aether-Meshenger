@@ -1032,7 +1032,7 @@ mod tests {
         // Trickle ICE both ways, then hangup; nothing after.
         let ice = alice_tx
             .seal(
-                CallSignaling::IceCandidate("{\"candidate\":\"x\"}".into()),
+                CallSignaling::IceCandidate("{\"candidate\":\"candidate:1 1 udp 2130706431 192.168.1.2 54321 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}".into()),
                 NOW,
             )
             .unwrap();

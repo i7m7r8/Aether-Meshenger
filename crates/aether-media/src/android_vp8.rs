@@ -1528,6 +1528,7 @@ pub fn max_supported_resolution() -> (u32, u32) {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn encoder_reports_unavailable_honestly_on_host() {
         assert!(!vp8_encoder_supported());

@@ -3280,9 +3280,14 @@ fn sample_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "android"))]
     use crate::capture::ChannelScreenCapture;
+    #[cfg(not(target_os = "android"))]
     use crate::video::TestPatternSource;
-    use crate::webrtc::{add_audio_track, add_video_track, create_peer_connection};
+    #[cfg(not(target_os = "android"))]
+    use crate::webrtc::add_video_track;
+    use crate::webrtc::{add_audio_track, create_peer_connection};
+    #[cfg(not(target_os = "android"))]
     use rtc::rtp::packetizer::Payloader;
 
     #[test]
