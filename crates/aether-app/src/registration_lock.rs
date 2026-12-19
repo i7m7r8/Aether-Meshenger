@@ -70,15 +70,12 @@ pub fn validate_reg_pin(pin: &str, alphanumeric: bool) -> Result<(), RegPinError
         Err(RegPinError::TooLong)
     } else if chars.iter().all(|c| *c == chars[0]) {
         Err(RegPinError::TooWeak)
-    } else if !chars.iter().any(|c| c.is_alphabetic()) || !chars.iter().any(|c| c.is_ascii_digit())
-    {
+    } else if !chars.iter().any(|c| c.is_alphabetic()) || !chars.iter().any(char::is_ascii_digit) {
         Err(RegPinError::NeedsLetterAndDigit)
     } else {
         Ok(())
     };
-    for c in &mut chars {
-        *c = '\0';
-    }
+    chars.fill('\0');
     std::hint::black_box(&chars);
     result
 }

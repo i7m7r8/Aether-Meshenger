@@ -65,12 +65,12 @@ pub(crate) fn summary(bn: bool, diag: Option<&QuicDiagnostics>) -> String {
     if !diag.has_live_path() {
         return if bn {
             format!(
-                "BBR3 চালু আছে। এখন কোনো লাইভ পুল করা সংযোগ নেই (ইনবাউন্ড {}, ডায়াল চলছে {}) — প্রথম বার্তা/ফাইল গেলেই RTT, উইন্ডো আর ব্যান্ডউইডথের আসল হিসাব এখানে দেখা যাবে।",
+                "BBR3 চালু আছে। এখন কোনো লাইভ পুল করা সংযোগ নেই (ইনবাউন্ড {}, ডায়াল চলছে {}) — প্রথম বার্তা/ফাইল গেলেই সংযোগের আসল হিসাব এখানে দেখা যাবে।",
                 diag.inbound_connections, diag.dials_in_flight
             )
         } else {
             format!(
-                "BBR3 is on. No live pooled connection right now ({} inbound, {} dialling) — real RTT, window and bandwidth figures appear here after the first message or file.",
+                "BBR3 is on. No live pooled connection right now ({} inbound, {} dialling) — real connection figures appear here after the first message or file.",
                 diag.inbound_connections, diag.dials_in_flight
             )
         };
@@ -99,11 +99,7 @@ pub(crate) fn summary(bn: bool, diag: Option<&QuicDiagnostics>) -> String {
         let mtu = diag
             .min_mtu
             .map_or_else(String::new, |mtu| format!(" · MTU ≥ {mtu}"));
-        if bn {
-            lines.push(format!("RTT {best}–{worst} ms{mtu}"));
-        } else {
-            lines.push(format!("RTT {best}–{worst} ms{mtu}"));
-        }
+        lines.push(format!("RTT {best}–{worst} ms{mtu}"));
     }
     let mut bbr = Vec::new();
     if let Some(bw) = diag.max_bandwidth_bps {

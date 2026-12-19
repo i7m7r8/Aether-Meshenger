@@ -43,6 +43,7 @@ fn close(app: &AppWindow, state: &Arc<AppState>) {
     app.set_media_viewer_has_image(false);
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
     // View-once gate: already-opened (or our own) media is
     // refused honestly; a first open shows it, then burns it.
@@ -117,10 +118,10 @@ fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
                 );
             })),
         );
-        if gate == view_once_app::OpenGate::BurnAfterOpen {
-            if let Ok(mut guard) = PENDING_BURN.lock() {
-                *guard = Some(message_id.to_string());
-            }
+        if gate == view_once_app::OpenGate::BurnAfterOpen
+            && let Ok(mut guard) = PENDING_BURN.lock()
+        {
+            *guard = Some(message_id.to_string());
         }
         return;
     }
@@ -133,29 +134,26 @@ fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
     let image = std::fs::read(&path)
         .ok()
         .and_then(|bytes| load_image_bytes(&bytes, Some(&ext)));
-    match image {
-        Some(image) => {
-            app.set_media_viewer_image(image);
-            app.set_media_viewer_has_image(true);
-            app.set_media_viewer_is_video(false);
-            app.set_media_viewer_visible(true);
-            // Decoded and on screen: viewed (dedupe inside).
-            read_receipts_app::send_media_seen(state, message_id, SeenStatus::Viewed);
-            if gate == view_once_app::OpenGate::BurnAfterOpen {
-                view_once_app::burn_after_open(state, message_id);
-                refresh_messages(app, state);
-            }
+    if let Some(image) = image {
+        app.set_media_viewer_image(image);
+        app.set_media_viewer_has_image(true);
+        app.set_media_viewer_is_video(false);
+        app.set_media_viewer_visible(true);
+        // Decoded and on screen: viewed (dedupe inside).
+        read_receipts_app::send_media_seen(state, message_id, SeenStatus::Viewed);
+        if gate == view_once_app::OpenGate::BurnAfterOpen {
+            view_once_app::burn_after_open(state, message_id);
+            refresh_messages(app, state);
         }
-        None => {
-            app.set_media_viewer_has_image(false);
-            app.set_media_viewer_is_video(false);
-            app.set_media_viewer_error(SharedString::from(tr(
-                state,
-                "This photo could not be decoded on this device.",
-                "এই ডিভাইসে ছবিটি ডিকোড করা যায়নি।",
-            )));
-            app.set_media_viewer_visible(true);
-        }
+    } else {
+        app.set_media_viewer_has_image(false);
+        app.set_media_viewer_is_video(false);
+        app.set_media_viewer_error(SharedString::from(tr(
+            state,
+            "This photo could not be decoded on this device.",
+            "এই ডিভাইসে ছবিটি ডিকোড করা যায়নি।",
+        )));
+        app.set_media_viewer_visible(true);
     }
 }
 

@@ -18,9 +18,11 @@ use crate::{localise_ui, now_millis, peer_initial, relay_forward_app};
 /// is a live online map, not a stored mailbox directory.
 pub(crate) const RETENTION_MILLIS: u64 = 15 * 60 * 1_000;
 /// A sighting this recent counts as "nearby now" (encounters
-/// re-exchange at most once a minute per peer, so 15 minutes
+/// re-exchange at most once a minute per peer, so 5 minutes
 /// tolerates a few missed rounds without claiming presence).
-pub(crate) const FRESH_MILLIS: u64 = 15 * 60 * 1_000;
+/// Must stay below [`RETENTION_MILLIS`]: a stale-but-retained
+/// helper still gets a row, sorted after fresh ones.
+pub(crate) const FRESH_MILLIS: u64 = 5 * 60 * 1_000;
 
 /// One recorded encounter sighting of a potential helper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,8 +306,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let lan_peer_ids: Vec<String> = state
         .lan_peers
         .lock()
-        .map(|guard| guard.keys().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|guard| guard.keys().cloned().collect());
     let rows = build_rows(&book, &lan_peer_ids, now, bn, &|peer_id| {
         display_name_for(state, peer_id)
     });
@@ -363,7 +364,7 @@ mod tests {
         let later = now + RETENTION_MILLIS + 1;
         assert_eq!(book.prune(later), 499);
         assert_eq!(book.prune(later + 1_000), 1);
-        assert!(book.sightings().is_empty());
+        assert_eq!(book.sightings().len(), 0);
     }
 
     #[test]

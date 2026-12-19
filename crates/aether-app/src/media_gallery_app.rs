@@ -354,20 +354,19 @@ fn spawn_thumbnail_worker(weak: Weak<AppWindow>, generation: u64, jobs: Vec<Thum
                 .lock()
                 .ok()
                 .and_then(|cache| cache.get(&job.media_id).cloned());
-            let pixels = match cached {
-                Some(pixels) => Some(pixels),
-                None => {
-                    let decoded = decode_thumbnail(&job.kind, &job.path);
-                    if let Some(pixels) = &decoded
-                        && let Ok(mut cache) = thumb_cache().lock()
-                    {
-                        if cache.len() >= THUMB_CACHE_TILES {
-                            cache.clear();
-                        }
-                        cache.insert(job.media_id.clone(), pixels.clone());
+            let pixels = if let Some(pixels) = cached {
+                Some(pixels)
+            } else {
+                let decoded = decode_thumbnail(&job.kind, &job.path);
+                if let Some(pixels) = &decoded
+                    && let Ok(mut cache) = thumb_cache().lock()
+                {
+                    if cache.len() >= THUMB_CACHE_TILES {
+                        cache.clear();
                     }
-                    decoded
+                    cache.insert(job.media_id.clone(), pixels.clone());
                 }
+                decoded
             };
             let Some(pixels) = pixels else { continue };
             let message_id = job.message_id;
@@ -420,6 +419,7 @@ fn gallery_pages() -> &'static Mutex<GalleryPages> {
 /// grid (or replace the grid when `replace`, on open).
 /// Cached thumbnails paint instantly; the rest decode on the
 /// worker thread and paint in as they land.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn append_page(app: &AppWindow, replace: bool) {
     let (page, shown, total, bn, generation, last_month) = {
         let Ok(mut pages) = gallery_pages().lock() else {
@@ -537,6 +537,7 @@ fn append_page(app: &AppWindow, replace: bool) {
     spawn_thumbnail_worker(app.as_weak(), generation, thumb_jobs);
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn open(app: &AppWindow, state: &Arc<AppState>) {
     let Some(conversation_id) = state
         .current_conversation
@@ -568,7 +569,7 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
     // Every media tile in the chat, uncapped: pagination
     // renders them a page at a time (see `append_page`).
     let mut tiles: Vec<TileMeta> = Vec::new();
-    let mut files: Vec<GalleryFileItem> = Vec::new();
+    let mut file_items: Vec<GalleryFileItem> = Vec::new();
     let mut links: Vec<GalleryLinkItem> = Vec::new();
     for message in &messages {
         for link in extract_links(&message.body) {
@@ -621,7 +622,7 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
                             tr(state, "File", "ফাইল").to_string()
                         }
                     });
-                files.push(GalleryFileItem {
+                file_items.push(GalleryFileItem {
                     message_id: SharedString::from(message.id.clone()),
                     name: SharedString::from(name),
                     detail: SharedString::from(format!(
@@ -656,9 +657,9 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
     }
     app.set_gallery_title(SharedString::from(title));
     app.set_gallery_media_count(i32::try_from(media_total).unwrap_or(i32::MAX));
-    app.set_gallery_files_count(i32::try_from(files.len()).unwrap_or(i32::MAX));
+    app.set_gallery_files_count(i32::try_from(file_items.len()).unwrap_or(i32::MAX));
     app.set_gallery_links_count(i32::try_from(links.len()).unwrap_or(i32::MAX));
-    app.set_gallery_files(ModelRc::new(VecModel::from(files)));
+    app.set_gallery_files(ModelRc::new(VecModel::from(file_items)));
     app.set_gallery_links(ModelRc::new(VecModel::from(links)));
     app.set_gallery_tab(SharedString::from("media"));
     app.set_gallery_visible(true);
@@ -762,7 +763,10 @@ mod tests {
             extract_links("(https://example.com/page)"),
             vec!["https://example.com/page".to_string()]
         );
-        assert!(extract_links("no links here, just www. and https://").is_empty());
-        assert!(extract_links("plain text").is_empty());
+        assert_eq!(
+            extract_links("no links here, just www. and https://").len(),
+            0
+        );
+        assert_eq!(extract_links("plain text").len(), 0);
     }
 }

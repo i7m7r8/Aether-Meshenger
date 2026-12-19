@@ -127,7 +127,7 @@ mod tests {
         // A book written before albums existed is simply
         // absent; an empty object parses as no albums.
         let empty: AlbumBook = serde_json::from_str("{}").expect("empty parses");
-        assert!(empty.is_empty());
+        assert_eq!(empty, AlbumBook::new());
     }
 
     #[test]

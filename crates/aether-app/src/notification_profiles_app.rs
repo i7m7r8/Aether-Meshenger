@@ -188,12 +188,11 @@ pub(crate) fn sweep_expired(state: &AppState) {
 }
 
 fn sync_record_muted(state: &AppState, book: &MuteBook, conversation_id: Uuid, now: u64) {
-    if let Some(mut record) = conversation_record(state, conversation_id) {
-        if book.sync_record(&mut record, now) {
-            if let Err(e) = state.store.put_conversation(&record) {
-                warn!("mute: could not sync conversation muted flag: {e}");
-            }
-        }
+    if let Some(mut record) = conversation_record(state, conversation_id)
+        && book.sync_record(&mut record, now)
+        && let Err(e) = state.store.put_conversation(&record)
+    {
+        warn!("mute: could not sync conversation muted flag: {e}");
     }
 }
 
@@ -220,11 +219,10 @@ pub(crate) fn mute_label(state: &AppState, conversation_id: Uuid) -> String {
     let now = now_millis();
     let book = load_mute_book(state);
     match book.state(&conversation_id.to_string()) {
-        MuteState::Unmuted => String::new(),
         MuteState::Forever => tr(state, "Muted", "মিউট করা").to_string(),
         MuteState::Until(until) if now < until => {
             let remaining = until - now;
-            let (amount, unit_en, unit_bn) = if remaining < 3_600_000 {
+            let (amount, ascii_suffix, bengali_word) = if remaining < 3_600_000 {
                 (remaining.div_ceil(60_000), "m", "মিনিট")
             } else if remaining < 86_400_000 {
                 (remaining.div_ceil(3_600_000), "h", "ঘণ্টা")
@@ -232,12 +230,12 @@ pub(crate) fn mute_label(state: &AppState, conversation_id: Uuid) -> String {
                 (remaining.div_ceil(86_400_000), "d", "দিন")
             };
             if tr(state, "en", "bn") == "bn" {
-                format!("মিউট করা · আরও {amount} {unit_bn}")
+                format!("মিউট করা · আরও {amount} {bengali_word}")
             } else {
-                format!("Muted · {amount}{unit_en} left")
+                format!("Muted · {amount}{ascii_suffix} left")
             }
         }
-        MuteState::Until(_) => String::new(),
+        MuteState::Unmuted | MuteState::Until(_) => String::new(),
     }
 }
 
@@ -282,8 +280,7 @@ pub(crate) fn call_suppressed_for_peer(state: &AppState, peer_id: &str) -> bool 
         .find(|record| {
             record.kind == "direct" && record.members.iter().any(|member| member == peer_id)
         })
-        .map(|record| record.id)
-        .unwrap_or_default();
+        .map_or_default(|record| record.id);
     let _guard = lock_books();
     let book = load_profile_book(state);
     book.call_suppressed(&conversation_id, now_millis(), local_utc_offset_minutes())
@@ -349,7 +346,7 @@ fn mute_chat(state: &AppState, conversation_id: Uuid, code: &str) -> Result<(), 
     // Muting here mutes on every own device.
     crate::chat_organization_app::note_local_change(
         state,
-        Some(crate::chat_organization_app::OrgHint::Mute(
+        Some(&crate::chat_organization_app::OrgHint::Mute(
             conversation_id,
             mute_state,
         )),
@@ -370,7 +367,7 @@ fn unmute_chat(state: &AppState, conversation_id: Uuid) {
     // tombstone, so a stale sibling mute cannot return).
     crate::chat_organization_app::note_local_change(
         state,
-        Some(crate::chat_organization_app::OrgHint::Mute(
+        Some(&crate::chat_organization_app::OrgHint::Mute(
             conversation_id,
             MuteState::Unmuted,
         )),
@@ -380,8 +377,8 @@ fn unmute_chat(state: &AppState, conversation_id: Uuid) {
 /// Schedule summary for one profile row, e.g.
 /// "Mon–Fri · 22:00–07:00" (day names localised).
 fn schedule_text(state: &AppState, days_mask: u8, start: u16, end: u16) -> String {
-    let names_en = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let names_bn = ["সোম", "মঙ্গল", "বুধ", "বৃহঃ", "শুক্র", "শনি", "রবি"];
+    let english_day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let bengali_day_names = ["সোম", "মঙ্গল", "বুধ", "বৃহঃ", "শুক্র", "শনি", "রবি"];
     let bn = tr(state, "en", "bn") == "bn";
     let days = if days_mask == 0x7f {
         tr(state, "Every day", "প্রতিদিন").to_string()
@@ -392,7 +389,13 @@ fn schedule_text(state: &AppState, days_mask: u8, start: u16, end: u16) -> Strin
     } else {
         (0..7)
             .filter(|day| days_mask & (1u8 << day) != 0)
-            .map(|day| if bn { names_bn[day] } else { names_en[day] })
+            .map(|day| {
+                if bn {
+                    bengali_day_names[day]
+                } else {
+                    english_day_names[day]
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -455,12 +458,16 @@ pub(crate) fn refresh_profiles_ui(app: &AppWindow, state: &AppState) {
     app.set_profile_editor_start(SharedString::from(format_hh_mm(profile.start_minute)));
     app.set_profile_editor_end(SharedString::from(format_hh_mm(profile.end_minute)));
     app.set_profile_editor_allow_calls(profile.allow_calls);
-    let names_en = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let names_bn = ["সোম", "মঙ্গল", "বুধ", "বৃহঃ", "শুক্র", "শনি", "রবি"];
+    let english_day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let bengali_day_names = ["সোম", "মঙ্গল", "বুধ", "বৃহঃ", "শুক্র", "শনি", "রবি"];
     let bn = tr(state, "en", "bn") == "bn";
     let days: Vec<ProfileDayItem> = (0..7)
         .map(|day| ProfileDayItem {
-            label: SharedString::from(if bn { names_bn[day] } else { names_en[day] }),
+            label: SharedString::from(if bn {
+                bengali_day_names[day]
+            } else {
+                english_day_names[day]
+            }),
             selected: profile.days_mask & (1u8 << day) != 0,
         })
         .collect();
@@ -791,38 +798,6 @@ fn profile_snapshot(state: &AppState, id: &str) -> Option<NotificationProfile> {
 /// the Settings Save button) and repaints the affected list.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_mute_chat(move |chat_id, code| {
-        let Ok(id) = Uuid::parse_str(chat_id.as_str()) else {
-            show_error(&weak, "unknown chat to mute");
-            return;
-        };
-        match mute_chat(&state_clone, id, code.as_str()) {
-            Ok(()) => {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    refresh_chats(&app, &state_clone);
-                }
-            }
-            Err(e) => show_error(&weak, &e),
-        }
-    });
-
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_unmute_chat(move |chat_id| {
-        let Ok(id) = Uuid::parse_str(chat_id.as_str()) else {
-            show_error(&weak, "unknown chat to unmute");
-            return;
-        };
-        unmute_chat(&state_clone, id);
-        clear_error(&weak);
-        if let Some(app) = weak.upgrade() {
-            refresh_chats(&app, &state_clone);
-        }
-    });
-
     // One helper for the profile mutations below: apply,
     // persist, repaint; errors surface in Settings.
     fn mutate(
@@ -855,6 +830,38 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             Err(e) => show_error(weak, &e),
         }
     }
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_mute_chat(move |chat_id, code| {
+        let Ok(id) = Uuid::parse_str(chat_id.as_str()) else {
+            show_error(&weak, "unknown chat to mute");
+            return;
+        };
+        match mute_chat(&state_clone, id, code.as_str()) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_unmute_chat(move |chat_id| {
+        let Ok(id) = Uuid::parse_str(chat_id.as_str()) else {
+            show_error(&weak, "unknown chat to unmute");
+            return;
+        };
+        unmute_chat(&state_clone, id);
+        clear_error(&weak);
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
+        }
+    });
 
     let weak = app.as_weak();
     let state_clone = state.clone();

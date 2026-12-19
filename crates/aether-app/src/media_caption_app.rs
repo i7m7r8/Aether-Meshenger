@@ -100,7 +100,7 @@ fn pending_slot() -> &'static Mutex<Option<PendingAlbum>> {
 fn stream_copy(source: &Path, dest: &Path) -> anyhow::Result<u64> {
     let mut input = std::fs::File::open(source)?;
     let mut output = std::fs::File::create(dest)?;
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     let mut total = 0_u64;
     loop {
         let read = input.read(&mut buffer)?;
@@ -339,19 +339,16 @@ pub(crate) fn show_caption_preview(app: &AppWindow, state: &AppState) {
         )
     }));
     app.set_media_caption_is_video(item.kind == "video");
-    match item
+    if let Some(image) = item
         .preview_jpeg
         .as_deref()
         .and_then(|bytes| load_image_bytes(bytes, Some("jpg")))
     {
-        Some(image) => {
-            app.set_media_caption_preview(image);
-            app.set_media_caption_has_preview(true);
-        }
-        None => {
-            app.set_media_caption_preview(slint::Image::default());
-            app.set_media_caption_has_preview(false);
-        }
+        app.set_media_caption_preview(image);
+        app.set_media_caption_has_preview(true);
+    } else {
+        app.set_media_caption_preview(slint::Image::default());
+        app.set_media_caption_has_preview(false);
     }
     app.set_media_caption_text(SharedString::from(item.caption.clone()));
     app.set_media_caption_visible(true);
@@ -474,9 +471,9 @@ fn send_plan(album: &PendingAlbum) -> Vec<ItemPlan> {
 pub(crate) fn send_caption_preview(
     weak: &Weak<AppWindow>,
     state: &Arc<AppState>,
-    field_text: String,
+    field_text: &str,
 ) {
-    save_field_caption(&field_text);
+    save_field_caption(field_text);
     let album = pending_slot().lock().ok().and_then(|mut slot| {
         let album = slot.as_mut()?;
         if album.sending || album.items.iter().all(|item| item.sent) {
@@ -608,8 +605,8 @@ pub(crate) fn send_caption_preview(
 /// Add more picks to the staged album, keeping captions,
 /// conversation and reply target. A cancelled picker
 /// keeps the sheet exactly as it was.
-pub(crate) fn add_caption_items(weak: &Weak<AppWindow>, state: &Arc<AppState>, field_text: String) {
-    save_field_caption(&field_text);
+pub(crate) fn add_caption_items(weak: &Weak<AppWindow>, state: &Arc<AppState>, field_text: &str) {
+    save_field_caption(field_text);
     if pending_slot()
         .lock()
         .ok()
@@ -650,9 +647,9 @@ pub(crate) fn add_caption_items(weak: &Weak<AppWindow>, state: &Arc<AppState>, f
 pub(crate) fn replace_caption_preview(
     weak: &Weak<AppWindow>,
     state: &Arc<AppState>,
-    field_text: String,
+    field_text: &str,
 ) {
-    save_field_caption(&field_text);
+    save_field_caption(field_text);
     let Some(selected) = pending_slot().lock().ok().and_then(|slot| {
         slot.as_ref()
             .filter(|album| !album.sending)
@@ -764,7 +761,9 @@ mod tests {
         let source = dir.join("src.bin");
         let dest = dir.join("dst.bin");
         // Larger than one 64 KiB block: the copy must loop.
-        let bytes: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..200_000_u32)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
         std::fs::write(&source, &bytes).expect("write source");
         let copied = stream_copy(&source, &dest).expect("copy");
         assert_eq!(copied, bytes.len() as u64);

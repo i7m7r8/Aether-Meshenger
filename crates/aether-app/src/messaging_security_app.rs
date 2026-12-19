@@ -275,7 +275,7 @@ mod tests {
         for bn in [false, true] {
             let (code, text) = messaging_security_status(bn, MessagingSecurityKind::None);
             assert_eq!(code, "");
-            assert!(text.is_empty());
+            assert_eq!(text.len(), 0);
         }
     }
 

@@ -158,10 +158,12 @@ where
 
 fn wrong_pin_status(app: &AppWindow, state: &AppState, outcome: Option<PinAttempt>) {
     match outcome {
-        Some(PinAttempt::LockedOut { remaining_millis })
-        | Some(PinAttempt::Wrong {
-            lockout_millis: remaining_millis,
-        }) if remaining_millis > 0 => {
+        Some(
+            PinAttempt::LockedOut { remaining_millis }
+            | PinAttempt::Wrong {
+                lockout_millis: remaining_millis,
+            },
+        ) if remaining_millis > 0 => {
             let secs = remaining_millis.div_ceil(1000);
             app.set_reg_lock_status(SharedString::from(if is_bn(state) {
                 format!("ভুল PIN। {secs} সেকেন্ড পর আবার চেষ্টা করুন।")
@@ -185,27 +187,24 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_reg_lock_enabled_changed(move |enabled| {
         let Some(app) = weak.upgrade() else { return };
         if enabled {
-            match load_record(&state_clone) {
-                Some(mut record) => {
-                    record.lock_enabled = true;
-                    save_record(&state_clone, &record);
-                    refresh_ui(&app, &state_clone);
-                    set_status(
-                        &app,
-                        &state_clone,
-                        "Registration lock is on.",
-                        "রেজিস্ট্রেশন লক চালু হয়েছে।",
-                    );
-                }
-                None => {
-                    refresh_ui(&app, &state_clone);
-                    set_status(
-                        &app,
-                        &state_clone,
-                        "Set a PIN first, then turn on registration lock.",
-                        "আগে PIN সেট করুন, তারপর রেজিস্ট্রেশন লক চালু করুন।",
-                    );
-                }
+            if let Some(mut record) = load_record(&state_clone) {
+                record.lock_enabled = true;
+                save_record(&state_clone, &record);
+                refresh_ui(&app, &state_clone);
+                set_status(
+                    &app,
+                    &state_clone,
+                    "Registration lock is on.",
+                    "রেজিস্ট্রেশন লক চালু হয়েছে।",
+                );
+            } else {
+                refresh_ui(&app, &state_clone);
+                set_status(
+                    &app,
+                    &state_clone,
+                    "Set a PIN first, then turn on registration lock.",
+                    "আগে PIN সেট করুন, তারপর রেজিস্ট্রেশন লক চালু করুন।",
+                );
             }
             return;
         }

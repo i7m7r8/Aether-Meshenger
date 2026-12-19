@@ -93,7 +93,7 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
         return pick(
             bn,
             "Online retry — peer must be online now",
-            "অনলাইন retry — পিয়ারকে এখন অনলাইন থাকতে হবে",
+            "পৌঁছানো গেলেই আবার চেষ্টা হবে",
         )
         .to_string();
     }
@@ -255,20 +255,21 @@ fn send_now(state: &AppState, message_id: &str) -> String {
             }
         }
     }
-    match state
-        .node_tx
-        .try_send(NodeRequest::ForceRetryQueued { conversation_id })
-    {
-        Ok(()) => pick(bn, "Sending now…", "এখনই পাঠানো হচ্ছে…").to_string(),
-        Err(_) => {
-            finish_force_retry(conversation_id);
-            pick(
-                bn,
-                "Could not start the retry; it stays queued.",
-                "আবার চেষ্টা শুরু করা যায়নি; বার্তা অপেক্ষমাণই থাকল।",
-            )
-            .to_string()
-        }
+    if matches!(
+        state
+            .node_tx
+            .try_send(NodeRequest::ForceRetryQueued { conversation_id }),
+        Ok(())
+    ) {
+        pick(bn, "Sending now…", "এখনই পাঠানো হচ্ছে…").to_string()
+    } else {
+        finish_force_retry(conversation_id);
+        pick(
+            bn,
+            "Could not start the retry; it stays queued.",
+            "আবার চেষ্টা শুরু করা যায়নি; বার্তা অপেক্ষমাণই থাকল।",
+        )
+        .to_string()
     }
 }
 

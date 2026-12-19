@@ -533,8 +533,21 @@ mod tests {
 
     #[test]
     fn high_keeps_more_than_standard() {
-        let original = jpeg_bytes(3000, 2000);
+        // Source at JPEG q100 so the High (q90) re-encode
+        // is actually smaller: the never-grow rule would
+        // otherwise (correctly) return the original as-is
+        // and there would be no transcode to measure.
+        let mut img = image::RgbImage::new(3000, 2000);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let v = u8::try_from((x * 37 + y * 91) % 256).unwrap_or(0);
+            *pixel = image::Rgb([v, v.wrapping_mul(3), v.wrapping_mul(7)]);
+        }
+        let mut original = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut original, 100)
+            .encode_image(&img)
+            .unwrap();
         let (high, _) = transcode_image(&original, MediaSendQuality::High).unwrap();
+        assert!(high.len() < original.len());
         let decoded = image::load_from_memory(&high).unwrap();
         assert_eq!(decoded.width(), 3000);
     }

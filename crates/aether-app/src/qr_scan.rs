@@ -78,7 +78,7 @@ pub fn rgba_to_grayscale(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>
         return None;
     }
     let mut gray = Vec::with_capacity(pixels);
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0 {
         gray.push(luma(pixel[0], pixel[1], pixel[2]));
     }
     Some(gray)
@@ -111,10 +111,11 @@ pub fn decode_grayscale(gray: &[u8], width: u32, height: u32) -> Option<String> 
     // Half scale, only when the result is still big enough to
     // hold a QR code (the smallest version-1 code is 21 modules).
     let (small, small_width, small_height) = downscale_half(gray, width_usize, height_usize);
-    if small_width >= 21 && small_height >= 21 {
-        if let Some(text) = decode_prepared(&small, small_width, small_height) {
-            return Some(text);
-        }
+    if small_width >= 21
+        && small_height >= 21
+        && let Some(text) = decode_prepared(&small, small_width, small_height)
+    {
+        return Some(text);
     }
     let inverted: Vec<u8> = gray.iter().map(|byte| 255 - byte).collect();
     decode_prepared(&inverted, width_usize, height_usize)
@@ -156,11 +157,15 @@ pub fn decode_qr_png(png_bytes: &[u8]) -> Option<String> {
     let gray = match info.color_type {
         png::ColorType::Grayscale => bytes.to_vec(),
         png::ColorType::Rgb => bytes
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|pixel| luma(pixel[0], pixel[1], pixel[2]))
             .collect(),
         png::ColorType::Rgba => bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| luma(pixel[0], pixel[1], pixel[2]))
             .collect(),
         _ => return None,
@@ -175,10 +180,10 @@ fn decode_prepared(gray: &[u8], width: usize, height: usize) -> Option<String> {
         rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| gray[y * width + x]);
     let grids = prepared.detect_grids();
     for grid in &grids {
-        if let Ok((_meta, text)) = grid.decode() {
-            if !text.is_empty() {
-                return Some(text);
-            }
+        if let Ok((_meta, text)) = grid.decode()
+            && !text.is_empty()
+        {
+            return Some(text);
         }
     }
     None

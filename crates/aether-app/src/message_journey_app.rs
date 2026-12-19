@@ -166,18 +166,18 @@ fn event_detail(input: &JourneyInput, agg: EventAgg) -> String {
         Some(first) => {
             let mut detail = time_label(first, input.now_millis, bn);
             if agg.count > 1 {
-                detail.push_str(&if bn {
-                    format!(" · প্রথম · {} জন", agg.count)
+                if bn {
+                    let _ = write!(detail, " · প্রথম · {} জন", agg.count);
                 } else {
-                    format!(" · first of {}", agg.count)
-                });
+                    let _ = write!(detail, " · first of {}", agg.count);
+                }
             }
             let took = took_label(first.saturating_sub(input.sent_millis), bn);
-            detail.push_str(&if bn {
-                format!(" · লেগেছে ~{took}")
+            if bn {
+                let _ = write!(detail, " · লেগেছে ~{took}");
             } else {
-                format!(" · took ~{took}")
-            });
+                let _ = write!(detail, " · took ~{took}");
+            }
             detail
         }
         None => pick(
@@ -212,6 +212,7 @@ fn receipt_step(
 
 /// Label + dot state for one recorded hop. Carrier/relay
 /// success is never worded as delivery.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn hop_label(hop: &HopView, bn: bool) -> (String, &'static str) {
     // Media and group-member hops name what actually moved:
     // "the attachment transfer failed" and "this member's
@@ -380,16 +381,16 @@ fn push_hop_steps(input: &JourneyInput, steps: &mut Vec<JourneyStep>) {
         let (label, state) = hop_label(hop, bn);
         let mut detail = time_label(hop.at_millis, input.now_millis, bn);
         if let Some(latency) = hop.latency_millis {
-            detail.push_str(&if latency < 1_000 {
-                format!(" · {latency} ms")
+            if latency < 1_000 {
+                let _ = write!(detail, " · {latency} ms");
             } else {
                 let took = took_label(latency, bn);
                 if bn {
-                    format!(" · লেগেছে ~{took}")
+                    let _ = write!(detail, " · লেগেছে ~{took}");
                 } else {
-                    format!(" · took ~{took}")
+                    let _ = write!(detail, " · took ~{took}");
                 }
-            });
+            }
         }
         if !hop.peer_name.is_empty() {
             let _ = write!(detail, " · {}", hop.peer_name);
@@ -401,6 +402,7 @@ fn push_hop_steps(input: &JourneyInput, steps: &mut Vec<JourneyStep>) {
 /// Build the timeline. Pure: every fact comes from `input`,
 /// nothing is guessed.
 #[must_use]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn build_steps(input: &JourneyInput) -> Vec<JourneyStep> {
     let bn = input.bn;
     let mut steps = Vec::new();
@@ -484,18 +486,7 @@ pub(crate) fn build_steps(input: &JourneyInput) -> Vec<JourneyStep> {
         ("No delivery receipt yet", "এখনো ডেলিভারি রসিদ আসেনি"),
         awaiting_delivery,
     ));
-    if !input.receipts_visible {
-        steps.push(step(
-            pick(bn, "Read times hidden", "পড়ার সময় লুকানো").to_string(),
-            pick(
-                bn,
-                "Read receipts are off, so neither side sees read times",
-                "রিড রসিদ বন্ধ, তাই কোনো পক্ষই পড়ার সময় দেখে না",
-            )
-            .to_string(),
-            "hidden",
-        ));
-    } else {
+    if input.receipts_visible {
         steps.push(receipt_step(
             input,
             ("Read", "পড়া হয়েছে"),
@@ -527,6 +518,17 @@ pub(crate) fn build_steps(input: &JourneyInput) -> Vec<JourneyStep> {
                 false,
             ));
         }
+    } else {
+        steps.push(step(
+            pick(bn, "Read times hidden", "পড়ার সময় লুকানো").to_string(),
+            pick(
+                bn,
+                "Read receipts are off, so neither side sees read times",
+                "রিড রসিদ বন্ধ, তাই কোনো পক্ষই পড়ার সময় দেখে না",
+            )
+            .to_string(),
+            "hidden",
+        ));
     }
     push_edited_expiry(input, &mut steps);
     steps
@@ -635,8 +637,7 @@ fn show(app: &AppWindow, state: &AppState, message_id: &str) {
                     peer_name: hop
                         .peer_id
                         .as_deref()
-                        .map(|peer_id| display_name_for(state, peer_id))
-                        .unwrap_or_default(),
+                        .map_or_default(|peer_id| display_name_for(state, peer_id)),
                     at_millis: hop.at_millis,
                     latency_millis: hop.latency_millis,
                 })

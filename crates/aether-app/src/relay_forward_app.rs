@@ -52,6 +52,9 @@ pub const RELAY_ENCOUNTER_KIND: &str = "aether-relay-encounter-v1";
 const APP_STATE_RELAY_HELPERS: &str = "mailbox_helpers";
 /// Legacy offline-custody app-state keys, purged on load.
 const LEGACY_CUSTODY_KEYS: [&str; 2] = ["custody_store", "pending_deposits"];
+/// First-Bound route outcome: (remote peer, session created
+/// millis, message id) when this bind was ours to learn from.
+type BoundOutcome = Option<(String, u64, Option<String>)>;
 const ENCOUNTER_THROTTLE_MILLIS: u64 = 60_000;
 const TICK_INTERVAL_MILLIS: u64 = 30_000;
 const CAPABILITY_TTL_SECS: u64 = 3_600;
@@ -177,11 +180,10 @@ pub fn consent(state: &AppState) -> RelayForwardConsent {
     state
         .extra_settings
         .lock()
-        .map(|guard| RelayForwardConsent {
+        .map_or_default(|guard| RelayForwardConsent {
             volunteer: guard.peer_relay_volunteer,
             use_help: guard.use_peer_help,
         })
-        .unwrap_or_default()
 }
 
 /// Effective volunteering: user consent AND the battery
@@ -190,7 +192,7 @@ pub fn consent(state: &AppState) -> RelayForwardConsent {
 /// unpublished, sessions closed) and resumes automatically
 /// when conditions recover; the user's switch is never
 /// silently flipped.
-fn volunteer_active(state: &AppState, consent: &RelayForwardConsent) -> bool {
+fn volunteer_active(state: &AppState, consent: RelayForwardConsent) -> bool {
     consent.volunteer
         && state
             .node_schedule
@@ -204,7 +206,7 @@ fn volunteer_active(state: &AppState, consent: &RelayForwardConsent) -> bool {
 /// through us (the target must still accept every invite).
 pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
     let consent = consent(state);
-    let volunteer_active = volunteer_active(state, &consent);
+    let volunteer_active = volunteer_active(state, consent);
     let relay_consent = if volunteer_active {
         let contacts: std::collections::HashSet<iroh::EndpointId> = state
             .store
@@ -292,14 +294,14 @@ pub fn on_encounter(state: &AppState, peer_id: &str) {
     let Some(addr) = state.peer_addr(peer_id) else {
         return;
     };
-    let frame = RelayEncounterFrame::new(volunteer_active(state, &consent));
+    let frame = RelayEncounterFrame::new(volunteer_active(state, consent));
     send_raw(state, addr, frame.to_bytes());
 }
 
 /// Handle one live relay-encounter frame. Records relay
 /// volunteering for the online relay map and learns a dial
 /// candidate. It never accepts, claims, or delivers mail.
-pub async fn handle_relay_encounter_frame(
+pub fn handle_relay_encounter_frame(
     state: &std::sync::Arc<AppState>,
     peer_id: &str,
     frame: RelayEncounterFrame,
@@ -433,6 +435,7 @@ fn relay_payloads(state: &AppState, message: &Message, peer_id: &str) -> Option<
 /// Returns `true` when a bind was started. The message stays
 /// in online retry until the recipient's delivered receipt — starting a
 /// bind is not delivery.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
     let consent = consent(state);
     if !consent.use_help {
@@ -767,7 +770,7 @@ async fn handle_client_control(
             if granted_bytes_per_sec == 0 || granted_session_bytes == 0 || ttl_secs == 0 {
                 return false;
             }
-            let (queued, bound_outcome): (Vec<Vec<u8>>, Option<(String, u64, Option<String>)>) = {
+            let (queued, bound_outcome): (Vec<Vec<u8>>, BoundOutcome) = {
                 let Ok(mut guard) = state.relay_forward.lock() else {
                     return false;
                 };
@@ -777,10 +780,10 @@ async fn handle_client_control(
                 // session id must not mark the route live, flush
                 // queued payloads to themselves, or consume the
                 // client's pending-session expectation.
-                if !guard
+                if guard
                     .sessions
                     .get(&hex_encode(&session_id.0))
-                    .is_some_and(|session| session.relay == relay)
+                    .is_none_or(|session| session.relay != relay)
                 {
                     return false;
                 }
@@ -898,10 +901,11 @@ async fn handle_client_control(
 /// the push segment), refresh presence with known candidates,
 /// drop stale live sessions and re-run
 /// encounters with currently reachable LAN peers.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     let now = now_millis();
     let consent = consent(state);
-    let volunteer_active = volunteer_active(state, &consent);
+    let volunteer_active = volunteer_active(state, consent);
     let (publish_due, candidates, timed_out_binds) = {
         let Ok(mut guard) = state.relay_forward.lock() else {
             return;
@@ -1006,8 +1010,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
         let lan_peers: Vec<String> = state
             .lan_peers
             .lock()
-            .map(|guard| guard.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|guard| guard.keys().cloned().collect());
         for lan_peer in lan_peers {
             on_encounter(state, &lan_peer);
         }
@@ -1019,22 +1022,18 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
 #[must_use]
 pub fn relay_snapshot(state: &AppState) -> (RelayMapFacts, HelperBook) {
     let consent = consent(state);
-    state
-        .relay_forward
-        .lock()
-        .map(|guard| {
-            let (candidates, bound) = guard.status_counts();
-            (
-                RelayMapFacts {
-                    candidates,
-                    bound_sessions: bound,
-                    consent_volunteer: consent.volunteer,
-                    consent_use_help: consent.use_help,
-                },
-                guard.helpers.clone(),
-            )
-        })
-        .unwrap_or_default()
+    state.relay_forward.lock().map_or_default(|guard| {
+        let (candidates, bound) = guard.status_counts();
+        (
+            RelayMapFacts {
+                candidates,
+                bound_sessions: bound,
+                consent_volunteer: consent.volunteer,
+                consent_use_help: consent.use_help,
+            },
+            guard.helpers.clone(),
+        )
+    })
 }
 
 /// Settings status line (EN/BN): online relay only.
@@ -1043,8 +1042,7 @@ pub fn status_text(state: &AppState) -> (String, String) {
     let (candidates, bound) = state
         .relay_forward
         .lock()
-        .map(|guard| guard.status_counts())
-        .unwrap_or_default();
+        .map_or_default(|guard| guard.status_counts());
     (
         format!(
             "Online P2P only · {candidates} relay volunteer(s) known · {bound} live relay session(s) bound · no offline mailbox"

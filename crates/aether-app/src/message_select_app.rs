@@ -401,6 +401,6 @@ mod tests {
         };
         selection.clear();
         assert!(selection.conversation.is_none());
-        assert!(selection.ids.is_empty());
+        assert_eq!(selection.ids.len(), 0);
     }
 }

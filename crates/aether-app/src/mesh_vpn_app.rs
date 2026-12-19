@@ -22,9 +22,14 @@
 //! default or derived-from-public-data key: a peer without a
 //! supplied secret simply has no route.
 //!
-//! The fd is duplicated on start; stopping closes our copy,
-//! which unblocks the read thread. The service keeps owning
-//! its `ParcelFileDescriptor`.
+//! The fd is duplicated on start; the service keeps owning
+//! its `ParcelFileDescriptor`. The read thread `poll(2)`s
+//! with a bounded timeout and re-checks the stop flag, so
+//! stopping always joins promptly: closing a duplicated fd
+//! does NOT interrupt a blocking `read(2)` already in flight
+//! on another duplicate of the same TUN/socket, so a plain
+//! blocking read would hang `stop`/`Drop` forever whenever
+//! no packet arrives.
 
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -45,7 +50,14 @@ pub const VPN_FRAME_KIND: &str = "mesh-vpn";
 /// Encode one datagram as an envelope payload.
 #[must_use]
 pub fn encode_vpn_frame(datagram: &[u8]) -> Vec<u8> {
-    let hex: String = datagram.iter().map(|b| format!("{b:02x}")).collect();
+    use std::fmt::Write as _;
+    let hex = datagram.iter().fold(
+        String::with_capacity(datagram.len() * 2),
+        |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        },
+    );
     serde_json::json!({ "kind": VPN_FRAME_KIND, "datagram": hex })
         .to_string()
         .into_bytes()
@@ -65,7 +77,7 @@ pub fn decode_vpn_frame(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let raw = hex.as_bytes();
-    for pair in raw.chunks_exact(2) {
+    for pair in raw.as_chunks::<2>().0 {
         let hi = char::from(pair[0]).to_digit(16)?;
         let lo = char::from(pair[1]).to_digit(16)?;
         out.push(u8::try_from(hi * 16 + lo).ok()?);
@@ -94,7 +106,8 @@ struct Inner {
 }
 
 /// Running TUN loop. Dropping or [`MeshVpnLoop::stop`]
-/// closes our fd copy and joins the read thread.
+/// signals the read thread, closes our write-side fd copy,
+/// and joins the read thread (bounded by its poll timeout).
 pub struct MeshVpnLoop {
     inner: Arc<Mutex<Inner>>,
     stop: Arc<AtomicBool>,
@@ -236,8 +249,9 @@ impl MeshVpnLoop {
         )
     }
 
-    /// Stop the loop: close our TUN fd copy (unblocks the
-    /// read thread) and join it.
+    /// Stop the loop: signal the read thread (it wakes at
+    /// least every poll timeout), close our write-side TUN
+    /// fd copy, and join it.
     pub fn stop(mut self) {
         self.shutdown();
     }
@@ -259,19 +273,16 @@ impl MeshVpnLoop {
         let Some(file) = guard.as_mut() else {
             return false;
         };
-        match file.write_all(packet) {
-            Ok(()) => {
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.stats.tun_written = inner.stats.tun_written.saturating_add(1);
-                }
-                true
+        if matches!(file.write_all(packet), Ok(())) {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.stats.tun_written = inner.stats.tun_written.saturating_add(1);
             }
-            Err(_) => {
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.stats.io_errors = inner.stats.io_errors.saturating_add(1);
-                }
-                false
+            true
+        } else {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.stats.io_errors = inner.stats.io_errors.saturating_add(1);
             }
+            false
         }
     }
 }
@@ -290,10 +301,50 @@ fn read_loop(
     tun_write: &Arc<Mutex<Option<std::fs::File>>>,
     outbound: &std::sync::mpsc::Sender<VpnOutboundDatagram>,
 ) {
+    use std::os::unix::io::AsRawFd;
     let mut buf = vec![0u8; VPN_MTU + 64];
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
+        }
+        // Bounded poll instead of a bare blocking read:
+        // shutdown closes only the write-side duplicate, and
+        // close(2) never interrupts a read(2) blocked on
+        // another duplicate of the same TUN/socket — that
+        // hung stop()/Drop (and CI) forever on an idle link.
+        // The timeout re-checks `stop`, bounding join latency
+        // to ~200 ms; this thread is the sole reader, so a
+        // readable fd still has its packet when we read.
+        let mut pfd = libc::pollfd {
+            fd: tun.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a live local pollfd for the TUN
+        // fd owned by `tun`; poll writes only `revents`.
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, 200) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if let Ok(mut guard) = inner.lock() {
+                guard.stats.io_errors = guard.stats.io_errors.saturating_add(1);
+            }
+            return;
+        }
+        if pfd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+            // POLLERR/POLLNVAL (or nothing readable): never
+            // fall through to a read that could block.
+            if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                if let Ok(mut guard) = inner.lock() {
+                    guard.stats.io_errors = guard.stats.io_errors.saturating_add(1);
+                }
+                return;
+            }
+            continue;
         }
         match tun.read(&mut buf) {
             Ok(0) => return,
@@ -313,10 +364,10 @@ fn read_loop(
                         }
                     }
                     Ok(VpnOutbound::Local) => {
-                        if let Ok(mut guard) = tun_write.lock() {
-                            if let Some(file) = guard.as_mut() {
-                                let _ = file.write_all(packet);
-                            }
+                        if let Ok(mut guard) = tun_write.lock()
+                            && let Some(file) = guard.as_mut()
+                        {
+                            let _ = file.write_all(packet);
                         }
                     }
                     Err(_drop) => {
@@ -324,7 +375,10 @@ fn read_loop(
                     }
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::Interrupted && !stop.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }

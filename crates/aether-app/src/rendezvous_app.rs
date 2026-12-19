@@ -218,16 +218,16 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
     } else {
         ("", "")
     };
-    let publish = if !status.dht_enabled {
+    let publish = if status.dht_enabled {
+        (
+            "Online rendezvous only: no prekey advertisement is stored on the DHT; contacts fetch your bundle directly.".to_string(),
+            "শুধু অনলাইন রাঁদেভু: DHT-তে কোনো প্রিকি বিজ্ঞাপন জমা থাকে না; যোগাযোগরা সরাসরি আপনার বান্ডল নেয়।".to_string(),
+        )
+    } else {
         (
             "DHT discovery is off; contacts fetch your bundle directly while you are online."
                 .to_string(),
             "DHT আবিষ্কার বন্ধ; আপনি অনলাইনে থাকলে যোগাযোগরা সরাসরি আপনার বান্ডল নেয়।".to_string(),
-        )
-    } else {
-        (
-            "Online rendezvous only: no prekey advertisement is stored on the DHT; contacts fetch your bundle directly.".to_string(),
-            "শুধু অনলাইন রাঁদেভু: DHT-তে কোনো প্রিকি বিজ্ঞাপন জমা থাকে না; যোগাযোগরা সরাসরি আপনার বান্ডল নেয়।".to_string(),
         )
     };
     (
@@ -280,17 +280,14 @@ pub fn load_or_create_prekey_store(
         .and_then(|hex| hex_decode(&zeroize::Zeroizing::new(hex)).ok())
         .and_then(|bytes| PrekeyStore::from_bytes(&zeroize::Zeroizing::new(bytes)).ok())
         .filter(|prekeys| prekeys.owner_fingerprint() == identity.fingerprint());
-    match loaded {
-        Some(mut prekeys) => {
-            prekeys.maintain(now);
-            persist_prekey_snapshot(store, &prekeys.to_bytes());
-            prekeys
-        }
-        None => {
-            let prekeys = PrekeyStore::new(identity, now);
-            persist_prekey_snapshot(store, &prekeys.to_bytes());
-            prekeys
-        }
+    if let Some(mut prekeys) = loaded {
+        prekeys.maintain(now);
+        persist_prekey_snapshot(store, &prekeys.to_bytes());
+        prekeys
+    } else {
+        let prekeys = PrekeyStore::new(identity, now);
+        persist_prekey_snapshot(store, &prekeys.to_bytes());
+        prekeys
     }
 }
 
@@ -422,16 +419,12 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
 /// Current `(username, privacy)` from settings. Unknown stored
 /// privacy parses as contacts-only, never silently public.
 fn username_setting(state: &AppState) -> (String, UsernamePrivacy) {
-    state
-        .extra_settings
-        .lock()
-        .map(|extra| {
-            (
-                extra.username.clone(),
-                UsernamePrivacy::from_stored(&extra.username_privacy),
-            )
-        })
-        .unwrap_or_default()
+    state.extra_settings.lock().map_or_default(|extra| {
+        (
+            extra.username.clone(),
+            UsernamePrivacy::from_stored(&extra.username_privacy),
+        )
+    })
 }
 
 /// Everyone-mode username lifecycle, run on the announce
@@ -458,23 +451,22 @@ async fn username_lifecycle(
         .and_then(|guard| guard.published_username.clone());
     let secret = endpoint_secret(&state.store_key);
     // Withdraw the old name first when it no longer matches.
-    if let Some(old) = &previous {
-        if desired.as_deref() != Some(old.as_str()) {
-            if let Ok(old_username) = Username::parse(old) {
-                let tombstone =
-                    UsernameClaim::tombstone(old_username, state.fingerprint.clone(), &secret, now);
-                match publish_username_claim(dht, &tombstone, &secret, port).await {
-                    Ok(receipt) if receipt.stored_at > 0 => {
-                        if let Ok(mut guard) = state.rendezvous.lock() {
-                            guard.published_username = None;
-                        }
-                    }
-                    Ok(_) => {
-                        return format!("username {old} withdrawal stored nowhere; will retry");
-                    }
-                    Err(e) => return format!("username {old} withdrawal failed: {e}"),
+    if let Some(old) = &previous
+        && desired.as_deref() != Some(old.as_str())
+        && let Ok(old_username) = Username::parse(old)
+    {
+        let tombstone =
+            UsernameClaim::tombstone(old_username, state.fingerprint.clone(), &secret, now);
+        match publish_username_claim(dht, &tombstone, &secret, port).await {
+            Ok(receipt) if receipt.stored_at > 0 => {
+                if let Ok(mut guard) = state.rendezvous.lock() {
+                    guard.published_username = None;
                 }
             }
+            Ok(_) => {
+                return format!("username {old} withdrawal stored nowhere; will retry");
+            }
+            Err(e) => return format!("username {old} withdrawal failed: {e}"),
         }
     }
     let Some(desired_name) = desired else {

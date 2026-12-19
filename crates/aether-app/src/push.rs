@@ -234,10 +234,10 @@ pub fn platform_ringtone() -> Arc<dyn RingtonePlayer> {
 /// Pure, so the choice is unit-tested here.
 #[must_use]
 pub fn choose_distributor(stored: Option<&str>, discovered: &[String]) -> Option<String> {
-    if let Some(stored) = stored {
-        if discovered.iter().any(|package| package == stored) {
-            return Some(stored.to_string());
-        }
+    if let Some(stored) = stored
+        && discovered.iter().any(|package| package == stored)
+    {
+        return Some(stored.to_string());
     }
     discovered.first().cloned()
 }
@@ -435,10 +435,9 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
             if let (Some(distributor), Some(token)) = (
                 state_clone.push.registration_distributor(),
                 state_clone.push.registration_token(),
-            ) {
-                if state_clone.push.is_registered() {
-                    let _ = unregister_from_distributor(&distributor, &token);
-                }
+            ) && state_clone.push.is_registered()
+            {
+                let _ = unregister_from_distributor(&distributor, &token);
             }
         }
         if let Err(e) = state_clone.push.clear_unifiedpush_registration() {
@@ -860,10 +859,10 @@ fn ringing_call(state: &AppState) -> Option<(String, String, bool)> {
 /// to find and open the app to answer.
 pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
     let Some((peer_id, group_id, video)) = ringing_call(state) else {
-        if let Ok(mut posted) = INCOMING_CALL_POSTED.lock() {
-            if posted.take().is_some() {
-                state.push.cancel_incoming_call();
-            }
+        if let Ok(mut posted) = INCOMING_CALL_POSTED.lock()
+            && posted.take().is_some()
+        {
+            state.push.cancel_incoming_call();
         }
         return;
     };
@@ -1840,14 +1839,14 @@ pub fn register_push_natives() {
 
 /// Forward a distributor event to the forwarder thread. Events
 /// that arrive before `start_push` (or after a poisoned lock)
-/// are dropped: the distributor re-sends NEW_ENDPOINT on the
+/// are dropped: the distributor re-sends `NEW_ENDPOINT` on the
 /// next registration, and messages are re-fetched over P2P.
 #[cfg(target_os = "android")]
 fn forward_push_event(event: PushEvent) {
-    if let Ok(guard) = PUSH_EVENT_TX.lock() {
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(event);
-        }
+    if let Ok(guard) = PUSH_EVENT_TX.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(event);
     }
 }
 
@@ -2014,10 +2013,10 @@ extern "system" fn push_temp_unavailable_native(
 /// `start_push` replays.
 #[cfg(target_os = "android")]
 fn forward_notification_action(action: NotificationAction) {
-    if let Ok(guard) = NOTIFICATION_ACTION_TX.lock() {
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(action);
-        }
+    if let Ok(guard) = NOTIFICATION_ACTION_TX.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(action);
     }
 }
 

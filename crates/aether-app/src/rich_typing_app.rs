@@ -208,7 +208,7 @@ mod tests {
         // Clock going backwards never fires early.
         assert!(!refresh_due(10_000, 9_000));
         // Refresh + throttle must both fit in the 6 s TTL.
-        assert!(ACTION_REFRESH_MILLIS < 6_000);
+        const { assert!(ACTION_REFRESH_MILLIS < 6_000) };
         assert!(ACTION_THROTTLE < Duration::from_secs(6));
     }
 

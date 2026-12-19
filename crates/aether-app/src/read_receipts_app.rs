@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(ids, ["3", "5"]);
         // Zero unread receipts nothing (no retroactive send
         // when the toggle comes back on).
-        assert!(receipts_for_unread(&records, "me", 0).is_empty());
+        assert_eq!(receipts_for_unread(&records, "me", 0).len(), 0);
         // A huge backlog is receipted in full, oldest first.
         let many: Vec<MessageRecord> = (0..5000)
             .map(|i| record(&i.to_string(), "alice", "text"))
