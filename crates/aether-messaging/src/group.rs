@@ -15,12 +15,13 @@
 //! membership change rekeys the whole group. That bounds the
 //! practical size:
 //!
-//! * [`PRACTICAL_MEMBER_CAP`] is 200 members. Key distribution to
-//!   200 members was measured in the test suite
+//! * There is no fixed member limit (Jami-style). Key
+//!   distribution to 200 members was measured in the test suite
 //!   (`two_hundred_member_group_key_distribution`) and completes
-//!   well inside a 30-second budget on this machine; the crypto
-//!   itself is the cheap part — the real cost at this size is one
-//!   P2P send per member, each needing a live 1:1 session.
+//!   well inside a 30-second budget on this machine; larger
+//!   groups simply take proportionally longer and use more
+//!   bandwidth — capacity adapts to members' devices and
+//!   networks, nobody is turned away by an artificial cap.
 //! * Thousands of members (Telegram-scale) will be slow: a single
 //!   membership change rotates the key and redistributes it to
 //!   everyone, and every message is fanned out member by member.
@@ -53,32 +54,21 @@ use crate::{MessagingError, Result, now_millis};
 /// 200-member group in twenty batches.
 pub const KEY_DISTRIBUTION_BATCH_SIZE: usize = 10;
 
-/// Practical member cap for a group or channel, verified by the
-/// 200-member distribution test in this module. Above this, key
-/// rotations and message fan-out (one P2P send per member, no
-/// server) get slow enough to hurt; the cap is enforced by
-/// [`validate_member_count`], which the app should call before
-/// creating a group or adding a member.
-pub const PRACTICAL_MEMBER_CAP: usize = 200;
 
 /// Default member-list page size for the UI: one screen of members
 /// at a time.
 pub const MEMBER_PAGE_SIZE: usize = 50;
 
-/// Reject a member count above [`PRACTICAL_MEMBER_CAP`], with a
-/// message that says why instead of silently accepting a group
-/// that cannot be served well.
+/// Groups and channels have no fixed member limit
+/// (Jami-style): fan-out cost grows linearly with members and
+/// adapts to devices/networks instead of rejecting people.
+/// Kept as a call-site hook so the app has one place to surface
+/// a size warning if it ever wants one; it never rejects.
 ///
 /// # Errors
 ///
-/// Returns an error when `count` exceeds the practical cap.
-pub fn validate_member_count(count: usize) -> Result<()> {
-    if count > PRACTICAL_MEMBER_CAP {
-        return Err(MessagingError::Invalid(format!(
-            "groups are limited to {PRACTICAL_MEMBER_CAP} members: with no server fan-out, \
-             every message and key rotation is sent once per member over P2P"
-        )));
-    }
+/// Never errors today.
+pub fn validate_member_count(_count: usize) -> Result<()> {
     Ok(())
 }
 

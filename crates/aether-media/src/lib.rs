@@ -79,6 +79,7 @@ pub mod gifs;
 pub mod group_call;
 pub mod group_mix;
 pub mod mesh_budget;
+pub mod metadata_strip;
 pub mod pipeline;
 pub mod player;
 pub mod rotation;
@@ -159,6 +160,7 @@ pub use mesh_budget::{
     MeshBudgetController, MeshBudgetMode, UNKNOWN_UPLINK_BPS, WEAK_LEG_LOSS_PERMILLE,
     WEAK_LEG_RTT_MS, allocate_mesh_budget,
 };
+pub use metadata_strip::{StripOutcome, strip_media_metadata};
 pub use pipeline::{
     AppliedAdaptation, MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory,
     should_drop_frame,

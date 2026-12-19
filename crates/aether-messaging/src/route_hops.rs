@@ -15,12 +15,21 @@
 //! - A hop is recorded only where the attempt really ended
 //!   (direct flush result, relay `Bound`/reject/timeout,
 //!   custody deposit created / carrier receipt verified /
-//!   deposit expired, a media chunk transfer finishing, or
+//!   deposit expired, a media chunk transfer finishing,
 //!   one group member's fan-out copy being sent / queued /
-//!   failing). Nothing is inferred after the fact. Media
-//!   and group hops carry a [`HopScope`] so the journey can
-//!   tell "the file transfer failed" from "one member's
-//!   copy is still queued" instead of one vague direct hop.
+//!   failing, or an edit / delete / reaction frame's
+//!   fan-out copy reaching — or failing to reach — one
+//!   peer). Nothing is inferred after the fact. Media,
+//!   group and edit/delete/reaction hops carry a
+//!   [`HopScope`] so the journey can tell "the file
+//!   transfer failed" from "one member's copy is still
+//!   queued" from "the delete frame never reached Bob"
+//!   instead of one vague direct hop. Edit and delete
+//!   frames are best-effort with no retry queue, so their
+//!   undeliverable copies record `Failed`, never a
+//!   `Queued` that would imply a later flush; reactions
+//!   do have a pending-delivery queue, so theirs record
+//!   the real queued / sent / failed / expired lifecycle.
 //! - `CarrierAccepted` is custody acceptance, never delivery;
 //!   `RelayBound` is a bound relay session, never delivery.
 //!   Delivery still needs the recipient's own receipt.
@@ -34,7 +43,11 @@
 //!   [`MAX_TRACKED_MESSAGES`] messages, and records older
 //!   than [`HOP_RETENTION_MILLIS`] are pruned on write.
 //!   [`RouteHopBook::forget`] drops a message's record when
-//!   the message itself is deleted.
+//!   the message itself is gone from this device
+//!   (disappearing expiry, delete-for-me). A
+//!   delete-for-everyone tombstone keeps its record: the
+//!   body is wiped, and the delete fan-out hops are the
+//!   only evidence of who received the delete.
 
 use std::collections::BTreeMap;
 
@@ -96,6 +109,18 @@ pub enum HopScope {
     /// One group/channel member's fan-out copy; the hop's
     /// peer is that member.
     GroupMember,
+    /// An edit frame's fan-out copy; the hop's peer is the
+    /// 1:1 peer, group member or linked device it was
+    /// aimed at.
+    Edit,
+    /// A delete-for-everyone frame's fan-out copy; the
+    /// hop's peer is who it was aimed at. Kept on the
+    /// tombstone's record so the journey can still answer
+    /// "who actually got the delete?".
+    Delete,
+    /// A reaction frame's delivery attempt; the hop's peer
+    /// is who the reaction was aimed at.
+    Reaction,
 }
 
 impl HopScope {
@@ -331,6 +356,34 @@ mod tests {
         assert_eq!(record.hops.len(), 3);
         assert_eq!(record.hops[1].scope, HopScope::Media);
         assert_eq!(record.hops[2].scope, HopScope::GroupMember);
+    }
+
+    #[test]
+    fn edit_delete_reaction_scopes_are_distinct_attempts() {
+        let mut book = RouteHopBook::new();
+        // Same route/outcome/peer inside the dedupe window:
+        // an edit, a delete and a reaction to the same peer
+        // are three different fan-outs, never one collapsed
+        // hop.
+        for (scope, at) in [
+            (HopScope::Edit, 1_000),
+            (HopScope::Delete, 1_100),
+            (HopScope::Reaction, 1_200),
+        ] {
+            let mut scoped = hop(RouteKind::Direct, HopOutcome::Sent, at);
+            scoped.scope = scope;
+            assert!(book.record("m1", scoped));
+        }
+        let record = book.get("m1").expect("recorded");
+        assert_eq!(record.hops.len(), 3);
+        // Scope names are stable on disk; a rename would
+        // silently orphan every stored record.
+        let json = serde_json::to_string(&book).expect("serialise");
+        assert!(json.contains("\"scope\":\"edit\""));
+        assert!(json.contains("\"scope\":\"delete\""));
+        assert!(json.contains("\"scope\":\"reaction\""));
+        let back: RouteHopBook = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back.get("m1"), book.get("m1"));
     }
 
     #[test]
