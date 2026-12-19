@@ -1098,14 +1098,17 @@ mod tests {
     #[test]
     fn endpoint_data_for_carries_direct_addresses() {
         let id: EndpointId = SecretKey::generate().public();
-        let addr = EndpointAddr::new(id).with_ip_addr("127.0.0.1:54321".parse().unwrap());
+        let addr = EndpointAddr::new(id).with_ip_addr("103.234.202.15:42420".parse().unwrap());
         let data = endpoint_data_for(&addr);
         let addrs: Vec<_> = data.addrs().collect();
         assert_eq!(addrs.len(), 1);
         assert_eq!(
             addrs[0],
-            &TransportAddr::Ip("127.0.0.1:54321".parse().unwrap())
+            &TransportAddr::Ip("103.234.202.15:42420".parse().unwrap())
         );
+        // Loopback is never published (foreign-IP bug class).
+        let lo = EndpointAddr::new(id).with_ip_addr("127.0.0.1:54321".parse().unwrap());
+        assert_eq!(endpoint_data_for(&lo).addrs().count(), 0);
         // No direct addresses yet: empty data, never an invented one.
         assert_eq!(endpoint_data_for(&EndpointAddr::new(id)).addrs().count(), 0);
     }
@@ -1207,7 +1210,7 @@ mod tests {
                 return;
             }
         };
-        let published_socket: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let published_socket: std::net::SocketAddr = "103.234.202.15:42420".parse().unwrap();
         let data = EndpointData::from_iter([TransportAddr::Ip(published_socket)]);
         publisher.publish(&data);
         let peer_id = EndpointId::from(publisher_secret.public());
