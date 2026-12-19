@@ -43,6 +43,7 @@ export global S {
 
     // Messages
     out property <string> message-hint: bn ? "বার্তা লিখুন…" : "Message…";
+    out property <string> load-older: bn ? "আগের বার্তা দেখুন" : "Load older messages";
     out property <string> send: bn ? "পাঠান" : "Send";
     out property <string> reply: bn ? "উত্তর" : "Reply";
     out property <string> react: bn ? "রিঅ্যাকশন" : "React";
@@ -92,6 +93,7 @@ export global S {
     out property <string> stop-share: bn ? "শেয়ার বন্ধ" : "Stop share";
     out property <string> speaker: bn ? "স্পিকার" : "Speaker";
     out property <string> earpiece: bn ? "ইয়ারপিস" : "Earpiece";
+    out property <string> volume: bn ? "ভলিউম" : "Volume";
     out property <string> participant-volume: bn ? "অংশগ্রহণকারীর ভলিউম" : "Participant volume";
     out property <string> volume-boost-note: bn ? "০% = নীরব · ১০০% = স্বাভাবিক · ২০০% পর্যন্ত বাড়ানো যায়" : "0% mute · 100% normal · boost up to 200%";
     out property <string> waiting-video: bn ? "পিয়ারের ভিডিওর অপেক্ষায়…" : "Waiting for peer video…";
@@ -151,6 +153,31 @@ export global S {
     out property <string> settings-identity: bn ? "সেটিংস ও পরিচয়" : "Settings & identity";
     out property <string> brand-note: bn ? "Signal নীল ও নিরপেক্ষ ধূসর — নির্দিষ্ট রঙ" : "Signal blue + neutral grey — the fixed palette";
     out property <string> close: bn ? "বন্ধ করুন" : "Close";
+    // Accessibility-only labels (screen reader; not rendered).
+    out property <string> a11y-sent: bn ? "পাঠানো হয়েছে" : "Sent";
+    out property <string> a11y-unread: bn ? "অপঠিত" : "unread";
+    out property <string> a11y-avatar: bn ? "অবতার" : "Avatar";
+    out property <string> a11y-open-media: bn ? "মিডিয়া খুলুন" : "Open media";
+    out property <string> a11y-play-voice: bn ? "ভয়েস বার্তা চালান" : "Play voice message";
+    out property <string> a11y-attach: bn ? "সংযুক্ত করুন" : "Attach";
+    out property <string> a11y-emoji-picker: bn ? "ইমোজি বাছুন" : "Choose emoji";
+    out property <string> a11y-voice-message: bn ? "ভয়েস বার্তা রেকর্ড করুন" : "Record voice message";
+    out property <string> a11y-swap-video: bn ? "ভিডিও অদলবদল করুন" : "Swap video";
+    out property <string> a11y-seek: bn ? "ভিডিওর অবস্থান" : "Video position";
+    out property <string> a11y-mute: bn ? "শব্দ বন্ধ/চালু" : "Mute or unmute";
+    out property <string> a11y-next-story: bn ? "পরের স্টোরি" : "Next story";
+    out property <string> a11y-prev-story: bn ? "আগের স্টোরি" : "Previous story";
+    out property <string> a11y-message-actions: bn ? "বার্তার অপশন" : "Message options";
+    // Accessibility settings (Appearance): font scaling +
+    // reduced motion, persisted in ExtraSettings.
+    out property <string> font-size-label: bn ? "লেখার আকার" : "Font size";
+    out property <string> font-size-note: bn ? "সব লেখা এই অনুপাতে বড়/ছোট হবে।" : "All text scales by this amount.";
+    out property <string> font-small: bn ? "ছোট" : "Small";
+    out property <string> font-default: bn ? "সাধারণ" : "Default";
+    out property <string> font-large: bn ? "বড়" : "Large";
+    out property <string> font-extra-large: bn ? "আরো বড়" : "Extra large";
+    out property <string> reduce-motion: bn ? "অ্যানিমেশন কমান" : "Reduce motion";
+    out property <string> reduce-motion-note: bn ? "স্লাইড ও ফেড অ্যানিমেশন বন্ধ থাকবে; টাইপিং ডট স্থির থাকবে।" : "Slide and fade animations turn off; typing dots stay still.";
     out property <string> save: bn ? "সংরক্ষণ" : "Save";
     out property <string> open: bn ? "খুলুন" : "Open";
     out property <string> share: bn ? "শেয়ার" : "Share";
@@ -356,9 +383,50 @@ export global S {
     out property <string> presence-contacts: bn ? "শুধু যোগাযোগ" : "Contacts only";
     out property <string> presence-nobody: bn ? "কেউ না" : "Nobody";
     out property <string> presence-privacy-note: bn ? "আপনার অনলাইন/শেষ দেখা অবস্থা কে দেখতে পারবে তা বেছে নিন। কেউ না বেছে নিলে আপনিও কারো অবস্থা দেখতে পারবেন না। সঙ্গে সঙ্গে কার্যকর হয়।" : "Choose who can see when you are online or were last seen. If you choose Nobody, you will not see anyone else's status either. Takes effect immediately.";
+    // Screen lock (Signal style PIN + biometric)
+    out property <string> app-lock-heading: bn ? "স্ক্রিন লক" : "Screen lock";
+    out property <string> app-lock: bn ? "স্ক্রিন লক" : "Screen lock";
+    out property <string> app-lock-note: bn ? "চালু থাকলে অ্যাপ খুলতে ও ব্যাকগ্রাউন্ড থেকে ফিরতে PIN (বা বায়োমেট্রিক) লাগবে। এটি Signal-এর মতো UI লক — ডেটা এনক্রিপ্ট করে পরিচয়ের পাসফ্রেজ। PIN কখনো সংরক্ষিত হয় না, শুধু Argon2id যাচাইকারী থাকে; বারবার ভুল হলে অপেক্ষা বাড়তে থাকে। PIN ভুলে গেলে অ্যাপের ডেটা মুছে আবার শুরু করতে হবে।" : "When on, opening the app and returning from the background needs your PIN (or biometric). Like Signal's, this is a UI lock — the identity passphrase is what encrypts data at rest. The PIN itself is never stored, only an Argon2id verifier; repeated wrong attempts wait longer and longer. If you forget the PIN, the app data must be cleared to start over.";
+    out property <string> app-lock-current-pin: bn ? "বর্তমান PIN" : "Current PIN";
+    out property <string> app-lock-new-pin: bn ? "নতুন PIN (৪–৮ সংখ্যা)" : "New PIN (4-8 digits)";
+    out property <string> app-lock-confirm-pin: bn ? "নতুন PIN আবার দিন" : "Confirm new PIN";
+    out property <string> app-lock-set-pin: bn ? "PIN সেট করুন" : "Set PIN";
+    out property <string> app-lock-change-pin: bn ? "PIN বদলান" : "Change PIN";
+    out property <string> app-lock-now: bn ? "এখনই লক করুন" : "Lock now";
+    out property <string> app-lock-timeout: bn ? "আবার লক হবে" : "Lock again after";
+    out property <string> app-lock-immediate: bn ? "সঙ্গে সঙ্গে" : "Immediately";
+    out property <string> app-lock-1m: bn ? "১ মিনিট" : "1 minute";
+    out property <string> app-lock-5m: bn ? "৫ মিনিট" : "5 minutes";
+    out property <string> app-lock-15m: bn ? "১৫ মিনিট" : "15 minutes";
+    out property <string> app-lock-30m: bn ? "৩০ মিনিট" : "30 minutes";
+    out property <string> app-lock-1h: bn ? "১ ঘণ্টা" : "1 hour";
+    out property <string> app-lock-biometric: bn ? "বায়োমেট্রিক আনলক" : "Biometric unlock";
+    out property <string> app-lock-biometric-note: bn ? "আঙুলের ছাপ, মুখ বা ডিভাইস PIN দিয়েও খোলা যাবে। অ্যাপ PIN সবসময় বিকল্প হিসেবে থাকবে।" : "Fingerprint, face, or your device PIN can also unlock. The app PIN always remains as the fallback.";
+    out property <string> app-lock-biometric-unavailable: bn ? "এই ডিভাইসে বায়োমেট্রিক পাওয়া যাচ্ছে না — শুধু অ্যাপ PIN দিয়ে খুলবে।" : "Biometrics are not available on this device — the app PIN is the unlock.";
+    out property <string> app-lock-biometric-unlock: bn ? "বায়োমেট্রিক দিয়ে আনলক করুন" : "Unlock with biometrics";
+    out property <string> app-lock-locked-title: bn ? "লক করা" : "Locked";
+    out property <string> app-lock-enter-pin: bn ? "খুলতে আপনার PIN দিন" : "Enter your PIN to unlock";
+    out property <string> app-lock-delete: bn ? "মুছুন" : "Delete";
+    out property <string> username-heading: bn ? "ব্যবহারকারীর নাম" : "Username";
+    out property <string> username-note: bn ? "Signal-এর মতো নাম.42 — কোনো সার্ভার নেই, তাই নামটা আপনার নিজের দাবি; লিংক/QR-এর ভেতরের invite-ই আসল যাচাই। সবাই বেছে নিলে নামটা DHT-তে প্রকাশ পায় যাতে শুধু নাম দিয়েই খুঁজে পাওয়া যায়; শুধু যোগাযোগ বেছে নিলে নাম শুধু আপনার দেওয়া লিংক/QR-এই থাকে; কেউ না বেছে নিলে নাম কোথাও দেখায় না।" : "A Signal-style name.42 — with no server it is your own claim; the invite inside the link/QR is the real verification. Everyone publishes it to the DHT so the bare name finds you; Contacts only keeps it inside links/QR you hand out; Nobody never shows it.";
+    out property <string> username-placeholder: bn ? "যেমন imran বা imran.42" : "e.g. imran or imran.42";
+    out property <string> username-set: bn ? "সেট করুন" : "Set";
+    out property <string> username-delete: bn ? "মুছুন" : "Delete";
+    out property <string> username-copy-link: bn ? "লিংক কপি করুন" : "Copy link";
+    out property <string> username-privacy: bn ? "কে আমাকে ব্যবহারকারীর নামে খুঁজে পাবে" : "Who can find me by username";
+    out property <string> username-current: bn ? "আপনার ব্যবহারকারীর নাম:" : "Your username:";
     out property <string> prekeys-heading: bn ? "প্রিকি" : "PREKEYS";
     out property <string> prekeys-title: bn ? "স্বাক্ষরিত ও একবারের প্রিকি" : "Signed & one-time prekeys";
     out property <string> prekeys-note: bn ? "আপনি অফলাইন থাকলেও যোগাযোগরা যাতে এনক্রিপ্ট করা সেশন শুরু করতে পারে, সেজন্য প্রিকি থাকে। কোনো সার্ভার নেই: স্বাক্ষরিত প্রিকির বিজ্ঞাপন DHT-তে যায় (DHT চালু থাকলে), আর বান্ডল সরাসরি যোগাযোগের কাছ থেকে আসে। একবারের প্রিকি ব্যবহার হলেই মুছে যায়।" : "Prekeys let contacts start an encrypted session while you are offline. There is no server: the signed-prekey advertisement goes to the DHT (when DHT discovery is on), and bundles are fetched directly from the contact. A one-time prekey is deleted as soon as it is used.";
+    out property <string> linked-devices-heading: bn ? "লিংক করা ডিভাইস" : "LINKED DEVICES";
+    out property <string> linked-devices-title: bn ? "আপনার ডিভাইসসমূহ" : "Your devices";
+    out property <string> link-device: bn ? "ডিভাইস লিংক করুন" : "Link a device";
+    out property <string> approve-device: bn ? "অনুমোদন করুন" : "Approve";
+    out property <string> unlink-device: bn ? "আনলিংক" : "Unlink";
+    out property <string> link-join-title: bn ? "এই ডিভাইসটি লিংক করুন" : "Link this device";
+    out property <string> link-primary-id: bn ? "প্রধান ডিভাইসের আইডি" : "Primary device id";
+    out property <string> link-code: bn ? "৮-সংখ্যার কোড" : "8-digit code";
+    out property <string> link-join-note: bn ? "প্রধান ডিভাইসে দেখানো কোডটি এখানে দিন, তারপর প্রধান ডিভাইসে অনুমোদন করুন। অনুমোদনের আগে এই ডিভাইস লিংক হবে না।" : "Enter the code shown on the primary device, then approve there. This device is not linked until you approve.";
     out property <string> save-settings: bn ? "সেটিংস সংরক্ষণ করুন" : "Save settings";
     out property <string> your-invite-heading: bn ? "আপনার ইনভাইট" : "YOUR INVITE";
     out property <string> your-invite-label: bn ? "আপনার ইনভাইট (পিয়ার যাতে আপনাকে যোগ করতে পারে সেজন্য এই লেখা শেয়ার করুন):" : "Your invite (share this text with a peer so they can add you):";
@@ -367,7 +435,12 @@ export global S {
     out property <string> backup-passphrase-label: bn ? "ব্যাকআপ পাসফ্রেজ:" : "Backup passphrase:";
     out property <string> backup-passphrase-note: bn ? "রপ্তানি ও আমদানির জন্য একই পাসফ্রেজ — নিরাপদে রাখুন; এটি ছাড়া ব্যাকআপ খোলা যাবে না।" : "Same passphrase for export and import — keep it safe; a backup can't be opened without it.";
     out property <string> export-backup: bn ? "ব্যাকআপ রপ্তানি করুন" : "Export backup";
-    out property <string> import-backup: bn ? "ব্যাকআপ আমদানি করুন" : "Import backup";
+    out property <string> import-backup: bn ? "ব্যাকআপ ফিরিয়ে আনুন" : "Restore backup";
+    out property <string> backup-confirm-label: bn ? "পাসফ্রেজ আবার লিখুন (রপ্তানির জন্য):" : "Confirm passphrase (for export):";
+    out property <string> backup-note-v2: bn ? "এনক্রিপ্ট করা লোকাল ব্যাকআপ: পরিচয়, সব চ্যাট, মিডিয়া ফাইল, গ্রুপ, চ্যানেল ও সেটিংস। কোনো সার্ভারে যায় না। পাসফ্রেজ কমপক্ষে ৮ অক্ষর — হারালে ব্যাকআপ আর খোলা যাবে না।" : "Encrypted local backup: identity, all chats, media files, groups, channels and settings. Nothing goes to a server. Passphrase at least 8 characters — if you lose it, the backup can never be opened.";
+    out property <string> verify-backup: bn ? "ব্যাকআপ যাচাই করুন" : "Verify backup";
+    out property <string> confirm-restore: bn ? "ফিরিয়ে আনুন — বর্তমান ডেটা বদলে যাবে" : "Restore — replaces current data";
+    out property <string> cancel-restore: bn ? "বাতিল" : "Cancel";
     out property <string> backup-imported-restart: bn ? "ব্যাকআপ আমদানি হয়েছে। ফিরিয়ে আনা পরিচয় ব্যবহার করতে এখন পুনরায় চালু করুন — অ্যাপ এখনো পুরনোটিই চালাচ্ছে।" : "Backup imported. Restart now to use the restored identity — the app is still running the old one.";
     out property <string> restart-aether-now: bn ? "এখন aether পুনরায় চালু করুন" : "Restart aether now";
     out property <string> backup-imported-reopen: bn ? "ব্যাকআপ আমদানি হয়েছে। ফিরিয়ে আনা পরিচয় ব্যবহার করতে aether বন্ধ করে লঞ্চার থেকে আবার খুলুন।" : "Backup imported. Close aether and reopen it from the launcher to use the restored identity.";
@@ -405,4 +478,15 @@ export global S {
     out property <string> poll-closed-label: bn ? "পোল — বন্ধ" : "Poll — closed";
     out property <string> poll-open-label: bn ? "পোল — ভোট দিতে অপশনে ট্যাপ করুন" : "Poll — tap an option to vote";
     out property <string> video-note-label: bn ? "নোট" : "Note";
+
+    // Shared-media gallery (Signal "All media" per chat)
+    out property <string> all-media: bn ? "সব মিডিয়া" : "All media";
+    out property <string> gallery-media-tab: bn ? "মিডিয়া" : "Media";
+    out property <string> gallery-files-tab: bn ? "ফাইল" : "Files";
+    out property <string> gallery-links-tab: bn ? "লিংক" : "Links";
+    out property <string> gallery-no-media: bn ? "এই চ্যাটে এখনো কোনো ছবি বা ভিডিও নেই।" : "No photos or videos in this chat yet.";
+    out property <string> gallery-no-files: bn ? "এই চ্যাটে এখনো কোনো ফাইল নেই।" : "No files in this chat yet.";
+    out property <string> gallery-no-links: bn ? "এই চ্যাটে এখনো কোনো লিংক শেয়ার হয়নি।" : "No links shared in this chat yet.";
+    out property <string> gallery-not-downloaded: bn ? "ডাউনলোড হয়নি" : "Not downloaded";
+    out property <string> gallery-copy-hint: bn ? "কপি করতে লিংকে ট্যাপ করুন" : "Tap a link to copy it";
 }

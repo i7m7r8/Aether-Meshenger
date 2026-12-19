@@ -129,6 +129,7 @@ pub struct HybridSigningKeypair {
 
 impl HybridSigningKeypair {
     /// Generate a fresh keypair.
+    #[must_use]
     pub fn generate() -> Self {
         Self {
             ed25519: SigningKey::generate(&mut UnwrapErr(SysRng)),

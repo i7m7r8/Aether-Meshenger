@@ -461,10 +461,10 @@ impl Ratchet {
         if self.skipped_keys.contains_key(&id) {
             return;
         }
-        if self.skipped_order.len() >= MAX_SKIPPED_KEYS as usize {
-            if let Some(oldest) = self.skipped_order.pop_front() {
-                self.skipped_keys.remove(&oldest);
-            }
+        if self.skipped_order.len() >= MAX_SKIPPED_KEYS as usize
+            && let Some(oldest) = self.skipped_order.pop_front()
+        {
+            self.skipped_keys.remove(&oldest);
         }
         self.skipped_order.push_back(id);
         self.skipped_keys.insert(id, key);
@@ -614,10 +614,10 @@ impl Ratchet {
             }
         }
         for key in candidates {
-            if let Ok(plain) = decrypt(&key, &message.encrypted_header, associated_data) {
-                if plain.len() == HEADER_LEN {
-                    return RatchetHeader::from_bytes(&plain);
-                }
+            if let Ok(plain) = decrypt(&key, &message.encrypted_header, associated_data)
+                && plain.len() == HEADER_LEN
+            {
+                return RatchetHeader::from_bytes(&plain);
             }
         }
         Err(CryptoError::VerificationFailed(

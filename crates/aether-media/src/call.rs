@@ -65,6 +65,17 @@ impl CallState {
 /// [`CallSession::is_ring_expired`] and fails the call past this.
 pub const RING_TIMEOUT_MILLIS: u64 = 45_000;
 
+/// Whether a ring that started at `started_millis` has run
+/// out by `now_millis`: the one boundary every ring surface
+/// shares — outgoing ring, incoming pending offer / group
+/// invite, and the Connecting phase after an answer — so no
+/// surface can ring longer than another. A start time in the
+/// future (clock skew) never expires early.
+#[must_use]
+pub fn ring_timeout_expired(started_millis: u64, now_millis: u64) -> bool {
+    now_millis.saturating_sub(started_millis) >= RING_TIMEOUT_MILLIS
+}
+
 /// A call session.
 #[derive(Clone, Debug)]
 pub struct CallSession {
@@ -84,7 +95,10 @@ pub struct CallSession {
     pub camera_off: bool,
     /// Whether we are sharing our screen.
     pub screen_sharing: bool,
-    /// Unix millis when the call started ringing.
+    /// Unix millis when the current phase started: ringing
+    /// at creation, then reset by [`Self::connect`] so the
+    /// Connecting phase gets its own full timeout window (an
+    /// answer at 44 s must not fail ICE at 45 s).
     pub started_millis: u64,
 }
 
@@ -134,6 +148,7 @@ impl CallSession {
             )));
         }
         self.state = CallState::Connecting;
+        self.started_millis = now_millis();
         Ok(())
     }
 
@@ -168,7 +183,7 @@ impl CallSession {
         }
     }
 
-    /// Milliseconds since this call started ringing.
+    /// Milliseconds in the current Ringing / Connecting phase.
     #[must_use]
     pub fn ring_elapsed_millis(&self) -> u64 {
         now_millis().saturating_sub(self.started_millis)
@@ -180,7 +195,7 @@ impl CallSession {
     #[must_use]
     pub fn is_ring_expired(&self) -> bool {
         matches!(self.state, CallState::Ringing | CallState::Connecting)
-            && self.ring_elapsed_millis() > RING_TIMEOUT_MILLIS
+            && ring_timeout_expired(self.started_millis, now_millis())
     }
 
     /// End the call (valid from any non-terminal state).
@@ -259,10 +274,20 @@ mod tests {
         assert!(!call.is_ring_expired());
         assert!(!call.fail());
 
+        // Exactly at the boundary the ring has run out; a
+        // future start (clock skew) never expires early.
+        assert!(ring_timeout_expired(1_000, 1_000 + RING_TIMEOUT_MILLIS));
+        assert!(!ring_timeout_expired(1_000, 999 + RING_TIMEOUT_MILLIS));
+        assert!(!ring_timeout_expired(2_000, 1_000));
+
         let mut fresh = CallSession::outgoing("peer".into(), MediaKind::Video);
         assert!(!fresh.is_ring_expired());
         assert_eq!(fresh.ring_elapsed_millis(), fresh.ring_elapsed_millis());
+        // Answering late resets the clock: Connecting gets
+        // its own full window instead of the ring's leftovers.
+        fresh.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS - 1_000);
         fresh.connect().unwrap();
+        assert!(!fresh.is_ring_expired());
         fresh.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS + 1);
         assert!(fresh.is_ring_expired());
         assert!(fresh.fail());

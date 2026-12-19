@@ -128,7 +128,10 @@ pub use auth_signaling::{
     SignalingSender, SignalingSigner, SignalingVerifier, VerifiedSignaling, offer_binding_hash,
     sdp_dtls_fingerprint,
 };
-pub use call::{CallDirection, CallId, CallSession, CallState, MediaKind, RING_TIMEOUT_MILLIS};
+pub use call::{
+    CallDirection, CallId, CallSession, CallState, MediaKind, RING_TIMEOUT_MILLIS,
+    ring_timeout_expired,
+};
 pub use capture::{
     CaptureError, ChannelScreenCapture, ScreenCapture, ScreenCaptureAdapter, VideoCapture,
     create_camera, create_camera_back, create_screen_capture, list_cameras, list_screens,

@@ -9,6 +9,8 @@ export component Icon inherits Image {
     in property <length> size: 24px;
     in property <color> tint: #000000;
     width: size; height: size;
+    // Decorative: the enclosing control carries accessible-label.
+    accessible-role: none;
     colorize: tint;
     image-fit: contain;
     source:
@@ -61,5 +63,7 @@ export component Icon inherits Image {
         name == "archive" ? @image-url("icons/archive.svg") :
         name == "shield" ? @image-url("icons/shield.svg") :
         name == "qr" ? @image-url("icons/qr.svg") :
+        name == "chevron-up" ? @image-url("icons/chevron-up.svg") :
+        name == "chevron-down" ? @image-url("icons/chevron-down.svg") :
         @image-url("icons/plus.svg");
 }

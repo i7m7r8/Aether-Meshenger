@@ -14,6 +14,15 @@
 
 export global Theme {
     in-out property <bool> dark: false;
+    // Accessibility (Settings -> Appearance, persisted in
+    // ExtraSettings): font-scale multiplies every font-size
+    // in app/components; reduced-motion zeroes every animate
+    // duration (motion-* tokens) and stills typing dots.
+    in-out property <float> font-scale: 1.0;
+    in-out property <bool> reduced-motion: false;
+    out property <duration> motion-fast: reduced-motion ? 0ms : 150ms;
+    out property <duration> motion: reduced-motion ? 0ms : 220ms;
+    out property <duration> motion-slow: reduced-motion ? 0ms : 300ms;
     // Fixed brand pair — do not wire to the old accent picker.
     out property <color> cobalt: #2C6BED;
     out property <color> cobalt-deep: #1D4FB8;
@@ -37,7 +46,13 @@ export global Theme {
     out property <color> hairline: dark ? #2A2A2A : #EDEDED;
     out property <color> text:    dark ? #F2F2F2 : #1B1B1B;
     out property <color> text2:   dark ? #B3B3B3 : #5E5E5E;
-    out property <color> muted:   dark ? #8A8A8A : #757575;
+    // Muted must stay AA (>=4.5) on raised as well as window:
+    // light #6B6B6B = 5.33/4.68, dark #9E9E9E = 7.84/5.21.
+    out property <color> muted:   dark ? #9E9E9E : #6B6B6B;
+    // Cobalt as *text* (badges/links): plain cobalt on dark
+    // cobalt-soft is 2.60 (fail); this pair is 6.13 dark /
+    // 7.34 light on white. Fills keep plain cobalt.
+    out property <color> cobalt-text: dark ? #93B8F7 : #1D4FB8;
     out property <color> danger:  dark ? #FF7A72 : #D92D20;
     out property <color> danger-bg: #E5484D;
     out property <color> amber:   dark ? #FFB224 : #B54708;
@@ -54,11 +69,11 @@ export global Theme {
     out property <length> pad: 16px;
     out property <length> gap: 8px;
     out property <length> touch: 48px;
-    out property <length> fs-title: 20px;
-    out property <length> fs-name: 16px;
-    out property <length> fs-body: 16px;
-    out property <length> fs-sub: 14px;
-    out property <length> fs-meta: 12px;
+    out property <length> fs-title: 20px * font-scale;
+    out property <length> fs-name: 16px * font-scale;
+    out property <length> fs-body: 16px * font-scale;
+    out property <length> fs-sub: 14px * font-scale;
+    out property <length> fs-meta: 12px * font-scale;
 
     // Deterministic avatar palette (Rust passes index 0..7 from
     // peer-id hash; Slint cannot hash strings). Signal-style.
