@@ -12,16 +12,17 @@
 //! Values are
 //! ChaCha20-Poly1305 encrypted with a 32-byte database key *before*
 //! they are written to redb, so the file on disk is not plaintext.
-//! Keys (ids) are not secret and are stored in clear.
+//! Keys (ids) are not secret and are stored in clear; the
+//! word/trigram/typo search indexes hold only hashes keyed
+//! by store-key subkeys, so the file alone does not reveal
+//! the message vocabulary.
 //!
 //! The database key itself is the caller's responsibility:
 //! `open_with_passphrase` derives it with Argon2id and a per-database
 //! random salt stored in the store header (audit C5), and in
 //! production an explicit key should be kept in the OS keychain.
-//! Keychain
-//! integration (macOS Keychain / Windows DPAPI / Linux Secret Service)
-//! integration (macOS Keychain / Windows DPAPI / Linux Secret Service)
-//! is not wired here — `Store::open` takes the key
+//! Keychain integration (macOS Keychain / Windows DPAPI /
+//! Linux Secret Service) is not wired here — `Store::open` takes the key
 //! explicitly so the caller can see exactly where it comes from.
 
 pub mod emoji_sets;

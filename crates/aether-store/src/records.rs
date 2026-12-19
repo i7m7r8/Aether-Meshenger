@@ -87,7 +87,7 @@ pub struct PendingGroupDeliveryRecord {
 }
 
 /// A contact (a peer we know).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContactRecord {
     /// Peer fingerprint / endpoint id hex.
     pub peer_id: String,
@@ -412,7 +412,7 @@ impl Drop for PollRecord {
 }
 
 /// A media item (file, image, video, voice note, GIF, sticker).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MediaRecord {
     /// Media id (UUID string, also the blob content hash in v1).
     pub id: String,
@@ -428,6 +428,37 @@ pub struct MediaRecord {
     pub blake3_hex: String,
     /// Local path where the encrypted blob is stored, if downloaded.
     pub local_path: Option<String>,
+}
+
+// Contact/media records: manual `Debug` never prints the
+// push endpoint (a bearer-style wake address), safety
+// number, file name or local path — derived Debug put all
+// of them in any log line that formatted the record.
+impl fmt::Debug for ContactRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactRecord")
+            .field("peer_id", &self.peer_id)
+            .field("verified", &self.verified)
+            .field("blocked", &self.blocked)
+            .field("has_push_endpoint", &self.push_endpoint.is_some())
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for ContactRecord {
+    fn drop(&mut self) {
+        if let Some(endpoint) = &mut self.push_endpoint {
+            endpoint.zeroize();
+        }
+    }
+}
+impl fmt::Debug for MediaRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaRecord")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// App settings.
@@ -566,5 +597,27 @@ mod tests {
             updated_millis: 1,
         };
         assert!(!format!("{draft:?}").contains("half typed"));
+        let contact = ContactRecord {
+            peer_id: "peer".into(),
+            display_name: "Ada".into(),
+            safety_number: Some("12345 67890".into()),
+            verified: true,
+            blocked: false,
+            push_endpoint: Some("yzpush1;fcm=secret-token".into()),
+            created_millis: 1,
+        };
+        let printed = format!("{contact:?}");
+        assert!(!printed.contains("secret-token"), "leaked: {printed}");
+        assert!(!printed.contains("12345"), "leaked: {printed}");
+        let media = MediaRecord {
+            id: "m".into(),
+            kind: "photo".into(),
+            file_name: Some("private-name.jpg".into()),
+            mime_type: None,
+            size_bytes: 1,
+            blake3_hex: "abc".into(),
+            local_path: Some("/home/ada/private-name.jpg".into()),
+        };
+        assert!(!format!("{media:?}").contains("private-name"));
     }
 }

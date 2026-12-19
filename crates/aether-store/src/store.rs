@@ -1,6 +1,7 @@
 //! The encrypted redb store.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,7 +9,8 @@ use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::TryRng;
 use redb::{
-    Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction,
+    Database, ReadableDatabase, ReadableTable, Table, TableDefinition, TableHandle,
+    WriteTransaction,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, Zeroizing};
@@ -192,6 +194,54 @@ const ARGON2_M_KIB: u32 = 65_536;
 const ARGON2_T: u32 = 3;
 const ARGON2_P: u32 = 1;
 const CANARY_PLAINTEXT: &[u8] = b"aether store key check v2";
+/// Keys collected per step by the streaming whole-table
+/// passes (rekey, one-time index migrations). Only record
+/// keys — plaintext ids, already clear in the file — are
+/// batched; record plaintext is held one record at a time,
+/// so peak memory for those passes is bounded by this many
+/// keys plus the largest single record, however large the
+/// store grows. A batch (rather than a seek per record)
+/// keeps the cursor walk at one range seek per batch.
+const STREAM_BATCH_KEYS: usize = 128;
+
+/// The next batch of keys in `table` after `cursor`
+/// (exclusive), in key order. The caller processes the
+/// batch — including rewriting values under the same keys,
+/// as rekey does — then calls again with the batch's last
+/// key as the new cursor; an empty batch ends the walk.
+/// Keys must not be inserted or removed behind the cursor
+/// in a way the walk has to revisit: rekey rewrites values
+/// in place, and the index migrations write other tables.
+fn next_key_batch(table: &Table<'_, &str, &[u8]>, cursor: Option<&str>) -> Result<Vec<String>> {
+    let range = match cursor {
+        Some(cursor) => table.range((Bound::Excluded(cursor), Bound::Unbounded))?,
+        None => table.range(..)?,
+    };
+    let mut keys = Vec::with_capacity(STREAM_BATCH_KEYS);
+    for item in range {
+        let (key, _) = item?;
+        keys.push(key.value().to_string());
+        if keys.len() == STREAM_BATCH_KEYS {
+            break;
+        }
+    }
+    Ok(keys)
+}
+
+/// Decrypt one stored value's JSON. The AAD binds the value
+/// to its table and key, so a ciphertext moved between
+/// records fails here instead of decrypting elsewhere.
+fn decrypt_record_json(
+    table_name: &str,
+    key: &str,
+    ciphertext: &[u8],
+    store_key: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut aad = table_name.as_bytes().to_vec();
+    aad.push(b':');
+    aad.extend_from_slice(key.as_bytes());
+    Ok(Zeroizing::new(decrypt(store_key, ciphertext, &aad)?))
+}
 
 /// Parsed [`STORE_HEADER`] record.
 struct StoreHeader {
@@ -930,48 +980,91 @@ impl Store {
     }
 
     /// Every (key, decrypted JSON) pair in a value table, decrypted
-    /// with the given key. Used by [`list_with_key`] and by
-    /// [`Store::rekey`], which needs the plaintext to re-encrypt it.
+    /// with the given key. Used by the `list_*` APIs, whose
+    /// return type materialises the table by design — but
+    /// decryption streams through the iterator, so the
+    /// ciphertext copy of the whole table is never held
+    /// alongside the plaintext copy. Whole-store passes
+    /// that do not return the records (rekey, index
+    /// migrations) do not use this; they walk key batches
+    /// and hold one record at a time.
     fn list_raw(
         &self,
         table: TableDefinition<&str, &[u8]>,
         store_key: &[u8; 32],
     ) -> Result<Vec<(String, Zeroizing<Vec<u8>>)>> {
         let txn = self.db.begin_read()?;
-        let entries: Vec<(String, Vec<u8>)> = {
-            let t = txn.open_table(table)?;
-            let mut out = Vec::new();
-            for item in t.iter()? {
-                let (k, v) = item?;
-                out.push((k.value().to_string(), v.value().to_vec()));
-            }
-            out
-        };
-        let mut result = Vec::with_capacity(entries.len());
-        for (key, ciphertext) in entries {
-            let mut aad = table.name().as_bytes().to_vec();
-            aad.push(b':');
-            aad.extend_from_slice(key.as_bytes());
-            let json = Zeroizing::new(decrypt(store_key, &ciphertext, &aad)?);
-            result.push((key, json));
+        let t = txn.open_table(table)?;
+        let mut result = Vec::new();
+        for item in t.iter()? {
+            let (key, ciphertext) = item?;
+            let key = key.value();
+            let json = decrypt_record_json(table.name(), key, ciphertext.value(), store_key)?;
+            result.push((key.to_string(), json));
         }
         Ok(result)
+    }
+
+    /// Visit every record in a value table one at a time,
+    /// inside an open write transaction, decrypting with
+    /// `store_key`. Peak memory is one batch of keys plus
+    /// one record, however large the table. `visit` may
+    /// write *other* tables in the same transaction (the
+    /// index migrations rebuild their index tables this
+    /// way); it must not insert or remove keys in the
+    /// table being walked. Any error aborts the walk and
+    /// the caller drops the transaction uncommitted, so a
+    /// half-rebuilt index is never committed.
+    fn for_each_record_in_txn<T: DeserializeOwned>(
+        txn: &WriteTransaction,
+        table: TableDefinition<&str, &[u8]>,
+        store_key: &[u8; 32],
+        mut visit: impl FnMut(&T) -> Result<()>,
+    ) -> Result<()> {
+        let t = txn.open_table(table)?;
+        let mut cursor: Option<String> = None;
+        loop {
+            let batch = next_key_batch(&t, cursor.as_deref())?;
+            let Some(last) = batch.last() else {
+                return Ok(());
+            };
+            cursor = Some(last.clone());
+            for key in &batch {
+                let Some(ciphertext) = t.get(key.as_str())? else {
+                    continue;
+                };
+                let json = decrypt_record_json(table.name(), key, ciphertext.value(), store_key)?;
+                let record: T = serde_json::from_slice(&json)?;
+                visit(&record)?;
+            }
+        }
     }
 
     /// Re-encrypt every stored value under `new_key` (for example
     /// when the user sets a passphrase on a store that was created
     /// with a generated key).
     ///
-    /// All values are decrypted with the old key first — a failure
-    /// there leaves the store untouched — then rewritten in a single
-    /// write transaction, so a failure during the rewrite rolls the
-    /// whole migration back instead of leaving a half-rekeyed
-    /// store. The in-memory key is swapped only after the commit
-    /// succeeds. Index tables hold only plaintext ids, so they need
-    /// no re-encryption — except the word, trigram and typo
-    /// indexes, whose hashes are keyed by store-key subkeys:
-    /// they are
-    /// rebuilt under the new subkeys in the same transaction.
+    /// The rewrite streams: inside one write transaction each
+    /// table is walked in bounded key batches
+    /// ([`STREAM_BATCH_KEYS`]), and each record is decrypted
+    /// with the old key, re-encrypted under the new key and
+    /// written back under the same key before the next record
+    /// is touched. Peak memory is one batch of keys plus the
+    /// largest single record — never the whole store's
+    /// plaintext, however large the history. Atomicity does
+    /// not depend on decrypting everything first: any failure
+    /// (a value that does not decrypt under the current key,
+    /// a message record that does not parse for the index
+    /// rebuild, a write error) drops the transaction
+    /// uncommitted, rolling every table, index and the header
+    /// back to the old key, and the in-memory key is swapped
+    /// only after the commit succeeds. Index tables hold only
+    /// plaintext ids, so they need no re-encryption — except
+    /// the word, trigram and typo indexes, whose hashes are
+    /// keyed by store-key subkeys: they are cleared and
+    /// rebuilt under the new subkeys in the same transaction,
+    /// one message at a time as the messages table streams
+    /// past.
     ///
     /// # Errors
     ///
@@ -1001,59 +1094,69 @@ impl Store {
         if *old_key == *new_key {
             return Ok(());
         }
-        // Whole-store plaintext lives here during rekey: every
-        // record buffer is wiped on drop, success or failure.
-        let mut plaintext = Vec::with_capacity(VALUE_TABLES.len());
-        for table in VALUE_TABLES {
-            let entries: Vec<(String, Zeroizing<Vec<u8>>)> = self.list_raw(table, &old_key)?;
-            plaintext.push((table, entries));
-        }
         // The word, trigram and typo indexes are keyed by
-        // store-key
-        // subkeys, so they must be rebuilt under the new
-        // key's subkeys or substring and typo search would
-        // silently find nothing after the rekey. They are
-        // rebuilt inside the write
-        // transaction from the plaintext already held for the
-        // re-encryption: a message record that does not parse
-        // (which already breaks every list/search path) fails
-        // the transaction, leaving the store untouched under
-        // the old key.
+        // store-key subkeys, so they must be rebuilt under
+        // the new key's subkeys or substring and typo search
+        // would silently find nothing after the rekey. They
+        // are cleared up front and refilled as the messages
+        // table streams past below; a failure anywhere drops
+        // the transaction, restoring the old indexes with
+        // everything else.
         let subkeys = IndexSubkeys::derive(&new_key);
         let txn = self.db.begin_write()?;
         {
-            for (table, entries) in &plaintext {
-                let mut t = txn.open_table(*table)?;
-                for (key, json) in entries {
-                    let mut aad = table.name().as_bytes().to_vec();
-                    aad.push(b':');
-                    aad.extend_from_slice(key.as_bytes());
-                    let ciphertext = encrypt(&new_key, json, &aad)?;
-                    t.insert(key.as_str(), ciphertext.as_slice())?;
-                }
-            }
-            {
-                let mut word = txn.open_table(WORD_INDEX)?;
-                word.retain(|_, _| false)?;
-                let mut trigram = txn.open_table(TRIGRAM_INDEX)?;
-                trigram.retain(|_, _| false)?;
-                let mut typo = txn.open_table(TYPO_INDEX)?;
-                typo.retain(|_, _| false)?;
-                for (table, entries) in &plaintext {
-                    if table.name() == MESSAGES.name() {
-                        for (_, json) in entries {
-                            let message: MessageRecord = serde_json::from_slice(json)?;
+            let mut word = txn.open_table(WORD_INDEX)?;
+            word.retain(|_, _| false)?;
+            let mut trigram = txn.open_table(TRIGRAM_INDEX)?;
+            trigram.retain(|_, _| false)?;
+            let mut typo = txn.open_table(TYPO_INDEX)?;
+            typo.retain(|_, _| false)?;
+            for table in VALUE_TABLES {
+                let is_messages = table.name() == MESSAGES.name();
+                let mut t = txn.open_table(table)?;
+                let mut cursor: Option<String> = None;
+                loop {
+                    let batch = next_key_batch(&t, cursor.as_deref())?;
+                    let Some(last) = batch.last() else {
+                        break;
+                    };
+                    cursor = Some(last.clone());
+                    for key in &batch {
+                        // The ciphertext is copied out so the
+                        // read guard drops before the insert
+                        // rewrites the same key; one record's
+                        // ciphertext and plaintext (zeroized on
+                        // drop) are the whole footprint.
+                        let ciphertext = {
+                            let Some(value) = t.get(key.as_str())? else {
+                                continue;
+                            };
+                            value.value().to_vec()
+                        };
+                        let json = decrypt_record_json(table.name(), key, &ciphertext, &old_key)?;
+                        if is_messages {
+                            // A message record that does not
+                            // parse (which already breaks every
+                            // list/search path) fails the
+                            // transaction, leaving the store
+                            // untouched under the old key.
+                            let message: MessageRecord = serde_json::from_slice(&json)?;
                             let value = word_index_value(&message);
-                            for key in word_index_keys(&message, &subkeys.word) {
-                                word.insert(key.as_str(), value.as_bytes())?;
+                            for index_key in word_index_keys(&message, &subkeys.word) {
+                                word.insert(index_key.as_str(), value.as_bytes())?;
                             }
-                            for key in trigram_index_keys(&message, &subkeys.trigram) {
-                                trigram.insert(key.as_str(), value.as_bytes())?;
+                            for index_key in trigram_index_keys(&message, &subkeys.trigram) {
+                                trigram.insert(index_key.as_str(), value.as_bytes())?;
                             }
-                            for (key, word_hash) in typo_index_entries(&message, &subkeys) {
-                                typo.insert(key.as_str(), word_hash.as_bytes())?;
+                            for (index_key, word_hash) in typo_index_entries(&message, &subkeys) {
+                                typo.insert(index_key.as_str(), word_hash.as_bytes())?;
                             }
                         }
+                        let mut aad = table.name().as_bytes().to_vec();
+                        aad.push(b':');
+                        aad.extend_from_slice(key.as_bytes());
+                        let ciphertext = encrypt(&new_key, &json, &aad)?;
+                        t.insert(key.as_str(), ciphertext.as_slice())?;
                     }
                 }
             }
@@ -1065,6 +1168,7 @@ impl Store {
                 t.insert(WORD_INDEX_V3_KEY, b"1".as_slice())?;
                 t.insert(TRIGRAM_INDEX_V1_KEY, b"1".as_slice())?;
                 t.insert(TYPO_INDEX_V1_KEY, b"1".as_slice())?;
+                t.remove(WORD_INDEX_V2_KEY)?;
             }
         }
         txn.commit()?;
@@ -2250,38 +2354,62 @@ impl Store {
     /// left untouched.
     fn migrate_pending_reaction_keys(&self) -> Result<()> {
         let guard = self.lock_key();
-        let entries = self.list_raw(PENDING_REACTIONS, &guard)?;
-        let mut moves: Vec<(String, String, Zeroizing<Vec<u8>>)> = Vec::new();
-        for (key, json) in &entries {
-            let record: PendingReactionRecord = serde_json::from_slice(json)?;
-            let new_key =
-                Self::pending_reaction_key(&record.message_id, &record.peer_id, &record.emoji);
-            if *key == new_key {
-                continue;
-            }
-            moves.push((key.clone(), new_key, json.clone()));
-        }
-        if moves.is_empty() {
-            return Ok(());
-        }
+        // Stream the table in key batches inside the write
+        // transaction, moving one row at a time: a large
+        // undelivered-reaction backlog (one row per group
+        // member per reaction) is never held decrypted in
+        // full. A moved row inserted ahead of the cursor is
+        // visited once more and recognised as already
+        // per-member; behind the cursor it is simply done.
+        // With nothing to move the transaction is dropped
+        // uncommitted, so the common open writes nothing.
         let txn = self.db.begin_write()?;
+        let mut moved = false;
         {
             let mut t = txn.open_table(PENDING_REACTIONS)?;
-            for (old_key, new_key, json) in &moves {
-                // Only write the moved row when no per-member row
-                // already holds this delivery; either way the
-                // legacy key goes away.
-                if t.get(new_key.as_str())?.is_none() {
-                    let mut aad = PENDING_REACTIONS.name().as_bytes().to_vec();
-                    aad.push(b':');
-                    aad.extend_from_slice(new_key.as_bytes());
-                    let ciphertext = encrypt(&guard, json, &aad)?;
-                    t.insert(new_key.as_str(), ciphertext.as_slice())?;
+            let mut cursor: Option<String> = None;
+            loop {
+                let batch = next_key_batch(&t, cursor.as_deref())?;
+                let Some(last) = batch.last() else {
+                    break;
+                };
+                cursor = Some(last.clone());
+                for key in &batch {
+                    let ciphertext = {
+                        let Some(value) = t.get(key.as_str())? else {
+                            continue;
+                        };
+                        value.value().to_vec()
+                    };
+                    let json =
+                        decrypt_record_json(PENDING_REACTIONS.name(), key, &ciphertext, &guard)?;
+                    let record: PendingReactionRecord = serde_json::from_slice(&json)?;
+                    let new_key = Self::pending_reaction_key(
+                        &record.message_id,
+                        &record.peer_id,
+                        &record.emoji,
+                    );
+                    if *key == new_key {
+                        continue;
+                    }
+                    // Only write the moved row when no per-member row
+                    // already holds this delivery; either way the
+                    // legacy key goes away.
+                    if t.get(new_key.as_str())?.is_none() {
+                        let mut aad = PENDING_REACTIONS.name().as_bytes().to_vec();
+                        aad.push(b':');
+                        aad.extend_from_slice(new_key.as_bytes());
+                        let ciphertext = encrypt(&guard, &json, &aad)?;
+                        t.insert(new_key.as_str(), ciphertext.as_slice())?;
+                    }
+                    t.remove(key.as_str())?;
+                    moved = true;
                 }
-                t.remove(old_key.as_str())?;
             }
         }
-        txn.commit()?;
+        if moved {
+            txn.commit()?;
+        }
         Ok(())
     }
 
@@ -2307,32 +2435,30 @@ impl Store {
                 return Ok(());
             }
         }
-        // Derive before `list_messages`, which takes the key
-        // lock itself.
-        let subkeys = {
-            let guard = self.lock_key();
-            IndexSubkeys::derive(&guard)
-        };
-        let messages = self.list_messages()?;
+        // The key guard is held for the whole rebuild so
+        // the subkeys cannot be rekeyed away mid-stream;
+        // messages stream one at a time (a legacy store can
+        // hold years of history, and decrypting it all into
+        // RAM to rebuild an index is exactly the peak this
+        // avoids).
+        let guard = self.lock_key();
+        let subkeys = IndexSubkeys::derive(&guard);
         let txn = self.db.begin_write()?;
         {
-            let mut t = txn.open_table(WORD_INDEX)?;
-            t.retain(|_, _| false)?;
-            for message in &messages {
+            let mut word = txn.open_table(WORD_INDEX)?;
+            word.retain(|_, _| false)?;
+            let mut typo = txn.open_table(TYPO_INDEX)?;
+            typo.retain(|_, _| false)?;
+            Self::for_each_record_in_txn::<MessageRecord>(&txn, MESSAGES, &guard, |message| {
                 let value = word_index_value(message);
                 for key in word_index_keys(message, &subkeys.word) {
-                    t.insert(key.as_str(), value.as_bytes())?;
+                    word.insert(key.as_str(), value.as_bytes())?;
                 }
-            }
-        }
-        {
-            let mut t = txn.open_table(TYPO_INDEX)?;
-            t.retain(|_, _| false)?;
-            for message in &messages {
                 for (key, word_hash) in typo_index_entries(message, &subkeys) {
-                    t.insert(key.as_str(), word_hash.as_bytes())?;
+                    typo.insert(key.as_str(), word_hash.as_bytes())?;
                 }
-            }
+                Ok(())
+            })?;
         }
         {
             let mut t = txn.open_table(STORE_HEADER)?;
@@ -2359,15 +2485,16 @@ impl Store {
                 return Ok(());
             }
         }
-        let media = self.list_media()?;
+        let guard = self.lock_key();
         let txn = self.db.begin_write()?;
         {
-            let mut t = txn.open_table(MEDIA_BY_HASH)?;
-            t.retain(|_, _| false)?;
-            for record in &media {
+            let mut index = txn.open_table(MEDIA_BY_HASH)?;
+            index.retain(|_, _| false)?;
+            Self::for_each_record_in_txn::<MediaRecord>(&txn, MEDIA, &guard, |record| {
                 let key = format!("{}:{}", record.blake3_hex, record.id);
-                t.insert(key.as_str(), record.id.as_bytes())?;
-            }
+                index.insert(key.as_str(), record.id.as_bytes())?;
+                Ok(())
+            })?;
         }
         {
             let mut t = txn.open_table(STORE_HEADER)?;
@@ -2397,23 +2524,19 @@ impl Store {
                 return Ok(());
             }
         }
-        // Derive before `list_messages`, which takes the key
-        // lock itself.
-        let trigram_subkey = {
-            let guard = self.lock_key();
-            trigram_index_subkey(&guard)
-        };
-        let messages = self.list_messages()?;
+        let guard = self.lock_key();
+        let trigram_subkey = trigram_index_subkey(&guard);
         let txn = self.db.begin_write()?;
         {
-            let mut t = txn.open_table(TRIGRAM_INDEX)?;
-            t.retain(|_, _| false)?;
-            for message in &messages {
+            let mut index = txn.open_table(TRIGRAM_INDEX)?;
+            index.retain(|_, _| false)?;
+            Self::for_each_record_in_txn::<MessageRecord>(&txn, MESSAGES, &guard, |message| {
                 let value = word_index_value(message);
                 for key in trigram_index_keys(message, &trigram_subkey) {
-                    t.insert(key.as_str(), value.as_bytes())?;
+                    index.insert(key.as_str(), value.as_bytes())?;
                 }
-            }
+                Ok(())
+            })?;
         }
         {
             let mut t = txn.open_table(STORE_HEADER)?;
@@ -2443,22 +2566,18 @@ impl Store {
                 return Ok(());
             }
         }
-        // Derive before `list_messages`, which takes the key
-        // lock itself.
-        let subkeys = {
-            let guard = self.lock_key();
-            IndexSubkeys::derive(&guard)
-        };
-        let messages = self.list_messages()?;
+        let guard = self.lock_key();
+        let subkeys = IndexSubkeys::derive(&guard);
         let txn = self.db.begin_write()?;
         {
-            let mut t = txn.open_table(TYPO_INDEX)?;
-            t.retain(|_, _| false)?;
-            for message in &messages {
+            let mut index = txn.open_table(TYPO_INDEX)?;
+            index.retain(|_, _| false)?;
+            Self::for_each_record_in_txn::<MessageRecord>(&txn, MESSAGES, &guard, |message| {
                 for (key, word_hash) in typo_index_entries(message, &subkeys) {
-                    t.insert(key.as_str(), word_hash.as_bytes())?;
+                    index.insert(key.as_str(), word_hash.as_bytes())?;
                 }
-            }
+                Ok(())
+            })?;
         }
         {
             let mut t = txn.open_table(STORE_HEADER)?;
@@ -2767,6 +2886,18 @@ impl Store {
         self.remove(DRAFTS, conversation_id)
     }
 
+    /// Every draft row, including empty tombstones left by a
+    /// cleared draft (linked-device sync needs their
+    /// timestamps so an older synced copy cannot resurrect
+    /// text the user already sent or erased).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_drafts(&self) -> Result<Vec<DraftRecord>> {
+        self.list(DRAFTS)
+    }
+
     /// Store (or update) an installed sticker pack, keyed by its
     /// pack id. Packs are local-first: the bundled pack is
     /// installed at startup, user-installed packs survive restarts
@@ -2935,15 +3066,27 @@ impl Store {
     ///
     /// Returns an error if any value cannot be decrypted.
     pub fn export_all_tables(&self) -> Result<BTreeMap<String, Vec<(String, serde_json::Value)>>> {
-        let guard = self.lock_key();
-        let mut out = BTreeMap::new();
-        for table in VALUE_TABLES {
-            let mut rows = Vec::new();
-            for (key, json) in self.list_raw(table, &guard)? {
-                rows.push((key, serde_json::from_slice(&json)?));
-            }
-            out.insert(table.name().to_string(), rows);
-        }
+        // The return type materialises the snapshot by
+        // design, but rows stream in one at a time through
+        // the backup path: peak memory is the snapshot plus
+        // one record, not the snapshot plus a second
+        // whole-table plaintext copy. Callers that do not
+        // need the map should use
+        // [`Store::for_each_backup_row`] directly.
+        let mut out: BTreeMap<String, Vec<(String, serde_json::Value)>> = VALUE_TABLES
+            .iter()
+            .map(|table| (table.name().to_string(), Vec::new()))
+            .collect();
+        self.for_each_backup_row(|table, key, json| {
+            let value: serde_json::Value = serde_json::from_slice(json)?;
+            out.entry(table.to_string())
+                .or_default()
+                .push((key.to_string(), value));
+            Ok::<(), crate::StoreError>(())
+        })
+        .map_err(|error| match error {
+            BackupStreamError::Store(error) | BackupStreamError::Callback(error) => error,
+        })?;
         Ok(out)
     }
 
@@ -3540,6 +3683,135 @@ mod tests {
         assert_eq!(store.get_message("m1").unwrap().unwrap().body, "unchanged");
     }
 
+    /// Streaming rekey walks key batches, so it must cross
+    /// batch boundaries without skipping or double-processing
+    /// a record, and the word/trigram/typo indexes rebuilt
+    /// during the stream must answer under the new key.
+    #[test]
+    fn rekey_streams_across_key_batches_and_rebuilds_indexes() {
+        let (_dir, path) = temp_db("rekey-stream");
+        let store = Store::open(&path, zeroize::Zeroizing::new([31u8; 32])).unwrap();
+        // More than two full key batches in the messages
+        // table, plus rows in other value tables.
+        let count = STREAM_BATCH_KEYS * 2 + 17;
+        for i in 0..count {
+            store
+                .put_message(&message(
+                    &format!("m{i:04}"),
+                    "conv-a",
+                    &format!("streaming zebra body {i}"),
+                    i as u64,
+                ))
+                .unwrap();
+        }
+        store.put_app_state("known_peers", &"peer-blob").unwrap();
+        store.rekey(zeroize::Zeroizing::new([32u8; 32])).unwrap();
+        assert_eq!(store.list_messages().unwrap().len(), count);
+        assert_eq!(
+            store.get_message("m0000").unwrap().unwrap().body,
+            "streaming zebra body 0"
+        );
+        let last = format!("m{:04}", count - 1);
+        assert_eq!(
+            store.get_message(&last).unwrap().unwrap().body,
+            format!("streaming zebra body {}", count - 1)
+        );
+        // Word index (exact) and trigram index (substring)
+        // were rebuilt under the new subkeys mid-stream.
+        assert_eq!(store.search_messages("zebra").unwrap().len(), count);
+        assert_eq!(
+            store
+                .search_messages_paged("ebr", 0, count + 10)
+                .unwrap()
+                .len(),
+            count
+        );
+        assert_eq!(
+            store
+                .get_app_state::<String>("known_peers")
+                .unwrap()
+                .as_deref(),
+            Some("peer-blob")
+        );
+        drop(store);
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([32u8; 32])).unwrap();
+        assert_eq!(reopened.list_messages().unwrap().len(), count);
+        assert_eq!(reopened.search_messages("zebra").unwrap().len(), count);
+        // The one-time index migrations stream the same
+        // way: drop the v3 marker and the word index, and
+        // the next open rebuilds both across key batches.
+        {
+            let txn = reopened.db.begin_write().unwrap();
+            {
+                let mut header = txn.open_table(STORE_HEADER).unwrap();
+                header.remove(WORD_INDEX_V3_KEY).unwrap();
+                let mut word = txn.open_table(WORD_INDEX).unwrap();
+                word.retain(|_, _| false).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        drop(reopened);
+        let rebuilt = Store::open(&path, zeroize::Zeroizing::new([32u8; 32])).unwrap();
+        assert_eq!(rebuilt.search_messages("zebra").unwrap().len(), count);
+        drop(rebuilt);
+        assert!(Store::open(&path, zeroize::Zeroizing::new([31u8; 32])).is_err());
+    }
+
+    /// A record that fails to decrypt part-way through the
+    /// stream must roll the whole rekey back: records
+    /// already rewritten in the transaction, the cleared
+    /// indexes and the header all return to the old key,
+    /// and the in-memory key never swaps.
+    #[test]
+    fn rekey_failure_rolls_back_whole_store() {
+        let (_dir, path) = temp_db("rekey-rollback");
+        let store = Store::open(&path, zeroize::Zeroizing::new([41u8; 32])).unwrap();
+        for i in 0..(STREAM_BATCH_KEYS + 5) {
+            store
+                .put_message(&message(
+                    &format!("m{i:04}"),
+                    "conv-a",
+                    "rollback zebra body",
+                    i as u64,
+                ))
+                .unwrap();
+        }
+        // Corrupt ciphertext under a key that sorts after
+        // every real message, so the failure lands only
+        // after earlier batches were rewritten and the
+        // indexes cleared inside the transaction.
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(MESSAGES).unwrap();
+                t.insert("zz-corrupt", b"not a ciphertext".as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert!(store.rekey(zeroize::Zeroizing::new([42u8; 32])).is_err());
+        // In-memory key unchanged, earlier records readable,
+        // search indexes intact.
+        assert_eq!(
+            store.get_message("m0000").unwrap().unwrap().body,
+            "rollback zebra body"
+        );
+        assert_eq!(
+            store.search_messages("zebra").unwrap().len(),
+            STREAM_BATCH_KEYS + 5
+        );
+        drop(store);
+        // Header still seals the old key; the new key does
+        // not open the store.
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([41u8; 32])).unwrap();
+        assert_eq!(
+            reopened.get_message("m0000").unwrap().unwrap().body,
+            "rollback zebra body"
+        );
+        drop(reopened);
+        assert!(Store::open(&path, zeroize::Zeroizing::new([42u8; 32])).is_err());
+    }
+
     /// Audit C5: passphrase stores use Argon2id with a per-database
     /// random salt; wrong passphrase is rejected at open.
     #[test]
@@ -3755,16 +4027,17 @@ mod tests {
     }
 
     #[test]
-    fn word_index_v2_rebuild_migrates_legacy_entries() {
+    fn word_index_v3_rebuild_migrates_plain_hash_entries() {
         let (_dir, path) = temp_db("word-index-v2");
         {
             let store = Store::open(&path, zeroize::Zeroizing::new([8u8; 32])).unwrap();
             store
                 .put_message(&message("m1", "conv-a", "আমি স্কুলে যাই", 1))
                 .unwrap();
-            // Simulate a v1 store: drop the marker and replace
-            // the index with a legacy bare-id entry under a
-            // shredded fragment, as the old tokeniser wrote.
+            // Simulate a v2 store: plain-hash entries, v2
+            // marker present, no v3 marker. The plain entry
+            // below is dictionary-reversible from the file
+            // alone — exactly what v3 removes.
             let txn = store.db.begin_write().unwrap();
             {
                 let mut t = txn.open_table(WORD_INDEX).unwrap();
@@ -3774,18 +4047,38 @@ mod tests {
             }
             {
                 let mut t = txn.open_table(STORE_HEADER).unwrap();
-                t.remove(WORD_INDEX_V2_KEY).unwrap();
+                t.insert(WORD_INDEX_V2_KEY, b"1".as_slice()).unwrap();
+                t.remove(WORD_INDEX_V3_KEY).unwrap();
             }
             txn.commit().unwrap();
             // Legacy state really is unsearchable by whole word.
             assert_eq!(store.search_messages("স্কুলে").unwrap().len(), 0);
         }
         // Reopen rebuilds once: whole word and conversation set
-        // both answer, and a second reopen is a no-op that
-        // keeps answering.
+        // both answer, the plain hash of a known word appears
+        // in neither index, and a second reopen is a no-op
+        // that keeps answering.
         for _ in 0..2 {
             let store = Store::open(&path, zeroize::Zeroizing::new([8u8; 32])).unwrap();
             assert_eq!(store.search_messages("স্কুলে").unwrap().len(), 1);
+            let plain = format!("{}:", aether_crypto::hash::blake3_hex("স্কুলে".as_bytes()));
+            assert!(
+                store
+                    .index_keys_with_prefix(WORD_INDEX, &plain)
+                    .unwrap()
+                    .is_empty()
+            );
+            let plain_hash = plain.trim_end_matches(':');
+            for table in [WORD_INDEX, TYPO_INDEX] {
+                assert!(
+                    store
+                        .index_keys_with_prefix(table, "")
+                        .unwrap()
+                        .iter()
+                        .all(|key| !key.contains(plain_hash)),
+                    "plain word hash leaked into an index key"
+                );
+            }
             assert_eq!(
                 store.search_conversation_ids("স্কুলে").unwrap(),
                 ["conv-a".to_string()].into_iter().collect()
@@ -4647,6 +4940,96 @@ mod tests {
         assert!(store.get_media("aaaabbbb").unwrap().is_none());
         // An unknown hash finds nothing, never an error.
         assert!(store.get_media_by_hash("no-such-hash").unwrap().is_none());
+        // A crafted hash containing ':' cannot prefix-match
+        // this record's index entry.
+        assert!(
+            store
+                .get_media_by_hash("aaaabbbb:media-uuid-1")
+                .unwrap()
+                .is_none()
+        );
+        // Re-storing under a new content hash retires the
+        // old index entry in the same transaction.
+        let mut moved = media.clone();
+        moved.blake3_hex = "ccccdddd".into();
+        store.put_media(&moved).unwrap();
+        assert!(store.get_media_by_hash("aaaabbbb").unwrap().is_none());
+        assert_eq!(store.get_media_by_hash("ccccdddd").unwrap(), Some(moved));
+    }
+
+    #[test]
+    fn store_audit_fresh_app_state_concurrent_reads_and_import_overwrite() {
+        let (_dir, path) = temp_db("store-audit");
+        let store =
+            std::sync::Arc::new(Store::open(&path, zeroize::Zeroizing::new([3u8; 32])).unwrap());
+        // Fresh store: app_state reads answer None, not a
+        // missing-table error (the table was absent from
+        // init_tables).
+        assert_eq!(store.get_app_state::<String>("known_peers").unwrap(), None);
+        store
+            .put_message(&message("m1", "conv-a", "zebra lemon", 1))
+            .unwrap();
+        // Parallel readers/writers under the shared key
+        // guard: no deadlock, every write lands.
+        let mut handles = Vec::new();
+        for n in 0..4 {
+            let store = std::sync::Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    store
+                        .put_message(&message(&format!("t{n}-{i}"), "conv-a", "parallel body", i))
+                        .unwrap();
+                    assert_eq!(store.search_messages("zebra").unwrap().len(), 1);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(store.list_messages_for("conv-a").unwrap().len(), 101);
+        // Non-replace import overwriting a message/media
+        // record removes the old index entries: the old
+        // body and old media hash stop answering.
+        let media = MediaRecord {
+            id: "media-1".into(),
+            kind: "photo".into(),
+            file_name: None,
+            mime_type: None,
+            size_bytes: 1,
+            blake3_hex: "oldhash".into(),
+            local_path: None,
+        };
+        store.put_media(&media).unwrap();
+        let mut tables: BTreeMap<String, Vec<(String, serde_json::Value)>> = BTreeMap::new();
+        tables.insert(
+            MESSAGES.name().to_string(),
+            vec![(
+                "m1".to_string(),
+                serde_json::to_value(message("m1", "conv-a", "giraffe melon", 1)).unwrap(),
+            )],
+        );
+        let mut new_media = media.clone();
+        new_media.blake3_hex = "newhash".into();
+        tables.insert(
+            MEDIA.name().to_string(),
+            vec![(
+                "media-1".to_string(),
+                serde_json::to_value(&new_media).unwrap(),
+            )],
+        );
+        store.import_all_tables(&tables, false).unwrap();
+        assert_eq!(store.search_messages("zebra").unwrap().len(), 0);
+        assert_eq!(store.search_messages("giraffe").unwrap().len(), 1);
+        assert!(store.get_media_by_hash("oldhash").unwrap().is_none());
+        assert_eq!(store.get_media_by_hash("newhash").unwrap(), Some(new_media));
+        // Rekey rebuilds the keyed word index: search keeps
+        // working under the new key, same session and after
+        // reopen.
+        store.rekey(zeroize::Zeroizing::new([4u8; 32])).unwrap();
+        assert_eq!(store.search_messages("giraffe").unwrap().len(), 1);
+        drop(store);
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([4u8; 32])).unwrap();
+        assert_eq!(reopened.search_messages("giraffe").unwrap().len(), 1);
     }
 
     /// On-disk compatibility across the redb 2.6.4 -> 5.0.1
