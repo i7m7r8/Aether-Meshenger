@@ -14,6 +14,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -43,12 +46,14 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Poll
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.PushPin
@@ -88,6 +93,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -122,6 +132,7 @@ import com.example.ui.components.DeliveryStatusIcon
 import com.example.ui.components.KeyFingerprintCard
 import com.example.ui.components.NodeAvatar
 import com.example.ui.components.StatusPill
+import com.example.ui.components.TypingDots
 import com.example.ui.components.formatMessageTime
 import com.example.ui.components.isSameDay
 import java.io.File
@@ -209,6 +220,7 @@ fun ChatDetailScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showSafetySheet by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
+    var showEmojiPanel by remember { mutableStateOf(false) }
     var selectedMessageForActions by remember { mutableStateOf<MessageEntity?>(null) }
     var editingMessageId by rememberSaveable(chat.chatId) { mutableStateOf<String?>(null) }
     var deleteConfirmTarget by remember { mutableStateOf<MessageEntity?>(null) }
@@ -258,6 +270,17 @@ fun ChatDetailScreen(
     }
 
     val pinnedMessage = remember(messages) { messages.lastOrNull { it.isPinned } }
+    // Seen time belongs on the newest own message the peer has read.
+    val lastOwnReadMessageId = remember(messages) {
+        messages.lastOrNull { it.isFromMe && it.deliveryStatus == "READ" }?.messageId
+    }
+    fun seenAtForMessage(msg: MessageEntity): Long {
+        if (!shareReadReceipts || msg.messageId != lastOwnReadMessageId) return 0L
+        val fromReads = messageReads
+            .filter { it.messageId == msg.messageId }
+            .maxOfOrNull { it.readAt } ?: 0L
+        return maxOf(msg.readAt, fromReads)
+    }
     val sasEmojis = remember(identity?.nodeId, chat.peerNodeId) {
         QuantumCryptoEngine.deriveSasEmojis(
             identity?.nodeId ?: "local",
@@ -267,11 +290,7 @@ fun ChatDetailScreen(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = when (wallpaper) {
-            "gradient" -> scheme.primaryContainer.copy(alpha = 0.35f)
-            "dots" -> scheme.surfaceVariant.copy(alpha = 0.55f)
-            else -> scheme.background
-        },
+        containerColor = scheme.background,
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -321,33 +340,54 @@ fun ChatDetailScreen(
                             } else {
                                 null
                             }
-                            val subtitle = when {
-                                typingNames.isNotEmpty() ->
-                                    if (typingNames.size == 1) {
+                            if (typingNames.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    TypingDots(color = scheme.primary, dotSize = 5.dp)
+                                    Text(
+                                        text = if (typingNames.size == 1) {
+                                            stringResource(
+                                                R.string.typing_indicator_named,
+                                                typingNames.first()
+                                            )
+                                        } else {
+                                            stringResource(R.string.typing_indicator)
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = scheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                // Never a raw node-id hex here: presence, member
+                                // count, or a plain offline label.
+                                val subtitle = when {
+                                    chat.type == ChatType.VAULT ->
+                                        stringResource(R.string.chat_saved_messages)
+                                    (chat.type == ChatType.GROUP ||
+                                        chat.type == ChatType.CHANNEL) &&
+                                        chat.memberCount > 0 ->
                                         stringResource(
-                                            R.string.typing_indicator_named,
-                                            typingNames.first()
+                                            R.string.chat_members_count, chat.memberCount
                                         )
-                                    } else {
-                                        stringResource(R.string.typing_indicator)
-                                    }
-                                chat.type == ChatType.VAULT ->
-                                    stringResource(R.string.chat_saved_messages)
-                                (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) &&
-                                    chat.memberCount > 0 ->
-                                    stringResource(R.string.chat_members_count, chat.memberCount)
-                                presence != null -> presence
-                                !chat.peerNodeId.isNullOrBlank() -> chat.peerNodeId.take(16)
-                                else -> null
-                            }
-                            if (subtitle != null) {
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = scheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                    presence != null -> presence
+                                    chat.type == ChatType.DIRECT ->
+                                        stringResource(R.string.chats_status_offline)
+                                    else -> null
+                                }
+                                if (subtitle != null) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -530,6 +570,8 @@ fun ChatDetailScreen(
                                     },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
                                 if (diag != null && diag.queuedCount > 0) {
@@ -542,7 +584,7 @@ fun ChatDetailScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                 }
                                 Text(
-                                    text = stringResource(R.string.diag_expand),
+                                    text = stringResource(if (expanded) R.string.diag_collapse else R.string.diag_expand),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = scheme.primary
                                 )
@@ -680,10 +722,42 @@ fun ChatDetailScreen(
                     }
                 }
 
+                if (showEmojiPanel) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        listOf(
+                            "😀", "😂", "🥰", "😍", "🤔", "😅", "🙏", "👍",
+                            "❤️", "🔥", "🎉", "😢", "😮", "👏", "💯", "🛡️"
+                        ).forEach { emoji ->
+                            IconButton(onClick = {
+                                draftText += emoji
+                                onDraftChange(draftText)
+                                onTyping(true)
+                            }) {
+                                Text(emoji, style = MaterialTheme.typography.titleLarge)
+                            }
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(
+                        onClick = { showEmojiPanel = !showEmojiPanel },
+                        modifier = Modifier.testTag("emoji_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.EmojiEmotions,
+                            contentDescription = stringResource(R.string.chat_emoji),
+                            tint = if (showEmojiPanel) scheme.primary else scheme.onSurfaceVariant
+                        )
+                    }
                     Box {
                         IconButton(
                             onClick = { showAttachMenu = true },
@@ -693,54 +767,6 @@ fun ChatDetailScreen(
                                 Icons.Filled.Add,
                                 contentDescription = stringResource(R.string.chat_attach),
                                 tint = scheme.onSurfaceVariant
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = showAttachMenu,
-                            onDismissRequest = { showAttachMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.chat_attach_photo_video)) },
-                                leadingIcon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null) },
-                                onClick = {
-                                    showAttachMenu = false
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(
-                                            ActivityResultContracts.PickVisualMedia.ImageAndVideo
-                                        )
-                                    )
-                                },
-                                modifier = Modifier.testTag("attach_photo_button")
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.sticker_picker)) },
-                                onClick = {
-                                    showAttachMenu = false
-                                    showStickerPicker = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.poll_create)) },
-                                onClick = {
-                                    showAttachMenu = false
-                                    showPollDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.schedule_message)) },
-                                onClick = {
-                                    showAttachMenu = false
-                                    showScheduleMenu = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.chat_attach_file)) },
-                                leadingIcon = { Icon(Icons.Filled.AttachFile, contentDescription = null) },
-                                onClick = {
-                                    showAttachMenu = false
-                                    filePickerLauncher.launch(arrayOf("*/*"))
-                                },
-                                modifier = Modifier.testTag("attach_file_button")
                             )
                         }
                     }
@@ -854,11 +880,41 @@ fun ChatDetailScreen(
             }
         }
     ) { innerPadding ->
-        Column(
+        val wallpaperModifier = when (wallpaper) {
+            "gradient" -> Modifier.background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        scheme.primaryContainer.copy(alpha = 0.55f),
+                        scheme.background,
+                        scheme.secondaryContainer.copy(alpha = 0.35f)
+                    )
+                )
+            )
+            "dots" -> Modifier
+                .background(scheme.background)
+                .drawBehind {
+                    val spacing = 28.dp.toPx()
+                    val radius = 2.2.dp.toPx()
+                    val dotColor = scheme.outlineVariant.copy(alpha = 0.55f)
+                    var y = spacing / 2f
+                    while (y < size.height) {
+                        var x = spacing / 2f
+                        while (x < size.width) {
+                            drawCircle(dotColor, radius, Offset(x, y))
+                            x += spacing
+                        }
+                        y += spacing
+                    }
+                }
+            else -> Modifier.background(scheme.background)
+        }
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .then(wallpaperModifier)
         ) {
+        Column(modifier = Modifier.fillMaxSize()) {
             if (pinnedMessage != null) {
                 Surface(
                     color = scheme.surfaceContainer,
@@ -954,10 +1010,14 @@ fun ChatDetailScreen(
                                     modifier = Modifier.padding(vertical = 10.dp)
                                 )
                             }
-                            Box(
-                                modifier = Modifier.padding(top = if (firstInGroup) 8.dp else 2.dp)
+                            BoxWithConstraints(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = if (firstInGroup) 8.dp else 2.dp)
                             ) {
                                 MessageBubble(
+                                    maxBubbleWidth = maxWidth * 0.78f,
+                                    seenAtMs = seenAtForMessage(msg),
                                     message = msg,
                                     showSenderName = firstInGroup &&
                                         (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL),
@@ -992,6 +1052,89 @@ fun ChatDetailScreen(
                         }
                     }
                 }
+            }
+        }
+        }
+    }
+
+    if (showAttachMenu) {
+        ModalBottomSheet(
+            onDismissRequest = { showAttachMenu = false },
+            containerColor = scheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.chat_attach),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachTile(
+                        icon = Icons.Filled.PhotoLibrary,
+                        label = stringResource(R.string.chat_attach_photo_video),
+                        color = scheme.primary,
+                        testTag = "attach_photo_button",
+                        onClick = {
+                            showAttachMenu = false
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(
+                                    ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                                )
+                            )
+                        }
+                    )
+                    AttachTile(
+                        icon = Icons.Filled.AttachFile,
+                        label = stringResource(R.string.chat_attach_file),
+                        color = scheme.secondary,
+                        testTag = "attach_file_button",
+                        onClick = {
+                            showAttachMenu = false
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        }
+                    )
+                    AttachTile(
+                        icon = Icons.Filled.EmojiEmotions,
+                        label = stringResource(R.string.sticker_picker),
+                        color = scheme.tertiary,
+                        onClick = {
+                            showAttachMenu = false
+                            showStickerPicker = true
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachTile(
+                        icon = Icons.Filled.Poll,
+                        label = stringResource(R.string.poll_create),
+                        color = scheme.secondary,
+                        onClick = {
+                            showAttachMenu = false
+                            showPollDialog = true
+                        }
+                    )
+                    AttachTile(
+                        icon = Icons.Filled.Schedule,
+                        label = stringResource(R.string.schedule_message),
+                        color = scheme.primary,
+                        onClick = {
+                            showAttachMenu = false
+                            showScheduleMenu = true
+                        }
+                    )
+                    Spacer(modifier = Modifier.width(76.dp))
+                }
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
@@ -1215,7 +1358,7 @@ fun ChatDetailScreen(
                                     " / " + stringResource(R.string.poll_option, 2)
                             )
                         },
-                        placeholder = { Text("Yes\nNo") },
+                        placeholder = { Text(stringResource(R.string.poll_options_placeholder)) },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -1563,6 +1706,8 @@ private const val GROUP_GAP_MS = 5 * 60 * 1000L
 @Composable
 private fun MessageBubble(
     message: MessageEntity,
+    maxBubbleWidth: Dp = 312.dp,
+    seenAtMs: Long = 0L,
     showSenderName: Boolean,
     isLastInGroup: Boolean,
     isPlayingVoice: Boolean,
@@ -1604,7 +1749,7 @@ private fun MessageBubble(
             Surface(
                 color = scheme.surfaceVariant,
                 shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.widthIn(max = 312.dp)
+                modifier = Modifier.widthIn(max = maxBubbleWidth)
                     .combinedClickable(onClick = {}, onLongClick = onLongPress)
             ) {
                 Text(
@@ -1648,7 +1793,7 @@ private fun MessageBubble(
             shape = bubbleShape,
             border = if (fromMe) null else BorderStroke(1.dp, scheme.outlineVariant),
             modifier = Modifier
-                .widthIn(max = 312.dp)
+                .widthIn(max = maxBubbleWidth)
                 .clip(bubbleShape)
                 .combinedClickable(
                     onClick = {},
@@ -2040,6 +2185,17 @@ private fun MessageBubble(
                         )
                         Spacer(Modifier.width(4.dp))
                     }
+                    if (seenAtMs > 0L) {
+                        Text(
+                            text = stringResource(
+                                R.string.msg_seen_at, formatMessageTime(seenAtMs)
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = metaColor
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
                     Text(
                         text = formatMessageTime(message.timestamp),
                         style = MaterialTheme.typography.labelSmall,
@@ -2050,7 +2206,7 @@ private fun MessageBubble(
                         DeliveryStatusIcon(
                             deliveryStatus = message.deliveryStatus,
                             tint = metaColor,
-                            readTint = scheme.secondaryContainer
+                            readTint = scheme.secondary
                         )
                         if (message.deliveryStatus == "FAILED") {
                             Spacer(Modifier.width(4.dp))
@@ -2064,5 +2220,43 @@ private fun MessageBubble(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AttachTile(
+    icon: ImageVector,
+    label: String,
+    color: Color,
+    testTag: String? = null,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.width(76.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = color.copy(alpha = 0.16f),
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onClick)
+                .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(26.dp))
+            }
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

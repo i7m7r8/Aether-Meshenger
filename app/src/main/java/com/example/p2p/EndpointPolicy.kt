@@ -1,6 +1,7 @@
 package com.example.p2p
 
 import kotlinx.coroutines.CompletableDeferred
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -692,20 +693,39 @@ object DedupPolicy {
 object FragPolicy {
     const val MAX_UDP_FRAME_CHARS = 1_100
     const val FRAG_CHUNK_CHARS = 900
+    /** Incomplete reassembly expires this long after its LAST fragment
+     *  (not after creation: a slow-but-progressing transfer survives). */
+    const val FRAG_EXPIRY_MS = 20_000L
+    /** A completed fragId is tombstoned this long so retransmitted
+     *  copies of an already-reassembled frame are dropped instead of
+     *  being reassembled and re-processed. Deterministic fragIds make
+     *  retransmits collide with the tombstone by construction. */
+    const val FRAG_TOMBSTONE_MS = 120_000L
     fun needsFragment(frame: String): Boolean = frame.length > MAX_UDP_FRAME_CHARS
     fun chunk(frame: String): List<String> = frame.chunked(FRAG_CHUNK_CHARS)
+    /** Deterministic fragId: sha256(frame).take(16). Every retransmit /
+     *  parallel copy of the same frame mints the SAME id, so copies
+     *  merge into one reassembly buffer (and hit the completed
+     *  tombstone) instead of racing rival buffers that each starve. */
+    fun fragIdFor(frame: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(frame.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }.take(16)
     fun buildFrag(senderNodeId: String, fragId: String, idx: Int, total: Int, chunk: String): String =
         "A2|FRAG|$senderNodeId|$fragId|$idx|$total|$chunk"
     /** Returns (fragId, idx, total, chunk) or null. split limit=7 keeps
-     *  '|' characters inside the chunk intact. */
+     *  '|' characters inside the chunk intact. The sender must be a
+     *  canonical 40-hex nodeId: anything else can never verify after
+     *  reassembly and only wastes a buffer slot. */
     fun parseFrag(line: String): FragParts? {
         val parts = line.split("|", limit = 7)
         if (parts.size < 7 || parts[0] != "A2" || parts[1] != "FRAG") return null
+        val sender = NodeIdPolicy.canonical(parts[2]) ?: return null
         val idx = parts[4].toIntOrNull() ?: return null
         val total = parts[5].toIntOrNull() ?: return null
         if (total <= 0 || total > MAX_FRAG_TOTAL || idx !in 0 until total) return null
         if (parts[3].isBlank() || parts[6].length > FRAG_CHUNK_CHARS + 64) return null
-        return FragParts(parts[3], idx, total, parts[6], senderNodeId = parts[2])
+        return FragParts(parts[3], idx, total, parts[6], senderNodeId = sender)
     }
     const val MAX_FRAG_TOTAL = 128
     /** Reassembly key: sender-scoped so two peers reusing a fragId (or a

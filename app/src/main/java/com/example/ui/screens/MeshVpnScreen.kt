@@ -50,19 +50,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.local.PeerEntity
 import com.example.data.repository.SecurityAndNetworkSettings
 import com.example.p2p.FileChunker
 import com.example.p2p.P2pEngineTelemetry
 import com.example.ui.components.NodeAvatar
 import com.example.ui.components.StatusPill
-import com.example.ui.theme.CrimsonAlert
-import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.ObsidianSurfaceHigh
-import com.example.ui.theme.ObsidianSurfaceVariant
-import com.example.ui.theme.QuantumCyan
 import com.example.vpn.MeshAddressing
 import com.example.vpn.MeshVpnState
 
@@ -94,6 +90,7 @@ fun MeshVpnScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
     var showAddPeerDialog by remember { mutableStateOf(false) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -118,7 +115,7 @@ fun MeshVpnScreen(
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+                colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -127,23 +124,25 @@ fun MeshVpnScreen(
                 ) {
                     StatusPill(
                         label = when {
-                            vpnState.running && ownIp.isNotBlank() -> "MESH VPN ON • $ownIp"
-                            vpnState.running -> "MESH VPN ON"
-                            else -> "MESH VPN OFF"
+                            vpnState.running && ownIp.isNotBlank() ->
+                                stringResource(R.string.vpn_on_with_ip, ownIp)
+                            vpnState.running -> stringResource(R.string.vpn_on)
+                            else -> stringResource(R.string.vpn_off)
                         },
-                        color = if (vpnState.running) MeshEmerald else QuantumCyan
+                        color = if (vpnState.running) scheme.secondary else scheme.primary
                     )
                     Text(
-                        text = "Mesh VPN",
+                        text = stringResource(R.string.vpn_title),
                         style = MaterialTheme.typography.headlineMedium
                     )
                     Text(
                         text = if (vpnState.running) {
-                            "Other apps on this phone can reach mesh peers at their 10.66.x.y addresses. " +
-                                "Your mesh address is ${ownIp.ifBlank { "being assigned" }}."
+                            stringResource(
+                                R.string.vpn_body_on,
+                                ownIp.ifBlank { stringResource(R.string.vpn_address_assigning) }
+                            )
                         } else {
-                            "Turn this on to reach mesh peers at their 10.66.x.y addresses from other apps " +
-                                "on this phone."
+                            stringResource(R.string.vpn_body_off)
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -151,17 +150,16 @@ fun MeshVpnScreen(
 
                     if (vpnState.restartRequired) {
                         Text(
-                            text = "Your mesh address changed while the VPN was running. " +
-                                "Stop and start it again to apply the new address.",
+                            text = stringResource(R.string.vpn_restart_required),
                             style = MaterialTheme.typography.bodySmall,
-                            color = CrimsonAlert
+                            color = scheme.error
                         )
                     }
                     vpnState.lastError?.let { error ->
                         Text(
                             text = error,
                             style = MaterialTheme.typography.bodySmall,
-                            color = CrimsonAlert
+                            color = scheme.error
                         )
                     }
 
@@ -179,8 +177,8 @@ fun MeshVpnScreen(
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (vpnState.running) CrimsonAlert else MeshEmerald,
-                            contentColor = if (vpnState.running) Color.White else ObsidianBg
+                            containerColor = if (vpnState.running) scheme.error else scheme.secondary,
+                            contentColor = if (vpnState.running) scheme.onError else scheme.onSecondary
                         ),
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
@@ -191,7 +189,7 @@ fun MeshVpnScreen(
                         Icon(Icons.Filled.PowerSettingsNew, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (vpnState.running) "Stop mesh VPN" else "Start mesh VPN",
+                            text = stringResource(if (vpnState.running) R.string.vpn_stop else R.string.vpn_start),
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
@@ -201,13 +199,13 @@ fun MeshVpnScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        MetricTile("Sent", FileChunker.formatBytes(vpnState.txBytes), QuantumCyan)
-                        MetricTile("Received", FileChunker.formatBytes(vpnState.rxBytes), MeshEmerald)
-                        MetricTile("Dropped", vpnState.packetsDropped.toString(), CrimsonAlert)
-                        MetricTile("Routed peers", vpnState.peerCount.toString(), QuantumCyan)
+                        MetricTile(stringResource(R.string.vpn_sent), FileChunker.formatBytes(vpnState.txBytes), scheme.primary)
+                        MetricTile(stringResource(R.string.vpn_received), FileChunker.formatBytes(vpnState.rxBytes), scheme.secondary)
+                        MetricTile(stringResource(R.string.vpn_dropped), vpnState.packetsDropped.toString(), scheme.error)
+                        MetricTile(stringResource(R.string.vpn_routed_peers), vpnState.peerCount.toString(), scheme.primary)
                     }
                     Text(
-                        text = "MTU ${vpnState.mtu} • P2P listen port ${p2pTelemetry.listenPort}",
+                        text = stringResource(R.string.vpn_mtu_port, vpnState.mtu, p2pTelemetry.listenPort),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -219,33 +217,19 @@ fun MeshVpnScreen(
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+                colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("What this does", style = MaterialTheme.typography.titleMedium)
-                    ExplainerLine(
-                        "Mesh-only: only traffic to 10.66.0.0/16 (mesh peers) goes through this VPN, " +
-                            "sealed per peer and carried over the peer-to-peer connection. " +
-                            "Internet and Wi-Fi traffic is not routed, filtered, or hidden by it — " +
-                            "there is no kill switch and no DNS interception."
-                    )
-                    ExplainerLine(
-                        "Android allows one active VPN at a time. Starting this VPN replaces any other " +
-                            "VPN app, and starting another VPN app stops this one."
-                    )
-                    ExplainerLine(
-                        "A peer is reachable only while both devices are online and connected as peers; " +
-                            "traffic to unknown or offline mesh addresses is dropped and counted above."
-                    )
+                    Text(stringResource(R.string.vpn_what_title), style = MaterialTheme.typography.titleMedium)
+                    ExplainerLine(stringResource(R.string.vpn_explainer_mesh))
+                    ExplainerLine(stringResource(R.string.vpn_explainer_one_vpn))
+                    ExplainerLine(stringResource(R.string.vpn_explainer_reachable))
                     if (settings.torParanoidMode) {
-                        ExplainerLine(
-                            "Tor paranoid mode does not change this VPN: mesh VPN packets travel directly " +
-                                "peer-to-peer, not through Tor."
-                        )
+                        ExplainerLine(stringResource(R.string.vpn_explainer_tor))
                     }
                     Text(
                         text = p2pTelemetry.statusBanner,
@@ -264,9 +248,9 @@ fun MeshVpnScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Mesh peers", style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(R.string.vpn_peers_title), style = MaterialTheme.typography.titleLarge)
                     Text(
-                        text = "$onlinePeers of ${peers.size} online",
+                        text = stringResource(R.string.vpn_peers_online, onlinePeers, peers.size),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -275,7 +259,7 @@ fun MeshVpnScreen(
                     OutlinedButton(onClick = onOpenQrScanner) {
                         Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Scan QR")
+                        Text(stringResource(R.string.vpn_scan_qr))
                     }
                     OutlinedButton(
                         onClick = { showAddPeerDialog = true },
@@ -283,7 +267,7 @@ fun MeshVpnScreen(
                     ) {
                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Add")
+                        Text(stringResource(R.string.action_add))
                     }
                 }
             }
@@ -293,17 +277,16 @@ fun MeshVpnScreen(
             item {
                 Card(
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceHigh),
+                    colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainer),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier.padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("No mesh peers yet", style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(R.string.vpn_no_peers_title), style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Peers on your Wi-Fi appear automatically, or scan a peer's QR code to pair. " +
-                                "Once a peer is online, it gets a 10.66.x.y mesh address here.",
+                            text = stringResource(R.string.vpn_no_peers_body),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -318,7 +301,7 @@ fun MeshVpnScreen(
             }
             Card(
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceHigh),
+                colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainer),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -344,22 +327,26 @@ fun MeshVpnScreen(
                                     .size(8.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (peer.isOnline) MeshEmerald
-                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                        if (peer.isOnline) scheme.secondary
+                                        else scheme.onSurfaceVariant
                                     )
                             )
                             Text(peer.displayName, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = if (peer.isOnline) "Online" else "Offline",
+                                text = stringResource(if (peer.isOnline) R.string.presence_online else R.string.common_offline),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (peer.isOnline) MeshEmerald
-                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (peer.isOnline) scheme.secondary
+                                else scheme.onSurfaceVariant
                             )
                         }
                         Text(
-                            text = if (meshIp != null) "Mesh address $meshIp" else "Mesh address unavailable",
+                            text = if (meshIp != null) {
+                                stringResource(R.string.vpn_mesh_address, meshIp)
+                            } else {
+                                stringResource(R.string.vpn_mesh_address_unavailable)
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = QuantumCyan
+                            color = scheme.primary
                         )
                         val endpoint = when {
                             peer.ipAddress.isNotBlank() && peer.port > 0 -> "${peer.ipAddress}:${peer.port}"
@@ -368,7 +355,7 @@ fun MeshVpnScreen(
                         }
                         val detail = listOfNotNull(
                             endpoint,
-                            if (peer.latencyMs > 0) "${peer.latencyMs} ms RTT" else null
+                            if (peer.latencyMs > 0) stringResource(R.string.vpn_rtt, peer.latencyMs) else null
                         ).joinToString(" • ")
                         if (detail.isNotEmpty()) {
                             Text(
@@ -381,9 +368,9 @@ fun MeshVpnScreen(
                     IconButton(onClick = { onTogglePeerVerified(peer) }) {
                         Icon(
                             imageVector = if (peer.isVerified) Icons.Filled.VerifiedUser else Icons.Filled.Shield,
-                            contentDescription = if (peer.isVerified) "Peer verified" else "Verify peer key",
-                            tint = if (peer.isVerified) MeshEmerald
-                            else MaterialTheme.colorScheme.onSurfaceVariant
+                            contentDescription = stringResource(if (peer.isVerified) R.string.vpn_peer_verified else R.string.vpn_verify_peer),
+                            tint = if (peer.isVerified) scheme.secondary
+                            else scheme.onSurfaceVariant
                         )
                     }
                 }
@@ -398,20 +385,20 @@ fun MeshVpnScreen(
         var nodeId by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showAddPeerDialog = false },
-            title = { Text("Add mesh peer") },
+            title = { Text(stringResource(R.string.vpn_add_peer_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = alias,
                         onValueChange = { alias = it },
-                        label = { Text("Alias") },
+                        label = { Text(stringResource(R.string.vpn_alias_label)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = ip,
                         onValueChange = { ip = it },
-                        label = { Text("LAN IP or .onion host") },
+                        label = { Text(stringResource(R.string.vpn_host_label)) },
                         placeholder = { Text("192.168.1.55") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -419,14 +406,14 @@ fun MeshVpnScreen(
                     OutlinedTextField(
                         value = port,
                         onValueChange = { port = it.filter { c -> c.isDigit() } },
-                        label = { Text("P2P port") },
+                        label = { Text(stringResource(R.string.new_peer_port_label)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = nodeId,
                         onValueChange = { nodeId = it },
-                        label = { Text("Node ID (optional)") },
+                        label = { Text(stringResource(R.string.new_peer_node_id_optional_label)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -436,10 +423,10 @@ fun MeshVpnScreen(
                 Button(onClick = {
                     onAddPeer(alias, ip, port.toIntOrNull() ?: 42420, nodeId)
                     showAddPeerDialog = false
-                }) { Text("Add") }
+                }) { Text(stringResource(R.string.action_add)) }
             },
             dismissButton = {
-                TextButton(onClick = { showAddPeerDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showAddPeerDialog = false }) { Text(stringResource(R.string.action_cancel)) }
             }
         )
     }

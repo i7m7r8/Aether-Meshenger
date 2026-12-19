@@ -60,18 +60,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
 import com.example.p2p.ParsedPeerQr
 import com.example.p2p.QrContactCodec
 import com.example.ui.components.StatusPill
-import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.ObsidianSurfaceHigh
-import com.example.ui.theme.QuantumCyan
-import com.example.ui.theme.TorViolet
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -88,6 +85,11 @@ fun QrScannerScreen(
     BackHandler(onBack = onBack)
 
     val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    val errNoQrImage = stringResource(R.string.scanner_err_no_qr_image)
+    val errDecode = stringResource(R.string.scanner_err_decode)
+    val errOpenImage = stringResource(R.string.scanner_err_open_image)
+    val errInvalidUri = stringResource(R.string.scanner_err_invalid_uri)
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -125,14 +127,14 @@ fun QrScannerScreen(
                         if (parsed != null) {
                             onPeerScanned(parsed)
                         } else {
-                            onScanError("No valid AetherMesh peer QR found in selected image")
+                            onScanError(errNoQrImage)
                         }
                     }
                     .addOnFailureListener {
-                        onScanError("Could not decode QR from image")
+                        onScanError(errDecode)
                     }
             }.onFailure {
-                onScanError("Unable to open selected image")
+                onScanError(errOpenImage)
             }
         }
     }
@@ -161,7 +163,7 @@ fun QrScannerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianBg)
+            .background(Color.Black)
     ) {
         if (hasCameraPermission) {
             AndroidView(
@@ -201,18 +203,18 @@ fun QrScannerScreen(
                 Icon(
                     Icons.Filled.QrCodeScanner,
                     contentDescription = null,
-                    tint = QuantumCyan,
+                    tint = scheme.primary,
                     modifier = Modifier.size(60.dp)
                 )
-                Text("Camera access needed to scan QR", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.scanner_camera_needed), style = MaterialTheme.typography.titleMedium, color = Color.White)
                 Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
-                    Text("Grant Camera Permission")
+                    Text(stringResource(R.string.scanner_grant_camera))
                 }
             }
         }
 
         // Reticle overlay
-        val frameColor = if (torParanoidMode) TorViolet else MeshEmerald
+        val frameColor = if (torParanoidMode) scheme.tertiary else scheme.secondary
         Canvas(modifier = Modifier.fillMaxSize()) {
             val boxSize = size.minDimension * 0.66f
             val left = (size.width - boxSize) / 2f
@@ -235,16 +237,16 @@ fun QrScannerScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Surface(shape = RoundedCornerShape(50), color = ObsidianBg.copy(alpha = 0.75f)) {
+            Surface(shape = RoundedCornerShape(50), color = Color.Black.copy(alpha = 0.75f)) {
                 IconButton(onClick = onBack, modifier = Modifier.testTag("qr_scanner_back")) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close scanner", tint = Color.White)
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.scanner_close), tint = Color.White)
                 }
             }
             StatusPill(
-                label = if (torParanoidMode) "PARANOID QR GUARD • ONION ONLY" else "NORMAL + ONION QR SCANNER",
-                color = if (torParanoidMode) TorViolet else QuantumCyan
+                label = stringResource(if (torParanoidMode) R.string.scanner_pill_paranoid else R.string.scanner_pill_normal),
+                color = if (torParanoidMode) scheme.tertiary else scheme.primary
             )
-            Surface(shape = RoundedCornerShape(50), color = ObsidianBg.copy(alpha = 0.75f)) {
+            Surface(shape = RoundedCornerShape(50), color = Color.Black.copy(alpha = 0.75f)) {
                 IconButton(
                     onClick = {
                         val next = !torchEnabled
@@ -254,8 +256,8 @@ fun QrScannerScreen(
                 ) {
                     Icon(
                         if (torchEnabled) Icons.Filled.FlashlightOn else Icons.Filled.FlashlightOff,
-                        contentDescription = "Toggle flashlight",
-                        tint = if (torchEnabled) MeshEmerald else Color.White
+                        contentDescription = stringResource(R.string.scanner_toggle_flash),
+                        tint = if (torchEnabled) scheme.secondary else Color.White
                     )
                 }
             }
@@ -263,7 +265,7 @@ fun QrScannerScreen(
 
         // Bottom Controls
         Surface(
-            color = ObsidianSurfaceHigh.copy(alpha = 0.92f),
+            color = scheme.surfaceContainerHigh.copy(alpha = 0.95f),
             shape = RoundedCornerShape(24.dp),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -276,11 +278,10 @@ fun QrScannerScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = if (torParanoidMode) {
-                        "Paranoid Mode strips clearnet LAN IPs and connects exclusively via Tor .onion circuit."
-                    } else {
-                        "Point camera at an AetherMesh QR card to exchange quantum keys & add contact."
-                    },
+                    text = stringResource(
+                        if (torParanoidMode) R.string.scanner_hint_paranoid
+                        else R.string.scanner_hint_normal
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -298,7 +299,7 @@ fun QrScannerScreen(
                     ) {
                         Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Gallery QR")
+                        Text(stringResource(R.string.scanner_gallery))
                     }
                     Button(
                         onClick = { showPasteDialog = true },
@@ -306,7 +307,7 @@ fun QrScannerScreen(
                     ) {
                         Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Paste URI")
+                        Text(stringResource(R.string.scanner_paste_uri))
                     }
                 }
             }
@@ -317,7 +318,7 @@ fun QrScannerScreen(
         var uriInput by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showPasteDialog = false },
-            title = { Text("Paste AetherMesh Contact URI") },
+            title = { Text(stringResource(R.string.scanner_paste_title)) },
             text = {
                 OutlinedTextField(
                     value = uriInput,
@@ -334,12 +335,12 @@ fun QrScannerScreen(
                         showPasteDialog = false
                         onPeerScanned(parsed)
                     } else {
-                        onScanError("Invalid AetherMesh contact URI")
+                        onScanError(errInvalidUri)
                     }
-                }) { Text("Add Contact") }
+                }) { Text(stringResource(R.string.scanner_add_contact)) }
             },
             dismissButton = {
-                TextButton(onClick = { showPasteDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showPasteDialog = false }) { Text(stringResource(R.string.action_cancel)) }
             }
         )
     }

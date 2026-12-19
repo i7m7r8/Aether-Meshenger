@@ -55,8 +55,6 @@ import com.example.ui.VlcPlaybackRequest
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.QuantumCyan
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
@@ -207,7 +205,7 @@ fun VlcPlayerScreen(
                 CircularProgressIndicator(color = QuantumCyan)
                 if (isLocalTorrentBridge && torrentStatus != null) {
                     Surface(
-                        color = ObsidianBg.copy(alpha = 0.78f),
+                        color = Color.Black.copy(alpha = 0.78f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text(
@@ -223,7 +221,7 @@ fun VlcPlayerScreen(
 
         errorMessage?.let { err ->
             Surface(
-                color = ObsidianBg.copy(alpha = 0.88f),
+                color = Color.Black.copy(alpha = 0.88f),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -240,7 +238,7 @@ fun VlcPlayerScreen(
 
         // Top Bar
         Surface(
-            color = ObsidianBg.copy(alpha = 0.72f),
+            color = Color.Black.copy(alpha = 0.72f),
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
@@ -311,7 +309,7 @@ fun VlcPlayerScreen(
 
         // Bottom Transport Controls
         Surface(
-            color = ObsidianSurfaceHigh.copy(alpha = 0.86f),
+            color = Color.Black.copy(alpha = 0.86f),
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
             modifier = Modifier
                 .fillMaxWidth()

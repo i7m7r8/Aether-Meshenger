@@ -21,6 +21,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
@@ -143,7 +147,7 @@ fun NodeTorScreen(
 
         // Profile / local identity (Jami-style account card)
         item {
-            SettingsSection(title = stringResource(R.string.account_section_profile)) {
+            SettingsSection(title = stringResource(R.string.account_section_profile), icon = Icons.Filled.Person) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -283,7 +287,7 @@ fun NodeTorScreen(
 
         // Peer discovery / network status, from telemetry as passed in.
         item {
-            SettingsSection(title = stringResource(R.string.account_section_network)) {
+            SettingsSection(title = stringResource(R.string.account_section_network), icon = Icons.Filled.Hub) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -381,7 +385,7 @@ fun NodeTorScreen(
                     pm?.isIgnoringBatteryOptimizations(context.packageName) == true
                 }.getOrDefault(false)
             }
-            SettingsSection(title = stringResource(R.string.diag_node_title)) {
+            SettingsSection(title = stringResource(R.string.diag_node_title), icon = Icons.Filled.Hub) {
                 val on = stringResource(R.string.diag_on)
                 val off = stringResource(R.string.diag_off)
                 val never = stringResource(R.string.diag_never)
@@ -487,7 +491,7 @@ fun NodeTorScreen(
         }
 
         item {
-            SettingsSection(title = stringResource(R.string.account_section_tor)) {
+            SettingsSection(title = stringResource(R.string.account_section_tor), icon = Icons.Filled.VisibilityOff) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -633,7 +637,7 @@ fun NodeTorScreen(
 
         // Privacy
         item {
-            SettingsSection(title = stringResource(R.string.account_section_privacy)) {
+            SettingsSection(title = stringResource(R.string.account_section_privacy), icon = Icons.Filled.Shield) {
                 ToggleRow(
                     title = stringResource(R.string.privacy_screenshot_title),
                     subtitle = stringResource(R.string.privacy_screenshot_subtitle),
@@ -652,7 +656,7 @@ fun NodeTorScreen(
 
         // Calls & files
         item {
-            SettingsSection(title = stringResource(R.string.account_section_calls_files)) {
+            SettingsSection(title = stringResource(R.string.account_section_calls_files), icon = Icons.Filled.Videocam) {
                 ToggleRow(
                     title = stringResource(R.string.calls_high_res_title),
                     subtitle = stringResource(R.string.calls_high_res_subtitle),
@@ -677,7 +681,7 @@ fun NodeTorScreen(
         }
 
         item {
-            SettingsSection(title = stringResource(R.string.settings_theme)) {
+            SettingsSection(title = stringResource(R.string.settings_section_chats_appearance), icon = Icons.Filled.Palette) {
                 ToggleRow(
                     title = stringResource(R.string.settings_read_receipts),
                     subtitle = stringResource(R.string.settings_read_receipts_desc),
@@ -710,11 +714,15 @@ fun NodeTorScreen(
                     style = MaterialTheme.typography.titleSmall
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("system", "light", "dark").forEach { mode ->
+                    listOf(
+                        "system" to R.string.theme_system,
+                        "light" to R.string.theme_light,
+                        "dark" to R.string.theme_dark
+                    ).forEach { (mode, labelRes) ->
                         FilterChip(
                             selected = settings.themeMode == mode,
                             onClick = { onSetThemeMode(mode) },
-                            label = { Text(mode) }
+                            label = { Text(stringResource(labelRes)) }
                         )
                     }
                 }
@@ -737,11 +745,15 @@ fun NodeTorScreen(
                     style = MaterialTheme.typography.titleSmall
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("none", "dots", "gradient").forEach { wp ->
+                    listOf(
+                        "none" to R.string.wallpaper_none,
+                        "dots" to R.string.wallpaper_dots,
+                        "gradient" to R.string.wallpaper_gradient
+                    ).forEach { (wp, labelRes) ->
                         FilterChip(
                             selected = settings.chatWallpaper == wp,
                             onClick = { onSetWallpaper(wp) },
-                            label = { Text(wp) }
+                            label = { Text(stringResource(labelRes)) }
                         )
                     }
                 }
@@ -775,7 +787,7 @@ fun NodeTorScreen(
 
         // App updates (GitHub Releases, delta download)
         item {
-        SettingsSection(title = stringResource(R.string.update_section_title)) {
+        SettingsSection(title = stringResource(R.string.update_section_title), icon = Icons.Filled.Refresh) {
             ToggleRow(
                 title = stringResource(R.string.update_auto_title),
                 subtitle = stringResource(R.string.update_auto_subtitle),
@@ -853,16 +865,36 @@ fun NodeTorScreen(
 @Composable
 private fun SettingsSection(
     title: String,
+    icon: ImageVector,
     content: @Composable () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
-            color = scheme.primary,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.padding(start = 4.dp)
-        )
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(scheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = scheme.onPrimaryContainer,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = scheme.primary
+            )
+        }
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),

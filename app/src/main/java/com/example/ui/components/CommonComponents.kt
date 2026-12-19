@@ -1,6 +1,11 @@
 package com.example.ui.components
 
 import android.text.format.DateUtils
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,9 +47,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -432,7 +440,7 @@ fun DeliveryStatusIcon(
         imageVector = icon,
         contentDescription = stringResource(descriptionRes),
         tint = color,
-        modifier = modifier.size(15.dp)
+        modifier = modifier.size(16.dp)
     )
 }
 
@@ -489,3 +497,42 @@ fun formatRelativeTime(timestampMs: Long): String {
 /** Clock time for a message bubble, e.g. 14:32. */
 fun formatMessageTime(timestampMs: Long): String =
     SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+
+/**
+ * Animated three-dot typing indicator (Signal/Jami style): dots pulse in
+ * sequence. Purely decorative next to a localized "typing…" label, so it
+ * carries no content description of its own.
+ */
+@Composable
+fun TypingDots(
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    dotSize: Dp = 6.dp
+) {
+    val transition = rememberInfiniteTransition(label = "typing_dots")
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        repeat(3) { index ->
+            val phase by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 900, delayMillis = index * 150),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "typing_dot_$index"
+            )
+            Box(
+                modifier = Modifier
+                    .size(dotSize)
+                    .scale(0.7f + 0.45f * phase)
+                    .alpha(0.35f + 0.65f * phase)
+                    .clip(CircleShape)
+                    .background(color)
+            )
+        }
+    }
+}

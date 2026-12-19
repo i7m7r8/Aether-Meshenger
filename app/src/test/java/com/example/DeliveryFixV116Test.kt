@@ -97,7 +97,7 @@ class DeliveryFixV116Test {
         val chunks = FragPolicy.chunk(frame)
         assertTrue(chunks.all { it.length <= 900 })
         val frags = chunks.mapIndexed { idx, chunk ->
-            FragPolicy.buildFrag("node", "frag1", idx, chunks.size, chunk)
+            FragPolicy.buildFrag("0123456789abcdef0123456789abcdef01234567", "frag1", idx, chunks.size, chunk)
         }
         // Every frag fits one safe datagram and parses with limit=7,
         // preserving '|' inside chunks; reassembly is exact.

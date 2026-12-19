@@ -73,12 +73,6 @@ import androidx.core.content.ContextCompat
 import com.example.ui.CallOverlayUiState
 import com.example.ui.components.NodeAvatar
 import com.example.ui.components.StatusPill
-import com.example.ui.theme.AmberAlert
-import com.example.ui.theme.CrimsonAlert
-import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.ObsidianSurfaceHigh
-import com.example.ui.theme.QuantumCyan
 import kotlinx.coroutines.delay
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
@@ -127,6 +121,7 @@ fun CallScreen(
     onEndCall: () -> Unit
 ) {
     BackHandler(onBack = onEndCall)
+    val scheme = MaterialTheme.colorScheme
 
     // Engine disposal is deferred until here: disposing engine/EGL/tracks
     // while a SurfaceViewRenderer is still attached with a sink can abort
@@ -200,7 +195,7 @@ fun CallScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianBg)
+            .background(scheme.background)
     ) {
         if (showRemoteVideo) {
             VideoTrackRenderer(
@@ -233,13 +228,39 @@ fun CallScreen(
                     .width(108.dp)
                     .height(144.dp)
             ) {
-                VideoTrackRenderer(
-                    track = localVideoTrack,
-                    eglContext = eglContext,
-                    mirror = !callState.isScreenShare && callState.isFrontCamera,
-                    zOrderMediaOverlay = true,
-                    modifier = Modifier.fillMaxSize()
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    VideoTrackRenderer(
+                        track = localVideoTrack,
+                        eglContext = eglContext,
+                        mirror = !callState.isScreenShare && callState.isFrontCamera,
+                        zOrderMediaOverlay = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (callState.isVideo && !callState.isScreenShare) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                                .size(36.dp)
+                        ) {
+                            IconButton(
+                                onClick = onToggleCamera,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("flip_camera_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.Cameraswitch,
+                                    contentDescription = stringResource(R.string.call_flip),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -258,48 +279,52 @@ fun CallScreen(
             ) {
                 StatusPill(
                     label = when {
-                        callState.isScreenShare -> "Sharing your screen"
+                        callState.isScreenShare -> stringResource(R.string.call_sharing_screen)
+                        stateLabel == "connected" -> stringResource(R.string.call_connected)
+                        stateLabel == "failed" -> stringResource(R.string.call_failed)
+                        stateLabel == "disconnected" -> stringResource(R.string.call_disconnected)
+                        stateLabel == "connecting" -> stringResource(R.string.call_connecting)
                         else -> stateLabel.replaceFirstChar { it.uppercase() }
                     },
                     color = when {
-                        callState.isConnected -> MeshEmerald
-                        stateLabel == "failed" -> CrimsonAlert
-                        else -> AmberAlert
+                        callState.isConnected -> scheme.secondary
+                        stateLabel == "failed" -> scheme.error
+                        else -> scheme.tertiary
                     }
                 )
                 if (callState.isConnected) {
-                    StatusPill(label = formattedTime, color = QuantumCyan)
+                    StatusPill(label = formattedTime, color = scheme.primary)
                 }
             }
             Surface(
-                color = ObsidianBg.copy(alpha = 0.72f),
+                color = scheme.surfaceContainerHigh.copy(alpha = 0.92f),
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                     Text(
                         text = callState.peerName,
                         style = MaterialTheme.typography.titleLarge,
-                        color = Color.White
+                        color = scheme.onSurface
                     )
                     if (callState.signalingWarning.isNotBlank()) {
                         Text(
                             text = stringResource(R.string.call_signaling_not_acked),
                             style = MaterialTheme.typography.labelMedium,
-                            color = AmberAlert
+                            color = scheme.tertiary
                         )
                     }
                     if (callState.iceDiagnostics.isNotBlank()) {
                         Text(
                             text = callState.iceDiagnostics,
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.75f)
+                            color = scheme.onSurfaceVariant
                         )
                     }
                     if (sasEmojis.isNotBlank()) {
                         Text(
-                            text = "Verify with your peer: $sasEmojis",
+                            text = stringResource(R.string.call_verify_peer, sasEmojis),
                             style = MaterialTheme.typography.labelMedium,
-                            color = MeshEmerald
+                            color = scheme.secondary
                         )
                     }
                 }
@@ -308,8 +333,8 @@ fun CallScreen(
                 // Honest limit: WebRTC media is direct UDP and does not go
                 // through Tor, so peers see each other's IP address.
                 StatusPill(
-                    label = "Tor mode: calls connect directly, not via Tor",
-                    color = AmberAlert
+                    label = stringResource(R.string.call_tor_direct),
+                    color = scheme.tertiary
                 )
             }
             if (callState.isVideo && !hasCameraPermission) {
@@ -320,21 +345,21 @@ fun CallScreen(
                         )
                     }
                 ) {
-                    Text("Grant camera permission")
+                    Text(stringResource(R.string.call_grant_camera))
                 }
             }
             if (!hasAudioPermission) {
                 Text(
-                    text = "Microphone permission not granted — your peer cannot hear you.",
+                    text = stringResource(R.string.call_mic_not_granted),
                     style = MaterialTheme.typography.labelMedium,
-                    color = AmberAlert
+                    color = scheme.tertiary
                 )
             }
         }
 
         // Controls dock.
         Surface(
-            color = ObsidianSurfaceHigh.copy(alpha = 0.92f),
+            color = scheme.surfaceContainerHigh.copy(alpha = 0.95f),
             shape = RoundedCornerShape(28.dp),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -351,28 +376,21 @@ fun CallScreen(
             ) {
                 CallControl(
                     icon = if (callState.isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                    label = if (callState.isMuted) "Unmute" else "Mute",
+                    label = stringResource(if (callState.isMuted) R.string.call_unmute else R.string.call_mute),
                     active = callState.isMuted,
                     onClick = onToggleMute
                 )
                 CallControl(
                     icon = if (callState.isSpeakerOn) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
-                    label = "Speaker",
+                    label = stringResource(R.string.call_speaker),
                     active = callState.isSpeakerOn,
                     onClick = onToggleSpeaker
                 )
                 CallControl(
                     icon = if (callState.isVideo) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
-                    label = "Video",
+                    label = stringResource(R.string.chat_video),
                     active = callState.isVideo,
                     onClick = onToggleVideo
-                )
-                CallControl(
-                    icon = Icons.Filled.Cameraswitch,
-                    label = "Flip",
-                    active = false,
-                    enabled = callState.isVideo && !callState.isScreenShare,
-                    onClick = onToggleCamera
                 )
                 CallControl(
                     icon = if (callState.isScreenShare) {
@@ -380,7 +398,7 @@ fun CallScreen(
                     } else {
                         Icons.Filled.ScreenShare
                     },
-                    label = if (callState.isScreenShare) "Stop share" else "Share",
+                    label = stringResource(if (callState.isScreenShare) R.string.call_stop_share else R.string.call_share),
                     active = callState.isScreenShare,
                     onClick = {
                         if (callState.isScreenShare) {
@@ -396,8 +414,8 @@ fun CallScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Surface(
                         shape = CircleShape,
-                        color = CrimsonAlert,
-                        modifier = Modifier.size(52.dp)
+                        color = scheme.error,
+                        modifier = Modifier.size(64.dp)
                     ) {
                         IconButton(
                             onClick = onEndCall,
@@ -407,16 +425,17 @@ fun CallScreen(
                         ) {
                             Icon(
                                 Icons.Filled.CallEnd,
-                                contentDescription = "End call",
-                                tint = Color.White
+                                contentDescription = stringResource(R.string.call_end_desc),
+                                tint = scheme.onError,
+                                modifier = Modifier.size(28.dp)
                             )
                         }
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "End",
+                        text = stringResource(R.string.call_end),
                         style = MaterialTheme.typography.labelSmall,
-                        color = CrimsonAlert
+                        color = scheme.error
                     )
                 }
             }
@@ -484,20 +503,21 @@ private fun CallControl(
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val scheme = MaterialTheme.colorScheme
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Surface(
             shape = CircleShape,
-            color = if (active) QuantumCyan.copy(alpha = 0.25f) else ObsidianBg.copy(alpha = 0.7f),
-            modifier = Modifier.size(48.dp)
+            color = if (active) scheme.primaryContainer else scheme.surfaceContainerHighest,
+            modifier = Modifier.size(52.dp)
         ) {
             IconButton(onClick = onClick, enabled = enabled) {
                 Icon(
                     imageVector = icon,
                     contentDescription = label,
                     tint = when {
-                        !enabled -> Color.White.copy(alpha = 0.35f)
-                        active -> QuantumCyan
-                        else -> Color.White
+                        !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.4f)
+                        active -> scheme.onPrimaryContainer
+                        else -> scheme.onSurface
                     }
                 )
             }
@@ -506,7 +526,8 @@ private fun CallControl(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (enabled) Color.White else Color.White.copy(alpha = 0.35f)
+            color = if (enabled) scheme.onSurfaceVariant
+            else scheme.onSurfaceVariant.copy(alpha = 0.4f)
         )
     }
 }
@@ -520,6 +541,7 @@ private fun AudioCallCenter(
     micAmplitude: Float,
     modifier: Modifier = Modifier
 ) {
+    val scheme = MaterialTheme.colorScheme
     val transition = rememberInfiniteTransition(label = "audio_pulse")
     val idleScale by transition.animateFloat(
         initialValue = 0.96f,
@@ -539,24 +561,26 @@ private fun AudioCallCenter(
                     .size(148.dp)
                     .scale(dynamicScale)
                     .clip(CircleShape)
-                    .background(QuantumCyan.copy(alpha = 0.16f))
-                    .border(1.5.dp, QuantumCyan.copy(alpha = 0.55f), CircleShape)
+                    .background(scheme.primary.copy(alpha = 0.14f))
+                    .border(1.5.dp, scheme.primary.copy(alpha = 0.55f), CircleShape)
             )
-            NodeAvatar(title = peerName, accentHex = 0xFF00E5FF, size = 104.dp)
+            NodeAvatar(title = peerName, accentHex = 0L, size = 104.dp)
         }
         Text(
-            text = when {
-                isScreenShare -> "You are sharing your screen"
-                isConnected -> "Connected"
-                stateLabel == "failed" -> "Could not connect"
-                stateLabel == "disconnected" -> "Connection interrupted…"
-                else -> "Connecting…"
-            },
+            text = stringResource(
+                when {
+                    isScreenShare -> R.string.call_you_sharing
+                    isConnected -> R.string.call_connected
+                    stateLabel == "failed" -> R.string.call_could_not_connect
+                    stateLabel == "disconnected" -> R.string.call_interrupted
+                    else -> R.string.call_connecting
+                }
+            ),
             style = MaterialTheme.typography.bodyMedium,
             color = when {
-                isConnected -> MeshEmerald
-                stateLabel == "failed" -> CrimsonAlert
-                else -> AmberAlert
+                isConnected -> scheme.secondary
+                stateLabel == "failed" -> scheme.error
+                else -> scheme.tertiary
             }
         )
     }

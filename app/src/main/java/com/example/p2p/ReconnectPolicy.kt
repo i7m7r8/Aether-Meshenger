@@ -83,4 +83,18 @@ object ReconnectPolicy {
 
     const val BASE_BACKOFF_MS: Long = 2_000L
     const val MAX_BACKOFF_MS: Long = 120_000L
+
+    /**
+     * Backoff between DHT bootstrap attempts that ended with zero routing
+     * nodes: 15s after the first empty run, 30s after the second, then
+     * 60s. Without it the 15s keepalive re-ran a full (doomed) bootstrap
+     * every tick on networks where UDP/DNS is blocked, burning battery
+     * and flooding diagnostics. Zero (or negative) failures means no wait.
+     */
+    fun dhtBootstrapBackoffMs(consecutiveZeroNodeRuns: Int): Long = when {
+        consecutiveZeroNodeRuns <= 0 -> 0L
+        consecutiveZeroNodeRuns == 1 -> 15_000L
+        consecutiveZeroNodeRuns == 2 -> 30_000L
+        else -> 60_000L
+    }
 }

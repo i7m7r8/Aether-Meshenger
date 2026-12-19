@@ -37,17 +37,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.repository.IncomingCallInvite
 import com.example.ui.components.NodeAvatar
 import com.example.ui.components.StatusPill
-import com.example.ui.theme.CrimsonAlert
-import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.ObsidianSurfaceHigh
-import com.example.ui.theme.QuantumCyan
 
 /**
  * Incoming call screen: answer with audio, answer with video, or decline.
@@ -66,6 +62,7 @@ fun IncomingCallScreen(
     onDecline: () -> Unit
 ) {
     BackHandler(onBack = onDecline)
+    val scheme = MaterialTheme.colorScheme
 
     val pulseTransition = rememberInfiniteTransition(label = "incoming_ring_pulse")
     val ringScale by pulseTransition.animateFloat(
@@ -78,7 +75,7 @@ fun IncomingCallScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianBg)
+            .background(scheme.background)
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(24.dp),
@@ -90,18 +87,18 @@ fun IncomingCallScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             StatusPill(
-                label = if (invite.isVideo) "Incoming video call" else "Incoming voice call",
-                color = QuantumCyan
+                label = stringResource(if (invite.isVideo) R.string.incoming_video else R.string.incoming_voice),
+                color = scheme.primary
             )
             if (sasEmojis.isNotBlank()) {
                 Surface(
-                    color = ObsidianSurfaceHigh,
+                    color = scheme.surfaceContainerHigh,
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(
-                        text = "Verify with your peer: $sasEmojis",
+                        text = stringResource(R.string.call_verify_peer, sasEmojis),
                         style = MaterialTheme.typography.labelMedium,
-                        color = MeshEmerald,
+                        color = scheme.secondary,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
@@ -118,20 +115,20 @@ fun IncomingCallScreen(
                         .size(164.dp)
                         .scale(ringScale)
                         .clip(CircleShape)
-                        .background(MeshEmerald.copy(alpha = 0.14f))
-                        .border(2.dp, MeshEmerald.copy(alpha = 0.55f), CircleShape)
+                        .background(scheme.secondary.copy(alpha = 0.14f))
+                        .border(2.dp, scheme.secondary.copy(alpha = 0.55f), CircleShape)
                 )
-                NodeAvatar(title = invite.peerName, accentHex = 0xFF00FFA3, size = 112.dp)
+                NodeAvatar(title = invite.peerName, accentHex = 0L, size = 112.dp)
             }
             Text(
                 text = invite.peerName,
                 style = MaterialTheme.typography.headlineMedium,
-                color = Color.White
+                color = scheme.onBackground
             )
             Text(
-                text = "Peer Node: ${invite.peerNodeId.take(14)}...",
+                text = stringResource(R.string.incoming_peer_node, invite.peerNodeId.take(14)),
                 style = MaterialTheme.typography.bodySmall,
-                color = QuantumCyan
+                color = scheme.onSurfaceVariant
             )
         }
 
@@ -145,7 +142,7 @@ fun IncomingCallScreen(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Surface(
                     shape = CircleShape,
-                    color = CrimsonAlert,
+                    color = scheme.error,
                     modifier = Modifier.size(64.dp)
                 ) {
                     IconButton(
@@ -154,18 +151,18 @@ fun IncomingCallScreen(
                             .fillMaxSize()
                             .testTag("incoming_decline_button")
                     ) {
-                        Icon(Icons.Filled.CallEnd, contentDescription = "Decline call", tint = Color.White)
+                        Icon(Icons.Filled.CallEnd, contentDescription = stringResource(R.string.call_end_desc), tint = scheme.onError)
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("Decline", style = MaterialTheme.typography.labelMedium, color = CrimsonAlert)
+                Text(stringResource(R.string.action_decline), style = MaterialTheme.typography.labelMedium, color = scheme.error)
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Surface(
                     shape = CircleShape,
-                    color = MeshEmerald,
-                    modifier = Modifier.size(64.dp)
+                    color = scheme.secondary,
+                    modifier = Modifier.size(72.dp)
                 ) {
                     IconButton(
                         onClick = onAcceptAudio,
@@ -173,17 +170,17 @@ fun IncomingCallScreen(
                             .fillMaxSize()
                             .testTag("incoming_accept_audio_button")
                     ) {
-                        Icon(Icons.Filled.Call, contentDescription = "Answer audio call", tint = Color.Black)
+                        Icon(Icons.Filled.Call, contentDescription = stringResource(R.string.incoming_accept_audio), tint = scheme.onSecondary, modifier = Modifier.size(30.dp))
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("Audio", style = MaterialTheme.typography.labelMedium, color = MeshEmerald)
+                Text(stringResource(R.string.action_accept), style = MaterialTheme.typography.labelMedium, color = scheme.secondary)
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Surface(
                     shape = CircleShape,
-                    color = QuantumCyan,
+                    color = scheme.primary,
                     modifier = Modifier.size(64.dp)
                 ) {
                     IconButton(
@@ -192,11 +189,11 @@ fun IncomingCallScreen(
                             .fillMaxSize()
                             .testTag("incoming_accept_video_button")
                     ) {
-                        Icon(Icons.Filled.Videocam, contentDescription = "Answer video call", tint = Color.Black)
+                        Icon(Icons.Filled.Videocam, contentDescription = stringResource(R.string.incoming_accept_video), tint = scheme.onPrimary)
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("Video", style = MaterialTheme.typography.labelMedium, color = QuantumCyan)
+                Text(stringResource(R.string.chat_video), style = MaterialTheme.typography.labelMedium, color = scheme.primary)
             }
         }
     }

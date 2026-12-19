@@ -24,7 +24,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Poll
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -91,6 +96,7 @@ import com.example.p2p.P2pEngineTelemetry
 import com.example.tor.TorDaemonState
 import com.example.ui.components.ContactRequestBannerCard
 import com.example.ui.components.NodeAvatar
+import com.example.ui.components.TypingDots
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatRelativeTime
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -126,6 +132,7 @@ fun ChatsScreen(
     onOpenMyQrCard: () -> Unit,
     modifier: Modifier = Modifier,
     typingChatIds: Set<String> = emptySet(),
+    typingNamesByChat: Map<String, List<String>> = emptyMap(),
     showArchived: Boolean = false,
     onSetShowArchived: (Boolean) -> Unit = {},
     messageSearchResults: List<MessageEntity> = emptyList(),
@@ -370,15 +377,23 @@ fun ChatsScreen(
                         modifier = Modifier.testTag("folder_tab_${folder.name.lowercase()}")
                     )
                 }
-            }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = showArchived,
                     onClick = { onSetShowArchived(!showArchived) },
-                    label = { Text(stringResource(R.string.chats_archived)) }
+                    label = { Text(stringResource(R.string.chats_archived)) },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Archive, null, Modifier.size(15.dp))
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = scheme.primaryContainer,
+                        selectedLabelColor = scheme.onPrimaryContainer,
+                        selectedLeadingIconColor = scheme.onPrimaryContainer
+                    ),
+                    modifier = Modifier.testTag("archived_chip")
                 )
             }
+
             Spacer(modifier = Modifier.height(6.dp))
 
             if (chats.isEmpty() && pendingIncomingRequests.isEmpty() &&
@@ -499,6 +514,7 @@ fun ChatsScreen(
                             } ?: false,
                             isSelected = chat.chatId == selectedChatId,
                             isTyping = chat.chatId in typingChatIds,
+                            typingNames = typingNamesByChat[chat.chatId].orEmpty(),
                             onClick = { onOpenChat(chat.chatId) },
                             onLongClick = { longPressChat = chat.chatId }
                         )
@@ -618,6 +634,7 @@ private fun ChatRowItem(
     peerOnline: Boolean,
     isSelected: Boolean,
     isTyping: Boolean = false,
+    typingNames: List<String> = emptyList(),
     onClick: () -> Unit,
     onLongClick: () -> Unit = {}
 ) {
@@ -653,7 +670,7 @@ private fun ChatRowItem(
                 title = chat.title,
                 accentHex = chat.avatarColorHex,
                 chatType = chat.type,
-                size = 52.dp,
+                size = 56.dp,
                 isOnline = peerOnline
             )
             Spacer(modifier = Modifier.width(12.dp))
@@ -697,20 +714,82 @@ private fun ChatRowItem(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 // ChatEntity carries no last-message sender/delivery state, so
-                // no delivery tick is shown rather than a fake one.
-                Text(
-                    text = when {
-                        isTyping -> stringResource(R.string.typing_indicator)
-                        chat.draft.isNotBlank() ->
-                            stringResource(R.string.chat_draft_prefix, chat.draft)
-                        else -> chat.lastMessagePreview
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (chat.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (chat.unreadCount > 0) scheme.onSurface else scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                // no delivery tick or group sender prefix is shown rather
+                // than a fake one. Media previews written by the repository
+                // ("Photo"/"Video"/"Voice message"/"Poll: …") get a glyph
+                // and a localized label here.
+                if (isTyping) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TypingDots(color = scheme.primary)
+                        Text(
+                            text = if (typingNames.size == 1) {
+                                stringResource(
+                                    R.string.typing_indicator_named, typingNames.first()
+                                )
+                            } else {
+                                stringResource(R.string.typing_indicator)
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = scheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    val preview = chat.lastMessagePreview
+                    val mediaGlyph = when {
+                        chat.draft.isNotBlank() -> null
+                        preview == "Photo" -> Icons.Filled.Image
+                        preview == "Video" -> Icons.Filled.Videocam
+                        preview == "Voice message" -> Icons.Filled.Mic
+                        preview.startsWith("Poll: ") -> Icons.Filled.Poll
+                        else -> null
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (mediaGlyph != null) {
+                            Icon(
+                                mediaGlyph,
+                                contentDescription = null,
+                                tint = scheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Text(
+                            text = when {
+                                chat.draft.isNotBlank() ->
+                                    stringResource(R.string.chat_draft_prefix, chat.draft)
+                                preview == "Photo" -> stringResource(R.string.chat_photo)
+                                preview == "Video" -> stringResource(R.string.chat_video)
+                                preview == "Voice message" ->
+                                    stringResource(R.string.chat_voice_note)
+                                preview.startsWith("Poll: ") -> stringResource(
+                                    R.string.preview_poll, preview.removePrefix("Poll: ")
+                                )
+                                else -> preview
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (chat.unreadCount > 0) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            color = if (chat.unreadCount > 0) {
+                                scheme.onSurface
+                            } else {
+                                scheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
             Spacer(modifier = Modifier.width(8.dp))
             Column(

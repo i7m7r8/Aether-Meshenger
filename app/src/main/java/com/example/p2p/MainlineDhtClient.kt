@@ -14,17 +14,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -185,10 +190,25 @@ data class PublicDhtStatus(
     val lastLookupCount: Int = 0,
     val lastLookupEndpoints: String = "",
     val lastAnnounceAcks: Int = 0,
-    val lastLookupAtMs: Long = 0L
+    val lastLookupAtMs: Long = 0L,
+    /** v1.2.1 bootstrap forensics: a wedged bootstrap (inFlight stuck,
+     *  startedAt old), DNS failure, or send-path failure must be visible
+     *  in one diagnostics line instead of reading as "DHT just quiet". */
+    val enabled: Boolean = true,
+    val bootstrapInFlight: Boolean = false,
+    val bootstrapStartedAtMs: Long = 0L,
+    val lastError: String = "",
+    val seedsResolved: Int = 0,
+    val queriesSent: Long = 0L,
+    val responsesRx: Long = 0L,
+    val sendFailures: Long = 0L
 ) {
     fun diagnosticsLine(): String =
         "dht nodes=$routingNodesCount bootstrapped=$isBootstrapped " +
+            "enabled=$enabled inFlight=$bootstrapInFlight startedAt=$bootstrapStartedAtMs " +
+            "lastError=${lastError.ifBlank { "-" }.replace(Regex("[^A-Za-z0-9._:/-]"), "_").take(80)} " +
+            "seedsResolved=$seedsResolved queriesSent=$queriesSent " +
+            "responsesRx=$responsesRx sendFailures=$sendFailures " +
             "lastLookup=$lastLookupCount endpoints=$lastLookupEndpoints " +
             "announceAcks=$lastAnnounceAcks lastAnnounceAt=$lastAnnounceAtMs"
 }
@@ -392,6 +412,26 @@ class MainlineDhtClient {
     private val peerStore = DhtPeerStore()
     private val tokenIssuer = DhtWriteToken.random()
     private val bootstrapInFlight = AtomicBoolean(false)
+    /** Generation + start time of the current bootstrap run. The
+     *  watchdog resets a run wedged >[BOOTSTRAP_WATCHDOG_MS] (e.g. DNS
+     *  or a lookup that never returns); the generation stops the stale
+     *  run's finally-block from clearing its successor's in-flight flag. */
+    private val bootstrapGeneration = AtomicLong(0L)
+    @Volatile private var bootstrapStartedAtMs: Long = 0L
+    @Volatile private var lastError: String = ""
+    /** Last bootstrap-router addresses that resolved to public IPv4.
+     *  Reused when DNS fails outright, so a transient resolver outage
+     *  does not strand a client that joined fine minutes earlier. */
+    @Volatile private var cachedSeeds: List<DhtNodeEntry> = emptyList()
+    private val seedsResolved = AtomicInteger(0)
+    private val queriesSent = AtomicLong(0L)
+    private val responsesRx = AtomicLong(0L)
+    private val sendFailures = AtomicLong(0L)
+    /** Zero-node bootstrap backoff (15s -> 30s -> 60s, see
+     *  [ReconnectPolicy.dhtBootstrapBackoffMs]). */
+    private val zeroNodeRuns = AtomicInteger(0)
+    @Volatile private var nextBootstrapAllowedAtMs: Long = 0L
+    private val backoffRetryScheduled = AtomicBoolean(false)
     /** Set when an announce is requested while one is already running
      *  (e.g. network changed mid-announce): the running announce reruns
      *  once instead of the request collapsing into a stale announce. */
@@ -428,6 +468,23 @@ class MainlineDhtClient {
 
     fun isClearnetEnabled(): Boolean = enabled
 
+    /** Mirrors the atomic/volatile diagnostics counters into [status] so
+     *  `status.value.diagnosticsLine()` always carries live values. */
+    private fun syncDiagnostics() {
+        _status.update {
+            it.copy(
+                enabled = enabled,
+                bootstrapInFlight = bootstrapInFlight.get(),
+                bootstrapStartedAtMs = bootstrapStartedAtMs,
+                lastError = lastError,
+                seedsResolved = seedsResolved.get(),
+                queriesSent = queriesSent.get(),
+                responsesRx = responsesRx.get(),
+                sendFailures = sendFailures.get()
+            )
+        }
+    }
+
     fun configure(
         localNodeId: String,
         socketProvider: () -> DatagramSocket?,
@@ -459,6 +516,7 @@ class MainlineDhtClient {
                 it.copy(statusText = "Public BitTorrent BEP-5 DHT active")
             }
         }
+        syncDiagnostics()
     }
 
     /** Cancels background work and outstanding queries. [configure] revives the client. */
@@ -466,7 +524,12 @@ class MainlineDhtClient {
         pendingQueries.values.forEach { it.deferred.cancel() }
         pendingQueries.clear()
         scope.coroutineContext[Job]?.cancel()
+        // Invalidate any running bootstrap so its finally-block cannot
+        // resurrect state (dirty rerun) after shutdown.
+        bootstrapGeneration.incrementAndGet()
         bootstrapInFlight.set(false)
+        bootstrapStartedAtMs = 0L
+        syncDiagnostics()
     }
 
     fun routingTableSnapshot(): List<DhtNodeEntry> = routingTable.values.toList()
@@ -499,6 +562,8 @@ class MainlineDhtClient {
                 if (senderIp != pending.expectedIp) return true
                 if (!pending.allowPortMismatch && senderPort != pending.expectedPort) return true
                 pendingQueries.remove(tHex)
+                responsesRx.incrementAndGet()
+                syncDiagnostics()
                 if (y == "e") {
                     pending.deferred.complete(null)
                     return true
@@ -669,40 +734,130 @@ class MainlineDhtClient {
      */
     suspend fun bootstrapAndAnnounceSelf(localNodeId: String, listenPort: Int) {
         if (!enabled || listenPort !in 1..65535) return
+        val now = System.currentTimeMillis()
+        // Watchdog: a bootstrap wedged past the limit (hung DNS, lookup
+        // that never returns) must not block every later announce for
+        // the life of the process. Reset it; the stale run's finally
+        // sees a newer generation and leaves the successor alone.
+        if (bootstrapInFlight.get() && bootstrapStartedAtMs > 0L &&
+            now - bootstrapStartedAtMs > BOOTSTRAP_WATCHDOG_MS
+        ) {
+            Log.w(TAG, "DHT bootstrap watchdog reset (wedged ${now - bootstrapStartedAtMs}ms)")
+            lastError = "bootstrap-watchdog-reset"
+            bootstrapGeneration.incrementAndGet()
+            bootstrapInFlight.set(false)
+            bootstrapStartedAtMs = 0L
+            syncDiagnostics()
+        }
+        // Zero-node backoff: after empty bootstraps, wait 15s/30s/60s
+        // between attempts instead of re-running on every keepalive
+        // tick. The request is remembered and retried when the window
+        // opens, never dropped.
+        if (routingTable.isEmpty() && now < nextBootstrapAllowedAtMs) {
+            pendingAnnounceNodeId = localNodeId
+            pendingAnnouncePort = listenPort
+            announceDirty.set(true)
+            if (backoffRetryScheduled.compareAndSet(false, true)) {
+                val waitMs = (nextBootstrapAllowedAtMs - now).coerceAtLeast(1L)
+                ensureScope().launch {
+                    try {
+                        delay(waitMs)
+                        if (announceDirty.compareAndSet(true, false) && enabled &&
+                            pendingAnnouncePort in 1..65535 &&
+                            pendingAnnounceNodeId.isNotBlank()
+                        ) {
+                            bootstrapAndAnnounceSelf(
+                                pendingAnnounceNodeId, pendingAnnouncePort
+                            )
+                        }
+                    } finally {
+                        backoffRetryScheduled.set(false)
+                    }
+                }
+            }
+            return
+        }
         if (!bootstrapInFlight.compareAndSet(false, true)) {
             pendingAnnounceNodeId = localNodeId
             pendingAnnouncePort = listenPort
             announceDirty.set(true)
             return
         }
+        val generation = bootstrapGeneration.incrementAndGet()
+        bootstrapStartedAtMs = System.currentTimeMillis()
+        syncDiagnostics()
         try {
             var runNodeId = localNodeId
             var runPort = listenPort
             do {
                 announceDirty.set(false)
                 announceOnce(runNodeId, runPort)
+                // Zero-node backoff bookkeeping for the NEXT attempt.
+                if (routingTable.isEmpty()) {
+                    val runs = zeroNodeRuns.incrementAndGet()
+                    nextBootstrapAllowedAtMs = System.currentTimeMillis() +
+                        ReconnectPolicy.dhtBootstrapBackoffMs(runs)
+                } else {
+                    zeroNodeRuns.set(0)
+                    nextBootstrapAllowedAtMs = 0L
+                }
                 // Dirty rerun uses the PENDING (newest) identity/port,
                 // not the stale values this run started with.
                 if (pendingAnnounceNodeId.isNotBlank()) runNodeId = pendingAnnounceNodeId
                 if (pendingAnnouncePort in 1..65535) runPort = pendingAnnouncePort
-            } while (announceDirty.get() && enabled && runPort in 1..65535)
+            } while (announceDirty.get() && enabled && runPort in 1..65535 &&
+                generation == bootstrapGeneration.get() &&
+                !(routingTable.isEmpty() &&
+                    System.currentTimeMillis() < nextBootstrapAllowedAtMs)
+            )
         } finally {
-            bootstrapInFlight.set(false)
-            // A request that arrived in the tiny window after the loop
-            // check must not be lost.
-            if (announceDirty.compareAndSet(true, false) && enabled &&
-                pendingAnnouncePort in 1..65535 && pendingAnnounceNodeId.isNotBlank()
-            ) {
-                val nodeId = pendingAnnounceNodeId
-                val port = pendingAnnouncePort
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    bootstrapAndAnnounceSelf(nodeId, port)
+            // Only the current generation owns the in-flight flag; a
+            // watchdog-reset stale run must not clear its successor's.
+            if (generation == bootstrapGeneration.get()) {
+                bootstrapInFlight.set(false)
+                bootstrapStartedAtMs = 0L
+                syncDiagnostics()
+                // A request that arrived in the tiny window after the
+                // loop check must not be lost.
+                if (announceDirty.compareAndSet(true, false) && enabled &&
+                    pendingAnnouncePort in 1..65535 && pendingAnnounceNodeId.isNotBlank()
+                ) {
+                    val nodeId = pendingAnnounceNodeId
+                    val port = pendingAnnouncePort
+                    ensureScope().launch {
+                        bootstrapAndAnnounceSelf(nodeId, port)
+                    }
                 }
             }
         }
     }
 
+    /**
+     * One bootstrap+announce pass under an overall ~45s ceiling: DNS,
+     * the iterative join, dead-node eviction and both announces share
+     * the budget, so no single hung stage can wedge [bootstrapInFlight]
+     * until the watchdog. External cancellation still propagates.
+     */
     private suspend fun announceOnce(localNodeId: String, listenPort: Int) {
+        val finished = withTimeoutOrNull(ANNOUNCE_OVERALL_TIMEOUT_MS) {
+            announceOnceInner(localNodeId, listenPort)
+            true
+        }
+        if (finished == null) {
+            lastError = "announce-timeout-${ANNOUNCE_OVERALL_TIMEOUT_MS}ms"
+            Log.w(TAG, "DHT announce exceeded ${ANNOUNCE_OVERALL_TIMEOUT_MS}ms; abandoning run")
+            _status.update {
+                it.copy(
+                    isBootstrapped = routingTable.isNotEmpty(),
+                    routingNodesCount = routingTable.size,
+                    statusText = "Public DHT announce timed out (retrying with backoff)"
+                )
+            }
+            syncDiagnostics()
+        }
+    }
+
+    private suspend fun announceOnceInner(localNodeId: String, listenPort: Int) {
         try {
             localDhtId = deriveDhtSelfId(localNodeId)
             _status.update { it.copy(statusText = "Bootstrapping free public BitTorrent DHT routers...") }
@@ -751,6 +906,7 @@ class MainlineDhtClient {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            lastError = "bootstrap:${e.message ?: e.javaClass.simpleName}"
             Log.w(TAG, "DHT bootstrap failed: ${e.message}")
             _status.update {
                 it.copy(
@@ -759,6 +915,7 @@ class MainlineDhtClient {
                     statusText = "Public DHT bootstrap error (${e.message ?: "unknown"})"
                 )
             }
+            syncDiagnostics()
         }
     }
 
@@ -1053,18 +1210,62 @@ class MainlineDhtClient {
         return acks.count { it }
     }
 
+    /**
+     * Resolves the public bootstrap routers. Each host gets its own
+     * 2s budget (a hung resolver for one host must not stall the
+     * rest), all A records are considered, and only public IPv4
+     * addresses become seeds — a poisoned/hijacked answer pointing at
+     * a LAN address is never queried. The last good seed set is
+     * cached and reused when DNS fails outright.
+     */
     private suspend fun resolveBootstrapRouters(): List<DhtNodeEntry> {
         if (!enabled) return emptyList()
-        return coroutineScope {
+        val failedHosts = mutableListOf<String>()
+        val fresh = coroutineScope {
             PUBLIC_DHT_ROUTERS.map { (host, port) ->
                 async(Dispatchers.IO) {
-                    val ip = runCatching { InetAddress.getByName(host).hostAddress }.getOrNull()
-                    // Placeholder id (all zero): distance is meaningless until
-                    // the router answers with its real id.
-                    ip?.let { DhtNodeEntry(ByteArray(20), it, port, lastSeenMs = 0L) }
+                    // getAllByName blocks in native DNS and cannot be
+                    // interrupted; the timeout abandons the wait so the
+                    // bootstrap proceeds with whatever else resolved.
+                    val addresses = withTimeoutOrNull(DNS_TIMEOUT_MS) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { InetAddress.getAllByName(host).toList() }
+                                .getOrDefault(emptyList())
+                        }
+                    }
+                    if (addresses.isNullOrEmpty()) {
+                        synchronized(failedHosts) { failedHosts.add(host) }
+                        emptyList()
+                    } else {
+                        addresses
+                            .filterIsInstance<Inet4Address>()
+                            .mapNotNull { it.hostAddress }
+                            .filter { isPublicIpv4(it) }
+                            .distinct()
+                            // Placeholder id (all zero): distance is
+                            // meaningless until the router answers.
+                            .map { DhtNodeEntry(ByteArray(20), it, port, lastSeenMs = 0L) }
+                    }
                 }
-            }.awaitAll().filterNotNull()
+            }.awaitAll().flatten()
+        }.distinctBy { it.key }
+        if (fresh.isNotEmpty()) {
+            cachedSeeds = fresh
+            seedsResolved.set(fresh.size)
+            if (failedHosts.isNotEmpty()) {
+                lastError = "dns-partial:${failedHosts.joinToString(",")}"
+            }
+            syncDiagnostics()
+            return fresh
         }
+        lastError = "dns-failed:${failedHosts.joinToString(",")}"
+        val cached = cachedSeeds
+        seedsResolved.set(cached.size)
+        syncDiagnostics()
+        if (cached.isNotEmpty()) {
+            Log.w(TAG, "DHT DNS failed for all routers; reusing ${cached.size} cached seeds")
+        }
+        return cached
     }
 
     /** Pings the stalest routing entries and evicts the ones that stay silent. */
@@ -1120,14 +1321,14 @@ class MainlineDhtClient {
     ): BencodeValue.BDict? {
         if (!enabled) return null
         var attempt = 0
+        var sendFailureRetried = false
         while (true) {
-            attempt++
             val tx = nextTxId()
             val txHex = tx.toHexString()
             val deferred = CompletableDeferred<BencodeValue.BDict?>()
             val pending = PendingQuery(ip, port, allowPortMismatch, deferred)
             if (pendingQueries.putIfAbsent(txHex, pending) != null) {
-                if (attempt > retries + 4) return null
+                if (++attempt > retries + 4) return null
                 continue
             }
             val req = BencodeCodec.dictOf(
@@ -1142,8 +1343,19 @@ class MainlineDhtClient {
             try {
                 if (!sendRawUdp(ip, port, BencodeCodec.encode(req))) {
                     pendingQueries.remove(txHex)
+                    // One immediate retry on send failure (transient
+                    // socket/network churn), independent of the
+                    // timeout-retry budget.
+                    if (!sendFailureRetried && enabled) {
+                        sendFailureRetried = true
+                        delay(SEND_FAILURE_RETRY_DELAY_MS)
+                        continue
+                    }
                     return null
                 }
+                attempt++
+                queriesSent.incrementAndGet()
+                syncDiagnostics()
                 val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
                 pendingQueries.remove(txHex)
                 if (result != null) return result
@@ -1162,13 +1374,21 @@ class MainlineDhtClient {
 
     private fun sendRawUdp(ip: String, port: Int, bytes: ByteArray): Boolean {
         if (!enabled) return false
-        val sock = udpSocketProvider?.invoke() ?: return false
-        if (sock.isClosed || port !in 1..65535) return false
+        val sock = udpSocketProvider?.invoke()
+        if (sock == null || sock.isClosed || port !in 1..65535) {
+            sendFailures.incrementAndGet()
+            lastError = "send:no-socket"
+            syncDiagnostics()
+            return false
+        }
         return runCatching {
             val addr = InetAddress.getByName(ip)
             sock.send(DatagramPacket(bytes, bytes.size, addr, port))
             true
         }.getOrElse {
+            sendFailures.incrementAndGet()
+            lastError = "send:${it.message ?: it.javaClass.simpleName}"
+            syncDiagnostics()
             Log.v(TAG, "DHT send skipped for $ip:$port (${it.message})")
             false
         }
@@ -1250,6 +1470,10 @@ class MainlineDhtClient {
         private const val LOOKUP_QUERY_TIMEOUT_MS: Long = 900L
         private const val RESPONDER_WINDOW_MS: Long = 10_000L
         private const val RESPONDER_MAX_QUERIES_PER_WINDOW: Int = 60
+        private const val DNS_TIMEOUT_MS: Long = 2_000L
+        private const val ANNOUNCE_OVERALL_TIMEOUT_MS: Long = 45_000L
+        private const val BOOTSTRAP_WATCHDOG_MS: Long = 60_000L
+        private const val SEND_FAILURE_RETRY_DELAY_MS: Long = 50L
 
         val PUBLIC_DHT_ROUTERS = listOf(
             "router.bittorrent.com" to 6881,

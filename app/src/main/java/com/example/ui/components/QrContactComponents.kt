@@ -37,15 +37,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.local.LocalIdentityEntity
 import com.example.p2p.QrContactCodec
-import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianSurfaceHigh
-import com.example.ui.theme.QuantumCyan
-import com.example.ui.theme.TorViolet
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,6 +62,9 @@ fun MyQrCardSheet(
 ) {
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
+    val scheme = MaterialTheme.colorScheme
+    val copiedParanoid = stringResource(R.string.qr_copied_paranoid)
+    val copiedGlobal = stringResource(R.string.qr_copied_global)
     var shareParanoidQr by remember(defaultParanoid) { mutableStateOf(defaultParanoid) }
 
     val qrUri = remember(identity, lanIp, listenPort, publicIp, publicPort, realOnionAddress, shareParanoidQr) {
@@ -91,23 +92,50 @@ fun MyQrCardSheet(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "AetherMesh Contact QR",
-                style = MaterialTheme.typography.titleLarge
-            )
+            // Identity header: who this QR belongs to, Signal/Jami style.
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                NodeAvatar(
+                    title = identity.displayName,
+                    accentHex = 0L,
+                    size = 64.dp
+                )
+                Text(
+                    text = identity.displayName,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (identity.username.isNotBlank()) {
+                    Text(
+                        text = "@" + identity.username,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.qr_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant
+                )
+            }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = !shareParanoidQr,
                     onClick = { shareParanoidQr = false },
-                    label = { Text("Normal (Global P2P)") },
+                    label = { Text(stringResource(R.string.qr_mode_normal)) },
                     leadingIcon = { Icon(Icons.Filled.Shield, null, Modifier.size(16.dp)) },
                     modifier = Modifier.testTag("qr_mode_normal_chip")
                 )
                 FilterChip(
                     selected = shareParanoidQr,
                     onClick = { shareParanoidQr = true },
-                    label = { Text("Paranoid (Onion Only)") },
+                    label = { Text(stringResource(R.string.qr_mode_paranoid)) },
                     leadingIcon = { Icon(Icons.Filled.VisibilityOff, null, Modifier.size(16.dp)) },
                     modifier = Modifier.testTag("qr_mode_paranoid_chip")
                 )
@@ -126,7 +154,7 @@ fun MyQrCardSheet(
                 ) {
                     Image(
                         bitmap = qrBitmap,
-                        contentDescription = "Scannable peer QR contact card",
+                        contentDescription = stringResource(R.string.qr_card_desc),
                         modifier = Modifier.size(220.dp)
                     )
                 }
@@ -134,22 +162,24 @@ fun MyQrCardSheet(
 
             StatusPill(
                 label = when {
-                    shareParanoidQr -> "IP STRIPPED • TOR ONION v3 ONLY"
-                    !publicIp.isNullOrBlank() && publicPort > 0 -> "GLOBAL $publicIp:$publicPort + LAN $lanIp:$listenPort"
-                    else -> "DIRECT LAN $lanIp:$listenPort + ONION"
+                    shareParanoidQr -> stringResource(R.string.qr_pill_paranoid)
+                    !publicIp.isNullOrBlank() && publicPort > 0 -> stringResource(
+                        R.string.qr_pill_global, publicIp, publicPort, lanIp, listenPort
+                    )
+                    else -> stringResource(R.string.qr_pill_lan, lanIp, listenPort)
                 },
-                color = if (shareParanoidQr) TorViolet else MeshEmerald
+                color = if (shareParanoidQr) scheme.tertiary else scheme.secondary
             )
 
             Surface(
-                color = ObsidianSurfaceHigh,
+                color = scheme.surfaceContainerHigh,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
                     text = qrUri,
                     style = MaterialTheme.typography.labelSmall,
-                    color = QuantumCyan,
+                    color = scheme.primary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(10.dp)
@@ -163,13 +193,13 @@ fun MyQrCardSheet(
                 OutlinedButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(qrUri))
-                        onCopied("Copied ${if (shareParanoidQr) "Paranoid Onion" else "Global P2P"} QR URI")
+                        onCopied(if (shareParanoidQr) copiedParanoid else copiedGlobal)
                     },
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Copy URI")
+                    Text(stringResource(R.string.qr_copy_uri))
                 }
                 Button(
                     onClick = {
@@ -182,7 +212,7 @@ fun MyQrCardSheet(
                 ) {
                     Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Scan Peer")
+                    Text(stringResource(R.string.qr_scan_peer))
                 }
             }
             Spacer(Modifier.height(14.dp))

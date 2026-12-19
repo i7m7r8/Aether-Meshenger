@@ -14,7 +14,17 @@ object FeaturePolicy {
     const val REPLAY_WINDOW_MS = 300_000L
     const val MAX_TCP_LINE_BYTES = 256 * 1024
     const val MAX_TCP_CONNS = 32
-    const val MAX_FRAG_BUFFERS_PER_SENDER = 8
+    const val MAX_FRAG_BUFFERS_PER_SENDER = 32
+    /** bundleKnownPeers entry lifetime: after this, directed HELLOs
+     *  re-include the bundle (periodic re-include) so a peer that lost
+     *  our bundle (reinstall / DB wipe) relearns it without a NACK. */
+    const val BUNDLE_KNOWN_TTL_MS = 300_000L
+    /** Minimum interval between HELLO verify-fail UNKNOWN_SENDER NACKs
+     *  to the same sender+endpoint (rate limit against NACK storms). */
+    const val HELLO_NACK_RATE_LIMIT_MS = 5_000L
+    /** Contact/secure repository handler budget: past this the frame
+     *  is NACKed (sender retries) instead of hanging the ACK path. */
+    const val HANDLER_TIMEOUT_MS = 3_000L
     const val MAX_PENDING_OPS = 256
     const val PENDING_OP_TTL_MS = 7L * 24 * 60 * 60 * 1000
     const val MAX_CONTACT_FRAMES_PER_MIN = 30

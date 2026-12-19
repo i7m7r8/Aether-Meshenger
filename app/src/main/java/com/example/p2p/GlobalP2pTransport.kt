@@ -28,6 +28,7 @@ import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class GlobalEndpointInfo(
@@ -201,8 +202,13 @@ class GlobalP2pTransport {
 
     // Receiver forensics at the datagram layer (below the engine):
     // proves whether packets reach the socket at all.
-    private val rxCounters =
-        ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val rxCounters = ConcurrentHashMap<String, AtomicLong>()
+    private val rxCounterLock = Any()
+    /** Datagrams we sent ourselves, heard back via broadcast/NAT
+     *  reflection and dropped at the transport before forwarding. */
+    private val selfEchoDropped = AtomicLong(0L)
+    /** Last single-PUNCH keepalive per peer nodeId (1/peer/60s). */
+    private val lastKeepalivePunchAtMs = ConcurrentHashMap<String, Long>()
     @Volatile private var lastDatagramType: String = ""
     @Volatile private var lastDatagramFrom: String = ""
     @Volatile private var lastDatagramAtMs: Long = 0L
@@ -210,14 +216,47 @@ class GlobalP2pTransport {
     @Volatile private var upnpControlUrl: String? = null
     @Volatile private var upnpMappedInternalPort: Int = 0
 
+    /**
+     * Counts ONE received datagram. The type is attacker-controlled
+     * (anyone can UDP us arbitrary bytes), so it is sanitized before
+     * it becomes a counter key or a diagnostics string: control
+     * characters stripped, known protocol types allowlisted, other
+     * printable types bucketed as `other`, binary garbage as
+     * `binary`, and the key set hard-capped at [MAX_RX_COUNTER_KEYS]
+     * so a flood of distinct types cannot grow memory or the
+     * diagnostics line without bound. Callers must call this exactly
+     * once per datagram (drop reason included), never once on receipt
+     * and again on drop.
+     */
     private fun noteDatagram(type: String, from: String, drop: String? = null) {
-        rxCounters.computeIfAbsent(type) {
-            java.util.concurrent.atomic.AtomicLong(0)
-        }.incrementAndGet()
-        lastDatagramType = type
-        lastDatagramFrom = from
+        val key = sanitizeCounterType(type)
+        synchronized(rxCounterLock) {
+            val existing = rxCounters[key]
+            when {
+                existing != null -> existing.incrementAndGet()
+                rxCounters.size < MAX_RX_COUNTER_KEYS ->
+                    rxCounters[key] = AtomicLong(1L)
+                else -> rxCounters.getOrPut("other") { AtomicLong(0L) }
+                    .incrementAndGet()
+            }
+        }
+        val cleanFrom = from.filter { !it.isISOControl() }.take(48)
+        lastDatagramType = key
+        lastDatagramFrom = cleanFrom
         lastDatagramAtMs = System.currentTimeMillis()
-        if (drop != null) lastDatagramDrop = "$drop type=$type from=$from"
+        if (drop != null) {
+            val cleanDrop = drop.filter { !it.isISOControl() }.take(48)
+            lastDatagramDrop = "$cleanDrop type=$key from=$cleanFrom"
+        }
+    }
+
+    private fun sanitizeCounterType(raw: String): String {
+        val cleaned = raw.filter { !it.isISOControl() }.trim().uppercase()
+        if (cleaned in KNOWN_DATAGRAM_TYPES) return cleaned
+        // A plausible-but-unknown protocol word vs raw binary noise
+        // (replacement chars, punctuation, non-ASCII): bucket apart so
+        // "peer speaks a newer protocol" and "garbage flood" differ.
+        return if (cleaned.matches(Regex("[A-Z][A-Z0-9_]{0,23}"))) "other" else "binary"
     }
 
     fun receiverDiagnosticsLine(): String {
@@ -229,6 +268,7 @@ class GlobalP2pTransport {
             "bind=${sock?.localAddress?.hostAddress ?: "-"}:${sock?.localPort ?: 0} " +
             "closed=${sock?.isClosed ?: true} " +
             "lastDrop=${lastDatagramDrop.ifBlank { "none" }} " +
+            "selfEcho=${selfEchoDropped.get()} " +
             "counters=${counters.ifBlank { "none" }}"
     }
 
@@ -262,6 +302,60 @@ class GlobalP2pTransport {
     }
 
     fun isClearnetEnabled(): Boolean = clearnetAllowed
+
+    /**
+     * Revives anything that died while the process stayed up: a
+     * cancelled scope, dead receive/keepalive/status jobs, a closed
+     * socket (rebound to the known listen port), and a stale DHT
+     * bootstrap. Cheap and idempotent — safe to call on every
+     * foreground/service tick. No-op before the first [start] (no
+     * identity/port known yet); clearnet-gated work stays gated.
+     */
+    fun ensureAlive() {
+        val aliveScope = ensureScope()
+        startDhtStatusCollector()
+        val nodeId = localNodeId
+        val port = listenPort
+        if (nodeId.isBlank() || port <= 0) return
+        var sock = udpSocket
+        if (sock == null || sock.isClosed) {
+            sock = runCatching { bindUdpSocket(port) }.getOrNull()
+            if (sock != null) {
+                udpSocket = sock
+                listenPort = sock.localPort
+                _info.update {
+                    it.copy(
+                        udpListenPort = sock.localPort,
+                        udpBindFallback = sock.localPort != port
+                    )
+                }
+                mainlineDht.configure(nodeId, { udpSocket }, clearnetAllowed)
+                onNatDiagnostic?.invoke(
+                    "ensureAlive rebound UDP socket on ${sock.localPort}"
+                )
+            }
+        }
+        if (receiveJob?.isActive != true) {
+            receiveJob = aliveScope.launch { receiveLoop() }
+        }
+        if (keepAliveJob?.isActive != true) {
+            keepAliveJob = aliveScope.launch { keepAliveLoop() }
+        }
+        if (clearnetAllowed) {
+            val dht = mainlineDht.status.value
+            val now = System.currentTimeMillis()
+            val bootstrapStale = !dht.isBootstrapped ||
+                dht.lastAnnounceAtMs == 0L ||
+                now - dht.lastAnnounceAtMs > DHT_REANNOUNCE_STALE_MS ||
+                (dht.bootstrapInFlight && dht.bootstrapStartedAtMs > 0L &&
+                    now - dht.bootstrapStartedAtMs > DHT_BOOTSTRAP_WEDGED_MS)
+            if (bootstrapStale) {
+                aliveScope.launch {
+                    mainlineDht.bootstrapAndAnnounceSelf(nodeId, announcePort())
+                }
+            }
+        }
+    }
 
     /**
      * Starts (or rebinds) the transport. Re-entry always refreshes the
@@ -405,8 +499,23 @@ class GlobalP2pTransport {
         if (len > 20 && data[0] == 'A'.code.toByte() && data[1] == 'U'.code.toByte() &&
             data[2] == 'D'.code.toByte() && data[3] == '0'.code.toByte()
         ) {
+            val senderNodePrefix = String(data, 4, 16, Charsets.UTF_8).trim()
+            val me = localNodeId
+            val selfEcho = me.isNotBlank() && senderNodePrefix.length >= 16 &&
+                me.startsWith(senderNodePrefix, ignoreCase = true)
+            noteDatagram(
+                "AUD0", "$senderIp:$senderPort",
+                when {
+                    selfEcho -> "self-echo"
+                    !clearnetAllowed -> "clearnet-gated"
+                    else -> null
+                }
+            )
+            if (selfEcho) {
+                selfEchoDropped.incrementAndGet()
+                return
+            }
             if (clearnetAllowed) {
-                val senderNodePrefix = String(data, 4, 16, Charsets.UTF_8).trim()
                 val pcm = data.copyOfRange(20, len)
                 onAudioPacketReceived?.invoke(senderNodePrefix, pcm)
             }
@@ -428,11 +537,29 @@ class GlobalP2pTransport {
             noteDatagram("empty", "$senderIp:$senderPort", "empty-datagram")
             return
         }
+        val parts = text.split("|")
         val datagramType = when {
-            text.startsWith("A2|") -> text.split("|").getOrNull(1) ?: "A2"
-            else -> text.substringBefore("|").take(16)
+            parts.firstOrNull() == "A2" -> parts.getOrNull(1) ?: "A2"
+            else -> parts.firstOrNull()?.take(16) ?: "empty"
         }
-        noteDatagram(datagramType, "$senderIp:$senderPort")
+        // Self-echo: our own broadcast/NAT-reflected frame coming back.
+        // Sender field position depends on frame family: A2 carries it
+        // third, the legacy control frames second. Drop here, before
+        // forwarding, so the engine never processes (or replies to)
+        // ourselves; counted once, with the drop reason.
+        val senderField = when (parts.firstOrNull()) {
+            "A2" -> parts.getOrNull(2)
+            "PUNCH", "PUNCH_ACK", "DHT_SYNC", "PING", "PONG" -> parts.getOrNull(1)
+            else -> null
+        }?.trim()
+        val me = localNodeId
+        if (me.isNotBlank() && !senderField.isNullOrBlank() &&
+            (NodeIdPolicy.canonical(senderField) ?: senderField.lowercase()) == me
+        ) {
+            selfEchoDropped.incrementAndGet()
+            noteDatagram(datagramType, "$senderIp:$senderPort", "self-echo")
+            return
+        }
         when {
             text.startsWith("PUNCH|") || text.startsWith("PUNCH_ACK|") -> {
                 // Hole-punch frames are clearnet rendezvous: in paranoid mode
@@ -441,6 +568,7 @@ class GlobalP2pTransport {
                     noteDatagram(datagramType, "$senderIp:$senderPort", "clearnet-gated")
                     return
                 }
+                noteDatagram(datagramType, "$senderIp:$senderPort")
                 parsePunchFrame(text)?.let { frame ->
                     if (frame.isAck) {
                         onPunchAckReceived(frame, senderIp, senderPort)
@@ -457,18 +585,23 @@ class GlobalP2pTransport {
                 // Strip any third-party display names / public keys an older
                 // or hostile peer gossips before the engine sees the frame;
                 // only nodeId + endpoint hints may pass, still unverified.
-                val sanitized = sanitizeDhtSyncFrame(text) ?: run {
+                val sanitized = sanitizeDhtSyncFrame(text)
+                if (sanitized == null) {
                     noteDatagram(datagramType, "$senderIp:$senderPort", "dht-sync-sanitize")
                     return
                 }
+                noteDatagram(datagramType, "$senderIp:$senderPort")
                 forwardTextFrame(sanitized, senderIp, senderPort)
             }
-            else -> forwardTextFrame(text, senderIp, senderPort)
+            else -> {
+                noteDatagram(datagramType, "$senderIp:$senderPort")
+                forwardTextFrame(text, senderIp, senderPort)
+            }
         }
     }
 
     private fun forwardTextFrame(text: String, senderIp: String, senderPort: Int) {
-        scope.launch {
+        ensureScope().launch {
             // Handler exceptions must be visible, never swallowed: a
             // throwing frame handler looked exactly like a LAN black
             // hole (peer online, nothing arrives, no error anywhere).
@@ -666,6 +799,7 @@ class GlobalP2pTransport {
     fun onNetworkChanged() {
         lastPunchBurstAtMs.clear()
         lastPunchAckAtMs.clear()
+        lastKeepalivePunchAtMs.clear()
         cancelStunProbe()
         _info.update {
             it.copy(
@@ -691,13 +825,22 @@ class GlobalP2pTransport {
 
     suspend fun refreshNatDiscovery(boundPort: Int, localNodeId: String? = null) {
         if (!clearnetAllowed) return
+        val aliveScope = ensureScope()
         _info.update { it.copy(routeStatus = "Discovering global IP via STUN, UPnP & BitTorrent DHT...") }
+        // DHT bootstrap runs IN PARALLEL with STUN/UPnP, not after
+        // them: STUN walks up to 4 servers with retries and UPnP
+        // blocks on SSDP/SOAP, so serializing delayed the announce
+        // (the thing peers actually wait for) by seconds. The DHT
+        // announce uses the reflexive port when already known and
+        // re-announces on reflexive change, so it need not wait.
+        if (!localNodeId.isNullOrBlank()) {
+            aliveScope.launch {
+                mainlineDht.bootstrapAndAnnounceSelf(localNodeId, announcePort())
+            }
+        }
         val stunMapped = probePublicStun()
         val upnpMapped = withContext(Dispatchers.IO) {
             runCatching { tryUpnpPortMapping(boundPort) }.getOrNull()
-        }
-        if (!localNodeId.isNullOrBlank()) {
-            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, announcePort()) }
         }
         _info.update { cur ->
             val pubIp = stunMapped?.first ?: cur.publicIp
@@ -787,14 +930,22 @@ class GlobalP2pTransport {
 
     /**
      * Starts a hole-punch burst toward one endpoint: [PUNCH_BURST_COUNT]
-     * PUNCH datagrams spaced [PUNCH_BURST_INTERVAL_MS] apart (~2.4s), so the
+     * PUNCH datagrams spaced [PUNCH_BURST_INTERVAL_MS] apart (~1s), so the
      * peer's simultaneous burst has many chances to cross once both NAT
      * mappings open. Stops early when a PUNCH_ACK from that endpoint arrives.
      * A second call for an endpoint already bursting is a no-op.
      */
     fun punchEndpoint(host: String, port: Int, localNodeId: String, listenPort: Int) {
         if (!clearnetAllowed || host.isBlank() || port !in 1..65535 || host.endsWith(".onion", true)) return
-        startPunchBurst(host, port, localNodeId, listenPort, rateLimitMs = 0L)
+        // Same 60s/endpoint limit as keepalive bursts: callers retry
+        // punchEndpoint on every send/presence tick, and an unlimited
+        // burst per call turned that into a PUNCH flood. A network
+        // change clears the windows (onNetworkChanged), so a genuinely
+        // new route still punches immediately.
+        startPunchBurst(
+            host, port, localNodeId, listenPort,
+            rateLimitMs = PUNCH_BURST_RATE_LIMIT_MS
+        )
     }
 
     private fun startPunchBurst(
@@ -942,16 +1093,26 @@ class GlobalP2pTransport {
         runCatching {
             sock.broadcast = true
             val bytes = text.toByteArray(Charsets.UTF_8)
-            sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName("255.255.255.255"), port))
-            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            // Dedupe destinations: several interfaces often report the
+            // same subnet broadcast, and 255.255.255.255 reaches the
+            // same LAN peers as the subnet broadcast — sending to all
+            // of them delivered every frame 2-3x (and our own copies
+            // back as self-echo). Subnet broadcasts win; the global
+            // broadcast is only the fallback when none exists.
+            val subnetBroadcasts = NetworkInterface.getNetworkInterfaces()
+                ?.toList().orEmpty()
                 .filter { it.isUp && !it.isLoopback }
                 .flatMap { it.interfaceAddresses }
                 .mapNotNull { it.broadcast }
-                .forEach { bcast ->
-                    runCatching {
-                        sock.send(DatagramPacket(bytes, bytes.size, bcast, port))
-                    }
+                .distinctBy { it.hostAddress }
+            val destinations = subnetBroadcasts.ifEmpty {
+                listOf(InetAddress.getByName("255.255.255.255"))
+            }
+            destinations.forEach { bcast ->
+                runCatching {
+                    sock.send(DatagramPacket(bytes, bytes.size, bcast, port))
                 }
+            }
         }
     }
 
@@ -987,22 +1148,37 @@ class GlobalP2pTransport {
             .filter { it.nodeId != localNodeId }
             .sortedByDescending { it.lastHeardMs }
             .take(MAX_PUNCH_PEERS_PER_ROUND)
+        val now = System.currentTimeMillis()
         for (peer in peers) {
             // Authenticated source first, LAN, public; poisoned public
             // pair skipped when an alternative exists (v1.1.7).
             val endpoints = EndpointPolicy.punchEndpoints(peer)
+            var burstStarted = false
             for ((host, port) in endpoints) {
-                val started = startPunchBurst(
-                    host, port, localNodeId, listenPort,
-                    rateLimitMs = PUNCH_BURST_RATE_LIMIT_MS
-                )
-                if (!started && punchBurstJobs["$host:$port"]?.isActive != true) {
-                    // Mapping keepalive between bursts.
-                    sendUdpText(
-                        host, port,
-                        buildPunchFrame(localNodeId, listenPort, pub.publicIp, pub.publicPort)
+                if (startPunchBurst(
+                        host, port, localNodeId, listenPort,
+                        rateLimitMs = PUNCH_BURST_RATE_LIMIT_MS
                     )
+                ) {
+                    burstStarted = true
                 }
+            }
+            // Mapping keepalive between bursts: ONE PUNCH to the best
+            // (first) endpoint only, at most once per peer per 60s.
+            // The old shape sent one per endpoint every 15s tick,
+            // multiplying traffic per peer for no extra NAT benefit —
+            // the mapping that matters is the best endpoint's.
+            val best = endpoints.firstOrNull()
+            if (!burstStarted && best != null &&
+                punchBurstJobs["${best.first}:${best.second}"]?.isActive != true &&
+                now - (lastKeepalivePunchAtMs[peer.nodeId] ?: 0L) >=
+                KEEPALIVE_PUNCH_MIN_INTERVAL_MS
+            ) {
+                lastKeepalivePunchAtMs[peer.nodeId] = now
+                sendUdpText(
+                    best.first, best.second,
+                    buildPunchFrame(localNodeId, listenPort, pub.publicIp, pub.publicPort)
+                )
             }
         }
         updateActiveHolePunches()
@@ -1245,9 +1421,22 @@ class GlobalP2pTransport {
         private const val TAG = "GlobalP2pTransport"
         private const val STUN_MAGIC_COOKIE = 0x2112A442
 
-        const val PUNCH_BURST_COUNT: Int = 12
-        const val PUNCH_BURST_INTERVAL_MS: Long = 200L
+        const val PUNCH_BURST_COUNT: Int = 5
+        const val PUNCH_BURST_INTERVAL_MS: Long = 250L
         const val PUNCH_BURST_RATE_LIMIT_MS: Long = 60_000L
+        private const val KEEPALIVE_PUNCH_MIN_INTERVAL_MS: Long = 60_000L
+        private const val MAX_RX_COUNTER_KEYS: Int = 32
+        private const val DHT_REANNOUNCE_STALE_MS: Long = 5 * 60_000L
+        private const val DHT_BOOTSTRAP_WEDGED_MS: Long = 60_000L
+
+        /** Allowlisted rx-counter keys (see noteDatagram). */
+        private val KNOWN_DATAGRAM_TYPES = setOf(
+            "STUN", "AUD0", "DHT_KRPC", "EMPTY",
+            "PUNCH", "PUNCH_ACK", "DHT_SYNC", "PING", "PONG",
+            "HELLO", "HELLO_ACK", "CONTACT_REQ", "CONTACT_ACCEPT",
+            "CONTACT_DECLINE", "SECURE", "TYPING", "FRAG", "ACK",
+            "SWARM_REQ", "SWARM_PIECE"
+        )
 
         private const val PUNCH_ACK_MIN_INTERVAL_MS: Long = 100L
         private const val MAX_PUNCH_PEERS_PER_ROUND: Int = 24
