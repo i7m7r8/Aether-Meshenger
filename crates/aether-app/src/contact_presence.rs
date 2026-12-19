@@ -1,0 +1,521 @@
+//! Contact-request + presence app wiring.
+//!
+//! Core state machines live in `aether_messaging::{contact,
+//! presence}`; this module persists them in the encrypted
+//! store (`app_state` blobs, migrating and deleting the
+//! legacy plaintext `contact-book.json` / `presence.json`
+//! side records), dispatches their ratchet custom frames,
+//! sends foreground heartbeats, and surfaces pending requests
+//! to the Signal-style contacts UI. Accept is enough: no
+//! second verification step.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use aether_messaging::contact::{ContactBook, ContactFrame, ContactOutcome, ContactState};
+use aether_messaging::envelope::CustomFrame;
+use aether_messaging::presence::{
+    PresenceFrame, PresenceHeartbeat, PresencePrivacy, PresenceState, PresenceStatus,
+    PresenceTracker,
+};
+use slint::{ModelRc, SharedString, VecModel, Weak};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::{
+    AppState, AppWindow, NodeRequest, PendingContactItem, display_name_for, ensure_conversation,
+    format_time, now_millis, refresh_chats, refresh_contacts, tr,
+};
+
+/// App-state keys in the encrypted store; the legacy file
+/// names are kept only so first load can migrate and delete
+/// the plaintext side records (audit C5).
+const APP_STATE_CONTACT_BOOK: &str = "contact_book";
+const APP_STATE_PRESENCE_TRACKER: &str = "presence_tracker";
+const LEGACY_CONTACT_BOOK_FILE: &str = "contact-book.json";
+const LEGACY_PRESENCE_FILE: &str = "presence.json";
+
+fn remove_legacy(data_dir: &Path, name: &str) {
+    if let Err(e) = std::fs::remove_file(data_dir.join(name))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("could not delete legacy plaintext {name}: {e}");
+    }
+}
+
+/// Load one record from the encrypted store, migrating (and
+/// deleting) its legacy plaintext JSON side file on first
+/// load. Missing/corrupt starts empty — contact/presence
+/// display state is never worth failing startup over.
+fn load_record<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
+    store: &aether_store::Store,
+    data_dir: &Path,
+    key: &str,
+    legacy_name: &str,
+) -> T {
+    match store.get_app_state(key) {
+        Ok(Some(record)) => {
+            remove_legacy(data_dir, legacy_name);
+            record
+        }
+        Ok(None) => {
+            let legacy_path = data_dir.join(legacy_name);
+            let record: T = std::fs::read(&legacy_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            if legacy_path.exists() {
+                save_record(store, data_dir, key, legacy_name, &record);
+            }
+            record
+        }
+        Err(e) => {
+            warn!("could not load {key} from encrypted store: {e}");
+            T::default()
+        }
+    }
+}
+
+fn save_record<T: serde::Serialize>(
+    store: &aether_store::Store,
+    data_dir: &Path,
+    key: &str,
+    legacy_name: &str,
+    value: &T,
+) {
+    match store.put_app_state(key, value) {
+        Ok(()) => remove_legacy(data_dir, legacy_name),
+        Err(e) => warn!("could not save {key}: {e}"),
+    }
+}
+
+pub fn load_contact_book(store: &aether_store::Store, data_dir: &Path) -> ContactBook {
+    load_record(
+        store,
+        data_dir,
+        APP_STATE_CONTACT_BOOK,
+        LEGACY_CONTACT_BOOK_FILE,
+    )
+}
+
+pub fn load_presence_tracker(store: &aether_store::Store, data_dir: &Path) -> PresenceTracker {
+    load_record(
+        store,
+        data_dir,
+        APP_STATE_PRESENCE_TRACKER,
+        LEGACY_PRESENCE_FILE,
+    )
+}
+
+pub fn save_contact_book(state: &AppState) {
+    if let Ok(book) = state.contact_book.lock() {
+        save_record(
+            &state.store,
+            &state.data_dir,
+            APP_STATE_CONTACT_BOOK,
+            LEGACY_CONTACT_BOOK_FILE,
+            &*book,
+        );
+    }
+}
+
+fn save_presence(state: &AppState) {
+    if let Ok(tracker) = state.presence_tracker.lock() {
+        save_record(
+            &state.store,
+            &state.data_dir,
+            APP_STATE_PRESENCE_TRACKER,
+            LEGACY_PRESENCE_FILE,
+            &*tracker,
+        );
+    }
+}
+
+/// Presence privacy from settings (string form in
+/// `ExtraSettings::presence_privacy`).
+pub fn presence_privacy(state: &AppState) -> PresencePrivacy {
+    match state
+        .extra_settings
+        .lock()
+        .map(|guard| guard.presence_privacy.clone())
+        .unwrap_or_default()
+        .as_str()
+    {
+        "everyone" => PresencePrivacy::Everyone,
+        "hidden" => PresencePrivacy::Hidden,
+        _ => PresencePrivacy::ContactsOnly,
+    }
+}
+
+fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
+    state
+        .contact_book
+        .lock()
+        .is_ok_and(|book| book.can_message(peer_id))
+        || state
+            .store
+            .get_contact(peer_id)
+            .ok()
+            .flatten()
+            .is_some_and(|contact| !contact.blocked)
+}
+
+/// Queue one ratchet custom frame to a peer (best-effort).
+fn send_custom(state: &AppState, peer_id: &str, conversation_id: Uuid, frame: CustomFrame) {
+    let Some(addr) = state.peer_addr(peer_id) else {
+        warn!("contact/presence frame for {peer_id}: no known address yet");
+        return;
+    };
+    if state
+        .node_tx
+        .try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame,
+        })
+        .is_err()
+    {
+        warn!("contact/presence frame for {peer_id}: node queue full");
+    }
+}
+
+fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) {
+    match frame.to_custom_frame() {
+        Ok(custom) => send_custom(state, peer_id, frame.conversation_id, custom),
+        Err(e) => warn!("could not encode contact frame: {e}"),
+    }
+}
+
+/// After adding a contact by invite/QR: record + send the
+/// contact request (accept from the other side is enough).
+pub fn request_contact(state: &AppState, peer_id: &str, conversation_id: Uuid) {
+    let display_name = state
+        .store
+        .settings()
+        .map(|settings| settings.display_name)
+        .unwrap_or_default();
+    let frame = state.contact_book.lock().ok().and_then(|mut book| {
+        // Keep the conversation the app already created for
+        // this peer when the book is fresh: seed via request,
+        // then adopt the app conversation id is not possible
+        // through the core API, so the book's proposed id is
+        // the agreed one and `ensure_conversation` creates it
+        // on accept. `conversation_id` is only the local row.
+        let _ = conversation_id;
+        book.request(&state.local_peer_id, peer_id, Some(&display_name), None)
+            .ok()
+    });
+    if let Some(frame) = frame {
+        save_contact_book(state);
+        send_contact_frame(state, peer_id, &frame);
+    }
+}
+
+/// Accept a pending incoming request from the UI.
+pub fn accept_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
+    let frame = state
+        .contact_book
+        .lock()
+        .map_err(|_| anyhow::anyhow!("contact book unavailable"))?
+        .accept(&state.local_peer_id, peer_id)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    save_contact_book(state);
+    ensure_conversation(state, &frame.conversation_id.to_string(), peer_id);
+    send_contact_frame(state, peer_id, &frame);
+    send_presence_heartbeats(state, PresenceState::Online);
+    Ok(())
+}
+
+/// Decline a pending incoming request from the UI.
+pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
+    let frame = state
+        .contact_book
+        .lock()
+        .map_err(|_| anyhow::anyhow!("contact book unavailable"))?
+        .decline(&state.local_peer_id, peer_id)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    save_contact_book(state);
+    send_contact_frame(state, peer_id, &frame);
+    Ok(())
+}
+
+/// Handle a contact/presence custom frame. Returns `true`
+/// when the kind was one of ours.
+pub fn handle_frame(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    peer: &str,
+    custom: &CustomFrame,
+) -> bool {
+    if let Ok(Some(frame)) = PresenceFrame::from_custom_frame(custom) {
+        let recorded = state
+            .presence_tracker
+            .lock()
+            .is_ok_and(|mut tracker| tracker.record(peer, &frame, now_millis()));
+        if recorded {
+            save_presence(state);
+            refresh_ui(state, weak);
+        }
+        return true;
+    }
+    match ContactFrame::from_custom_frame(custom) {
+        Ok(Some(frame)) => {
+            let outcome = state
+                .contact_book
+                .lock()
+                .map(|mut book| book.apply_remote_frame(peer, &frame));
+            if let Ok(outcome) = outcome {
+                save_contact_book(state);
+                on_contact_outcome(state, weak, &frame, outcome);
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            warn!("bad contact frame from {peer}: {e}");
+            true
+        }
+    }
+}
+
+fn on_contact_outcome(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    frame: &ContactFrame,
+    outcome: ContactOutcome,
+) {
+    match outcome {
+        ContactOutcome::RequestReceived { peer_id } => {
+            // Persist a contact row so the requester is named
+            // in the pending list / notification.
+            if state.store.get_contact(&peer_id).ok().flatten().is_none() {
+                let name = frame
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| peer_id.chars().take(12).collect());
+                let _ = state
+                    .store
+                    .put_contact(&aether_store::records::ContactRecord {
+                        peer_id: peer_id.clone(),
+                        display_name: name,
+                        safety_number: None,
+                        verified: false,
+                        blocked: false,
+                        push_endpoint: None,
+                        created_millis: now_millis(),
+                    });
+            }
+            let name = display_name_for(state, &peer_id);
+            if state
+                .extra_settings
+                .lock()
+                .map_or(true, |guard| guard.notifications)
+            {
+                state.push.notify_message(
+                    &name,
+                    tr(
+                        state,
+                        "Contact request — tap to accept",
+                        "যোগাযোগের অনুরোধ — গ্রহণ করতে ট্যাপ করুন",
+                    ),
+                    frame.conversation_id,
+                );
+            }
+        }
+        ContactOutcome::Accepted {
+            peer_id,
+            conversation_id,
+        } => {
+            ensure_conversation(state, &conversation_id.to_string(), &peer_id);
+            send_presence_heartbeats(state, PresenceState::Online);
+        }
+        ContactOutcome::Declined { .. }
+        | ContactOutcome::Blocked { .. }
+        | ContactOutcome::Ignored { .. } => {}
+    }
+    refresh_ui(state, weak);
+}
+
+fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
+    let weak = weak.clone();
+    let state = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state);
+            refresh_contacts(&app, &state);
+            refresh_pending_contacts(&app, &state);
+        }
+    });
+}
+
+/// Pending incoming requests for the contacts UI (Signal
+/// message-requests style), oldest first, EN/BN labels.
+pub fn refresh_pending_contacts(app: &AppWindow, state: &AppState) {
+    let items: Vec<PendingContactItem> = state
+        .contact_book
+        .lock()
+        .map(|book| {
+            book.pending_incoming()
+                .into_iter()
+                .map(|entry| PendingContactItem {
+                    name: SharedString::from(
+                        entry
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| display_name_for(state, &entry.peer_id)),
+                    ),
+                    peer_id: SharedString::from(entry.peer_id.clone()),
+                    greeting: SharedString::from(entry.greeting.clone().unwrap_or_default()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    app.set_pending_contacts(ModelRc::new(VecModel::from(items)));
+}
+
+/// Header/chat-list presence from authenticated heartbeats:
+/// `(known, online, label)`. `None` when no heartbeat is
+/// known / privacy hides it — caller falls back to LAN.
+pub fn presence_label(state: &AppState, peer_id: &str) -> Option<(bool, bool, String)> {
+    let status = state.presence_tracker.lock().ok()?.status_with_privacy(
+        peer_id,
+        now_millis(),
+        presence_privacy(state),
+        peer_is_accepted_contact(state, peer_id),
+    );
+    match status {
+        PresenceStatus::Online => Some((true, true, tr(state, "online", "অনলাইন").to_string())),
+        PresenceStatus::Away => Some((true, false, tr(state, "away", "দূরে").to_string())),
+        PresenceStatus::LastSeen(millis) => Some((
+            true,
+            false,
+            format!(
+                "{} {}",
+                tr(state, "last seen", "শেষ দেখা"),
+                format_time(millis)
+            ),
+        )),
+        PresenceStatus::Unknown => None,
+    }
+}
+
+/// Send throttled presence heartbeats to accepted contacts
+/// (foreground cadence; the node poll calls this, the
+/// per-peer throttle enforces 45 s / state-change).
+pub fn send_presence_heartbeats(state: &AppState, presence: PresenceState) {
+    send_presence_heartbeats_with_interval(
+        state,
+        presence,
+        aether_messaging::presence::PRESENCE_HEARTBEAT_MILLIS,
+    );
+}
+
+/// [`send_presence_heartbeats`] at the battery policy's cadence.
+pub fn send_presence_heartbeats_with_interval(
+    state: &AppState,
+    presence: PresenceState,
+    interval_millis: u64,
+) {
+    let privacy = presence_privacy(state);
+    if privacy == PresencePrivacy::Hidden && presence != PresenceState::Offline {
+        return;
+    }
+    // One offline frame always goes out (even when hidden)
+    // so peers stop showing us online immediately instead of
+    // waiting out the presence TTL.
+    let share_privacy = if presence == PresenceState::Offline {
+        PresencePrivacy::Everyone
+    } else {
+        privacy
+    };
+    let peers: Vec<String> = state
+        .store
+        .list_contacts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|contact| !contact.blocked)
+        .map(|contact| contact.peer_id)
+        .collect();
+    let now = now_millis();
+    for peer_id in peers {
+        let is_contact = peer_is_accepted_contact(state, &peer_id);
+        let due = state.presence_heartbeats.lock().is_ok_and(
+            |mut beats: std::sync::MutexGuard<'_, HashMap<String, PresenceHeartbeat>>| {
+                beats
+                    .entry(peer_id.clone())
+                    .or_default()
+                    .should_send_with_interval(
+                        presence,
+                        now,
+                        share_privacy,
+                        is_contact,
+                        interval_millis,
+                    )
+            },
+        );
+        if !due {
+            continue;
+        }
+        let conversation_id = state
+            .contact_book
+            .lock()
+            .ok()
+            .and_then(|book| book.get(&peer_id).map(|entry| entry.conversation_id))
+            .unwrap_or_else(Uuid::now_v7);
+        let frame = PresenceFrame::new(state.local_peer_id.clone(), presence, now);
+        if let Ok(custom) = frame.to_custom_frame() {
+            send_custom(state, &peer_id, conversation_id, custom);
+        }
+    }
+}
+
+/// Contact state label for diagnostics/UI, EN/BN.
+#[must_use]
+pub fn contact_state_label(state: &AppState, peer_id: &str) -> String {
+    match state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(peer_id))
+    {
+        Some(ContactState::PendingOutgoing) => {
+            tr(state, "Request sent", "অনুরোধ পাঠানো হয়েছে").to_string()
+        }
+        Some(ContactState::PendingIncoming) => {
+            tr(state, "Wants to connect", "যোগাযোগ করতে চায়").to_string()
+        }
+        Some(ContactState::Accepted) => tr(state, "Connected", "সংযুক্ত").to_string(),
+        Some(ContactState::Declined) => tr(state, "Declined", "প্রত্যাখ্যাত").to_string(),
+        Some(ContactState::Blocked) => tr(state, "Blocked", "ব্লক করা").to_string(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_records_migrate_into_encrypted_store_and_corrupt_starts_empty() {
+        let dir = std::env::temp_dir().join(format!("aether-cp-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = aether_store::Store::open(dir.join("aether.db"), [7u8; 32]).unwrap();
+        let mut book = ContactBook::new();
+        book.request("me", "bob", Some("Me"), None).unwrap();
+        std::fs::write(
+            dir.join("contact-book.json"),
+            serde_json::to_vec(&book).unwrap(),
+        )
+        .unwrap();
+        // Legacy plaintext migrates into the encrypted store
+        // and the side file is deleted; reload is store-only.
+        assert_eq!(load_contact_book(&store, &dir), book);
+        assert!(!dir.join("contact-book.json").exists());
+        assert_eq!(load_contact_book(&store, &dir), book);
+        std::fs::write(dir.join("presence.json"), b"not json").unwrap();
+        assert_eq!(load_presence_tracker(&store, &dir), PresenceTracker::new());
+        assert!(!dir.join("presence.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -32,7 +32,7 @@
 
     <uses-sdk
         android:minSdkVersion="26"
-        android:targetSdkVersion="34" />
+        android:targetSdkVersion="37" />
 
     <!-- Install-time (normal) permissions: granted at install, the app
          needs them from first launch for P2P networking. -->
@@ -48,6 +48,16 @@
          needs this permission; the lock is acquired from Rust when
          mDNS starts (crates/aether-app/src/android.rs). -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17 (API 37) local-network protection: apps
+         targeting 37+ are blocked from LAN traffic (mDNS,
+         LAN peer sockets, UDP/TCP to local addresses) until
+         the user grants this runtime permission (NEARBY_DEVICES
+         group). Requested at runtime only on API 37+ from Rust
+         (crates/aether-app/src/android.rs); on older Android
+         LAN access rides on INTERNET and this is never asked.
+         Denial only disables LAN discovery/direct LAN routes —
+         internet P2P (DHT) keeps working. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- Foreground service for active calls, started from Rust
          (org.aether.CallService, below). The typed permissions are
          required on API 29+ for the matching foregroundServiceType. -->
@@ -55,6 +65,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Partial wake lock held only by CallService during an
+         active call (bounded 12 h acquire, released on destroy).
+         Normal permission. No other wake lock is taken anywhere:
+         the node does not keep the CPU awake in the background. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Runtime (dangerous) permissions: the app requests these at
          runtime from Rust (crates/aether-app/src/android.rs) and must
@@ -80,6 +95,10 @@
          "Use my location" (crates/aether-app/src/android.rs), never
          at startup; a denial only disables the GPS button, and the
          manual/paste path keeps working. -->
+    <!-- Delta/in-app updater: hand the verified APK to Android's
+         user-confirmed installer (src/update.rs). Android still
+         shows its confirmation + unknown-sources prompt. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
@@ -151,8 +170,10 @@
         <!-- Foreground service for active calls, started from Rust
              via startForegroundService (crates/aether-app/src/android.rs).
              microphone|camera matches what a call uses; the service
-             holds a partial wake lock and posts an ongoing call
-             notification. Not exported: only this app starts it. -->
+             holds a bounded partial wake lock and posts an ongoing
+             call notification. Not exported: only this app starts
+             it. This is the only foreground service: there is no
+             background messaging/node service. -->
         <service
             android:name="org.aether.CallService"
             android:foregroundServiceType="microphone|camera"
@@ -188,6 +209,19 @@
                 <action android:name="org.unifiedpush.android.connector.TEMP_UNAVAILABLE" />
             </intent-filter>
         </receiver>
+        <!-- Mesh VPN (peer virtual IPs 100.64.0.0/10 only, not an
+             internet-exit VPN). Started only after VpnService.prepare()
+             user consent; see MeshVpnService.java. Exported with
+             BIND_VPN_SERVICE as Android requires for VpnService. -->
+        <service
+            android:name="org.aether.MeshVpnService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
         <service android:name="org.aether.RaiseToForegroundService" android:exported="true">
             <intent-filter>
                 <action android:name="org.unifiedpush.android.connector.RAISE_TO_FOREGROUND" />

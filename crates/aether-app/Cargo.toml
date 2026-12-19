@@ -37,7 +37,7 @@ aether-push = { path = "../aether-push" }
 aether-store = { path = "../aether-store" }
 aether-messaging = { path = "../aether-messaging" }
 aether-media = { path = "../aether-media" }
-iroh = "1.5"
+iroh = "1.7"
 x25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
@@ -47,7 +47,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
-slint = "1.19"
+slint = "1.19.1"
 # Direct dependency for voice notes: `OpusAudio::with_channels`
 # takes `opus::Channels`, so the app crate names the type itself.
 opus = "0.4"
@@ -89,10 +89,10 @@ image = { version = "0.25", default-features = false, features = ["gif", "png", 
 # library, no JNI, nothing that can break the Android (aarch64)
 # build — verified with `cargo tree -p rqrr` (no `image`, no
 # native crates in its tree).
-rqrr = { version = "0.10", default-features = false }
+rqrr = { version = "0.11", default-features = false }
 
 [build-dependencies]
-slint-build = "1.19"
+slint-build = "1.19.1"
 
 # Android-only dependencies: the Slint Android backend
 # (`backend-android-activity-06`, android-activity 0.6) plus the JNI
@@ -110,7 +110,7 @@ ndk = "0.9"
 # under an Android Keystore key. The `keyring` v1 API has no
 # Android branch, so the app talks to the store through
 # `keyring-core` (a direct dependency above) + this backend.
-android-native-keyring-store = "1"
+android-native-keyring-store = "2"
 
 # Clipboard on desktop (`src/lib.rs` uses arboard there; Android
 # uses the JNI ClipboardManager in `src/android.rs`).
@@ -162,7 +162,7 @@ runtime_libs = "android/runtime-libs"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
-target_sdk_version = 34
+target_sdk_version = 37
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
@@ -199,6 +199,12 @@ max_sdk_version = 32
 name = "android.permission.ACCESS_FINE_LOCATION"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_COARSE_LOCATION"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.REQUEST_INSTALL_PACKAGES"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_LOCAL_NETWORK"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.WAKE_LOCK"
 
 [[package.metadata.android.uses_feature]]
 name = "android.hardware.camera"
@@ -250,7 +256,7 @@ keyring-core = { version = "1", features = ["sample"] }
 # headless Slint testing backend + element search API. The
 # `renderer-software` feature turns on headless rendering so
 # `Window::take_snapshot()` paints for real.
-i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
+i-slint-backend-testing = { version = "1.19.1", features = ["renderer-software"] }
 
 [lints]
 workspace = true

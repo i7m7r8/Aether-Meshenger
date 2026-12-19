@@ -120,7 +120,7 @@ pub const PACKAGE_NAME: &str = "org.aether";
 /// Minimum Android API level (Android 8.0).
 pub const MIN_SDK_VERSION: i32 = 26;
 /// Target Android API level, matching `android/AndroidManifest.xml`.
-pub const TARGET_SDK_VERSION: i32 = 34;
+pub const TARGET_SDK_VERSION: i32 = 37;
 /// Request code passed to `Activity.requestPermissions`, so the result
 /// can be told apart from other requests.
 pub const PERMISSION_REQUEST_CODE: i32 = 0x797a;
@@ -143,6 +143,9 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.READ_EXTERNAL_STORAGE",
     "android.permission.ACCESS_FINE_LOCATION",
     "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    "android.permission.ACCESS_LOCAL_NETWORK",
+    "android.permission.WAKE_LOCK",
 ];
 /// Fine location: the precise GPS fix live location sharing uses.
 /// Declared in the manifest, but deliberately NOT in
@@ -164,6 +167,18 @@ pub const GPS_FIX_TIMEOUT_MILLIS: u64 = 20_000;
 /// [`runtime_permissions_for_sdk`] only includes it up to 32.
 /// It is declared in the manifest with `maxSdkVersion="32"`.
 pub const LEGACY_STORAGE_PERMISSION: &str = "android.permission.READ_EXTERNAL_STORAGE";
+/// Android 17 (API 37) local-network runtime permission. Apps
+/// targeting 37+ are blocked from LAN traffic (mDNS, UDP/TCP
+/// to local addresses) until granted; it lives in the
+/// NEARBY_DEVICES group, so a prior nearby-devices grant
+/// pre-grants it. Only requested on API 37+ devices (see
+/// [`runtime_permissions_for_sdk`]): older Android grants LAN
+/// access implicitly via `INTERNET`, and Google says not to
+/// request it there. Denial disables LAN discovery/direct LAN
+/// routes only — internet P2P keeps working.
+pub const LOCAL_NETWORK_PERMISSION: &str = "android.permission.ACCESS_LOCAL_NETWORK";
+/// First API level enforcing local-network protection.
+pub const LOCAL_NETWORK_PERMISSION_SDK: i32 = 37;
 /// Runtime ("dangerous") permissions: declared in the manifest, but
 /// Android only grants them after the user accepts a system dialog.
 /// These are the permissions the app requests at startup; a denied one
@@ -177,6 +192,9 @@ pub const RUNTIME_PERMISSIONS: &[&str] = &[
     "android.permission.READ_MEDIA_VIDEO",
     "android.permission.READ_MEDIA_AUDIO",
     "android.permission.READ_EXTERNAL_STORAGE",
+    // API 37+ only; filtered out below that in
+    // `runtime_permissions_for_sdk`.
+    "android.permission.ACCESS_LOCAL_NETWORK",
 ];
 /// Permissions granted at install time; the app can rely on them from
 /// first launch.
@@ -189,6 +207,8 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.FOREGROUND_SERVICE_CAMERA",
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+    // CallService's bounded partial wake lock (active calls only).
+    "android.permission.WAKE_LOCK",
 ];
 /// File name of the encrypted-file fallback for the store key, as used
 /// by `obtain_store_key` in `main.rs`.
@@ -305,6 +325,9 @@ pub fn runtime_permissions_for_sdk(sdk_int: i32) -> Vec<&'static str> {
         .iter()
         .copied()
         .filter(|permission| *permission != LEGACY_STORAGE_PERMISSION || sdk_int <= 32)
+        .filter(|permission| {
+            *permission != LOCAL_NETWORK_PERMISSION || sdk_int >= LOCAL_NETWORK_PERMISSION_SDK
+        })
         .collect()
 }
 
@@ -319,6 +342,282 @@ pub fn android_sdk_int(app: &slint::android::AndroidApp) -> i32 {
         return TARGET_SDK_VERSION;
     };
     sdk_int_via_vm(&vm)
+}
+
+/// Installed-package facts the in-app updater needs, read from
+/// `PackageManager` over JNI: application id, `versionCode`, and
+/// the installed APK path (`ApplicationInfo.sourceDir`, the delta
+/// base + signing-cert source). `None` on desktop or when any
+/// read fails — the updater then reports honestly instead of
+/// guessing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageFacts {
+    /// Android application id, e.g. `com.aethermesh.p2p.qzkxvm`.
+    pub application_id: String,
+    /// Installed `versionCode`.
+    pub version_code: i64,
+    /// Path of the installed APK file.
+    pub source_dir: String,
+}
+
+/// Read [`PackageFacts`] for this app over JNI.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn installed_package_facts() -> Option<PackageFacts> {
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<PackageFacts> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let name_obj = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getPackageName"),
+                jni::jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let application_id: String = env
+            .cast_local::<jni::objects::JString>(name_obj)?
+            .try_to_string(env)?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getPackageManager"),
+                jni::jni_sig!("()Landroid/content/pm/PackageManager;"),
+                &[],
+            )?
+            .l()?;
+        let name_arg = env.new_string(&application_id)?;
+        let info = env
+            .call_method(
+                &manager,
+                jni::jni_str!("getPackageInfo"),
+                jni::jni_sig!("(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;"),
+                &[
+                    jni::objects::JValue::Object(name_arg.as_ref()),
+                    jni::objects::JValue::Int(0),
+                ],
+            )?
+            .l()?;
+        // `PackageInfo.versionCode` (int field; present on every
+        // API level we support, unlike `getLongVersionCode`).
+        // Safety: the signature "I" and the `Int` type agree.
+        let int_sig = unsafe {
+            jni::signature::FieldSignature::from_raw_parts(
+                jni::jni_str!("I"),
+                jni::signature::JavaType::Primitive(jni::signature::Primitive::Int),
+            )
+        };
+        let version_code = i64::from(
+            env.get_field(&info, jni::jni_str!("versionCode"), int_sig)?
+                .i()?,
+        );
+        // Safety: the signature and the `Object` type agree
+        // (`applicationInfo` is an `ApplicationInfo`).
+        let app_info_sig = unsafe {
+            jni::signature::FieldSignature::from_raw_parts(
+                jni::jni_str!("Landroid/content/pm/ApplicationInfo;"),
+                jni::signature::JavaType::Object,
+            )
+        };
+        let app_info = env
+            .get_field(&info, jni::jni_str!("applicationInfo"), app_info_sig)?
+            .l()?;
+        // Safety: the signature and the `Object` type agree
+        // (`sourceDir` is a `String`).
+        let string_sig = unsafe {
+            jni::signature::FieldSignature::from_raw_parts(
+                jni::jni_str!("Ljava/lang/String;"),
+                jni::signature::JavaType::Object,
+            )
+        };
+        let source_obj = env
+            .get_field(&app_info, jni::jni_str!("sourceDir"), string_sig)?
+            .l()?;
+        let source_dir: String = env
+            .cast_local::<jni::objects::JString>(source_obj)?
+            .try_to_string(env)?;
+        Ok(PackageFacts {
+            application_id,
+            version_code,
+            source_dir,
+        })
+    });
+    outcome.ok()
+}
+
+/// Desktop builds have no installed APK to update.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn installed_package_facts() -> Option<PackageFacts> {
+    None
+}
+
+/// Platform facts the adaptive call-quality controller needs,
+/// read fresh on each call tick: battery level/charging/
+/// power-saver and the active network's kind + metered flag.
+/// Every field is honest-unknown when unreadable (`None` /
+/// code 0), never a guessed default that would cap or
+/// uncap quality on fiction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallPlatformFacts {
+    /// Battery charge percent, when a battery exists.
+    pub battery_percent: Option<u8>,
+    /// Whether the device is charging.
+    pub charging: bool,
+    /// Whether OS battery-saver mode is on.
+    pub power_saver: bool,
+    /// Network kind code: 0 unknown, 1 Wi-Fi, 2 cellular,
+    /// 3 ethernet, 4 offline.
+    pub network_kind_code: u8,
+    /// Whether the active network is metered.
+    pub metered: bool,
+}
+
+/// Read [`CallPlatformFacts`] over JNI (`BatteryManager`,
+/// `PowerManager`, `ConnectivityManager`).
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn call_platform_facts() -> CallPlatformFacts {
+    let Some(app) = android_app() else {
+        return CallPlatformFacts::default();
+    };
+    let Some(vm) = java_vm(&app) else {
+        return CallPlatformFacts::default();
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<CallPlatformFacts> {
+        // Safety: live activity reference, non-owning borrow
+        // tied to this JNI frame (as elsewhere in this file).
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service = |env: &mut jni::Env<'_>,
+                       name: &str|
+         -> jni::errors::Result<jni::objects::JObject<'_>> {
+            let name_arg = env.new_string(name)?;
+            env.call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(name_arg.as_ref())],
+            )?
+            .l()
+        };
+        let mut facts = CallPlatformFacts::default();
+        if let Ok(battery) = service(env, "batterymanager") {
+            // BATTERY_PROPERTY_CAPACITY = 4.
+            if let Ok(level) = env
+                .call_method(
+                    &battery,
+                    jni::jni_str!("getIntProperty"),
+                    jni::jni_sig!("(I)I"),
+                    &[jni::objects::JValue::Int(4)],
+                )
+                .and_then(|value| value.i())
+            {
+                // -1 means "no battery / unknown": report
+                // unknown, never a fake 0% critical battery.
+                facts.battery_percent = u8::try_from(level).ok().filter(|level| *level <= 100);
+            }
+            facts.charging = env
+                .call_method(
+                    &battery,
+                    jni::jni_str!("isCharging"),
+                    jni::jni_sig!("()Z"),
+                    &[],
+                )
+                .and_then(|value| value.z())
+                .unwrap_or(false);
+        }
+        if let Ok(power) = service(env, "power") {
+            facts.power_saver = env
+                .call_method(
+                    &power,
+                    jni::jni_str!("isPowerSaveMode"),
+                    jni::jni_sig!("()Z"),
+                    &[],
+                )
+                .and_then(|value| value.z())
+                .unwrap_or(false);
+        }
+        if let Ok(connectivity) = service(env, "connectivity") {
+            facts.metered = env
+                .call_method(
+                    &connectivity,
+                    jni::jni_str!("isActiveNetworkMetered"),
+                    jni::jni_sig!("()Z"),
+                    &[],
+                )
+                .and_then(|value| value.z())
+                .unwrap_or(false);
+            let network = env
+                .call_method(
+                    &connectivity,
+                    jni::jni_str!("getActiveNetwork"),
+                    jni::jni_sig!("()Landroid/net/Network;"),
+                    &[],
+                )
+                .and_then(|value| value.l());
+            match network {
+                Ok(network) if !network.is_null() => {
+                    if let Ok(capabilities) = env
+                        .call_method(
+                            &connectivity,
+                            jni::jni_str!("getNetworkCapabilities"),
+                            jni::jni_sig!(
+                                "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;"
+                            ),
+                            &[jni::objects::JValue::Object(&network)],
+                        )
+                        .and_then(|value| value.l())
+                    {
+                        if !capabilities.is_null() {
+                            // TRANSPORT_CELLULAR=0, WIFI=1, ETHERNET=3.
+                            let has_transport = |env: &mut jni::Env<'_>, transport: i32| {
+                                env.call_method(
+                                    &capabilities,
+                                    jni::jni_str!("hasTransport"),
+                                    jni::jni_sig!("(I)Z"),
+                                    &[jni::objects::JValue::Int(transport)],
+                                )
+                                .and_then(|value| value.z())
+                                .unwrap_or(false)
+                            };
+                            facts.network_kind_code = if has_transport(env, 1) {
+                                1
+                            } else if has_transport(env, 0) {
+                                2
+                            } else if has_transport(env, 3) {
+                                3
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+                _ => facts.network_kind_code = 4,
+            }
+        }
+        Ok(facts)
+    });
+    outcome.unwrap_or_default()
+}
+
+/// Desktop: no battery/network platform source wired yet —
+/// unknown network, no battery constraint claimed.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn call_platform_facts() -> CallPlatformFacts {
+    CallPlatformFacts {
+        battery_percent: None,
+        charging: true,
+        power_saver: false,
+        network_kind_code: 0,
+        metered: false,
+    }
 }
 
 /// Read `Build.VERSION.SDK_INT` over JNI.
@@ -558,6 +857,27 @@ fn request_permissions_on_ui_thread(
 /// caller treats that as "not granted" and asks the user to
 /// retry, instead of starting a fix that cannot run.
 #[must_use]
+/// Whether LAN traffic is allowed right now: always true
+/// below API 37 (implicit via `INTERNET`) and on desktop;
+/// on API 37+ only when the user granted
+/// [`LOCAL_NETWORK_PERMISSION`]. Callers surface the EN/BN
+/// rationale/status instead of silently failing LAN routes.
+#[must_use]
+pub fn local_network_access_granted() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let Some(app) = android_app() else {
+            return false;
+        };
+        android_sdk_int(&app) < LOCAL_NETWORK_PERMISSION_SDK
+            || runtime_permission_granted(&app, LOCAL_NETWORK_PERMISSION)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
+
 pub fn location_permission_granted() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -1462,6 +1782,28 @@ pub fn release_multicast_lock() {
 #[cfg(target_os = "android")]
 static MULTICAST_LOCK_WANTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the activity is in the foreground, for the battery
+/// node policy (foreground presence is fresher; background
+/// cadence stretches). Starts true: the activity that launched
+/// us is foreground until a pause/stop says otherwise.
+#[cfg(target_os = "android")]
+static APP_IN_FOREGROUND: AtomicBool = AtomicBool::new(true);
+
+/// Whether the app is in the foreground. Desktop windows are
+/// treated as foreground (mains power, no saver cadence).
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn app_in_foreground() -> bool {
+    APP_IN_FOREGROUND.load(Ordering::SeqCst)
+}
+
+/// Desktop: always foreground (see Android version).
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn app_in_foreground() -> bool {
+    true
+}
+
 /// Re-acquire the Wi-Fi multicast lock when mDNS wanted it and
 /// it is not currently held (the resume half of the lifecycle
 /// hook). A no-op when mDNS never wanted the lock, or when the
@@ -1541,6 +1883,13 @@ pub fn on_android_lifecycle_event(event: &slint::android::android_activity::Poll
         PollEvent::Main(MainEvent::Resume { .. }) => LifecycleEvent::Resume,
         _ => LifecycleEvent::Other,
     };
+    match event {
+        LifecycleEvent::Pause | LifecycleEvent::Stop | LifecycleEvent::Destroy => {
+            APP_IN_FOREGROUND.store(false, Ordering::SeqCst);
+        }
+        LifecycleEvent::Resume => APP_IN_FOREGROUND.store(true, Ordering::SeqCst),
+        LifecycleEvent::Other => {}
+    }
     match lifecycle_lock_action(event) {
         LifecycleLockAction::Release => release_multicast_lock(),
         LifecycleLockAction::ReleaseAndForget => {
@@ -1635,6 +1984,90 @@ fn call_service_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, start:
             false
         }
     }
+}
+
+/// Start `org.aether.MeshVpnService` with the mesh virtual IP.
+/// Consent (`VpnService.prepare`) must already be granted by
+/// the UI flow; without it `establish()` returns null in Java
+/// and no TUN comes up. Returns `false` when the activity is
+/// not published yet or the JNI call fails. Poll
+/// [`mesh_vpn_tun_fd`] for the established fd, then hand it to
+/// `crate::start_mesh_vpn`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn start_mesh_vpn_service(virtual_ip: &str) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, non-owning borrow
+        // tied to this JNI frame (see `call_service_via_vm`).
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_class = env.find_class(jni::jni_str!("org/aether/MeshVpnService"))?;
+        let intent = env.new_object(
+            jni::jni_str!("android/content/Intent"),
+            jni::jni_sig!("(Landroid/content/Context;Ljava/lang/Class;)V"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Object(service_class.as_ref()),
+            ],
+        )?;
+        let vip = env.new_string(virtual_ip)?;
+        env.call_method(
+            &intent,
+            jni::jni_str!("putExtra"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
+            &[
+                jni::objects::JValue::Object(env.new_string("virtual_ip")?.as_ref()),
+                jni::objects::JValue::Object(vip.as_ref()),
+            ],
+        )?
+        .l()?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("startService"),
+            jni::jni_sig!("(Landroid/content/Intent;)Landroid/content/ComponentName;"),
+            &[jni::objects::JValue::Object(intent.as_ref())],
+        )?
+        .l()?;
+        Ok(true)
+    });
+    match outcome {
+        Ok(done) => done,
+        Err(error) => {
+            eprintln!("aether: starting mesh VPN service failed: {error}");
+            false
+        }
+    }
+}
+
+/// The established TUN fd from `MeshVpnService.tunFd()`, or
+/// -1 when the VPN is not up. The fd stays owned by the
+/// service; `crate::start_mesh_vpn` duplicates it.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn mesh_vpn_tun_fd() -> i32 {
+    let Some(app) = android_app() else {
+        return -1;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return -1;
+    };
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+        let service_class = env.find_class(jni::jni_str!("org/aether/MeshVpnService"))?;
+        env.call_static_method(
+            &service_class,
+            jni::jni_str!("tunFd"),
+            jni::jni_sig!("()I"),
+            &[],
+        )?
+        .i()
+    });
+    outcome.unwrap_or(-1)
 }
 
 /// `AudioManager` mode for an active voice/video call, and the
@@ -2229,7 +2662,7 @@ mod tests {
     #[test]
     fn sdk_levels_match_the_manifest() {
         assert_eq!(MIN_SDK_VERSION, 26);
-        assert_eq!(TARGET_SDK_VERSION, 34);
+        assert_eq!(TARGET_SDK_VERSION, 37);
         assert_eq!(PACKAGE_NAME, "org.aether");
     }
 
@@ -2244,16 +2677,32 @@ mod tests {
             );
         }
         // API 33+: superseded by READ_MEDIA_*, never requested.
-        for sdk in [33, 34] {
+        for sdk in [33, 34, 36] {
             assert!(
                 !runtime_permissions_for_sdk(sdk).contains(&LEGACY_STORAGE_PERMISSION),
                 "SDK {sdk} must not include the legacy storage permission"
+            );
+            assert!(
+                !runtime_permissions_for_sdk(sdk).contains(&LOCAL_NETWORK_PERMISSION),
+                "SDK {sdk} must not request local-network permission before API 37"
+            );
+            assert_eq!(
+                runtime_permissions_for_sdk(sdk).len(),
+                RUNTIME_PERMISSIONS.len() - 2
+            );
+        }
+        // API 37+: local-network permission is required for LAN.
+        for sdk in [37, 38] {
+            assert!(
+                runtime_permissions_for_sdk(sdk).contains(&LOCAL_NETWORK_PERMISSION),
+                "SDK {sdk} must request local-network permission"
             );
             assert_eq!(
                 runtime_permissions_for_sdk(sdk).len(),
                 RUNTIME_PERMISSIONS.len() - 1
             );
         }
+        assert!(MANIFEST_PERMISSIONS.contains(&LOCAL_NETWORK_PERMISSION));
     }
 
     #[test]
@@ -2293,7 +2742,7 @@ mod tests {
 
     #[test]
     fn sdk_aware_permissions_are_all_declared_and_unique() {
-        for sdk in [26, 32, 33, 34] {
+        for sdk in [26, 32, 33, 34, 36, 37] {
             let permissions = runtime_permissions_for_sdk(sdk);
             let mut seen = std::collections::HashSet::new();
             for permission in permissions {

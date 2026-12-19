@@ -1,0 +1,290 @@
+//! Channel app wiring: `channels_v2` state persisted in the
+//! encrypted store (`app_state` key `channels_v2`), wire-frame
+//! dispatch, and honest EN/BN summaries for the Signal-style UI.
+//!
+//! Serverless honesty: public = signed DHT descriptor + link
+//! join, no directory/search index; subscriber cap 200
+//! (per-subscriber fan-out); view counts self-reported.
+
+use std::collections::HashMap;
+
+use aether_messaging::channels_v2::{
+    ChannelAction, ChannelFrame, ChannelMeta, ChannelRole, ChannelState, ChannelVisibility,
+    JoinPolicy, MAX_CHANNEL_SUBSCRIBERS,
+};
+use aether_messaging::envelope::CustomFrame;
+use aether_store::Store;
+use tracing::warn;
+
+/// Encrypted-store key for the channel-state map.
+pub const APP_STATE_CHANNELS: &str = "channels_v2";
+
+/// All known channel states by channel id.
+pub type ChannelBook = HashMap<String, ChannelState>;
+
+/// Load the channel book (empty on missing/unreadable: channel
+/// metadata must never block startup).
+#[must_use]
+pub fn load_book(store: &Store) -> ChannelBook {
+    match store.get_app_state(APP_STATE_CHANNELS) {
+        Ok(Some(book)) => book,
+        Ok(None) => ChannelBook::new(),
+        Err(e) => {
+            warn!("could not load channel states: {e}");
+            ChannelBook::new()
+        }
+    }
+}
+
+/// Persist the channel book into the encrypted store.
+pub fn save_book(store: &Store, book: &ChannelBook) {
+    if let Err(e) = store.put_app_state(APP_STATE_CHANNELS, book) {
+        warn!("could not save channel states: {e}");
+    }
+}
+
+/// Register a freshly created channel. Default is the safe
+/// type: private + approval + comments on; the owner can switch
+/// to public/open in channel settings. `join_secret` must be
+/// caller-generated CSPRNG hex (never derived from the title).
+pub fn register_created(
+    store: &Store,
+    channel_id: &str,
+    title: &str,
+    owner_id: &str,
+    subscribers: &[String],
+    join_secret: String,
+    created_millis: u64,
+) {
+    let mut book = load_book(store);
+    let mut state = ChannelState::new(ChannelMeta {
+        channel_id: channel_id.to_string(),
+        title: title.to_string(),
+        description: String::new(),
+        owner_id: owner_id.to_string(),
+        visibility: ChannelVisibility::Private,
+        join_policy: JoinPolicy::Approval,
+        comments_enabled: true,
+        join_secret,
+        created_millis,
+    });
+    for sub in subscribers {
+        state.subscribers.insert(sub.clone());
+    }
+    book.insert(channel_id.to_string(), state);
+    save_book(store, &book);
+}
+
+/// State for one channel, if known.
+#[must_use]
+pub fn state_for(store: &Store, channel_id: &str) -> Option<ChannelState> {
+    load_book(store).remove(channel_id)
+}
+
+/// Register state for a channel that predates v2 state (legacy
+/// or converted from a group): private + approval defaults,
+/// existing members/admins carried over, caller-supplied CSPRNG
+/// join secret. No-op when state already exists. Returns the
+/// (possibly pre-existing) state.
+pub fn ensure_registered(
+    store: &Store,
+    channel_id: &str,
+    title: &str,
+    owner_id: &str,
+    members: &[String],
+    admins: &[String],
+    join_secret: String,
+    created_millis: u64,
+) -> ChannelState {
+    let mut book = load_book(store);
+    if let Some(existing) = book.get(channel_id) {
+        return existing.clone();
+    }
+    let mut state = ChannelState::new(ChannelMeta {
+        channel_id: channel_id.to_string(),
+        title: title.to_string(),
+        description: String::new(),
+        owner_id: owner_id.to_string(),
+        visibility: ChannelVisibility::Private,
+        join_policy: JoinPolicy::Approval,
+        comments_enabled: true,
+        join_secret,
+        created_millis,
+    });
+    for member in members {
+        state.subscribers.insert(member.clone());
+    }
+    for admin in admins {
+        state.admins.insert(admin.clone());
+        state.subscribers.insert(admin.clone());
+    }
+    book.insert(channel_id.to_string(), state.clone());
+    save_book(store, &book);
+    state
+}
+
+/// Mutate one channel's state and persist. Returns `false`
+/// (nothing saved) when the channel is unknown or `change`
+/// refuses (e.g. caller is not owner/admin — the core checks).
+pub fn update<F: FnOnce(&mut ChannelState) -> bool>(
+    store: &Store,
+    channel_id: &str,
+    change: F,
+) -> bool {
+    let mut book = load_book(store);
+    let Some(state) = book.get_mut(channel_id) else {
+        return false;
+    };
+    if !change(state) {
+        return false;
+    }
+    save_book(store, &book);
+    true
+}
+
+/// Join-decision frame to send the requester after an
+/// approve/reject, so their side learns the outcome (the group
+/// key itself travels separately on approve).
+#[must_use]
+pub fn decision_frame(
+    channel_id: &str,
+    caller: &str,
+    approved: bool,
+    created_millis: u64,
+) -> ChannelFrame {
+    ChannelFrame {
+        action: ChannelAction::JoinDecision,
+        channel_id: channel_id.to_string(),
+        peer_id: caller.to_string(),
+        join_secret: None,
+        post_id: None,
+        approved: Some(approved),
+        created_millis,
+    }
+}
+
+/// Apply an inbound channel frame from authenticated `peer`.
+/// Returns `Some(outcome)` when the frame was a channel frame
+/// (handled or honestly ignored), `None` for other kinds.
+/// State changes persist immediately.
+#[must_use]
+pub fn handle_frame(store: &Store, peer: &str, custom: &CustomFrame) -> Option<&'static str> {
+    let frame = ChannelFrame::from_custom_frame(custom).ok()??;
+    let mut book = load_book(store);
+    let Some(state) = book.get_mut(&frame.channel_id) else {
+        return Some("ignored: unknown channel");
+    };
+    let outcome = state.apply_remote_frame(peer, &frame);
+    save_book(store, &book);
+    Some(outcome)
+}
+
+/// Honest one-line channel summary for list/header, EN or BN:
+/// type, subscriber count with cap, pending approvals, role.
+/// Never claims unlimited or server-verified numbers.
+#[must_use]
+pub fn summary_line(state: &ChannelState, local_peer: &str, bn: bool) -> String {
+    let Some(meta) = &state.meta else {
+        return String::new();
+    };
+    let kind = match (meta.visibility, bn) {
+        (ChannelVisibility::Public, true) => "পাবলিক চ্যানেল",
+        (ChannelVisibility::Public, false) => "Public channel",
+        (ChannelVisibility::Private, true) => "প্রাইভেট চ্যানেল",
+        (ChannelVisibility::Private, false) => "Private channel",
+    };
+    let role = match (state.role_of(local_peer), bn) {
+        (Some(ChannelRole::Owner), true) => "মালিক",
+        (Some(ChannelRole::Owner), false) => "Owner",
+        (Some(ChannelRole::Admin), true) => "অ্যাডমিন",
+        (Some(ChannelRole::Admin), false) => "Admin",
+        (Some(ChannelRole::Subscriber), true) => "সাবস্ক্রাইবার",
+        (Some(ChannelRole::Subscriber), false) => "Subscriber",
+        (None, _) => "",
+    };
+    let subs = if bn {
+        format!(
+            "{} জন সাবস্ক্রাইবার (সর্বোচ্চ {})",
+            state.subscriber_count(),
+            MAX_CHANNEL_SUBSCRIBERS
+        )
+    } else {
+        format!(
+            "{} subscribers (max {})",
+            state.subscriber_count(),
+            MAX_CHANNEL_SUBSCRIBERS
+        )
+    };
+    let mut line = format!("{kind} · {subs}");
+    if !role.is_empty() {
+        line.push_str(" · ");
+        line.push_str(role);
+    }
+    if state.pending_count() > 0 {
+        line.push_str(&if bn {
+            format!(" · {}টি যোগদানের অনুরোধ অপেক্ষমাণ", state.pending_count())
+        } else {
+            format!(" · {} join requests pending", state.pending_count())
+        });
+    }
+    if meta.comments_enabled {
+        line.push_str(if bn {
+            " · মন্তব্য চালু"
+        } else {
+            " · comments on"
+        });
+    }
+    line
+}
+
+/// Summary for a channel id, or empty when unknown (legacy
+/// channel created before v2 state existed).
+#[must_use]
+pub fn summary_for(store: &Store, channel_id: &str, local_peer: &str, bn: bool) -> String {
+    load_book(store)
+        .get(channel_id)
+        .map_or_else(String::new, |s| summary_line(s, local_peer, bn))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> ChannelState {
+        let mut s = ChannelState::new(ChannelMeta {
+            channel_id: "c1".into(),
+            title: "News".into(),
+            description: String::new(),
+            owner_id: "owner".into(),
+            visibility: ChannelVisibility::Public,
+            join_policy: JoinPolicy::Open,
+            comments_enabled: true,
+            join_secret: "s".into(),
+            created_millis: 1,
+        });
+        s.subscribers.insert("alice".into());
+        s.pending_join.insert("bob".into());
+        s
+    }
+
+    #[test]
+    fn decision_frame_and_update_gate() {
+        let frame = decision_frame("c1", "owner", true, 7);
+        assert_eq!(frame.action, ChannelAction::JoinDecision);
+        assert_eq!(frame.approved, Some(true));
+        assert!(frame.join_secret.is_none());
+    }
+
+    #[test]
+    fn summary_is_honest_en_bn() {
+        let s = state();
+        let en = summary_line(&s, "owner", false);
+        assert!(en.contains("Public channel"));
+        assert!(en.contains("2 subscribers (max 200)"));
+        assert!(en.contains("1 join requests pending"));
+        assert!(!en.to_lowercase().contains("unlimited"));
+        let bn = summary_line(&s, "alice", true);
+        assert!(bn.contains("পাবলিক চ্যানেল"));
+        assert!(bn.contains("সাবস্ক্রাইবার"));
+    }
+}
