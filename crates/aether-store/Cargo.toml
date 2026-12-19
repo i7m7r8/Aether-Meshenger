@@ -1,0 +1,20 @@
+[package]
+name = "aether-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local-first encrypted storage for aether (redb): contacts, conversations, messages, groups, settings, media index"
+
+[dependencies]
+aether-crypto = { path = "../aether-crypto" }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+redb = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

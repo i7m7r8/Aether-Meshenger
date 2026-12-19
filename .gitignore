@@ -1,19 +1,19 @@
-*.iml
-.gradle
-.kotlin
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local data (identity / encrypted store — never commit)
+.aether-data/
+*.redb
+
+# Slint / build artefacts
+*.slint.bk
+
+# OS / editor
 .DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
-.env
-debug.keystore
-.android-preview/
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

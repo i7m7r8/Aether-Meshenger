@@ -1,0 +1,67 @@
+[package]
+name = "aether-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Media and calling for aether: WebRTC, Opus audio, video up to 4K, screen share"
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Sticker pack records (`stickers.rs` installs real
+# `StickerPackRecord`s); the messaging crate is deliberately not
+# a dependency — the app already owns the send path and the
+# `MessageKind` constructors (see INTEGRATION-media.md).
+aether-store = { path = "../aether-store" }
+tokio = { workspace = true }
+webrtc = "0.21"
+rtc = "0.21"
+opus = "0.4"
+async-trait = "0.1"
+uuid = { workspace = true }
+nokhwa = { version = "0.10", features = ["input-native", "camera-sync-impl"] }
+xcap = "0.9"
+cpal = "0.18"
+# RTP packet payloads (`pipeline.rs`).
+bytes = "1"
+# PNG encoding for the local camera preview (`MediaPipeline::local_preview_png`).
+png = "0.18"
+
+[dev-dependencies]
+# BLAKE3 for the bundled-asset tests (`stickers.rs`, `gifs.rs`):
+# the bundled media ids are content hashes, verified against the
+# shipped files.
+blake3 = { workspace = true }
+# The mock-network WebRTC tests (`runtime-mock` feature): two
+# peer connections on an in-memory UDP network under virtual
+# clocks, so ICE + Opus round-trips are proven without touching
+# a real socket. Dev-only: `cargo build` / the release APK never
+# see this feature, and `cargo test` is the only consumer.
+webrtc = { version = "0.21", features = ["runtime-mock"] }
+
+# Desktop-only VP8 codec (pure Rust, no system library): the
+# `vp8-encoder` / `vp8-decoder` crates are MSRV 1.80, `forbid(unsafe_code)`
+# on the encoder, and need no headers, no C toolchain and no CI
+# system package — so the Android job never sees them and no
+# ci.yml change is needed. They are pinned exact (`=`) because
+# the encoder pins the decoder exact and the two ship in lockstep
+# (see vp8-decoder's "Lockstep rule"). Android video uses the
+# MediaCodec encoder instead (worker 1); the decoder is pure Rust
+# and could be enabled there later by dropping the cfg gate.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+vp8-encoder = "=0.1.3"
+vp8-decoder = "=0.1.3"
+
+# Android-only backends: AAudio (`android_audio.rs`, via `ndk`) and
+# the native Camera2 NDK API (`android_camera.rs`, via `ndk-sys`).
+# `ndk` 0.9 itself depends on `ndk-sys` 0.6, so the versions agree.
+# The `audio` feature gates `ndk::audio` (AAudio); without it the
+# module is compiled out and `android_audio.rs` cannot build.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", features = ["audio"] }
+ndk-sys = "0.6"
+
+[lints]
+workspace = true

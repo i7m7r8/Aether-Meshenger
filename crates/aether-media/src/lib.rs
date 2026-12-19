@@ -1,0 +1,149 @@
+//! Media and calling for aether.
+//!
+//! - Audio: Opus, 48 kHz, via the `opus` crate (`audio.rs`); device
+//!   input/output via `cpal` (`AudioDevice`, `AudioInput`,
+//!   `AudioOutput`) on desktop and via `AAudio` (`android_audio.rs`)
+//!   on Android, behind the `MicSource` / `SpeakerSink` traits.
+//! - Video: up to 4K (3840x2160) at up to 60 fps — the *configuration*
+//!   supports it; whether a given device can capture/encode 4K
+//!   depends on its camera and hardware encoder, and is not claimed
+//!   otherwise. See `video.rs`.
+//! - Calls: WebRTC via the `webrtc` crate (0.21, `PeerConnectionBuilder`
+//!   API), with signalling carried over the P2P messaging layer —
+//!   there is no call server. ICE contacts no server by default
+//!   (host candidates only); STUN is strictly opt-in in Settings
+//!   and TURN is used only when the user configures one. See `webrtc.rs`.
+//! - Capture: real backends behind the `VideoCapture` /
+//!   `ScreenCapture` traits — `NokhwaCamera` (nokhwa) for cameras
+//!   and `XcapScreen` (xcap) for screens on desktop;
+//!   `AndroidCamera` (native Camera2 NDK API) for cameras on
+//!   Android and `ChannelScreenCapture` (`MediaProjection` frames
+//!   from `aether-app`) for screens on Android. When no device
+//!   exists they return `CaptureError::Unavailable` with the
+//!   underlying error text. See `capture.rs`.
+//! - Call media pipeline (`pipeline.rs`): `MediaPipeline` wires
+//!   the microphone (Opus encode -> audio RTP track), the remote
+//!   track sink (Opus decode -> speaker), the camera / screen
+//!   capture (local preview) and the remote video payloads into
+//!   one start/stop unit. Video over the VP8 track is real on
+//!   desktop: captured frames are VP8-encoded (`vp8.rs`, pure
+//!   Rust, no system library) and sent on the video track as
+//!   RFC 7741 packets, and remote VP8 payloads are reassembled
+//!   and decoded into frames for the UI. On Android the encoder
+//!   is the `MediaCodec` hardware encoder (`android_vp8.rs`) and
+//!   the decoder is the `MediaCodec` hardware decoder, wired into
+//!   the same pipeline sender / remote-video branch; until a
+//!   device proves otherwise in the capability probe, Android
+//!   video falls back to capture/preview only. No PLI / FIR
+//!   signalling yet: a lost keyframe is recovered by the
+//!   encoder's periodic keyframe (every 5 s on desktop, every
+//!   1 s on Android), not by asking the sender for one.
+//!
+//! Call state machine: Idle -> Ringing -> Connecting -> Connected ->
+//! Ended, with mute / camera / screen-share toggles at any point
+//! after Ringing. A call that stays Ringing or Connecting past
+//! `RING_TIMEOUT_MILLIS` (45 s) must be failed by the app.
+
+pub mod android_vp8;
+pub mod audio;
+pub mod call;
+pub mod capture;
+pub mod gifs;
+pub mod pipeline;
+pub mod stickers;
+pub mod video;
+pub mod video_note;
+pub mod video_send;
+pub mod voice_note;
+#[cfg(not(target_os = "android"))]
+pub mod vp8;
+pub mod webrtc;
+
+#[cfg(target_os = "android")]
+pub mod android_audio;
+#[cfg(target_os = "android")]
+pub mod android_camera;
+
+/// Re-exported so callers can hold a peer connection in shared state.
+pub use ::webrtc::peer_connection::PeerConnection;
+#[cfg(target_os = "android")]
+pub use android_camera::AndroidCamera;
+#[cfg(target_os = "android")]
+pub use android_vp8::{
+    max_supported_resolution, parse_vp8_keyframe_dimensions, vp8_encoder_supported, DecodedFrame,
+    EncodedFrame, Vp8Decoder, Vp8Encoder, Vp8Error, Vp8FrameAssembler, VP8_CLOCK_RATE,
+    VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
+};
+pub use audio::{
+    create_mic, create_speaker, list_input_devices, list_output_devices, AudioDevice, AudioInput,
+    AudioOutput, MicSource, OpusAudio, SpeakerSink, AUDIO_FRAME_MILLIS, OPUS_SAMPLE_RATE,
+};
+pub use call::{CallDirection, CallId, CallSession, CallState, MediaKind, RING_TIMEOUT_MILLIS};
+pub use capture::{
+    create_camera, create_camera_back, create_screen_capture, list_cameras, list_screens,
+    CaptureError, ChannelScreenCapture, ScreenCapture, ScreenCaptureAdapter, VideoCapture,
+};
+#[cfg(not(target_os = "android"))]
+pub use capture::{NokhwaCamera, XcapScreen};
+pub use gifs::{
+    bouncing_dot_gif, bundled_gifs, encode_gif89a, gif_dimensions, search_gifs, GifAnimation,
+    GifCollection, GifEntry, GifFrame, SavedGif, GIF_KIND, SAVED_GIFS_FILE,
+};
+pub use pipeline::{MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory};
+pub use stickers::{
+    bundled_pack, bundled_pack_manifest, install_pack, install_pack_json, parse_pack_manifest,
+    StickerEntry, StickerPackManifest, StickerPackStore, StickerSend, BUNDLED_PACK_ID,
+    BUNDLED_PACK_NAME, BUNDLED_STICKERS, STICKER_KIND,
+};
+pub use video::{
+    i420_to_rgba_frame, yuv420_to_rgba, TestPatternSource, VideoConfig, VideoFrame, VideoQuality,
+    YuvPlane,
+};
+pub use video_note::{
+    square_crop, VideoNote, VideoNoteFrame, VideoNotePlayer, VideoNotePlayerState,
+    VideoNoteRecorder, VIDEO_NOTE_BITRATE_BPS, VIDEO_NOTE_FPS, VIDEO_NOTE_KIND, VIDEO_NOTE_MAGIC,
+    VIDEO_NOTE_MAX_FRAMES, VIDEO_NOTE_MAX_SECONDS, VIDEO_NOTE_MIME, VIDEO_NOTE_SIZE,
+};
+pub use video_send::{
+    active_video_source, platform_video_caps, resolve_video_tier, tier_for_quality,
+    video_config_for_tier, ResolvedTier, VideoCaps, VideoContent, VideoTier,
+};
+pub use voice_note::{
+    open_voice_speaker, waveform_peaks, VoiceNote, VoiceNotePlayer, VoiceNoteRecorder,
+    MAX_VOICE_NOTE_FRAMES, MAX_VOICE_NOTE_SECONDS, VOICE_FRAME_MILLIS, VOICE_NOTE_KIND,
+    VOICE_NOTE_MAGIC, VOICE_NOTE_MIME, WAVEFORM_BUCKETS_PER_SECOND, WAVEFORM_BUCKET_SAMPLES,
+};
+#[cfg(not(target_os = "android"))]
+pub use vp8::{
+    rgba_to_i420, EncodedVp8Frame, Vp8DecodeError, Vp8Decoder, Vp8Encoder, Vp8FrameAssembler,
+    VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
+};
+pub use webrtc::{
+    add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,
+    create_peer_connection_configured, create_peer_connection_with_sink, handle_answer,
+    handle_ice_candidate, set_remote_offer, CallEventHandler, CallSignaling, IceConfig,
+    RemoteTrackSink, SdpOffer, TurnConfig, OPT_IN_STUN_URL,
+};
+
+/// Errors returned by this crate.
+#[derive(Debug, thiserror::Error)]
+pub enum MediaError {
+    /// The underlying media library reported an error.
+    #[error("media error: {0}")]
+    Media(String),
+    /// WebRTC reported an error.
+    #[error("webrtc error: {0}")]
+    WebRtc(String),
+    /// Capture is unavailable on this machine / in this build.
+    #[error("capture unavailable: {0}")]
+    CaptureUnavailable(String),
+    /// No audio device is available, or it could not be opened.
+    #[error("audio unavailable: {0}")]
+    AudioUnavailable(String),
+    /// An invalid call transition or argument.
+    #[error("invalid call: {0}")]
+    Invalid(String),
+}
+
+/// Result type for this crate.
+pub type Result<T> = std::result::Result<T, MediaError>;

@@ -1,0 +1,1895 @@
+//! The encrypted redb store.
+
+use std::path::{Path, PathBuf};
+
+use aether_crypto::aead::{decrypt, derive_key, encrypt};
+use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
+use serde::{de::DeserializeOwned, Serialize};
+
+use crate::records::{
+    ContactRecord, ConversationRecord, DraftRecord, EmojiSetRecord, GroupRecord, MediaRecord,
+    MessageRecord, PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, ReactionRecord,
+    ScheduledMessageRecord, SettingsRecord, StickerPackRecord,
+};
+use crate::Result;
+
+const CONTACTS: TableDefinition<&str, &[u8]> = TableDefinition::new("contacts");
+const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
+const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
+const GROUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("groups");
+const SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("settings");
+const MEDIA: TableDefinition<&str, &[u8]> = TableDefinition::new("media");
+const REACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("reactions");
+/// Pending reaction deliveries (retry queue, see
+/// [`PendingReactionRecord`]).
+const PENDING_REACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_reactions");
+/// Pending per-member copies of group text messages (fan-out
+/// queue, see [`PendingGroupDeliveryRecord`]).
+const PENDING_GROUP_DELIVERIES: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("pending_group_deliveries");
+/// Messages scheduled to send later (see
+/// [`ScheduledMessageRecord`]).
+const SCHEDULED_MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("scheduled_messages");
+/// Unsent per-conversation drafts (see [`DraftRecord`]).
+const DRAFTS: TableDefinition<&str, &[u8]> = TableDefinition::new("drafts");
+/// Installed sticker packs (see [`StickerPackRecord`]).
+const STICKER_PACKS: TableDefinition<&str, &[u8]> = TableDefinition::new("sticker_packs");
+/// Polls (see [`PollRecord`]): question, options, ballots and
+/// closed flag for one poll message, keyed by poll id (= the
+/// poll message id).
+const POLLS: TableDefinition<&str, &[u8]> = TableDefinition::new("polls");
+/// Custom reaction emoji sets (see [`EmojiSetRecord`]), keyed by
+/// set id (`"builtin"` for the built-in set).
+const EMOJI_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("emoji_sets");
+/// The value tables (AEAD-encrypted records) re-encrypted by
+/// [`Store::rekey`]. Index tables hold only plaintext ids, so they
+/// are not in this list.
+const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 14] = [
+    CONTACTS,
+    CONVERSATIONS,
+    MESSAGES,
+    GROUPS,
+    SETTINGS,
+    MEDIA,
+    REACTIONS,
+    PENDING_REACTIONS,
+    PENDING_GROUP_DELIVERIES,
+    SCHEDULED_MESSAGES,
+    DRAFTS,
+    STICKER_PACKS,
+    POLLS,
+    EMOJI_SETS,
+];
+/// Index: `conversation_id:timestamp:message_id` -> message id.
+/// Keys sort by timestamp, so a range scan yields send order.
+const MSG_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("msg_by_conv");
+/// Index: `blake3(word):message_id` -> message id. Words are hashed so
+/// the index keys never contain message text in clear.
+const WORD_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("word_index");
+/// Index: `conversation_id:media_id` -> media id.
+const MEDIA_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_conv");
+
+/// Split text into lowercase search words on whitespace/punctuation.
+fn tokenize(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// Index key for one message in the conversation index.
+fn conv_index_key(message: &MessageRecord) -> String {
+    format!(
+        "{}:{:020}:{}",
+        message.conversation_id, message.sent_millis, message.id
+    )
+}
+
+/// Index keys for the words in a message body.
+fn word_index_keys(message: &MessageRecord) -> Vec<String> {
+    tokenize(&message.body)
+        .into_iter()
+        .map(|word| {
+            format!(
+                "{}:{}",
+                aether_crypto::hash::blake3_hex(word.as_bytes()),
+                message.id
+            )
+        })
+        .collect()
+}
+
+/// Local-first encrypted store.
+///
+/// Values are AEAD-encrypted with `key` before being written; the
+/// database file therefore contains no plaintext message bodies.
+/// The AAD for each value is `table_name || ":" || key`, so a value
+/// cannot be moved between tables/keys without detection.
+///
+/// The key lives behind a `Mutex`: every read/write holds it for
+/// the whole operation, and [`Store::rekey`] holds it for the whole
+/// migration, so a value is never encrypted with a key that a
+/// concurrent rekey has already replaced.
+///
+/// Index tables (`msg_by_conv`, `word_index`, `media_by_conv`) hold
+/// only ids, timestamps and hashes of words — never message text —
+/// so lookups by conversation, word and media do not scan whole tables.
+pub struct Store {
+    db: Database,
+    key: std::sync::Mutex<[u8; 32]>,
+    #[allow(dead_code)]
+    path: PathBuf,
+}
+
+impl Store {
+    /// Lock the store key for the duration of one operation,
+    /// recovering the value if a previous holder panicked.
+    fn lock_key(&self) -> std::sync::MutexGuard<'_, [u8; 32]> {
+        self.key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Open (or create) a store at `path` with an explicit 32-byte key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let db = Database::create(&path)?;
+        let store = Self {
+            db,
+            key: std::sync::Mutex::new(key),
+            path,
+        };
+        store.init_tables()?;
+        Ok(store)
+    }
+
+    /// Open a store with a key derived from a passphrase.
+    /// The passphrase is *not* stored; losing it loses the database.
+    /// This is a v1 convenience — production should use the OS keychain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
+        let key = derive_key(
+            passphrase.as_bytes(),
+            b"aether store",
+            b"aether store key v1",
+        );
+        Self::open(path, key)
+    }
+
+    fn init_tables(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let _ = txn.open_table(CONTACTS)?;
+            let _ = txn.open_table(CONVERSATIONS)?;
+            let _ = txn.open_table(MESSAGES)?;
+            let _ = txn.open_table(GROUPS)?;
+            let _ = txn.open_table(SETTINGS)?;
+            let _ = txn.open_table(MEDIA)?;
+            let _ = txn.open_table(REACTIONS)?;
+            let _ = txn.open_table(PENDING_REACTIONS)?;
+            let _ = txn.open_table(PENDING_GROUP_DELIVERIES)?;
+            let _ = txn.open_table(SCHEDULED_MESSAGES)?;
+            let _ = txn.open_table(DRAFTS)?;
+            let _ = txn.open_table(STICKER_PACKS)?;
+            let _ = txn.open_table(POLLS)?;
+            let _ = txn.open_table(EMOJI_SETS)?;
+            let _ = txn.open_table(MSG_BY_CONV)?;
+            let _ = txn.open_table(WORD_INDEX)?;
+            let _ = txn.open_table(MEDIA_BY_CONV)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Write one value, encrypted with the current store key. The
+    /// key lock is held for the whole write, so a concurrent
+    /// [`Store::rekey`] cannot swap the key between encryption and
+    /// commit.
+    fn put<T: Serialize>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        value: &T,
+    ) -> Result<()> {
+        let guard = self.lock_key();
+        self.put_with_key(table, key, value, &guard)
+    }
+
+    /// [`put`] with the key supplied by the caller (used by
+    /// [`Store::rekey`] and by multi-step writes that must hold one
+    /// key for the whole operation).
+    fn put_with_key<T: Serialize>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        value: &T,
+        store_key: &[u8; 32],
+    ) -> Result<()> {
+        let json = serde_json::to_vec(value)?;
+        let mut aad = table.name().as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(key.as_bytes());
+        let ciphertext = encrypt(store_key, &json, &aad)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(table)?;
+            t.insert(key, ciphertext.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn get<T: DeserializeOwned>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+    ) -> Result<Option<T>> {
+        let guard = self.lock_key();
+        self.get_with_key(table, key, &guard)
+    }
+
+    /// [`get`] with the key supplied by the caller.
+    fn get_with_key<T: DeserializeOwned>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        store_key: &[u8; 32],
+    ) -> Result<Option<T>> {
+        let txn = self.db.begin_read()?;
+        let ciphertext = {
+            let t = txn.open_table(table)?;
+            t.get(key)?.map(|v| v.value().to_vec())
+        };
+        let Some(ciphertext) = ciphertext else {
+            return Ok(None);
+        };
+        let mut aad = table.name().as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(key.as_bytes());
+        let json = decrypt(store_key, &ciphertext, &aad)?;
+        Ok(Some(serde_json::from_slice(&json)?))
+    }
+
+    fn list<T: DeserializeOwned>(&self, table: TableDefinition<&str, &[u8]>) -> Result<Vec<T>> {
+        let guard = self.lock_key();
+        self.list_with_key(table, &guard)
+    }
+
+    /// [`list`] with the key supplied by the caller.
+    fn list_with_key<T: DeserializeOwned>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        store_key: &[u8; 32],
+    ) -> Result<Vec<T>> {
+        let raw = self.list_raw(table, store_key)?;
+        let mut result = Vec::with_capacity(raw.len());
+        for (_, json) in raw {
+            result.push(serde_json::from_slice(&json)?);
+        }
+        Ok(result)
+    }
+
+    /// Every (key, decrypted JSON) pair in a value table, decrypted
+    /// with the given key. Used by [`list_with_key`] and by
+    /// [`Store::rekey`], which needs the plaintext to re-encrypt it.
+    fn list_raw(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        store_key: &[u8; 32],
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        let txn = self.db.begin_read()?;
+        let entries: Vec<(String, Vec<u8>)> = {
+            let t = txn.open_table(table)?;
+            let mut out = Vec::new();
+            for item in t.iter()? {
+                let (k, v) = item?;
+                out.push((k.value().to_string(), v.value().to_vec()));
+            }
+            out
+        };
+        let mut result = Vec::with_capacity(entries.len());
+        for (key, ciphertext) in entries {
+            let mut aad = table.name().as_bytes().to_vec();
+            aad.push(b':');
+            aad.extend_from_slice(key.as_bytes());
+            let json = decrypt(store_key, &ciphertext, &aad)?;
+            result.push((key, json));
+        }
+        Ok(result)
+    }
+
+    /// Re-encrypt every stored value under `new_key` (for example
+    /// when the user sets a passphrase on a store that was created
+    /// with a generated key).
+    ///
+    /// All values are decrypted with the old key first — a failure
+    /// there leaves the store untouched — then rewritten in a single
+    /// write transaction, so a failure during the rewrite rolls the
+    /// whole migration back instead of leaving a half-rekeyed
+    /// store. The in-memory key is swapped only after the commit
+    /// succeeds. Index tables hold only plaintext ids, so they need
+    /// no re-encryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any value cannot be decrypted with the
+    /// current key or the rewrite fails.
+    pub fn rekey(&self, new_key: [u8; 32]) -> Result<()> {
+        let mut guard = self.lock_key();
+        let old_key = *guard;
+        if old_key == new_key {
+            return Ok(());
+        }
+        let mut plaintext = Vec::with_capacity(VALUE_TABLES.len());
+        for table in VALUE_TABLES {
+            let entries = self.list_raw(table, &old_key)?;
+            plaintext.push((table, entries));
+        }
+        let txn = self.db.begin_write()?;
+        {
+            for (table, entries) in &plaintext {
+                let mut t = txn.open_table(*table)?;
+                for (key, json) in entries {
+                    let mut aad = table.name().as_bytes().to_vec();
+                    aad.push(b':');
+                    aad.extend_from_slice(key.as_bytes());
+                    let ciphertext = encrypt(&new_key, json, &aad)?;
+                    t.insert(key.as_str(), ciphertext.as_slice())?;
+                }
+            }
+        }
+        txn.commit()?;
+        *guard = new_key;
+        Ok(())
+    }
+
+    /// All values stored under keys starting with `prefix` in an
+    /// index table (plain, unencrypted values: ids only).
+    fn index_values_with_prefix(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        prefix: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        let txn = self.db.begin_read()?;
+        let t = txn.open_table(table)?;
+        let mut out = Vec::new();
+        for item in t.range(prefix..)? {
+            let (k, v) = item?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            out.push(v.value().to_vec());
+        }
+        Ok(out)
+    }
+
+    /// All keys stored under `prefix` in an index table.
+    fn index_keys_with_prefix(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        prefix: &str,
+    ) -> Result<Vec<String>> {
+        let txn = self.db.begin_read()?;
+        let t = txn.open_table(table)?;
+        let mut out = Vec::new();
+        for item in t.range(prefix..)? {
+            let (k, _) = item?;
+            let key = k.value().to_string();
+            if !key.starts_with(prefix) {
+                break;
+            }
+            out.push(key);
+        }
+        Ok(out)
+    }
+
+    fn insert_index(
+        txn: &WriteTransaction,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        value: &[u8],
+    ) -> Result<()> {
+        let mut t = txn.open_table(table)?;
+        t.insert(key, value)?;
+        Ok(())
+    }
+
+    fn remove_index(
+        txn: &WriteTransaction,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+    ) -> Result<()> {
+        let mut t = txn.open_table(table)?;
+        t.remove(key)?;
+        Ok(())
+    }
+
+    fn insert_message_indexes(txn: &WriteTransaction, message: &MessageRecord) -> Result<()> {
+        let conv_key = conv_index_key(message);
+        Self::insert_index(txn, MSG_BY_CONV, &conv_key, message.id.as_bytes())?;
+        for key in word_index_keys(message) {
+            Self::insert_index(txn, WORD_INDEX, &key, message.id.as_bytes())?;
+        }
+        if let Some(media_id) = &message.media_id {
+            let media_key = format!("{}:{media_id}", message.conversation_id);
+            Self::insert_index(txn, MEDIA_BY_CONV, &media_key, media_id.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn remove_message_indexes(txn: &WriteTransaction, message: &MessageRecord) -> Result<()> {
+        let conv_key = conv_index_key(message);
+        Self::remove_index(txn, MSG_BY_CONV, &conv_key)?;
+        for key in word_index_keys(message) {
+            Self::remove_index(txn, WORD_INDEX, &key)?;
+        }
+        if let Some(media_id) = &message.media_id {
+            let media_key = format!("{}:{media_id}", message.conversation_id);
+            Self::remove_index(txn, MEDIA_BY_CONV, &media_key)?;
+        }
+        Ok(())
+    }
+
+    /// Store a contact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_contact(&self, contact: &ContactRecord) -> Result<()> {
+        self.put(CONTACTS, &contact.peer_id, contact)
+    }
+
+    /// Get a contact by peer id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_contact(&self, peer_id: &str) -> Result<Option<ContactRecord>> {
+        self.get(CONTACTS, peer_id)
+    }
+
+    /// List all contacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_contacts(&self) -> Result<Vec<ContactRecord>> {
+        self.list(CONTACTS)
+    }
+
+    /// Delete a contact by peer id. Messages and conversations are
+    /// left in the store (the UI deletes the direct conversation
+    /// separately when the user deletes a contact).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_contact(&self, peer_id: &str) -> Result<()> {
+        self.remove(CONTACTS, peer_id)
+    }
+
+    /// Delete one value from a table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    fn remove(&self, table: TableDefinition<&str, &[u8]>, key: &str) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(table)?;
+            t.remove(key)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Store a conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_conversation(&self, conversation: &ConversationRecord) -> Result<()> {
+        self.put(CONVERSATIONS, &conversation.id, conversation)
+    }
+
+    /// List all conversations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_conversations(&self) -> Result<Vec<ConversationRecord>> {
+        self.list(CONVERSATIONS)
+    }
+
+    /// Delete a conversation record by id. Its messages stay in the
+    /// store (orphaned but harmless) so deleting a chat never
+    /// destroys message history that a backup could still restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_conversation(&self, conversation_id: &str) -> Result<()> {
+        self.remove(CONVERSATIONS, conversation_id)
+    }
+
+    /// Store (or update) a group / channel record, keyed by its id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_group_record(&self, group: &GroupRecord) -> Result<()> {
+        self.put(GROUPS, &group.id, group)
+    }
+
+    /// The group / channel record with `id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_group_record(&self, id: &str) -> Result<Option<GroupRecord>> {
+        self.get(GROUPS, id)
+    }
+
+    /// All group / channel records, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_group_records(&self) -> Result<Vec<GroupRecord>> {
+        let mut groups: Vec<GroupRecord> = self.list(GROUPS)?;
+        groups.sort_by_key(|record| (record.created_millis, record.id.clone()));
+        Ok(groups)
+    }
+
+    /// Delete a group / channel record by id. Its conversation
+    /// record (if any) is left alone — the UI deletes that
+    /// separately when the user leaves or deletes the group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_group_record(&self, id: &str) -> Result<()> {
+        self.remove(GROUPS, id)
+    }
+
+    /// Store a message, maintaining the conversation, word and media
+    /// indexes. Re-storing an existing message replaces its index
+    /// entries (old words / media links are removed).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_message(&self, message: &MessageRecord) -> Result<()> {
+        // Hold the key for the whole read-encrypt-write: the old
+        // message is looked up with the same key the new ciphertext
+        // is written with, so a concurrent `rekey` cannot slip
+        // between the two.
+        let guard = self.lock_key();
+        let old = self.get_with_key::<MessageRecord>(MESSAGES, &message.id, &guard)?;
+        let json = serde_json::to_vec(message)?;
+        let mut aad = MESSAGES.name().as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(message.id.as_bytes());
+        let ciphertext = encrypt(&guard, &json, &aad)?;
+        let txn = self.db.begin_write()?;
+        {
+            if let Some(old) = &old {
+                Self::remove_message_indexes(&txn, old)?;
+            }
+            {
+                let mut t = txn.open_table(MESSAGES)?;
+                t.insert(message.id.as_str(), ciphertext.as_slice())?;
+            }
+            Self::insert_message_indexes(&txn, message)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Get a message by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_message(&self, id: &str) -> Result<Option<MessageRecord>> {
+        self.get(MESSAGES, id)
+    }
+
+    /// Delete a message by id, removing its search-word and media
+    /// index entries in the same write transaction. Returns `true`
+    /// when a message was deleted, `false` when there was nothing
+    /// with that id. Used by the disappearing-message sweep (and
+    /// delete-for-everyone): the message itself is gone, and the
+    /// search index can no longer find it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_message(&self, id: &str) -> Result<bool> {
+        let guard = self.lock_key();
+        let old = self.get_with_key::<MessageRecord>(MESSAGES, id, &guard)?;
+        let Some(old) = old else {
+            return Ok(false);
+        };
+        let txn = self.db.begin_write()?;
+        {
+            Self::remove_message_indexes(&txn, &old)?;
+            let mut t = txn.open_table(MESSAGES)?;
+            t.remove(id)?;
+        }
+        txn.commit()?;
+        Ok(true)
+    }
+
+    /// List all messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_messages(&self) -> Result<Vec<MessageRecord>> {
+        self.list(MESSAGES)
+    }
+
+    /// Search messages whose body contains `query` as a substring
+    /// (case-insensitive), with pagination (`offset` messages
+    /// skipped, at most `limit` returned), in send order.
+    ///
+    /// This is a substring search, not the word search of
+    /// [`Store::search_messages`]: a query such as `"eceipt"` or
+    /// `"HELLO"` matches `"Hello receipt"` even though it is not a
+    /// whole word. The word index cannot answer substrings, so
+    /// this scans the decrypted bodies — the store is local and
+    /// its values are decrypted in memory anyway — then sorts by
+    /// send time and applies the page. An empty query matches
+    /// nothing; a page past the end is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn search_messages_paged(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut messages: Vec<MessageRecord> = self
+            .list_messages()?
+            .into_iter()
+            .filter(|m| m.body.to_lowercase().contains(&needle))
+            .collect();
+        messages.sort_by_key(|m| (m.sent_millis, m.id.clone()));
+        Ok(messages.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// List messages for one conversation, in send order, via the
+    /// `msg_by_conv` index (no scan of the messages table).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_messages_for(&self, conversation_id: &str) -> Result<Vec<MessageRecord>> {
+        let prefix = format!("{conversation_id}:");
+        let ids = self.index_values_with_prefix(MSG_BY_CONV, &prefix)?;
+        let mut messages = Vec::with_capacity(ids.len());
+        for id in ids {
+            let id = String::from_utf8_lossy(&id).into_owned();
+            if let Some(message) = self.get_message(&id)? {
+                messages.push(message);
+            }
+        }
+        messages.sort_by_key(|m| m.sent_millis);
+        Ok(messages)
+    }
+
+    /// One page of messages for one conversation, in send order
+    /// (by `sent_millis`), via the `msg_by_conv` index: the index
+    /// keys sort by timestamp, so the page is taken from the index
+    /// itself and only the messages on the page are fetched —
+    /// paging through a long conversation never loads the whole
+    /// history. `offset` messages are skipped, at most `limit`
+    /// returned; a page past the end is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_messages_for_paged(
+        &self,
+        conversation_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("{conversation_id}:");
+        let ids = self.index_values_with_prefix(MSG_BY_CONV, &prefix)?;
+        let mut messages = Vec::with_capacity(limit.min(ids.len()));
+        for id in ids.into_iter().skip(offset).take(limit) {
+            let id = String::from_utf8_lossy(&id).into_owned();
+            if let Some(message) = self.get_message(&id)? {
+                messages.push(message);
+            }
+        }
+        messages.sort_by_key(|m| m.sent_millis);
+        Ok(messages)
+    }
+
+    /// Apply a delivery/read receipt: set the stored status of
+    /// message `id` to `status`. Returns `true` when the message
+    /// existed and was updated, `false` when there is no such
+    /// message or `status` is not one of `"queued"`, `"sent"`,
+    /// `"delivered"`, `"read"` or `"failed"` (a receipt for an
+    /// unknown message, or with an unknown status, is dropped, not
+    /// invented). Re-storing the record keeps the conversation and
+    /// word indexes consistent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn update_message_status(&self, id: &str, status: &str) -> Result<bool> {
+        if !matches!(status, "queued" | "sent" | "delivered" | "read" | "failed") {
+            return Ok(false);
+        }
+        let Some(mut record) = self.get_message(id)? else {
+            return Ok(false);
+        };
+        record.status = status.to_string();
+        self.put_message(&record)?;
+        Ok(true)
+    }
+
+    /// Search messages whose body contains every word in `query`
+    /// (case-insensitive, split on whitespace/punctuation), via the
+    /// word index. Returns matches in send order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn search_messages(&self, query: &str) -> Result<Vec<MessageRecord>> {
+        let words = tokenize(query);
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut matching: Option<std::collections::HashSet<String>> = None;
+        for word in &words {
+            let prefix = format!("{}:", aether_crypto::hash::blake3_hex(word.as_bytes()));
+            let ids: std::collections::HashSet<String> = self
+                .index_values_with_prefix(WORD_INDEX, &prefix)?
+                .into_iter()
+                .map(|id| String::from_utf8_lossy(&id).into_owned())
+                .collect();
+            matching = Some(match matching {
+                None => ids,
+                Some(prev) => prev.intersection(&ids).cloned().collect(),
+            });
+        }
+        let mut messages = Vec::new();
+        if let Some(ids) = matching {
+            for id in ids {
+                if let Some(message) = self.get_message(&id)? {
+                    messages.push(message);
+                }
+            }
+        }
+        messages.sort_by_key(|m| m.sent_millis);
+        Ok(messages)
+    }
+
+    /// List media records referenced by messages in one conversation,
+    /// via the `media_by_conv` index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_media_for(&self, conversation_id: &str) -> Result<Vec<MediaRecord>> {
+        let prefix = format!("{conversation_id}:");
+        let ids = self.index_values_with_prefix(MEDIA_BY_CONV, &prefix)?;
+        let mut media = Vec::with_capacity(ids.len());
+        for id in ids {
+            let id = String::from_utf8_lossy(&id).into_owned();
+            if let Some(record) = self.get_media(&id)? {
+                media.push(record);
+            }
+        }
+        Ok(media)
+    }
+
+    /// Store a media record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_media(&self, media: &MediaRecord) -> Result<()> {
+        self.put(MEDIA, &media.id, media)
+    }
+
+    /// Get a media record by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_media(&self, id: &str) -> Result<Option<MediaRecord>> {
+        self.get(MEDIA, id)
+    }
+
+    /// Get a media record by its content hash: sticker packs
+    /// identify stickers by the BLAKE3 hash of their image bytes,
+    /// while media records are keyed by a fresh id, so a pack
+    /// sticker received over P2P is found through its hash, not
+    /// its id. Returns the first record with that hash, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_media_by_hash(&self, blake3_hex: &str) -> Result<Option<MediaRecord>> {
+        let media: Vec<MediaRecord> = self.list(MEDIA)?;
+        Ok(media
+            .into_iter()
+            .find(|record| record.blake3_hex == blake3_hex))
+    }
+
+    /// Store a reaction (keyed by message + peer + emoji, so one peer
+    /// can hold several different emoji on one message).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_reaction(&self, reaction: &ReactionRecord) -> Result<()> {
+        let key = format!(
+            "{}:{}:{}",
+            reaction.message_id, reaction.peer_id, reaction.emoji
+        );
+        self.put(REACTIONS, &key, reaction)
+    }
+
+    /// All reactions on one message, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_reactions_for(&self, message_id: &str) -> Result<Vec<ReactionRecord>> {
+        let prefix = format!("{message_id}:");
+        let keys = self.index_keys_with_prefix(REACTIONS, &prefix)?;
+        let mut reactions: Vec<ReactionRecord> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(reaction) = self.get::<ReactionRecord>(REACTIONS, &key)? {
+                reactions.push(reaction);
+            }
+        }
+        reactions.sort_by_key(|r| r.created_millis);
+        Ok(reactions)
+    }
+
+    /// Remove one peer's emoji reaction from a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_reaction(&self, message_id: &str, peer_id: &str, emoji: &str) -> Result<()> {
+        let key = format!("{message_id}:{peer_id}:{emoji}");
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(REACTIONS)?;
+            t.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// List all reactions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_reactions(&self) -> Result<Vec<ReactionRecord>> {
+        self.list(REACTIONS)
+    }
+
+    /// Key for one pending reaction: one row per (message,
+    /// emoji), so toggling the same reaction again supersedes
+    /// the pending row instead of queueing a second delivery.
+    fn pending_reaction_key(message_id: &str, emoji: &str) -> String {
+        format!("{message_id}:{emoji}")
+    }
+
+    /// Store (or supersede) a pending reaction delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_pending_reaction(&self, pending: &PendingReactionRecord) -> Result<()> {
+        let key = Self::pending_reaction_key(&pending.message_id, &pending.emoji);
+        self.put(PENDING_REACTIONS, &key, pending)
+    }
+
+    /// The pending reaction delivery for one (message, emoji),
+    /// if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_pending_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<Option<PendingReactionRecord>> {
+        let key = Self::pending_reaction_key(message_id, emoji);
+        self.get(PENDING_REACTIONS, &key)
+    }
+
+    /// All pending reaction deliveries, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_pending_reactions(&self) -> Result<Vec<PendingReactionRecord>> {
+        let mut pending: Vec<PendingReactionRecord> = self.list(PENDING_REACTIONS)?;
+        pending.sort_by_key(|record| record.created_millis);
+        Ok(pending)
+    }
+
+    /// Remove a pending reaction delivery (delivered, or
+    /// superseded by a newer toggle of the same reaction).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_pending_reaction(&self, message_id: &str, emoji: &str) -> Result<()> {
+        let key = Self::pending_reaction_key(message_id, emoji);
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(PENDING_REACTIONS)?;
+            t.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Key for one pending group delivery: one row per (group,
+    /// message, member).
+    fn pending_group_delivery_key(group_id: &str, message_id: &str, member_id: &str) -> String {
+        format!("{group_id}:{message_id}:{member_id}")
+    }
+
+    /// Store a pending per-member copy of a group text message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_pending_group_delivery(&self, pending: &PendingGroupDeliveryRecord) -> Result<()> {
+        let key = Self::pending_group_delivery_key(
+            &pending.group_id,
+            &pending.message_id,
+            &pending.member_id,
+        );
+        self.put(PENDING_GROUP_DELIVERIES, &key, pending)
+    }
+
+    /// All pending per-member group deliveries, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_pending_group_deliveries(&self) -> Result<Vec<PendingGroupDeliveryRecord>> {
+        let mut pending: Vec<PendingGroupDeliveryRecord> = self.list(PENDING_GROUP_DELIVERIES)?;
+        pending.sort_by_key(|record| record.created_millis);
+        Ok(pending)
+    }
+
+    /// Remove a pending per-member group delivery (delivered, or
+    /// no longer deliverable).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_pending_group_delivery(
+        &self,
+        group_id: &str,
+        message_id: &str,
+        member_id: &str,
+    ) -> Result<()> {
+        let key = Self::pending_group_delivery_key(group_id, message_id, member_id);
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(PENDING_GROUP_DELIVERIES)?;
+            t.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Store (or update) a scheduled message, keyed by its id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_scheduled_message(&self, scheduled: &ScheduledMessageRecord) -> Result<()> {
+        self.put(SCHEDULED_MESSAGES, &scheduled.id, scheduled)
+    }
+
+    /// The scheduled message with `id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_scheduled_message(&self, id: &str) -> Result<Option<ScheduledMessageRecord>> {
+        self.get(SCHEDULED_MESSAGES, id)
+    }
+
+    /// All scheduled messages, in send-time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_scheduled_messages(&self) -> Result<Vec<ScheduledMessageRecord>> {
+        let mut scheduled: Vec<ScheduledMessageRecord> = self.list(SCHEDULED_MESSAGES)?;
+        scheduled.sort_by_key(|record| (record.send_at_millis, record.created_millis));
+        Ok(scheduled)
+    }
+
+    /// Remove a scheduled message (sent, cancelled, or discarded).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_scheduled_message(&self, id: &str) -> Result<()> {
+        self.remove(SCHEDULED_MESSAGES, id)
+    }
+
+    /// Store (or replace) the draft for one conversation. One row
+    /// per conversation: saving a draft replaces the previous one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_draft(&self, draft: &DraftRecord) -> Result<()> {
+        self.put(DRAFTS, &draft.conversation_id, draft)
+    }
+
+    /// The draft for one conversation, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_draft(&self, conversation_id: &str) -> Result<Option<DraftRecord>> {
+        self.get(DRAFTS, conversation_id)
+    }
+
+    /// Delete the draft for one conversation (sent, or cleared by
+    /// the user). Missing drafts are a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_draft(&self, conversation_id: &str) -> Result<()> {
+        self.remove(DRAFTS, conversation_id)
+    }
+
+    /// Store (or update) an installed sticker pack, keyed by its
+    /// pack id. Packs are local-first: the bundled pack is
+    /// installed at startup, user-installed packs survive restarts
+    /// through this table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_sticker_pack(&self, pack: &StickerPackRecord) -> Result<()> {
+        self.put(STICKER_PACKS, &pack.pack_id, pack)
+    }
+
+    /// The installed sticker pack with `pack_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_sticker_pack(&self, pack_id: &str) -> Result<Option<StickerPackRecord>> {
+        self.get(STICKER_PACKS, pack_id)
+    }
+
+    /// All installed sticker packs, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_sticker_packs(&self) -> Result<Vec<StickerPackRecord>> {
+        let mut packs: Vec<StickerPackRecord> = self.list(STICKER_PACKS)?;
+        packs.sort_by_key(|pack| (pack.installed_millis, pack.pack_id.clone()));
+        Ok(packs)
+    }
+
+    /// Delete an installed sticker pack by id. Its media records
+    /// are left alone — uninstalling a pack never deletes stickers
+    /// already sent or received.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_sticker_pack(&self, pack_id: &str) -> Result<()> {
+        self.remove(STICKER_PACKS, pack_id)
+    }
+
+    /// Store (or update) a custom reaction emoji set, keyed by
+    /// its set id. Sets are local-only data in the encrypted
+    /// store; re-storing replaces the previous name / emoji list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_emoji_set(&self, set: &EmojiSetRecord) -> Result<()> {
+        self.put(EMOJI_SETS, &set.set_id, set)
+    }
+
+    /// The reaction emoji set with `set_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_emoji_set(&self, set_id: &str) -> Result<Option<EmojiSetRecord>> {
+        self.get(EMOJI_SETS, set_id)
+    }
+
+    /// All reaction emoji sets, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_emoji_sets(&self) -> Result<Vec<EmojiSetRecord>> {
+        let mut sets: Vec<EmojiSetRecord> = self.list(EMOJI_SETS)?;
+        sets.sort_by_key(|set| (set.created_millis, set.set_id.clone()));
+        Ok(sets)
+    }
+
+    /// Delete a reaction emoji set by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_emoji_set(&self, set_id: &str) -> Result<()> {
+        self.remove(EMOJI_SETS, set_id)
+    }
+
+    /// Store a poll, keyed by poll id (= the poll message id).
+    /// Re-storing replaces the previous state (a new ballot, or
+    /// the closed flag).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_poll(&self, poll: &PollRecord) -> Result<()> {
+        self.put(POLLS, &poll.poll_id, poll)
+    }
+
+    /// The poll with `poll_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_poll(&self, poll_id: &str) -> Result<Option<PollRecord>> {
+        self.get(POLLS, poll_id)
+    }
+
+    /// Delete a poll by id. Used when its poll message is deleted
+    /// for everyone, so no orphaned poll state survives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_poll(&self, poll_id: &str) -> Result<()> {
+        self.remove(POLLS, poll_id)
+    }
+
+    /// Store settings (single row, key `"settings"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_settings(&self, settings: &SettingsRecord) -> Result<()> {
+        self.put(SETTINGS, "settings", settings)
+    }
+
+    /// Load settings, or the defaults if none have been saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn settings(&self) -> Result<SettingsRecord> {
+        Ok(self.get(SETTINGS, "settings")?.unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::records::ContactRecord;
+
+    /// A fresh, unique directory for one test's database file, plus
+    /// the path of the file inside it.
+    ///
+    /// Unique per test — never a fixed or process-id-only path in the
+    /// shared temp dir. redb takes an exclusive byte-range lock on
+    /// the database file (on Windows, `LockFile` over the whole
+    /// file), so two tests must never share a path, and a stale file
+    /// from an earlier run must never be reused. The directory is
+    /// removed when the guard drops; declare the guard before the
+    /// `Store`, so the store — which releases the lock on drop — is
+    /// dropped first.
+    fn temp_db(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir for store test");
+        let path = dir.path().join(format!("{name}.redb"));
+        (dir, path)
+    }
+
+    fn message(id: &str, conv: &str, body: &str, sent_millis: u64) -> MessageRecord {
+        MessageRecord {
+            id: id.to_string(),
+            conversation_id: conv.to_string(),
+            sender_id: "peer-1".into(),
+            kind: "text".into(),
+            body: body.to_string(),
+            reply_to: None,
+            media_id: None,
+            sent_millis,
+            status: "sent".into(),
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
+        }
+    }
+
+    #[test]
+    fn contacts_round_trip_and_encryption_at_rest() {
+        let (_dir, path) = temp_db("contacts");
+        let store = Store::open(&path, [42u8; 32]).unwrap();
+        let contact = ContactRecord {
+            peer_id: "peer-1".into(),
+            display_name: "Alice".into(),
+            safety_number: None,
+            verified: false,
+            blocked: false,
+            push_endpoint: None,
+            created_millis: 1,
+        };
+        store.put_contact(&contact).unwrap();
+        assert_eq!(store.get_contact("peer-1").unwrap(), Some(contact));
+        assert!(store.get_contact("nobody").unwrap().is_none());
+        // The file on disk must not contain the plaintext name.
+        // Close the store first: redb holds an exclusive byte-range
+        // lock on the database file, and on Windows reading the
+        // locked region through another handle fails with
+        // ERROR_LOCK_VIOLATION (33). On Unix the lock is advisory,
+        // which is why this only failed on Windows.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(5).any(|w| w == b"Alice"));
+    }
+
+    #[test]
+    fn rekey_moves_all_records_to_the_new_key() {
+        let (_dir, path) = temp_db("rekey");
+        let store = Store::open(&path, [11u8; 32]).unwrap();
+        let contact = ContactRecord {
+            peer_id: "peer-1".into(),
+            display_name: "Alice".into(),
+            safety_number: None,
+            verified: false,
+            blocked: false,
+            push_endpoint: None,
+            created_millis: 1,
+        };
+        store.put_contact(&contact).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "secret body", 100))
+            .unwrap();
+        store.put_settings(&SettingsRecord::default()).unwrap();
+        // Re-key to a different key: every record must survive, and
+        // the old key must no longer open the store.
+        store.rekey([22u8; 32]).unwrap();
+        assert_eq!(store.get_contact("peer-1").unwrap(), Some(contact));
+        assert_eq!(
+            store.get_message("m1").unwrap().unwrap().body,
+            "secret body"
+        );
+        // Writes after the rekey use the new key too.
+        store
+            .put_message(&message("m2", "conv-a", "after rekey", 200))
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(&path, [22u8; 32]).unwrap();
+        assert_eq!(
+            reopened.get_message("m2").unwrap().unwrap().body,
+            "after rekey"
+        );
+        assert_eq!(
+            reopened.get_message("m1").unwrap().unwrap().body,
+            "secret body"
+        );
+        drop(reopened);
+        let wrong_key = Store::open(&path, [11u8; 32]).unwrap();
+        assert!(wrong_key.get_message("m1").is_err());
+    }
+
+    #[test]
+    fn rekey_to_the_same_key_is_a_noop() {
+        let (_dir, path) = temp_db("rekey-noop");
+        let store = Store::open(&path, [11u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "unchanged", 100))
+            .unwrap();
+        store.rekey([11u8; 32]).unwrap();
+        assert_eq!(store.get_message("m1").unwrap().unwrap().body, "unchanged");
+    }
+
+    #[test]
+    fn list_messages_for_uses_conversation_index() {
+        let (_dir, path) = temp_db("conv-index");
+        let store = Store::open(&path, [1u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "first", 300))
+            .unwrap();
+        store
+            .put_message(&message("m2", "conv-b", "other chat", 100))
+            .unwrap();
+        store
+            .put_message(&message("m3", "conv-a", "second", 100))
+            .unwrap();
+        store
+            .put_message(&message("m4", "conv-a", "third", 200))
+            .unwrap();
+        let found = store.list_messages_for("conv-a").unwrap();
+        let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m3", "m4", "m1"]);
+        assert_eq!(store.list_messages_for("conv-empty").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn search_messages_uses_word_index() {
+        let (_dir, path) = temp_db("word-index");
+        let store = Store::open(&path, [2u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "Hello, brave new World!", 1))
+            .unwrap();
+        store
+            .put_message(&message("m2", "conv-a", "hello again", 2))
+            .unwrap();
+        store
+            .put_message(&message("m3", "conv-a", "something else entirely", 3))
+            .unwrap();
+        // Case-insensitive, punctuation-tolerant single word.
+        let hits = store.search_messages("HELLO").unwrap();
+        assert_eq!(hits.len(), 2);
+        // Multi-word query intersects.
+        let hits = store.search_messages("hello world").unwrap();
+        assert_eq!(
+            hits.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1"]
+        );
+        // No match, and empty query.
+        assert_eq!(store.search_messages("missing").unwrap().len(), 0);
+        assert_eq!(store.search_messages("   ").unwrap().len(), 0);
+        // Updating a message re-indexes its words.
+        let updated = message("m1", "conv-a", "completely different", 1);
+        store.put_message(&updated).unwrap();
+        assert_eq!(store.search_messages("hello world").unwrap().len(), 0);
+        assert_eq!(store.search_messages("different").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_messages_paged_is_substring_case_insensitive() {
+        let (_dir, path) = temp_db("search-paged");
+        let store = Store::open(&path, [5u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "Hello, brave new World!", 1))
+            .unwrap();
+        store
+            .put_message(&message("m2", "conv-a", "hello again", 2))
+            .unwrap();
+        store
+            .put_message(&message("m3", "conv-a", "something else entirely", 3))
+            .unwrap();
+        // Substring, not whole word: "ell" and "rav" both match m1.
+        let hits = store.search_messages_paged("ELL", 0, 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(store.search_messages_paged("rav", 0, 10).unwrap().len(), 1);
+        assert_eq!(
+            store.search_messages_paged("hello", 0, 10).unwrap().len(),
+            2
+        );
+        // Pagination: first page of 1, then the rest.
+        let page0 = store.search_messages_paged("hello", 0, 1).unwrap();
+        assert_eq!(page0.len(), 1);
+        assert_eq!(page0[0].id, "m1");
+        let page1 = store.search_messages_paged("hello", 1, 1).unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, "m2");
+        assert_eq!(store.search_messages_paged("hello", 2, 1).unwrap().len(), 0);
+        assert_eq!(store.search_messages_paged("hello", 0, 0).unwrap().len(), 0);
+        // Empty query and no match.
+        assert_eq!(store.search_messages_paged("   ", 0, 10).unwrap().len(), 0);
+        assert_eq!(
+            store.search_messages_paged("missing", 0, 10).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn list_messages_for_paged_pages_by_send_time() {
+        let (_dir, path) = temp_db("conv-paged");
+        let store = Store::open(&path, [6u8; 32]).unwrap();
+        for (id, sent) in [("m1", 300u64), ("m2", 100), ("m3", 200), ("m4", 400)] {
+            store
+                .put_message(&message(id, "conv-a", "body", sent))
+                .unwrap();
+        }
+        store
+            .put_message(&message("m5", "conv-b", "other", 50))
+            .unwrap();
+        let page0 = store.list_messages_for_paged("conv-a", 0, 2).unwrap();
+        assert_eq!(
+            page0.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m2", "m3"]
+        );
+        let page1 = store.list_messages_for_paged("conv-a", 2, 2).unwrap();
+        assert_eq!(
+            page1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m4"]
+        );
+        assert_eq!(
+            store.list_messages_for_paged("conv-a", 4, 2).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.list_messages_for_paged("conv-a", 0, 0).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_messages_for_paged("conv-empty", 0, 10)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn update_message_status_receipt_transitions() {
+        let (_dir, path) = temp_db("receipt-status");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "hello", 1))
+            .unwrap();
+        // sent -> delivered -> read, each transition persisted.
+        assert!(store.update_message_status("m1", "delivered").unwrap());
+        assert_eq!(
+            store.get_message("m1").unwrap().unwrap().status,
+            "delivered"
+        );
+        assert!(store.update_message_status("m1", "read").unwrap());
+        assert_eq!(store.get_message("m1").unwrap().unwrap().status, "read");
+        // Unknown message and unknown status are refused, not invented.
+        assert!(!store.update_message_status("nope", "read").unwrap());
+        assert!(!store.update_message_status("m1", "smoke-signal").unwrap());
+        assert_eq!(store.get_message("m1").unwrap().unwrap().status, "read");
+    }
+
+    #[test]
+    fn list_media_for_uses_media_index() {
+        let (_dir, path) = temp_db("media-index");
+        let store = Store::open(&path, [3u8; 32]).unwrap();
+        let media = MediaRecord {
+            id: "media-1".into(),
+            kind: "image".into(),
+            file_name: Some("photo.jpg".into()),
+            mime_type: Some("image/jpeg".into()),
+            size_bytes: 10,
+            blake3_hex: "ab".into(),
+            local_path: None,
+        };
+        store.put_media(&media).unwrap();
+        let mut with_media = message("m1", "conv-a", "photo", 1);
+        with_media.media_id = Some("media-1".into());
+        store.put_message(&with_media).unwrap();
+        store
+            .put_message(&message("m2", "conv-b", "no media", 2))
+            .unwrap();
+        let found = store.list_media_for("conv-a").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "media-1");
+        assert_eq!(store.list_media_for("conv-b").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reactions_round_trip() {
+        let (_dir, path) = temp_db("reactions");
+        let store = Store::open(&path, [4u8; 32]).unwrap();
+        let r1 = ReactionRecord {
+            message_id: "m1".into(),
+            peer_id: "peer-a".into(),
+            emoji: "👍".into(),
+            created_millis: 5,
+        };
+        let r2 = ReactionRecord {
+            message_id: "m1".into(),
+            peer_id: "peer-b".into(),
+            emoji: "❤️".into(),
+            created_millis: 3,
+        };
+        store.put_reaction(&r1).unwrap();
+        store.put_reaction(&r2).unwrap();
+        store
+            .put_reaction(&ReactionRecord {
+                message_id: "m2".into(),
+                peer_id: "peer-a".into(),
+                emoji: "👍".into(),
+                created_millis: 1,
+            })
+            .unwrap();
+        let found = store.get_reactions_for("m1").unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].peer_id, "peer-b"); // oldest first
+        assert_eq!(store.list_reactions().unwrap().len(), 3);
+        store.remove_reaction("m1", "peer-a", "👍").unwrap();
+        let found = store.get_reactions_for("m1").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].peer_id, "peer-b");
+        assert_eq!(store.get_reactions_for("nope").unwrap().len(), 0);
+    }
+
+    fn pending_reaction(message_id: &str, emoji: &str, added: bool) -> PendingReactionRecord {
+        PendingReactionRecord {
+            message_id: message_id.into(),
+            conversation_id: "conv-a".into(),
+            peer_id: "peer-b".into(),
+            emoji: emoji.into(),
+            added,
+            attempts: 0,
+            next_retry_millis: 0,
+            created_millis: 10,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn pending_reactions_supersede_per_message_and_emoji() {
+        let (_dir, path) = temp_db("pending-reactions");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        // Toggling the same reaction twice supersedes the row: the
+        // `added` flag flips instead of queueing a second delivery.
+        store
+            .put_pending_reaction(&pending_reaction("m1", "❤️", true))
+            .unwrap();
+        let mut removed = pending_reaction("m1", "❤️", false);
+        removed.attempts = 2;
+        removed.last_error = Some("dial failed".into());
+        store.put_pending_reaction(&removed).unwrap();
+        // A different emoji on the same message is a separate row.
+        store
+            .put_pending_reaction(&pending_reaction("m1", "👍", true))
+            .unwrap();
+        let all = store.list_pending_reactions().unwrap();
+        assert_eq!(all.len(), 2);
+        let current = store.get_pending_reaction("m1", "❤️").unwrap().unwrap();
+        assert!(!current.added);
+        assert_eq!(current.attempts, 2);
+        assert_eq!(current.last_error.as_deref(), Some("dial failed"));
+        // Pending rows are encrypted at rest like every value.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(11).any(|w| w == b"dial failed"));
+        let reopened = Store::open(&path, [7u8; 32]).unwrap();
+        assert_eq!(reopened.list_pending_reactions().unwrap().len(), 2);
+        reopened.remove_pending_reaction("m1", "❤️").unwrap();
+        assert_eq!(reopened.list_pending_reactions().unwrap().len(), 1);
+        assert!(reopened.get_pending_reaction("m1", "❤️").unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_reactions_survive_rekey() {
+        let (_dir, path) = temp_db("pending-reactions-rekey");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_pending_reaction(&pending_reaction("m1", "❤️", true))
+            .unwrap();
+        store.rekey([8u8; 32]).unwrap();
+        assert_eq!(store.list_pending_reactions().unwrap().len(), 1);
+    }
+
+    fn pending_group_delivery(
+        group_id: &str,
+        message_id: &str,
+        member_id: &str,
+    ) -> PendingGroupDeliveryRecord {
+        PendingGroupDeliveryRecord {
+            group_id: group_id.into(),
+            message_id: message_id.into(),
+            member_id: member_id.into(),
+            text: "hello group".into(),
+            attempts: 0,
+            next_retry_millis: 0,
+            created_millis: 10,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn pending_group_deliveries_round_trip_per_member() {
+        let (_dir, path) = temp_db("pending-group");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_pending_group_delivery(&pending_group_delivery("g1", "m1", "peer-b"))
+            .unwrap();
+        store
+            .put_pending_group_delivery(&pending_group_delivery("g1", "m1", "peer-c"))
+            .unwrap();
+        // Same member, different message: a separate row.
+        store
+            .put_pending_group_delivery(&pending_group_delivery("g1", "m2", "peer-b"))
+            .unwrap();
+        let all = store.list_pending_group_deliveries().unwrap();
+        assert_eq!(all.len(), 3);
+        store
+            .remove_pending_group_delivery("g1", "m1", "peer-b")
+            .unwrap();
+        assert_eq!(store.list_pending_group_deliveries().unwrap().len(), 2);
+        // The plaintext is encrypted at rest.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(11).any(|w| w == b"hello group"));
+    }
+
+    fn scheduled(id: &str, send_at: u64) -> ScheduledMessageRecord {
+        ScheduledMessageRecord {
+            id: id.into(),
+            conversation_id: "conv-a".into(),
+            kind: "text".into(),
+            body: "later hello".into(),
+            media_id: None,
+            reply_to: None,
+            send_at_millis: send_at,
+            created_millis: 10,
+            status: "pending".into(),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn scheduled_messages_round_trip_in_send_order() {
+        let (_dir, path) = temp_db("scheduled");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store.put_scheduled_message(&scheduled("s2", 300)).unwrap();
+        store.put_scheduled_message(&scheduled("s1", 100)).unwrap();
+        store.put_scheduled_message(&scheduled("s3", 200)).unwrap();
+        let all = store.list_scheduled_messages().unwrap();
+        assert_eq!(
+            all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s1", "s3", "s2"]
+        );
+        assert_eq!(
+            store.get_scheduled_message("s1").unwrap().unwrap().body,
+            "later hello"
+        );
+        assert!(store.get_scheduled_message("nope").unwrap().is_none());
+        // Updating a row replaces it; removing deletes it.
+        let mut failed = scheduled("s1", 100);
+        failed.status = "failed".into();
+        failed.last_error = Some("dial failed".into());
+        store.put_scheduled_message(&failed).unwrap();
+        assert_eq!(
+            store
+                .get_scheduled_message("s1")
+                .unwrap()
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("dial failed")
+        );
+        store.remove_scheduled_message("s1").unwrap();
+        assert_eq!(store.list_scheduled_messages().unwrap().len(), 2);
+        // The plaintext body is encrypted at rest.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(11).any(|w| w == b"later hello"));
+    }
+
+    #[test]
+    fn scheduled_messages_and_drafts_survive_rekey() {
+        let (_dir, path) = temp_db("scheduled-rekey");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store.put_scheduled_message(&scheduled("s1", 100)).unwrap();
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-a".into(),
+                body: "unsent".into(),
+                updated_millis: 5,
+            })
+            .unwrap();
+        store.rekey([8u8; 32]).unwrap();
+        assert_eq!(store.list_scheduled_messages().unwrap().len(), 1);
+        assert_eq!(store.get_draft("conv-a").unwrap().unwrap().body, "unsent");
+    }
+
+    #[test]
+    fn drafts_are_one_row_per_conversation() {
+        let (_dir, path) = temp_db("drafts");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        assert!(store.get_draft("conv-a").unwrap().is_none());
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-a".into(),
+                body: "first".into(),
+                updated_millis: 1,
+            })
+            .unwrap();
+        // Saving again replaces the row instead of adding one.
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-a".into(),
+                body: "second".into(),
+                updated_millis: 2,
+            })
+            .unwrap();
+        let draft = store.get_draft("conv-a").unwrap().unwrap();
+        assert_eq!(draft.body, "second");
+        assert_eq!(draft.updated_millis, 2);
+        // Another conversation is a separate row.
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-b".into(),
+                body: "other chat".into(),
+                updated_millis: 3,
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_draft("conv-b").unwrap().unwrap().body,
+            "other chat"
+        );
+        store.remove_draft("conv-a").unwrap();
+        assert!(store.get_draft("conv-a").unwrap().is_none());
+        assert!(store.get_draft("conv-b").unwrap().is_some());
+        // Removing a missing draft is a no-op.
+        store.remove_draft("conv-a").unwrap();
+    }
+
+    #[test]
+    fn delete_message_removes_row_and_indexes() {
+        let (_dir, path) = temp_db("delete-message");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let msg = message("m-1", "c-1", "hello world", 1_000);
+        store.put_message(&msg).unwrap();
+        assert_eq!(store.list_messages_for("c-1").unwrap().len(), 1);
+        assert_eq!(
+            store.search_messages_paged("hello", 0, 10).unwrap().len(),
+            1
+        );
+        assert!(store.delete_message("m-1").unwrap());
+        assert!(store.get_message("m-1").unwrap().is_none());
+        assert_eq!(store.list_messages_for("c-1").unwrap(), Vec::new());
+        // The word index is gone too: the deleted message is no
+        // longer searchable.
+        assert_eq!(
+            store.search_messages_paged("hello", 0, 10).unwrap(),
+            Vec::new()
+        );
+        // Deleting again is a clean no-op.
+        assert!(!store.delete_message("m-1").unwrap());
+        assert!(!store.delete_message("never-there").unwrap());
+    }
+
+    #[test]
+    fn group_records_round_trip() {
+        let (_dir, path) = temp_db("group-records");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let group = GroupRecord {
+            id: "g-1".into(),
+            name: "Crew".into(),
+            members: vec!["a".into(), "b".into()],
+            admins: vec!["a".into()],
+            owner_id: Some("a".into()),
+            is_channel: false,
+            created_millis: 10,
+        };
+        assert!(store.get_group_record("g-1").unwrap().is_none());
+        store.put_group_record(&group).unwrap();
+        assert_eq!(store.get_group_record("g-1").unwrap(), Some(group.clone()));
+        // Update: owner transfer + channel conversion persist.
+        let mut updated = group.clone();
+        updated.owner_id = Some("b".into());
+        updated.is_channel = true;
+        store.put_group_record(&updated).unwrap();
+        assert_eq!(store.get_group_record("g-1").unwrap(), Some(updated));
+        assert_eq!(store.list_group_records().unwrap().len(), 1);
+        store.delete_group_record("g-1").unwrap();
+        assert!(store.get_group_record("g-1").unwrap().is_none());
+        assert_eq!(store.list_group_records().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn emoji_sets_round_trip() {
+        use crate::records::EmojiSetRecord;
+        let (_dir, path) = temp_db("emoji_sets");
+        let store = Store::open(&path, [42u8; 32]).unwrap();
+        let set = EmojiSetRecord {
+            set_id: "emoji-set-1-party".into(),
+            name: "Party".into(),
+            emoji: vec!["🔥".into(), "🎉".into()],
+            builtin: false,
+            created_millis: 5,
+        };
+        assert!(store.get_emoji_set("emoji-set-1-party").unwrap().is_none());
+        store.put_emoji_set(&set).unwrap();
+        assert_eq!(
+            store.get_emoji_set("emoji-set-1-party").unwrap(),
+            Some(set.clone())
+        );
+        assert_eq!(store.list_emoji_sets().unwrap().len(), 1);
+        store.delete_emoji_set("emoji-set-1-party").unwrap();
+        assert!(store.get_emoji_set("emoji-set-1-party").unwrap().is_none());
+        assert_eq!(store.list_emoji_sets().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn sticker_packs_round_trip() {
+        let (_dir, path) = temp_db("sticker-packs");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let pack = StickerPackRecord {
+            pack_id: "aether-classic".into(),
+            name: "aether classic".into(),
+            author: None,
+            sticker_media_ids: vec!["m-1".into(), "m-2".into()],
+            installed_millis: 5,
+        };
+        assert!(store.get_sticker_pack("aether-classic").unwrap().is_none());
+        store.put_sticker_pack(&pack).unwrap();
+        assert_eq!(
+            store.get_sticker_pack("aether-classic").unwrap(),
+            Some(pack.clone())
+        );
+        assert_eq!(store.list_sticker_packs().unwrap().len(), 1);
+        store.delete_sticker_pack("aether-classic").unwrap();
+        assert!(store.get_sticker_pack("aether-classic").unwrap().is_none());
+        assert_eq!(store.list_sticker_packs().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn media_by_hash_finds_received_sticker() {
+        let (_dir, path) = temp_db("media-by-hash");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let media = MediaRecord {
+            id: "media-uuid-1".into(),
+            kind: "sticker".into(),
+            file_name: Some("smile.png".into()),
+            mime_type: Some("image/png".into()),
+            size_bytes: 42,
+            blake3_hex: "aaaabbbb".into(),
+            local_path: Some("/tmp/smile.png".into()),
+        };
+        store.put_media(&media).unwrap();
+        // Found by content hash, not by its (unrelated) id.
+        assert_eq!(
+            store.get_media_by_hash("aaaabbbb").unwrap(),
+            Some(media.clone())
+        );
+        assert!(store.get_media("aaaabbbb").unwrap().is_none());
+        // An unknown hash finds nothing, never an error.
+        assert!(store.get_media_by_hash("no-such-hash").unwrap().is_none());
+    }
+}

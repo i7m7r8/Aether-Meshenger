@@ -1,0 +1,298 @@
+//! Global peer search: find a peer anywhere in the world by
+//! endpoint id, over the mainline DHT (Telegram round, 2026-12-02).
+//!
+//! This is the search box behind "find a peer by endpoint id": the
+//! user pastes or types an endpoint id (64 hex characters), and this
+//! module resolves it through the existing [`DhtDiscovery`] — the
+//! same signed-pkarr lookup [`Node::find_peer`] uses — to a dialable
+//! address, plus the peer's push endpoint when they published one
+//! (see `aether-push`). There is no central directory and no server
+//! anywhere in this path: the DHT holds signed address records, the
+//! lookup verifies the signature against the endpoint id, and all
+//! messaging afterwards stays ratchet-encrypted over P2P.
+//!
+//! Results are honest: an id with no record, or a DHT that cannot
+//! be reached, returns `None` — never a fake address, never an
+//! error the UI has to explain. Callers that need to distinguish
+//! "no record" from "DHT unreachable" should call
+//! [`DhtDiscovery::lookup_with_timeout`] directly and read the
+//! [`DhtLookup`] outcome; this module is the "give me the peer or
+//! nothing" convenience layer for the search UI.
+//!
+//! [`Node::find_peer`]: crate::node::Node::find_peer
+//! [`DhtLookup`]: crate::dht::DhtLookup
+
+use std::str::FromStr as _;
+use std::time::Duration;
+
+use aether_push::PushEndpoint;
+use iroh::{endpoint_info::EndpointInfo, EndpointAddr, EndpointId};
+
+use crate::dht::{DhtDiscovery, DEFAULT_DHT_LOOKUP_TIMEOUT};
+
+/// What a global search found: the peer's verified dialable
+/// address, plus their push endpoint when they published one in
+/// the same signed DHT record (so the caller can wake them without
+/// a second lookup).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointSearchResult {
+    /// The endpoint id that was searched for.
+    pub endpoint_id: EndpointId,
+    /// Dialable address from the peer's verified signed record.
+    pub addr: EndpointAddr,
+    /// Push endpoint from the record's user data, when the peer
+    /// published one. `None` means they published no push
+    /// endpoint, so they can only be reached over P2P directly.
+    pub push_endpoint: Option<PushEndpoint>,
+}
+
+/// Something that can resolve an endpoint id to its full signed
+/// endpoint info (address *and* user data). [`DhtDiscovery`]
+/// implements this over the mainline DHT; tests use a fake.
+///
+/// The trait exists so the search logic is unit-testable without a
+/// network: the real path is [`search_by_endpoint_id`], the test
+/// path is [`search_with_resolver`].
+pub trait EndpointIdResolver {
+    /// Resolve `peer` to its endpoint info, giving up after
+    /// `timeout`. Returns `None` when the id has no record, the
+    /// record is unusable, or the DHT cannot be reached — never a
+    /// fabricated info.
+    fn resolve_info(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Option<EndpointInfo>> + Send;
+}
+
+impl EndpointIdResolver for DhtDiscovery {
+    async fn resolve_info(&self, peer: EndpointId, timeout: Duration) -> Option<EndpointInfo> {
+        self.lookup_info_with_timeout(peer, timeout).await
+    }
+}
+
+/// Parse user input into an endpoint id: 64 hex characters, with
+/// surrounding whitespace ignored. Returns `None` for anything
+/// else — the search field shows "not found" instead of an error.
+#[must_use]
+pub fn parse_endpoint_id(text: &str) -> Option<EndpointId> {
+    EndpointId::from_str(text.trim()).ok()
+}
+
+/// Search for a peer by endpoint id through `resolver`, giving up
+/// after `timeout`. Returns the verified address (+ push endpoint
+/// when published), or `None` when the id has no record, the
+/// record is unusable, or the DHT cannot be reached.
+pub async fn search_with_resolver(
+    resolver: &impl EndpointIdResolver,
+    peer: EndpointId,
+    timeout: Duration,
+) -> Option<EndpointSearchResult> {
+    let info = resolver.resolve_info(peer, timeout).await?;
+    if info.endpoint_id != peer {
+        // The DHT returned a record for a different id: ignore it
+        // instead of trusting it (a resolver that verifies
+        // signatures should never do this, but the search must not
+        // hand the UI an address for the wrong peer).
+        return None;
+    }
+    let push_endpoint = info
+        .user_data()
+        .and_then(|user_data| PushEndpoint::from_user_data_str(user_data.as_ref()));
+    Some(EndpointSearchResult {
+        endpoint_id: peer,
+        addr: info.to_endpoint_addr(),
+        push_endpoint,
+    })
+}
+
+/// Search for a peer by endpoint id through the mainline DHT, with
+/// the default lookup timeout ([`DEFAULT_DHT_LOOKUP_TIMEOUT`]).
+/// Returns the verified address (+ push endpoint when published),
+/// or `None` when the id has no record or the DHT cannot be
+/// reached — a clean not-found, never an error and never a fake
+/// address.
+pub async fn search_by_endpoint_id(
+    dht: &DhtDiscovery,
+    peer: EndpointId,
+) -> Option<EndpointSearchResult> {
+    search_by_endpoint_id_with_timeout(dht, peer, DEFAULT_DHT_LOOKUP_TIMEOUT).await
+}
+
+/// Search for a peer by endpoint id through the mainline DHT,
+/// giving up after `timeout`. A short timeout keeps a UI
+/// responsive; the result is still honest — `None` on timeout,
+/// on no record, or when the DHT cannot be reached.
+pub async fn search_by_endpoint_id_with_timeout(
+    dht: &DhtDiscovery,
+    peer: EndpointId,
+    timeout: Duration,
+) -> Option<EndpointSearchResult> {
+    search_with_resolver(dht, peer, timeout).await
+}
+
+/// Search for a peer from the raw text of the search field: parse
+/// the endpoint id, then search through `resolver` with the default
+/// timeout. Unparseable text is a clean not-found (`None`), not an
+/// error.
+pub async fn search_by_endpoint_id_text(
+    resolver: &impl EndpointIdResolver,
+    text: &str,
+) -> Option<EndpointSearchResult> {
+    let peer = parse_endpoint_id(text)?;
+    search_with_resolver(resolver, peer, DEFAULT_DHT_LOOKUP_TIMEOUT).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_push::PushEndpoint;
+    use iroh::SecretKey;
+
+    /// A fake resolver for network-free unit tests: returns the
+    /// info it was built with (or `None`, for the not-found case).
+    struct FakeResolver {
+        info: Option<EndpointInfo>,
+    }
+
+    impl EndpointIdResolver for FakeResolver {
+        fn resolve_info(
+            &self,
+            _peer: EndpointId,
+            _timeout: Duration,
+        ) -> impl std::future::Future<Output = Option<EndpointInfo>> + Send {
+            std::future::ready(self.info.clone())
+        }
+    }
+
+    fn info_for(secret: &SecretKey, push: Option<&PushEndpoint>) -> EndpointInfo {
+        use std::str::FromStr as _;
+
+        use iroh::{address_lookup::EndpointData, endpoint_info::UserData};
+        let addr =
+            EndpointAddr::new(secret.public()).with_ip_addr("192.0.2.10:12345".parse().unwrap());
+        let mut data = EndpointData::from_iter(
+            addr.ip_addrs()
+                .map(|socket| iroh::TransportAddr::Ip(*socket)),
+        );
+        if let Some(push) = push {
+            let user_data = UserData::from_str(&push.to_user_data_string().unwrap()).unwrap();
+            data.set_user_data(Some(user_data));
+        }
+        EndpointInfo::from_parts(secret.public(), data)
+    }
+
+    #[test]
+    fn parse_endpoint_id_accepts_hex_and_trims() {
+        let secret = SecretKey::generate();
+        let hex = secret.public().to_string();
+        assert_eq!(parse_endpoint_id(&hex), Some(secret.public()));
+        assert_eq!(
+            parse_endpoint_id(&format!("  {hex}\n")),
+            Some(secret.public())
+        );
+        assert_eq!(parse_endpoint_id(""), None);
+        assert_eq!(parse_endpoint_id("not-an-id"), None);
+        assert_eq!(parse_endpoint_id(&"zz".repeat(32)), None);
+        assert_eq!(parse_endpoint_id(&"00".repeat(31)), None);
+    }
+
+    #[tokio::test]
+    async fn search_returns_address_and_push_endpoint() {
+        let secret = SecretKey::generate();
+        let push = PushEndpoint::UnifiedPush {
+            url: "https://ntfy.example.com/aether-abc123".to_string(),
+        };
+        let resolver = FakeResolver {
+            info: Some(info_for(&secret, Some(&push))),
+        };
+        let found = search_with_resolver(&resolver, secret.public(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(found.endpoint_id, secret.public());
+        assert_eq!(found.addr.ip_addrs().count(), 1);
+        assert_eq!(found.push_endpoint.as_ref(), Some(&push));
+    }
+
+    #[tokio::test]
+    async fn search_without_push_endpoint_is_still_a_hit() {
+        let secret = SecretKey::generate();
+        let resolver = FakeResolver {
+            info: Some(info_for(&secret, None)),
+        };
+        let found = search_with_resolver(&resolver, secret.public(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(found.push_endpoint, None);
+        assert_eq!(found.addr.ip_addrs().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn search_not_found_is_none_not_an_error() {
+        let resolver = FakeResolver { info: None };
+        assert_eq!(
+            search_with_resolver(
+                &resolver,
+                SecretKey::generate().public(),
+                Duration::from_secs(5)
+            )
+            .await,
+            None
+        );
+        // Unparseable search text is a clean not-found too; the
+        // resolver is never even consulted.
+        let resolver = FakeResolver { info: None };
+        assert_eq!(search_by_endpoint_id_text(&resolver, "hello").await, None);
+        assert_eq!(search_by_endpoint_id_text(&resolver, "").await, None);
+    }
+
+    #[tokio::test]
+    async fn search_rejects_a_record_for_the_wrong_id() {
+        let secret = SecretKey::generate();
+        let other = SecretKey::generate();
+        let resolver = FakeResolver {
+            info: Some(info_for(&secret, None)),
+        };
+        // The resolver returned a record for `secret`, but the
+        // search asked for `other`: the result must be `None`,
+        // never an address for the wrong peer.
+        assert_eq!(
+            search_with_resolver(&resolver, other.public(), Duration::from_secs(5)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live DHT test: needs real network access to the public mainline DHT (the sandbox has none). Run with `cargo test -p aether-p2p -- --ignored search::tests::live_dht` on a host with internet."]
+    async fn live_dht_publish_then_search_round_trip() {
+        // Strict when run: a lookup that cannot reach the DHT
+        // fails the test instead of passing vacuously, because an
+        // ignored test that always passes proves nothing.
+        let secret = SecretKey::generate();
+        let publisher = DhtDiscovery::with_secret(secret.clone()).unwrap();
+        let searcher = DhtDiscovery::new().unwrap();
+        let socket: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let data = iroh::address_lookup::EndpointData::from_iter([iroh::TransportAddr::Ip(socket)]);
+        publisher.publish(&data);
+        let peer = secret.public();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(found) =
+                search_by_endpoint_id_with_timeout(&searcher, peer, Duration::from_secs(10)).await
+            {
+                assert_eq!(found.endpoint_id, peer);
+                assert!(
+                    found.addr.ip_addrs().any(|addr| *addr == socket),
+                    "searched address must carry the published socket, got {:?}",
+                    found.addr
+                );
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "live DHT test: published record for {peer} was not resolvable within 90s — the public DHT is unreachable from this host"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}

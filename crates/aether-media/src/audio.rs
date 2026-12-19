@@ -1,0 +1,789 @@
+//! Opus audio: 48 kHz, crystal-clear voice calls.
+//!
+//! Opus at 48 kHz stereo, `VoIP` application, is the audio codec for
+//! calls. The encoder/decoder here are thin wrappers over the `opus`
+//! crate — no audio is faked: `encode_pcm` really encodes, and
+//! `decode_frame` really decodes.
+//!
+//! Device I/O is `AudioDevice` over the `cpal` crate: the default
+//! input stream feeds 20 ms frames of i16 PCM into a channel, and
+//! `play_pcm` queues i16 PCM for the default output stream. When
+//! no device exists, construction returns
+//! `MediaError::AudioUnavailable` with the real error text.
+
+use std::collections::VecDeque;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Sample, SampleFormat, Stream, StreamConfig, SupportedStreamConfigRange};
+use opus::{Application, Channels, Decoder, Encoder};
+
+use crate::{MediaError, Result};
+
+/// Opus sample rate (Hz). All call audio is 48 kHz.
+pub const OPUS_SAMPLE_RATE: u32 = 48_000;
+
+/// Maximum Opus frame: 120 ms at 48 kHz stereo = `11_520` samples.
+pub const MAX_FRAME_SAMPLES: usize = 11_520;
+
+/// Length of one capture/playback frame in milliseconds.
+pub const AUDIO_FRAME_MILLIS: u32 = 20;
+
+/// Opus encoder + decoder pair.
+pub struct OpusAudio {
+    encoder: Encoder,
+    decoder: Decoder,
+    channels: Channels,
+}
+
+impl OpusAudio {
+    /// Create a new Opus pair (48 kHz, stereo, `VoIP`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn new() -> std::result::Result<Self, opus::Error> {
+        Self::with_channels(Channels::Stereo)
+    }
+
+    /// Create a new Opus pair with the given channel count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn with_channels(channels: Channels) -> std::result::Result<Self, opus::Error> {
+        Ok(Self {
+            encoder: Encoder::new(OPUS_SAMPLE_RATE, channels, Application::Voip)?,
+            decoder: Decoder::new(OPUS_SAMPLE_RATE, channels)?,
+            channels,
+        })
+    }
+
+    /// Encode PCM samples (interleaved i16) into an Opus packet.
+    /// `pcm` must be a multiple of the channel count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn encode_pcm(&mut self, pcm: &[i16]) -> std::result::Result<Vec<u8>, opus::Error> {
+        let mut out = vec![0u8; 4096];
+        let len = self.encoder.encode(pcm, &mut out)?;
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// Decode an Opus packet into PCM samples.
+    /// Returns the decoded samples (interleaved i16).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn decode_frame(&mut self, packet: &[u8]) -> std::result::Result<Vec<i16>, opus::Error> {
+        let channel_count = match self.channels {
+            Channels::Mono => 1,
+            Channels::Stereo => 2,
+        };
+        let mut out = vec![0i16; MAX_FRAME_SAMPLES];
+        // `decode` returns samples per channel.
+        let decoded_per_channel = self.decoder.decode(packet, &mut out, false)?;
+        out.truncate(decoded_per_channel * channel_count);
+        Ok(out)
+    }
+}
+
+/// Source of microphone PCM for a call: one 20 ms frame at a
+/// time. Implemented by [`AudioInput`] (cpal, desktop) and by the
+/// Android `AAudio` backend (`AndroidMic`, `android_audio.rs`).
+/// The call pipeline owns the source on its capture thread; it
+/// must be `Send` so it can move there.
+pub trait MicSource: Send {
+    /// Read one 20 ms frame of interleaved i16 PCM.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when there is no
+    /// input, the stream ends, or no samples arrive in time.
+    fn capture_frame(&mut self) -> Result<Vec<i16>>;
+    /// Samples in one `capture_frame` result.
+    fn frame_len(&self) -> usize;
+    /// Negotiated input sample rate in Hz.
+    fn input_sample_rate(&self) -> u32;
+    /// Negotiated input channel count.
+    fn input_channels(&self) -> u16;
+    /// Name of the input device, if any.
+    fn input_name(&self) -> Option<&str>;
+}
+
+/// Sink for speaker PCM for a call. Implemented by
+/// [`AudioOutput`] (cpal, desktop) and by the Android `AAudio`
+/// backend (`AndroidSpeaker`, `android_audio.rs`). `Send + Sync`
+/// so the pipeline can share it between the remote-audio task
+/// and the ringtone thread. Callers hand it 48 kHz stereo PCM
+/// unless they first read [`SpeakerSink::output_sample_rate`] /
+/// [`SpeakerSink::output_channels`] and resample to match.
+pub trait SpeakerSink: Send + Sync {
+    /// Queue interleaved i16 PCM for playback. Returns
+    /// immediately; the device drains the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when there is no
+    /// output stream.
+    fn play_pcm(&self, samples: &[i16]) -> Result<()>;
+    /// Name of the output device, if any.
+    fn output_name(&self) -> Option<&str>;
+    /// Negotiated output sample rate in Hz (48 kHz when the
+    /// backend does not negotiate one).
+    fn output_sample_rate(&self) -> u32 {
+        OPUS_SAMPLE_RATE
+    }
+    /// Negotiated output channel count (2 when the backend does
+    /// not negotiate one).
+    fn output_channels(&self) -> u16 {
+        2
+    }
+}
+
+/// Open the default microphone as a boxed [`MicSource`]: cpal on
+/// desktop, `AAudio` on Android.
+///
+/// # Errors
+///
+/// Returns `MediaError::AudioUnavailable` when no microphone
+/// exists or it cannot be opened.
+pub fn create_mic() -> Result<Box<dyn MicSource>> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(Box::new(crate::android_audio::AndroidMic::new()?))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Box::new(AudioInput::new()?))
+    }
+}
+
+/// Open the default speaker as a boxed [`SpeakerSink`]: cpal on
+/// desktop, `AAudio` on Android.
+///
+/// # Errors
+///
+/// Returns `MediaError::AudioUnavailable` when no speaker exists
+/// or it cannot be opened.
+pub fn create_speaker() -> Result<Box<dyn SpeakerSink>> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(Box::new(crate::android_audio::AndroidSpeaker::new()?))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Box::new(AudioOutput::new()?))
+    }
+}
+
+/// Human-readable name of a cpal device, if the host reports one.
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device
+        .description()
+        .ok()
+        .map(|description| description.name().to_string())
+}
+
+/// Names of the input devices the default host reports.
+/// Empty when there are none; enumeration never fails.
+#[must_use]
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    host.input_devices().map_or_else(
+        |_| Vec::new(),
+        |devices| devices.filter_map(|device| device_name(&device)).collect(),
+    )
+}
+
+/// Names of the output devices the default host reports.
+/// Empty when there are none; enumeration never fails.
+#[must_use]
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    host.output_devices().map_or_else(
+        |_| Vec::new(),
+        |devices| devices.filter_map(|device| device_name(&device)).collect(),
+    )
+}
+
+/// Pick a stream config for a device: 48 kHz when the device
+/// reports a supported config that covers it, otherwise the
+/// device's default config. Only i16/f32/u16 sample formats are
+/// considered, since those are the ones this crate converts.
+fn pick_config(
+    device: &cpal::Device,
+    input: bool,
+) -> std::result::Result<(StreamConfig, SampleFormat), MediaError> {
+    let default = if input {
+        device
+            .default_input_config()
+            .map_err(|e| MediaError::AudioUnavailable(e.to_string()))?
+    } else {
+        device
+            .default_output_config()
+            .map_err(|e| MediaError::AudioUnavailable(e.to_string()))?
+    };
+    let ranges: Vec<SupportedStreamConfigRange> = {
+        let mut collected = Vec::new();
+        if input {
+            if let Ok(configs) = device.supported_input_configs() {
+                collected.extend(configs);
+            }
+        } else if let Ok(configs) = device.supported_output_configs() {
+            collected.extend(configs);
+        }
+        collected
+    };
+    for range in ranges {
+        let format = range.sample_format();
+        let covers_48k = range.min_sample_rate() <= OPUS_SAMPLE_RATE
+            && OPUS_SAMPLE_RATE <= range.max_sample_rate();
+        let convertible = matches!(
+            format,
+            SampleFormat::I16 | SampleFormat::F32 | SampleFormat::U16
+        );
+        if covers_48k && convertible {
+            if let Some(chosen) = range.try_with_sample_rate(OPUS_SAMPLE_RATE) {
+                return Ok((chosen.config(), chosen.sample_format()));
+            }
+        }
+    }
+    Ok((default.config(), default.sample_format()))
+}
+
+/// Open the default input stream, feeding i16 chunks into `tx`.
+/// Returns the stream plus its negotiated sample rate and channel
+/// count.
+fn open_input(
+    device: &cpal::Device,
+    tx: mpsc::Sender<Vec<i16>>,
+) -> std::result::Result<(Stream, u32, u16), MediaError> {
+    let (config, sample_format) = pick_config(device, true)?;
+    let sample_rate = config.sample_rate;
+    let channels = config.channels;
+    let stream = match sample_format {
+        SampleFormat::I16 => device.build_input_stream(
+            config,
+            move |data: &[i16], _| {
+                let _ = tx.send(data.to_vec());
+            },
+            |_err| {},
+            None,
+        ),
+        SampleFormat::F32 => device.build_input_stream(
+            config,
+            move |data: &[f32], _| {
+                let converted: Vec<i16> = data
+                    .iter()
+                    .map(|sample| sample.to_sample::<i16>())
+                    .collect();
+                let _ = tx.send(converted);
+            },
+            |_err| {},
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            config,
+            move |data: &[u16], _| {
+                let converted: Vec<i16> = data
+                    .iter()
+                    .map(|sample| i16::try_from(i32::from(*sample) - 32_768).unwrap_or(0))
+                    .collect();
+                let _ = tx.send(converted);
+            },
+            |_err| {},
+            None,
+        ),
+        other => {
+            return Err(MediaError::AudioUnavailable(format!(
+                "unsupported input sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| MediaError::AudioUnavailable(e.to_string()))?;
+    stream
+        .play()
+        .map_err(|e| MediaError::AudioUnavailable(e.to_string()))?;
+    Ok((stream, sample_rate, channels))
+}
+
+/// Open the default output stream, draining i16 samples from
+/// `queue` (silence when the queue is empty).
+fn open_output(
+    device: &cpal::Device,
+    queue: Arc<Mutex<VecDeque<i16>>>,
+) -> std::result::Result<Stream, MediaError> {
+    let (config, sample_format) = pick_config(device, false)?;
+    let next_sample = move || -> i16 {
+        queue
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pop_front())
+            .unwrap_or(0)
+    };
+    let stream = match sample_format {
+        SampleFormat::I16 => {
+            let next = next_sample;
+            device.build_output_stream(
+                config,
+                move |data: &mut [i16], _| {
+                    for sample in data.iter_mut() {
+                        *sample = next();
+                    }
+                },
+                |_err| {},
+                None,
+            )
+        }
+        SampleFormat::F32 => {
+            let next = next_sample;
+            device.build_output_stream(
+                config,
+                move |data: &mut [f32], _| {
+                    for sample in data.iter_mut() {
+                        *sample = next().to_sample::<f32>();
+                    }
+                },
+                |_err| {},
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let next = next_sample;
+            device.build_output_stream(
+                config,
+                move |data: &mut [u16], _| {
+                    for sample in data.iter_mut() {
+                        *sample = next().to_sample::<u16>();
+                    }
+                },
+                |_err| {},
+                None,
+            )
+        }
+        other => {
+            return Err(MediaError::AudioUnavailable(format!(
+                "unsupported output sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| MediaError::AudioUnavailable(e.to_string()))?;
+    stream
+        .play()
+        .map_err(|e| MediaError::AudioUnavailable(e.to_string()))?;
+    Ok(stream)
+}
+
+/// Microphone capture via `cpal`: the default input stream.
+///
+/// The input callback pushes raw chunks into a channel;
+/// `capture_frame` assembles them into 20 ms frames at the
+/// negotiated sample rate (48 kHz when the device supports it).
+pub struct AudioInput {
+    stream: Option<Stream>,
+    capture_rx: mpsc::Receiver<Vec<i16>>,
+    pending: VecDeque<i16>,
+    sample_rate: u32,
+    channels: u16,
+    name: Option<String>,
+}
+
+impl AudioInput {
+    /// Open the default input stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when no input
+    /// device exists or it cannot be opened, with the underlying
+    /// error text.
+    pub fn new() -> Result<Self> {
+        let host = cpal::default_host();
+        let Some(device) = host.default_input_device() else {
+            return Err(MediaError::AudioUnavailable(
+                "no default audio input device".to_string(),
+            ));
+        };
+        let name = device_name(&device);
+        let (capture_tx, capture_rx) = mpsc::channel();
+        let (stream, sample_rate, channels) = open_input(&device, capture_tx)?;
+        Ok(Self {
+            stream: Some(stream),
+            capture_rx,
+            pending: VecDeque::new(),
+            sample_rate,
+            channels,
+            name,
+        })
+    }
+
+    /// Whether an input stream is open.
+    #[must_use]
+    pub fn has_input(&self) -> bool {
+        self.stream.is_some()
+    }
+}
+
+impl MicSource for AudioInput {
+    fn capture_frame(&mut self) -> Result<Vec<i16>> {
+        if self.stream.is_none() {
+            return Err(MediaError::AudioUnavailable(
+                "no audio input device".to_string(),
+            ));
+        }
+        let want = self.frame_len();
+        while self.pending.len() < want {
+            match self.capture_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(chunk) => self.pending.extend(chunk),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(MediaError::AudioUnavailable(
+                        "timed out waiting for audio input".to_string(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(MediaError::AudioUnavailable(
+                        "audio input stream ended".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(self.pending.drain(..want).collect())
+    }
+
+    fn frame_len(&self) -> usize {
+        let per_channel = self.sample_rate / 1000 * AUDIO_FRAME_MILLIS;
+        usize::try_from(per_channel)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(usize::from(self.channels))
+    }
+
+    fn input_sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn input_channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn input_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+/// Speaker playback via `cpal`: the default output stream.
+///
+/// `play_pcm` queues decoded PCM for the output callback, which
+/// plays silence when the queue runs dry.
+pub struct AudioOutput {
+    stream: Option<Stream>,
+    playback: Arc<Mutex<VecDeque<i16>>>,
+    name: Option<String>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl AudioOutput {
+    /// Open the default output stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when no output
+    /// device exists or it cannot be opened, with the underlying
+    /// error text.
+    pub fn new() -> Result<Self> {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return Err(MediaError::AudioUnavailable(
+                "no default audio output device".to_string(),
+            ));
+        };
+        let name = device_name(&device);
+        let (config, _format) = pick_config(&device, false)?;
+        let playback = Arc::new(Mutex::new(VecDeque::new()));
+        let stream = open_output(&device, Arc::clone(&playback))?;
+        Ok(Self {
+            stream: Some(stream),
+            playback,
+            name,
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+        })
+    }
+
+    /// Whether an output stream is open.
+    #[must_use]
+    pub fn has_output(&self) -> bool {
+        self.stream.is_some()
+    }
+}
+
+impl SpeakerSink for AudioOutput {
+    fn play_pcm(&self, samples: &[i16]) -> Result<()> {
+        if self.stream.is_none() {
+            return Err(MediaError::AudioUnavailable(
+                "no audio output device".to_string(),
+            ));
+        }
+        let mut queue = self.playback.lock().map_err(|_| {
+            MediaError::AudioUnavailable("playback queue lock poisoned".to_string())
+        })?;
+        queue.extend(samples.iter().copied());
+        Ok(())
+    }
+
+    fn output_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn output_sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn output_channels(&self) -> u16 {
+        self.channels
+    }
+}
+
+/// A split audio device: owned microphone half and speaker half,
+/// either of which may be absent.
+pub type SplitAudioDevice = (Option<Box<dyn MicSource>>, Option<Box<dyn SpeakerSink>>);
+
+/// Real audio device: default input + output streams.
+///
+/// On desktop this is `cpal` (`AudioInput` / `AudioOutput`); on
+/// Android it is `AAudio` (`android_audio.rs`). A device may have
+/// only an input or only an output: the missing side stays `None`
+/// and its methods return `MediaError::AudioUnavailable`.
+/// Construction fails only when neither default device exists or
+/// a present device cannot be opened.
+pub struct AudioDevice {
+    mic: Option<Box<dyn MicSource>>,
+    speaker: Option<Box<dyn SpeakerSink>>,
+    input_sample_rate: u32,
+    input_channels: u16,
+    input_name: Option<String>,
+    output_name: Option<String>,
+}
+
+impl AudioDevice {
+    /// Open the default input and output streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when no audio
+    /// device exists or a present device cannot be opened, with
+    /// the underlying error text.
+    pub fn new() -> Result<Self> {
+        let mic = create_mic().ok();
+        let speaker = create_speaker().ok();
+        if mic.is_none() && speaker.is_none() {
+            return Err(MediaError::AudioUnavailable(
+                "no default audio input or output device".to_string(),
+            ));
+        }
+        let (input_sample_rate, input_channels, input_name) =
+            mic.as_ref().map_or((OPUS_SAMPLE_RATE, 1, None), |mic| {
+                (
+                    mic.input_sample_rate(),
+                    mic.input_channels(),
+                    mic.input_name().map(str::to_string),
+                )
+            });
+        let output_name = speaker
+            .as_ref()
+            .and_then(|speaker| speaker.output_name())
+            .map(str::to_string);
+        Ok(Self {
+            mic,
+            speaker,
+            input_sample_rate,
+            input_channels,
+            input_name,
+            output_name,
+        })
+    }
+
+    /// Split the device into its owned microphone and speaker
+    /// halves, for call pipelines that run capture and playback
+    /// on different threads.
+    #[must_use]
+    pub fn split(self) -> SplitAudioDevice {
+        (self.mic, self.speaker)
+    }
+
+    /// Whether an input stream is open.
+    #[must_use]
+    pub fn has_input(&self) -> bool {
+        self.mic.is_some()
+    }
+
+    /// Whether an output stream is open.
+    #[must_use]
+    pub fn has_output(&self) -> bool {
+        self.speaker.is_some()
+    }
+
+    /// Name of the default input device, if any.
+    #[must_use]
+    pub fn input_name(&self) -> Option<&str> {
+        self.input_name.as_deref()
+    }
+
+    /// Name of the default output device, if any.
+    #[must_use]
+    pub fn output_name(&self) -> Option<&str> {
+        self.output_name.as_deref()
+    }
+
+    /// Negotiated input sample rate in Hz.
+    #[must_use]
+    pub fn input_sample_rate(&self) -> u32 {
+        self.input_sample_rate
+    }
+
+    /// Negotiated input channel count.
+    #[must_use]
+    pub fn input_channels(&self) -> u16 {
+        self.input_channels
+    }
+
+    /// Samples in one `capture_frame` result: 20 ms of interleaved
+    /// i16 at the negotiated rate and channel count.
+    #[must_use]
+    pub fn frame_len(&self) -> usize {
+        let per_channel = self.input_sample_rate / 1000 * AUDIO_FRAME_MILLIS;
+        usize::try_from(per_channel)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(usize::from(self.input_channels))
+    }
+
+    /// Read one 20 ms frame of interleaved i16 PCM from the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when there is no
+    /// input stream, the stream ends, or no samples arrive within
+    /// 200 ms.
+    pub fn capture_frame(&mut self) -> Result<Vec<i16>> {
+        let Some(mic) = self.mic.as_mut() else {
+            return Err(MediaError::AudioUnavailable(
+                "no audio input device".to_string(),
+            ));
+        };
+        mic.capture_frame()
+    }
+
+    /// Queue interleaved i16 PCM for playback on the output
+    /// stream. Returns immediately; the stream callback drains
+    /// the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when there is no
+    /// output stream or the playback queue is unusable.
+    pub fn play_pcm(&self, samples: &[i16]) -> Result<()> {
+        let Some(speaker) = self.speaker.as_ref() else {
+            return Err(MediaError::AudioUnavailable(
+                "no audio output device".to_string(),
+            ));
+        };
+        speaker.play_pcm(samples)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opus_round_trip_silence() {
+        let mut audio = OpusAudio::new().unwrap();
+        // 20 ms of stereo silence at 48 kHz = 960 samples/channel.
+        let pcm = vec![0i16; 960 * 2];
+        let packet = audio.encode_pcm(&pcm).unwrap();
+        assert_ne!(packet, [] as [u8; 0]);
+        let decoded = audio.decode_frame(&packet).unwrap();
+        assert_ne!(decoded, [] as [i16; 0]);
+        // Silence should decode to (near-)silence.
+        assert!(decoded.iter().all(|&s| s.abs() < 1000));
+    }
+
+    #[test]
+    fn opus_round_trip_sine_wave() {
+        let mut audio = OpusAudio::new().unwrap();
+        // 20 ms of a real 440 Hz stereo sine at 48 kHz.
+        let pcm: Vec<i16> = (0i16..960)
+            .flat_map(|n| {
+                let phase = f32::from(n) * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
+                // Bounded to +/-12_000 by construction, so the
+                // float-to-int cast below cannot overflow.
+                #[allow(clippy::cast_possible_truncation)]
+                let sample = (phase.sin() * 12_000.0) as i16;
+                [sample, sample]
+            })
+            .collect();
+        assert_eq!(pcm.len(), 960 * 2);
+        let input_rms = rms(pcm.as_slice());
+        assert!(input_rms > 5000.0, "input RMS was {input_rms}");
+        let packet = audio.encode_pcm(&pcm).unwrap();
+        assert_ne!(packet.len(), 0);
+        let decoded = audio.decode_frame(&packet).unwrap();
+        assert_eq!(decoded.len(), 960 * 2);
+        let decoded_rms = rms(decoded.as_slice());
+        // The tone must survive the round trip at real amplitude,
+        // not collapse to silence or noise.
+        assert!(decoded_rms > 1000.0, "decoded RMS was {decoded_rms}");
+        assert!(decoded.iter().any(|&s| s.abs() > 5000));
+    }
+
+    /// Root-mean-square amplitude of i16 samples.
+    fn rms(samples: &[i16]) -> f64 {
+        let count = f64::from(u32::try_from(samples.len()).unwrap_or(u32::MAX));
+        (samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / count).sqrt()
+    }
+
+    #[test]
+    fn opus_encode_rejects_nonstandard_frame_size() {
+        // 957 samples per channel is not a valid Opus frame
+        // (only 120/240/480/960/1920/2880 are): this is the size
+        // a 22 050 Hz mic resamples 20 ms to, so the pipeline
+        // normalises frames to 20 ms before encoding (see
+        // `crate::pipeline::opus_frame_20ms`). A 960-sample
+        // frame encodes; a 957-sample one must fail loudly
+        // here, never silently in a call.
+        let mut audio = OpusAudio::new().unwrap();
+        assert!(audio.encode_pcm(&vec![0i16; 957 * 2]).is_err());
+        assert!(audio.encode_pcm(&vec![0i16; 960 * 2]).is_ok());
+    }
+
+    #[test]
+    fn list_audio_devices_never_fails() {
+        // May be empty on a headless machine; it must not panic.
+        let inputs = list_input_devices();
+        let outputs = list_output_devices();
+        assert!(inputs.iter().all(|name| !name.is_empty()));
+        assert!(outputs.iter().all(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn audio_device_open_or_reports_unavailable() {
+        match AudioDevice::new() {
+            Ok(device) => {
+                assert!(device.has_input() || device.has_output());
+                let expected = usize::try_from(device.input_sample_rate() / 50)
+                    .unwrap_or(0)
+                    .saturating_mul(usize::from(device.input_channels()));
+                assert_eq!(device.frame_len(), expected);
+            }
+            Err(err) => {
+                assert!(matches!(err, MediaError::AudioUnavailable(_)));
+                assert_ne!(err.to_string(), "");
+            }
+        }
+    }
+}

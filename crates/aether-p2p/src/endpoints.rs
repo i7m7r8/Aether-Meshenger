@@ -1,0 +1,256 @@
+//! Endpoint ranking / filtering / caps (NEW FILE: crates/yzchat-p2p/src/endpoints.rs)
+//!
+//! Kotlin v1.2.0 lessons encoded here:
+//! - frag-cap drop killer  -> every size-capped container (pkarr/BEP44
+//!   1000-byte DNS packet, invite text, known-peer cache) gets an
+//!   explicit cap + shrink-by-dropping-lowest-rank, never silent drop.
+//! - port churn            -> one canonical port (42420, same as Kotlin
+//!   LAN canonical port); stale ports are ranked last, not unioned forever.
+//! - foreign DHT IPs       -> a DHT record is signed (cannot be forged by
+//!   a third party), but it can carry the peer's *own* private/loopback/
+//!   link-local addresses, which on *our* LAN point at unrelated devices.
+//!   Filter by source context before dialing; QUIC/TLS endpoint-id check
+//!   prevents impersonation, not multi-second dead-endpoint timeouts.
+//! - serial dead endpoints -> cap dial set, best-first order, so iroh's
+//!   path selector starts from sane candidates.
+
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+
+use iroh::{EndpointAddr, TransportAddr};
+
+/// Canonical UDP port for the iroh endpoint (Kotlin parity: 42420).
+/// Binding a stable port kills the "7 ephemeral ports" class: DHT
+/// records, invites and known-peer entries stay valid across restarts,
+/// and a LAN peer can be re-dialed at `LAN_IP:42420` even when mDNS
+/// and DHT both miss. Fall back to ephemeral only if taken.
+pub const CANONICAL_PORT: u16 = 42420;
+
+/// Max IP addresses published in one pkarr record. BEP44 mutable-item
+/// value cap is 1000 bytes of DNS packet (iroh-dns MAX_DNS_PACKET_SIZE);
+/// with push user-data (<=245 B) + relay URL, ~8 addrs is the safe
+/// ceiling. Publish MUST shrink below this until the packet builds
+/// (see dht.rs patch) instead of failing silently.
+pub const MAX_PUBLISHED_ADDRS: usize = 8;
+
+/// Max IP addresses kept in a dial set / known-peer entry. Union-forever
+/// growth (discovery.rs merge_mdns_peer) is the port-churn amplifier.
+pub const MAX_DIAL_ADDRS: usize = 12;
+
+/// Where an address set came from; decides which scopes are dialable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddrSource {
+    /// mDNS / same-LAN discovery: private addrs are the point.
+    Lan,
+    /// Mainline DHT record: loopback/link-local are never us-reachable;
+    /// private addrs only help if we share that subnet (checked by caller
+    /// via `local_subnets`); global addrs are the WAN path.
+    Dht,
+    /// Invite / QR / persisted known-peer: user handed it to us; keep
+    /// private (same-LAN invite is common), drop loopback unless the
+    /// peer is literally this device (tests).
+    Invite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    GlobalV4 = 0,
+    GlobalV6 = 1,
+    CgnatV4 = 2,   // 100.64/10: reachable only via hole-punch/relay, still try
+    PrivateV4 = 3, // RFC1918
+    UlaV6 = 4,     // fc00::/7
+    LinkLocal = 5,
+    Loopback = 6,
+    Unusable = 7, // unspecified, multicast, broadcast, port 0
+}
+
+fn scope(addr: &SocketAddr) -> Scope {
+    if addr.port() == 0 {
+        return Scope::Unusable;
+    }
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                Scope::Unusable
+            } else if v4.is_loopback() {
+                Scope::Loopback
+            } else if v4.is_link_local() {
+                Scope::LinkLocal
+            } else if v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]) {
+                Scope::CgnatV4
+            } else if v4.is_private() {
+                Scope::PrivateV4
+            } else {
+                Scope::GlobalV4
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() {
+                Scope::Unusable
+            } else if v6.is_loopback() {
+                Scope::Loopback
+            } else if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                Scope::LinkLocal
+            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+                Scope::UlaV6
+            } else {
+                Scope::GlobalV6
+            }
+        }
+    }
+}
+
+/// Rank + filter + dedup + cap a socket list for `source`.
+/// `local_ipv4` = our own interface IPv4s (discovery::local_ipv4_addrs);
+/// a private DHT addr is kept only when it shares a /24 with one of
+/// ours (same-LAN-via-DHT), otherwise it is a foreign-LAN address that
+/// would dial a stranger's device and burn the dial timeout.
+/// Canonical-port addrs win ties (stable across restarts).
+#[must_use]
+pub fn rank_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    source: AddrSource,
+    local_ipv4: &[std::net::Ipv4Addr],
+    cap: usize,
+) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut kept: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|a| seen.insert(*a))
+        .filter(|a| match (source, scope(a)) {
+            (_, Scope::Unusable) => false,
+            (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal) => false,
+            (AddrSource::Dht, Scope::PrivateV4) => match a.ip() {
+                IpAddr::V4(v4) => local_ipv4
+                    .iter()
+                    .any(|l| l.octets()[..3] == v4.octets()[..3]),
+                IpAddr::V6(_) => false,
+            },
+            (AddrSource::Invite, Scope::Loopback) => false,
+            _ => true,
+        })
+        .collect();
+    kept.sort_by_key(|a| (scope(a), a.port() != CANONICAL_PORT, *a));
+    kept.truncate(cap);
+    kept
+}
+
+/// Ranked copy of an `EndpointAddr` (relay URLs preserved, first).
+#[must_use]
+pub fn rank_endpoint_addr(
+    addr: &EndpointAddr,
+    source: AddrSource,
+    local_ipv4: &[std::net::Ipv4Addr],
+) -> EndpointAddr {
+    let ranked = rank_addrs(addr.ip_addrs().copied(), source, local_ipv4, MAX_DIAL_ADDRS);
+    let mut out = EndpointAddr::new(addr.id);
+    for relay in addr.relay_urls() {
+        out = out.with_relay_url(relay.clone());
+    }
+    for socket in ranked {
+        out = out.with_ip_addr(socket);
+    }
+    out
+}
+
+/// Addresses to publish: ranked for a *remote* reader, so our loopback/
+/// link-local never go in, global first, LAN private kept (same-LAN
+/// peer resolving via DHT), capped for the 1000-byte BEP44 packet.
+#[must_use]
+pub fn publishable_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
+    // Source=Lan keeps private; scope filter still drops unusable.
+    // Loopback/link-local are dropped explicitly: publishing them is
+    // the foreign-IP bug from the sender side.
+    rank_addrs(
+        addr.ip_addrs().copied(),
+        AddrSource::Lan,
+        &[],
+        MAX_PUBLISHED_ADDRS,
+    )
+    .into_iter()
+    .filter(|a| !matches!(scope(a), Scope::Loopback | Scope::LinkLocal))
+    .collect()
+}
+
+/// Canonical advertised port: the mode (most common) non-zero IPv4 port,
+/// preferring CANONICAL_PORT. Replaces discovery::advertise_port's
+/// "first IPv4 wins", which picks a VPN/CGNAT interface's port when
+/// address order changes (port-churn class). Returns 0 only when the
+/// endpoint has no IPv4 addr yet — caller must then NOT register mDNS
+/// with port 0 (see discovery patch); it must retry after addr change.
+#[must_use]
+pub fn canonical_advertise_port(addr: &EndpointAddr) -> u16 {
+    let mut counts: Vec<(u16, usize)> = Vec::new();
+    for socket in addr.ip_addrs().filter(|s| s.is_ipv4() && s.port() != 0) {
+        match counts.iter_mut().find(|(p, _)| *p == socket.port()) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((socket.port(), 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(port, n)| (*port == CANONICAL_PORT, *n))
+        .map_or(0, |(port, _)| port)
+}
+
+/// TransportAddr list for EndpointData, from ranked sockets.
+#[must_use]
+pub fn transport_addrs(sockets: &[SocketAddr]) -> Vec<TransportAddr> {
+    sockets.iter().map(|s| TransportAddr::Ip(*s)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn dht_foreign_private_and_loopback_dropped_global_kept() {
+        // Kotlin diag: LAN 192.168.0.111:42420 + foreign DHT IPs.
+        let local = vec!["192.168.0.5".parse().unwrap()];
+        let ranked = rank_addrs(
+            [
+                sa("127.0.0.1:42420"),
+                sa("169.254.1.2:42420"),
+                sa("10.9.9.9:42420"),       // foreign LAN
+                sa("192.168.0.111:42420"),  // same /24: keep
+                sa("188.89.110.121:42420"), // global: keep, first
+                sa("188.89.110.121:42420"), // dup
+                sa("192.168.0.111:0"),      // port 0: drop
+            ],
+            AddrSource::Dht,
+            &local,
+            MAX_DIAL_ADDRS,
+        );
+        assert_eq!(
+            ranked,
+            vec![sa("188.89.110.121:42420"), sa("192.168.0.111:42420")]
+        );
+    }
+
+    #[test]
+    fn publish_cap_and_no_loopback() {
+        let id = iroh::SecretKey::generate().public();
+        let mut addr = EndpointAddr::new(id);
+        for i in 0..20u8 {
+            addr = addr.with_ip_addr(sa(&format!("203.0.113.{i}:42420")));
+        }
+        addr = addr.with_ip_addr(sa("127.0.0.1:42420"));
+        let published = publishable_addrs(&addr);
+        assert_eq!(published.len(), MAX_PUBLISHED_ADDRS);
+        assert!(published.iter().all(|a| !a.ip().is_loopback()));
+    }
+
+    #[test]
+    fn canonical_port_is_mode_not_first() {
+        let id = iroh::SecretKey::generate().public();
+        let addr = EndpointAddr::new(id)
+            .with_ip_addr(sa("10.0.0.2:55555")) // VPN iface listed first
+            .with_ip_addr(sa("192.168.0.5:42420"))
+            .with_ip_addr(sa("203.0.113.7:42420"));
+        assert_eq!(canonical_advertise_port(&addr), CANONICAL_PORT);
+    }
+}

@@ -1,0 +1,80 @@
+//! Peer-to-peer transport for aether, built on iroh (QUIC).
+//!
+//! Principles (v1):
+//! - **No message server.** There is no account, no message store and
+//!   no call server. Peers dial each other by endpoint id
+//!   (a public key) and exchange end-to-end encrypted streams.
+//! - **Direct first.** The default mode is `presets::Minimal`: no relay,
+//!   no DNS/Pkarr lookup, no n0 servers. Dialing works on a LAN
+//!   and anywhere a direct address is known (invite link / QR code
+//!   carrying an `EndpointAddr`).
+//! - **Relay is opt-in and user-run.** `Node::bind_with_n0` enables
+//!   iroh's public relay + lookup *only* for NAT traversal; the relay
+//!   forwards encrypted QUIC packets and cannot read messages. A
+//!   self-hosted relay can be used instead — see `Node::bind_with_relay`,
+//!   which builds a custom `RelayMap` from the user's relay URL.
+//! - **Discovery is local first.** `Discovery` is a trait: the v1
+//!   implementation is manual peer exchange + a local known-peer cache,
+//!   plus mDNS discovery on the LAN via `MdnsDiscovery`.
+//! - **Worldwide discovery is DHT, not a server.** `NodeMode::WithDht`
+//!   (see `dht`) publishes our direct addresses as a signed pkarr
+//!   record to the `BitTorrent` mainline DHT and resolves peers by
+//!   endpoint id from it — no relay, no n0 servers, no central
+//!   directory. The only well-known hosts are the four public DHT
+//!   bootstrap nodes (`dht::DHT_BOOTSTRAP_NODES`), ordinary DHT
+//!   peers used solely to join the network. DHT discovery is
+//!   opt-in; the default `Local` mode publishes nothing anywhere.
+//! - **Identity = public key.** `PeerId` is the iroh endpoint id hex.
+//!   Safety numbers come from `aether-crypto`.
+
+pub mod dht;
+pub mod discovery;
+pub mod endpoints;
+pub mod identity;
+pub mod node;
+pub mod protocol;
+pub mod search;
+
+pub use dht::{
+    endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus,
+    DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS,
+};
+pub use discovery::{
+    advertise_port, Discovery, KnownPeerCache, MdnsDiscovery, MdnsStatus, PeerInfo,
+    MDNS_SERVICE_TYPE,
+};
+pub use identity::{
+    fingerprint_of, safety_number_for, safety_number_for_invite, safety_number_from_fingerprints,
+    safety_number_from_public_identity, PeerId,
+};
+pub use iroh::{EndpointAddr, EndpointId};
+pub use node::{Node, NodeMode};
+pub use protocol::{AetherProtocol, HandshakeFrame, IncomingFrame, ALPN, HANDSHAKE_FRAME_MAGIC};
+pub use search::{
+    parse_endpoint_id, search_by_endpoint_id, search_by_endpoint_id_text,
+    search_by_endpoint_id_with_timeout, search_with_resolver, EndpointIdResolver,
+    EndpointSearchResult,
+};
+
+/// Errors returned by this crate.
+#[derive(Debug, thiserror::Error)]
+pub enum P2pError {
+    /// The peer address was malformed or missing.
+    #[error("invalid peer address: {0}")]
+    InvalidAddress(String),
+    /// The transport (iroh / QUIC) reported an error.
+    #[error("transport error: {0}")]
+    Transport(String),
+    /// A frame was too large or malformed.
+    #[error("frame error: {0}")]
+    Frame(String),
+    /// The requested operation is not supported in this configuration.
+    #[error("unsupported operation: {0}")]
+    UnsupportedOperation(String),
+}
+
+/// Result type for this crate.
+pub type Result<T> = std::result::Result<T, P2pError>;
+
+/// Maximum frame payload: 16 MiB (large media is chunked by the caller).
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

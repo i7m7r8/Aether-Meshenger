@@ -1,0 +1,602 @@
+//! The message-notification sender and the push manager.
+//!
+//! This is the sender the notifications toggle was waiting for:
+//! when a message arrives, [`should_notify`] decides whether the
+//! user should be told, and [`PushManager`] shows the local
+//! notification (while the app is running) and wakes the peer
+//! (when a send fails because the peer is offline).
+//!
+//! # Privacy rule, enforced here
+//!
+//! A notification never carries message content. The title is the
+//! sender's display name (or the group title), the body is the
+//! generic line "New message" — the text stays in the encrypted
+//! store until the user opens the chat. The same rule holds for
+//! the wake ping: it carries only the sender's public endpoint
+//! id, never content. A push distributor or FCM therefore learns
+//! at most that two endpoint ids talked, never what they said.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
+
+use crate::notifier::LocalNotifier;
+use crate::ringtone::{RingtoneController, RingtonePlayer};
+use crate::state::{load_push_state, save_push_state, PushState};
+use crate::unifiedpush::{UnifiedPushSender, WakePing};
+use crate::{PushEndpoint, PushError};
+
+/// Minimum time between two wake pings to the same peer. A ping
+/// is only a hint that the sender has queued mail; the recipient
+/// fetches on the first one, so re-pinging faster only spams the
+/// distributor (and the recipient's notification shade, once the
+/// app wakes and shows the message).
+pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// The four facts a notification decision needs, grouped so the
+/// decision functions take one argument instead of four bools.
+/// The Settings toggle, whether the chat is on screen, whether
+/// the conversation is muted, and whether the sender is blocked.
+///
+/// Four independent booleans is the right shape here: the
+/// decision is a matrix over exactly these facts (see the
+/// `notification_decision_matrix` test), so an enum per fact
+/// would only rename the bools. The pedantic
+/// `struct_excessive_bools` lint is allowed for this struct.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotificationContext {
+    /// The Settings notifications toggle.
+    pub notifications_enabled: bool,
+    /// The chat is on screen right now — the user is already
+    /// looking at the message, so no notification.
+    pub conversation_open: bool,
+    /// The conversation is muted.
+    pub muted: bool,
+    /// The sender is blocked (their frames are dropped before
+    /// this point anyway; this is belt-and-braces).
+    pub blocked: bool,
+}
+
+/// Whether to show a local notification for an incoming message.
+/// Pure, so the whole matrix is unit-tested here; the app only
+/// feeds it the facts (see [`NotificationContext`]).
+#[must_use]
+pub fn should_notify(context: NotificationContext) -> bool {
+    context.notifications_enabled
+        && !context.conversation_open
+        && !context.muted
+        && !context.blocked
+}
+
+/// What the notification decision was, for logging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationDecision {
+    /// Show the notification.
+    Show,
+    /// Suppress it, with the reason.
+    Suppress(&'static str),
+}
+
+/// Decide and explain: the same matrix as [`should_notify`], with
+/// the reason attached for the log line.
+#[must_use]
+pub fn decide_notification(context: NotificationContext) -> NotificationDecision {
+    if !context.notifications_enabled {
+        NotificationDecision::Suppress("notifications are off")
+    } else if context.conversation_open {
+        NotificationDecision::Suppress("conversation is open")
+    } else if context.muted {
+        NotificationDecision::Suppress("conversation is muted")
+    } else if context.blocked {
+        NotificationDecision::Suppress("sender is blocked")
+    } else {
+        NotificationDecision::Show
+    }
+}
+
+/// Outcome of a wake attempt, for the caller to log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// The ping was `POSTed` to the peer's distributor.
+    Pinged,
+    /// No ping: the peer has no known push endpoint.
+    NoEndpoint,
+    /// No ping: one was already sent recently (see
+    /// [`WAKE_PING_MIN_INTERVAL`]).
+    Throttled,
+    /// No ping: this peer's endpoint is FCM, and waking over FCM
+    /// needs the recipient project's service-account credential,
+    /// which the app does not hold (see `fcm::FCM_GAP`).
+    FcmNeedsCredentials,
+    /// The ping was attempted and the distributor rejected it
+    /// (or the request failed); the reason is in the log, and
+    /// the message stays queued for the next P2P retry.
+    Failed(String),
+}
+
+/// The push manager: our registration, peers' endpoints, the
+/// local notifier, the ringtone controller, and the throttled
+/// wake sender. Everything is internally synchronised; the app
+/// holds it behind an `Arc` and calls it from the node task, the
+/// UI thread, and the push-event forwarder alike.
+///
+/// The manager never touches the store or the node: the app feeds
+/// it peer endpoints (`set_peer_endpoint`) and our endpoint id
+/// (`wake_peer` takes the local id as an argument), and reads our
+/// registration out of it (`our_endpoint`) to publish in invites
+/// and the DHT record.
+pub struct PushManager {
+    data_dir: std::path::PathBuf,
+    state: Mutex<PushState>,
+    peers: Mutex<HashMap<String, PushEndpoint>>,
+    last_ping: Mutex<HashMap<String, Instant>>,
+    http: reqwest::Client,
+    notifier: Arc<dyn LocalNotifier>,
+    ringtone: RingtoneController,
+}
+
+impl PushManager {
+    /// Build a manager for `data_dir`, loading any saved push
+    /// state. The notifier / ringtone player are the platform
+    /// backends (Android JNI in `aether-app`, `notify-send` /
+    /// no-op elsewhere).
+    #[must_use]
+    pub fn new(
+        data_dir: &std::path::Path,
+        notifier: Arc<dyn LocalNotifier>,
+        ringtone_player: Arc<dyn RingtonePlayer>,
+    ) -> Self {
+        let state = load_push_state(data_dir).unwrap_or_default();
+        // The wake-ping client gets a hard 10 s timeout: a hung
+        // distributor must never stall the queue-flush loop (or
+        // the FCM sender) indefinitely. A request that times out
+        // surfaces as `WakeOutcome::Failed` and the message stays
+        // queued for the next flush.
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            state: Mutex::new(state),
+            peers: Mutex::new(HashMap::new()),
+            last_ping: Mutex::new(HashMap::new()),
+            http,
+            notifier,
+            ringtone: RingtoneController::new(ringtone_player),
+        }
+    }
+
+    /// The ringtone controller (incoming calls).
+    #[must_use]
+    pub fn ringtone(&self) -> &RingtoneController {
+        &self.ringtone
+    }
+
+    /// Our current push endpoint for publication, if registered.
+    #[must_use]
+    pub fn our_endpoint(&self) -> Option<PushEndpoint> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.our_endpoint())
+    }
+
+    /// Whether we hold a `UnifiedPush` registration.
+    #[must_use]
+    pub fn is_registered(&self) -> bool {
+        self.state.lock().is_ok_and(|guard| guard.is_registered())
+    }
+
+    /// Our `UnifiedPush` registration, for status text:
+    /// (distributor package, endpoint URL).
+    #[must_use]
+    pub fn unifiedpush_registration(&self) -> Option<(String, String)> {
+        self.state.lock().ok().and_then(|guard| {
+            match (&guard.unifiedpush_distributor, &guard.unifiedpush_endpoint) {
+                (Some(distributor), Some(endpoint)) => {
+                    Some((distributor.clone(), endpoint.clone()))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Human push status for the Settings page. Never contains a
+    /// token or a full capability URL.
+    #[must_use]
+    pub fn status_text(&self, notifications_enabled: bool) -> String {
+        if !notifications_enabled {
+            return "Push notifications are off — turn on notifications to register with a push distributor.".to_string();
+        }
+        if let Some((distributor, _)) = self.unifiedpush_registration() {
+            return format!(
+                "Push: registered with distributor {distributor} (UnifiedPush). Wake pings carry only your endpoint id, never message content."
+            );
+        }
+        "Push: not registered — no UnifiedPush distributor found on this device yet. Install one (e.g. ntfy) and reopen Settings to register.".to_string()
+    }
+
+    /// Record a successful `UnifiedPush` registration and persist
+    /// it. Returns the endpoint to publish, for the caller to
+    /// put in the invite / DHT record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint URL is not a valid
+    /// http(s) `UnifiedPush` URL, or when the push state cannot
+    /// be persisted.
+    pub fn set_unifiedpush_registration(
+        &self,
+        token: &str,
+        distributor: &str,
+        endpoint: &str,
+    ) -> Result<PushEndpoint, PushError> {
+        PushEndpoint::validate_unifiedpush_url(endpoint)?;
+        let endpoint = PushEndpoint::UnifiedPush {
+            url: endpoint.to_string(),
+        };
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.set_unifiedpush(token, distributor, endpoint_url(&endpoint));
+        let state = guard.clone();
+        drop(guard);
+        save_push_state(&self.data_dir, &state)?;
+        Ok(endpoint)
+    }
+
+    /// Record a `UnifiedPush` registration *attempt* (token +
+    /// distributor, no endpoint yet) and persist it, so the
+    /// receiver can verify the distributor's answer and the next
+    /// launch re-registers with the same token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the push state cannot be persisted.
+    pub fn note_registration_started(
+        &self,
+        token: &str,
+        distributor: &str,
+    ) -> Result<(), PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.set_unifiedpush_pending(token, distributor);
+        let state = guard.clone();
+        drop(guard);
+        save_push_state(&self.data_dir, &state)?;
+        Ok(())
+    }
+
+    /// Our current registration token, if a registration was
+    /// attempted or completed.
+    #[must_use]
+    pub fn registration_token(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.unifiedpush_token.clone())
+    }
+
+    /// The distributor we registered (or are registering) with.
+    #[must_use]
+    pub fn registration_distributor(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.unifiedpush_distributor.clone())
+    }
+
+    /// Clear the registration token and endpoint after a
+    /// `REGISTRATION_FAILED` (the token MUST change before the
+    /// next attempt) and persist the change. The distributor is
+    /// kept for the retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the push state cannot be persisted.
+    pub fn clear_registration_token(&self) -> Result<(), PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.clear_unifiedpush_token();
+        let state = guard.clone();
+        drop(guard);
+        save_push_state(&self.data_dir, &state)?;
+        Ok(())
+    }
+
+    /// Clear our `UnifiedPush` registration (unregistered, or the
+    /// distributor dropped us) and persist the change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the push state cannot be persisted.
+    pub fn clear_unifiedpush_registration(&self) -> Result<(), PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.clear_unifiedpush();
+        let state = guard.clone();
+        drop(guard);
+        save_push_state(&self.data_dir, &state)?;
+        Ok(())
+    }
+
+    /// Remember a peer's push endpoint (learned from their invite
+    /// or DHT record). The app persists it on the contact record;
+    /// this cache is the in-memory copy the wake sender reads.
+    pub fn set_peer_endpoint(&self, peer_id: &str, endpoint: PushEndpoint) {
+        if let Ok(mut guard) = self.peers.lock() {
+            guard.insert(peer_id.to_string(), endpoint);
+        }
+    }
+
+    /// Forget a peer's push endpoint (contact removed, or the
+    /// peer unregistered).
+    pub fn remove_peer_endpoint(&self, peer_id: &str) {
+        if let Ok(mut guard) = self.peers.lock() {
+            guard.remove(peer_id);
+        }
+        if let Ok(mut guard) = self.last_ping.lock() {
+            guard.remove(peer_id);
+        }
+    }
+
+    /// A peer's known push endpoint, if any.
+    #[must_use]
+    pub fn peer_endpoint(&self, peer_id: &str) -> Option<PushEndpoint> {
+        self.peers.lock().ok()?.get(peer_id).cloned()
+    }
+
+    /// Show a message notification through the platform notifier.
+    /// Fire-and-forget on a short-lived thread: the notifier may
+    /// spawn a process (`notify-send`) or attach a JNI thread,
+    /// and the caller (the node task) must never block on it.
+    /// `title` is the sender / group name, `body` the generic
+    /// "New message" line — never message content.
+    pub fn notify_message(&self, title: &str, body: &str, conversation_id: Uuid) {
+        let notifier = Arc::clone(&self.notifier);
+        let title = title.to_string();
+        let body = body.to_string();
+        let conversation_id = conversation_id.to_string();
+        std::thread::spawn(move || {
+            let _ = notifier.notify_message(&title, &body, &conversation_id);
+        });
+    }
+
+    /// Wake a peer whose messages are queued: POST the opaque
+    /// ping to their distributor endpoint. Throttled to one ping
+    /// per peer per [`WAKE_PING_MIN_INTERVAL`]; FCM endpoints are
+    /// never woken automatically (see [`WakeOutcome`]).
+    /// `local_endpoint_id_hex` is our own endpoint id, which the
+    /// ping carries so the recipient knows who to fetch from.
+    pub async fn wake_peer(&self, peer_id: &str, local_endpoint_id_hex: &str) -> WakeOutcome {
+        let Some(endpoint) = self.peer_endpoint(peer_id) else {
+            return WakeOutcome::NoEndpoint;
+        };
+        if let Ok(mut guard) = self.last_ping.lock() {
+            if let Some(last) = guard.get(peer_id) {
+                if last.elapsed() < WAKE_PING_MIN_INTERVAL {
+                    return WakeOutcome::Throttled;
+                }
+            }
+            guard.insert(peer_id.to_string(), Instant::now());
+        }
+        match &endpoint {
+            PushEndpoint::UnifiedPush { url } => {
+                let Some(ping) = WakePing::encode(local_endpoint_id_hex) else {
+                    return WakeOutcome::Failed(
+                        "our endpoint id is not 64 hex characters".to_string(),
+                    );
+                };
+                let sender = UnifiedPushSender::new(self.http.clone());
+                match sender.send_wake_ping(url, &ping).await {
+                    Ok(()) => WakeOutcome::Pinged,
+                    Err(e) => WakeOutcome::Failed(e.to_string()),
+                }
+            }
+            PushEndpoint::Fcm { .. } => WakeOutcome::FcmNeedsCredentials,
+        }
+    }
+
+    /// Handle a wake ping received from a distributor: validate
+    /// it and return the sender's endpoint id hex, so the app can
+    /// dial them over P2P and fetch the queued message. Returns
+    /// `None` for anything that is not a well-formed wake ping
+    /// (spam POSTs to the endpoint, a distributor's health check,
+    /// garbage) — those are ignored, never acted on.
+    #[must_use]
+    pub fn on_wake_ping(&self, bytes: &[u8]) -> Option<String> {
+        WakePing::decode(bytes)
+    }
+}
+
+fn endpoint_url(endpoint: &PushEndpoint) -> &str {
+    match endpoint {
+        PushEndpoint::UnifiedPush { url } => url,
+        PushEndpoint::Fcm { .. } => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifier::NoopNotifier;
+    use crate::ringtone::NoopRingtone;
+    use std::sync::Arc;
+
+    fn manager_in(dir: &tempfile::TempDir) -> PushManager {
+        PushManager::new(dir.path(), Arc::new(NoopNotifier), Arc::new(NoopRingtone))
+    }
+
+    #[test]
+    fn notification_decision_matrix() {
+        // (enabled, open, muted, blocked) -> show?
+        let show = NotificationContext {
+            notifications_enabled: true,
+            ..NotificationContext::default()
+        };
+        assert!(should_notify(show));
+        assert!(!should_notify(NotificationContext::default()));
+        assert!(!should_notify(NotificationContext {
+            notifications_enabled: true,
+            conversation_open: true,
+            ..NotificationContext::default()
+        }));
+        assert!(!should_notify(NotificationContext {
+            notifications_enabled: true,
+            muted: true,
+            ..NotificationContext::default()
+        }));
+        assert!(!should_notify(NotificationContext {
+            notifications_enabled: true,
+            blocked: true,
+            ..NotificationContext::default()
+        }));
+        assert_eq!(
+            decide_notification(NotificationContext::default()),
+            NotificationDecision::Suppress("notifications are off")
+        );
+        assert_eq!(
+            decide_notification(NotificationContext {
+                notifications_enabled: true,
+                conversation_open: true,
+                ..NotificationContext::default()
+            }),
+            NotificationDecision::Suppress("conversation is open")
+        );
+        assert_eq!(decide_notification(show), NotificationDecision::Show);
+    }
+
+    #[test]
+    fn manager_registration_round_trip_through_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        assert!(!manager.is_registered());
+        assert_eq!(manager.our_endpoint(), None);
+        let endpoint = manager
+            .set_unifiedpush_registration(
+                "550e8400-e29b-41d4-a716-446655440000",
+                "io.heckel.ntfy",
+                "https://ntfy.example.com/aether-abc123",
+            )
+            .unwrap();
+        assert_eq!(
+            endpoint,
+            PushEndpoint::UnifiedPush {
+                url: "https://ntfy.example.com/aether-abc123".to_string(),
+            }
+        );
+        assert!(manager.is_registered());
+        // A fresh manager on the same directory reads it back.
+        let manager2 = manager_in(&dir);
+        assert!(manager2.is_registered());
+        assert_eq!(manager2.our_endpoint(), Some(endpoint));
+        manager2.clear_unifiedpush_registration().unwrap();
+        assert!(!manager2.is_registered());
+        assert_eq!(manager2.our_endpoint(), None);
+    }
+
+    #[test]
+    fn status_text_never_leaks_the_endpoint_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        assert!(manager.status_text(false).contains("off"));
+        assert!(manager.status_text(true).contains("not registered"));
+        manager
+            .set_unifiedpush_registration(
+                "550e8400-e29b-41d4-a716-446655440000",
+                "io.heckel.ntfy",
+                "https://ntfy.example.com/aether-secret-abc123",
+            )
+            .unwrap();
+        let text = manager.status_text(true);
+        assert!(text.contains("io.heckel.ntfy"));
+        assert!(!text.contains("aether-secret-abc123"));
+    }
+
+    #[tokio::test]
+    async fn wake_peer_throttles_and_reports_no_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            manager.wake_peer("peer-without-endpoint", local).await,
+            WakeOutcome::NoEndpoint
+        );
+        manager.set_peer_endpoint(
+            "peer-fcm",
+            PushEndpoint::Fcm {
+                project_id: "proj".to_string(),
+                token: "tok".to_string(),
+            },
+        );
+        assert_eq!(
+            manager.wake_peer("peer-fcm", local).await,
+            WakeOutcome::FcmNeedsCredentials
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_peer_pings_the_distributor_once_per_interval() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(0u32));
+        let hits_server = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let Ok(_) = socket.read(&mut buf).await else {
+                    continue;
+                };
+                *hits_server.lock().unwrap() += 1;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        manager.set_peer_endpoint(
+            "peer-up",
+            PushEndpoint::UnifiedPush {
+                url: format!("http://{addr}/push/xyz"),
+            },
+        );
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            manager.wake_peer("peer-up", local).await,
+            WakeOutcome::Pinged
+        );
+        // Second attempt inside the interval is throttled, not sent.
+        assert_eq!(
+            manager.wake_peer("peer-up", local).await,
+            WakeOutcome::Throttled
+        );
+        assert_eq!(*hits.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn wake_ping_handling_accepts_only_well_formed_pings() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ping = WakePing::encode(local).unwrap();
+        assert_eq!(manager.on_wake_ping(&ping).as_deref(), Some(local));
+        assert_eq!(manager.on_wake_ping(b"spam").as_deref(), None);
+        assert_eq!(manager.on_wake_ping(b"").as_deref(), None);
+    }
+}

@@ -1,0 +1,2152 @@
+//! WebRTC calling via the `webrtc` crate (0.21).
+//!
+//! Signalling (offer / answer / ICE exchange) is carried over the
+//! P2P messaging layer — there is no call server. ICE uses the
+//! servers in [`IceConfig`]: by default there are none at all —
+//! calls gather host candidates (direct and LAN addresses, plus
+//! addresses learned from the peer via invite / DHT exchange) and
+//! contact no third-party server. STUN is strictly opt-in: when
+//! the user turns it on, ICE also asks the public Google STUN
+//! server `stun:stun.l.google.com:19302`, which only ever learns
+//! the peers' public addresses for NAT discovery — no media is
+//! relayed through it and no account or registration is involved.
+//! A TURN server is used only when the user configures one
+//! (URL + username + credential in the encrypted settings); with
+//! `relay_only` the connection is forced through that TURN relay.
+//! With no TURN configured, calls are direct only (plus opt-in
+//! STUN when the user enables it).
+//!
+//! `CallEventHandler` forwards every gathered ICE candidate over
+//! the signalling channel as `CallSignaling::IceCandidate`, and
+//! forwards remote-track RTP payloads to a `RemoteTrackSink`. It
+//! also sets the shared connected flag when the peer connection
+//! (or its ICE transport) reaches Connected, so the app can move
+//! the call to `Connected` without polling SDP state.
+//! Media tracks are `TrackLocalStaticRTP` over Opus (audio) and
+//! VP8 (video), built from `MediaStreamTrack` as the 0.21 API
+//! requires.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, Mutex};
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::MediaStreamTrack;
+use webrtc::peer_connection::{
+    crypto, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceServer,
+    RTCIceTransportPolicy, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    RTCSessionDescription, SettingEngineBuilder,
+};
+use webrtc::runtime::TokioRuntime;
+
+use crate::{MediaError, Result};
+
+/// The public STUN server used ONLY when the user explicitly opts
+/// into STUN in Settings (off by default). It learns the peers'
+/// public addresses while gathering candidates; no media is
+/// relayed through it, and it needs no account. The app never
+/// contacts it — or any other third-party server — for calls
+/// unless the user turns STUN on or configures a TURN server.
+pub const OPT_IN_STUN_URL: &str = "stun:stun.l.google.com:19302";
+
+/// A user-configured TURN server (relay). All three fields come
+/// from the encrypted settings store; an empty URL means "no
+/// TURN configured" and is never sent anywhere.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnConfig {
+    /// TURN server URL, e.g. `turn:turn.example.com:3478`.
+    pub url: String,
+    /// TURN username.
+    pub username: String,
+    /// TURN credential (password).
+    pub credential: String,
+}
+
+impl TurnConfig {
+    /// Whether a TURN server is actually configured.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        !self.url.trim().is_empty()
+    }
+}
+
+/// ICE server configuration for one peer connection.
+///
+/// Zero server contact by default: `stun_urls` is empty (no
+/// STUN, no TURN) — calls gather host candidates only (direct +
+/// LAN addresses, plus addresses learned from the peer). STUN is
+/// opt-in only — see [`IceConfig::with_opt_in_stun`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IceConfig {
+    /// STUN server URLs used for NAT discovery. Empty means
+    /// "direct (host candidates) only".
+    pub stun_urls: Vec<String>,
+    /// Optional user-configured TURN relay.
+    pub turn: TurnConfig,
+    /// When `true` (and a TURN server is configured), only relay
+    /// candidates are used: the peers' local addresses never
+    /// appear in candidates. Ignored without a TURN server.
+    pub relay_only: bool,
+}
+
+impl IceConfig {
+    /// ICE configuration with no servers at all: direct
+    /// host-candidate connections only, no third-party contact.
+    /// This is the default; kept as an explicit name so call
+    /// sites can say they mean "direct only" on purpose.
+    #[must_use]
+    pub fn direct_only() -> Self {
+        Self::default()
+    }
+
+    /// ICE configuration with the opt-in public STUN server
+    /// ([`OPT_IN_STUN_URL`]) for NAT discovery, and nothing else.
+    /// Use only when the user explicitly turned STUN on in
+    /// Settings; never as a default.
+    #[must_use]
+    pub fn with_opt_in_stun() -> Self {
+        Self {
+            stun_urls: vec![OPT_IN_STUN_URL.to_string()],
+            turn: TurnConfig::default(),
+            relay_only: false,
+        }
+    }
+
+    /// The `RTCIceServer` list for this configuration: the STUN
+    /// servers first, then the TURN server when configured.
+    #[must_use]
+    pub fn ice_servers(&self) -> Vec<RTCIceServer> {
+        let mut servers: Vec<RTCIceServer> = self
+            .stun_urls
+            .iter()
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| RTCIceServer {
+                urls: vec![url.clone()],
+                ..Default::default()
+            })
+            .collect();
+        if self.turn.is_configured() {
+            servers.push(RTCIceServer {
+                urls: vec![self.turn.url.clone()],
+                username: self.turn.username.clone(),
+                credential: self.turn.credential.clone(),
+            });
+        }
+        servers
+    }
+
+    /// Whether relay-only mode applies: requested and a TURN
+    /// server is configured.
+    #[must_use]
+    pub fn use_relay_only(&self) -> bool {
+        self.relay_only && self.turn.is_configured()
+    }
+}
+
+/// An SDP offer / answer, as carried over P2P messaging.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SdpOffer {
+    /// "offer" or "answer".
+    pub sdp_type: String,
+    /// SDP text.
+    pub sdp: String,
+}
+
+impl SdpOffer {
+    /// Whether this offer / answer carries a video media section.
+    /// The callee uses it to answer an audio-only offer with
+    /// audio only: an offer's SDP is the only place the media
+    /// kind travels (the signalling enum carries no kind), so a
+    /// callee that always answers with video would add a video
+    /// section the caller never offered.
+    #[must_use]
+    pub fn has_video(&self) -> bool {
+        self.sdp.contains("m=video")
+    }
+}
+
+/// Signalling messages exchanged over P2P to set up a call.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CallSignaling {
+    /// Initiator -> responder: SDP offer.
+    Offer(SdpOffer),
+    /// Responder -> initiator: SDP answer.
+    Answer(SdpOffer),
+    /// Either side: ICE candidate (JSON string in v1).
+    IceCandidate(String),
+    /// Either side: hang up.
+    Hangup,
+    /// Either side: I started (`true`) or stopped (`false`)
+    /// sharing my screen on this video call. The video itself
+    /// travels on the VP8 track either way — this only tells
+    /// the peer which source is live, so their call screen can
+    /// say "Peer is sharing their screen" instead of showing a
+    /// screen as if it were a camera.
+    ScreenShare(bool),
+}
+
+/// One remote-track payload: (track kind, RTP payload bytes).
+pub type RemoteTrackPayload = (String, Vec<u8>);
+/// Sender half of a remote-track channel.
+pub type RemoteTrackSender = mpsc::Sender<RemoteTrackPayload>;
+/// Receiver half of a remote-track channel.
+pub type RemoteTrackReceiver = mpsc::Receiver<RemoteTrackPayload>;
+
+/// Sink for remote-track media: a channel of (track kind,
+/// RTP payload bytes), where kind is `"audio"` or `"video"`.
+///
+/// Created with `RemoteTrackSink::new()`; the sink itself is
+/// cheap to clone (the channel sender is shared, the receiver
+/// lives behind one shared lock, so there is a single consumer).
+#[derive(Clone)]
+pub struct RemoteTrackSink {
+    sender: RemoteTrackSender,
+    receiver: Arc<Mutex<Option<RemoteTrackReceiver>>>,
+}
+
+impl std::fmt::Debug for RemoteTrackSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteTrackSink").finish_non_exhaustive()
+    }
+}
+
+impl Default for RemoteTrackSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteTrackSink {
+    /// Create a sink with a 128-message channel.
+    #[must_use]
+    pub fn new() -> Self {
+        let (sender, receiver) = mpsc::channel(128);
+        Self {
+            sender,
+            receiver: Arc::new(Mutex::new(Some(receiver))),
+        }
+    }
+
+    /// A sender for the same channel (for producers that only
+    /// hold the sender half).
+    #[must_use]
+    pub fn sender(&self) -> RemoteTrackSender {
+        self.sender.clone()
+    }
+
+    /// Send one remote-track payload. Silently drops the payload
+    /// when no receiver is listening any more.
+    pub async fn send(&self, kind: &str, payload: Vec<u8>) {
+        let _ = self.sender.send((kind.to_string(), payload)).await;
+    }
+
+    /// Receive the next remote-track payload, or `None` when the
+    /// channel is closed. Single consumer: concurrent callers
+    /// share one receiver.
+    pub async fn recv(&self) -> Option<RemoteTrackPayload> {
+        let mut guard = self.receiver.lock().await;
+        let receiver = guard.as_mut()?;
+        receiver.recv().await
+    }
+}
+
+/// Event handler for a peer connection.
+///
+/// Every gathered ICE candidate is serialised to JSON and sent
+/// over the signalling channel as `CallSignaling::IceCandidate`.
+/// When a track sink is attached, every RTP packet on a remote
+/// track is forwarded to it as (kind, payload). When a connected
+/// flag is attached, it is set the moment the peer connection (or
+/// its ICE transport) reaches Connected, so the app can move the
+/// call to `Connected`.
+#[derive(Clone, Debug, Default)]
+pub struct CallEventHandler {
+    signalling: Option<mpsc::Sender<CallSignaling>>,
+    track_sink: Option<RemoteTrackSink>,
+    connected: Option<Arc<AtomicBool>>,
+    /// Tokio runtime the remote-track pump is spawned on. The
+    /// peer-connection driver invokes `on_track` from its own
+    /// task, which runs on the runtime the connection was built
+    /// with — but an ambient `tokio::spawn` there only works
+    /// while that task happens to run inside a tokio context.
+    /// A driver on another executor (the mock runtime in tests,
+    /// or any future driver change) has no tokio context, and
+    /// `tokio::spawn` panics on its thread — killing the driver
+    /// task and stalling the call at Connecting with no error
+    /// anywhere. Capturing the handle at build time (when the
+    /// builder runs on the app's runtime) and spawning on it
+    /// explicitly removes that assumption. `None` keeps the old
+    /// ambient-spawn behaviour for handlers built outside a
+    /// runtime.
+    spawn_handle: Option<tokio::runtime::Handle>,
+}
+
+impl CallEventHandler {
+    /// Handler that forwards ICE candidates to `signalling`.
+    /// Pass `None` when no signalling channel is attached yet.
+    #[must_use]
+    pub fn new(signalling: Option<mpsc::Sender<CallSignaling>>) -> Self {
+        Self {
+            signalling,
+            track_sink: None,
+            connected: None,
+            spawn_handle: None,
+        }
+    }
+
+    /// Handler that forwards ICE candidates to `signalling` and
+    /// remote-track frames to `track_sink`.
+    #[must_use]
+    pub fn with_track_sink(
+        signalling: Option<mpsc::Sender<CallSignaling>>,
+        track_sink: RemoteTrackSink,
+    ) -> Self {
+        Self {
+            signalling,
+            track_sink: Some(track_sink),
+            connected: None,
+            spawn_handle: None,
+        }
+    }
+
+    /// Handler that also sets `connected` when the connection
+    /// reaches Connected (peer-connection or ICE state).
+    #[must_use]
+    pub fn with_connected_flag(
+        signalling: Option<mpsc::Sender<CallSignaling>>,
+        track_sink: Option<RemoteTrackSink>,
+        connected: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            signalling,
+            track_sink,
+            connected: Some(connected),
+            spawn_handle: None,
+        }
+    }
+
+    /// Attach the tokio runtime the remote-track pump is
+    /// spawned on (see the `spawn_handle` field): callers that
+    /// build the handler on a runtime pass its handle here, so
+    /// `on_track` never depends on an ambient tokio context.
+    #[must_use]
+    pub fn with_spawn_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.spawn_handle = Some(handle);
+        self
+    }
+
+    /// Mark the attached connected flag, if any.
+    fn mark_connected(&self) {
+        if let Some(connected) = self.connected.as_ref() {
+            connected.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for CallEventHandler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        let Some(signalling) = self.signalling.as_ref() else {
+            return;
+        };
+        let Ok(init) = event.candidate.to_json() else {
+            return;
+        };
+        let Ok(json) = serde_json::to_string(&init) else {
+            return;
+        };
+        let _ = signalling.send(CallSignaling::IceCandidate(json)).await;
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        if matches!(
+            state,
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+        ) {
+            self.mark_connected();
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            self.mark_connected();
+        }
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let Some(sink) = self.track_sink.clone() else {
+            return;
+        };
+        // Spawn the pump on the captured runtime handle when
+        // there is one; only fall back to the ambient `tokio::
+        // spawn` for handlers built outside a runtime (which
+        // panics when the driver thread has no tokio context —
+        // see the `spawn_handle` field).
+        let pump = async move {
+            let kind = if matches!(track.kind().await, RtpCodecKind::Audio) {
+                "audio"
+            } else {
+                "video"
+            };
+            while let Some(event) = track.poll().await {
+                if let TrackRemoteEvent::OnRtpPacket(packet) = event {
+                    sink.send(kind, packet.payload.to_vec()).await;
+                }
+            }
+        };
+        match &self.spawn_handle {
+            Some(handle) => {
+                handle.spawn(pump);
+            }
+            None => {
+                tokio::spawn(pump);
+            }
+        }
+    }
+}
+
+/// SSRCs handed out to locally created tracks, unique per
+/// process so two tracks on one connection never collide.
+static NEXT_SSRC: AtomicU32 = AtomicU32::new(0x10_00_00_00);
+
+/// Build a local static-RTP track for one codec.
+fn local_track(
+    kind: RtpCodecKind,
+    mime_type: &str,
+    clock_rate: u32,
+    channels: u16,
+    label: &str,
+) -> TrackLocalStaticRTP {
+    let codec = RTCRtpCodec {
+        mime_type: mime_type.to_string(),
+        clock_rate,
+        channels,
+        sdp_fmtp_line: String::new(),
+        rtcp_feedback: Vec::new(),
+    };
+    let ssrc = NEXT_SSRC.fetch_add(1, Ordering::Relaxed);
+    let track = MediaStreamTrack::new(
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        label.to_string(),
+        kind,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(ssrc),
+                ..Default::default()
+            },
+            codec,
+            ..Default::default()
+        }],
+    );
+    TrackLocalStaticRTP::new(track)
+}
+
+/// Create a WebRTC peer connection with the default ICE
+/// configuration (direct host candidates only — no STUN, no
+/// TURN, no third-party server contacted). `signalling`
+/// receives every gathered ICE candidate as
+/// `CallSignaling::IceCandidate`; pass `None` to gather without
+/// forwarding. Returns an `Arc<dyn PeerConnection>` so the initiator
+/// can share it across tasks.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+// The future is large because it holds the peer-connection builder
+// state; it is awaited exactly once by the initiator.
+#[allow(clippy::large_futures)]
+pub async fn create_peer_connection(
+    signalling: Option<mpsc::Sender<CallSignaling>>,
+) -> Result<Arc<dyn PeerConnection>> {
+    create_peer_connection_with_sink(signalling, None).await
+}
+
+/// Like `create_peer_connection`, but also forwards remote-track
+/// RTP payloads to `track_sink`.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+#[allow(clippy::large_futures)]
+pub async fn create_peer_connection_with_sink(
+    signalling: Option<mpsc::Sender<CallSignaling>>,
+    track_sink: Option<RemoteTrackSink>,
+) -> Result<Arc<dyn PeerConnection>> {
+    create_peer_connection_configured(signalling, track_sink, None, &IceConfig::default()).await
+}
+
+/// Create a peer connection with explicit ICE servers and an
+/// optional connected flag (set when the connection reaches
+/// Connected). `ice` carries the STUN servers and the optional
+/// user-configured TURN relay; `relay_only` on the config forces
+/// relay candidates when a TURN server is configured.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+#[allow(clippy::large_futures)]
+pub async fn create_peer_connection_configured(
+    signalling: Option<mpsc::Sender<CallSignaling>>,
+    track_sink: Option<RemoteTrackSink>,
+    connected: Option<Arc<AtomicBool>>,
+    ice: &IceConfig,
+) -> Result<Arc<dyn PeerConnection>> {
+    let mut media_engine = MediaEngine::default();
+    media_engine
+        .register_default_codecs()
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let mut config_builder = RTCConfigurationBuilder::default().with_ice_servers(ice.ice_servers());
+    if ice.use_relay_only() {
+        config_builder = config_builder.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
+    }
+    let config = config_builder.build();
+    let setting_engine = SettingEngineBuilder::default()
+        .with_crypto_provider(Arc::new(crypto::providers::RingProvider::new()))
+        .build();
+    let mut handler = match connected {
+        Some(flag) => CallEventHandler::with_connected_flag(signalling, track_sink, flag),
+        None => match track_sink {
+            Some(sink) => CallEventHandler::with_track_sink(signalling, sink),
+            None => CallEventHandler::new(signalling),
+        },
+    };
+    // The builder runs on the caller's runtime: capture its
+    // handle so `on_track` spawns the remote-track pump there
+    // instead of assuming an ambient tokio context on the
+    // driver thread (see `CallEventHandler::spawn_handle`).
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handler = handler.with_spawn_handle(handle);
+    }
+    let pc = PeerConnectionBuilder::new()
+        .with_configuration(config)
+        .with_media_engine(media_engine)
+        .with_setting_engine(setting_engine)
+        .with_runtime(Arc::new(TokioRuntime))
+        .with_handler(Arc::new(handler))
+        // Two UDP sockets: the wildcard socket gathers the
+        // device's LAN address (the candidate a remote peer on
+        // the same Wi-Fi dials), and the loopback socket gathers
+        // a 127.0.0.1 candidate. The wildcard socket alone only
+        // ever yields the default-route address, so two aether
+        // instances on the same device (or a test pair in one
+        // process) had no loopback pair to check — ICE sat in
+        // Checking forever with a candidate pair that could never
+        // answer, and every call failed at the 45 s ring timeout.
+        // A loopback candidate is useless to a remote peer, but
+        // harmless: only a pair whose checks get answered is ever
+        // nominated, so the LAN candidate still wins on real
+        // devices.
+        .with_udp_addrs(vec!["0.0.0.0:0", "127.0.0.1:0"])
+        .build()
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    Ok(Arc::new(pc))
+}
+
+/// Add an Opus audio track to a peer connection and return it so
+/// the initiator can write RTP packets to it.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+pub async fn add_audio_track(pc: &Arc<dyn PeerConnection>) -> Result<Arc<TrackLocalStaticRTP>> {
+    let track = Arc::new(local_track(
+        RtpCodecKind::Audio,
+        "audio/opus",
+        48_000,
+        2,
+        "audio",
+    ));
+    pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    Ok(track)
+}
+
+/// Add a VP8 video track to a peer connection and return it so
+/// the initiator can write RTP packets to it.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+pub async fn add_video_track(pc: &Arc<dyn PeerConnection>) -> Result<Arc<TrackLocalStaticRTP>> {
+    let track = Arc::new(local_track(
+        RtpCodecKind::Video,
+        "video/VP8",
+        90_000,
+        0,
+        "video",
+    ));
+    pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    Ok(track)
+}
+
+/// Create an SDP offer on a peer connection and set it as the local
+/// description. Returns the offer as text.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+pub async fn create_offer(pc: &Arc<dyn PeerConnection>) -> Result<SdpOffer> {
+    let offer = pc
+        .create_offer(None)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let sdp_type = offer.sdp_type.to_string();
+    let sdp = offer.sdp.clone();
+    pc.set_local_description(offer)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    Ok(SdpOffer { sdp_type, sdp })
+}
+
+/// Set a remote SDP offer on a peer connection.
+///
+/// # Errors
+///
+/// Returns an error if the offer does not parse or cannot be
+/// applied.
+pub async fn set_remote_offer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Result<()> {
+    let desc = RTCSessionDescription::offer(offer.sdp.clone())
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    pc.set_remote_description(desc)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))
+}
+
+/// Create an SDP answer to `offer`: set it as the remote
+/// description, create the answer, and set it as the local
+/// description. Returns the answer as text.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+pub async fn create_answer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Result<SdpOffer> {
+    set_remote_offer(pc, offer).await?;
+    let answer = pc
+        .create_answer(None)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let sdp_type = answer.sdp_type.to_string();
+    let sdp = answer.sdp.clone();
+    pc.set_local_description(answer)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    Ok(SdpOffer { sdp_type, sdp })
+}
+
+/// Apply a remote SDP answer to a peer connection.
+///
+/// # Errors
+///
+/// Returns an error if the answer does not parse or cannot be
+/// applied.
+pub async fn handle_answer(pc: &Arc<dyn PeerConnection>, answer: &SdpOffer) -> Result<()> {
+    let desc = RTCSessionDescription::answer(answer.sdp.clone())
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    pc.set_remote_description(desc)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))
+}
+
+/// Apply one remote ICE candidate, given as the JSON string
+/// carried by `CallSignaling::IceCandidate`.
+///
+/// # Errors
+///
+/// Returns an error if the JSON does not parse or the candidate
+/// cannot be added.
+pub async fn handle_ice_candidate(
+    pc: &Arc<dyn PeerConnection>,
+    candidate_json: &str,
+) -> Result<()> {
+    let init: RTCIceCandidateInit =
+        serde_json::from_str(candidate_json).map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    pc.add_ice_candidate(init)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::call::{CallSession, MediaKind};
+    use tokio::time::{timeout, Duration, Instant};
+    use webrtc::media_stream::Track;
+
+    /// Two peer connections wired to signalling channels.
+    /// Returns (initiator, responder, initiator signalling, responder signalling).
+    #[allow(clippy::large_futures)]
+    async fn make_pair() -> (
+        Arc<dyn PeerConnection>,
+        Arc<dyn PeerConnection>,
+        mpsc::Receiver<CallSignaling>,
+        mpsc::Receiver<CallSignaling>,
+    ) {
+        let (initiator_tx, initiator_rx) = mpsc::channel(64);
+        let (responder_tx, responder_rx) = mpsc::channel(64);
+        let initiator = create_peer_connection(Some(initiator_tx)).await.unwrap();
+        let responder = create_peer_connection(Some(responder_tx)).await.unwrap();
+        (initiator, responder, initiator_rx, responder_rx)
+    }
+
+    /// Forward ICE candidates arriving on `rx` to `peer` until
+    /// 300 ms pass with no candidate. Returns how many were
+    /// forwarded.
+    async fn forward_candidates(
+        rx: &mut mpsc::Receiver<CallSignaling>,
+        peer: &Arc<dyn PeerConnection>,
+    ) -> Result<usize> {
+        let mut forwarded = 0;
+        loop {
+            match timeout(Duration::from_millis(300), rx.recv()).await {
+                Ok(Some(CallSignaling::IceCandidate(json))) => {
+                    handle_ice_candidate(peer, &json).await?;
+                    forwarded += 1;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        Ok(forwarded)
+    }
+
+    /// A live pair: two peer connections with track sinks and
+    /// shared connected flags, plus their signalling receivers.
+    /// The `direct_only` ICE config keeps gathering to host
+    /// candidates (loopback), so no STUN server is contacted.
+    #[allow(clippy::large_futures)]
+    async fn make_live_pair() -> (
+        Arc<dyn PeerConnection>,
+        Arc<dyn PeerConnection>,
+        RemoteTrackSink,
+        RemoteTrackSink,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        mpsc::Receiver<CallSignaling>,
+        mpsc::Receiver<CallSignaling>,
+    ) {
+        let (initiator_tx, initiator_rx) = mpsc::channel(64);
+        let (responder_tx, responder_rx) = mpsc::channel(64);
+        let initiator_sink = RemoteTrackSink::new();
+        let responder_sink = RemoteTrackSink::new();
+        let initiator_connected = Arc::new(AtomicBool::new(false));
+        let responder_connected = Arc::new(AtomicBool::new(false));
+        let ice = IceConfig::direct_only();
+        let initiator = create_peer_connection_configured(
+            Some(initiator_tx),
+            Some(initiator_sink.clone()),
+            Some(Arc::clone(&initiator_connected)),
+            &ice,
+        )
+        .await
+        .unwrap();
+        let responder = create_peer_connection_configured(
+            Some(responder_tx),
+            Some(responder_sink.clone()),
+            Some(Arc::clone(&responder_connected)),
+            &ice,
+        )
+        .await
+        .unwrap();
+        (
+            initiator,
+            responder,
+            initiator_sink,
+            responder_sink,
+            initiator_connected,
+            responder_connected,
+            initiator_rx,
+            responder_rx,
+        )
+    }
+
+    /// Pump ICE candidates from `rx` into `peer` until the
+    /// channel closes. Spawned per direction; the pump ends when
+    /// the peer connection (and its handler's sender) is dropped.
+    async fn pump_candidates(mut rx: mpsc::Receiver<CallSignaling>, peer: Arc<dyn PeerConnection>) {
+        while let Some(signal) = rx.recv().await {
+            if let CallSignaling::IceCandidate(json) = signal {
+                let _ = handle_ice_candidate(&peer, &json).await;
+            }
+        }
+    }
+
+    /// Wait until both connected flags are set, or `limit`
+    /// elapses. Returns `true` when both sides connected.
+    async fn wait_connected(
+        initiator: &Arc<AtomicBool>,
+        responder: &Arc<AtomicBool>,
+        limit: Duration,
+    ) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if initiator.load(Ordering::Acquire) && responder.load(Ordering::Acquire) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        initiator.load(Ordering::Acquire) && responder.load(Ordering::Acquire)
+    }
+
+    /// Send one Opus frame on `track` (20 ms of 440 Hz stereo
+    /// PCM, encoded with the real Opus encoder) and wait for it
+    /// to arrive on `sink` as an `"audio"` payload. Returns the
+    /// decoded PCM on the receiving side, so the test proves the
+    /// bytes survived the round trip and still decode.
+    async fn opus_round_trip(
+        track: &Arc<TrackLocalStaticRTP>,
+        sink: &mut RemoteTrackSink,
+    ) -> Vec<i16> {
+        use bytes::Bytes;
+        use rtc::rtp::header::Header as RtpHeader;
+        use rtc::rtp::Packet as RtpPacket;
+        let mut opus = crate::audio::OpusAudio::new().unwrap();
+        let pcm: Vec<i16> = (0..960)
+            .flat_map(|n| {
+                #[allow(clippy::cast_precision_loss)]
+                let phase = n as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                // Test data: a 440 Hz sine at amplitude 8000, well
+                // inside i16 range, so the truncation cannot fire.
+                let sample = (phase.sin() * 8000.0) as i16;
+                [sample, sample]
+            })
+            .collect();
+        let packet = opus.encode_pcm(&pcm).unwrap();
+        assert!(!packet.is_empty(), "Opus encoded an empty packet");
+        let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
+        // Send the frame repeatedly until one lands, or the
+        // deadline passes — a single RTP packet is not a reliable
+        // probe of the media path. ICE Connected fires before the
+        // DTLS handshake finishes, and until it does the SRTP
+        // layer has no keys: the stack drops the packet with only
+        // a log line (`local_srtp_context is not set yet`), and
+        // `write_rtp` still returns Ok — it only queues the packet
+        // to the driver. On an idle host DTLS finishes within
+        // milliseconds of ICE Connected so the first packet lands;
+        // on a loaded host (CI run #206) the gap is wide enough
+        // that the one packet is lost and the 10 s wait expires
+        // with nothing ever re-sent. Real media is a continuous
+        // stream, so re-sending the same 20 ms frame — with fresh
+        // sequence numbers / timestamps, as the pipeline does —
+        // until one arrives models the real path. The assertions
+        // below are unchanged, so a genuinely broken track still
+        // delivers nothing within the deadline and fails here.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sequence_number: u16 = 1;
+        let mut timestamp: u32 = 0;
+        let (kind, payload) = loop {
+            let rtp = RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    padding: false,
+                    extension: false,
+                    marker: false,
+                    payload_type: crate::pipeline::OPUS_PAYLOAD_TYPE,
+                    sequence_number,
+                    timestamp,
+                    ssrc,
+                    csrc: Vec::new(),
+                    extension_profile: 0,
+                    extensions: Vec::new(),
+                    extensions_padding: 0,
+                },
+                payload: Bytes::from(packet.clone()),
+            };
+            track.write_rtp(rtp).await.unwrap();
+            sequence_number = sequence_number.wrapping_add(1);
+            timestamp = timestamp.wrapping_add(960);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "no remote-track payload arrived within 10s"
+            );
+            tokio::select! {
+                received = sink.recv() => {
+                    break received.expect("remote-track sink closed");
+                }
+                () = tokio::time::sleep(Duration::from_millis(250).min(remaining)) => {}
+            }
+        };
+        assert_eq!(kind, "audio");
+        assert_eq!(payload, packet, "Opus payload changed in transit");
+        let mut decoder = crate::audio::OpusAudio::new().unwrap();
+        decoder.decode_frame(&payload).unwrap()
+    }
+
+    /// Full offer/answer exchange between two in-process peers,
+    /// then exchange of the ICE candidates gathered on each side.
+    ///
+    /// Deterministic assertions: the offer is type "offer" with
+    /// audio and video sections, the answer is type "answer", both
+    /// remote descriptions are set afterwards, and at least one
+    /// host ICE candidate is forwarded in each direction (both
+    /// peers bind UDP on loopback, so host candidates are
+    /// gathered). Media flow and the connected state are *not*
+    /// asserted here: they depend on network timing.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn offer_answer_negotiates_opus_on_payload_type_111() {
+        // The pipeline hardcodes Opus PT 111 when it writes RTP
+        // (`pipeline::OPUS_PAYLOAD_TYPE`), so the SDP the stack
+        // negotiates must agree: if the offer or the answer put
+        // Opus on any other payload type, the peer's stack would
+        // not recognise our audio packets as Opus and both
+        // directions would go silent while video (PT 96) still
+        // flowed. Both directions are asserted: the offer the
+        // caller sends and the answer the callee returns.
+        let (initiator, responder, _initiator_rx, _responder_rx) = make_pair().await;
+        let _audio = add_audio_track(&initiator).await.unwrap();
+        let _video = add_video_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        assert!(
+            offer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "offer SDP must negotiate Opus on PT 111: {}",
+            offer.sdp
+        );
+        let answer = create_answer(&responder, &offer).await.unwrap();
+        assert!(
+            answer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "answer SDP must negotiate Opus on PT 111: {}",
+            answer.sdp
+        );
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn offer_answer_exchange_with_ice() {
+        let (initiator, responder, mut initiator_rx, mut responder_rx) = make_pair().await;
+        let audio = add_audio_track(&initiator).await.unwrap();
+        let video = add_video_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        assert_eq!(offer.sdp_type, "offer");
+        assert!(offer.sdp.contains("m=audio"), "offer SDP: {}", offer.sdp);
+        assert!(offer.sdp.contains("m=video"), "offer SDP: {}", offer.sdp);
+        // VP8 is negotiated on payload type 96: the pipeline's
+        // VP8 sender hardcodes that PT (like the Opus sender
+        // hardcodes 111), so the SDP must agree.
+        assert!(
+            offer.sdp.contains("a=rtpmap:96 VP8/90000"),
+            "offer SDP: {}",
+            offer.sdp
+        );
+        // Opus is negotiated on payload type 111: the
+        // pipeline's Opus sender hardcodes that PT, so the SDP
+        // must agree on both sides — otherwise the peer would
+        // never deliver the audio track's packets as Opus and
+        // the call would be silent with a healthy-looking
+        // "Connected".
+        assert!(
+            offer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "offer SDP: {}",
+            offer.sdp
+        );
+        let answer = create_answer(&responder, &offer).await.unwrap();
+        assert_eq!(answer.sdp_type, "answer");
+        assert_ne!(answer.sdp, "");
+        assert!(
+            answer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "answer SDP: {}",
+            answer.sdp
+        );
+        handle_answer(&initiator, &answer).await.unwrap();
+        assert!(initiator.remote_description().await.is_some());
+        assert!(responder.remote_description().await.is_some());
+        // Give gathering a moment to fill the channels, then
+        // forward everything each side gathered to the other.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let to_responder = forward_candidates(&mut initiator_rx, &responder)
+            .await
+            .unwrap();
+        let to_initiator = forward_candidates(&mut responder_rx, &initiator)
+            .await
+            .unwrap();
+        assert!(to_responder >= 1, "no ICE candidate from initiator");
+        assert!(to_initiator >= 1, "no ICE candidate from responder");
+        assert_eq!(audio.track_id().await.len(), 36);
+        assert_ne!(audio.track_id().await, video.track_id().await);
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    // --- Mock-network pair tests (feature `runtime-mock`) ---
+    //
+    // A real-socket pair cannot reach ICE Connected in this
+    // sandbox: unconnected UDP sends (`sendto` / `sendmsg` with a
+    // per-packet destination, which is how ICE checks are sent)
+    // return EPERM here — only `send` on a connected socket
+    // works — so the driver logs "Failed to write packet ...
+    // Operation not permitted" and ICE sits in Checking forever
+    // even though pairs form and checks are paced. (Plain tokio
+    // UDP and iroh both work here because they use connected
+    // sockets.) On a real phone unconnected UDP sends work, so
+    // this is a sandbox property, not an app bug — but it means
+    // no real-socket test can prove the call chain here. The
+    // mock network proves the same chain deterministically
+    // instead: offer/answer, trickled ICE candidates, ICE
+    // Connected on both sides, and one Opus frame each way, with
+    // no real socket involved. The one real-socket test below
+    // (`real_udp_audio_offer_video_answer_connects`) runs the
+    // same scenario on the real driver wherever the host allows
+    // unconnected UDP sends, and skips with a clear message
+    // where it does not.
+    struct MockPeer {
+        pc: Arc<dyn PeerConnection>,
+        rt: Arc<webrtc::runtime::MockRuntime>,
+        sink: RemoteTrackSink,
+        connected: Arc<AtomicBool>,
+        rx: mpsc::Receiver<CallSignaling>,
+    }
+
+    /// One peer on a shared mock UDP network: the same
+    /// `CallEventHandler` (signalling + track sink + connected
+    /// flag), the same codecs and crypto provider as the
+    /// production peer connection, but driven by a
+    /// [`webrtc::runtime::MockRuntime`] under a virtual clock.
+    /// mDNS is disabled: two peers on one mock network would
+    /// collide on the fixed port 5353.
+    #[allow(clippy::large_futures)]
+    async fn make_mock_peer(network: &Arc<webrtc::runtime::MockUDPNetwork>) -> MockPeer {
+        use webrtc::runtime::Runtime;
+        let rt = Arc::new(webrtc::runtime::MockRuntime::with_network(Arc::clone(
+            network,
+        )));
+        // Offset the virtual clock an hour ahead of the wall
+        // clock, so a driver read of the wall clock behaves
+        // nothing like a virtual-clock read and the test cannot
+        // pass by accident (the webrtc crate's own pair test
+        // does the same).
+        rt.clock().advance(Duration::from_secs(3600));
+        let (tx, rx) = mpsc::channel(64);
+        let sink = RemoteTrackSink::new();
+        let connected = Arc::new(AtomicBool::new(false));
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let config = RTCConfigurationBuilder::default()
+            .with_ice_servers(Vec::new())
+            .build();
+        let setting_engine = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled)
+            .with_crypto_provider(Arc::new(crypto::providers::RingProvider::new()))
+            .build();
+        let handler = CallEventHandler::with_connected_flag(
+            Some(tx),
+            Some(sink.clone()),
+            Arc::clone(&connected),
+        )
+        // The test runs on the tokio test runtime: capture its
+        // handle so `on_track` spawns the remote-track pump
+        // there, exactly as `create_peer_connection_configured`
+        // does for the production path.
+        .with_spawn_handle(tokio::runtime::Handle::current());
+        let pc = PeerConnectionBuilder::new()
+            .with_configuration(config)
+            .with_media_engine(media_engine)
+            .with_setting_engine(setting_engine)
+            .with_runtime(Arc::clone(&rt) as Arc<dyn Runtime>)
+            .with_handler(Arc::new(handler))
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await
+            .unwrap();
+        MockPeer {
+            pc: Arc::new(pc),
+            rt,
+            sink,
+            connected,
+            rx,
+        }
+    }
+
+    /// Drive two mock peers until both report Connected: trickle
+    /// each side's gathered candidates to the other, then advance
+    /// both virtual clocks 50 ms and let the driver threads run.
+    /// Returns `true` when both sides connected.
+    async fn drive_mock_pair(a: &mut MockPeer, b: &mut MockPeer) -> bool {
+        for _ in 0..200 {
+            while let Ok(signal) = a.rx.try_recv() {
+                if let CallSignaling::IceCandidate(json) = signal {
+                    let _ = handle_ice_candidate(&b.pc, &json).await;
+                }
+            }
+            while let Ok(signal) = b.rx.try_recv() {
+                if let CallSignaling::IceCandidate(json) = signal {
+                    let _ = handle_ice_candidate(&a.pc, &json).await;
+                }
+            }
+            if a.connected.load(Ordering::Acquire) && b.connected.load(Ordering::Acquire) {
+                return true;
+            }
+            a.rt.clock().advance(Duration::from_millis(50));
+            b.rt.clock().advance(Duration::from_millis(50));
+            std::thread::yield_now();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        a.connected.load(Ordering::Acquire) && b.connected.load(Ordering::Acquire)
+    }
+
+    /// Whether a peer's DTLS transport reports Connected in its
+    /// stats: the peer-connection state (and therefore SRTP media
+    /// flow) needs DTLS, not just ICE. ICE Connected alone is not
+    /// enough to send Opus.
+    async fn dtls_connected(pc: &Arc<dyn PeerConnection>) -> bool {
+        use rtc::statistics::StatsSelector;
+        let report = pc
+            .get_stats(std::time::Instant::now(), StatsSelector::None)
+            .await;
+        format!("{report:?}").contains("dtls_state: Connected")
+    }
+
+    /// Keep advancing both virtual clocks until DTLS reports
+    /// Connected on both peers (up to 400 x 25 ms of virtual
+    /// time, the webrtc crate's own DTLS pattern), trickling
+    /// any late ICE candidates as they appear. Returns `true`
+    /// when DTLS completed on both sides.
+    async fn drive_mock_pair_dtls(a: &mut MockPeer, b: &mut MockPeer) -> bool {
+        for _ in 0..400 {
+            if dtls_connected(&a.pc).await && dtls_connected(&b.pc).await {
+                return true;
+            }
+            while let Ok(signal) = a.rx.try_recv() {
+                if let CallSignaling::IceCandidate(json) = signal {
+                    let _ = handle_ice_candidate(&b.pc, &json).await;
+                }
+            }
+            while let Ok(signal) = b.rx.try_recv() {
+                if let CallSignaling::IceCandidate(json) = signal {
+                    let _ = handle_ice_candidate(&a.pc, &json).await;
+                }
+            }
+            a.rt.clock().advance(Duration::from_millis(25));
+            b.rt.clock().advance(Duration::from_millis(25));
+            std::thread::yield_now();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        dtls_connected(&a.pc).await && dtls_connected(&b.pc).await
+    }
+
+    /// Advance both mock peers' virtual clocks in the background
+    /// while `fut` runs: DTLS and RTP need virtual time to move
+    /// even after ICE reports Connected, and the test thread
+    /// cannot advance the clocks while it awaits the sink. The
+    /// advancer stops when the returned handle is aborted.
+    fn spawn_clock_advancer(
+        a_rt: &Arc<webrtc::runtime::MockRuntime>,
+        b_rt: &Arc<webrtc::runtime::MockRuntime>,
+    ) -> tokio::task::JoinHandle<()> {
+        let a_rt = Arc::clone(a_rt);
+        let b_rt = Arc::clone(b_rt);
+        tokio::spawn(async move {
+            loop {
+                a_rt.clock().advance(Duration::from_millis(50));
+                b_rt.clock().advance(Duration::from_millis(50));
+                std::thread::yield_now();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    }
+    /// the callee answers with audio + video tracks
+    /// (`answer_call_offer` always builds video media). The pair
+    /// must reach ICE Connected on both sides and carry one Opus
+    /// frame each way.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_audio_offer_video_answer_connects_and_carries_opus() {
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        // Callee side, as `answer_call_offer` builds it: audio
+        // AND video tracks, even though the offer is audio-only.
+        let responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        let _responder_video = add_video_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        assert!(!offer.sdp.contains("m=video"), "offer SDP: {}", offer.sdp);
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "audio offer / video answer never reached ICE Connected on the mock network"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "audio offer / video answer never reached DTLS Connected on the mock network"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        assert_ne!(
+            opus_round_trip(&initiator_audio, &mut responder.sink).await,
+            [] as [i16; 0]
+        );
+        assert_ne!(
+            opus_round_trip(&responder_audio, &mut initiator.sink).await,
+            [] as [i16; 0]
+        );
+        advancer.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Control for the audio test, on the mock network: a video
+    /// offer answered with video tracks (the symmetric path the
+    /// "Video" button takes). Must also reach Connected and carry
+    /// Opus both ways.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_video_offer_video_answer_connects_and_carries_opus() {
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let _initiator_video = add_video_track(&initiator.pc).await.unwrap();
+        let responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        let _responder_video = add_video_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        assert!(offer.sdp.contains("m=video"), "offer SDP: {}", offer.sdp);
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "video offer / video answer never reached ICE Connected on the mock network"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "video offer / video answer never reached DTLS Connected on the mock network"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        assert_ne!(
+            opus_round_trip(&initiator_audio, &mut responder.sink).await,
+            [] as [i16; 0]
+        );
+        assert_ne!(
+            opus_round_trip(&responder_audio, &mut initiator.sink).await,
+            [] as [i16; 0]
+        );
+        advancer.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// The matched audio path, on the mock network: audio-only
+    /// offer answered with audio only. Must reach Connected and
+    /// carry Opus both ways — this is the behaviour the callee
+    /// must have once it derives the media kind from the offer
+    /// SDP.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_audio_offer_audio_answer_connects_and_carries_opus() {
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        assert!(
+            !answer.sdp.contains("m=video"),
+            "audio answer must not carry a video section: {}",
+            answer.sdp
+        );
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "audio offer / audio answer never reached ICE Connected on the mock network"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "audio offer / audio answer never reached DTLS Connected on the mock network"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        assert_ne!(
+            opus_round_trip(&initiator_audio, &mut responder.sink).await,
+            [] as [i16; 0]
+        );
+        assert_ne!(
+            opus_round_trip(&responder_audio, &mut initiator.sink).await,
+            [] as [i16; 0]
+        );
+        advancer.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Fake microphone for the end-to-end audio tests: produces
+    /// a continuous 440 Hz tone at the configured sample rate /
+    /// channel count, 20 ms a frame, and counts the frames it
+    /// produced (so the test can prove the mic kept being
+    /// drained while muted). The frame length uses the same
+    /// integer math as the real backends (`rate / 1000 * 20`),
+    /// so a 44.1 kHz mic yields 880 samples per channel — the
+    /// short frame that used to fail Opus encoding outright.
+    struct FakeToneMic {
+        phase: u32,
+        sample_rate: u32,
+        channels: u16,
+        frames_produced: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl FakeToneMic {
+        fn new() -> Self {
+            Self::with_rate(48_000, 2)
+        }
+
+        fn with_rate(sample_rate: u32, channels: u16) -> Self {
+            Self {
+                phase: 0,
+                sample_rate,
+                channels,
+                frames_produced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            }
+        }
+
+        fn frames_produced(&self) -> Arc<std::sync::atomic::AtomicU64> {
+            Arc::clone(&self.frames_produced)
+        }
+    }
+
+    impl crate::audio::MicSource for FakeToneMic {
+        fn capture_frame(&mut self) -> crate::Result<Vec<i16>> {
+            let per_channel = usize::try_from(self.sample_rate / 1000 * 20).unwrap_or(0);
+            let channels = usize::from(self.channels);
+            let pcm: Vec<i16> = (0..per_channel)
+                .flat_map(|_| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let phase = self.phase as f32 * 440.0 * 2.0 * std::f32::consts::PI
+                        / self.sample_rate as f32;
+                    self.phase = self.phase.wrapping_add(1);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sample = (phase.sin() * 8000.0) as i16;
+                    (0..channels).map(move |_| sample)
+                })
+                .collect();
+            self.frames_produced
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(pcm)
+        }
+
+        fn frame_len(&self) -> usize {
+            usize::try_from(self.sample_rate / 1000 * 20)
+                .unwrap_or(0)
+                .saturating_mul(usize::from(self.channels))
+        }
+
+        fn input_sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        fn input_channels(&self) -> u16 {
+            self.channels
+        }
+
+        fn input_name(&self) -> Option<&str> {
+            Some("test tone mic")
+        }
+    }
+
+    /// Fake speaker for the end-to-end audio tests: records
+    /// every PCM sample handed to it, so the test can prove the
+    /// tone survived the whole chain and was played, not just
+    /// decoded.
+    struct FakeRecordingSpeaker {
+        recorded: Arc<std::sync::Mutex<Vec<i16>>>,
+    }
+
+    impl FakeRecordingSpeaker {
+        fn new() -> Self {
+            Self {
+                recorded: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn recorded(&self) -> Arc<std::sync::Mutex<Vec<i16>>> {
+            Arc::clone(&self.recorded)
+        }
+    }
+
+    impl crate::audio::SpeakerSink for FakeRecordingSpeaker {
+        fn play_pcm(&self, samples: &[i16]) -> crate::Result<()> {
+            if let Ok(mut guard) = self.recorded.lock() {
+                guard.extend_from_slice(samples);
+            }
+            Ok(())
+        }
+
+        fn output_name(&self) -> Option<&str> {
+            Some("test recording speaker")
+        }
+    }
+
+    /// Root-mean-square amplitude of recorded i16 samples.
+    fn recorded_rms(recorded: &std::sync::Mutex<Vec<i16>>) -> f64 {
+        let Ok(guard) = recorded.lock() else {
+            return 0.0;
+        };
+        if guard.is_empty() {
+            return 0.0;
+        }
+        let count = f64::from(u32::try_from(guard.len()).unwrap_or(u32::MAX));
+        (guard.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / count).sqrt()
+    }
+
+    /// End-to-end audio chain on the mock network, both
+    /// directions at once, with the real pipeline loops:
+    /// fake tone mic -> `mic_loop` (Opus encode + RTP) -> mock
+    /// network -> `on_track` pump -> `remote_media_loop` (Opus
+    /// decode) -> fake recording speaker. The loops start
+    /// before ICE/DTLS completes, as in production (the pipeline
+    /// starts when the call starts), so the first frames hit the
+    /// DTLS window and are dropped — the tone must still arrive
+    /// once DTLS completes, proving the window only eats the
+    /// start of a call, never the whole call. `with_video`
+    /// adds VP8 tracks on both sides first, so the same chain is
+    /// proven for a video call's audio: adding video must not
+    /// drop, mute, or starve the audio track.
+    // The helper drives both directions, both pipelines, and
+    // both wait loops; splitting it would scatter that setup
+    // across helpers and make the assertions harder to follow.
+    #[allow(clippy::large_futures)]
+    #[allow(clippy::too_many_lines)]
+    async fn run_full_audio_chain(with_video: bool) {
+        use crate::pipeline::{mic_loop, remote_media_loop, MediaPipeline};
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        if with_video {
+            let _initiator_video = add_video_track(&initiator.pc).await.unwrap();
+            let _responder_video = add_video_track(&responder.pc).await.unwrap();
+        }
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        assert_eq!(
+            offer.sdp.contains("m=video"),
+            with_video,
+            "offer SDP: {}",
+            offer.sdp
+        );
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+
+        let initiator_pipeline = MediaPipeline::new_for_test();
+        let responder_pipeline = MediaPipeline::new_for_test();
+        let initiator_mic = FakeToneMic::new();
+        let responder_mic = FakeToneMic::new();
+        let initiator_mic_frames = initiator_mic.frames_produced();
+        let responder_mic_frames = responder_mic.frames_produced();
+        let initiator_speaker = Arc::new(FakeRecordingSpeaker::new());
+        let responder_speaker = Arc::new(FakeRecordingSpeaker::new());
+        let initiator_recorded = initiator_speaker.recorded();
+        let responder_recorded = responder_speaker.recorded();
+
+        let runtime = tokio::runtime::Handle::current();
+        let initiator_ssrc = initiator_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        let responder_ssrc = responder_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        // Microphone loops on blocking threads, as in
+        // production (`MediaPipeline::start` spawns plain
+        // threads for them); remote-audio loops as tasks.
+        let initiator_mic_task = {
+            let pipeline = Arc::clone(&initiator_pipeline);
+            let track = Arc::clone(&initiator_audio);
+            let handle = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                mic_loop(
+                    pipeline,
+                    Box::new(initiator_mic),
+                    track,
+                    initiator_ssrc,
+                    &handle,
+                );
+            })
+        };
+        let responder_mic_task = {
+            let pipeline = Arc::clone(&responder_pipeline);
+            let track = Arc::clone(&responder_audio);
+            let handle = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                mic_loop(
+                    pipeline,
+                    Box::new(responder_mic),
+                    track,
+                    responder_ssrc,
+                    &handle,
+                );
+            })
+        };
+        let initiator_remote_task = {
+            let pipeline = Arc::clone(&initiator_pipeline);
+            let sink = initiator.sink.clone();
+            let speaker = Arc::clone(&initiator_speaker) as Arc<dyn crate::audio::SpeakerSink>;
+            // This chain sends no video (no VP8 encoder runs
+            // here), so the decode task has nothing to do: the
+            // receiver is dropped and the loop drops any frame
+            // that ever arrives. The decode task itself is
+            // covered by the pipeline tests.
+            let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            drop(video_frame_rx);
+            tokio::spawn(async move {
+                remote_media_loop(pipeline, sink, Some(speaker), video_frame_tx).await;
+            })
+        };
+        let responder_remote_task = {
+            let pipeline = Arc::clone(&responder_pipeline);
+            let sink = responder.sink.clone();
+            let speaker = Arc::clone(&responder_speaker) as Arc<dyn crate::audio::SpeakerSink>;
+            let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            drop(video_frame_rx);
+            tokio::spawn(async move {
+                remote_media_loop(pipeline, sink, Some(speaker), video_frame_tx).await;
+            })
+        };
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "mock pair never reached ICE Connected"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "mock pair never reached DTLS Connected"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        // Wait for the tone to arrive at both speakers (10 s
+        // deadline): each side must have played real tone PCM,
+        // not just counted a packet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let initiator_rms = recorded_rms(&initiator_recorded);
+            let responder_rms = recorded_rms(&responder_recorded);
+            if initiator_rms > 1000.0 && responder_rms > 1000.0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tone never arrived: initiator RMS {initiator_rms}, responder RMS {responder_rms}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Both directions really sent and received: the mic was
+        // drained, Opus packets left on the audio track, and the
+        // remote loop decoded them.
+        assert!(
+            initiator_mic_frames.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "initiator mic was never drained"
+        );
+        assert!(
+            responder_mic_frames.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "responder mic was never drained"
+        );
+        assert!(
+            initiator_pipeline.stats().sent_audio_packets >= 1,
+            "initiator sent no audio packets"
+        );
+        assert!(
+            responder_pipeline.stats().sent_audio_packets >= 1,
+            "responder sent no audio packets"
+        );
+        assert!(
+            initiator_pipeline.stats().remote_audio_frames >= 1,
+            "initiator decoded no remote audio"
+        );
+        assert!(
+            responder_pipeline.stats().remote_audio_frames >= 1,
+            "responder decoded no remote audio"
+        );
+        advancer.abort();
+        initiator_pipeline.stop();
+        responder_pipeline.stop();
+        initiator_mic_task.abort();
+        responder_mic_task.abort();
+        initiator_remote_task.abort();
+        responder_remote_task.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Audio-only call: the full chain carries a live tone both
+    /// ways.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_full_audio_chain_audio_call_carries_tone() {
+        run_full_audio_chain(false).await;
+    }
+
+    /// Video call: the full chain carries a live tone both ways
+    /// with VP8 tracks negotiated — adding video must not drop
+    /// the audio.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_full_audio_chain_video_call_carries_tone() {
+        run_full_audio_chain(true).await;
+    }
+
+    /// A 44.1 kHz microphone sends audio: the frame length uses
+    /// the backends' integer math (`44100 / 1000 * 20` = 880
+    /// samples per channel), which resamples to 957 frames at
+    /// 48 kHz — not a valid Opus frame size, so `encode_pcm`
+    /// used to reject every outbound frame and a call on such
+    /// a device was silently one-way (the mic was drained, the
+    /// counters stayed at zero, no error anywhere). The mic
+    /// loop must normalise the frame first (`opus_frame_20ms`),
+    /// so packets leave, the peer hears the tone, and no encode
+    /// error is counted. Same mechanism as a 22.05 kHz mic.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_44khz_mic_sends_audio() {
+        use crate::pipeline::{mic_loop, remote_media_loop, MediaPipeline};
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let _responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+
+        let pipeline = MediaPipeline::new_for_test();
+        let responder_pipeline = MediaPipeline::new_for_test();
+        let responder_speaker = Arc::new(FakeRecordingSpeaker::new());
+        let responder_recorded = responder_speaker.recorded();
+        let runtime = tokio::runtime::Handle::current();
+        let ssrc = initiator_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        let pipeline_for_loop = Arc::clone(&pipeline);
+        let track = Arc::clone(&initiator_audio);
+        let handle = runtime.clone();
+        let mic_task = tokio::task::spawn_blocking(move || {
+            mic_loop(
+                pipeline_for_loop,
+                Box::new(FakeToneMic::with_rate(44_100, 2)),
+                track,
+                ssrc,
+                &handle,
+            );
+        });
+        let responder_remote_task = {
+            let pipeline = Arc::clone(&responder_pipeline);
+            let sink = responder.sink.clone();
+            let speaker = Arc::clone(&responder_speaker) as Arc<dyn crate::audio::SpeakerSink>;
+            let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            drop(video_frame_rx);
+            tokio::spawn(async move {
+                remote_media_loop(pipeline, sink, Some(speaker), video_frame_tx).await;
+            })
+        };
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "mock pair never reached ICE Connected"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "mock pair never reached DTLS Connected"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stats = pipeline.stats();
+            if stats.sent_audio_packets >= 5 && responder_pipeline.stats().remote_audio_frames >= 1
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "44.1 kHz mic sent nothing: stats {stats:?}, responder heard {}",
+                responder_pipeline.stats().remote_audio_frames
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            pipeline.stats().mic_encode_errors,
+            0,
+            "44.1 kHz frames must encode: {:?}",
+            pipeline.stats()
+        );
+        assert_eq!(
+            pipeline.stats().mic_capture_errors,
+            0,
+            "44.1 kHz mic must not fail capture: {:?}",
+            pipeline.stats()
+        );
+        assert!(
+            recorded_rms(&responder_recorded) > 1000.0,
+            "peer heard no tone from the 44.1 kHz mic"
+        );
+        advancer.abort();
+        pipeline.stop();
+        responder_pipeline.stop();
+        mic_task.abort();
+        responder_remote_task.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Stops a mute-test mic pipeline when dropped, so a failing
+    /// assertion mid-test can never leave the `mic_loop` blocking
+    /// thread running: `pipeline.stop()` is what makes the loop
+    /// exit, and without it the tokio runtime shutdown hangs
+    /// waiting for the blocking thread. The normal path drops the
+    /// guard at the end of the test (same stop + abort); the
+    /// panic path drops it during unwind.
+    struct MicMuteTestTeardown {
+        pipeline: Arc<crate::pipeline::MediaPipeline>,
+        mic_task: tokio::task::JoinHandle<()>,
+        advancer: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl MicMuteTestTeardown {
+        fn new(
+            pipeline: Arc<crate::pipeline::MediaPipeline>,
+            mic_task: tokio::task::JoinHandle<()>,
+        ) -> Self {
+            Self {
+                pipeline,
+                mic_task,
+                advancer: None,
+            }
+        }
+    }
+
+    impl Drop for MicMuteTestTeardown {
+        fn drop(&mut self) {
+            self.pipeline.stop();
+            self.mic_task.abort();
+            if let Some(advancer) = &self.advancer {
+                advancer.abort();
+            }
+        }
+    }
+
+    /// Mute stops the send but keeps draining the mic, so
+    /// un-muting is instant and no stale audio is sent: on a
+    /// connected mock pair, muting freezes `sent_audio_packets`
+    /// while the mic frame counter keeps growing, and un-muting
+    /// resumes sending.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_mute_freezes_send_but_keeps_draining_mic() {
+        use crate::pipeline::{mic_loop, MediaPipeline};
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let _responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+        let pipeline = MediaPipeline::new_for_test();
+        let mic = FakeToneMic::new();
+        let mic_frames = mic.frames_produced();
+        let runtime = tokio::runtime::Handle::current();
+        let ssrc = initiator_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        let pipeline_for_loop = Arc::clone(&pipeline);
+        let track = Arc::clone(&initiator_audio);
+        let handle = runtime.clone();
+        let mic_task = tokio::task::spawn_blocking(move || {
+            mic_loop(pipeline_for_loop, Box::new(mic), track, ssrc, &handle);
+        });
+        // Teardown guard: stops the mic loop even if an assert
+        // below panics (see `MicMuteTestTeardown`).
+        let mut teardown = MicMuteTestTeardown::new(Arc::clone(&pipeline), mic_task);
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "mock pair never reached ICE Connected"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "mock pair never reached DTLS Connected"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        teardown.advancer = Some(advancer);
+        // Let a few frames flow first: the send path is proven
+        // live before mute is applied.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pipeline.stats().sent_audio_packets < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "audio never started flowing before mute"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        pipeline.set_muted(true);
+        assert!(pipeline.is_muted());
+        let sent_while_muted = pipeline.stats().sent_audio_packets;
+        let frames_while_muted = mic_frames.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            pipeline.stats().sent_audio_packets,
+            sent_while_muted,
+            "muted mic still sent audio packets"
+        );
+        assert!(
+            mic_frames.load(std::sync::atomic::Ordering::Relaxed) > frames_while_muted,
+            "muted mic stopped being drained"
+        );
+        pipeline.set_muted(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pipeline.stats().sent_audio_packets <= sent_while_muted {
+            assert!(
+                Instant::now() < deadline,
+                "audio did not resume after un-mute"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The guard owns the stop + abort: dropping it here
+        // stops the mic loop and aborts its tasks before the
+        // peer connections close.
+        drop(teardown);
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Whether this host blocks unconnected UDP sends: a plain
+    /// `sendto` to the socket's own loopback address. In this
+    /// sandbox it fails with `PermissionDenied` (EPERM) while
+    /// `send` on a connected socket works; on a normal host it
+    /// succeeds. The real-socket ICE test skips when this is
+    /// true, instead of failing on an environment property.
+    fn udp_unconnected_send_blocked() -> bool {
+        use std::net::UdpSocket;
+        let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else {
+            return false;
+        };
+        let Ok(addr) = sock.local_addr() else {
+            return false;
+        };
+        matches!(
+            sock.send_to(b"probe", addr),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    }
+
+    /// The audio-call path on real sockets: the caller offers
+    /// audio-only, the callee answers with audio + video tracks
+    /// (the app's current behaviour). Asserts ICE Connected on
+    /// both sides and one Opus frame each way — but only on a
+    /// host that allows unconnected UDP sends. Where the sandbox
+    /// blocks them (see `udp_unconnected_send_blocked`), the
+    /// test skips: the mock-network tests above prove the same
+    /// chain there instead.
+    ///
+    /// No STUN is involved: `make_live_pair` uses the direct-only
+    /// ICE config (host candidates on loopback), so this test
+    /// proves the loopback path with zero server contact.
+    ///
+    /// CI run #206 failed this test once at the sink wait ("no
+    /// remote-track payload arrived within 10s") after ICE
+    /// Connected had already passed — a load flake, not a wiring
+    /// bug: the offer/answer, ICE, and candidate exchange had all
+    /// succeeded, and the mock-network tests prove the same
+    /// track wiring end to end. The flake is the DTLS window:
+    /// ICE Connected fires before the DTLS handshake finishes,
+    /// and a packet sent in that window is silently dropped by
+    /// the SRTP layer (no keys yet). `opus_round_trip` therefore
+    /// re-sends the frame until one lands instead of betting the
+    /// test on a single packet; the 10 s deadline and the
+    /// byte-exact / decodes assertions are unchanged, so a
+    /// genuinely broken track still fails here.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn real_udp_audio_offer_video_answer_connects_and_carries_opus() {
+        if udp_unconnected_send_blocked() {
+            eprintln!(
+                "skipping real-UDP ICE test: this host blocks unconnected UDP sends (EPERM); \
+                 the mock-network tests prove the same chain instead"
+            );
+            return;
+        }
+        let (
+            initiator,
+            responder,
+            mut initiator_sink,
+            mut responder_sink,
+            initiator_connected,
+            responder_connected,
+            initiator_rx,
+            responder_rx,
+        ) = make_live_pair().await;
+        let initiator_audio = add_audio_track(&initiator).await.unwrap();
+        let responder_audio = add_audio_track(&responder).await.unwrap();
+        let _responder_video = add_video_track(&responder).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        assert!(!offer.sdp.contains("m=video"), "offer SDP: {}", offer.sdp);
+        let answer = create_answer(&responder, &offer).await.unwrap();
+        handle_answer(&initiator, &answer).await.unwrap();
+        let pump_a = tokio::spawn(pump_candidates(initiator_rx, Arc::clone(&responder)));
+        let pump_b = tokio::spawn(pump_candidates(responder_rx, Arc::clone(&initiator)));
+        assert!(
+            wait_connected(
+                &initiator_connected,
+                &responder_connected,
+                Duration::from_secs(20),
+            )
+            .await,
+            "audio offer / video answer never reached ICE Connected on real UDP"
+        );
+        assert_ne!(
+            opus_round_trip(&initiator_audio, &mut responder_sink).await,
+            [] as [i16; 0]
+        );
+        assert_ne!(
+            opus_round_trip(&responder_audio, &mut initiator_sink).await,
+            [] as [i16; 0]
+        );
+        pump_a.abort();
+        pump_b.abort();
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn peer_connection_creation() {
+        let pc = create_peer_connection(None).await.unwrap();
+        assert!(pc.get_senders().await.is_empty());
+        assert!(pc.local_description().await.is_none());
+        let (tx, _rx) = mpsc::channel(8);
+        let with_signalling = create_peer_connection(Some(tx)).await.unwrap();
+        assert!(with_signalling.get_senders().await.is_empty());
+        pc.close().await.unwrap();
+        with_signalling.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn add_tracks_registers_senders() {
+        let pc = create_peer_connection(None).await.unwrap();
+        let audio = add_audio_track(&pc).await.unwrap();
+        let video = add_video_track(&pc).await.unwrap();
+        assert_eq!(pc.get_senders().await.len(), 2);
+        assert_ne!(audio.track_id().await, video.track_id().await);
+        assert_eq!(audio.kind().await, RtpCodecKind::Audio);
+        assert_eq!(video.kind().await, RtpCodecKind::Video);
+        pc.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn set_remote_offer_stores_description() {
+        let (initiator, responder, _initiator_rx, _responder_rx) = make_pair().await;
+        // An offer needs at least one media section to carry an
+        // ICE ufrag; a bare connection offers nothing to answer.
+        let _audio = add_audio_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        set_remote_offer(&responder, &offer).await.unwrap();
+        let remote = responder.remote_description().await.unwrap();
+        assert_eq!(remote.sdp_type.to_string(), "offer");
+        assert_eq!(remote.sdp, offer.sdp);
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn invalid_offer_and_candidate_are_rejected() {
+        let pc = create_peer_connection(None).await.unwrap();
+        let bad_offer = SdpOffer {
+            sdp_type: "offer".to_string(),
+            sdp: "this is not sdp".to_string(),
+        };
+        assert!(set_remote_offer(&pc, &bad_offer).await.is_err());
+        assert!(create_answer(&pc, &bad_offer).await.is_err());
+        assert!(handle_ice_candidate(&pc, "not json").await.is_err());
+        assert!(handle_ice_candidate(&pc, "{\"candidate\": 1}")
+            .await
+            .is_err());
+        pc.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn ice_candidate_json_round_trip() {
+        let (initiator, responder, mut initiator_rx, _responder_rx) = make_pair().await;
+        let _audio = add_audio_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        set_remote_offer(&responder, &offer).await.unwrap();
+        // Take one real gathered candidate off the channel and
+        // feed it to the other peer: it must parse and apply.
+        let start = Instant::now();
+        let mut applied = 0;
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(CallSignaling::IceCandidate(json))) =
+                timeout(Duration::from_millis(500), initiator_rx.recv()).await
+            {
+                let init: RTCIceCandidateInit = serde_json::from_str(&json).unwrap();
+                assert_ne!(init.candidate, "");
+                handle_ice_candidate(&responder, &json).await.unwrap();
+                applied += 1;
+                break;
+            }
+        }
+        assert_eq!(applied, 1, "no ICE candidate gathered in 5s");
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    #[test]
+    fn screen_share_signaling_round_trips() {
+        // The screen-share flag travels as JSON over P2P, like
+        // every other `CallSignaling` message: start and stop
+        // must survive serialisation, and must not be confused
+        // with a hangup.
+        for sharing in [true, false] {
+            let signal = CallSignaling::ScreenShare(sharing);
+            let json = serde_json::to_string(&signal).unwrap();
+            let back: CallSignaling = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, signal);
+            assert_ne!(back, CallSignaling::Hangup);
+        }
+    }
+
+    #[test]
+    fn ice_config_defaults_to_no_servers() {
+        // Zero server contact by default: no STUN, no TURN.
+        // Calls gather host candidates only.
+        let config = IceConfig::default();
+        assert_eq!(config.stun_urls, Vec::<String>::new());
+        assert!(!config.turn.is_configured());
+        assert!(!config.use_relay_only());
+        assert_eq!(
+            config.ice_servers(),
+            [] as [webrtc::peer_connection::RTCIceServer; 0]
+        );
+        // `direct_only` is the same configuration, spelled out.
+        assert_eq!(IceConfig::direct_only(), config);
+    }
+
+    #[test]
+    fn ice_config_opt_in_stun_uses_public_stun() {
+        // STUN is available when explicitly opted into — and
+        // only then. The opt-in server is the public Google
+        // STUN server, used for NAT discovery only.
+        let config = IceConfig::with_opt_in_stun();
+        assert_eq!(config.stun_urls, vec![OPT_IN_STUN_URL.to_string()]);
+        assert!(!config.turn.is_configured());
+        assert!(!config.use_relay_only());
+        let servers = config.ice_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].urls, vec![OPT_IN_STUN_URL.to_string()]);
+        assert_eq!(servers[0].username, "");
+    }
+
+    #[test]
+    fn ice_config_turn_and_relay_only() {
+        let mut config = IceConfig::direct_only();
+        assert_eq!(
+            config.ice_servers(),
+            [] as [webrtc::peer_connection::RTCIceServer; 0]
+        );
+        config.turn = TurnConfig {
+            url: "turn:turn.example.com:3478".to_string(),
+            username: "user".to_string(),
+            credential: "secret".to_string(),
+        };
+        assert!(config.turn.is_configured());
+        assert!(!config.use_relay_only());
+        config.relay_only = true;
+        assert!(config.use_relay_only());
+        let servers = config.ice_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(
+            servers[0].urls,
+            vec!["turn:turn.example.com:3478".to_string()]
+        );
+        assert_eq!(servers[0].username, "user");
+        assert_eq!(servers[0].credential, "secret");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn peer_connection_with_opt_in_stun_still_exchanges_offers() {
+        // A STUN server that cannot be reached (no network in
+        // this sandbox) must not break offer/answer: host
+        // candidates are still gathered and the exchange works.
+        let ice = IceConfig::with_opt_in_stun();
+        let (initiator_tx, _initiator_rx) = mpsc::channel(64);
+        let (responder_tx, _responder_rx) = mpsc::channel(64);
+        let initiator = create_peer_connection_configured(Some(initiator_tx), None, None, &ice)
+            .await
+            .unwrap();
+        let responder = create_peer_connection_configured(Some(responder_tx), None, None, &ice)
+            .await
+            .unwrap();
+        let _audio = add_audio_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        let answer = create_answer(&responder, &offer).await.unwrap();
+        handle_answer(&initiator, &answer).await.unwrap();
+        assert!(initiator.remote_description().await.is_some());
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_track_sink_round_trip() {
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        sender
+            .send(("audio".to_string(), vec![1, 2, 3]))
+            .await
+            .unwrap();
+        sink.send("video", vec![4, 5]).await;
+        assert_eq!(
+            sink.recv().await,
+            Some(("audio".to_string(), vec![1, 2, 3]))
+        );
+        assert_eq!(sink.recv().await, Some(("video".to_string(), vec![4, 5])));
+    }
+
+    #[test]
+    fn call_state_machine_end_to_end_signalling_only() {
+        let mut call = CallSession::outgoing("peer".into(), MediaKind::Video);
+        assert_eq!(call.state, crate::call::CallState::Ringing);
+        let offer = SdpOffer {
+            sdp_type: "offer".to_string(),
+            sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".to_string(),
+        };
+        let offer_json = serde_json::to_string(&CallSignaling::Offer(offer)).unwrap();
+        let decoded: CallSignaling = serde_json::from_str(&offer_json).unwrap();
+        assert!(matches!(decoded, CallSignaling::Offer(_)));
+        call.connect().unwrap();
+        let answer = SdpOffer {
+            sdp_type: "answer".to_string(),
+            sdp: "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".to_string(),
+        };
+        let answer_json = serde_json::to_string(&CallSignaling::Answer(answer)).unwrap();
+        let decoded: CallSignaling = serde_json::from_str(&answer_json).unwrap();
+        assert!(matches!(decoded, CallSignaling::Answer(_)));
+        call.mark_connected().unwrap();
+        assert_eq!(call.state, crate::call::CallState::Connected);
+        let hangup_json = serde_json::to_string(&CallSignaling::Hangup).unwrap();
+        let decoded: CallSignaling = serde_json::from_str(&hangup_json).unwrap();
+        assert_eq!(decoded, CallSignaling::Hangup);
+        call.end();
+        assert_eq!(call.state, crate::call::CallState::Ended);
+    }
+}

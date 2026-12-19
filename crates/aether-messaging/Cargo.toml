@@ -1,0 +1,22 @@
+[package]
+name = "aether-messaging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Messaging for aether: message types, groups/channels, receipts, typing, offline queue, over P2P + crypto"
+
+[dependencies]
+aether-crypto = { path = "../aether-crypto" }
+aether-p2p = { path = "../aether-p2p" }
+aether-store = { path = "../aether-store" }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true }
+rand = { workspace = true }
+x25519-dalek = { workspace = true }
+
+[lints]
+workspace = true

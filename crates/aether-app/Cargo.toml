@@ -1,0 +1,256 @@
+[package]
+name = "aether-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "aether desktop app: Slint UI, pure Rust, no central server"
+
+# This package contains ONLY the library target, on purpose. There
+# is no `[[bin]]` here: `cargo apk2 build` iterates *every* artifact
+# in the package and resolves each one as a cdylib, and
+# `cargo-subcommand` panics with "Bin is not compatible with Cdylib"
+# on a bin artifact (runs #119 and #125 — the first APK was even
+# signed before the second, bin-artifact pass panicked). The desktop
+# binary lives in the separate `crates/aether-desktop` package, which
+# depends on this library. (`cargo apk2 build --lib` would also scope
+# the iteration, but the separate package makes the layout correct
+# for every invocation.)
+
+# Library target for the Android APK: cargo-apk2 builds the cdylib
+# (`libaether.so`, matching `android.app.lib_name` in
+# `android/AndroidManifest.xml`) and `android_main` in
+# `src/android.rs` runs the same `run_app()` as the desktop binary.
+# `rlib` is listed too, and only so the separate desktop binary crate
+# (and the library's own unit tests) can link the library as an
+# ordinary Rust crate — a cdylib alone cannot be linked by the bin.
+# cargo-apk2 still packages the cdylib; the rlib is never shipped.
+[lib]
+name = "aether"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aether-crypto = { path = "../aether-crypto" }
+aether-p2p = { path = "../aether-p2p" }
+aether-push = { path = "../aether-push" }
+aether-store = { path = "../aether-store" }
+aether-messaging = { path = "../aether-messaging" }
+aether-media = { path = "../aether-media" }
+iroh = "1.5"
+x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+slint = "1.19"
+# Direct dependency for voice notes: `OpusAudio::with_channels`
+# takes `opus::Channels`, so the app crate names the type itself.
+opus = "0.4"
+dirs = "7"
+argon2 = "0.6"
+keyring = "4"
+# `keyring-core` is used directly (not only through `keyring`):
+# `keychain_entry` in src/lib.rs returns a `keyring_core::Entry`
+# on every platform, so the store-key code has one entry type.
+keyring-core = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Native file pickers on every platform, via robius-file-picker 0.3.1:
+# desktop is a thin wrapper around rfd, Android uses the system
+# document picker (ACTION_OPEN_DOCUMENT / ACTION_CREATE_DOCUMENT)
+# with a bundled Java helper, min API 26 — our minSdk. rfd on its
+# own has no Android backend (run #109: `FileDialog:
+# AsyncFilePickerDialogImpl` not satisfied), so the app must not
+# depend on it directly; robius gates rfd to desktop internally.
+robius-file-picker = "0.3.1"
+# QR code for the invite link (`src/invite_qr.rs`), rendered to a
+# grayscale PNG the UI shows next to the invite text. Only the
+# matrix is needed, so the `image`/`svg`/`pic`/`eps` default
+# features are off: they would drag the `image` crate (and its
+# fax/tiff decoders) into the APK for nothing.
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+png = "0.18"
+# Image decoding for formats Slint's bundled `image` build does
+# not cover (GIF: Slint enables only PNG + JPEG — see
+# `decode_image_bytes`). Default features off, only the formats
+# the UI previews; pure Rust, no native deps.
+image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg"] }
+# QR decoding for the camera scanner (`src/qr_scan.rs`): `rqrr`
+# 0.10 is pure Rust (detects + decodes QR codes from a grayscale
+# buffer, no `image` crate needed — default features off, so the
+# optional `image` dependency is not pulled in). Its only
+# transitive dependencies are `g2p` (Reed–Solomon, pure Rust, one
+# proc-macro helper) and `lru` over `hashbrown` (pure Rust): no C
+# library, no JNI, nothing that can break the Android (aarch64)
+# build — verified with `cargo tree -p rqrr` (no `image`, no
+# native crates in its tree).
+rqrr = { version = "0.10", default-features = false }
+
+[build-dependencies]
+slint-build = "1.19"
+
+# Android-only dependencies: the Slint Android backend
+# (`backend-android-activity-06`, android-activity 0.6) plus the JNI
+# and NDK wrappers `src/android.rs` uses for runtime permissions and
+# APK asset reads. These apply to the Android target only; host builds
+# do not download or compile them.
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "1.19", features = ["backend-android-activity-06"] }
+android-activity = "0.6"
+jni = "0.22"
+ndk = "0.9"
+# Android Keystore as the primary store-key backend (see
+# `keychain_entry` in src/lib.rs): `android-native-keyring-store`
+# keeps the generated store key in SharedPreferences encrypted
+# under an Android Keystore key. The `keyring` v1 API has no
+# Android branch, so the app talks to the store through
+# `keyring-core` (a direct dependency above) + this backend.
+android-native-keyring-store = "1"
+
+# Clipboard on desktop (`src/lib.rs` uses arboard there; Android
+# uses the JNI ClipboardManager in `src/android.rs`).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = "3"
+
+# cargo-apk2 packaging configuration (no Gradle, no Kotlin, no Java).
+# The APK is built from the cdylib library target (see android/README.md
+# for the wiring) with the hand-written manifest copied verbatim via
+# `manifest_override`; the values below mirror that manifest because
+# cargo-apk2 still needs them for the build. Keep the two in sync.
+[package.metadata.android]
+package = "com.aethermesh.p2p.qzkxvm"
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+manifest_override = "android/AndroidManifest.xml"
+# Java sources compiled into DEX by cargo-apk2 (no Gradle/Kotlin):
+# the foreground call service and the MediaProjection capture
+# activity (see android/java/org/aether/). They are only compiled
+# for the APK; host builds never touch them.
+java_sources = "android/java"
+use_aapt2 = true
+resources = "android/res"
+assets = "assets"
+apk_name = "AetherMesh"
+# The Slint Android renderer is Skia, which is C++: the `cc` crate
+# links `c++_shared` by default on Android (cc 1.12,
+# `get_cpp_link_stdlib`), so libaether.so may need libc++_shared.so
+# at runtime. libc++ is NOT a system library — the NDK's copy is not
+# the OS copy, and it must ship inside the APK. cargo-apk2 copies
+# `runtime_libs/<android-abi>/*.so` into `lib/<abi>/` of the APK;
+# CI stages the exact NDK 27.2 copy the library was linked against
+# into this folder before the packaging step (see ci.yml).
+#
+# The staged copy is NOT the launch-crash fix, and must never be
+# checked for the missing symbol: run #132's APK crashed at load
+# with `UnsatisfiedLinkError: dlopen failed: cannot locate symbol
+# "_ZNSt6__ndk113__hash_memoryEPKvm"`, and run #136 proved NDK 27.2's
+# libc++_shared.so does not export that symbol at all — the prebuilt
+# Skia binary (skia-bindings 0.157.0 `binary-cache`) was compiled
+# with AOSP clang 21 against 2026-era libc++ headers, in which
+# `std::hash` calls the external `std::__ndk1::__hash_memory`, while
+# NDK 27.2's libc++ (LLVM 18) has no such symbol (it left libc++
+# years before LLVM 17 and only came back in LLVM 21/AOSP). The fix
+# is in Rust: `src/libcxx_hash_memory.rs` defines the symbol itself
+# (CityHash64, the algorithm libc++'s `__hash_memory` computes) and
+# exports it from `libaether.so` on Android. CI proves it with
+# `llvm-nm -D` on the built library and again on the APK's copy.
+runtime_libs = "android/runtime-libs"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_NETWORK_STATE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_WIFI_STATE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CHANGE_WIFI_MULTICAST_STATE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_MICROPHONE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_CAMERA"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CAMERA"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.RECORD_AUDIO"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.POST_NOTIFICATIONS"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_IMAGES"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_VIDEO"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_AUDIO"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_EXTERNAL_STORAGE"
+max_sdk_version = 32
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_FINE_LOCATION"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_COARSE_LOCATION"
+
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.camera"
+required = false
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.camera.autofocus"
+required = false
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.microphone"
+required = false
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.wifi"
+required = false
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.location.gps"
+required = false
+
+[package.metadata.android.application]
+label = "AetherMesh"
+icon = "@mipmap/ic_launcher"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar"
+debuggable = false
+uses_cleartext_traffic = false
+
+[[package.metadata.android.application.activity]]
+name = "android.app.NativeActivity"
+label = "AetherMesh"
+exported = true
+launch_mode = "singleTask"
+config_changes = "orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode"
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "aether"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]
+
+[dev-dependencies]
+tokio = { workspace = true }
+tempfile = "3"
+# In-memory `keyring-core` sample store, so tests can exercise
+# the keychain-first store-key ordering
+# (`obtain_store_key_with_keychain`) against a working keychain
+# instead of the host's real one.
+keyring-core = { version = "1", features = ["sample"] }
+# Temporary diagnostic only (settings blank-page geometry test):
+# headless Slint testing backend + element search API. The
+# `renderer-software` feature turns on headless rendering so
+# `Window::take_snapshot()` paints for real.
+i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
+
+[lints]
+workspace = true

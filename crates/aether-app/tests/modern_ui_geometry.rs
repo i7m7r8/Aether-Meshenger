@@ -1,0 +1,391 @@
+//! Regression test (Modern UI): the chat list, message bubbles,
+//! profile overlay, organised Settings and empty states must all
+//! render at a 360px phone viewport.
+//!
+//! One test, one window: the headless testing backend supports a
+//! single window per test binary (a second `AppWindow::new()` in
+//! the same process falls back to winit and fails headless), so
+//! every phase below reuses the same window, exactly as
+//! `call_screen_geometry.rs` does.
+//!
+//! Headless geometry pattern, as in `call_screen_geometry.rs` /
+//! `settings_geometry.rs`: Slint's testing backend + software
+//! renderer, `take_snapshot()` pixel counts. Colour keys (all
+//! from the Signal palette, light by default): page background
+//! near-white #FFFFFF; Signal blue #2C6BED (unread badge, sender
+//! bubbles, verified pill, Add Contact, toggles, section
+//! accents); amber #E8A13A (one of the six accent swatches in
+//! Appearance). "Content" is anything not near-white.
+
+use aether::{AppWindow, ChatItem, MessageItem, PollOptionItem};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+#[derive(Default, Debug)]
+struct Counts {
+    non_bg: usize,
+    blue: usize,
+    amber: usize,
+}
+
+fn is_bg(p: slint::Rgba8Pixel) -> bool {
+    // Near-white page background and light surface fills.
+    p.r > 235 && p.g > 235 && p.b > 235
+}
+
+fn is_blue(p: slint::Rgba8Pixel) -> bool {
+    // Signal blue #2C6BED (44, 107, 237). Excludes white text
+    // (all channels high) and dark text (all channels low).
+    p.b >= 180 && p.r < 120 && p.g >= 60 && p.g <= 170
+}
+
+fn is_amber(p: slint::Rgba8Pixel) -> bool {
+    // Accent swatch #E8A13A (232, 161, 58).
+    p.r > 200 && p.g > 150 && p.b < 100
+}
+
+fn snapshot_counts(app: &AppWindow) -> Counts {
+    let buf = app.window().take_snapshot().expect("take_snapshot failed");
+    let (w, h) = (buf.width() as usize, buf.height() as usize);
+    let px = buf.as_slice();
+    let mut counts = Counts::default();
+    for y in 0..h {
+        for x in 0..w {
+            let p = px[y * w + x];
+            if !is_bg(p) {
+                counts.non_bg += 1;
+                if is_blue(p) {
+                    counts.blue += 1;
+                }
+                if is_amber(p) {
+                    counts.amber += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Count blue pixels in one rectangle (x0..x1, y0..y1).
+fn count_blue_in_rect(app: &AppWindow, x0: usize, x1: usize, y0: usize, y1: usize) -> usize {
+    let buf = app.window().take_snapshot().expect("take_snapshot failed");
+    let (w, h) = (buf.width() as usize, buf.height() as usize);
+    let px = buf.as_slice();
+    let mut n = 0usize;
+    for y in y0..y1.min(h) {
+        for x in x0..x1.min(w) {
+            if is_blue(px[y * w + x]) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn tick(ms: u64) {
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms));
+}
+
+fn show_page(app: &AppWindow, page: &str) {
+    app.set_current_page(SharedString::from("contacts"));
+    tick(100);
+    app.set_current_page(SharedString::from(page));
+    tick(200);
+}
+
+fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
+    ChatItem {
+        name: SharedString::from(name),
+        last_message: SharedString::from(last),
+        time: SharedString::from(time),
+        unread,
+        unread_text: SharedString::from(if unread > 99 {
+            "99+".to_string()
+        } else {
+            unread.to_string()
+        }),
+        initial: SharedString::from(
+            name.chars()
+                .next()
+                .map_or("?".to_string(), |c| c.to_uppercase().collect()),
+        ),
+    }
+}
+
+fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> MessageItem {
+    MessageItem {
+        id: SharedString::from(id),
+        sender: SharedString::from(sender),
+        text: SharedString::from(text),
+        is_mine,
+        time: SharedString::from("12:30"),
+        date_label: SharedString::from(""),
+        status: SharedString::from(status),
+        kind: SharedString::from("text"),
+        media_label: SharedString::from(""),
+        image: slint::Image::default(),
+        has_image: false,
+        reactions: SharedString::from(""),
+        reply_quote: SharedString::from(""),
+        voice_playing: false,
+        edited: false,
+        deleted: false,
+        forwarded_from: SharedString::from(""),
+        expiry_hint: SharedString::from(""),
+        download_progress: -1.0,
+        voice_waveform: ModelRc::new(VecModel::from(Vec::<f32>::new())),
+        poll_options: ModelRc::new(VecModel::from(Vec::<PollOptionItem>::new())),
+        poll_closed: false,
+        poll_can_close: false,
+        video_note_playing: false,
+        video_note_image: slint::Image::default(),
+        video_note_has_image: false,
+        video_note_progress: -1.0,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some(SharedString::from("software")),
+        },
+    )))
+    .expect("platform already initialized");
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(360, 800));
+    app.show().unwrap();
+
+    // --- Chat list: avatars, unread badge, previews, times. ---
+    app.set_chats(ModelRc::new(VecModel::from(vec![
+        chat("Alice", "Hello there — see you soon", "12:30", 3),
+        chat("Bob", "", "09:00", 0),
+    ])));
+    app.set_current_page(SharedString::from("chats"));
+    tick(200);
+    let counts = snapshot_counts(&app);
+    assert!(
+        counts.non_bg > 2_000,
+        "chat list should render, got {} content pixels",
+        counts.non_bg
+    );
+    // The blue unread badge (24px circle) + the "Me" avatar's
+    // blue ring: far more blue than a bare list would paint.
+    assert!(
+        counts.blue > 100,
+        "chat list should paint the blue unread badge / avatar ring, got {} blue pixels",
+        counts.blue
+    );
+    // The unread badge itself: blue in the rows' right edge
+    // (x 300..360), below the header/search/folder tabs and
+    // above the bottom nav — the badge circle plus the blue
+    // unread time. The folder-tab pill and compose button are
+    // blue too, but they sit left / above this band.
+    let badge_blue = count_blue_in_rect(&app, 300, 360, 150, 700);
+    assert!(
+        badge_blue > 200,
+        "unread chat row should paint the blue badge / time at the right edge, got {badge_blue} blue pixels in the rows band"
+    );
+    // Open the unread chat: the empty conversation shows the
+    // "End-to-end encrypted" pill in blue, and the header
+    // paints — the list badge is gone with the list, so the
+    // pill is what keeps blue on screen.
+    app.set_current_chat(SharedString::from("Alice"));
+    app.set_current_chat_kind(SharedString::from("direct"));
+    tick(200);
+    let counts = snapshot_counts(&app);
+    assert!(
+        counts.blue > 50,
+        "open unread chat should keep blue on screen (encryption pill), got {} blue pixels",
+        counts.blue
+    );
+
+    // --- Search empty state: "Clear search", no Add Contact. ---
+    app.set_current_chat(SharedString::from(""));
+    app.set_chats(ModelRc::new(VecModel::from(Vec::<ChatItem>::new())));
+    app.set_current_page(SharedString::from("chats"));
+    tick(200);
+    // No search: the empty state paints, including the blue
+    // "Add Contact" pill.
+    let plain = snapshot_counts(&app);
+    assert!(
+        plain.non_bg > 2_000,
+        "empty chat list should render, got {} content pixels",
+        plain.non_bg
+    );
+    assert!(
+        plain.blue > 3_000,
+        "empty chat list should show the blue Add Contact button, got {} blue pixels",
+        plain.blue
+    );
+    // With a search that matches nothing: the empty state paints
+    // instead, with the grey "Clear search" pill — and no blue
+    // Add Contact button. Blue is used elsewhere in the list
+    // (folder-tab pill, compose button, bottom-nav active tab),
+    // so the check is differential: the two states differ only
+    // in the search text, so every other blue element paints
+    // identically in both, and the 180x48 blue Add Contact pill
+    // is the only difference.
+    app.set_search_text(SharedString::from("zzz-no-match"));
+    tick(200);
+    let searched = snapshot_counts(&app);
+    assert!(
+        searched.non_bg > 2_000,
+        "search empty state should render, got {} content pixels",
+        searched.non_bg
+    );
+    assert!(
+        plain.blue > searched.blue + 3_000,
+        "search empty state must drop the blue Add Contact button, plain has {} blue pixels vs searched {}",
+        plain.blue,
+        searched.blue
+    );
+    app.set_search_text(SharedString::from(""));
+
+    // --- Message bubbles: blue own bubbles, grey peer bubble. ---
+    app.set_current_chat(SharedString::from("Alice"));
+    app.set_current_chat_kind(SharedString::from("direct"));
+    app.set_current_chat_initial(SharedString::from("A"));
+    app.set_messages(ModelRc::new(VecModel::from(vec![
+        // Date separator: the first message of the day carries
+        // the label, so the pill above it must paint.
+        {
+            let mut m1 = message("m1", "Me", "Hello Alice", true, "read");
+            m1.date_label = SharedString::from("Today");
+            m1
+        },
+        message("m2", "Alice", "Hi! How are you?", false, "delivered"),
+        message("m3", "Me", "Still sending…", true, "queued"),
+    ])));
+    show_page(&app, "chats");
+    let counts = snapshot_counts(&app);
+    assert!(
+        counts.non_bg > 5_000,
+        "conversation should render, got {} content pixels",
+        counts.non_bg
+    );
+    // Two own messages paint blue sender bubbles; the peer
+    // message is light grey. White "✓✓ Read" ticks sit on the
+    // blue, so blue fill is the check — not the tick colour.
+    assert!(
+        counts.blue > 5_000,
+        "own messages should paint blue sender bubbles, got {} blue pixels",
+        counts.blue
+    );
+
+    // --- Empty conversation: "No messages yet" + E2E pill. ---
+    app.set_messages(ModelRc::new(VecModel::from(Vec::<MessageItem>::new())));
+    tick(200);
+    let counts = snapshot_counts(&app);
+    assert!(
+        counts.non_bg > 2_000,
+        "empty conversation should render, got {} content pixels",
+        counts.non_bg
+    );
+    // The "End-to-end encrypted" pill is blue text on a blue rim.
+    assert!(
+        counts.blue > 50,
+        "empty conversation should paint the blue encryption pill, got {} blue pixels",
+        counts.blue
+    );
+
+    // --- Profile overlay: own, then verified peer, then closed. ---
+    // Settings baseline (no overlay): the amber accent swatch in
+    // Appearance paints (~a 40px circle of #E8A13A). Closing the
+    // overlay must return the page to exactly this — the swatch
+    // stays, the overlay's Verified pill goes.
+    show_page(&app, "settings");
+    let settings_baseline = snapshot_counts(&app);
+    app.set_profile_visible(true);
+    app.set_profile_kind(SharedString::from("own"));
+    app.set_profile_name(SharedString::from("Tester"));
+    app.set_profile_initial(SharedString::from("T"));
+    app.set_profile_peer_id(SharedString::from(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ));
+    app.set_profile_safety_number(SharedString::from("1234 5678 9012"));
+    app.set_profile_path(SharedString::from(
+        "This device · your identity — no server, no account",
+    ));
+    show_page(&app, "settings");
+    let own = snapshot_counts(&app);
+    assert!(
+        own.non_bg > 2_000,
+        "own profile overlay should render, got {} content pixels",
+        own.non_bg
+    );
+    assert!(
+        own.blue > 100,
+        "own profile should paint the blue avatar ring, got {} blue pixels",
+        own.blue
+    );
+    // Peer profile, verified: the blue "✓ Verified" pill paints.
+    app.set_profile_kind(SharedString::from("peer"));
+    app.set_profile_name(SharedString::from("Alice"));
+    app.set_profile_initial(SharedString::from("A"));
+    app.set_profile_peer_id(SharedString::from("alice-endpoint-id"));
+    app.set_profile_verified(true);
+    app.set_profile_path(SharedString::from("Direct P2P · direct address known"));
+    tick(200);
+    let peer = snapshot_counts(&app);
+    assert!(
+        peer.blue > 50,
+        "verified peer profile should paint the blue Verified pill, got {} blue pixels",
+        peer.blue
+    );
+    // Closing the overlay removes it: the page returns to the
+    // pre-overlay baseline — the amber accent swatch (#E8A13A)
+    // stays, the overlay's Verified pill is gone.
+    app.set_profile_visible(false);
+    tick(200);
+    let closed = snapshot_counts(&app);
+    assert!(
+        closed.amber.abs_diff(settings_baseline.amber) < 100,
+        "closed profile overlay should restore the Settings page (amber swatch only), got {} amber pixels (baseline: {})",
+        closed.amber,
+        settings_baseline.amber
+    );
+
+    // --- Organised Settings: grouped sections, plus the
+    // push-notifications section in MESSAGES & PRIVACY. ---
+    app.set_my_fingerprint(SharedString::from(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ));
+    app.set_my_safety_number(SharedString::from("1234 5678 9012"));
+    app.set_display_name(SharedString::from("Tester"));
+    // The push status + endpoint texts only paint when the
+    // properties are set, so set realistic values: the
+    // not-registered status from `push_status_text` and a
+    // UnifiedPush endpoint description as
+    // `PushEndpoint::describe` produces it.
+    app.set_push_status(SharedString::from(
+        "Push: not registered — no UnifiedPush distributor found on this device yet. Install one (e.g. ntfy) and reopen Settings to register.",
+    ));
+    app.set_push_endpoint(SharedString::from("UnifiedPush via ntfy.example.com"));
+    app.window().set_size(slint::PhysicalSize::new(360, 4000));
+    tick(200);
+    let counts = snapshot_counts(&app);
+    assert!(
+        counts.non_bg > 50_000,
+        "full settings page should paint in a tall window, got {} content pixels",
+        counts.non_bg
+    );
+    // Blue on the full page: the on-state toggles (52x32 blue
+    // pills), the blue Register push button, and the blue
+    // accent swatch.
+    assert!(
+        counts.blue > 300,
+        "settings should paint blue toggles / buttons / swatch, got {} blue pixels",
+        counts.blue
+    );
+    // The push section paints blue controls when notifications
+    // are on: the Notifications toggle itself plus the Register
+    // push button.
+    assert!(
+        counts.blue > 3_000,
+        "push section should paint the blue Notifications toggle + Register button, got {} blue pixels",
+        counts.blue
+    );
+}

@@ -1,0 +1,19 @@
+[package]
+name = "aether-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "aether desktop binary: thin entry point over the aether-app library"
+
+# The desktop binary is `aether` (same binary name as before).
+[[bin]]
+name = "aether"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+aether-app = { path = "../aether-app" }
+
+[lints]
+workspace = true

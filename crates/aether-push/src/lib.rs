@@ -1,0 +1,118 @@
+//! Push notifications for aether: `UnifiedPush`, FCM (sender-side),
+//! local notifications, and the incoming-call ringtone.
+//!
+//! # Why this crate exists
+//!
+//! aether is serverless: there is no application server to hold a
+//! push credential or to decide who gets woken. Push therefore has
+//! two halves, both implemented here:
+//!
+//! - **Receiving (this device):** a [`UnifiedPush`] registration with
+//!   a distributor the user already runs (ntfy, `NextPush`, …). The
+//!   distributor gives this device a capability URL — the push
+//!   endpoint — which is published to contacts (in the v2 invite
+//!   and in the signed DHT record's user data, see
+//!   [`PushEndpoint`]) so a peer can wake this device.
+//! - **Sending (to a peer):** when a message cannot be delivered
+//!   directly, the sender POSTs an opaque wake-up ping to the
+//!   peer's endpoint. The ping carries **only** the sender's public
+//!   endpoint id (`aether-wake-v1:<hex>`, see [`WakePing`]) — never
+//!   message content, never a sender name, never a timestamp. On
+//!   receipt the app dials the sender over P2P and fetches the real
+//!   message through the existing encrypted session.
+//!
+//! # FCM, honestly
+//!
+//! Google push (FCM) is implemented as far as pure Rust allows —
+//! see [`fcm`] for the full gap analysis. The short version: the
+//! *token* can only be minted by the Firebase Messaging SDK (a
+//! Java AAR), which the cargo-apk2 build cannot package, and the
+//! *sender side* needs the recipient's Firebase project
+//! service-account credential, which has no safe distribution
+//! story in a serverless app. Everything that does not need the
+//! SDK is implemented (token storage/exchange types, FCM v1 send
+//! over HTTPS, service-account `OAuth2` minting), and the missing
+//! piece is documented, not faked.
+//!
+//! # What this crate does not do
+//!
+//! - It never sends message content to any push service. The only
+//!   bytes that leave the device toward a distributor / FCM are the
+//!   wake ping (sender endpoint id) and, for FCM, the recipient's
+//!   own registration token, which the recipient published.
+//! - It never invents a push endpoint. A peer is only woken when a
+//!   real endpoint was learned from that peer (invite, DHT record)
+//!   and stored on their contact.
+//! - It has no Android code: platform bridges (JNI, the Java
+//!   `PushReceiver` / `PushNotifications` helpers) live in
+//!   `aether-app/src/push.rs` and call into this crate through the
+//!   [`LocalNotifier`] / [`RingtonePlayer`] traits.
+
+mod endpoint;
+mod fcm;
+mod notifier;
+mod ringtone;
+mod sender;
+mod state;
+mod unifiedpush;
+
+pub use endpoint::{
+    PushEndpoint, MAX_PUSH_USER_DATA_BYTES, PUSH_USER_DATA_PREFIX, UP_ENDPOINT_MAX_BYTES,
+};
+pub use fcm::{
+    AccessToken, FcmSender, FcmServiceAccount, FcmToken, FCM_GAP, FCM_V1_BASE_URL,
+    GOOGLE_OAUTH2_TOKEN_URL,
+};
+pub use notifier::{CommandNotifier, LocalNotifier, NoopNotifier};
+pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
+pub use sender::{
+    decide_notification, should_notify, NotificationContext, NotificationDecision, PushManager,
+    WakeOutcome,
+};
+pub use state::{load_push_state, save_push_state, PushState, PUSH_STATE_FILE_NAME};
+pub use unifiedpush::{
+    RegistrationFailureReason, UnifiedPushSender, WakePing, PUSH_MESSAGE_MAX_BYTES,
+};
+pub use unifiedpush::{
+    UP_ACTION_MESSAGE, UP_ACTION_MESSAGE_ACK, UP_ACTION_NEW_ENDPOINT,
+    UP_ACTION_RAISE_TO_FOREGROUND, UP_ACTION_REGISTER, UP_ACTION_REGISTRATION_FAILED,
+    UP_ACTION_TEMP_UNAVAILABLE, UP_ACTION_UNREGISTER, UP_ACTION_UNREGISTERED, UP_DUMMY_APP_PACKAGE,
+    UP_REGISTRATION_DESCRIPTION,
+};
+
+/// Errors from the push layer.
+#[derive(Debug, thiserror::Error)]
+pub enum PushError {
+    /// The endpoint (`UnifiedPush` URL or FCM token) is malformed.
+    #[error("invalid push endpoint: {0}")]
+    InvalidEndpoint(String),
+    /// The HTTP request to a distributor / FCM failed.
+    #[error("push HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    /// The push service rejected the request (non-2xx).
+    #[error("push service rejected the request (HTTP {status}): {body}")]
+    Rejected {
+        /// HTTP status code.
+        status: u16,
+        /// Response body, truncated for logging.
+        body: String,
+    },
+    /// An FCM operation needs the Firebase Messaging SDK, which
+    /// this build cannot package (see [`fcm::FCM_GAP`]).
+    #[error("FCM needs the Firebase Messaging SDK: {0}")]
+    FcmSdkRequired(String),
+    /// An FCM send needs a service-account credential for the
+    /// recipient's Firebase project, and none was supplied (see
+    /// [`fcm::FCM_GAP`]).
+    #[error("FCM send needs the recipient project credential: {0}")]
+    FcmCredentialsMissing(String),
+    /// A stored push credential could not be parsed.
+    #[error("invalid push credential: {0}")]
+    InvalidCredential(String),
+    /// The push state file could not be read or written.
+    #[error("push state storage failed: {0}")]
+    Storage(#[from] std::io::Error),
+    /// The push state file could not be parsed.
+    #[error("push state file is not valid JSON: {0}")]
+    InvalidState(#[from] serde_json::Error),
+}

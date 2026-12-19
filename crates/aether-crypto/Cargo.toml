@@ -1,0 +1,31 @@
+[package]
+name = "aether-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Quantum-resistant cryptography for aether: hybrid ML-KEM-768 + X25519, hybrid ML-DSA-65 + Ed25519, Double Ratchet, Noise IK"
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+blake3 = { workspace = true }
+sha2 = { workspace = true }
+hkdf = { workspace = true }
+chacha20poly1305 = { workspace = true }
+x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
+pqcrypto-kyber = { workspace = true }
+pqcrypto-dilithium = { workspace = true }
+pqcrypto-traits = { workspace = true }
+keyring = "4"
+argon2 = "0.6"
+
+[dev-dependencies]
+rand = { workspace = true }
+
+[lints]
+workspace = true

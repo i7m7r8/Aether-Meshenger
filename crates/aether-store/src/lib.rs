@@ -1,0 +1,69 @@
+#![allow(clippy::result_large_err)]
+//! Local-first encrypted storage for aether.
+//!
+//! `clippy::result_large_err` is allowed crate-wide: the error type
+//! wraps `redb::TransactionError`, which is inherently ~160 bytes,
+//! and boxing it would churn every store API for no benefit.
+//!
+//! Storage is a `redb` database on the local device. Values are
+//! ChaCha20-Poly1305 encrypted with a 32-byte database key *before*
+//! they are written to redb, so the file on disk is not plaintext.
+//! Keys (ids) are not secret and are stored in clear.
+//!
+//! The database key itself is the caller's responsibility in v1:
+//! derive it from a passphrase with HKDF (see `open_with_passphrase`)
+//! and, in production, keep it in the OS keychain. Keychain
+//! integration (macOS Keychain / Windows DPAPI / Linux Secret Service)
+//! integration (macOS Keychain / Windows DPAPI / Linux Secret Service)
+//! is not wired here — `Store::open` takes the key
+//! explicitly so the caller can see exactly where it comes from.
+
+pub mod emoji_sets;
+pub mod records;
+pub mod store;
+
+pub use records::{
+    ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord,
+    PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, PollVoteRecord, ReactionRecord,
+    SettingsRecord,
+};
+pub use store::Store;
+
+/// Errors returned by this crate.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The underlying database reported an error.
+    #[error("database error: {0}")]
+    Database(#[from] redb::DatabaseError),
+    /// A redb transaction failed.
+    #[error("transaction error: {0}")]
+    Transaction(#[from] redb::TransactionError),
+    /// A table operation failed.
+    #[error("table error: {0}")]
+    Table(#[from] redb::TableError),
+    /// A storage-level error.
+    #[error("storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+    /// A commit failed.
+    #[error("commit error: {0}")]
+    Commit(#[from] redb::CommitError),
+    /// JSON (de)serialisation failed.
+    #[error("serialisation error: {0}")]
+    Serde(#[from] serde_json::Error),
+    /// A filesystem I/O error (for example creating the data directory).
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A record was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// A value failed validation (for example a custom emoji set
+    /// with an empty name, a duplicate name, or no emoji).
+    #[error("invalid value: {0}")]
+    Invalid(String),
+    /// Encryption / decryption failed.
+    #[error("crypto error: {0}")]
+    Crypto(#[from] aether_crypto::CryptoError),
+}
+
+/// Result type for this crate.
+pub type Result<T> = std::result::Result<T, StoreError>;

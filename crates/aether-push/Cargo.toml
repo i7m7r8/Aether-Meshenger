@@ -1,0 +1,37 @@
+[package]
+name = "aether-push"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Push notifications for aether: UnifiedPush, FCM sender-side, local notifications and ringtone"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+# Sender-side HTTPS POSTs (UnifiedPush wake ping, FCM v1 send,
+# Google OAuth2 token exchange). reqwest 0.13 with rustls is
+# already in the workspace tree (iroh depends on it), so this
+# adds no new TLS stack; default features are off so no
+# native-TLS / system verifier is pulled in.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
+# Base64url encoding of the push endpoint inside invites.
+base64 = "0.22"
+# Endpoint URL validation.
+url = "2"
+# RS256 signing of the Google service-account JWT used to mint an
+# OAuth2 access token for FCM v1 sends. The JWT construction
+# itself is standard (RFC 7519 + RFC 7518 RS256) and the signature
+# is verified in tests. The `pkcs1v15` feature gates the
+# PKCS#1 v1.5 signing/verification API.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

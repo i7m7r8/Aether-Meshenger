@@ -1,0 +1,310 @@
+//! A aether identity: long-term hybrid signing + hybrid KEM keys.
+//!
+//! There is no username, phone number or account. An identity *is* its
+//! public keys. The fingerprint is `BLAKE3(signing_public || kem_public)`.
+//! Peers are addressed by fingerprint / endpoint id and verified by
+//! comparing safety numbers out of band.
+
+use serde::{Deserialize, Serialize};
+
+use crate::hash::{fingerprint_hex, safety_number};
+use crate::kem::HybridKemKeypair;
+use crate::sig::{HybridSigningKeypair, HybridVerifyingKey};
+use crate::{CryptoError, Result};
+
+/// Magic bytes at the start of a serialised identity (see
+/// [`Identity::to_bytes`]).
+const IDENTITY_MAGIC: &[u8; 6] = b"YZID01";
+/// Magic bytes at the start of serialised public identity bytes (see
+/// [`Identity::public_identity_bytes`]).
+const PUBLIC_IDENTITY_MAGIC: &[u8; 6] = b"YZPB01";
+
+fn write_field(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(field);
+}
+
+fn read_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
+    if bytes.len() < *offset + 4 {
+        return Err(CryptoError::InvalidInput(
+            "truncated identity: missing field length".to_string(),
+        ));
+    }
+    let len = u32::from_le_bytes(
+        bytes[*offset..*offset + 4]
+            .try_into()
+            .map_err(|_| CryptoError::InvalidInput("bad field length".to_string()))?,
+    ) as usize;
+    *offset += 4;
+    if bytes.len() < *offset + len {
+        return Err(CryptoError::InvalidInput(
+            "truncated identity: field extends past the end".to_string(),
+        ));
+    }
+    let field = bytes[*offset..*offset + len].to_vec();
+    *offset += len;
+    Ok(field)
+}
+
+/// A local identity (holds secret keys — keep in encrypted storage).
+pub struct Identity {
+    signing: HybridSigningKeypair,
+    kem: HybridKemKeypair,
+}
+
+impl Identity {
+    /// Generate a fresh identity.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self {
+            signing: HybridSigningKeypair::generate(),
+            kem: HybridKemKeypair::generate(),
+        }
+    }
+
+    /// Public signing key.
+    #[must_use]
+    pub fn signing_public(&self) -> HybridVerifyingKey {
+        self.signing.verifying_key()
+    }
+
+    /// Public KEM key.
+    #[must_use]
+    pub fn kem_public(&self) -> crate::kem::HybridKemPublicKey {
+        self.kem.public_key()
+    }
+
+    /// Sign a message with the hybrid signing key.
+    #[must_use]
+    pub fn sign(&self, message: &[u8]) -> crate::sig::HybridSignature {
+        self.signing.sign(message)
+    }
+
+    /// Encapsulate a shared secret to a peer's KEM public key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn encapsulate_to(
+        public: &crate::kem::HybridKemPublicKey,
+    ) -> crate::Result<([u8; 32], Vec<u8>)> {
+        HybridKemKeypair::encapsulate(public)
+    }
+
+    /// Decapsulate a ciphertext addressed to this identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn decapsulate(&self, ciphertext: &[u8]) -> crate::Result<[u8; 32]> {
+        self.kem.decapsulate(ciphertext)
+    }
+
+    /// Fingerprint of this identity's public keys.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut bytes = self.signing_public().to_bytes();
+        bytes.extend_from_slice(&self.kem_public().to_bytes());
+        fingerprint_hex(&bytes)
+    }
+
+    /// Safety number against a remote fingerprint.
+    #[must_use]
+    pub fn safety_number_against(&self, remote_fingerprint: &str) -> String {
+        safety_number(&self.fingerprint(), remote_fingerprint)
+    }
+
+    /// Serialise this identity, including its secret keys, to bytes.
+    ///
+    /// Format (v1):
+    /// ```text
+    /// magic "YZID01" (6 bytes)
+    /// u32 little-endian length || Ed25519 secret key (32 bytes)
+    /// u32 little-endian length || ML-DSA restorable secret: the raw
+    ///   secret key (4032 bytes) followed by the public key (1952 bytes)
+    /// u32 little-endian length || ML-KEM secret key (2400 bytes)
+    /// u32 little-endian length || X25519 secret key (32 bytes)
+    /// ```
+    /// The ML-DSA public key is stored alongside its secret key because
+    /// it cannot be derived from the secret key alone (see
+    /// [`HybridSigningKeypair::mldsa_secret_bytes`]). The ML-KEM public
+    /// key is not stored: it is embedded in the ML-KEM secret key.
+    ///
+    /// These bytes contain secret key material: store them encrypted
+    /// (see [`crate::persist::IdentityStore`]) and never transmit them.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = IDENTITY_MAGIC.to_vec();
+        write_field(&mut out, &self.signing.ed25519_secret_bytes());
+        write_field(&mut out, &self.signing.mldsa_secret_bytes());
+        write_field(&mut out, &self.kem.mlkem_secret_bytes());
+        write_field(&mut out, &self.kem.x25519_secret_bytes());
+        out
+    }
+
+    /// Restore an identity from bytes produced by [`Identity::to_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes have the wrong magic, are
+    /// truncated, or hold keys of the wrong length or format.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < IDENTITY_MAGIC.len() || &bytes[..IDENTITY_MAGIC.len()] != IDENTITY_MAGIC {
+            return Err(CryptoError::InvalidInput(
+                "bad identity magic (expected YZID01)".to_string(),
+            ));
+        }
+        let mut offset = IDENTITY_MAGIC.len();
+        let ed25519_field = read_field(bytes, &mut offset)?;
+        let mldsa_field = read_field(bytes, &mut offset)?;
+        let mlkem_field = read_field(bytes, &mut offset)?;
+        let x25519_field = read_field(bytes, &mut offset)?;
+        if offset != bytes.len() {
+            return Err(CryptoError::InvalidInput(
+                "trailing bytes after identity".to_string(),
+            ));
+        }
+        let ed25519_secret: [u8; 32] = ed25519_field
+            .try_into()
+            .map_err(|_| CryptoError::InvalidInput("Ed25519 secret must be 32 bytes".into()))?;
+        let x25519_secret: [u8; 32] = x25519_field
+            .try_into()
+            .map_err(|_| CryptoError::InvalidInput("X25519 secret must be 32 bytes".into()))?;
+        let signing = HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field)?;
+        let kem = HybridKemKeypair::from_secret_bytes(mlkem_field, x25519_secret)?;
+        Ok(Self { signing, kem })
+    }
+
+    /// The public half of this identity (no secrets).
+    #[must_use]
+    pub fn to_public_identity(&self) -> PublicIdentity {
+        PublicIdentity {
+            signing_public: self.signing_public().to_bytes(),
+            kem_public: self.kem_public().to_bytes(),
+        }
+    }
+
+    /// Serialise the public half of this identity to bytes.
+    ///
+    /// Format (v1): magic `"YZPB01"` (6 bytes), then two
+    /// u32 little-endian length-prefixed fields: the serialised hybrid
+    /// signing public key, then the serialised hybrid KEM public key.
+    /// Parse with [`PublicIdentity::from_bytes`]. These bytes are safe
+    /// to share with a peer.
+    #[must_use]
+    pub fn public_identity_bytes(&self) -> Vec<u8> {
+        let public = self.to_public_identity();
+        let mut out = PUBLIC_IDENTITY_MAGIC.to_vec();
+        write_field(&mut out, &public.signing_public);
+        write_field(&mut out, &public.kem_public);
+        out
+    }
+}
+
+/// Public identity as shared with a peer (no secrets).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicIdentity {
+    /// Serialised hybrid signing public key.
+    pub signing_public: Vec<u8>,
+    /// Serialised hybrid KEM public key.
+    pub kem_public: Vec<u8>,
+}
+
+impl PublicIdentity {
+    /// Fingerprint of this public identity.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut bytes = self.signing_public.clone();
+        bytes.extend_from_slice(&self.kem_public);
+        fingerprint_hex(&bytes)
+    }
+
+    /// Parse public identity bytes produced by
+    /// [`Identity::public_identity_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes have the wrong magic, are
+    /// truncated, or hold keys of the wrong length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < PUBLIC_IDENTITY_MAGIC.len()
+            || &bytes[..PUBLIC_IDENTITY_MAGIC.len()] != PUBLIC_IDENTITY_MAGIC
+        {
+            return Err(CryptoError::InvalidInput(
+                "bad public identity magic (expected YZPB01)".to_string(),
+            ));
+        }
+        let mut offset = PUBLIC_IDENTITY_MAGIC.len();
+        let signing_public = read_field(bytes, &mut offset)?;
+        let kem_public = read_field(bytes, &mut offset)?;
+        if offset != bytes.len() {
+            return Err(CryptoError::InvalidInput(
+                "trailing bytes after public identity".to_string(),
+            ));
+        }
+        // Validate the key shapes, so a corrupt blob is rejected here
+        // instead of later at first use.
+        HybridVerifyingKey::from_bytes(&signing_public)?;
+        crate::kem::HybridKemPublicKey::from_bytes(&kem_public)?;
+        Ok(Self {
+            signing_public,
+            kem_public,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_fingerprint_is_stable() {
+        let id = Identity::generate();
+        assert_eq!(id.fingerprint().len(), 64);
+        let other = Identity::generate();
+        assert_ne!(id.fingerprint(), other.fingerprint());
+        assert_ne!(id.safety_number_against(&other.fingerprint()), "");
+    }
+
+    #[test]
+    fn identity_round_trips_with_secrets_intact() {
+        let id = Identity::generate();
+        let restored = Identity::from_bytes(&id.to_bytes()).unwrap();
+        assert_eq!(restored.fingerprint(), id.fingerprint());
+        assert_eq!(restored.to_public_identity(), id.to_public_identity());
+        // Signing still works and verifies against the original public key.
+        let sig = restored.sign(b"still me");
+        assert!(HybridSigningKeypair::verify(&id.signing_public(), b"still me", &sig).is_ok());
+        // KEM still works: encapsulate to the restored public key,
+        // decapsulate with the original identity, and vice versa.
+        let (ss1, ct) = Identity::encapsulate_to(&restored.kem_public()).unwrap();
+        assert_eq!(id.decapsulate(&ct).unwrap(), ss1);
+        let (ss2, ct2) = Identity::encapsulate_to(&id.kem_public()).unwrap();
+        assert_eq!(restored.decapsulate(&ct2).unwrap(), ss2);
+    }
+
+    #[test]
+    fn identity_from_bytes_rejects_bad_input() {
+        let id = Identity::generate();
+        let bytes = id.to_bytes();
+        assert!(Identity::from_bytes(b"nonsense").is_err());
+        assert!(Identity::from_bytes(&bytes[..20]).is_err());
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(Identity::from_bytes(&bad_magic).is_err());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(Identity::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn public_identity_bytes_round_trip() {
+        let id = Identity::generate();
+        let bytes = id.public_identity_bytes();
+        let parsed = PublicIdentity::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, id.to_public_identity());
+        assert_eq!(parsed.fingerprint(), id.fingerprint());
+        assert!(PublicIdentity::from_bytes(b"junk").is_err());
+        assert!(PublicIdentity::from_bytes(&bytes[..10]).is_err());
+    }
+}

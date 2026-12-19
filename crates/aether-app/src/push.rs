@@ -1,0 +1,964 @@
+//! Push wiring for the app: UnifiedPush registration, the
+//! distributor event forwarder, local notifications, and the
+//! incoming-call ringtone.
+//!
+//! The platform-independent push logic lives in `aether-push`
+//! (endpoints, wake pings, the notification sender, the ringtone
+//! controller). This module is the app's seam to it:
+//!
+//! - **Android:** JNI bridges to the Java `PushConnector` /
+//!   `PushNotifications` helpers, the native callbacks the Java
+//!   `PushReceiver` calls into (registered the same way as the
+//!   screen-capture `onFrame` native in `android.rs`), and the
+//!   forwarder thread that turns distributor events into
+//!   [`NodeRequest`]s (`WakeFetch` on a wake ping, `PublishPush`
+//!   when our endpoint changes).
+//! - **Desktop:** [`CommandNotifier`] (`notify-send`) for local
+//!   notifications and no ringtone / distributor — UnifiedPush is
+//!   an Android IPC protocol, so there is nothing to register
+//!   with on desktop.
+//!
+//! The notifications toggle becomes real here: [`start_push`]
+//! registers with a distributor when notifications are on,
+//! [`apply_notifications_setting`] (un)registers when the toggle
+//! changes, and [`notify_for_incoming_message`] is the hook the
+//! message path calls for every incoming message.
+
+use std::sync::Arc;
+// `Mutex` is only used by the Android-gated push event channel
+// (see `PUSH_EVENT_TX` below), so the import is gated too —
+// otherwise the host build warns about an unused import.
+#[cfg(target_os = "android")]
+use std::sync::Mutex;
+
+use aether_push::{LocalNotifier, PushEndpoint, PushManager, RingtonePlayer};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::{AppState, NodeRequest};
+
+/// A distributor event delivered by the Java `PushReceiver`.
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug)]
+pub enum PushEvent {
+    /// The distributor issued (or re-issued) our endpoint.
+    NewEndpoint {
+        /// Connection token, echoed for verification.
+        token: String,
+        /// Endpoint URL.
+        endpoint: String,
+        /// Message id to ack, if the distributor sent one (the
+        /// ACK is already sent from Java; this is informational).
+        #[allow(dead_code)]
+        id: Option<String>,
+    },
+    /// A push message arrived: the raw POST body the sender sent
+    /// to our endpoint. For aether this is a [`aether_push::WakePing`].
+    Message {
+        /// Connection token, echoed for verification.
+        token: String,
+        /// Raw message bytes.
+        bytes: Vec<u8>,
+        /// Message id to ack, if the distributor sent one (the
+        /// ACK is already sent from Java; this is informational).
+        #[allow(dead_code)]
+        id: Option<String>,
+    },
+    /// The distributor refused the registration.
+    RegistrationFailed {
+        /// Connection token, echoed for verification.
+        token: String,
+        /// Spec reason (`INTERNAL_ERROR` / `NETWORK` /
+        /// `ACTION_REQUIRED` / `VAPID_REQUIRED`), if sent.
+        reason: Option<String>,
+    },
+    /// The distributor unregistered us.
+    Unregistered {
+        /// Connection token, echoed for verification.
+        token: String,
+    },
+    /// The push server is temporarily down.
+    TempUnavailable {
+        /// Connection token, echoed for verification.
+        token: String,
+        /// Fallback distributor the distributor suggests, if any.
+        /// Logged, not auto-followed: switching distributors
+        /// changes where wake pings go, so it needs the user's
+        /// choice, not a silent switch.
+        use_distributor: Option<String>,
+    },
+}
+
+/// Channel the native callbacks forward distributor events into,
+/// mirroring `SCREEN_TX` in `android.rs`: a std channel, because
+/// the Java receiver calls into Rust on arbitrary binder threads
+/// and the forwarder thread owns the receive end.
+#[cfg(target_os = "android")]
+static PUSH_EVENT_TX: Mutex<Option<std::sync::mpsc::Sender<PushEvent>>> = Mutex::new(None);
+
+/// Whether the `PushReceiver` natives were registered this
+/// process lifetime (registration is once; a second activity
+/// re-creation must not re-register).
+#[cfg(target_os = "android")]
+static PUSH_NATIVES_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Build a [`PushManager`] for `data_dir` with the platform
+/// backends: Android JNI notification + ringtone, desktop
+/// `notify-send` + no ringtone.
+#[must_use]
+pub fn new_push_manager(data_dir: &std::path::Path) -> PushManager {
+    PushManager::new(data_dir, platform_notifier(), platform_ringtone())
+}
+
+/// The platform local notifier: Android JNI on Android,
+/// `notify-send` elsewhere.
+#[must_use]
+pub fn platform_notifier() -> Arc<dyn LocalNotifier> {
+    #[cfg(target_os = "android")]
+    {
+        Arc::new(AndroidNotifier)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Arc::new(aether_push::CommandNotifier)
+    }
+}
+
+/// The platform ringtone player: Android JNI on Android, silent
+/// elsewhere (no system ringtone API is wired on desktop yet).
+#[must_use]
+pub fn platform_ringtone() -> Arc<dyn RingtonePlayer> {
+    #[cfg(target_os = "android")]
+    {
+        Arc::new(AndroidRingtone)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Arc::new(aether_push::NoopRingtone)
+    }
+}
+
+/// Pick the distributor to register with: the stored one when it
+/// is still installed, else the first discovered one, else none.
+/// Pure, so the choice is unit-tested here.
+#[must_use]
+pub fn choose_distributor(stored: Option<&str>, discovered: &[String]) -> Option<String> {
+    if let Some(stored) = stored {
+        if discovered.iter().any(|package| package == stored) {
+            return Some(stored.to_string());
+        }
+    }
+    discovered.first().cloned()
+}
+
+/// Start push for the app: register the `PushReceiver` natives
+/// and the event forwarder (Android), then register with a
+/// distributor when notifications are on. Safe to call once at
+/// startup; on desktop this only logs (`UnifiedPush` is Android-only).
+pub fn start_push(state: &Arc<AppState>) {
+    #[cfg(target_os = "android")]
+    {
+        register_push_natives();
+        let (tx, rx) = std::sync::mpsc::channel::<PushEvent>();
+        if let Ok(mut guard) = PUSH_EVENT_TX.lock() {
+            *guard = Some(tx);
+        }
+        // Forwarder thread: distributor events arrive on Java
+        // binder threads; this thread owns the receive end and
+        // hands each event to the runtime as a task, so the
+        // handler can await the node channel and the store.
+        let state_for_forwarder = state.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = rx.recv() {
+                let state_clone = state_for_forwarder.clone();
+                state_for_forwarder.runtime.spawn(async move {
+                    handle_push_event(&state_clone, event).await;
+                });
+            }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        info!("push: UnifiedPush is Android-only; desktop uses local notifications only");
+        let _ = state;
+    }
+    // Registration itself is async-free JNI + a file write; run
+    // it on the runtime so startup never blocks on it.
+    let state_clone = state.clone();
+    state.runtime.spawn(async move {
+        ensure_push_registered(&state_clone);
+    });
+}
+
+/// Register with a distributor when notifications are on, or do
+/// nothing when they are off / no distributor is installed.
+/// Re-registers on every start with the same token (the spec
+/// asks connectors to re-register on start, so a distributor
+/// that lost the registration re-learns it). Called from
+/// [`start_push`] and from [`apply_notifications_setting`].
+pub fn ensure_push_registered(state: &Arc<AppState>) {
+    if !notifications_enabled(state) {
+        info!("push: notifications are off; not registering with a distributor");
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        info!("push: no UnifiedPush distributor on this platform");
+        let _ = state;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let discovered = discover_distributors();
+        if discovered.is_empty() {
+            info!(
+                "push: no UnifiedPush distributor installed — install one (e.g. ntfy) to receive pushes while the app is closed"
+            );
+            return;
+        }
+        let stored_distributor = state.push.registration_distributor();
+        let Some(distributor) = choose_distributor(stored_distributor.as_deref(), &discovered)
+        else {
+            return;
+        };
+        // Reuse the stored token when re-registering with the
+        // same distributor; a fresh UUIDv4 otherwise (and after a
+        // REGISTRATION_FAILED, which clears the token — the spec
+        // says the token MUST change before the next attempt).
+        let token = match state.push.registration_token() {
+            Some(token) if stored_distributor.as_deref() == Some(distributor.as_str()) => token,
+            _ => Uuid::new_v4().to_string(),
+        };
+        if !register_with_distributor(&distributor, &token) {
+            warn!("push: REGISTER broadcast to {distributor} could not be sent");
+            return;
+        }
+        if let Err(e) = state.push.note_registration_started(&token, &distributor) {
+            warn!("push: could not persist the registration attempt: {e}");
+            return;
+        }
+        info!("push: REGISTER sent to {distributor}; waiting for NEW_ENDPOINT");
+    }
+}
+
+/// Apply the notifications toggle after Settings are saved: turn
+/// push on (register) or off (unregister + clear the endpoint so
+/// peers stop pinging a dead distributor). Spawned on the runtime
+/// because the unregister path awaits the node channel.
+pub fn apply_notifications_setting(state: &Arc<AppState>) {
+    let state_clone = state.clone();
+    state.runtime.spawn(async move {
+        if notifications_enabled(&state_clone) {
+            ensure_push_registered(&state_clone);
+            return;
+        }
+        // Notifications off: unregister from the distributor when
+        // registered, and always clear the published endpoint.
+        #[cfg(target_os = "android")]
+        {
+            if let (Some(distributor), Some(token)) = (
+                state_clone.push.registration_distributor(),
+                state_clone.push.registration_token(),
+            ) {
+                if state_clone.push.is_registered() {
+                    let _ = unregister_from_distributor(&distributor, &token);
+                }
+            }
+        }
+        if let Err(e) = state_clone.push.clear_unifiedpush_registration() {
+            warn!("push: could not clear the push registration: {e}");
+        }
+        let _ = state_clone
+            .node_tx
+            .send(NodeRequest::PublishPush { endpoint: None })
+            .await;
+        info!("push: notifications off; push endpoint cleared");
+    });
+}
+
+/// Handle one distributor event, on the runtime.
+#[cfg(target_os = "android")]
+async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
+    // Every event echoes the connection token: ignore anything
+    // that is not for our current registration (a stale broadcast
+    // for a previous token, or a token from before a
+    // REGISTRATION_FAILED cleared it). The Java receiver already
+    // checks the token against its own stored copy; this is the
+    // Rust-side check against the manager's authoritative state.
+    let current_token = state.push.registration_token();
+    let event_token: String = match &event {
+        PushEvent::NewEndpoint { token, .. }
+        | PushEvent::Message { token, .. }
+        | PushEvent::RegistrationFailed { token, .. }
+        | PushEvent::Unregistered { token }
+        | PushEvent::TempUnavailable { token, .. } => token.clone(),
+    };
+    if current_token.as_deref() != Some(event_token.as_str()) {
+        warn!("push: ignoring distributor event for an unknown token");
+        return;
+    }
+    match event {
+        PushEvent::NewEndpoint { endpoint, .. } => {
+            let Some(distributor) = state.push.registration_distributor() else {
+                return;
+            };
+            match state
+                .push
+                .set_unifiedpush_registration(&event_token, &distributor, &endpoint)
+            {
+                Ok(published) => {
+                    info!(
+                        "push: registered with {distributor} ({})",
+                        published.describe()
+                    );
+                    let _ = state
+                        .node_tx
+                        .send(NodeRequest::PublishPush {
+                            endpoint: Some(published),
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    warn!("push: distributor endpoint is unusable, not publishing it: {e}");
+                }
+            }
+        }
+        PushEvent::Message { bytes, .. } => {
+            match state.push.on_wake_ping(&bytes) {
+                Some(sender_id) => {
+                    info!("push: wake ping from {sender_id}; fetching over P2P");
+                    let _ = state
+                        .node_tx
+                        .send(NodeRequest::WakeFetch { peer_id: sender_id })
+                        .await;
+                }
+                None => {
+                    // Not a aether wake ping (spam POST to the
+                    // endpoint, a distributor health check, or
+                    // garbage): ignored, never acted on.
+                    warn!("push: ignoring a push message that is not a aether wake ping");
+                }
+            }
+        }
+        PushEvent::RegistrationFailed { reason, .. } => {
+            let failure = aether_push::RegistrationFailureReason::from_reason(reason.as_deref());
+            warn!("push: registration failed — {}", failure.advice());
+            if let Err(e) = state.push.clear_registration_token() {
+                warn!("push: could not clear the failed registration token: {e}");
+            }
+            // Retryable failures get one delayed retry (60 s):
+            // a transient distributor / network failure at startup
+            // should not leave push off until the next launch.
+            // VAPID_REQUIRED / ACTION_REQUIRED need the user, so
+            // they do not retry.
+            if matches!(
+                failure,
+                aether_push::RegistrationFailureReason::InternalError
+                    | aether_push::RegistrationFailureReason::Network
+            ) {
+                let state_clone = state.clone();
+                state.runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    ensure_push_registered(&state_clone);
+                });
+            }
+        }
+        PushEvent::Unregistered { .. } => {
+            warn!("push: distributor unregistered us; clearing the endpoint");
+            if let Err(e) = state.push.clear_unifiedpush_registration() {
+                warn!("push: could not clear the push registration: {e}");
+            }
+            let _ = state
+                .node_tx
+                .send(NodeRequest::PublishPush { endpoint: None })
+                .await;
+        }
+        PushEvent::TempUnavailable {
+            use_distributor, ..
+        } => {
+            info!(
+                "push: distributor push server temporarily unavailable{}",
+                use_distributor.map_or_else(String::new, |d| format!(
+                    "; distributor suggests fallback {d}"
+                ))
+            );
+        }
+    }
+}
+
+/// Whether the notifications toggle is on, from the extra
+/// settings (defaults to on when the lock fails — the toggle
+/// defaults to on, and a poisoned lock must not silently turn
+/// push off).
+fn notifications_enabled(state: &AppState) -> bool {
+    state
+        .extra_settings
+        .lock()
+        .map_or(true, |guard| guard.notifications)
+}
+
+/// Notify for one incoming message, when the decision says so.
+/// The title is the sender's display name (or the group title);
+/// the body is always the generic "New message" — never message
+/// content. Called from the message path for 1:1 messages
+/// (`group_title` is `None`) and group messages (the group title).
+pub fn notify_for_incoming_message(
+    state: &AppState,
+    conversation_id: Uuid,
+    peer_id: &str,
+    group_title: Option<&str>,
+) {
+    let conversation_open = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some_and(|open| open == conversation_id);
+    let muted =
+        crate::conversation_record(state, conversation_id).is_some_and(|record| record.muted);
+    let blocked = crate::is_blocked(state, peer_id);
+    match aether_push::decide_notification(aether_push::NotificationContext {
+        notifications_enabled: notifications_enabled(state),
+        conversation_open,
+        muted,
+        blocked,
+    }) {
+        aether_push::NotificationDecision::Show => {
+            let title =
+                group_title.map_or_else(|| crate::display_name_for(state, peer_id), str::to_string);
+            state
+                .push
+                .notify_message(&title, "New message", conversation_id);
+        }
+        aether_push::NotificationDecision::Suppress(reason) => {
+            info!("push: no notification for {conversation_id} ({reason})");
+        }
+    }
+}
+
+/// Remember a peer's push endpoint: in the manager's cache (what
+/// the wake sender reads) and on the contact record (what
+/// survives a restart). Learned from their invite or DHT record.
+pub fn note_peer_push_endpoint(state: &Arc<AppState>, peer_id: &str, endpoint: &PushEndpoint) {
+    state.push.set_peer_endpoint(peer_id, endpoint.clone());
+    let Ok(Some(mut contact)) = state.store.get_contact(peer_id) else {
+        return;
+    };
+    contact.push_endpoint = endpoint.to_user_data_string();
+    if let Err(e) = state.store.put_contact(&contact) {
+        warn!("push: could not persist {peer_id}'s push endpoint: {e}");
+    }
+}
+
+/// Our push endpoint for publication in our own invite, if
+/// registered.
+#[must_use]
+pub fn our_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
+    state.push.our_endpoint()
+}
+
+/// Human push status for the Settings page, for the UI worker to
+/// wire to the `push_status` property (see the push report).
+/// Never contains a token or a full capability URL.
+#[must_use]
+pub fn push_status_text(state: &AppState) -> String {
+    state.push.status_text(notifications_enabled(state))
+}
+
+// ---------------------------------------------------------------------------
+// Android: JNI bridges + native callbacks
+// ---------------------------------------------------------------------------
+
+/// Android local notifier: shows the message notification through
+/// the Java `PushNotifications` helper.
+#[cfg(target_os = "android")]
+pub struct AndroidNotifier;
+
+#[cfg(target_os = "android")]
+impl LocalNotifier for AndroidNotifier {
+    fn notify_message(&self, title: &str, body: &str, _conversation_id: &str) -> bool {
+        show_message_notification(title, body)
+    }
+}
+
+/// Android ringtone player: plays the system default ringtone on
+/// loop through the Java `PushNotifications` helper.
+#[cfg(target_os = "android")]
+pub struct AndroidRingtone;
+
+#[cfg(target_os = "android")]
+impl RingtonePlayer for AndroidRingtone {
+    fn start(&self, caller_name: &str) -> bool {
+        let _ = caller_name;
+        play_ringtone()
+    }
+
+    fn stop(&self) {
+        stop_ringtone();
+    }
+}
+
+/// Run `f` with the `JavaVM` and the live activity pointer, the
+/// same shape as the helpers in `android.rs`. Returns `None` when
+/// the activity has not been published yet or there is no VM.
+#[cfg(target_os = "android")]
+fn with_android_vm<T>(f: impl FnOnce(&jni::JavaVM, jni::sys::jobject) -> T) -> Option<T> {
+    let app = crate::android::android_app()?;
+    let vm = crate::android::java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    Some(f(&vm, activity_raw))
+}
+
+/// Distributors installed on this device (package names),
+/// via `PushConnector.discoverDistributors`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn discover_distributors() -> Vec<String> {
+    let Some(distributors) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<Vec<String>> {
+            // Safety: `activity_raw` is the live activity
+            // reference, and the wrapper is a non-owning borrow
+            // tied to this JNI frame.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushConnector"))?;
+            let result = env
+                .call_static_method(
+                    class,
+                    jni::jni_str!("discoverDistributors"),
+                    jni::jni_sig!("(Landroid/content/Context;)[Ljava/lang/String;"),
+                    &[jni::objects::JValue::Object(activity.as_ref())],
+                )?
+                .l()?;
+            // `result` is the `String[]` the Java method returns; cast
+            // it to a typed object array (jni 0.22: `JObjectArray`
+            // is generic over the element type and has no
+            // `From<JObject>` conversion, so `from(result)` does not
+            // compile; and the `Env::get_*` array helpers are
+            // deprecated in favour of the `JObjectArray` methods).
+            // `get_element` already returns the typed `JString`,
+            // so no further cast is needed for the elements.
+            let array: jni::objects::JObjectArray<'_, jni::objects::JString<'_>> =
+                env.cast_local::<jni::objects::JObjectArray<'_, jni::objects::JString<'_>>>(
+                    result,
+                )?;
+            let len = array.len(env)?;
+            let mut packages = Vec::with_capacity(len);
+            for index in 0..len {
+                let element = array.get_element(env, index)?;
+                if element.is_null() {
+                    continue;
+                }
+                packages.push(element.try_to_string(env)?);
+            }
+            Ok(packages)
+        })
+    }) else {
+        return Vec::new();
+    };
+    match distributors {
+        Ok(packages) => packages,
+        Err(error) => {
+            warn!("push: distributor discovery failed: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// Send the REGISTER broadcast to `distributor` under `token`,
+/// via `PushConnector.register`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn register_with_distributor(distributor: &str, token: &str) -> bool {
+    call_push_connector_bool("register", distributor, token)
+}
+
+/// Send the UNREGISTER broadcast, via `PushConnector.unregister`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn unregister_from_distributor(distributor: &str, token: &str) -> bool {
+    call_push_connector_bool("unregister", distributor, token)
+}
+
+/// Call a `PushConnector` static method with the shape
+/// `(Activity, String, String) -> boolean`. `method` selects
+/// between the two methods this helper serves (`"register"` /
+/// `"unregister"`); anything else is a programming error and
+/// returns `false` rather than calling an unknown method.
+#[cfg(target_os = "android")]
+fn call_push_connector_bool(method: &str, distributor: &str, token: &str) -> bool {
+    let method_name = match method {
+        "register" => jni::jni_str!("register"),
+        "unregister" => jni::jni_str!("unregister"),
+        _ => return false,
+    };
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushConnector"))?;
+            let distributor = env.new_string(distributor)?;
+            let token = env.new_string(token)?;
+            env.call_static_method(
+                class,
+                method_name,
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(distributor.as_ref()),
+                    jni::objects::JValue::Object(token.as_ref()),
+                ],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: PushConnector.{method} failed: {error}");
+            false
+        }
+    }
+}
+
+/// Show a message notification through `PushNotifications`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn show_message_notification(title: &str, body: &str) -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let title = env.new_string(title)?;
+            let body = env.new_string(body)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("showMessageNotification"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(title.as_ref()),
+                    jni::objects::JValue::Object(body.as_ref()),
+                ],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: showMessageNotification failed: {error}");
+            false
+        }
+    }
+}
+
+/// Start the incoming-call ringtone through `PushNotifications`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn play_ringtone() -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("playRingtone"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: playRingtone failed: {error}");
+            false
+        }
+    }
+}
+
+/// Stop the incoming-call ringtone through `PushNotifications`.
+/// The Java method takes no arguments (it stops the static
+/// player), so no activity is passed — only the VM is needed.
+#[cfg(target_os = "android")]
+pub fn stop_ringtone() {
+    let Some(outcome) = with_android_vm(|vm, _activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("stopRingtone"),
+                jni::jni_sig!("()V"),
+                &[],
+            )?
+            .v()
+        })
+    }) else {
+        return;
+    };
+    if let Err(error) = outcome {
+        warn!("push: stopRingtone failed: {error}");
+    }
+}
+
+/// Register the `PushReceiver` native callbacks on the Java class
+/// (same pattern as the screen-capture `onFrame` native in
+/// `android.rs`). Once per process; a failure only disables push
+/// events, never the app.
+#[cfg(target_os = "android")]
+pub fn register_push_natives() {
+    if PUSH_NATIVES_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Some(app) = crate::android::android_app() else {
+        return;
+    };
+    let Some(vm) = crate::android::java_vm(&app) else {
+        return;
+    };
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let class = env.find_class(jni::jni_str!("org/aether/PushReceiver"))?;
+        // Safety: each function matches the declared signature
+        // exactly (see its docs), and each method is registered
+        // on the class it belongs to.
+        let methods = [
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNewEndpoint"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                    push_new_endpoint_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnMessage"),
+                    jni::jni_str!("(Ljava/lang/String;[BLjava/lang/String;)V"),
+                    push_message_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnRegistrationFailed"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    push_registration_failed_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnUnregistered"),
+                    jni::jni_str!("(Ljava/lang/String;)V"),
+                    push_unregistered_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnTempUnavailable"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    push_temp_unavailable_native as *mut std::ffi::c_void,
+                )
+            },
+        ];
+        unsafe {
+            env.register_native_methods(class, &methods)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = outcome {
+        warn!("push: registering PushReceiver natives failed: {error}");
+    }
+}
+
+/// Forward a distributor event to the forwarder thread. Events
+/// that arrive before `start_push` (or after a poisoned lock)
+/// are dropped: the distributor re-sends NEW_ENDPOINT on the
+/// next registration, and messages are re-fetched over P2P.
+#[cfg(target_os = "android")]
+fn forward_push_event(event: PushEvent) {
+    if let Ok(guard) = PUSH_EVENT_TX.lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(event);
+        }
+    }
+}
+
+/// Read a nullable Java `String` (a null reference becomes
+/// `None`). Used for the optional `id` / `reason` /
+/// `useDistributor` extras. The env and value lifetimes are
+/// independent: the value outlives the `with_env` call that
+/// supplies the env. Uses `JString::try_to_string` (the
+/// `Env::get_string` helper is deprecated in jni 0.22).
+#[cfg(target_os = "android")]
+fn nullable_java_string<'env, 'value>(
+    env: &mut jni::Env<'env>,
+    value: jni::objects::JString<'value>,
+) -> Option<String> {
+    if value.as_raw().is_null() {
+        return None;
+    }
+    value.try_to_string(env).ok()
+}
+
+/// Read a non-nullable Java `String` (`None` on a null reference
+/// or a conversion failure — the event is dropped then).
+#[cfg(target_os = "android")]
+fn java_string<'env, 'value>(
+    env: &mut jni::Env<'env>,
+    value: jni::objects::JString<'value>,
+) -> Option<String> {
+    nullable_java_string(env, value)
+}
+
+/// Native callback for `PushReceiver.nativeOnNewEndpoint(String,
+/// String, String)`. Forwards the endpoint to the forwarder
+/// thread; the handler stores it and asks the node to republish
+/// our DHT record with it.
+///
+/// This is a static native method, so the first two arguments are
+/// the unowned `Env` and the class. It must never panic:
+/// `with_env` catches panics, and errors are logged instead of
+/// thrown, because the caller is the Java broadcast receiver.
+#[cfg(target_os = "android")]
+extern "system" fn push_new_endpoint_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    token: jni::objects::JString<'_>,
+    endpoint: jni::objects::JString<'_>,
+    id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(token), Some(endpoint)) = (java_string(env, token), java_string(env, endpoint))
+        else {
+            return Ok(());
+        };
+        let id = nullable_java_string(env, id);
+        forward_push_event(PushEvent::NewEndpoint {
+            token,
+            endpoint,
+            id,
+        });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for `PushReceiver.nativeOnMessage(String,
+/// byte[], String)`: one push message (the raw POST body the
+/// sender sent to our endpoint). Forwards the bytes; the handler
+/// decodes the wake ping and dials the sender over P2P.
+#[cfg(target_os = "android")]
+extern "system" fn push_message_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    token: jni::objects::JString<'_>,
+    bytes: jni::objects::JByteArray<'_>,
+    id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(token) = java_string(env, token) else {
+            return Ok(());
+        };
+        let bytes = env.convert_byte_array(&bytes)?;
+        let id = nullable_java_string(env, id);
+        forward_push_event(PushEvent::Message { token, bytes, id });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `PushReceiver.nativeOnRegistrationFailed(String, String)`.
+#[cfg(target_os = "android")]
+extern "system" fn push_registration_failed_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    token: jni::objects::JString<'_>,
+    reason: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(token) = java_string(env, token) else {
+            return Ok(());
+        };
+        let reason = nullable_java_string(env, reason);
+        forward_push_event(PushEvent::RegistrationFailed { token, reason });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for `PushReceiver.nativeOnUnregistered(String)`.
+#[cfg(target_os = "android")]
+extern "system" fn push_unregistered_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    token: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(token) = java_string(env, token) else {
+            return Ok(());
+        };
+        forward_push_event(PushEvent::Unregistered { token });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `PushReceiver.nativeOnTempUnavailable(String, String)`.
+#[cfg(target_os = "android")]
+extern "system" fn push_temp_unavailable_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    token: jni::objects::JString<'_>,
+    use_distributor: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(token) = java_string(env, token) else {
+            return Ok(());
+        };
+        let use_distributor = nullable_java_string(env, use_distributor);
+        forward_push_event(PushEvent::TempUnavailable {
+            token,
+            use_distributor,
+        });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distributor_choice_prefers_the_stored_one_when_installed() {
+        let discovered = vec![
+            "io.heckel.ntfy".to_string(),
+            "com.nextcloud.push".to_string(),
+        ];
+        assert_eq!(
+            choose_distributor(Some("com.nextcloud.push"), &discovered).as_deref(),
+            Some("com.nextcloud.push")
+        );
+        // Stored distributor gone: fall back to the first found.
+        assert_eq!(
+            choose_distributor(Some("com.example.gone"), &discovered).as_deref(),
+            Some("io.heckel.ntfy")
+        );
+        // Nothing stored: first found.
+        assert_eq!(
+            choose_distributor(None, &discovered).as_deref(),
+            Some("io.heckel.ntfy")
+        );
+        // Nothing discovered: no registration possible.
+        assert_eq!(choose_distributor(Some("io.heckel.ntfy"), &[]), None);
+    }
+}

@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aether-crypto",
+    "crates/aether-p2p",
+    "crates/aether-store",
+    "crates/aether-messaging",
+    "crates/aether-media",
+    "crates/aether-push",
+    "crates/aether-app",
+    "crates/aether-desktop",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "2.0"
+uuid = { version = "1.8", features = ["v4", "v7", "serde"] }
+rand = "0.8"
+zeroize = "1.7"
+subtle = "2.5"
+blake3 = "1.5"
+sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2", features = ["getrandom", "static_secrets", "zeroize"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+pqcrypto-kyber = "0.8"
+pqcrypto-dilithium = "0.5"
+pqcrypto-traits = "0.3"
+
+# Per-crate dependencies are pinned in the individual crate manifests so
+# that a bump in one layer (for example iroh or webrtc) does not silently
+# change the whole workspace. See each crates/*/Cargo.toml.
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+# missing_docs is intentionally not enforced: Slint generates
+# undocumented code in the app crate (out/app.rs).
+missing_docs = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "allow", priority = -1 }
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true

@@ -1,0 +1,199 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  aether Android manifest (package org.aether, version 0.1.0).
+
+  This file is the authoritative manifest for the APK. cargo-apk2 copies
+  it verbatim via `manifest_override` in crates/aether-app/Cargo.toml
+  ([package.metadata.android]); the same values are mirrored there
+  because cargo-apk2 still needs them for the build. If the two disagree,
+  this file wins at package time, so keep them in sync.
+
+  Activity: android.app.NativeActivity, the activity type Slint's
+  `backend-android-activity-06` backend supports. `android.app.lib_name`
+  must match the cdylib library name ("aether" -> libaether.so); see
+  crates/aether-app/android/README.md for the wiring that is still open.
+
+  `android:debuggable="false"`: this manifest is copied verbatim
+  into every APK cargo-apk2 builds (see the note above), and CI now
+  builds only the release APK — a debuggable release APK fails the
+  signature check (run #157). The `debuggable = false` in
+  crates/aether-app/Cargo.toml mirrors this; the two must stay in sync.
+
+  `android:allowBackup="false"`: the encrypted store and its key file
+  must never be copied off the device by Android auto-backup.
+
+  `android:usesCleartextTraffic="false"`: all aether traffic is QUIC/TLS
+  to peers or an opt-in relay; the app never makes cleartext requests.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.aethermesh.p2p.qzkxvm"
+    android:versionCode="100"
+    android:versionName="2.0.0">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="34" />
+
+    <!-- Install-time (normal) permissions: granted at install, the app
+         needs them from first launch for P2P networking. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Call audio routing needs this: AudioManager.setMode /
+         setSpeakerphoneOn / setCommunicationDevice are called
+         from Rust when a call starts (crates/aether-app/src/
+         android.rs). Normal permission, granted at install. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- mDNS (LAN discovery) needs a Wi-Fi multicast lock, which
+         needs this permission; the lock is acquired from Rust when
+         mDNS starts (crates/aether-app/src/android.rs). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Foreground service for active calls, started from Rust
+         (org.aether.CallService, below). The typed permissions are
+         required on API 29+ for the matching foregroundServiceType. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <!-- Runtime (dangerous) permissions: the app requests these at
+         runtime from Rust (crates/aether-app/src/android.rs) and must
+         cope when the user denies them.
+         CAMERA / RECORD_AUDIO: video and voice calls.
+         POST_NOTIFICATIONS (API 33+): message/call notifications.
+         READ_MEDIA_* (API 33+): picking existing photos, videos and
+         audio to send. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Pre-API-33 companion for picking files to send; the READ_MEDIA_*
+         permissions replace it on API 33+. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- Location (runtime, dangerous): live location sharing's real
+         GPS fix. Requested on demand from Rust when the user taps
+         "Use my location" (crates/aether-app/src/android.rs), never
+         at startup; a denial only disables the GPS button, and the
+         manual/paste path keeps working. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- All hardware features are required="false": messaging works on
+         devices without a camera or microphone, and the app checks the
+         runtime permissions before starting a call. -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.wifi"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.location.gps"
+        android:required="false" />
+
+    <application
+        android:label="AetherMesh"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:debuggable="false"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name="android.app.NativeActivity"
+            android:label="AetherMesh"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode">
+            <!-- `adjustResize`: the window resizes when the soft
+                 keyboard shows, so the Slint content rect shrinks
+                 and the chat composer is never covered by the
+                 keyboard (without it the composer sits under the
+                 keyboard on phones). -->
+            <!-- NativeActivity loads lib<value>.so; this must stay in
+                 sync with the cdylib library name in Cargo.toml. -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="aether" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- File provider for received files (see
+             AetherFileProvider.java): serves files under the app's
+             internal files directory to the system viewer / share
+             sheet through content://com.aethermesh.p2p.qzkxvm.files/... URIs.
+             Not exported: only an app handed a URI with
+             FLAG_GRANT_READ_URI_PERMISSION can read that one file.
+             Read-only by construction (insert/delete/update throw).
+             `android:authorities` must stay in sync with
+             FILE_PROVIDER_AUTHORITY in src/android.rs. -->
+        <provider
+            android:name="org.aether.AetherFileProvider"
+            android:authorities="com.aethermesh.p2p.qzkxvm.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Foreground service for active calls, started from Rust
+             via startForegroundService (crates/aether-app/src/android.rs).
+             microphone|camera matches what a call uses; the service
+             holds a partial wake lock and posts an ongoing call
+             notification. Not exported: only this app starts it. -->
+        <service
+            android:name="org.aether.CallService"
+            android:foregroundServiceType="microphone|camera"
+            android:exported="false" />
+
+        <!-- Transparent activity for the MediaProjection permission
+             flow. It shows only the system capture dialog, then
+             finishes; the capture itself lives on in the activity's
+             static MediaProjection / VirtualDisplay / ImageReader
+             until Rust calls stopCapture(). Started from Rust
+             (start_android_screen_capture). Not exported. -->
+        <activity
+            android:name="org.aether.ScreenCaptureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- UnifiedPush receiver + foreground raiser (see
+             PushReceiver.java / RaiseToForegroundService.java):
+             the distributor delivers NEW_ENDPOINT /
+             REGISTRATION_FAILED / MESSAGE / UNREGISTERED /
+             TEMP_UNAVAILABLE broadcasts here, and RAISE_TO_FOREGROUND
+             wakes the app to fetch the real message over P2P.
+             Exported because the distributor (another app) must be
+             able to send these broadcasts. No new permissions:
+             POST_NOTIFICATIONS is already declared above. -->
+
+        <receiver android:name="org.aether.PushReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+                <action android:name="org.unifiedpush.android.connector.TEMP_UNAVAILABLE" />
+            </intent-filter>
+        </receiver>
+        <service android:name="org.aether.RaiseToForegroundService" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.RAISE_TO_FOREGROUND" />
+            </intent-filter>
+        </service>
+
+    </application>
+
+</manifest>

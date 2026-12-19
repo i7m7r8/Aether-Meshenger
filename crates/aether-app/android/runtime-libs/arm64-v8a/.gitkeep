@@ -1,0 +1,8 @@
+# This folder is populated by CI, not committed: the android-apk job
+# copies the NDK 27.2 `libc++_shared.so` here before `cargo apk2 build`
+# (see `.github/workflows/ci.yml`, step "Stage NDK libc++_shared.so").
+# cargo-apk2 copies `runtime_libs/<android-abi>/*.so` into
+# `lib/<abi>/` of the APK (see `runtime_libs` in `../Cargo.toml`).
+# The file itself must never be committed from a random NDK: it has to
+# be the exact copy from the NDK the library was linked against, or
+# the loader can fail on a missing symbol at app launch (run #132).
