@@ -345,6 +345,18 @@ struct MessageItem {
     retry-label: string,
 }
 
+// One staged album item in the media caption sheet strip
+// (Rust fills from the staged picks): thumbnail or honest
+// placeholder, position/kind/size/caption/sent label,
+// selected ring state.
+struct MediaCaptionItem {
+    label: string,
+    image: image,
+    has-image: bool,
+    selected: bool,
+    sent: bool,
+}
+
 // One message-journey timeline step (Rust fills from recorded
 // events only). `state`: done | current | pending | failed |
 // hidden. `last` hides the connecting line under the dot.
@@ -889,6 +901,10 @@ export component AppWindow inherits Window {
     in-out property <string> media-caption-label: "";
     in-out property <string> media-caption-text: "";
     in-out property <image> media-caption-preview;
+    // Album strip: every staged item, selected index is
+    // Rust-owned; count drives Add/Remove visibility.
+    in-out property <[MediaCaptionItem]> media-caption-items;
+    in-out property <int> media-caption-count: 0;
     // Signal composer state: true only when the draft holds
     // non-whitespace (Rust keeps it in step on every edit and
     // programmatic load). Whitespace-only keeps the mic/camera
@@ -1715,7 +1731,10 @@ export component AppWindow inherits Window {
     callback pick-media();
     callback send-media-caption(string);
     callback cancel-media-caption();
-    callback replace-media-caption();
+    callback replace-media-caption(string);
+    callback add-media-caption(string);
+    callback remove-media-caption(string);
+    callback select-media-caption(int, string);
     callback cancel-video-transcode();
     callback set-view-once-next(bool);
     callback pick-voice();
@@ -1772,6 +1791,7 @@ export component AppWindow inherits Window {
     callback export-backup();
     callback import-backup();
     callback verify-backup();
+    callback restore-drill-backup();
     callback confirm-restore-backup();
     callback cancel-restore-backup();
     callback restart-app();
@@ -9612,6 +9632,15 @@ export component AppWindow inherits Window {
                                 accessible-label: S.verify-backup;
                                 accessible-action-default => { root.verify-backup(); } clicked => { root.verify-backup(); } }
                         }
+                        Rectangle {
+                            height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.restore-drill; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.restore-drill;
+                                accessible-action-default => { root.restore-drill-backup(); } clicked => { root.restore-drill-backup(); } }
+                        }
+                        Text { text: S.restore-drill-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if backup-preview != "": Text { text: backup-preview; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
                         if backup-restore-pending && backup-reg-lock-required: VerticalLayout {
                             spacing: 8px;
@@ -10782,7 +10811,7 @@ export component AppWindow inherits Window {
         TouchArea { }
         Rectangle {
             width: min(root.width - 24px, 560px);
-            height: min(root.height - 48px, 720px);
+            height: min(root.height - 24px, media-caption-count > 1 ? 860px : 720px);
             x: (root.width - self.width) / 2;
             y: (root.height - self.height) / 2;
             background: col-surface;
@@ -10800,7 +10829,7 @@ export component AppWindow inherits Window {
                     font-size: 18px * Theme.font-scale; font-weight: 700; color: col-text;
                 }
                 Rectangle {
-                    height: 320px;
+                    height: media-caption-count > 1 ? 220px : 320px;
                     background: #101418;
                     border-radius: 14px;
                     clip: true;
@@ -10837,6 +10866,47 @@ export component AppWindow inherits Window {
                     font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2;
                     wrap: word-wrap;
                 }
+                if media-caption-count > 1: Flickable {
+                    height: 92px;
+                    content-width: media-caption-strip.preferred-width;
+                    media-caption-strip := HorizontalLayout {
+                        spacing: 8px;
+                        for item[idx] in media-caption-items: Rectangle {
+                            width: 76px; height: 92px;
+                            background: col-raised;
+                            border-radius: 12px;
+                            border-width: item.selected ? 3px : 1px;
+                            border-color: item.selected ? col-accent : col-border;
+                            clip: true;
+                            opacity: item.sent ? 0.55 : 1.0;
+                            if item.has-image: Image {
+                                width: parent.width; height: 62px;
+                                source: item.image;
+                                image-fit: cover;
+                                accessible-role: none;
+                            }
+                            if !item.has-image: Text {
+                                width: parent.width; height: 62px;
+                                text: S.media-caption-no-preview;
+                                font-size: 9px * Theme.font-scale; color: col-text2;
+                                wrap: word-wrap;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            Text {
+                                y: 64px; x: 4px; width: parent.width - 8px;
+                                text: item.label;
+                                font-size: 9px * Theme.font-scale; font-weight: 600; color: col-text2;
+                                wrap: word-wrap;
+                            }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: item.label;
+                                accessible-action-default => { root.select-media-caption(idx, media-caption-text); }
+                                clicked => { root.select-media-caption(idx, media-caption-text); }
+                            }
+                        }
+                    }
+                }
                 Rectangle {
                     height: 88px;
                     background: col-surface;
@@ -10871,14 +10941,39 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     Rectangle {
+                        height: 48px; horizontal-stretch: 1;
+                        background: col-raised; border-radius: 24px;
+                        Text { text: S.media-caption-add; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.media-caption-add;
+                            accessible-action-default => { root.add-media-caption(media-caption-text); }
+                            clicked => { root.add-media-caption(media-caption-text); }
+                        }
+                    }
+                    if media-caption-count > 1: Rectangle {
+                        height: 48px; horizontal-stretch: 1;
+                        background: col-raised; border-radius: 24px;
+                        Text { text: S.media-caption-remove; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.media-caption-remove;
+                            accessible-action-default => { root.remove-media-caption(media-caption-text); }
+                            clicked => { root.remove-media-caption(media-caption-text); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
                         height: 52px; horizontal-stretch: 1;
                         background: col-raised; border-radius: 26px;
                         Text { text: S.media-caption-replace; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                         TouchArea {
                             accessible-role: button;
                             accessible-label: S.media-caption-replace;
-                            accessible-action-default => { root.replace-media-caption(); }
-                            clicked => { root.replace-media-caption(); }
+                            accessible-action-default => { root.replace-media-caption(media-caption-text); }
+                            clicked => { root.replace-media-caption(media-caption-text); }
                         }
                     }
                     Rectangle {

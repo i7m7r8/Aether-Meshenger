@@ -296,8 +296,10 @@ export global S {
     out property <string> story-add-photo-video: bn ? "ছবি বা ভিডিও যোগ করুন" : "Add photo or video";
     out property <string> story-media-note: bn ? "ছবি বা ভিডিও বেছে নিলে আগে প্রিভিউ আসবে — ক্যাপশন লিখে তারপর পোস্ট করুন, সঙ্গে সঙ্গে পোস্ট হয় না। যেকোনো আকারের মিডিয়া চলবে — বড় মিডিয়া পাঠাতে বেশি সময় ও ডেটা লাগে, এন্ড-টু-এন্ড এনক্রিপ্টেড, ২৪ ঘণ্টা পর মুছে যাবে।" : "Picking a photo or video shows a preview first — write the caption, then post; nothing posts instantly. Media of any size works — larger media takes more time and data, end-to-end encrypted, gone after 24 hours.";
     out property <string> media-caption-title: bn ? "পাঠানোর আগে দেখুন" : "Preview before sending";
-    out property <string> media-caption-note: bn ? "ক্যাপশন ঠিক করে পাঠান চাপুন — তার আগে কিছুই পাঠানো হয় না। বাতিল করলে লেখা ও উত্তরের উদ্ধৃতি আগের মতোই থাকবে।" : "Fix the caption, then tap Send — nothing is sent before that. Cancelling keeps your text and reply quote as they were.";
+    out property <string> media-caption-note: bn ? "প্রতিটি আইটেমে আলাদা ক্যাপশন দেওয়া যায় — থাম্বনেইলে চাপ দিয়ে বেছে নিন। আরো যোগ করুন দিয়ে অ্যালবাম বড় করুন; পাঠান চাপার আগে কিছুই পাঠানো হয় না। বাতিল করলে লেখা ও উত্তরের উদ্ধৃতি আগের মতোই থাকবে।" : "Each item can have its own caption — tap a thumbnail to select it. Add more builds an album; nothing is sent before Send. Cancelling keeps your text and reply quote as they were.";
     out property <string> media-caption-replace: bn ? "ফাইল বদলান" : "Replace file";
+    out property <string> media-caption-add: bn ? "আরো যোগ করুন" : "Add more";
+    out property <string> media-caption-remove: bn ? "এটি সরান" : "Remove this";
     out property <string> media-caption-no-preview: bn ? "এই ফাইলের প্রিভিউ নেই — পাঠানোর আগে ধরন ও আকার দেখে নিন।" : "No preview for this file — check its kind and size before sending.";
     out property <string> story-caption-hint: bn ? "ক্যাপশন লিখুন…" : "Write a caption…";
     out property <string> story-media-remove: bn ? "ছবি/ভিডিও সরান" : "Remove photo/video";
@@ -835,6 +837,8 @@ export global S {
     out property <string> backup-confirm-label: bn ? "পাসফ্রেজ আবার লিখুন (রপ্তানির জন্য):" : "Confirm passphrase (for export):";
     out property <string> backup-note-v2: bn ? "এনক্রিপ্ট করা লোকাল ব্যাকআপ: পরিচয়, সব চ্যাট, মিডিয়া ফাইল, গ্রুপ, চ্যানেল ও সেটিংস। কোনো সার্ভারে যায় না। Android-এ ফাইলটি Downloads-এ যায়, যেখানে storage access থাকা অন্য অ্যাপ কপি করতে পারে — পাসফ্রেজই (কমপক্ষে ১২ অক্ষর) একমাত্র সুরক্ষা, তাই লম্বা পাসফ্রেজ দিন। হারালে ব্যাকআপ আর খোলা যাবে না।" : "Encrypted local backup: identity, all chats, media files, groups, channels and settings. Nothing goes to a server; on Android the file is saved to Downloads, where other apps with storage access can copy it — the passphrase (at least 12 characters) is the only protection, so make it long. If you lose it, the backup can never be opened.";
     out property <string> verify-backup: bn ? "ব্যাকআপ যাচাই করুন" : "Verify backup";
+    out property <string> restore-drill: bn ? "রিস্টোর ড্রিল চালান" : "Run restore drill";
+    out property <string> restore-drill-note: bn ? "ড্রিলে ব্যাকআপ ফাইলটি আলাদা অস্থায়ী স্টোরে সত্যিই ফিরিয়ে এনে যাচাই করা হয়, তারপর অস্থায়ী কপি মুছে ফেলা হয়। আপনার আসল ডেটা ছোঁয়া হয় না — নতুন ফোনে যাওয়ার আগে ব্যাকআপ কাজ করে কিনা নিশ্চিত হতে এটি চালান।" : "The drill really restores the backup file into a separate scratch store, checks it, then deletes the scratch copy. Your real data is not touched — run it before moving to a new phone to prove the backup works.";
     out property <string> confirm-restore: bn ? "ফিরিয়ে আনুন — বর্তমান ডেটা বদলে যাবে" : "Restore — replaces current data";
     out property <string> cancel-restore: bn ? "বাতিল" : "Cancel";
     out property <string> backup-imported-restart: bn ? "ব্যাকআপ আমদানি হয়েছে। ফিরিয়ে আনা পরিচয় ব্যবহার করতে এখন পুনরায় চালু করুন — অ্যাপ এখনো পুরনোটিই চালাচ্ছে।" : "Backup imported. Restart now to use the restored identity — the app is still running the old one.";
