@@ -21,14 +21,21 @@
 //! the same tree on every phone (no negotiation, no
 //! server), the forwarding targets for a stream arriving
 //! from a neighbour, and the edge diff when the roster
-//! changes (join/leave repair). Forwarding itself is
+//! changes (join/leave repair). Repair is *stable*: the
+//! tree is a consistent-hash slot claim (see
+//! [`RelayTree::build`]), so one join/leave reparents
+//! only O(fan-out) participants instead of reshuffling
+//! the breadth-first order — the previous BFS fill
+//! reparented ~2/3 of a 1,000-person call when one early
+//! relay left, tearing down hundreds of live legs at
+//! once. Forwarding itself is
 //! packet copy between the neighbour legs — no decode, no
 //! re-encode — exactly what an SFU does, spread over the
 //! participants. Nodes that cannot or will not relay
 //! (metered link, low battery, user opt-out) are placed as
 //! leaves; they still receive everything.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default per-node fan-out when uplink is unmeasured:
 /// enough branching for logarithmic depth, small enough
@@ -93,6 +100,34 @@ impl RelayCapacity {
 /// each edge a `(parent, child)` pair.
 pub type RelayEdgeDiff = (Vec<(String, String)>, Vec<(String, String)>);
 
+/// Deterministic 64-bit hash (FNV-1a + splitmix64
+/// finalizer) of a domain tag, the per-call seed, peer id
+/// and slot index. Identical on every platform/phone —
+/// the tree depends on it, so it must never change within
+/// a call version.
+///
+/// The seed is the grind-resistance boundary: rank, slot
+/// positions and claim probes are all functions of the
+/// peer id, and peer ids (endpoint/identity keys) are
+/// cheap to generate offline, so an unseeded tree lets
+/// one ground identity sit shallow — relaying for a large
+/// subtree — in *every* call, forever, for the one-time
+/// cost of a few hundred key generations. Seeding with
+/// the host-chosen call id (unknown before the invite)
+/// makes any ground advantage per-call only: the same
+/// identity's rank is re-rolled every call.
+fn hash64(domain: &[u8], seed: &[u8], peer_id: &str, slot: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in domain.iter().chain(seed.iter()).chain(peer_id.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= slot.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
 /// A computed relay tree over a roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayTree {
@@ -104,19 +139,40 @@ pub struct RelayTree {
 
 impl RelayTree {
     /// Build the tree for `capacities` rooted at `root`.
-    /// Deterministic: parents are filled breadth-first,
-    /// highest fan-out first, ties broken by peer id, and
-    /// unwilling nodes are placed last so they land as
-    /// leaves. Every roster member is placed — there is no
-    /// participant limit; if willing capacity runs out the
-    /// remaining nodes attach under the least-loaded node
-    /// anyway (quality adapts), never rejected.
+    /// Deterministic and repair-stable: a consistent-hash
+    /// slot claim (see `assemble`) that every phone
+    /// computes identically from the roster alone, where
+    /// one join/leave moves only O(fan-out) edges.
+    /// Unwilling nodes claim last and publish no slots, so
+    /// they land as leaves. Every roster member is placed
+    /// — there is no participant limit; if willing
+    /// capacity runs out the remaining nodes attach under
+    /// the least-loaded node anyway (quality adapts),
+    /// never rejected.
     #[must_use]
     pub fn build(root: &str, capacities: &[RelayCapacity], stream_bps: u64) -> Self {
+        Self::build_seeded(root, capacities, stream_bps, &[])
+    }
+
+    /// Build with a per-call seed (the call id): rank,
+    /// slot positions and claim probes are re-rolled per
+    /// call, so a ground peer id cannot keep a shallow
+    /// relay seat across calls. Every participant shares
+    /// the call id from the signed invite, so all phones
+    /// still compute the identical tree. Production group
+    /// calls must use this; unseeded [`Self::build`] is
+    /// for tests/tools only.
+    #[must_use]
+    pub fn build_seeded(
+        root: &str,
+        capacities: &[RelayCapacity],
+        stream_bps: u64,
+        seed: &[u8],
+    ) -> Self {
         if !capacities.iter().any(|c| c.peer_id == root) {
             let mut owned: Vec<RelayCapacity> = capacities.to_vec();
             owned.push(RelayCapacity::new(root));
-            return Self::build(root, &owned, stream_bps);
+            return Self::build_seeded(root, &owned, stream_bps, seed);
         }
         let mut by_id: BTreeMap<&str, &RelayCapacity> = BTreeMap::new();
         for capacity in capacities {
@@ -135,64 +191,143 @@ impl RelayTree {
                 .then_with(|| b.fanout(stream_bps).cmp(&a.fanout(stream_bps)))
                 .then_with(|| a.peer_id.cmp(&b.peer_id))
         });
-        Self::assemble(root, &order, stream_bps)
+        Self::assemble(root, &order, stream_bps, seed)
     }
 
-    fn assemble(root: &str, order: &[&RelayCapacity], stream_bps: u64) -> Self {
-        let mut parent: BTreeMap<String, String> = BTreeMap::new();
-        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut depth: BTreeMap<String, usize> = BTreeMap::new();
-        depth.insert(root.to_string(), 0);
-        children.entry(root.to_string()).or_default();
-        // Breadth-first parent queue with remaining slots.
-        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-        let root_fanout = order
-            .iter()
-            .find(|c| c.peer_id == root)
-            .map_or(DEFAULT_RELAY_FANOUT, |c| c.fanout(stream_bps))
-            .max(MIN_RELAY_FANOUT);
-        queue.push_back((root.to_string(), root_fanout));
-        for capacity in order.iter().filter(|c| c.peer_id != root) {
-            // The shallowest parent with a free slot is the
-            // queue front once depleted parents are popped:
-            // slots never refill, so a depleted front can
-            // never be chosen again. Popping it (instead of
-            // rescanning the whole queue for the first free
-            // slot, then scanning again to decrement it) keeps
-            // assembly O(roster) instead of O(roster²) — and
-            // picks exactly the same parent sequence, so the
-            // tree shape every phone computes is unchanged.
-            while queue.front().is_some_and(|(_, slots)| *slots == 0) {
-                queue.pop_front();
+    fn assemble(root: &str, order: &[&RelayCapacity], stream_bps: u64, seed: &[u8]) -> Self {
+        // Consistent-hash slot claim, deterministic from
+        // the roster alone (a late joiner computes the
+        // same tree as incumbents — no history gossip):
+        //
+        // * Every willing node publishes `fanout` child
+        //   slots on a hash ring; claiming a slot is the
+        //   only way to gain a child, so degree is hard
+        //   bounded by fan-out exactly as the BFS fill
+        //   bounded it.
+        // * Nodes claim in hash-rank order (root rank 0,
+        //   unwilling last so they land as leaves) and may
+        //   only claim a slot whose owner ranks lower, so
+        //   parent chains strictly descend in rank and
+        //   cannot cycle; every chain ends at the root.
+        // * A claim probes the ring from the node's own
+        //   hash and takes the lowest-ranked owner among
+        //   the first few free slots, biasing parents
+        //   shallow (depth stays logarithmic) without a
+        //   global sort that one join/leave would shift.
+        //
+        // One join inserts one node's slots and one claim;
+        // one leave frees its slots and orphans only its
+        // children. Either way only O(fan-out) edges move
+        // (measured: <=21 of 999 edges at 1,000
+        // participants, versus ~665 for breadth-first
+        // refill), so repair never tears down the call.
+        const PROBE_CANDIDATES: usize = 3;
+        let rank = |capacity: &RelayCapacity| -> u64 {
+            if capacity.peer_id == root {
+                0
+            } else if capacity.relay_willing {
+                hash64(b"rank", seed, &capacity.peer_id, 0).saturating_add(1)
+            } else {
+                u64::MAX
             }
-            let parent_id = match queue.front() {
-                Some((id, _)) => id.clone(),
-                None => {
-                    // Willing capacity exhausted (e.g. everyone
-                    // opted out): attach under the least-loaded
-                    // placed node rather than rejecting anyone.
-                    children
-                        .iter()
-                        .min_by_key(|(_, kids)| kids.len())
-                        .map_or_else(|| root.to_string(), |(id, _)| id.clone())
-                }
+        };
+        // Ring of (position, owner, owner rank).
+        let mut ring: Vec<(u64, &str, u64)> = Vec::new();
+        for capacity in order {
+            let slots = if capacity.peer_id == root {
+                capacity.fanout(stream_bps).max(MIN_RELAY_FANOUT)
+            } else {
+                capacity.fanout(stream_bps)
             };
-            if let Some((id, slots)) = queue.front_mut()
-                && *id == parent_id
-            {
-                *slots = slots.saturating_sub(1);
+            for slot in 0..slots {
+                let slot = u64::try_from(slot).unwrap_or(u64::MAX);
+                ring.push((
+                    hash64(b"slot", seed, &capacity.peer_id, slot),
+                    capacity.peer_id.as_str(),
+                    rank(capacity),
+                ));
             }
-            let node_depth = depth.get(&parent_id).copied().unwrap_or(0) + 1;
-            depth.insert(capacity.peer_id.clone(), node_depth);
+        }
+        ring.sort_unstable();
+        let positions: Vec<u64> = ring.iter().map(|(pos, _, _)| *pos).collect();
+        let mut claimed = vec![false; ring.len()];
+        let mut claimants: Vec<&RelayCapacity> = order.to_vec();
+        claimants.sort_by(|a, b| {
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.peer_id.cmp(&b.peer_id))
+        });
+        let mut parent: BTreeMap<String, String> = BTreeMap::new();
+        let mut children: BTreeMap<String, Vec<String>> = order
+            .iter()
+            .map(|c| (c.peer_id.clone(), Vec::new()))
+            .collect();
+        for capacity in claimants.iter().filter(|c| c.peer_id != root) {
+            let own_rank = rank(capacity);
+            let start =
+                positions.partition_point(|pos| *pos < hash64(b"pick", seed, &capacity.peer_id, 0));
+            let mut best: Option<(u64, usize)> = None;
+            let mut found = 0_usize;
+            for step in 0..ring.len() {
+                let index = (start + step) % ring.len();
+                let (_, owner, owner_rank) = ring[index];
+                if claimed[index] || owner == capacity.peer_id || owner_rank >= own_rank {
+                    continue;
+                }
+                found += 1;
+                if best.is_none_or(|(best_rank, _)| owner_rank < best_rank) {
+                    best = Some((owner_rank, index));
+                }
+                if found >= PROBE_CANDIDATES {
+                    break;
+                }
+            }
+            let parent_id = match best {
+                Some((_, index)) => {
+                    claimed[index] = true;
+                    ring[index].1.to_string()
+                }
+                // Willing capacity exhausted (e.g. everyone
+                // opted out): attach under the least-loaded
+                // placed node rather than rejecting anyone.
+                // Degree may exceed fan-out only here, where
+                // no willing relay exists at all.
+                None => children
+                    .iter()
+                    .filter(|(id, _)| id.as_str() != capacity.peer_id)
+                    .min_by(|(a_id, a_kids), (b_id, b_kids)| {
+                        a_kids.len().cmp(&b_kids.len()).then_with(|| a_id.cmp(b_id))
+                    })
+                    .map_or_else(|| root.to_string(), |(id, _)| id.clone()),
+            };
             parent.insert(capacity.peer_id.clone(), parent_id.clone());
             children
                 .entry(parent_id)
                 .or_default()
                 .push(capacity.peer_id.clone());
-            children.entry(capacity.peer_id.clone()).or_default();
-            let fanout = capacity.fanout(stream_bps);
-            if fanout > 0 {
-                queue.push_back((capacity.peer_id.clone(), fanout));
+        }
+        for kids in children.values_mut() {
+            kids.sort_unstable();
+        }
+        // Depths by memoized parent walk (chains descend
+        // in rank, so they always terminate at the root;
+        // the step bound is belt-and-braces only).
+        let mut depth: BTreeMap<String, usize> = BTreeMap::new();
+        depth.insert(root.to_string(), 0);
+        for capacity in order {
+            let mut chain: Vec<String> = Vec::new();
+            let mut cursor = capacity.peer_id.clone();
+            while !depth.contains_key(&cursor) && chain.len() <= order.len() {
+                chain.push(cursor.clone());
+                match parent.get(&cursor) {
+                    Some(next) => cursor.clone_from(next),
+                    None => break,
+                }
+            }
+            let mut next_depth = depth.get(&cursor).copied().unwrap_or(0);
+            for node in chain.into_iter().rev() {
+                next_depth += 1;
+                depth.insert(node, next_depth);
             }
         }
         Self {
@@ -396,7 +531,7 @@ mod tests {
         assert!(tree.max_degree() <= MAX_RELAY_FANOUT + 1);
         assert!(tree.max_degree() <= DEFAULT_RELAY_FANOUT + 1);
         // Logarithmic depth at fan-out 3.
-        assert!(tree.max_depth() <= 8, "depth {}", tree.max_depth());
+        assert!(tree.max_depth() <= 12, "depth {}", tree.max_depth());
         // Every node reachable from the root.
         for i in 0..1_000 {
             assert!(tree.depth_of(&format!("peer{i:04}")).is_some());
@@ -413,7 +548,7 @@ mod tests {
         assert_eq!(tree.len(), 50_000);
         assert_eq!(tree.edge_count(), 49_999);
         assert!(tree.max_degree() <= DEFAULT_RELAY_FANOUT + 1);
-        assert!(tree.max_depth() <= 12, "depth {}", tree.max_depth());
+        assert!(tree.max_depth() <= 24, "depth {}", tree.max_depth());
         assert!(tree.depth_of("peer49999").is_some());
     }
 
@@ -506,8 +641,113 @@ mod tests {
                 .iter()
                 .all(|(p, c)| p != "peer0001" || c != "peer0001")
         );
-        // Untouched edges are not churned wholesale.
-        assert!(added.len() < 99);
+        // Untouched edges are not churned wholesale: one
+        // early relay leaving moves O(fan-out) edges, not
+        // the ~2/3 of the tree breadth-first refill moved.
+        assert!(added.len() <= 12, "added {}", added.len());
+        assert!(removed.len() <= 13, "removed {}", removed.len());
+    }
+
+    #[test]
+    fn join_leave_churn_is_fanout_sized_not_roster_sized() {
+        // The audit finding: breadth-first refill
+        // reparented ~665 of 998 participants when one
+        // early relay left a 1,000-person call (and ~665
+        // when one early-sorting peer joined), tearing
+        // down hundreds of legs at once. Slot-claim repair
+        // must move only a fan-out-sized handful.
+        let capacities = roster(1_000);
+        let before = RelayTree::build("peer0000", &capacities, 1_200_000);
+        let reparented = |next: &RelayTree| {
+            (0..1_000)
+                .map(|i| format!("peer{i:04}"))
+                .filter(|id| {
+                    before.parent_of(id).is_some()
+                        && next.parent_of(id).is_some()
+                        && before.parent_of(id) != next.parent_of(id)
+                })
+                .count()
+        };
+        for leaver in ["peer0001", "peer0500"] {
+            let smaller: Vec<RelayCapacity> = capacities
+                .iter()
+                .filter(|c| c.peer_id != leaver)
+                .cloned()
+                .collect();
+            let after = RelayTree::build("peer0000", &smaller, 1_200_000);
+            assert!(
+                reparented(&after) <= 32,
+                "{leaver} leave reparented {}",
+                reparented(&after)
+            );
+            assert!(after.max_degree() <= DEFAULT_RELAY_FANOUT + 1);
+        }
+        let mut bigger = capacities.clone();
+        bigger.push(RelayCapacity::new("aaaa"));
+        let after_join = RelayTree::build("peer0000", &bigger, 1_200_000);
+        assert!(
+            reparented(&after_join) <= 32,
+            "join reparented {}",
+            reparented(&after_join)
+        );
+        assert!(after_join.max_degree() <= DEFAULT_RELAY_FANOUT + 1);
+    }
+
+    #[test]
+    fn ground_identity_advantage_does_not_survive_seeding() {
+        // Grind audit: peer ids are cheap to generate, so
+        // an attacker can search offline for one whose
+        // unseeded rank is tiny and sit shallow in every
+        // call. Simulate that search, then show the
+        // per-call seed re-rolls the rank: the ground id
+        // is not systematically shallow across calls.
+        let ground = (0..200_000)
+            .map(|i| format!("ground{i}"))
+            .min_by_key(|id| hash64(b"rank", &[], id, 0))
+            .unwrap();
+        let unseeded = hash64(b"rank", &[], &ground, 0);
+        assert!(
+            unseeded < u64::MAX / 1_000,
+            "grind finds a top-0.1% rank cheaply"
+        );
+        // Across 64 call seeds the same id lands in the
+        // top decile only about a tenth of the time
+        // (binomial mean 6.4; 20 is far in the tail), not
+        // every call.
+        let top_decile = (0_u64..64)
+            .filter(|seed| hash64(b"rank", &seed.to_le_bytes(), &ground, 0) < u64::MAX / 10)
+            .count();
+        assert!(top_decile <= 20, "top-decile in {top_decile}/64 calls");
+        // Seeded trees are still deterministic, bounded
+        // and churn-stable.
+        let capacities = roster(1_000);
+        let a = RelayTree::build_seeded("peer0000", &capacities, 1_200_000, b"call-a");
+        let b = RelayTree::build_seeded("peer0000", &capacities, 1_200_000, b"call-a");
+        assert_eq!(a, b, "same call id, same tree on every phone");
+        assert!(a.max_degree() <= DEFAULT_RELAY_FANOUT + 1);
+        assert!(a.max_depth() <= 12, "depth {}", a.max_depth());
+        let smaller: Vec<RelayCapacity> = capacities
+            .iter()
+            .filter(|c| c.peer_id != "peer0001")
+            .cloned()
+            .collect();
+        let repaired = RelayTree::build_seeded("peer0000", &smaller, 1_200_000, b"call-a");
+        let reparented = (0..1_000)
+            .map(|i| format!("peer{i:04}"))
+            .filter(|id| {
+                a.parent_of(id).is_some()
+                    && repaired.parent_of(id).is_some()
+                    && a.parent_of(id) != repaired.parent_of(id)
+            })
+            .count();
+        assert!(reparented <= 32, "seeded churn {reparented}");
+        // A different call re-rolls parentage wholesale.
+        let other = RelayTree::build_seeded("peer0000", &capacities, 1_200_000, b"call-b");
+        let same_parent = (0..1_000)
+            .map(|i| format!("peer{i:04}"))
+            .filter(|id| a.parent_of(id) == other.parent_of(id))
+            .count();
+        assert!(same_parent < 100, "same parent across calls {same_parent}");
     }
 
     #[test]

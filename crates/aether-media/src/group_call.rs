@@ -332,7 +332,18 @@ impl GroupCallSession {
         } else {
             capacities
         };
-        crate::relay_tree::RelayTree::build(&self.host_id, capacities, stream_bps)
+        // Seed with the call id: rank/slot/pick re-roll
+        // every call, so a ground peer id cannot keep a
+        // shallow relay seat across calls (see
+        // `relay_tree::hash64`). All participants share
+        // the call id from the signed invite, so every
+        // phone still computes the identical tree.
+        crate::relay_tree::RelayTree::build_seeded(
+            &self.host_id,
+            capacities,
+            stream_bps,
+            self.id.as_bytes(),
+        )
     }
 
     /// Invite / admit a remote participant. No roster size
