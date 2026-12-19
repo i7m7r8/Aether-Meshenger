@@ -2629,7 +2629,7 @@ export component AppWindow inherits Window {
                             min-width: 0px;
                             vertical-alignment: center;
                         }
-                        if call-history.length > 0: Rectangle {
+                        if call-history.length > 0 || call-filter == "missed": Rectangle {
                             height: 36px; background: col-raised; border-radius: 18px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px;
