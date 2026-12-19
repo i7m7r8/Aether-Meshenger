@@ -1,0 +1,357 @@
+//! Roster gossip + equivocation detection for group calls.
+//!
+//! Recipient-bound signed invites (see
+//! `group_roster_signature_app`) stop anyone *rewriting* a
+//! roster, but on their own they do not stop the host
+//! *splitting* one: a malicious or compromised host can sign
+//! roster `[host, alice, bob]` for alice and
+//! `[host, bob, mallory]` for bob under the same call id.
+//! Each copy verifies perfectly in isolation; alice meshes
+//! with someone bob never agreed to, and neither side can
+//! tell. That is equivocation, and only cross-checking the
+//! copies detects it.
+//!
+//! The gossip: on receiving an invite, each member forwards
+//! its own signed copy to the other roster members (sealed
+//! per recipient like every group frame; the host signature
+//! inside is untouched, so the copy is self-authenticating
+//! evidence, not a claim by the forwarder). Every member
+//! keeps a [`RosterGossipBook`] of verified copies per
+//! `(call_id, host_id)` and compares
+//! [`SignedGroupInvite::roster_commitment`]s:
+//!
+//! - same commitment — consistent, whoever the copy was for;
+//! - different commitment with *overlapping* validity
+//!   windows — the host signed two different rosters for one
+//!   call at the same time. The two copies together are a
+//!   transferable [`EquivocationProof`]: anyone with the
+//!   host's signing key can re-verify it, no trust in the
+//!   reporter needed. The app drops the invite / ends the
+//!   call and warns, instead of meshing into a split roster.
+//! - different commitment, disjoint windows — a later
+//!   re-invite after the first ring died; not proof of
+//!   anything, accepted as the new roster.
+//!
+//! Honest limits: detection needs at least one honest member
+//! who received the other roster and can reach us before we
+//! join — a host who isolates a victim from every other
+//! member (no gossip path) cannot be caught by gossip, only
+//! by the victim noticing unexpected legs. Gossip also only
+//! covers the invite roster; a member admitted later by a
+//! signed `Join` is that member's own signed statement, not
+//! a host roster claim.
+
+use std::collections::HashMap;
+
+use aether_crypto::sig::HybridVerifyingKey;
+use uuid::Uuid;
+
+use crate::group_roster_signature_app::SignedGroupInvite;
+
+/// Copies kept per `(call, host)`: one per roster member is
+/// enough (cap 8); the bound stops a spammer filling memory
+/// with validly-signed junk for calls that never ring.
+const MAX_COPIES_PER_CALL: usize = 16;
+/// Calls tracked at once; oldest observations are pruned by
+/// expiry first, then this bound drops whole calls.
+const MAX_TRACKED_CALLS: usize = 32;
+/// Proofs retained for the warning / audit trail.
+const MAX_PROOFS: usize = 16;
+
+/// Two host-signed copies of one call's invite carrying
+/// different rosters over overlapping windows: transferable
+/// proof the host equivocated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivocationProof {
+    /// Call both copies claim.
+    pub call_id: Uuid,
+    /// Host who signed both.
+    pub host_id: String,
+    /// First verified copy.
+    pub first: SignedGroupInvite,
+    /// Conflicting verified copy.
+    pub second: SignedGroupInvite,
+}
+
+impl EquivocationProof {
+    /// Re-verify the whole proof against the host signing
+    /// key: both signatures, same call / host / group / kind,
+    /// different commitments, overlapping windows. Anyone can
+    /// check this — the reporter is not trusted.
+    #[must_use]
+    pub fn verify(&self, public: &HybridVerifyingKey) -> bool {
+        self.first.verify_evidence(public).is_ok()
+            && self.second.verify_evidence(public).is_ok()
+            && self.first.call_id == self.call_id
+            && self.second.call_id == self.call_id
+            && self.first.host_id == self.host_id
+            && self.second.host_id == self.host_id
+            && self.first.group_id == self.second.group_id
+            && self.first.call_kind == self.second.call_kind
+            && self.first.roster_commitment() != self.second.roster_commitment()
+            && windows_overlap(&self.first, &self.second)
+    }
+
+    /// Short bilingual warning for the call screen. Names
+    /// the host claim, never a roster we cannot trust.
+    #[must_use]
+    pub fn warning_text(&self) -> String {
+        format!(
+            "⚠ Host sent different rosters for this call — invite dropped. / \
+             হোস্ট এই কলের জন্য ভিন্ন ভিন্ন রোস্টার পাঠিয়েছে — ইনভাইট বাতিল। ({})",
+            &self.first.roster_commitment()[..8]
+        )
+    }
+}
+
+/// Whether two invite windows overlap in time. Disjoint
+/// windows are a re-invite after the first ring died, not
+/// equivocation.
+#[must_use]
+pub fn windows_overlap(a: &SignedGroupInvite, b: &SignedGroupInvite) -> bool {
+    a.issued_millis < b.expires_millis && b.issued_millis < a.expires_millis
+}
+
+/// What one observed copy means.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GossipVerdict {
+    /// Consistent with every copy seen for this call (or the
+    /// first copy seen).
+    Consistent,
+    /// The host signed a conflicting roster for this call.
+    Equivocation(Box<EquivocationProof>),
+    /// Not usable evidence (bad signature / roster); dropped,
+    /// never counted against the host.
+    Rejected(String),
+}
+
+/// Verified invite copies per `(call_id, host_id)`, plus the
+/// equivocation proofs found. In-memory only: proofs matter
+/// for the live ring / call, and a fresh process re-gossips
+/// on the next invite.
+#[derive(Default)]
+pub struct RosterGossipBook {
+    copies: HashMap<(Uuid, String), Vec<SignedGroupInvite>>,
+    proofs: Vec<EquivocationProof>,
+}
+
+impl RosterGossipBook {
+    /// Empty book.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe one copy (our own invite, or a member's
+    /// gossiped copy). The copy is verified as evidence
+    /// against the host key first — an unverifiable copy is
+    /// rejected and proves nothing about anyone.
+    pub fn observe(
+        &mut self,
+        invite: SignedGroupInvite,
+        host_public: &HybridVerifyingKey,
+        now_millis: u64,
+    ) -> GossipVerdict {
+        if let Err(reason) = invite.verify_evidence(host_public) {
+            return GossipVerdict::Rejected(reason);
+        }
+        self.prune(now_millis);
+        let key = (invite.call_id, invite.host_id.clone());
+        let commitment = invite.roster_commitment();
+        if let Some(existing) = self.copies.get(&key) {
+            for prior in existing {
+                if prior.roster_commitment() != commitment
+                    && prior.group_id == invite.group_id
+                    && prior.call_kind == invite.call_kind
+                    && windows_overlap(prior, &invite)
+                {
+                    let proof = EquivocationProof {
+                        call_id: invite.call_id,
+                        host_id: invite.host_id.clone(),
+                        first: prior.clone(),
+                        second: invite,
+                    };
+                    // The proof must stand on its own before
+                    // we act on it.
+                    if proof.verify(host_public) {
+                        if !self.proofs.contains(&proof) {
+                            self.proofs.push(proof.clone());
+                            if self.proofs.len() > MAX_PROOFS {
+                                self.proofs.remove(0);
+                            }
+                        }
+                        return GossipVerdict::Equivocation(Box::new(proof));
+                    }
+                }
+            }
+        }
+        let entry = self.copies.entry(key).or_default();
+        // One copy per recipient is enough evidence; a
+        // re-gossip of the same copy adds nothing.
+        if !entry.iter().any(|c| c.nonce == invite.nonce) && entry.len() < MAX_COPIES_PER_CALL {
+            entry.push(invite);
+        }
+        GossipVerdict::Consistent
+    }
+
+    /// Whether this `(call, host)` already equivocated.
+    #[must_use]
+    pub fn is_equivocated(&self, call_id: Uuid, host_id: &str) -> bool {
+        self.proofs
+            .iter()
+            .any(|p| p.call_id == call_id && p.host_id == host_id)
+    }
+
+    /// Latest proof for this `(call, host)`, if any.
+    #[must_use]
+    pub fn proof_for(&self, call_id: Uuid, host_id: &str) -> Option<&EquivocationProof> {
+        self.proofs
+            .iter()
+            .rev()
+            .find(|p| p.call_id == call_id && p.host_id == host_id)
+    }
+
+    /// Drop copies whose window closed long enough ago that
+    /// no overlapping copy can still arrive, and bound the
+    /// number of tracked calls. Proofs are kept (bounded by
+    /// [`MAX_PROOFS`]) so a late invite for an equivocated
+    /// call is still refused.
+    fn prune(&mut self, now_millis: u64) {
+        // Keep an hour past expiry: gossip can arrive over a
+        // slow relay, and the proof value outlives the ring.
+        const RETAIN_PAST_EXPIRY_MILLIS: u64 = 60 * 60 * 1000;
+        self.copies.retain(|_, copies| {
+            copies.retain(|c| {
+                c.expires_millis.saturating_add(RETAIN_PAST_EXPIRY_MILLIS) > now_millis
+            });
+            !copies.is_empty()
+        });
+        while self.copies.len() > MAX_TRACKED_CALLS {
+            // Drop the call whose copies expire soonest.
+            let oldest = self
+                .copies
+                .iter()
+                .min_by_key(|(_, copies)| {
+                    copies.iter().map(|c| c.expires_millis).min().unwrap_or(0)
+                })
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    self.copies.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_crypto::Identity;
+    use aether_media::GroupCallKind;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn copy(
+        host: &Identity,
+        call_id: Uuid,
+        members: &[&str],
+        recipient: &str,
+        issued: u64,
+    ) -> SignedGroupInvite {
+        let mut invite = SignedGroupInvite::unsigned(
+            call_id,
+            None,
+            GroupCallKind::Audio,
+            "host".into(),
+            members.iter().map(|m| (*m).to_string()).collect(),
+        );
+        invite.sign_for(host, recipient, issued).unwrap();
+        invite
+    }
+
+    #[test]
+    fn honest_fanout_is_consistent() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        for recipient in ["alice", "bob", "carol"] {
+            let invite = copy(
+                &host,
+                call,
+                &["host", "alice", "bob", "carol"],
+                recipient,
+                NOW,
+            );
+            assert_eq!(
+                book.observe(invite, &public, NOW),
+                GossipVerdict::Consistent
+            );
+        }
+        assert!(!book.is_equivocated(call, "host"));
+    }
+
+    #[test]
+    fn split_roster_is_provable_equivocation() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let alice = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(book.observe(alice, &public, NOW), GossipVerdict::Consistent);
+        // Bob was told mallory is in the call instead of alice.
+        let bob = copy(&host, call, &["host", "bob", "mallory"], "bob", NOW + 1_000);
+        let GossipVerdict::Equivocation(proof) = book.observe(bob, &public, NOW + 1_000) else {
+            panic!("split roster must be equivocation");
+        };
+        // Transferable: a third party re-verifies from the
+        // two copies + host key alone.
+        assert!(proof.verify(&public));
+        let stranger = Identity::generate();
+        assert!(!proof.verify(&stranger.signing_public()));
+        assert!(book.is_equivocated(call, "host"));
+        assert!(book.proof_for(call, "host").is_some());
+        assert!(proof.warning_text().contains("different rosters"));
+    }
+
+    #[test]
+    fn reinvite_after_expiry_is_not_equivocation() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let first = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(book.observe(first, &public, NOW), GossipVerdict::Consistent);
+        // Same call id reused after the first window closed,
+        // roster legitimately changed: disjoint windows.
+        let later = NOW + crate::group_roster_signature_app::GROUP_INVITE_SIGNATURE_TTL_MILLIS;
+        let second = copy(&host, call, &["host", "alice", "carol"], "alice", later);
+        assert_eq!(
+            book.observe(second, &public, later),
+            GossipVerdict::Consistent
+        );
+        assert!(!book.is_equivocated(call, "host"));
+    }
+
+    #[test]
+    fn forged_copy_proves_nothing() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let alice = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(book.observe(alice, &public, NOW), GossipVerdict::Consistent);
+        // Mallory forges a "conflicting" copy: signature does
+        // not verify, so it is rejected — never counted as
+        // host equivocation (no framing the host).
+        let mallory = Identity::generate();
+        let forged = copy(&mallory, call, &["host", "bob", "mallory"], "bob", NOW);
+        assert!(matches!(
+            book.observe(forged, &public, NOW),
+            GossipVerdict::Rejected(_)
+        ));
+        assert!(!book.is_equivocated(call, "host"));
+    }
+}

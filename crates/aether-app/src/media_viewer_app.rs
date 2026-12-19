@@ -14,13 +14,15 @@ use std::sync::Arc;
 
 use slint::{SharedString, Weak};
 
+use aether_messaging::SeenStatus;
+
 use crate::{
     AppState, AppWindow, display_name_for, format_time, load_image_bytes, media_label,
-    refresh_messages, stories_app, tr, view_once_app,
+    read_receipts_app, refresh_messages, stories_app, tr, view_once_app,
 };
 
 /// Video currently open in the viewer (for replay).
-static CURRENT_VIDEO: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static CURRENT_VIDEO: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
 
 /// View-once video awaiting burn on viewer close (burning
 /// immediately would delete the file under the player).
@@ -95,10 +97,26 @@ fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
         app.set_media_viewer_has_image(false);
         app.set_media_viewer_visible(true);
         if let Ok(mut guard) = CURRENT_VIDEO.lock() {
-            *guard = Some(path.clone());
+            *guard = Some((path.clone(), message_id.to_string()));
         }
+        // Opened full-screen: viewed now; played only when
+        // the first frame actually renders.
+        read_receipts_app::send_media_seen(state, message_id, SeenStatus::Viewed);
+        let state_for_played = state.clone();
+        let message_id_for_played = message_id.to_string();
         // Signal autoplays on open.
-        stories_app::play_video_path(app, state, path);
+        stories_app::play_video_path_on_played(
+            app,
+            state,
+            path,
+            Some(Box::new(move || {
+                read_receipts_app::send_media_seen(
+                    &state_for_played,
+                    &message_id_for_played,
+                    SeenStatus::Played,
+                );
+            })),
+        );
         if gate == view_once_app::OpenGate::BurnAfterOpen {
             if let Ok(mut guard) = PENDING_BURN.lock() {
                 *guard = Some(message_id.to_string());
@@ -121,6 +139,8 @@ fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
             app.set_media_viewer_has_image(true);
             app.set_media_viewer_is_video(false);
             app.set_media_viewer_visible(true);
+            // Decoded and on screen: viewed (dedupe inside).
+            read_receipts_app::send_media_seen(state, message_id, SeenStatus::Viewed);
             if gate == view_once_app::OpenGate::BurnAfterOpen {
                 view_once_app::burn_after_open(state, message_id);
                 refresh_messages(app, state);
@@ -153,9 +173,21 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_play_media_video(move || {
         if let Some(app) = weak.upgrade() {
-            let path = CURRENT_VIDEO.lock().ok().and_then(|guard| guard.clone());
-            if let Some(path) = path {
-                stories_app::play_video_path(&app, &state_clone, path);
+            let current = CURRENT_VIDEO.lock().ok().and_then(|guard| guard.clone());
+            if let Some((path, message_id)) = current {
+                let state_for_played = state_clone.clone();
+                stories_app::play_video_path_on_played(
+                    &app,
+                    &state_clone,
+                    path,
+                    Some(Box::new(move || {
+                        read_receipts_app::send_media_seen(
+                            &state_for_played,
+                            &message_id,
+                            SeenStatus::Played,
+                        );
+                    })),
+                );
             }
         }
     });

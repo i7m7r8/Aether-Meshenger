@@ -134,15 +134,51 @@ mod app_lock_app;
 /// of battery, charging, metered-ness and urgency. The announce
 /// interval never exceeds half the DHT record TTL.
 pub mod battery_node;
-/// Calls tab + call history wiring (`src/calls_app.rs`):
-/// Signal-style history, missed badge, call-back.
+/// Call quality coach + local PiP ring (`src/call_coach_app.rs`).
+mod call_coach_app;
+/// Pre-call connection check (`src/call_readiness_app.rs`):
+/// local-facts pre-flight (route/session/presence/permissions/
+/// relay policy) before capture or WebRTC setup starts.
+mod call_readiness_app;
+/// Hybrid-signed call signalling wiring
+/// (`src/call_signaling_app.rs`): Ed25519 + ML-DSA detached
+/// signature required on every offer / answer / ICE / hangup.
+mod call_signaling_app;
+mod call_waiting_app;
 mod calls_app;
+/// Peer capability negotiation (`src/capabilities_app.rs`):
+/// feature advertisement over the ratchet, encrypted peer
+/// book, honest Unsupported/Unknown gating.
+mod capabilities_app;
 /// Contact-request + presence app wiring.
 mod channel_app;
+mod constellation_app;
 mod contact_presence;
+/// Cover-traffic wiring (`src/cover_traffic_app.rs`): opt-in
+/// decoy frames fill silence gaps (metadata timing privacy).
+mod cover_traffic_app;
+/// Adaptive Delivery Planner wiring (`src/delivery_planner_app.rs`):
+/// learned per-peer route health + adaptive retry gate for
+/// queued flushes, persisted in the encrypted store.
+mod delivery_planner_app;
+/// Ephemeral identity rooms (`src/ephemeral_room_app.rs`):
+/// one-time QR invites that die on expiry/redemption.
+mod ephemeral_room_app;
 /// Group-call app wiring (`src/group_call_app.rs`): manager,
 /// invite fan-out frames, per-leg PeerConnection registry.
 mod group_call_app;
+/// Hybrid signatures for group invite / roster frames
+/// (`src/group_roster_signature_app.rs`): recipient-bound
+/// Ed25519 + ML-DSA over host, roster, kind and signal.
+mod group_roster_signature_app;
+/// Group typing indicators (`src/group_typing_app.rs`):
+/// fan-out recipients, member-only acceptance, multi-typer line.
+mod group_typing_app;
+/// Ringtone / incoming-screen flood guard
+/// (`src/incoming_flood_app.rs`): per-peer + global ring
+/// episode budget, so offer floods cannot keep the phone
+/// ringing or flipping the incoming screen.
+mod incoming_flood_app;
 /// Stories app wiring (`src/stories_app.rs`): 24-hour text
 /// stories, viewer/composer, privacy + view receipts.
 mod linked_devices_app;
@@ -155,6 +191,18 @@ mod media_viewer_app;
 /// Mesh VPN TUN fd loop (`src/mesh_vpn_app.rs`).
 #[allow(unsafe_code)] // dup(2) of the service-owned TUN fd
 mod mesh_vpn_app;
+/// Message journey (`src/message_journey_app.rs`): honest
+/// delivery-path timeline for one message — recorded events
+/// only, no invented times or routes.
+mod message_journey_app;
+/// Notification profiles + mute durations
+/// (`src/notification_profiles_app.rs`): Signal profiles
+/// (manual/scheduled, allowed exceptions) and per-chat mute
+/// presets over the encrypted store.
+mod notification_profiles_app;
+/// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
+/// toggle, reciprocity, receipts on open not on arrival.
+mod read_receipts_app;
 /// Registration lock core (`src/registration_lock.rs`):
 /// Signal-style PIN + lock + reminders, serverless scope.
 mod registration_lock;
@@ -165,12 +213,30 @@ mod registration_lock_app;
 /// (`src/relay_forward_app.rs`): frame dispatch, candidate
 /// dial, consent, encounters, custody deposits.
 mod relay_forward_app;
-/// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
-/// toggle, reciprocity, receipts on open not on arrival.
-mod read_receipts_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
+/// Queued-message retry countdown chip (`src/retry_chip_app.rs`):
+/// planner-gate countdown on own queued bubbles, 1 s in-place patch.
+mod retry_chip_app;
+/// Rich typing-action sending (`src/rich_typing_app.rs`):
+/// recording / sending / choosing frames from the composer.
+mod rich_typing_app;
+/// Roster gossip + equivocation detection
+/// (`src/roster_gossip_app.rs`): members cross-check their
+/// signed invite copies; a host who signed different
+/// rosters for one call is caught with transferable proof.
+mod roster_gossip_app;
+/// Delivery-route explanation (`src/route_explain_app.rs`):
+/// learned planner try-order + evidence sheet per chat.
+mod route_explain_app;
+/// Per-message route hop records (`src/route_hops_app.rs`):
+/// what this device actually tried for one message, kept in
+/// the encrypted store for the journey sheet.
+mod route_hops_app;
 mod stories_app;
+/// Typing-indicator privacy (`src/typing_indicators_app.rs`):
+/// Signal-style toggle, reciprocity, immediate persist.
+mod typing_indicators_app;
 pub mod update;
 
 slint::include_modules!();
@@ -1109,6 +1175,27 @@ pub struct ExtraSettings {
     /// note says so.
     #[serde(default)]
     pub incognito_keyboard: bool,
+    /// Signal-style "Keep chats archived": when on, a new
+    /// message does NOT un-archive its conversation — the
+    /// chat stays in Archived (unread badge there) until the
+    /// user un-archives it by hand. Off by default, like
+    /// Signal: a new message brings the chat back to the
+    /// main list. Notifications are unaffected either way;
+    /// mute is the notification control, archive is not.
+    #[serde(default)]
+    pub keep_chats_archived: bool,
+    /// Spatial audio rooms: group-call voices seated on a
+    /// stereo arc (see aether-media `spatial`). Off by
+    /// default; headphones territory, the call-panel note
+    /// says so.
+    #[serde(default)]
+    pub spatial_audio: bool,
+    /// Opt-in metadata cover traffic level: 0 off (default),
+    /// 1 light, 2 standard (see `aether_messaging::cover`).
+    /// Decoy frames fill silence gaps; costs battery/data,
+    /// pauses on metered links and low battery.
+    #[serde(default)]
+    pub cover_traffic: u8,
 }
 
 fn default_username_privacy() -> String {
@@ -1233,6 +1320,79 @@ pub(crate) fn open_conversation_from_notification(state: &Arc<AppState>, convers
     });
 }
 
+/// Open the Calls tab from a missed-call notification tap:
+/// missed calls become seen, their notifications cancel, and
+/// the UI switches to the tab (Signal behaviour).
+pub(crate) fn open_calls_from_notification(state: &Arc<AppState>) {
+    calls_app::mark_missed_seen(state, "", None);
+    state.push.cancel_all_missed_calls();
+    let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
+    let Some(weak) = weak else { return };
+    let state = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_current_page(SharedString::from("calls"));
+            calls_app::refresh_calls(&app, &state);
+        }
+    });
+}
+
+/// "Call back" from a missed-call notification: settle that
+/// caller / group's missed badge + notification, then dial
+/// with the same media kind (group rows restart the group
+/// call). Runs on the notification-action thread, like the
+/// Calls-tab call-back.
+pub(crate) fn call_back_from_notification(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    group_id: &str,
+    video: bool,
+) {
+    let group = group_id.parse::<Uuid>().ok();
+    calls_app::mark_missed_seen(state, peer_id, group);
+    calls_app::cancel_missed_notification(state, peer_id, group);
+    let result = match group {
+        Some(group_id) => {
+            if let Ok(mut current) = state.current_conversation.lock() {
+                *current = Some(group_id);
+            }
+            group_call_app::start_group_call(state, video)
+        }
+        None if video => start_call(state, peer_id),
+        None => start_audio_call(state, peer_id),
+    };
+    let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
+    let Some(weak) = weak else { return };
+    let state = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            match &result {
+                Ok(()) => clear_error(&weak),
+                Err(message) => show_error(&weak, message),
+            }
+            sync_call_ui(&app, &state);
+            calls_app::refresh_calls(&app, &state);
+        }
+    });
+}
+
+/// "Message" from a missed-call notification: settle the
+/// missed badge + notification and open that chat.
+pub(crate) fn message_from_missed_call(state: &Arc<AppState>, peer_id: &str, group_id: &str) {
+    let group = group_id.parse::<Uuid>().ok();
+    calls_app::mark_missed_seen(state, peer_id, group);
+    calls_app::cancel_missed_notification(state, peer_id, group);
+    match group {
+        Some(group_id) => open_conversation_from_notification(state, group_id),
+        None => match open_direct_chat(state, peer_id) {
+            Ok(conversation_id) => {
+                open_conversation_from_notification(state, conversation_id);
+            }
+            Err(e) => warn!("missed-call message action: {e}"),
+        },
+    }
+}
+
 /// Pick the UI string for the current language. Every
 /// Rust-generated string that reaches the Slint UI goes
 /// through here (or the `S` global in strings.slint) so BN
@@ -1310,11 +1470,38 @@ fn localise_ui_text(message: &str) -> String {
         "unknown chat to forward to" => Some("ফরোয়ার্ডের জন্য অজানা চ্যাট"),
         "unknown chat to move" => Some("সরানোর জন্য অজানা চ্যাট"),
         "folder name must not be empty" => Some("ফোল্ডারের নাম খালি রাখা যাবে না"),
+        "at most 32 folders" => Some("সর্বোচ্চ ৩২টি ফোল্ডার রাখা যাবে"),
         "folder name must not contain control characters" => {
             Some("ফোল্ডারের নামে নিয়ন্ত্রণ অক্ষর থাকতে পারবে না")
         }
         "unknown chat to archive" => Some("আর্কাইভের জন্য অজানা চ্যাট"),
+        "unknown chat to mute" => Some("মিউটের জন্য অজানা চ্যাট"),
+        "unknown chat to unmute" => Some("আনমিউটের জন্য অজানা চ্যাট"),
+        "unknown notification profile" => Some("অজানা বিজ্ঞপ্তি প্রোফাইল"),
+        "invalid message: profile name must not be empty" => Some("প্রোফাইলের নাম খালি রাখা যাবে না"),
+        "invalid message: schedule needs at least one day" => Some("সময়সূচিতে অন্তত একটি দিন লাগবে"),
+        "invalid message: schedule start and end must differ" => {
+            Some("সময়সূচির শুরু ও শেষ আলাদা হতে হবে")
+        }
+        "invalid message: unknown notification profile" => Some("অজানা বিজ্ঞপ্তি প্রোফাইল"),
         "type a message first, then schedule it" => Some("আগে মেসেজ লিখুন, তারপর সময় নির্ধারণ করুন"),
+        "enter minutes as a number, e.g. 60" => Some("মিনিট সংখ্যায় লিখুন, যেমন 60"),
+        "schedule between 1 minute and 1 year from now" => {
+            Some("১ মিনিট থেকে ১ বছরের মধ্যে সময় নির্ধারণ করুন")
+        }
+        "scheduled message no longer exists" => Some("নির্ধারিত বার্তাটি আর নেই"),
+        "invalid message: scheduled message no longer exists" => {
+            Some("নির্ধারিত বার্তাটি আর নেই")
+        }
+        "invalid message: scheduled time is more than a year ahead" => {
+            Some("নির্ধারিত সময় এক বছরের বেশি পরে")
+        }
+        "invalid message: scheduled text must not be empty" => {
+            Some("নির্ধারিত বার্তা খালি হতে পারে না")
+        }
+        "invalid message: only a scheduled text message can be edited" => {
+            Some("শুধু নির্ধারিত টেক্সট বার্তা সম্পাদনা করা যায়")
+        }
         "enter a latitude, e.g. 23.8103" => Some("অক্ষাংশ দিন, যেমন 23.8103"),
         "enter a longitude, e.g. 90.4125" => Some("দ্রাঘিমাংশ দিন, যেমন 90.4125"),
         "could not encode live location" => Some("লাইভ লোকেশন এনকোড করা যায়নি"),
@@ -1367,6 +1554,13 @@ fn localise_ui_text(message: &str) -> String {
         "Restore cancelled." => Some("ফিরিয়ে আনা বাতিল হয়েছে।"),
         "Backup verified." => Some("ব্যাকআপ যাচাই হয়েছে।"),
         "Invite copied to clipboard." => Some("Invite ক্লিপবোর্ডে কপি হয়েছে।"),
+        "This one-time room invite has expired. Ask for a fresh QR code." => {
+            Some("এই একবারের রুম invite-এর মেয়াদ শেষ। নতুন QR কোড চান।")
+        }
+        "That is not a valid one-time room invite." => Some("এটি বৈধ একবারের রুম invite নয়।"),
+        "A one-time room QR is already showing. Hide it and tap My QR for your permanent invite first." => {
+            Some("একবারের রুম QR ইতিমধ্যে দেখাচ্ছে। লুকিয়ে My QR চেপে স্থায়ী invite আনুন আগে।")
+        }
         "Safety number copied to clipboard." => Some("সেফটি নম্বর ক্লিপবোর্ডে কপি হয়েছে।"),
         "Scanned safety number matches — this contact is verified." => {
             Some("স্ক্যান করা সেফটি নম্বর মিলেছে — এই যোগাযোগ যাচাইকৃত।")
@@ -1741,6 +1935,8 @@ fn localise_ui_text(message: &str) -> String {
         "is sending a video…" => Some("ভিডিও পাঠাচ্ছেন…"),
         "is sending a file…" => Some("ফাইল পাঠাচ্ছেন…"),
         "is choosing a sticker…" => Some("স্টিকার বাছছেন…"),
+        "is sending a sticker…" => Some("স্টিকার পাঠাচ্ছেন…"),
+        "is sending a GIF…" => Some("GIF পাঠাচ্ছেন…"),
         "Off" => Some("বন্ধ"),
         "🎙 Voice note" => Some("🎙 ভয়েস নোট"),
         _ => None,
@@ -2232,6 +2428,9 @@ impl Default for ExtraSettings {
             app_lock_biometric: default_app_lock_biometric(),
             screenshot_block: false,
             incognito_keyboard: false,
+            keep_chats_archived: false,
+            spatial_audio: false,
+            cover_traffic: 0,
         }
     }
 }
@@ -2942,12 +3141,19 @@ enum NodeRequest {
         emoji: String,
         added: bool,
     },
-    /// Send a typing indicator to a peer (best-effort,
-    /// fire-and-forget, like a reaction): a failure only means
-    /// the peer does not see "typing…" this time.
+    /// Send a typing indicator to every recipient of a
+    /// conversation (the 1:1 peer, or every other group member)
+    /// in one queued request, so a large group cannot fill the
+    /// node queue with one request per member. Best-effort,
+    /// fire-and-forget, like a reaction: a failure only means
+    /// that member does not see "typing…" this time.
     SendTyping {
-        addr: iroh::EndpointAddr,
+        addrs: Vec<iroh::EndpointAddr>,
         conversation_id: Uuid,
+        /// Rich composer action; plain text typing travels as
+        /// the legacy boolean, the rest as `typing_action`
+        /// custom frames (see `rich_typing_app`).
+        action: TypingAction,
         typing: bool,
     },
     /// Send a ratchet custom frame (contact request/accept,
@@ -2986,6 +3192,12 @@ enum NodeRequest {
     /// arrives or is unregistered, so contacts learn (or stop
     /// learning) how to wake us. Fire-and-forget.
     PublishPush { endpoint: Option<PushEndpoint> },
+    /// Force-retry queued mail for one conversation now (the
+    /// user tapped Send now on a queued bubble): the planner
+    /// retry gate and bulk deferral are bypassed for that
+    /// conversation only, and the flush runs at once instead
+    /// of waiting for the periodic cycle. Fire-and-forget.
+    ForceRetryQueued { conversation_id: Uuid },
 }
 
 /// What one P2P send attempt established, from
@@ -3127,11 +3339,12 @@ pub struct AppState {
     /// Peers with a handshake Initiate sent and a Respond awaited.
     handshake_inflight: Mutex<HashSet<String>>,
     /// Typing indicators received from peers, keyed by
-    /// conversation id: (peer's display name, action, when it
-    /// arrived). A peer is shown as typing for 6 s after its
-    /// last active frame, or until a stopped frame clears it
-    /// (see [`sync_typing_ui`]).
-    peer_typing: Mutex<HashMap<Uuid, (String, TypingAction, std::time::Instant)>>,
+    /// conversation id then peer id: (peer's display name,
+    /// action, when it arrived). Several group members can be
+    /// typing at once; each is shown for 6 s after its last
+    /// active frame, or until its stopped frame (or its next
+    /// message) clears it (see [`sync_typing_ui`]).
+    peer_typing: Mutex<HashMap<Uuid, HashMap<String, (String, TypingAction, std::time::Instant)>>>,
     /// Receipt / seen times for our outgoing messages
     /// (delivered / read / viewed / played, per peer), persisted
     /// in the encrypted store. This is what makes the Signal-style
@@ -3163,11 +3376,12 @@ pub struct AppState {
     call_history: Mutex<calls_app::CallHistoryState>,
     /// Story viewer cursor: (author peer id, index).
     story_cursor: Mutex<Option<(String, usize)>>,
-    /// Last typing indicator we sent: (conversation, typing,
-    /// when). Throttles repeat `typing: true` frames while the
-    /// user keeps typing, so the peer is not sent one frame per
-    /// keystroke (see [`send_typing`]).
-    typing_sent: Mutex<Option<(Uuid, bool, std::time::Instant)>>,
+    /// Last typing/action frame we sent: (conversation,
+    /// action, active, when). Throttles identical repeats
+    /// while the user keeps typing / recording, so the peer
+    /// is not sent one frame per keystroke (see
+    /// [`send_composer_action`]).
+    typing_sent: Mutex<Option<(Uuid, TypingAction, bool, std::time::Instant)>>,
     /// Group keys waiting for a 1:1 session with the member:
     /// (group id, member peer id). Flushed when a handshake with
     /// that member completes.
@@ -3218,6 +3432,23 @@ pub struct AppState {
     /// yet. Offers are NOT auto-answered: the call page shows an
     /// accept / decline panel until the user chooses.
     pending_call_offer: Mutex<Option<PendingCallOffer>>,
+    /// A second incoming 1:1 offer held while a call is
+    /// already live (call waiting, Signal style): it rings
+    /// on a banner over the live call until the user
+    /// declines it, ends the current call to answer it,
+    /// the caller hangs up, or the ring timeout expires it
+    /// as missed. Only one call can wait.
+    waiting_call_offer: Mutex<Option<PendingCallOffer>>,
+    /// Per-peer hybrid-signed call-signalling state (sender /
+    /// receiver, replay window, retired call ids). Retained
+    /// after hangup until the next offer replaces it.
+    call_signaling: Mutex<call_signaling_app::CallSignalingBook>,
+    /// Per-(peer, group call) hybrid-signed group-leg
+    /// signalling state, disjoint from the 1:1 book above
+    /// so a group leg can never retire or replay as a 1:1
+    /// call. Retained after hangup (bounded) for replay
+    /// rejection.
+    group_leg_signaling: Mutex<call_signaling_app::GroupLegSignalingBook>,
     /// Push-notification manager: `UnifiedPush` registration state,
     /// per-peer push endpoints, the wake-ping throttle, the
     /// message notifier and the incoming-call ringtone
@@ -3477,6 +3708,32 @@ fn expire_pending_call_offer(state: &Arc<AppState>) -> Option<PendingCallOffer> 
         aether_messaging::call_history::CallEndReason::Timeout,
     );
     info!("incoming call from {} expired unanswered", offer.peer_id);
+    Some(offer)
+}
+
+/// Take the waiting (call-waiting) offer when its ring
+/// timeout has run out: record it as a missed call. The
+/// live call is untouched and no ringtone stops — the
+/// waiting call never rang over it. Returns the expired
+/// offer so the caller can tell the caller (Hangup).
+fn expire_waiting_call_offer(state: &Arc<AppState>) -> Option<PendingCallOffer> {
+    let offer = {
+        let mut guard = state.waiting_call_offer.lock().ok()?;
+        if guard
+            .as_ref()
+            .is_some_and(|offer| offer.is_expired(now_millis()))
+        {
+            guard.take()
+        } else {
+            None
+        }
+    }?;
+    calls_app::finish_peer(
+        state,
+        &offer.peer_id,
+        aether_messaging::call_history::CallEndReason::Timeout,
+    );
+    info!("waiting call from {} expired unanswered", offer.peer_id);
     Some(offer)
 }
 
@@ -4560,6 +4817,12 @@ pub fn send_group_text_message(
     let bytes = serde_json::to_vec(&frame)?;
     let message_id = Uuid::now_v7();
     let mut sent_any = false;
+    // Per-member hop record: the journey sheet can finally
+    // say which members' copies went out, which queued and
+    // which dials failed, instead of one group-wide guess.
+    // Collected here, persisted in one write below once the
+    // message record itself is stored.
+    let mut member_hops: Vec<route_hops_app::HopInput> = Vec::new();
     for member in state.session.group_members(conversation_id)? {
         if member == state.local_peer_id {
             continue;
@@ -4572,13 +4835,35 @@ pub fn send_group_text_message(
         // retried by the node task when an address appears.
         let Some(addr) = state.peer_addr(&member) else {
             enqueue_pending_group_delivery(state, conversation_id, message_id, &member, text);
+            member_hops.push(route_hops_app::HopInput {
+                route: aether_messaging::delivery_planner::RouteKind::Direct,
+                outcome: aether_messaging::route_hops::HopOutcome::Queued,
+                scope: aether_messaging::route_hops::HopScope::GroupMember,
+                peer_id: Some(member),
+                latency_millis: None,
+            });
             continue;
         };
-        if state.send_envelope(&addr, &bytes) {
+        let member_started = std::time::Instant::now();
+        let member_sent = state.send_envelope(&addr, &bytes);
+        if member_sent {
             sent_any = true;
         } else {
             enqueue_pending_group_delivery(state, conversation_id, message_id, &member, text);
         }
+        member_hops.push(route_hops_app::HopInput {
+            route: aether_messaging::delivery_planner::RouteKind::Direct,
+            outcome: if member_sent {
+                aether_messaging::route_hops::HopOutcome::Sent
+            } else {
+                aether_messaging::route_hops::HopOutcome::Failed
+            },
+            scope: aether_messaging::route_hops::HopScope::GroupMember,
+            peer_id: Some(member),
+            latency_millis: Some(
+                u64::try_from(member_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ),
+        });
     }
     state.store.put_message(&MessageRecord {
         id: message_id.to_string(),
@@ -4604,6 +4889,7 @@ pub fn send_group_text_message(
         .flatten()
         .and_then(|secs| aether_messaging::disappearing::expiry_for(now_millis(), Some(secs))),
     })?;
+    route_hops_app::record_many(state, &message_id.to_string(), member_hops);
     touch_conversation(state, conversation_id);
     Ok(())
 }
@@ -5107,6 +5393,10 @@ fn handle_group_message_frame(
     {
         return None;
     }
+    // Their message landed: they are not still typing, even
+    // if the stopped frame was lost. Other members' typing
+    // entries are untouched.
+    clear_peer_typing(state, group_id, &sender);
     bump_unread(state, group_id);
     touch_conversation(state, group_id);
     unarchive_on_message(state, group_id);
@@ -6029,7 +6319,7 @@ pub fn format_file_size(bytes: u64) -> String {
 /// [`refresh_messages`]).
 fn display_text(record: &MessageRecord) -> String {
     match record.kind.as_str() {
-        "text" | "reply" => record.body.clone(),
+        "text" | "reply" | "unknown" => record.body.clone(),
         "image" => format!("🖼 {}", strip_chunk_suffix(&record.body)),
         "gif" => format!("🎞 {}", strip_chunk_suffix(&record.body)),
         "sticker" => format!("✦ {}", strip_chunk_suffix(&record.body)),
@@ -6728,6 +7018,11 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
     };
     app.set_node_state(SharedString::from(node_state));
     app.set_node_label(SharedString::from(localise_ui(label)));
+    app.set_constellation_summary(SharedString::from(constellation_app::summary(
+        UI_BN.load(Ordering::Relaxed),
+        node_state,
+        lan_count,
+    )));
 }
 
 /// Refresh the chat list from the store. The folder filter
@@ -6767,11 +7062,20 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             }
         }
     }
+    // Folder table: multi-folder membership + auto-include
+    // rules resolve named-folder filters (legacy label is the
+    // fallback inside the core matcher).
+    let folder_table =
+        aether_messaging::folders::load_folder_table(&state.store).unwrap_or_default();
     conversations.retain(|conversation| {
         // Folder / smart-folder / archive filter (core rules:
         // archived only under Archived, smart folders by
-        // kind/unread, named folders case-insensitive).
-        if !aether_messaging::folders::matches_filter(conversation, &folder_filter) {
+        // kind/unread, named folders via the folder table).
+        if !aether_messaging::folders::matches_filter_in_table(
+            &folder_table,
+            conversation,
+            &folder_filter,
+        ) {
             return false;
         }
         // Search filter (title or matching message).
@@ -6832,11 +7136,8 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         } else {
             presence_for(state, &peer_id)
         };
-        let typing = state.peer_typing.lock().is_ok_and(|guard| {
-            guard
-                .get(&id)
-                .is_some_and(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
-        });
+        let typing = peer_is_typing(state, id);
+        let typing_text = chat_row_typing_text(state, id, &conversation.kind);
         let verified = !peer_id.is_empty()
             && state
                 .store
@@ -6866,8 +7167,12 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             presence_known,
             presence_label: SharedString::from(presence_label),
             typing,
+            typing_text: SharedString::from(typing_text),
             avatar_index: avatar_index(&avatar_seed),
             verified,
+            archived: conversation.archived,
+            muted: notification_profiles_app::conversation_muted(state, id),
+            mute_label: SharedString::from(notification_profiles_app::mute_label(state, id)),
         });
     }
     drop(chat_id);
@@ -6944,11 +7249,14 @@ pub(crate) fn patch_chat_row(app: &AppWindow, state: &AppState, conversation_id:
     item.time = SharedString::from(time);
     item.unread = i32::try_from(record.unread_count).unwrap_or(0);
     item.unread_text = SharedString::from(unread_text(item.unread));
-    item.typing = state.peer_typing.lock().is_ok_and(|guard| {
-        guard
-            .get(&conversation_id)
-            .is_some_and(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
-    });
+    item.muted = notification_profiles_app::conversation_muted(state, conversation_id);
+    item.mute_label = SharedString::from(notification_profiles_app::mute_label(
+        state,
+        conversation_id,
+    ));
+    item.typing = peer_is_typing(state, conversation_id);
+    item.typing_text =
+        SharedString::from(chat_row_typing_text(state, conversation_id, &record.kind));
     let peer_id = record
         .members
         .iter()
@@ -7173,7 +7481,8 @@ fn refresh_folders(app: &AppWindow, state: &AppState) {
 fn refresh_folder_tabs(app: &AppWindow, state: &AppState) {
     let folders = aether_messaging::folders::list_folders(&state.store).unwrap_or_default();
     let items: Vec<FolderItem> = folders
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|folder| {
             let unread = i32::try_from(folder.unread_count).unwrap_or(0);
             FolderItem {
@@ -7181,9 +7490,22 @@ fn refresh_folder_tabs(app: &AppWindow, state: &AppState) {
                 count: i32::try_from(folder.conversation_count).unwrap_or(0),
                 unread,
                 unread_text: SharedString::from(unread_text(unread)),
+                pinned: folder.pinned,
+                rule_code: SharedString::from(folder.rule_code),
             }
         })
         .collect();
+    // Selected custom folder's pin/rule state for the manage
+    // row (defaults when a smart/archived tab is selected).
+    let selected = app.get_folder_filter().to_string();
+    let (pinned, rule_code) = folders
+        .iter()
+        .find(|folder| folder.name.eq_ignore_ascii_case(&selected))
+        .map_or((false, "manual"), |folder| {
+            (folder.pinned, folder.rule_code)
+        });
+    app.set_folder_pinned(pinned);
+    app.set_folder_rule_code(SharedString::from(rule_code));
     app.set_folders(ModelRc::new(VecModel::from(items)));
     // Smart-tab badges: unread across non-archived, unmuted
     // chats; archived count gates the Archived tab's visibility.
@@ -7228,10 +7550,24 @@ fn refresh_pinned(app: &AppWindow, state: &AppState) {
     app.set_pinned_items(ModelRc::new(VecModel::from(items)));
 }
 
-/// A new message un-archives its conversation: an archived chat
-/// that gets a message comes back to the main list, like every
-/// other messenger.
+/// Signal's archive rule: a new message un-archives its
+/// conversation unless "Keep chats archived" is on, in which
+/// case the chat stays archived until un-archived by hand.
+fn should_unarchive_on_message(archived: bool, keep_chats_archived: bool) -> bool {
+    archived && !keep_chats_archived
+}
+
+/// A new message un-archives its conversation (Signal default):
+/// an archived chat that gets a message comes back to the main
+/// list. With "Keep chats archived" on it stays in Archived.
 fn unarchive_on_message(state: &AppState, conversation_id: Uuid) {
+    let keep = state
+        .extra_settings
+        .lock()
+        .is_ok_and(|guard| guard.keep_chats_archived);
+    if keep {
+        return;
+    }
     let Ok(mut conversations) = state.store.list_conversations() else {
         return;
     };
@@ -7685,7 +8021,7 @@ fn message_item_for(
         .as_deref()
         .and_then(|id| state.store.get_media(id).ok().flatten());
     let (text, media_label_text) = match record.kind.as_str() {
-        "text" | "reply" => (record.body.clone(), String::new()),
+        "text" | "reply" | "unknown" => (record.body.clone(), String::new()),
         // A tombstone shows the placeholder, never the
         // wiped body or a media label for content that
         // is gone.
@@ -7760,6 +8096,7 @@ fn message_item_for(
         video_note_has_image,
         video_note_progress,
         seen_label: SharedString::from(""),
+        retry_label: SharedString::from(""),
     }
 }
 
@@ -7940,6 +8277,21 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
             item.seen_label = SharedString::from(label);
         }
     }
+    // Retry countdown chip: own queued bubbles carry the
+    // planner gate's real countdown (see `retry_chip_app`);
+    // the 1 s timer then patches it in place as it ticks.
+    if items
+        .iter()
+        .any(|item| item.is_mine && item.status == "queued")
+    {
+        let label = retry_chip_app::label_for_conversation(state, conversation_id);
+        for item in items
+            .iter_mut()
+            .filter(|item| item.is_mine && item.status == "queued")
+        {
+            item.retry_label = SharedString::from(label.as_str());
+        }
+    }
     let shown = items.len();
     app.set_messages(ModelRc::new(VecModel::from(items)));
     app.set_messages_has_more(has_more);
@@ -7973,6 +8325,60 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
 
 /// Refresh the scheduled-messages list for the open conversation
 /// (send-time order, pending + failed, with a relative send time).
+/// Human send-time label for a scheduled row: relative for
+/// the next day ("in 45m"), then the device-local calendar
+/// day + clock ("Tomorrow 09:00", "21 Dec 09:00") so a
+/// message days out never reads as a bare UTC clock time.
+/// `offset_minutes` is the device local UTC offset.
+fn scheduled_time_label(send_at: u64, now: u64, offset_minutes: i32, bn: bool) -> String {
+    if send_at <= now {
+        return if bn {
+            "এখনই যাবে".to_string()
+        } else {
+            "sending soon".to_string()
+        };
+    }
+    let remaining = send_at - now;
+    if remaining < 60_000 {
+        let secs = remaining.div_ceil(1000);
+        return if bn {
+            format!("{secs} সেকেন্ডে")
+        } else {
+            format!("in {secs}s")
+        };
+    }
+    if remaining < 3_600_000 {
+        let mins = remaining.div_ceil(60_000);
+        return if bn {
+            format!("{mins} মিনিটে")
+        } else {
+            format!("in {mins}m")
+        };
+    }
+    let offset_millis = i64::from(offset_minutes) * 60_000;
+    let local_send = i64::try_from(send_at).unwrap_or(i64::MAX) + offset_millis;
+    let local_now = i64::try_from(now).unwrap_or(i64::MAX) + offset_millis;
+    let send_day = local_send.div_euclid(86_400_000);
+    let today = local_now.div_euclid(86_400_000);
+    let clock = format_time(u64::try_from(local_send.rem_euclid(86_400_000)).unwrap_or(0));
+    if send_day == today {
+        if bn {
+            format!("আজ {clock}")
+        } else {
+            format!("Today {clock}")
+        }
+    } else if send_day == today + 1 {
+        if bn {
+            format!("আগামীকাল {clock}")
+        } else {
+            format!("Tomorrow {clock}")
+        }
+    } else {
+        let (_year, month, day) = civil_date(send_day);
+        format!("{day} {} {clock}", MONTH_NAMES[(month - 1) as usize])
+    }
+}
+
 fn refresh_scheduled(app: &AppWindow, state: &AppState) {
     let Some(conversation_id) = state
         .current_conversation
@@ -7981,43 +8387,56 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
         .and_then(|guard| *guard)
     else {
         app.set_scheduled_items(ModelRc::new(VecModel::from(Vec::<ScheduledItem>::new())));
+        app.set_scheduled_count(0);
         return;
     };
     let scheduled = aether_messaging::schedule::list_scheduled_for(&state.store, conversation_id)
         .unwrap_or_default();
     let now = now_millis();
+    let bn = is_bn(state);
+    let offset = notification_profiles_app::local_utc_offset_minutes();
+    app.set_scheduled_count(i32::try_from(scheduled.len()).unwrap_or(i32::MAX));
     let items: Vec<ScheduledItem> = scheduled
         .into_iter()
         .map(|record| {
-            let remaining = record.send_at_millis.saturating_sub(now);
-            let bn = is_bn(state);
-            let time = if remaining < 60_000 {
-                if bn {
-                    format!("{} সেকেন্ডে", remaining / 1000)
-                } else {
-                    format!("in {}s", remaining / 1000)
+            let failed = record.status == "failed";
+            // Detail line: the real failure reason, or the
+            // auto-retry state after a transient failure
+            // (pending with a recorded error). The internal
+            // `retry:N:` prefix never reaches the user.
+            let detail = match record.last_error.as_deref() {
+                Some(error) if failed => {
+                    if bn {
+                        format!("ব্যর্থ: {error}")
+                    } else {
+                        format!("Failed: {error}")
+                    }
                 }
-            } else if remaining < 3_600_000 {
-                if bn {
-                    format!("{} মিনিটে", remaining / 60_000)
-                } else {
-                    format!("in {}m", remaining / 60_000)
+                Some(_) => {
+                    if bn {
+                        "পিয়ার অফলাইন — আবার চেষ্টা চলছে".to_string()
+                    } else {
+                        "Peer offline — retrying".to_string()
+                    }
                 }
-            } else {
-                format_time(record.send_at_millis)
+                None => String::new(),
             };
-            let mut text = truncate_snippet(&record.body, 60);
-            if record.status == "failed" {
-                text.push_str(if bn {
-                    " (ব্যর্থ)"
-                } else {
-                    " (failed)"
-                });
-            }
+            let text = if record.body.trim().is_empty() {
+                record.kind.clone()
+            } else {
+                truncate_snippet(&record.body, 60)
+            };
             ScheduledItem {
                 id: SharedString::from(record.id),
                 text: SharedString::from(text),
-                time: SharedString::from(time),
+                time: SharedString::from(scheduled_time_label(
+                    record.send_at_millis,
+                    now,
+                    offset,
+                    bn,
+                )),
+                failed,
+                detail: SharedString::from(detail),
             }
         })
         .collect();
@@ -8330,6 +8749,36 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     // A finished call may have landed in history (missed
     // badge / Calls tab list) since the last sync.
     calls_app::sync_calls_badge(app, state);
+    // Call-waiting banner: a second caller held over the
+    // live call. Set on every sync so it can never go
+    // stale; empty when nobody waits.
+    let waiting_peer = state.waiting_call_offer.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .filter(|offer| !offer.is_expired(now_millis()))
+            .map(|offer| offer.peer_id.clone())
+    });
+    // A waiting group invite banners on the same strip
+    // (only one call waits across both kinds, so the two
+    // labels never compete): group title + kind, so the
+    // user knows answering joins a group, not a 1:1.
+    let waiting_group = state.group_call.lock().ok().and_then(|manager| {
+        manager
+            .waiting_invite()
+            .filter(|invite| !invite.is_expired(now_millis()))
+            .map(|invite| (invite.host_id.clone(), invite.group_id))
+    });
+    app.set_waiting_call(waiting_peer.is_some() || waiting_group.is_some());
+    app.set_waiting_call_peer(SharedString::from(match (waiting_peer, waiting_group) {
+        (Some(peer), _) => display_name_for(state, &peer),
+        (None, Some((host_id, group_id))) => {
+            let title = group_id
+                .and_then(|id| conversation_record(state, id))
+                .map_or_else(|| display_name_for(state, &host_id), |record| record.title);
+            format!("{title} · {}", tr(state, "Group call", "গ্রুপ কল"))
+        }
+        (None, None) => String::new(),
+    }));
     let (roster, limit) = group_call_app::group_call_ui_text(state);
     app.set_group_call_roster(SharedString::from(roster));
     app.set_group_call_limit(SharedString::from(limit));
@@ -8354,6 +8803,36 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         }
         return;
     }
+    // A pending group-call invite gets the same incoming
+    // screen as a 1:1 offer (Accept / Decline already route
+    // to the group invite): without this the invite rang
+    // with no banner to answer from. A profile-silenced
+    // invite still waits here, ringless, exactly like a
+    // silenced 1:1 offer, and expires as missed.
+    if let Some((host_id, group_id)) = state.group_call.lock().ok().and_then(|manager| {
+        manager
+            .pending_invite()
+            .filter(|invite| !invite.is_expired(now_millis()))
+            .map(|invite| (invite.host_id.clone(), invite.group_id))
+    }) {
+        let title = group_id
+            .and_then(|id| conversation_record(state, id))
+            .map_or_else(|| display_name_for(state, &host_id), |record| record.title);
+        app.set_incoming_call(true);
+        app.set_call_peer_initial(SharedString::from(peer_initial(&title)));
+        app.set_call_peer(SharedString::from(title));
+        app.set_call_state_code(SharedString::from("incoming"));
+        app.set_call_state(SharedString::from(tr(
+            state,
+            "Incoming group call",
+            "ইনকামিং গ্রুপ কল",
+        )));
+        app.set_call_duration(SharedString::from(""));
+        if app.get_current_page() != "call" {
+            app.set_current_page(SharedString::from("call"));
+        }
+        return;
+    }
     app.set_incoming_call(false);
     let Some(call) = state.call.lock().ok().and_then(|guard| guard.clone()) else {
         app.set_call_state_code(SharedString::from("idle"));
@@ -8370,6 +8849,14 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         app.set_call_peer_initial(SharedString::from(""));
         app.set_call_peer_id(SharedString::from(""));
         app.set_call_peer_volume(1.0);
+        // Readiness pill is pre-connect only: clear it when
+        // nothing is live (a live group call keeps its pill
+        // while legs ring/connect; the 1:1 coach clears its
+        // own slot on connect).
+        if !group_call_app::group_call_live(state) {
+            app.set_call_readiness_code(SharedString::from(""));
+            app.set_call_readiness_text(SharedString::from(""));
+        }
         return;
     };
     // Code drives Slint logic; the label is display-only and
@@ -8593,18 +9080,25 @@ fn refresh_call_video(app: &AppWindow, state: &AppState) {
     // leg's own decoded frame (name tile until it decodes).
     let tiles: Vec<GroupTileItem> = group_call_app::group_tiles(state)
         .into_iter()
-        .map(|(peer_id, name, speaking)| {
-            let png = pipeline.remote_tile_png_scaled(&peer_id, 320);
+        .map(|tile| {
+            // Spotlight tile renders larger: decode it wider
+            // so the enlarged stage is not a blurry upscale.
+            let png = pipeline
+                .remote_tile_png_scaled(&tile.peer_id, if tile.spotlight { 480 } else { 320 });
             GroupTileItem {
-                volume: pipeline.peer_volume(&peer_id),
-                peer_id: SharedString::from(peer_id),
-                name: SharedString::from(name),
+                volume: pipeline.peer_volume(&tile.peer_id),
+                peer_id: SharedString::from(tile.peer_id),
+                name: SharedString::from(tile.name),
                 live: png.is_some(),
                 image: png
                     .as_deref()
                     .and_then(|bytes| Image::load_from_data(bytes, Some("png")).ok())
                     .unwrap_or_default(),
-                speaking,
+                speaking: tile.speaking,
+                level: tile.level,
+                ring: tile.ring,
+                spotlight: tile.spotlight,
+                muted: tile.muted,
             }
         })
         .collect();
@@ -8624,6 +9118,139 @@ fn refresh_call_video(app: &AppWindow, state: &AppState) {
         None => app.set_call_remote_video_live(false),
     }
     sync_call_ui(app, state);
+}
+
+/// Lightweight ring/spotlight repaint between video
+/// refreshes: patches level/ring/spotlight/speaking/muted
+/// in place on the existing tile rows, preserving decoded
+/// images (no PNG re-encode). Audio-only group calls get
+/// smooth rings at ~8 Hz this way; a roster-size mismatch
+/// defers to the next full `refresh_call_video`.
+fn refresh_group_rings(app: &AppWindow, state: &AppState) {
+    let model = app.get_group_call_tiles();
+    let views = group_call_app::group_tiles(state);
+    if views.len() != model.row_count() {
+        return;
+    }
+    for (row, view) in views.into_iter().enumerate() {
+        let Some(mut item) = model.row_data(row) else {
+            continue;
+        };
+        if item.peer_id != view.peer_id.as_str() {
+            return;
+        }
+        item.speaking = view.speaking;
+        item.level = view.level;
+        item.ring = view.ring;
+        item.spotlight = view.spotlight;
+        item.muted = view.muted;
+        model.set_row_data(row, item);
+    }
+}
+
+/// Local PiP ring + quality coach repaint (~8 Hz between
+/// video refreshes, any live call): samples the pipeline's
+/// measured counters through the coach's hysteresis, so the
+/// PiP border pulses with your own voice and the coach pill
+/// shows one grade + at most one actionable tip. No
+/// pipeline / no connected call resets the coach and hides
+/// the pill — a stale grade must never describe a dead call.
+fn refresh_call_coach(app: &AppWindow, state: &AppState) {
+    let call = state.call.lock().ok().and_then(|guard| guard.clone());
+    let pipeline = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let (Some(call), Some(pipeline)) = (call, pipeline) else {
+        call_coach_app::sample_shared(None);
+        app.set_call_local_ring(0.0);
+        app.set_call_coach_grade(SharedString::from(""));
+        app.set_call_coach_text(SharedString::from(""));
+        return;
+    };
+    let stats = pipeline.stats();
+    let input = call_coach_app::CoachInput {
+        connected: call.state == CallState::Connected,
+        muted: call.muted,
+        has_mic: stats.has_mic,
+        sent_audio_packets: stats.sent_audio_packets,
+        remote_audio_frames: stats.remote_audio_frames,
+        local_level: pipeline.local_audio_level(),
+        loss_permille: pipeline
+            .current_adaptation()
+            .and_then(|applied| applied.loss_permille),
+        jitter_ms: stats.audio_jitter_ms,
+        video_on: call.media == MediaKind::Video && !call.camera_off,
+        video_bps: stats.adaptive_video_bps,
+        speakerphone: state.call_speakerphone.load(Ordering::SeqCst),
+        echo_suppressed_frames: stats.echo_suppressed_frames,
+    };
+    let (advice, ring) = call_coach_app::sample_shared(Some(&input));
+    app.set_call_local_ring(ring);
+    if !input.connected {
+        app.set_call_coach_grade(SharedString::from(""));
+        app.set_call_coach_text(SharedString::from(""));
+        return;
+    }
+    // Media is connected: readiness has done its job, the
+    // coach pill owns the slot from here.
+    app.set_call_readiness_code(SharedString::from(""));
+    app.set_call_readiness_text(SharedString::from(""));
+    app.set_call_coach_grade(SharedString::from(advice.grade.code()));
+    let grade = match advice.grade {
+        call_coach_app::CoachGrade::Measuring => {
+            tr(state, "Measuring call quality…", "কলের মান মাপা হচ্ছে…")
+        }
+        call_coach_app::CoachGrade::Excellent => tr(state, "Excellent connection", "চমৎকার সংযোগ"),
+        call_coach_app::CoachGrade::Good => tr(state, "Good connection", "ভালো সংযোগ"),
+        call_coach_app::CoachGrade::Fair => tr(state, "Fair connection", "মোটামুটি সংযোগ"),
+        call_coach_app::CoachGrade::Poor => tr(state, "Poor connection", "দুর্বল সংযোগ"),
+    };
+    let tip = match advice.tip {
+        call_coach_app::CoachTip::None | call_coach_app::CoachTip::Measuring => "",
+        call_coach_app::CoachTip::NoMic => tr(state, "no microphone found", "মাইক্রোফোন পাওয়া যায়নি"),
+        call_coach_app::CoachTip::Muted => tr(state, "you are muted", "আপনি মিউট করা"),
+        call_coach_app::CoachTip::MicQuiet => tr(
+            state,
+            "your mic is very quiet — move closer",
+            "মাইক খুব আস্তে — কাছে আসুন",
+        ),
+        call_coach_app::CoachTip::LossyTurnVideoOff => tr(
+            state,
+            "packets are dropping — turning video off helps",
+            "প্যাকেট ঝরছে — ভিডিও বন্ধ করলে ভালো হবে",
+        ),
+        call_coach_app::CoachTip::LossyMoveCloser => tr(
+            state,
+            "packets are dropping — move closer to Wi-Fi",
+            "প্যাকেট ঝরছে — Wi-Fi-এর কাছে যান",
+        ),
+        call_coach_app::CoachTip::Jittery => tr(
+            state,
+            "network is jittery — audio may lag",
+            "নেটওয়ার্ক অস্থির — অডিও দেরি হতে পারে",
+        ),
+        call_coach_app::CoachTip::EchoUseEarphones => tr(
+            state,
+            "echo detected — earphones help",
+            "প্রতিধ্বনি ধরা পড়েছে — ইয়ারফোন ব্যবহার করুন",
+        ),
+        call_coach_app::CoachTip::VideoReducedForAudio => tr(
+            state,
+            "video lowered to protect audio",
+            "অডিও বাঁচাতে ভিডিও কমানো হয়েছে",
+        ),
+        call_coach_app::CoachTip::WaitingPeerAudio => {
+            tr(state, "waiting for peer audio", "পিয়ারের অডিওর অপেক্ষায়")
+        }
+    };
+    let text = if tip.is_empty() {
+        grade.to_string()
+    } else {
+        format!("{grade} · {tip}")
+    };
+    app.set_call_coach_text(SharedString::from(text));
 }
 
 // ---------------------------------------------------------------------------
@@ -8779,6 +9406,7 @@ pub(crate) fn send_text_to_conversation(
     }
     touch_conversation(state, conversation_id);
     if let Some(addr) = state.peer_addr(&peer_id) {
+        let send_started = std::time::Instant::now();
         let outcome = state.send_text_via_node(&addr, conversation_id, text, expires_at);
         let sent = outcome.is_none();
         if let Some(error) = outcome {
@@ -8788,6 +9416,19 @@ pub(crate) fn send_text_to_conversation(
         }
         if let Some(record) = latest_own_message(state, conversation_id, text) {
             set_message_status(state, &record, if sent { "sent" } else { "queued" });
+            // Per-message hop record: the first direct attempt.
+            route_hops_app::record(
+                state,
+                &record.id,
+                aether_messaging::delivery_planner::RouteKind::Direct,
+                if sent {
+                    aether_messaging::route_hops::HopOutcome::Sent
+                } else {
+                    aether_messaging::route_hops::HopOutcome::Failed
+                },
+                Some(&peer_id),
+                Some(u64::try_from(send_started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            );
         }
     } else {
         // No dialable address: persist and queue locally. The
@@ -9150,9 +9791,67 @@ pub fn send_media_bytes_to(
             "media {file_name} ({kind}, {} bytes) bulk-deferred by battery/network policy; stays queued",
             bytes.len()
         );
+        // Hop record: the transfer was queued by policy, not
+        // attempted — the journey says so instead of showing
+        // no path at all until the flush eventually runs.
+        route_hops_app::record_many(
+            state,
+            &record.id,
+            [route_hops_app::HopInput {
+                route: aether_messaging::delivery_planner::RouteKind::Direct,
+                outcome: aether_messaging::route_hops::HopOutcome::Queued,
+                scope: aether_messaging::route_hops::HopScope::Media,
+                peer_id: state
+                    .session
+                    .peer_of_conversation(conversation_id)
+                    .ok()
+                    .or_else(|| current_peer_id(state)),
+                latency_millis: None,
+            }],
+        );
         return Ok(());
     }
+    // Rich action: the peer sees "sending a photo / video /
+    // file / sticker / GIF…" for the transfer (never for a
+    // bulk-deferred queueing above — nothing is being sent
+    // then), refreshed inside `send_chunks` on long transfers
+    // and stopped whatever the outcome, so a failed send
+    // cannot leave a stale "sending…" up. Kinds with no
+    // honest action (voice/video notes) announce nothing.
+    let action = rich_typing_app::action_for_media_kind(kind);
+    if let Some(action) = action {
+        send_composer_action_to(state, conversation_id, action, true);
+    }
+    let media_started = std::time::Instant::now();
     let sent = send_chunks(state, conversation_id, bytes, file_name, kind, &hash);
+    if let Some(action) = action {
+        send_composer_action_to(state, conversation_id, action, false);
+    }
+    // Hop record: the chunk transfer as it ended (all frames
+    // accepted, or the first refusal stopped it). This is
+    // the attachment's path, distinct from the envelope hop
+    // a later queued flush records.
+    route_hops_app::record_many(
+        state,
+        &record.id,
+        [route_hops_app::HopInput {
+            route: aether_messaging::delivery_planner::RouteKind::Direct,
+            outcome: if sent {
+                aether_messaging::route_hops::HopOutcome::Sent
+            } else {
+                aether_messaging::route_hops::HopOutcome::Failed
+            },
+            scope: aether_messaging::route_hops::HopScope::Media,
+            peer_id: state
+                .session
+                .peer_of_conversation(conversation_id)
+                .ok()
+                .or_else(|| current_peer_id(state)),
+            latency_millis: Some(
+                u64::try_from(media_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ),
+        }],
+    );
     set_message_status(state, &record, if sent { "sent" } else { "queued" });
     info!(
         "media {file_name} ({kind}) stored, {} chunks, sent={sent}",
@@ -9205,7 +9904,26 @@ fn send_chunks(
     else {
         return false;
     };
-    frames.iter().all(|frame| state.send_envelope(&addr, frame))
+    // A large transfer outlives the peer's 6 s action TTL:
+    // refresh the "sending …" frame between chunks (the
+    // caller announced it; kinds with no action refresh
+    // nothing). Each `send_envelope` blocks on its dial, so
+    // the check runs between frames, never on a timer thread.
+    let action = rich_typing_app::action_for_media_kind(kind);
+    let mut last_action_millis = now_millis();
+    for frame in &frames {
+        if let Some(action) = action {
+            let now = now_millis();
+            if rich_typing_app::refresh_due(last_action_millis, now) {
+                send_composer_action_to(state, conversation_id, action, true);
+                last_action_millis = now;
+            }
+        }
+        if !state.send_envelope(&addr, frame) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Async twin of [`send_chunks`] for the node task (the
@@ -9947,6 +10665,9 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         qr_scan: Mutex::new(None),
         voice_playing: Mutex::new(None),
         pending_call_offer: Mutex::new(None),
+        waiting_call_offer: Mutex::new(None),
+        call_signaling: Mutex::new(call_signaling_app::CallSignalingBook::default()),
+        group_leg_signaling: Mutex::new(call_signaling_app::GroupLegSignalingBook::default()),
         media_pipeline: Mutex::new(None),
         call_connected: Arc::new(AtomicBool::new(false)),
         call_connected_at: Mutex::new(None),
@@ -10217,6 +10938,14 @@ async fn setup_call_media(
         screen_capture_factory: None,
     };
     let pipeline = MediaPipeline::start(state.runtime.handle(), audio_track, sink, config).await;
+    // Spatial audio rooms follow the persisted toggle
+    // from the first mixed frame of every call.
+    pipeline.set_spatial_audio(
+        state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.spatial_audio),
+    );
     if let Some(error) = pipeline.last_error() {
         warn!("media pipeline started with a warning: {error}");
     }
@@ -10254,6 +10983,18 @@ async fn setup_call_media(
             }
         });
         let context_pipeline = pipeline.clone();
+        // Mesh fan-out cap: while a group call is live the
+        // encode ceiling is the reported uplink divided by
+        // copy count (audio reserved per leg, weak legs shed
+        // frames instead of dragging the rung — health feed
+        // in `group_call_app::poll_group_legs`). `None` in a
+        // 1:1 call: the full budget stands.
+        let cap_state = state.clone();
+        let budget_cap = move |reported_uplink_bps: Option<u64>| {
+            cap_state.group_call.lock().ok().and_then(|mut manager| {
+                manager.per_copy_budget_cap_bps(reported_uplink_bps, now_millis())
+            })
+        };
         let max_width = capture_width.max(2);
         let max_height = capture_height.max(2);
         let max_fps = capture_fps.max(1);
@@ -10296,6 +11037,7 @@ async fn setup_call_media(
                     .map(|addr| addr.to_string());
                 (context, local_addr)
             },
+            budget_cap,
             Some(restart_tx),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ));
@@ -10438,6 +11180,21 @@ async fn wake_peer_for_queued(state: &Arc<AppState>, peer_id: &str) {
 /// cannot be rebuilt (non-text) or whose peer has no dialable
 /// address is skipped, and stays queued for the next flush.
 async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
+    flush_queued_messages_forced(state, node, None).await
+}
+
+/// [`flush_queued_messages`], optionally forcing one
+/// conversation past the planner retry gate and the
+/// battery/network bulk deferral — the user explicitly tapped
+/// Send now, so their intent wins over both schedules for
+/// that conversation. Every other conversation keeps its
+/// gate/deferral, and a forced attempt that fails records a
+/// fresh gate exactly like a scheduled one.
+async fn flush_queued_messages_forced(
+    state: &Arc<AppState>,
+    node: &Node,
+    force_conversation: Option<Uuid>,
+) -> usize {
     let Ok(records) = state.store.list_messages() else {
         return 0;
     };
@@ -10466,6 +11223,14 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
         let Some(addr) = state.peer_addr(&peer_id) else {
             continue;
         };
+        let forced = force_conversation == Some(message.conversation_id);
+        // Adaptive planner gate: a peer whose last flush just
+        // failed is not re-dialled until its learned retry
+        // time; the record stays queued meanwhile. A forced
+        // (Send now) conversation dials anyway.
+        if !forced && !delivery_planner_app::may_flush_now(state, &peer_id) {
+            continue;
+        }
         // Battery/network bulk deferral: a queued bulk media
         // transfer waits for better conditions instead of
         // waking the radio for megabytes on a saver/metered
@@ -10476,7 +11241,7 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
             .and_then(|id| state.store.get_media(id).ok().flatten());
         let bulk_size = media.as_ref().map_or(0, |m| m.size_bytes);
         if bulk_size >= battery_node::BULK_TRANSFER_THRESHOLD_BYTES {
-            if state.bulk_deferred(bulk_size) {
+            if !forced && state.bulk_deferred(bulk_size) {
                 info!(
                     "queued bulk message {} ({bulk_size} bytes) deferred by battery/network policy",
                     record.id
@@ -10487,6 +11252,7 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
             // the chunks never went out, so send them now from
             // the local file before the envelope. Without the
             // bytes there is nothing honest to mark sent.
+            let media_flush_started = std::time::Instant::now();
             let resent = match media
                 .as_ref()
                 .and_then(|m| m.local_path.as_ref().map(|path| (m, path)))
@@ -10531,15 +11297,59 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
                     false
                 }
             };
+            // Hop record: the deferred chunk transfer as it
+            // ended, before (and distinct from) the envelope
+            // flush hop below. A failed resend used to leave
+            // no trace in the journey at all.
+            route_hops_app::record_many(
+                state,
+                &record.id,
+                [route_hops_app::HopInput {
+                    route: aether_messaging::delivery_planner::RouteKind::Direct,
+                    outcome: if resent {
+                        aether_messaging::route_hops::HopOutcome::Sent
+                    } else {
+                        aether_messaging::route_hops::HopOutcome::Failed
+                    },
+                    scope: aether_messaging::route_hops::HopScope::Media,
+                    peer_id: Some(peer_id.clone()),
+                    latency_millis: Some(
+                        u64::try_from(media_flush_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    ),
+                }],
+            );
             if !resent {
                 continue;
             }
         }
+        let flush_started = std::time::Instant::now();
         let resend = tokio::time::timeout(
             Duration::from_secs(10),
             state.session.send_existing_via_node(node, addr, &message),
         )
         .await;
+        delivery_planner_app::record_flush_outcome(
+            state,
+            &peer_id,
+            matches!(resend, Ok(Ok(()))),
+            u64::try_from(flush_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            bulk_size >= battery_node::BULK_TRANSFER_THRESHOLD_BYTES,
+            state.bulk_deferred(battery_node::BULK_TRANSFER_THRESHOLD_BYTES),
+        );
+        // Per-message hop record: this attempt, as it ended.
+        route_hops_app::record(
+            state,
+            &message.id.to_string(),
+            aether_messaging::delivery_planner::RouteKind::Direct,
+            match &resend {
+                Ok(Ok(())) => aether_messaging::route_hops::HopOutcome::Sent,
+                Ok(Err(_)) => aether_messaging::route_hops::HopOutcome::Failed,
+                Err(_) => aether_messaging::route_hops::HopOutcome::TimedOut,
+            },
+            Some(&peer_id),
+            Some(u64::try_from(flush_started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        );
         match resend {
             Ok(Ok(())) => {
                 state.session.drop_queued(message.id);
@@ -10547,11 +11357,21 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
-                // Direct path failed: try a consenting peer relay,
-                // then seal a custody deposit for the next carrier.
-                // Both consent-gated; message stays queued either way.
-                relay_forward_app::dial_relay_for_message(state, &message);
-                relay_forward_app::deposit_queued_message(state, &message);
+                // Direct path failed: planner-ordered fallback —
+                // relay/custody in learned order, breaker-parked
+                // routes skipped while the other is live. Both
+                // consent-gated; message stays queued either way.
+                for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
+                    match route {
+                        aether_messaging::delivery_planner::RouteKind::Relay => {
+                            relay_forward_app::dial_relay_for_message(state, &message);
+                        }
+                        aether_messaging::delivery_planner::RouteKind::Custody => {
+                            relay_forward_app::deposit_queued_message(state, &message);
+                        }
+                        _ => {}
+                    }
+                }
                 // The peer is unreachable right now — they may be
                 // asleep. Wake them through their distributor so
                 // they fetch the queued message.
@@ -10559,8 +11379,17 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
-                relay_forward_app::dial_relay_for_message(state, &message);
-                relay_forward_app::deposit_queued_message(state, &message);
+                for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
+                    match route {
+                        aether_messaging::delivery_planner::RouteKind::Relay => {
+                            relay_forward_app::dial_relay_for_message(state, &message);
+                        }
+                        aether_messaging::delivery_planner::RouteKind::Custody => {
+                            relay_forward_app::deposit_queued_message(state, &message);
+                        }
+                        _ => {}
+                    }
+                }
                 wake_peer_for_queued(state, &peer_id).await;
             }
         }
@@ -10868,6 +11697,16 @@ fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     // Only this peer's pending offer / live call ends: a
     // stray Hangup from someone else must not kill the call
     // that is actually ringing or connected.
+    // The waiting caller hanging up clears only the
+    // waiting banner: the live call and its media stay up,
+    // so no end-of-call cleanup runs here.
+    if let Ok(mut guard) = state.waiting_call_offer.lock() {
+        if guard.as_ref().is_some_and(|offer| offer.peer_id == peer_id) {
+            *guard = None;
+            info!("waiting caller {peer_id} hung up");
+            return true;
+        }
+    }
     let mut ended_something = false;
     if let Ok(mut guard) = state.pending_call_offer.lock() {
         if guard.as_ref().is_some_and(|offer| offer.peer_id == peer_id) {
@@ -10888,6 +11727,7 @@ fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
         return false;
     }
     end_call_cleanup(state);
+    promote_waiting_call(state);
     info!("peer {peer_id} hung up");
     true
 }
@@ -10908,8 +11748,10 @@ async fn handle_call_signaling(
         // An offer is NOT auto-answered: it waits in
         // `pending_call_offer` for the user's accept / decline on
         // the call page (see `accept_pending_call` /
-        // `decline_pending_call`). While already in a call, a new
-        // offer is declined straight away.
+        // `decline_pending_call`). While already in a call, a
+        // second caller waits on a banner over the live call
+        // (call waiting, Signal style); only a third caller
+        // is busy-declined.
         CallSignaling::Offer(offer) => {
             let current_peer = state
                 .call
@@ -10917,8 +11759,60 @@ async fn handle_call_signaling(
                 .ok()
                 .and_then(|guard| guard.clone())
                 .map(|call| call.peer_id);
-            let busy = current_peer.is_some();
-            if busy && current_peer.as_deref() == Some(peer_id.as_str()) {
+            // A live group call or a group invite already
+            // ringing both count as busy: the 1:1 caller
+            // waits behind them instead of superseding the
+            // invite on the incoming screen. A waiting
+            // group invite occupies the one waiting slot.
+            let (group_busy, group_waiting) =
+                state.group_call.lock().map_or((false, false), |manager| {
+                    (
+                        manager.is_active() || manager.pending_invite().is_some(),
+                        manager.waiting_invite().is_some(),
+                    )
+                });
+            let waiting_peer = state
+                .waiting_call_offer
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|offer| offer.peer_id.clone()));
+            // A 1:1 call already ringing counts as busy too,
+            // exactly as a ringing group invite does: the
+            // next caller waits on the banner instead of
+            // superseding the incoming screen (and restarting
+            // the ringtone) — screen-flip floods start with
+            // that supersede. The ringing caller's own
+            // re-offer still refreshes their offer below.
+            let pending_peer = state
+                .pending_call_offer
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|offer| offer.peer_id.clone()));
+            let ringing_other = pending_peer
+                .as_deref()
+                .is_some_and(|pending| pending != peer_id);
+            let mut decision = call_waiting_app::decide(
+                current_peer.as_deref(),
+                group_busy || ringing_other,
+                waiting_peer.as_deref(),
+                group_waiting,
+                &peer_id,
+            );
+            // Flood guard: a *new* ring/wait episode needs
+            // budget (per-peer + global); refreshes of the
+            // ringing/waiting episode never count. Over
+            // budget the caller is busy-declined below —
+            // missed in history, no ring, no screen takeover.
+            let new_episode = matches!(
+                decision,
+                call_waiting_app::WaitingDecision::RingNormally
+                    | call_waiting_app::WaitingDecision::Wait
+            ) && pending_peer.as_deref() != Some(peer_id.as_str());
+            if new_episode && !incoming_flood_app::admit_incoming(&peer_id, now_millis()) {
+                info!("incoming call from {peer_id} suppressed by flood guard");
+                decision = call_waiting_app::WaitingDecision::BusyDecline;
+            }
+            if decision == call_waiting_app::WaitingDecision::Renegotiate {
                 // Same peer, already in a call: this is an ICE
                 // restart / renegotiation offer (their network
                 // changed), not a new call. Answer it on the
@@ -10946,7 +11840,53 @@ async fn handle_call_signaling(
                     },
                     None => false,
                 }
-            } else if busy {
+            } else if matches!(
+                decision,
+                call_waiting_app::WaitingDecision::Wait
+                    | call_waiting_app::WaitingDecision::RefreshWaiting
+            ) {
+                // Call waiting: hold the offer, banner over
+                // the live call. No ringtone over a live call
+                // (Signal beeps; the banner + history entry
+                // are the signal here). A re-offer refreshes
+                // the SDP, never the ring clock.
+                let offer_media = if offer.has_video() {
+                    aether_messaging::call_history::HistoryMedia::Video
+                } else {
+                    aether_messaging::call_history::HistoryMedia::Audio
+                };
+                let mut received_millis = now_millis();
+                if let Ok(mut guard) = state.waiting_call_offer.lock() {
+                    if let Some(existing) = guard.as_ref() {
+                        if existing.peer_id == peer_id {
+                            received_millis = existing.received_millis;
+                        }
+                    }
+                    *guard = Some(PendingCallOffer {
+                        peer_id: peer_id.clone(),
+                        addr,
+                        offer,
+                        received_millis,
+                    });
+                }
+                if decision == call_waiting_app::WaitingDecision::Wait {
+                    // `begin`, not `begin_incoming`: the
+                    // waiting caller supersedes nobody, and
+                    // `begin_incoming` would finish the
+                    // still-ringing caller's history entry.
+                    calls_app::begin(
+                        state,
+                        Uuid::now_v7(),
+                        &peer_id,
+                        &display_name_for(state, &peer_id),
+                        None,
+                        aether_messaging::call_history::HistoryDirection::Incoming,
+                        offer_media,
+                    );
+                }
+                info!("waiting call offer from {peer_id} — banner over live call");
+                true
+            } else if decision == call_waiting_app::WaitingDecision::BusyDecline {
                 send_signaling_async(state, &addr, &CallSignaling::Hangup).await;
                 info!("declined incoming call from {peer_id}: already in a call");
                 // Busy auto-decline is a missed call in
@@ -11008,10 +11948,18 @@ async fn handle_call_signaling(
                 // `expire_pending_call_offer`, driven by
                 // `poll_call_and_mdns`): the player stays silent
                 // when the phone is on silent / vibrate.
-                state
-                    .push
-                    .ringtone()
-                    .start_ringing(&display_name_for(state, &peer_id));
+                // An active notification profile silences the
+                // ring (allowed exceptions / allow-calls still
+                // ring); the offer itself still waits on
+                // screen and expires as missed as usual.
+                if notification_profiles_app::call_suppressed_for_peer(state, &peer_id) {
+                    info!("incoming call ring silenced by notification profile");
+                } else {
+                    state
+                        .push
+                        .ringtone()
+                        .start_ringing(&display_name_for(state, &peer_id));
+                }
                 true
             }
         }
@@ -11136,6 +12084,218 @@ pub fn decline_pending_call(state: &Arc<AppState>) -> bool {
     true
 }
 
+/// The live call ended while someone was waiting: the
+/// waiting caller becomes the normal incoming call and
+/// rings, instead of expiring on a banner over nothing.
+fn promote_waiting_call(state: &Arc<AppState>) {
+    // A waiting group invite promotes on the same terms;
+    // only one kind can be waiting, so order is moot.
+    if group_call_app::promote_waiting_group_invite(state) {
+        return;
+    }
+    if expire_waiting_call_offer(state).is_some() {
+        return;
+    }
+    // Only take the waiting offer when the ringing slot is
+    // actually free — otherwise it stays waiting instead
+    // of being dropped on the floor.
+    let ringing_free = state
+        .pending_call_offer
+        .lock()
+        .is_ok_and(|guard| guard.is_none())
+        && state
+            .group_call
+            .lock()
+            .is_ok_and(|manager| manager.pending_invite().is_none() && !manager.is_active())
+        && state.call.lock().is_ok_and(|guard| guard.is_none());
+    if !ringing_free {
+        return;
+    }
+    let offer = state
+        .waiting_call_offer
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let Some(offer) = offer else { return };
+    let peer_id = offer.peer_id.clone();
+    if let Ok(mut guard) = state.pending_call_offer.lock() {
+        if guard.is_none() {
+            *guard = Some(offer);
+        }
+    }
+    if notification_profiles_app::call_suppressed_for_peer(state, &peer_id) {
+        info!("promoted waiting call ring silenced by notification profile");
+    } else {
+        state
+            .push
+            .ringtone()
+            .start_ringing(&display_name_for(state, &peer_id));
+    }
+    info!("waiting call from {peer_id} promoted to incoming");
+}
+
+/// Decline the waiting call: tell that caller we hung up,
+/// clear the banner, leave the live call untouched.
+pub fn decline_waiting_call(state: &Arc<AppState>) -> bool {
+    if group_call_app::decline_waiting_group_invite(state) {
+        return true;
+    }
+    if let Some(offer) = expire_waiting_call_offer(state) {
+        send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+        return true;
+    }
+    let Some(offer) = state
+        .waiting_call_offer
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    else {
+        return false;
+    };
+    calls_app::finish_peer(
+        state,
+        &offer.peer_id,
+        aether_messaging::call_history::CallEndReason::DeclinedLocally,
+    );
+    send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+    info!("declined waiting call from {}", offer.peer_id);
+    true
+}
+
+/// Answer the waiting call, ending the current call first
+/// (Signal has no hold/swap in 1:1; the banner says the
+/// current call ends). Returns `Ok(true)` when the waiting
+/// call is now Connecting, `Ok(false)` when nobody waits.
+///
+/// # Errors
+///
+/// Returns `Err` with the human reason when answering was
+/// refused; the waiting caller is told (Hangup) either way.
+pub fn accept_waiting_call(state: &Arc<AppState>) -> Result<bool, String> {
+    // A waiting group invite takes the same banner button:
+    // end the current call (the banner says so), then join.
+    if group_call_app::expire_waiting_group_invite(state) {
+        return Err(
+            "That group call invite expired — it is in your call history as missed.".to_string(),
+        );
+    }
+    let waiting_group = state
+        .group_call
+        .lock()
+        .ok()
+        .and_then(|mut manager| manager.take_waiting_invite());
+    if let Some(invite) = waiting_group {
+        group_call_app::end_group_call(state);
+        let live_peer = state
+            .call
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|call| call.peer_id.clone()));
+        if let Some(peer_id) = live_peer {
+            calls_app::finish_peer(
+                state,
+                &peer_id,
+                aether_messaging::call_history::CallEndReason::LocalHangup,
+            );
+            if let Some(addr) = state.peer_addr(&peer_id) {
+                send_signaling(state, &addr, &CallSignaling::Hangup);
+            }
+            if let Ok(mut guard) = state.call.lock() {
+                if let Some(call) = guard.as_mut() {
+                    call.end();
+                }
+                *guard = None;
+            }
+            end_call_cleanup(state);
+        }
+        // A ringing incoming call is superseded by the
+        // explicit banner choice: its caller is told.
+        if let Some(offer) = state
+            .pending_call_offer
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            calls_app::finish_peer(
+                state,
+                &offer.peer_id,
+                aether_messaging::call_history::CallEndReason::DeclinedLocally,
+            );
+            send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+        }
+        state
+            .group_call
+            .lock()
+            .map_err(|_| "group call state unavailable".to_string())?
+            .note_invite(invite)?;
+        info!("answered waiting group call invite");
+        return group_call_app::accept_group_invite(state);
+    }
+    if let Some(offer) = expire_waiting_call_offer(state) {
+        send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+        return Err(
+            "That call expired before you answered — it is in your call history as missed."
+                .to_string(),
+        );
+    }
+    let Some(offer) = state
+        .waiting_call_offer
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    else {
+        return Ok(false);
+    };
+    // End the current call for real: group legs leave, a
+    // live 1:1 peer gets the Hangup and a completed /
+    // no-answer history finish, media tears down — then
+    // the waiting offer answers on the freed slot.
+    group_call_app::end_group_call(state);
+    let live_peer = state
+        .call
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|call| call.peer_id.clone()));
+    if let Some(peer_id) = live_peer {
+        calls_app::finish_peer(
+            state,
+            &peer_id,
+            aether_messaging::call_history::CallEndReason::LocalHangup,
+        );
+        if let Some(addr) = state.peer_addr(&peer_id) {
+            send_signaling(state, &addr, &CallSignaling::Hangup);
+        }
+        if let Ok(mut guard) = state.call.lock() {
+            if let Some(call) = guard.as_mut() {
+                call.end();
+            }
+            *guard = None;
+        }
+        end_call_cleanup(state);
+    }
+    match state.runtime.block_on(answer_call_offer(
+        state,
+        &offer.peer_id,
+        &offer.addr,
+        &offer.offer,
+    )) {
+        Ok(()) => {
+            calls_app::note_answered(state, &offer.peer_id);
+            info!("answered waiting call from {}", offer.peer_id);
+            Ok(true)
+        }
+        Err(message) => {
+            calls_app::finish_peer(
+                state,
+                &offer.peer_id,
+                aether_messaging::call_history::CallEndReason::SetupFailed,
+            );
+            send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+            Err(message)
+        }
+    }
+}
+
 /// Handle one incoming P2P frame: try a media chunk first, then a
 /// messaging envelope. Returns `true` when the UI should refresh.
 async fn handle_incoming_frame(
@@ -11209,7 +12369,7 @@ async fn handle_incoming_frame(
                 FrameOutcome::Ignored
             };
         }
-        if let Ok(signal) = serde_json::from_slice::<CallSignaling>(&plain) {
+        if let Some(signal) = open_signaling_envelope(state, &frame.peer.to_string(), &plain) {
             return if handle_call_signaling(state, &frame.peer, signal).await {
                 FrameOutcome::CallUpdate
             } else {
@@ -11260,6 +12420,7 @@ async fn handle_incoming_frame(
         || serde_json::from_slice::<FileHeader>(&frame.payload)
             .is_ok_and(|header| header.kind == "file-header")
         || serde_json::from_slice::<CallSignaling>(&frame.payload).is_ok()
+        || serde_json::from_slice::<aether_media::AuthenticatedSignaling>(&frame.payload).is_ok()
         || group_call_app::GroupCallFrame::from_bytes(&frame.payload).is_some()
     {
         warn!("plaintext media/signalling frame rejected (sealed sender required)");
@@ -11502,6 +12663,9 @@ async fn handle_ratchet_frame(
             };
             let peer = message.sender_id.clone();
             let conversation_id = message.conversation_id;
+            // Their message landed: they are not still typing,
+            // even if the stopped frame was lost.
+            clear_peer_typing(state, conversation_id, &peer);
             ensure_conversation(state, &conversation_id.to_string(), &peer);
             bump_unread(state, conversation_id);
             touch_conversation(state, conversation_id);
@@ -11631,7 +12795,18 @@ fn handle_custom_frame(
     peer: &str,
     custom: &aether_messaging::envelope::CustomFrame,
 ) -> FrameOutcome {
+    if aether_messaging::cover::is_cover_decoy(&custom.kind) {
+        // Cover decoy: drop silently — no message, no
+        // notification, no repaint, no receipt.
+        return FrameOutcome::Handled;
+    }
+    if capabilities_app::handle_frame(state, peer, custom) {
+        return FrameOutcome::Handled;
+    }
     if view_once_app::handle_frame(state, weak, peer, custom) {
+        return FrameOutcome::Handled;
+    }
+    if ephemeral_room_app::handle_frame(state, weak, peer, custom) {
         return FrameOutcome::Handled;
     }
     if let Ok(Some(frame)) =
@@ -11823,19 +12998,122 @@ fn typing_frame_repaints(
     }
 }
 
-/// Patch only the typing flag of one chat-list row, in place.
-/// A typing frame used to call `refresh_chats`, which rebuilt
-/// the whole model and cascaded into stories, the node pill,
-/// folders, pinned and contacts — far more repaint (and store
-/// reads) than one preview line changing. A no-op when the row
-/// is filtered out of the current list (the next full refresh
-/// reads the recorded state) or already shows the right flag.
-fn patch_chat_typing_row(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
-    let typing = state.peer_typing.lock().is_ok_and(|guard| {
-        guard
-            .get(&conversation_id)
-            .is_some_and(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+/// Every member id we know for a conversation, unioned from
+/// the live group session, the stored conversation record and
+/// the stored group record. The three can disagree transiently
+/// (a group conversation created on first message lists only
+/// local + sender), and typing must not reject a real member
+/// because one list is stale — nor accept a non-member because
+/// one list is generous: all three are written only by group
+/// create / add / remove / key-distribution paths.
+fn conversation_members(state: &AppState, conversation_id: Uuid) -> Vec<String> {
+    let mut members: Vec<String> = Vec::new();
+    let mut push_all = |list: Vec<String>| {
+        for member in list {
+            if !members.contains(&member) {
+                members.push(member);
+            }
+        }
+    };
+    if let Ok(list) = state.session.group_members(conversation_id) {
+        push_all(list);
+    }
+    if let Some(record) = conversation_record(state, conversation_id) {
+        push_all(record.members);
+    }
+    if let Ok(Some(record)) = state.store.get_group_record(&conversation_id.to_string()) {
+        push_all(record.members);
+    }
+    members
+}
+
+/// Whether anyone may be shown as typing in a conversation:
+/// a fresh recorded entry *and* typing indicators enabled.
+/// Reciprocity (Signal): with the toggle off, other people's
+/// typing shows on no surface — header or chat-list row —
+/// just as ours is never sent. Every display site goes
+/// through here so the surfaces cannot drift apart.
+fn peer_is_typing(state: &AppState, conversation_id: Uuid) -> bool {
+    if !typing_indicators_app::enabled(state) {
+        return false;
+    }
+    state.peer_typing.lock().is_ok_and(|guard| {
+        guard.get(&conversation_id).is_some_and(|typers| {
+            typers
+                .values()
+                .any(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+        })
+    })
+}
+
+/// "Alice and Bob are typing…" for everyone fresh in a
+/// conversation, or empty when nobody is (or the toggle is
+/// off — reciprocity). Read-only: stale entries are filtered,
+/// not pruned, so chat-list refreshes never mutate state;
+/// [`sync_typing_ui`] and the expiry thread prune.
+fn typing_summary_text(state: &AppState, conversation_id: Uuid) -> String {
+    if !typing_indicators_app::enabled(state) {
+        return String::new();
+    }
+    let entries: Vec<(String, TypingAction)> = state
+        .peer_typing
+        .lock()
+        .map(|guard| {
+            guard
+                .get(&conversation_id)
+                .map(|typers| {
+                    typers
+                        .values()
+                        .filter(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+                        .map(|(name, action, _)| (name.clone(), *action))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    group_typing_app::summary(&entries, is_bn(state))
+}
+
+/// Chat-list row line for whoever is acting in a
+/// conversation: groups name the typers ("Alice and Bob are
+/// typing…"); a direct row names only the rich action
+/// ("recording voice…", "sending a photo…") and stays empty
+/// for plain typing, which the row renders as the localised
+/// `S.typing`. Empty when nobody fresh is acting or the
+/// toggle is off (reciprocity, via the helpers above).
+fn chat_row_typing_text(state: &AppState, conversation_id: Uuid, kind: &str) -> String {
+    if kind == "group" {
+        return typing_summary_text(state, conversation_id);
+    }
+    if !typing_indicators_app::enabled(state) {
+        return String::new();
+    }
+    let action = state.peer_typing.lock().ok().and_then(|guard| {
+        guard.get(&conversation_id).and_then(|typers| {
+            typers
+                .values()
+                .filter(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+                .map(|(_, action, _)| *action)
+                .next()
+        })
     });
+    action.map_or_else(String::new, |action| {
+        rich_typing_app::row_text(action, is_bn(state))
+    })
+}
+
+/// Patch only the typing flag + typer names of one chat-list
+/// row, in place. A typing frame used to call `refresh_chats`,
+/// which rebuilt the whole model and cascaded into stories,
+/// the node pill, folders, pinned and contacts — far more
+/// repaint (and store reads) than one preview line changing.
+/// A no-op when the row is filtered out of the current list
+/// (the next full refresh reads the recorded state) or already
+/// shows the right line.
+fn patch_chat_typing_row(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
+    let typing = peer_is_typing(state, conversation_id);
+    let kind = conversation_kind(state, conversation_id).unwrap_or_default();
+    let typing_text = chat_row_typing_text(state, conversation_id, &kind);
     let model = app.get_chats();
     let id = conversation_id.to_string();
     for row in 0..model.row_count() {
@@ -11845,23 +13123,42 @@ fn patch_chat_typing_row(app: &AppWindow, state: &AppState, conversation_id: Uui
         if item.id.as_str() != id {
             continue;
         }
-        if item.typing != typing {
+        if item.typing != typing || item.typing_text.as_str() != typing_text {
             item.typing = typing;
+            item.typing_text = SharedString::from(typing_text);
             model.set_row_data(row, item);
         }
         return;
     }
 }
 
+/// Drop one peer's typing entry in a conversation (their next
+/// message arrived, so they are plainly not still typing —
+/// a lost stopped frame must not leave "typing…" up). The
+/// caller's refresh repaints the surfaces.
+fn clear_peer_typing(state: &AppState, conversation_id: Uuid, peer_id: &str) {
+    if let Ok(mut guard) = state.peer_typing.lock() {
+        if let Some(typers) = guard.get_mut(&conversation_id) {
+            typers.remove(peer_id);
+            if typers.is_empty() {
+                guard.remove(&conversation_id);
+            }
+        }
+    }
+}
+
 /// Record a typing action (legacy boolean or rich
 /// `typing_action` frame): an active frame stores the peer,
-/// action and arrival time for the conversation; a stopped
-/// frame removes it. Only the two typing surfaces repaint
-/// (chat header line + that chat's list row, patched in
-/// place) — never the whole chat list. One TTL thread per
-/// typing session repaints both again on expiry so a peer who
-/// vanishes mid-typing never leaves a stale "typing…"; repeat
-/// frames extend the session without spawning more threads.
+/// action and arrival time under (conversation, peer) — group
+/// members typing at once each keep their own entry, and one
+/// member stopping never clears another. A stopped frame
+/// removes only that peer. Only the two typing surfaces
+/// repaint (chat header line + that chat's list row, patched
+/// in place) — never the whole chat list. One TTL thread per
+/// conversation repaints both again as entries expire so a
+/// peer who vanishes mid-typing never leaves a stale
+/// "typing…"; repeat frames extend the session without
+/// spawning more threads.
 fn record_peer_typing_action(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -11870,6 +13167,30 @@ fn record_peer_typing_action(
     action: TypingAction,
     active: bool,
 ) {
+    // Reciprocity: while typing indicators are off, active
+    // frames are dropped, not recorded — re-enabling must
+    // not resurrect typing from while the user opted out.
+    // Stopped frames still clear any recorded entry.
+    if !typing_indicators_app::should_record(typing_indicators_app::enabled(state), active) {
+        return;
+    }
+    if active {
+        // Member-only: a session peer must not light up
+        // "typing…" in a group they are not in (or a channel,
+        // or Saved Messages), and a blocked peer's typing is
+        // never shown. Stopped frames skip this so a member
+        // removed mid-typing still clears.
+        let Some(record) = conversation_record(state, conversation_id) else {
+            return;
+        };
+        if record.is_saved_messages || is_blocked(state, peer_id) {
+            return;
+        }
+        let members = conversation_members(state, conversation_id);
+        if !group_typing_app::accepts(&record.kind, &members, &state.local_peer_id, peer_id) {
+            return;
+        }
+    }
     let name = if active {
         display_name_for(state, peer_id)
     } else {
@@ -11881,6 +13202,7 @@ fn record_peer_typing_action(
         };
         let previous = guard
             .get(&conversation_id)
+            .and_then(|typers| typers.get(peer_id))
             .map(|(prev_name, prev_action, when)| {
                 (prev_name.clone(), *prev_action, when.elapsed())
             });
@@ -11892,17 +13214,25 @@ fn record_peer_typing_action(
             action,
             active,
         );
-        // A fresh session (no entry, or the old one already
-        // expired) needs its expiry thread; a live session's
-        // thread already loops until the entry goes stale.
+        // A conversation with no live entry needs its expiry
+        // thread; a live session's thread already loops until
+        // every entry goes stale.
         let spawn_expiry = active
-            && previous
-                .as_ref()
-                .is_none_or(|(_, _, elapsed)| *elapsed > TYPING_INDICATOR_TTL);
+            && guard.get(&conversation_id).is_none_or(|typers| {
+                typers
+                    .values()
+                    .all(|(_, _, when)| when.elapsed() > TYPING_INDICATOR_TTL)
+            });
         if active {
-            guard.insert(conversation_id, (name, action, std::time::Instant::now()));
-        } else {
-            guard.remove(&conversation_id);
+            guard.entry(conversation_id).or_default().insert(
+                peer_id.to_string(),
+                (name, action, std::time::Instant::now()),
+            );
+        } else if let Some(typers) = guard.get_mut(&conversation_id) {
+            typers.remove(peer_id);
+            if typers.is_empty() {
+                guard.remove(&conversation_id);
+            }
         }
         (repaint, spawn_expiry)
     };
@@ -11911,18 +13241,38 @@ fn record_peer_typing_action(
         let state_clone = state.clone();
         std::thread::spawn(move || {
             loop {
-                // Sleep until the recorded entry goes stale; repeat
-                // frames move that moment, so recompute on wake and
-                // wait out the remainder instead of repainting.
+                // Sleep until the soonest entry goes stale;
+                // repeat frames move that moment, so recompute
+                // on wake and wait out the remainder instead of
+                // repainting.
                 let remaining = state_clone.peer_typing.lock().ok().and_then(|guard| {
-                    guard
-                        .get(&conversation_id)
-                        .and_then(|(_, _, when)| TYPING_INDICATOR_TTL.checked_sub(when.elapsed()))
+                    guard.get(&conversation_id).and_then(|typers| {
+                        typers
+                            .values()
+                            .filter_map(|(_, _, when)| {
+                                TYPING_INDICATOR_TTL.checked_sub(when.elapsed())
+                            })
+                            .min()
+                    })
                 });
                 if let Some(remaining) = remaining.filter(|r| !r.is_zero()) {
                     std::thread::sleep(remaining);
                     continue;
                 }
+                // Prune whatever expired; other members may
+                // still be typing, in which case the loop waits
+                // for their expiry too.
+                let still_typing = state_clone.peer_typing.lock().is_ok_and(|mut guard| {
+                    if let Some(typers) = guard.get_mut(&conversation_id) {
+                        typers.retain(|_, (_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL);
+                        if typers.is_empty() {
+                            guard.remove(&conversation_id);
+                            return false;
+                        }
+                        return true;
+                    }
+                    false
+                });
                 let weak = weak.clone();
                 let state_clone = state_clone.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -11931,7 +13281,9 @@ fn record_peer_typing_action(
                         patch_chat_typing_row(&app, &state_clone, conversation_id);
                     }
                 });
-                return;
+                if !still_typing {
+                    return;
+                }
             }
         });
     }
@@ -11951,30 +13303,21 @@ fn record_peer_typing_action(
 /// Localised typing-action verb phrase ("is typing…" /
 /// "লিখছেন…", "is recording voice…" / "ভয়েস রেকর্ড করছেন…").
 fn typing_action_text(state: &AppState, name: &str, action: TypingAction) -> String {
-    let (en, bn) = match action {
-        TypingAction::Typing => ("is typing…", "লিখছেন…"),
-        TypingAction::RecordingVoice => ("is recording voice…", "ভয়েস রেকর্ড করছেন…"),
-        TypingAction::RecordingVideoNote => ("is recording video…", "ভিডিও রেকর্ড করছেন…"),
-        TypingAction::SendingPhoto => ("is sending a photo…", "ছবি পাঠাচ্ছেন…"),
-        TypingAction::SendingVideo => ("is sending a video…", "ভিডিও পাঠাচ্ছেন…"),
-        TypingAction::SendingFile => ("is sending a file…", "ফাইল পাঠাচ্ছেন…"),
-        TypingAction::ChoosingSticker => ("is choosing a sticker…", "স্টিকার বাছছেন…"),
-    };
-    format!("{name} {}", tr(state, en, bn))
+    format!(
+        "{name} {}",
+        group_typing_app::action_phrase(action, false, is_bn(state))
+    )
 }
 
-/// Sync the "X is typing…" line under the chat header with the
-/// recorded peer typing state: shown only for the open
-/// conversation, only while typing indicators are enabled, and
-/// only while the indicator is fresh (a stale one is dropped
-/// here, so a peer that vanished mid-typing stops showing).
+/// Sync the "Alice and Bob are typing…" line under the chat
+/// header with the recorded typing state: shown only for the
+/// open conversation, only while typing indicators are
+/// enabled, and only while entries are fresh (stale ones are
+/// pruned here, so a peer that vanished mid-typing stops
+/// showing).
 fn sync_typing_ui(app: &AppWindow, state: &AppState) {
     let text = (|| -> Option<String> {
-        if !state
-            .store
-            .settings()
-            .is_ok_and(|settings| settings.typing_indicators)
-        {
+        if !typing_indicators_app::enabled(state) {
             return None;
         }
         let conversation_id = state
@@ -11982,13 +13325,20 @@ fn sync_typing_ui(app: &AppWindow, state: &AppState) {
             .lock()
             .ok()
             .and_then(|guard| *guard)?;
-        let mut guard = state.peer_typing.lock().ok()?;
-        let (name, action, when) = guard.get(&conversation_id)?.clone();
-        if when.elapsed() > TYPING_INDICATOR_TTL {
-            guard.remove(&conversation_id);
-            return None;
-        }
-        Some(typing_action_text(state, &name, action))
+        let entries: Vec<(String, TypingAction)> = {
+            let mut guard = state.peer_typing.lock().ok()?;
+            let typers = guard.get_mut(&conversation_id)?;
+            typers.retain(|_, (_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL);
+            if typers.is_empty() {
+                guard.remove(&conversation_id);
+                return None;
+            }
+            typers
+                .values()
+                .map(|(name, action, _)| (name.clone(), *action))
+                .collect()
+        };
+        Some(group_typing_app::summary(&entries, is_bn(state)))
     })()
     .unwrap_or_default();
     let text = localise_ui(text);
@@ -11999,53 +13349,143 @@ fn sync_typing_ui(app: &AppWindow, state: &AppState) {
     }
 }
 
-/// Send our typing state to the peer of the open direct chat,
-/// best-effort and throttled: repeat `typing: true` frames go out
-/// at most once every 5 s while the user keeps typing; a change
-/// (start / stop) always goes out at once. Does nothing when
-/// typing indicators are off, when no direct chat is open, or
-/// when the peer has no known address — the indicator is purely
-/// informational, so a failure is only logged, never shown as an
-/// error.
-fn send_typing(state: &AppState, typing: bool) {
-    if !state
-        .store
-        .settings()
-        .is_ok_and(|settings| settings.typing_indicators)
-    {
-        return;
+/// Dialable addresses for our typing frame in a conversation:
+/// the 1:1 peer, or every other group member with a ratchet
+/// session and a known address (blocked members excluded —
+/// they must not learn we are composing). Channels, Saved
+/// Messages, and groups we may not post in send nothing.
+/// Members with no session/address are skipped, never queued:
+/// typing is ephemeral, a late frame would be a lie.
+fn typing_recipient_addrs(state: &AppState, conversation_id: Uuid) -> Vec<iroh::EndpointAddr> {
+    let Some(record) = conversation_record(state, conversation_id) else {
+        return Vec::new();
+    };
+    if record.is_saved_messages {
+        return Vec::new();
     }
-    let Some(conversation_id) = state
-        .current_conversation
-        .lock()
-        .ok()
-        .and_then(|guard| *guard)
-    else {
-        return;
-    };
-    let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) else {
-        return;
-    };
-    let Some(addr) = state.peer_addr(&peer_id) else {
-        return;
-    };
-    let now = std::time::Instant::now();
-    if let Ok(mut guard) = state.typing_sent.lock() {
-        if let Some((sent_conv, sent_typing, sent_at)) = *guard {
-            if sent_conv == conversation_id
-                && sent_typing == typing
-                && sent_at.elapsed() < Duration::from_secs(5)
-            {
-                return;
+    if record.kind == "group" {
+        // A member who cannot post (removed / restricted role)
+        // does not announce typing either. Legacy groups with
+        // no group record stay open, like group text.
+        if let Ok(Some(group)) = state.store.get_group_record(&conversation_id.to_string()) {
+            if aether_messaging::roles::check_can_post(&group, &state.local_peer_id).is_err() {
+                return Vec::new();
             }
         }
-        *guard = Some((conversation_id, typing, now));
+    }
+    let members = conversation_members(state, conversation_id);
+    // One contacts read for the whole fan-out, not one per
+    // member (a 200-member group resolves this per refresh).
+    let blocked: HashSet<String> = state
+        .store
+        .list_contacts()
+        .map(|contacts| {
+            contacts
+                .into_iter()
+                .filter(|contact| contact.blocked)
+                .map(|contact| contact.peer_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    group_typing_app::recipients(&record.kind, &members, &state.local_peer_id)
+        .into_iter()
+        .filter(|member| !blocked.contains(member) && state.session.has_session(member))
+        .filter_map(|member| state.peer_addr(&member))
+        .collect()
+}
+
+/// Send our text-typing state to the open conversation.
+/// Thin wrapper over [`send_composer_action`] with the plain
+/// typing action (legacy boolean wire, so older peers still
+/// see "typing…").
+fn send_typing(state: &AppState, typing: bool) {
+    send_composer_action(state, TypingAction::Typing, typing);
+}
+
+/// Announce a rich composer action (recording voice / video
+/// note, sending photo / video / file, choosing a sticker)
+/// in the open conversation — the peer of a direct chat, or
+/// every other member of a group — best-effort and
+/// throttled: identical repeat frames go out at most once
+/// per [`rich_typing_app::ACTION_THROTTLE`] (long actions
+/// refresh on that cadence so the peer's 6 s TTL never
+/// lapses mid-recording); a change of action or a stop
+/// always goes out at once. Does nothing when typing
+/// indicators are off or no chat is open — the indicator is
+/// purely informational, so a failure is only logged, never
+/// shown as an error.
+pub(crate) fn send_composer_action(state: &AppState, action: TypingAction, active: bool) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    send_composer_action_to(state, conversation_id, action, active);
+}
+
+/// [`send_composer_action`] for a named conversation (a
+/// recording keeps announcing in the chat it started in,
+/// even if the user switches chats mid-recording; a media
+/// transfer announces in its own conversation). Gated on
+/// the typing-indicators setting like every action frame.
+pub(crate) fn send_composer_action_to(
+    state: &AppState,
+    conversation_id: Uuid,
+    action: TypingAction,
+    active: bool,
+) {
+    if !typing_indicators_app::enabled(state) {
+        return;
+    }
+    send_typing_frame(state, conversation_id, action, active);
+}
+
+/// One final stopped frame when the toggle is turned off (or
+/// the user leaves the chat) while peers may be seeing us
+/// type / record / send, bypassing the (now-off) gate: their
+/// indicator clears at once instead of lingering until its
+/// TTL. Sent to the conversation we actually acted in, with
+/// the action we actually announced, not whichever chat is
+/// open now. Only sent when our last frame was active, so
+/// opting out while idle sends nothing at all.
+fn send_typing_stop(state: &AppState) {
+    let acting_in = state
+        .typing_sent
+        .lock()
+        .ok()
+        .and_then(|guard| match *guard {
+            Some((conversation_id, action, true, _)) => Some((conversation_id, action)),
+            _ => None,
+        });
+    if let Some((conversation_id, action)) = acting_in {
+        send_typing_frame(state, conversation_id, action, false);
+    }
+}
+
+fn send_typing_frame(state: &AppState, conversation_id: Uuid, action: TypingAction, typing: bool) {
+    let now = std::time::Instant::now();
+    if let Ok(guard) = state.typing_sent.lock() {
+        let previous = guard.map(|(sent_conv, sent_action, sent_typing, sent_at)| {
+            (sent_conv, sent_action, sent_typing, sent_at.elapsed())
+        });
+        if !rich_typing_app::should_send(previous, conversation_id, action, typing) {
+            return;
+        }
+    }
+    let addrs = typing_recipient_addrs(state, conversation_id);
+    if addrs.is_empty() {
+        // Nobody reachable: do not claim the throttle slot, so
+        // the next keystroke / refresh retries once a member
+        // appears.
+        return;
+    }
+    if let Ok(mut guard) = state.typing_sent.lock() {
+        *guard = Some((conversation_id, action, typing, now));
     }
     if state
         .node_tx
         .try_send(NodeRequest::SendTyping {
-            addr,
+            addrs,
             conversation_id,
+            action,
             typing,
         })
         .is_err()
@@ -12371,21 +13811,42 @@ async fn send_scheduled_record(
         timer.and_then(|secs| aether_messaging::disappearing::expiry_for(now_millis(), Some(secs)));
     match record.kind.as_str() {
         "text" => {
-            if is_group_conversation(state, conversation_id) {
-                return send_group_text_message(state, conversation_id, &record.body);
-            }
-            let peer_id = state
-                .session
-                .peer_of_conversation(conversation_id)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let Some(addr) = state.peer_addr(&peer_id) else {
-                anyhow::bail!("peer is not reachable right now");
+            let result = if is_group_conversation(state, conversation_id) {
+                send_group_text_message(state, conversation_id, &record.body)
+            } else {
+                let peer_id = state
+                    .session
+                    .peer_of_conversation(conversation_id)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let Some(addr) = state.peer_addr(&peer_id) else {
+                    anyhow::bail!("peer is not reachable right now");
+                };
+                state
+                    .session
+                    .send_via_node_with_expiry(
+                        node,
+                        addr,
+                        conversation_id,
+                        &record.body,
+                        expires_at,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
             };
-            state
-                .session
-                .send_via_node_with_expiry(node, addr, conversation_id, &record.body, expires_at)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
+            // The stored reply reference used to be dropped at
+            // send time; attach it to the sent record exactly
+            // like an immediate reply send does.
+            if result.is_ok()
+                && let Some(reply_to) = record.reply_to.as_deref()
+                && let Some(sent) = latest_own_message(state, conversation_id, &record.body)
+            {
+                let mut updated = sent;
+                updated.reply_to = Some(reply_to.to_string());
+                if let Err(e) = state.store.put_message(&updated) {
+                    warn!("could not attach scheduled reply reference: {e}");
+                }
+            }
+            result
         }
         "image" | "video" | "voice" | "video_note" | "file" | "gif" | "sticker" => {
             let Some(media_id) = &record.media_id else {
@@ -12418,6 +13879,44 @@ async fn send_scheduled_record(
 /// Send due scheduled messages (at most once per 5 s). Returns
 /// how many were sent. Failed rows are kept, marked `failed`
 /// with the error, for the user to retry or discard.
+/// Whether a scheduled-send failure is transient (peer
+/// offline / unreachable / timed out): the row stays pending
+/// and retries, instead of failing permanently because the
+/// peer happened to be offline at the due minute. Permanent
+/// failures (media gone, unknown kind, no post permission)
+/// fail at once with the reason shown.
+fn scheduled_send_is_transient(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "not reachable",
+        "offline",
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "no route",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Auto-retry cadence + cap for a transient scheduled-send
+/// failure: every 5 minutes, at most 288 attempts (24 h),
+/// then the row fails honestly for a manual Send-now.
+const SCHEDULED_RETRY_DELAY_MILLIS: u64 = 5 * 60_000;
+const SCHEDULED_MAX_AUTO_RETRIES: u32 = 288;
+
+/// Attempts already spent, encoded as the `retry:N:` prefix
+/// of `last_error` (the row has no attempts column; the
+/// prefix is stripped before anything reaches the user).
+fn scheduled_retry_attempts(last_error: Option<&str>) -> u32 {
+    last_error
+        .and_then(|error| error.strip_prefix("retry:"))
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
 async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
     if !scheduled_flush_due(state) {
         return 0;
@@ -12433,10 +13932,22 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
                 sent += 1;
             }
             Err(e) => {
-                let mut failed = record.clone();
-                failed.status = "failed".to_string();
-                failed.last_error = Some(e.to_string());
-                let _ = state.store.put_scheduled_message(&failed);
+                let message = e.to_string();
+                let attempts = scheduled_retry_attempts(record.last_error.as_deref());
+                let mut updated = record.clone();
+                if scheduled_send_is_transient(&message)
+                    && attempts < SCHEDULED_MAX_AUTO_RETRIES
+                {
+                    // Stay pending, next attempt in 5 minutes.
+                    updated.status = "pending".to_string();
+                    updated.send_at_millis =
+                        now_millis().saturating_add(SCHEDULED_RETRY_DELAY_MILLIS);
+                    updated.last_error = Some(format!("retry:{}:{message}", attempts + 1));
+                } else {
+                    updated.status = "failed".to_string();
+                    updated.last_error = Some(message);
+                }
+                let _ = state.store.put_scheduled_message(&updated);
             }
         }
     }
@@ -12491,6 +14002,10 @@ fn sweep_disappearing_if_due(state: &Arc<AppState>) -> bool {
             changed = true;
             for path in &media_paths {
                 view_once_app::remove_under_data_dir(state, path);
+            }
+            // Disappeared messages take their hop record too.
+            for id in &expired_ids {
+                route_hops_app::forget(state, id);
             }
         }
     }
@@ -12611,6 +14126,42 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     if group_call_app::expire_group_invite(state) {
         call_changed = true;
     }
+    // A waiting call nobody answered within the ring
+    // timeout becomes missed; the live call stays up.
+    if let Some(offer) = expire_waiting_call_offer(state) {
+        send_signaling_async(state, &offer.addr, &CallSignaling::Hangup).await;
+        call_changed = true;
+    }
+    if group_call_app::expire_waiting_group_invite(state) {
+        call_changed = true;
+    }
+    // Foreground freed by any path (host left the group
+    // call, ringing caller hung up / expired, decline):
+    // whoever was waiting starts ringing instead of
+    // expiring on a banner over nothing.
+    let foreground_free = state.call.lock().is_ok_and(|guard| guard.is_none())
+        && state
+            .pending_call_offer
+            .lock()
+            .is_ok_and(|guard| guard.is_none())
+        && state
+            .group_call
+            .lock()
+            .is_ok_and(|manager| !manager.is_active() && manager.pending_invite().is_none());
+    if foreground_free {
+        let someone_waiting = state
+            .waiting_call_offer
+            .lock()
+            .is_ok_and(|guard| guard.is_some())
+            || state
+                .group_call
+                .lock()
+                .is_ok_and(|manager| manager.waiting_invite().is_some());
+        if someone_waiting {
+            promote_waiting_call(state);
+            call_changed = true;
+        }
+    }
     // Safety net: an incoming-call ringtone past its cap
     // stops itself even if the offer state was already
     // cleared by another path.
@@ -12650,6 +14201,8 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     );
     // mDNS re-registration (throttled inside).
     reregister_mdns_if_needed(state, node);
+    // Opt-in cover traffic: one decoy when a silence gap is due.
+    cover_traffic_app::tick(state);
     // Offline-queue flush, at most once every 15 s.
     if flush_if_due(state, node, 15_000).await {
         messages_changed = true;
@@ -12690,6 +14243,9 @@ async fn node_task(
     // Last call-video preview refresh (millis): the preview
     // images refresh at most twice a second (see below).
     let mut last_call_preview_millis = 0u64;
+    // Last group ring/spotlight repaint (millis): ~8 Hz
+    // while a group call is live, image-free.
+    let mut last_group_ring_millis = 0u64;
     // Generation of the remote video frame last painted: when a
     // new remote frame arrives the preview refreshes at once
     // instead of waiting for the 500 ms poll (see below).
@@ -12721,6 +14277,7 @@ async fn node_task(
                     expires_at_millis,
                     done,
                 } => {
+                    cover_traffic_app::note_real_traffic();
                     let outcome = state
                         .session
                         .send_via_node_with_expiry(
@@ -12803,21 +14360,73 @@ async fn node_task(
                     }
                 }
                 NodeRequest::SendTyping {
-                    addr,
+                    addrs,
                     conversation_id,
+                    action,
                     typing,
                 } => {
-                    let indicator = TypingIndicator {
-                        conversation_id,
-                        peer_id: state.local_peer_id.clone(),
-                        typing,
-                    };
-                    if let Err(e) = state
-                        .session
-                        .send_typing_via_node(&node, addr, indicator)
-                        .await
-                    {
-                        warn!("typing indicator could not be sent: {e}");
+                    // One frame per recipient (1:1 peer or every
+                    // other group member), each with a short
+                    // timeout: typing is ephemeral, and one
+                    // offline member's dial must not stall the
+                    // node loop - or the members after them.
+                    // Plain text typing uses the legacy boolean
+                    // envelope (older peers see it); rich
+                    // actions use the ratchet-encrypted
+                    // `typing_action` custom frame, the only
+                    // shape that carries the action.
+                    for addr in addrs {
+                        let sent = if rich_typing_app::uses_legacy_wire(action) {
+                            let indicator = TypingIndicator {
+                                conversation_id,
+                                peer_id: state.local_peer_id.clone(),
+                                typing,
+                            };
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                state.session.send_typing_via_node(&node, addr, indicator),
+                            )
+                            .await
+                        } else {
+                            let frame = if typing {
+                                TypingFrame::active(
+                                    conversation_id,
+                                    state.local_peer_id.clone(),
+                                    action,
+                                    now_millis(),
+                                )
+                            } else {
+                                TypingFrame::stopped(
+                                    conversation_id,
+                                    state.local_peer_id.clone(),
+                                    action,
+                                    now_millis(),
+                                )
+                            };
+                            let Ok(custom) = frame.to_custom_frame() else {
+                                warn!("typing action frame could not be serialised");
+                                continue;
+                            };
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                state.session.send_custom_frame_via_node(
+                                    &node,
+                                    addr,
+                                    conversation_id,
+                                    custom,
+                                ),
+                            )
+                            .await
+                        };
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                warn!("typing indicator could not be sent: {e}");
+                            }
+                            Err(_) => {
+                                warn!("typing indicator send timed out");
+                            }
+                        }
                     }
                 }
                 NodeRequest::SendCustom {
@@ -12931,6 +14540,19 @@ async fn node_task(
                         }
                     }
                 }
+                NodeRequest::ForceRetryQueued { conversation_id } => {
+                    // Send now: flush at once, gate/deferral
+                    // bypassed for this conversation. Repaint
+                    // either way — sent rows lose the chip, a
+                    // failed attempt shows its fresh countdown.
+                    let sent =
+                        flush_queued_messages_forced(&state, &node, Some(conversation_id)).await;
+                    retry_chip_app::finish_force_retry(conversation_id);
+                    info!(
+                        "send-now force retry for {conversation_id}: flushed {sent} queued message(s)"
+                    );
+                    refresh_messages_from_event_loop(&state, &weak);
+                }
                 NodeRequest::PublishPush { endpoint } => {
                     // Publish (or clear) our push endpoint in
                     // the signed DHT record; see
@@ -12966,6 +14588,9 @@ async fn node_task(
         if sweep_disappearing_if_due(&state) {
             messages_changed = true;
         }
+        // Expired timed mutes / bounded profile activations
+        // clear themselves (and the stored muted bools).
+        notification_profiles_app::sweep_expired(&state);
         // Relay/custody housekeeping (throttled inside):
         // capability publish, presence refresh, expiry.
         relay_forward_app::tick(&state, &node).await;
@@ -13058,14 +14683,30 @@ async fn node_task(
         if remote_frame_arrived {
             last_remote_video_seq = remote_video_seq;
         }
-        if remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500 {
-            last_call_preview_millis = now;
+        let full_preview =
+            remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500;
+        // Ring/spotlight repaint between video refreshes so
+        // audio-only group calls still pulse with voices.
+        let ring_tick = !full_preview
+            && (group_call_app::group_call_live(&state)
+                || state.call.lock().is_ok_and(|guard| guard.is_some()))
+            && now.saturating_sub(last_group_ring_millis) >= 120;
+        if full_preview || ring_tick {
+            if full_preview {
+                last_call_preview_millis = now;
+            }
+            last_group_ring_millis = now;
             let weak = weak.clone();
             let state_clone = state.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     if app.get_current_page() == "call" {
-                        refresh_call_video(&app, &state_clone);
+                        if full_preview {
+                            refresh_call_video(&app, &state_clone);
+                        } else {
+                            refresh_group_rings(&app, &state_clone);
+                        }
+                        refresh_call_coach(&app, &state_clone);
                     }
                 }
             });
@@ -13414,6 +15055,9 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
             .lock()
             .ok()
             .and_then(|guard| guard.get(&name).copied());
+        // Leaving the previous chat: peers there stop seeing
+        // us type at once, not at TTL.
+        send_typing_stop(&state_clone);
         if let Ok(mut current) = state_clone.current_conversation.lock() {
             *current = id;
         }
@@ -13488,6 +15132,7 @@ fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
     app.on_open_contact_chat(move |peer_id| {
         match open_direct_chat(&state_clone, peer_id.as_str()) {
             Ok(conversation_id) => {
+                send_typing_stop(&state_clone);
                 if let Ok(mut current) = state_clone.current_conversation.lock() {
                     *current = Some(conversation_id);
                 }
@@ -13690,10 +15335,27 @@ fn wire_qr_scan(app: &AppWindow, state: &Arc<AppState>) {
     });
 
     let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_show_my_qr(move || {
         let Some(app) = weak.upgrade() else {
             return;
         };
+        // Rooms may have expired/been redeemed since the
+        // list last painted; never show a stale live room.
+        ephemeral_room_app::refresh_rooms(&app, &state_clone);
+        // A one-time room QR may have replaced the panel
+        // contents; showing My QR again must restore the
+        // permanent invite, never re-show a burned room QR.
+        if let Some(permanent) = ephemeral_room_app::permanent_invite()
+            && app.get_invite_text().as_str() != permanent
+        {
+            app.set_invite_text(SharedString::from(permanent.clone()));
+            if let Some(png) = invite_qr_png(&permanent) {
+                app.set_invite_qr_image(
+                    slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+                );
+            }
+        }
         if app.get_invite_text().is_empty() {
             app.set_contacts_error(SharedString::from(localise_ui(
                 "Your invite isn't ready yet — the P2P node hasn't bound. Try again in a moment.",
@@ -13866,6 +15528,15 @@ fn run_qr_scan_loop(
                 if let Some(text) = qr_scan::decode_rgba_frame(&frame) {
                     match KnownPeerCache::parse_invite_full(&text) {
                         Ok(_) => break QrScanOutcome::Found(text),
+                        Err(_)
+                            if aether_messaging::EphemeralRoomInvite::parse(
+                                &text,
+                                now_millis(),
+                            )
+                            .is_ok() =>
+                        {
+                            break QrScanOutcome::Found(text);
+                        }
                         Err(_)
                             if aether_messaging::parse_username_link(&text).is_ok()
                                 || parse_safety_qr(&text).is_some() =>
@@ -14274,6 +15945,19 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
                 "dropping undelivered group message {} for {} (older than a day)",
                 record.message_id, record.member_id
             );
+            // Hop record: this member's copy expired queued —
+            // the journey must not keep implying it may land.
+            route_hops_app::record_many(
+                state,
+                &record.message_id,
+                [route_hops_app::HopInput {
+                    route: aether_messaging::delivery_planner::RouteKind::Direct,
+                    outcome: aether_messaging::route_hops::HopOutcome::Expired,
+                    scope: aether_messaging::route_hops::HopScope::GroupMember,
+                    peer_id: Some(record.member_id.clone()),
+                    latency_millis: None,
+                }],
+            );
             drop_row(state, &record);
             changed = true;
             continue;
@@ -14327,7 +16011,32 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
             drop_row(state, &record);
             continue;
         };
-        match node.send_to(addr, &bytes).await {
+        let retry_started = std::time::Instant::now();
+        let retry_result = node.send_to(addr, &bytes).await;
+        // Hop record: this member's retry, as it ended. A
+        // permanently failed copy (retry budget spent) reads
+        // Expired; a rescheduled one reads Failed.
+        let retry_outcome = match &retry_result {
+            Ok(()) => aether_messaging::route_hops::HopOutcome::Sent,
+            Err(_) if record.attempts + 1 >= MAX_DELIVERY_ATTEMPTS => {
+                aether_messaging::route_hops::HopOutcome::Expired
+            }
+            Err(_) => aether_messaging::route_hops::HopOutcome::Failed,
+        };
+        route_hops_app::record_many(
+            state,
+            &record.message_id,
+            [route_hops_app::HopInput {
+                route: aether_messaging::delivery_planner::RouteKind::Direct,
+                outcome: retry_outcome,
+                scope: aether_messaging::route_hops::HopScope::GroupMember,
+                peer_id: Some(record.member_id.clone()),
+                latency_millis: Some(
+                    u64::try_from(retry_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ),
+            }],
+        );
+        match retry_result {
             Ok(()) => {
                 info!(
                     "pending group message {} delivered to {} on retry",
@@ -14410,6 +16119,13 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
     // docs), so every keystroke does not become a P2P frame.
     let weak = app.as_weak();
     let state_clone = state.clone();
+    // Sticker picker open/close (plus its 4 s refresh timer):
+    // announce the rich "choosing a sticker…" action, gated
+    // and throttled inside the sender like every action.
+    let state_for_sticker = state.clone();
+    app.on_notify_sticker_picker(move |open| {
+        send_composer_action(&state_for_sticker, TypingAction::ChoosingSticker, open);
+    });
     app.on_notify_typing(move |typing| {
         send_typing(&state_clone, typing);
         // Draft save (debounced 500 ms): the composer text is
@@ -15115,6 +16831,9 @@ fn wire_telegram_features(app: &AppWindow, state: &Arc<AppState>) {
     wire_telegram_forward(app, state);
     wire_telegram_polls(app, state);
     wire_telegram_pins(app, state);
+    message_journey_app::wire(app, state);
+    route_explain_app::wire(app, state);
+    retry_chip_app::wire(app, state);
     wire_telegram_schedule(app, state);
     wire_telegram_folders(app, state);
     wire_telegram_search(app, state);
@@ -15196,6 +16915,7 @@ fn wire_telegram_message_delete(app: &AppWindow, state: &Arc<AppState>) {
         };
         match send_message_delete(&state_clone, conversation_id, id.as_str()) {
             Ok(()) => {
+                route_hops_app::forget(&state_clone, id.as_str());
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_messages(&app, &state_clone);
@@ -15402,7 +17122,7 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
     // -- scheduled messages ---------------------------------------------
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_schedule_message(move |minutes| {
+    app.on_schedule_message(move |minutes, edit_id| {
         let Some(conversation_id) = open_conversation_id(&state_clone) else {
             show_error(&weak, "select a chat first");
             return;
@@ -15415,18 +17135,52 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "type a message first, then schedule it");
             return;
         }
-        let minutes: u64 = minutes.trim().parse().unwrap_or(60).clamp(1, 525_600);
-        let reply_to = state_clone.reply_to.lock().ok().and_then(|guard| *guard);
-        match aether_messaging::schedule::schedule_message(
-            &state_clone.store,
-            conversation_id,
-            "text",
-            &text,
-            None,
-            reply_to,
-            now_millis().saturating_add(minutes.saturating_mul(60_000)),
-        ) {
-            Ok(_) => {
+        // Strict parse: a typo must say so, never silently
+        // schedule an hour from now (the old fallback), and a
+        // huge value must not clamp to a year without a word.
+        let Ok(minutes) = minutes.trim().parse::<u64>() else {
+            show_error(&weak, "enter minutes as a number, e.g. 60");
+            return;
+        };
+        if minutes == 0 || minutes > 525_600 {
+            show_error(&weak, "schedule between 1 minute and 1 year from now");
+            return;
+        }
+        let send_at = now_millis().saturating_add(minutes.saturating_mul(60_000));
+        let edit_id = edit_id.trim().to_string();
+        let result = if edit_id.is_empty() {
+            let reply_to = state_clone.reply_to.lock().ok().and_then(|guard| *guard);
+            aether_messaging::schedule::schedule_message(
+                &state_clone.store,
+                conversation_id,
+                "text",
+                &text,
+                None,
+                reply_to,
+                send_at,
+            )
+            .map(|_| ())
+        } else {
+            // Editing an existing row: new text + new time,
+            // same row (reply reference kept).
+            aether_messaging::schedule::edit_scheduled_text(&state_clone.store, &edit_id, &text)
+                .and_then(|found| {
+                    if found {
+                        aether_messaging::schedule::reschedule_scheduled(
+                            &state_clone.store,
+                            &edit_id,
+                            send_at,
+                        )
+                        .map(|_| ())
+                    } else {
+                        Err(aether_messaging::MessagingError::Invalid(
+                            "scheduled message no longer exists".to_string(),
+                        ))
+                    }
+                })
+        };
+        match result {
+            Ok(()) => {
                 clear_error(&weak);
                 if let Ok(mut guard) = state_clone.reply_to.lock() {
                     *guard = None;
@@ -15437,11 +17191,65 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
                 if let Some(app) = weak.upgrade() {
                     app.set_message_input(SharedString::from(""));
                     app.set_reply_context(SharedString::from(localise_ui("")));
+                    app.set_scheduled_edit_id(SharedString::from(""));
+                    app.set_show_schedule_panel(false);
+                    let label = scheduled_time_label(
+                        send_at,
+                        now_millis(),
+                        notification_profiles_app::local_utc_offset_minutes(),
+                        is_bn(&state_clone),
+                    );
+                    app.set_status_text(SharedString::from(if is_bn(&state_clone) {
+                        format!("নির্ধারিত: {label}")
+                    } else {
+                        format!("Scheduled: {label}")
+                    }));
                     let _ =
                         aether_messaging::drafts::clear_draft(&state_clone.store, conversation_id);
                     refresh_messages(&app, &state_clone);
                 }
             }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    // Load a scheduled row into the composer for editing; the
+    // row stays stored until Schedule saves over it, so
+    // abandoning the edit loses nothing.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_edit_scheduled(move |id| {
+        match state_clone.store.get_scheduled_message(id.as_str()) {
+            Ok(Some(record)) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_message_input(SharedString::from(record.body));
+                    app.set_scheduled_edit_id(SharedString::from(record.id));
+                    app.set_show_schedule_panel(true);
+                }
+            }
+            Ok(None) => show_error(&weak, "scheduled message no longer exists"),
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    // Send-now: re-arm a failed (or pending) row to due; the
+    // node loop's next flush sends it through the live path.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_send_scheduled_now(move |id| {
+        match aether_messaging::schedule::reschedule_scheduled(
+            &state_clone.store,
+            id.as_str(),
+            now_millis(),
+        ) {
+            Ok(true) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Ok(false) => show_error(&weak, "scheduled message no longer exists"),
             Err(e) => show_error(&weak, &e.to_string()),
         }
     });
@@ -15453,6 +17261,9 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
             Ok(_) => {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
+                    if app.get_scheduled_edit_id().as_str() == id.as_str() {
+                        app.set_scheduled_edit_id(SharedString::from(""));
+                    }
                     refresh_messages(&app, &state_clone);
                 }
             }
@@ -15563,6 +17374,83 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     app.set_folder_filter(SharedString::from(""));
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+    // -- folder table: multi-folder add, pin, reorder, rules --
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_add_chat_to_folder(move |chat_name, folder| {
+        let Some(id) = conversation_id_for_chat(&state_clone, chat_name.as_str()) else {
+            show_error(&weak, "unknown chat to move");
+            return;
+        };
+        // Multi-folder: adding never removes other folders.
+        match aether_messaging::folders::add_to_folder(
+            &state_clone.store,
+            &id.to_string(),
+            folder.as_str(),
+        ) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_pin_folder(move |name| {
+        let pinned = aether_messaging::folders::load_folder_table(&state_clone.store)
+            .ok()
+            .and_then(|table| table.get(name.as_str()).map(|folder| folder.pinned))
+            .unwrap_or(false);
+        match aether_messaging::folders::set_folder_pinned(
+            &state_clone.store,
+            name.as_str(),
+            !pinned,
+        ) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_reorder_folder(move |name, delta| {
+        match aether_messaging::folders::reorder_folder(&state_clone.store, name.as_str(), delta) {
+            Ok(_) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_folder_rule(move |name, code| {
+        match aether_messaging::folders::set_folder_rules(
+            &state_clone.store,
+            name.as_str(),
+            aether_messaging::folders::FolderRules::from_code(code.as_str()),
+        ) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
                 }
             }
@@ -16376,8 +18264,19 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     // unverified and the safety number must be checked — the
     // same posture as a first invite, never silently trusted.
     let mut link_username = String::new();
+    let mut room_invite = None;
     let invite_owned;
-    let invite = if aether_messaging::is_username_link(invite) {
+    let invite = if aether_messaging::EphemeralRoomInvite::is_room_invite(invite) {
+        // One-time room QR: expiry is enforced here, the
+        // contact is named by the room pseudonym, and the
+        // redemption proof below burns the issuer's token.
+        let room = aether_messaging::EphemeralRoomInvite::parse(invite, now_millis())
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        link_username = room.pseudonym.clone();
+        invite_owned = room.inner_invite.clone();
+        room_invite = Some(room);
+        &invite_owned
+    } else if aether_messaging::is_username_link(invite) {
         let link = aether_messaging::parse_username_link(invite)
             .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
         link_username = link.username.to_string();
@@ -16476,6 +18375,9 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     // The address is recorded above, so the handshake (and the
     // identity exchange that precedes it) can start now.
     establish_peer_session(state, &peer_id)?;
+    if let Some(room) = &room_invite {
+        ephemeral_room_app::send_redeem(state, &peer_id, conversation.id, room);
+    }
     info!("contact added: {display_name} ({peer_id})");
     Ok(())
 }
@@ -16698,7 +18600,6 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         show_error(weak, "select a chat first, then record a voice note");
         return;
     };
-    let _ = conversation_id;
     let device = match AudioDevice::new() {
         Ok(device) => device,
         Err(e) => {
@@ -16724,16 +18625,20 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
             "Recording voice note — tap Voice again to stop & send",
         )));
     }
+    // Rich action: the peer sees "recording voice…" (gated on
+    // the typing-indicators setting; refreshed by the capture
+    // thread, stopped on every finish path).
+    send_composer_action_to(state, conversation_id, TypingAction::RecordingVoice, true);
     let state_clone = state.clone();
     let weak_clone = weak.clone();
     std::thread::spawn(move || {
-        record_voice_note(&state_clone, &weak_clone, device, stop);
+        record_voice_note(&state_clone, &weak_clone, conversation_id, device, stop);
     });
 }
 
 /// Capture thread for one voice note: read 20 ms frames, resample
 /// to 48 kHz when needed, encode Opus, and on stop send the framed
-/// packets as a voice message in the (then-current) chat.
+/// packets as a voice message in the chat recording started in.
 //
 // The stop flag is moved into the spawned thread, so passing the
 // `Arc` by value is the point, not a needless copy.
@@ -16741,6 +18646,7 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
 fn record_voice_note(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
+    conversation_id: Uuid,
     mut device: AudioDevice,
     stop: Arc<AtomicBool>,
 ) {
@@ -16754,7 +18660,12 @@ fn record_voice_note(
     }) {
         Ok(opus) => opus,
         Err(e) => {
-            finish_recording_ui(state, weak, &format!("voice encoder failed: {e}"));
+            finish_recording_ui(
+                state,
+                weak,
+                conversation_id,
+                &format!("voice encoder failed: {e}"),
+            );
             return;
         }
     };
@@ -16763,9 +18674,17 @@ fn record_voice_note(
     // one 100 ms waveform bucket at the end (see
     // `write_voice_waveform_sidecar`).
     let mut frame_peaks: Vec<u8> = Vec::new();
+    let mut last_action_millis = now_millis();
     while !stop.load(Ordering::SeqCst)
         && now_millis().saturating_sub(started) < MAX_VOICE_SECONDS * 1000
     {
+        // Keep "recording voice…" alive past the peer's 6 s
+        // TTL on a long note (throttled inside the sender).
+        let now = now_millis();
+        if rich_typing_app::refresh_due(last_action_millis, now) {
+            send_composer_action_to(state, conversation_id, TypingAction::RecordingVoice, true);
+            last_action_millis = now;
+        }
         match device.capture_frame() {
             Ok(frame) => {
                 let frame48 = resample_pcm_i16(&frame, rate_in, 48_000, channels_in);
@@ -16805,7 +18724,12 @@ fn record_voice_note(
         .collect();
     let channels_out: u8 = if channels_in == 1 { 1 } else { 2 };
     if packets.is_empty() {
-        finish_recording_ui(state, weak, "voice note was empty — nothing sent");
+        finish_recording_ui(
+            state,
+            weak,
+            conversation_id,
+            "voice note was empty — nothing sent",
+        );
         return;
     }
     let bytes = encode_voice_frames(&packets, channels_out);
@@ -16818,19 +18742,17 @@ fn record_voice_note(
     } else {
         None
     };
-    match send_media_bytes(state, &name, &bytes, "voice", stored_path) {
+    // The note goes to the chat recording started in, even if
+    // the user switched chats mid-recording.
+    let send_result =
+        send_media_bytes_to(state, conversation_id, &name, &bytes, "voice", stored_path);
+    send_composer_action_to(state, conversation_id, TypingAction::RecordingVoice, false);
+    match send_result {
         Ok(()) => {
             // Waveform sidecar: the message row was just stored,
             // so find its media id and persist the peaks under it
             // for `voice_waveform_for` to render.
-            if let Some(conversation_id) = state
-                .current_conversation
-                .lock()
-                .ok()
-                .and_then(|guard| *guard)
-            {
-                write_voice_waveform_sidecar(state, conversation_id, &name, &waveform);
-            }
+            write_voice_waveform_sidecar(state, conversation_id, &name, &waveform);
             if let Ok(mut guard) = state.voice_recording.lock() {
                 *guard = None;
             }
@@ -16846,13 +18768,25 @@ fn record_voice_note(
                 }
             });
         }
-        Err(e) => finish_recording_ui(state, weak, &format!("could not send voice note: {e}")),
+        Err(e) => finish_recording_ui(
+            state,
+            weak,
+            conversation_id,
+            &format!("could not send voice note: {e}"),
+        ),
     }
 }
 
 /// Clear the recording state and report a recording failure (or an
-/// empty note) on the UI thread.
-fn finish_recording_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>, message: &str) {
+/// empty note) on the UI thread. Also stops the "recording
+/// voice…" action, so a failed note never leaves it up.
+fn finish_recording_ui(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    conversation_id: Uuid,
+    message: &str,
+) {
+    send_composer_action_to(state, conversation_id, TypingAction::RecordingVoice, false);
     if let Ok(mut guard) = state.voice_recording.lock() {
         *guard = None;
     }
@@ -16899,16 +18833,10 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         }
         return;
     }
-    if state
-        .current_conversation
-        .lock()
-        .ok()
-        .and_then(|guard| *guard)
-        .is_none()
-    {
+    let Some(conversation_id) = open_conversation_id(state) else {
         show_error(weak, "select a chat first, then record a video note");
         return;
-    }
+    };
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = state.video_note_recording.lock() {
         *guard = Some(VideoRecording {
@@ -16928,7 +18856,7 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     let state_clone = state.clone();
     let weak_clone = weak.clone();
     std::thread::spawn(move || {
-        record_video_note(&state_clone, &weak_clone, stop);
+        record_video_note(&state_clone, &weak_clone, conversation_id, stop);
     });
 }
 
@@ -16940,13 +18868,19 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
 // The stop flag is moved into the spawned thread, so passing the
 // `Arc` by value is the point, not a needless copy.
 #[allow(clippy::needless_pass_by_value)]
-fn record_video_note(state: &Arc<AppState>, weak: &Weak<AppWindow>, stop: Arc<AtomicBool>) {
+fn record_video_note(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    conversation_id: Uuid,
+    stop: Arc<AtomicBool>,
+) {
     let capture = match create_camera_back() {
         Ok(capture) => capture,
         Err(e) => {
             finish_video_note_recording_ui(
                 state,
                 weak,
+                conversation_id,
                 &format!("no camera available for video notes: {e}"),
             );
             return;
@@ -16958,13 +18892,35 @@ fn record_video_note(state: &Arc<AppState>, weak: &Weak<AppWindow>, stop: Arc<At
             finish_video_note_recording_ui(
                 state,
                 weak,
+                conversation_id,
                 &format!("video note recorder failed: {e}"),
             );
             return;
         }
     };
+    // Rich action, announced only once the camera really is
+    // recording: the peer sees "recording video…" (gated on
+    // the typing-indicators setting; refreshed below, stopped
+    // on every finish path).
+    send_composer_action_to(
+        state,
+        conversation_id,
+        TypingAction::RecordingVideoNote,
+        true,
+    );
     let started = now_millis();
+    let mut last_action_millis = started;
     loop {
+        let now = now_millis();
+        if rich_typing_app::refresh_due(last_action_millis, now) {
+            send_composer_action_to(
+                state,
+                conversation_id,
+                TypingAction::RecordingVideoNote,
+                true,
+            );
+            last_action_millis = now;
+        }
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -16993,13 +18949,23 @@ fn record_video_note(state: &Arc<AppState>, weak: &Weak<AppWindow>, stop: Arc<At
             } else {
                 None
             };
-            match send_media_bytes(
+            // The note goes to the chat recording started in,
+            // even if the user switched chats mid-recording.
+            let send_result = send_media_bytes_to(
                 state,
+                conversation_id,
                 &name,
                 &bytes,
                 aether_media::VIDEO_NOTE_KIND,
                 stored_path,
-            ) {
+            );
+            send_composer_action_to(
+                state,
+                conversation_id,
+                TypingAction::RecordingVideoNote,
+                false,
+            );
+            match send_result {
                 Ok(()) => {
                     if let Ok(mut guard) = state.video_note_recording.lock() {
                         *guard = None;
@@ -17019,6 +18985,7 @@ fn record_video_note(state: &Arc<AppState>, weak: &Weak<AppWindow>, stop: Arc<At
                 Err(e) => finish_video_note_recording_ui(
                     state,
                     weak,
+                    conversation_id,
                     &format!("could not send video note: {e}"),
                 ),
             }
@@ -17027,6 +18994,7 @@ fn record_video_note(state: &Arc<AppState>, weak: &Weak<AppWindow>, stop: Arc<At
             finish_video_note_recording_ui(
                 state,
                 weak,
+                conversation_id,
                 &format!("video note encoding failed: {e}"),
             );
         }
@@ -17034,8 +19002,21 @@ fn record_video_note(state: &Arc<AppState>, weak: &Weak<AppWindow>, stop: Arc<At
 }
 
 /// Clear the video-note recording state and report a recording
-/// failure (or an empty note) on the UI thread.
-fn finish_video_note_recording_ui(state: &AppState, weak: &Weak<AppWindow>, message: &str) {
+/// failure (or an empty note) on the UI thread. Also stops
+/// the "recording video…" action, so a failed note never
+/// leaves it up.
+fn finish_video_note_recording_ui(
+    state: &AppState,
+    weak: &Weak<AppWindow>,
+    conversation_id: Uuid,
+    message: &str,
+) {
+    send_composer_action_to(
+        state,
+        conversation_id,
+        TypingAction::RecordingVideoNote,
+        false,
+    );
     if let Ok(mut guard) = state.video_note_recording.lock() {
         *guard = None;
     }
@@ -17124,6 +19105,7 @@ fn play_voice_bytes(
     stop: Arc<AtomicBool>,
 ) {
     let result = (|| -> anyhow::Result<()> {
+        let mut reported_played = false;
         let device = AudioDevice::new()?;
         if !device.has_output() {
             anyhow::bail!("no audio output device for playback");
@@ -17142,6 +19124,12 @@ fn play_voice_bytes(
                 let pcm = opus.decode_frame(packet)?;
                 let per_channel = pcm.len() / usize::from(channels);
                 device.play_pcm(&pcm)?;
+                if !reported_played {
+                    reported_played = true;
+                    // First packet actually played: honest
+                    // played receipt (dedupe inside).
+                    read_receipts_app::send_media_seen(state, message_id, SeenStatus::Played);
+                }
                 std::thread::sleep(Duration::from_millis(
                     u64::try_from(per_channel).unwrap_or(20) * 1000 / 48_000,
                 ));
@@ -17156,6 +19144,10 @@ fn play_voice_bytes(
                     return Ok(());
                 }
                 device.play_pcm(chunk)?;
+                if !reported_played {
+                    reported_played = true;
+                    read_receipts_app::send_media_seen(state, message_id, SeenStatus::Played);
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(())
@@ -17387,6 +19379,7 @@ fn play_video_note_bytes(
         let mut player = VideoNotePlayerState::from_bytes(bytes)
             .map_err(|e| anyhow::anyhow!("could not play this video note: {e}"))?;
         player.play();
+        let mut reported_played = false;
         let frame_interval = Duration::from_millis(1000 / u64::from(player.fps().max(1)));
         loop {
             if stop.load(Ordering::SeqCst) {
@@ -17402,6 +19395,11 @@ fn play_video_note_bytes(
             let Some(rgba) = video_frame_to_rgba(&frame) else {
                 continue;
             };
+            if !reported_played {
+                reported_played = true;
+                // First frame decoded for display: played.
+                read_receipts_app::send_media_seen(state, message_id, SeenStatus::Played);
+            }
             let progress = player.progress();
             if let Ok(mut guard) = state.video_note_frame.lock() {
                 *guard = Some(VideoNoteFrameState {
@@ -17468,6 +19466,7 @@ pub fn open_message_file(state: &AppState, message_id: &str) -> anyhow::Result<S
     {
         crate::android::open_received_file(&state.data_dir, &path, &mime)
             .map_err(anyhow::Error::msg)?;
+        read_receipts_app::send_media_seen(state, message_id, SeenStatus::Viewed);
         return Ok(path.to_string_lossy().into_owned());
     }
     #[cfg(not(target_os = "android"))]
@@ -17476,6 +19475,7 @@ pub fn open_message_file(state: &AppState, message_id: &str) -> anyhow::Result<S
         // itself; the MIME type is only needed for Android intents.
         let _ = mime;
         open_file_with_system(&path)?;
+        read_receipts_app::send_media_seen(state, message_id, SeenStatus::Viewed);
         Ok(path.to_string_lossy().into_owned())
     }
 }
@@ -17583,6 +19583,24 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
                 info!("group call: calling the first member (group calls are 1:1 for now)");
             }
         }
+        // Pre-call readiness pill: local-facts check shown
+        // while ringing/connecting (blocked verdicts also
+        // fail fast inside `start_call_with_kind`).
+        if let Some(app) = weak.upgrade() {
+            let peer_id = state_clone
+                .chat_peer
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&peer).cloned())
+                .unwrap_or_else(|| peer.clone());
+            let known = state_clone.peer_addr(&peer_id).is_some();
+            let report = call_readiness(&state_clone, &peer_id, MediaKind::Video, known);
+            app.set_call_readiness_code(SharedString::from(report.verdict.code()));
+            app.set_call_readiness_text(SharedString::from(call_readiness_text(
+                &state_clone,
+                &report,
+            )));
+        }
         set_busy(&weak, "Setting up call…");
         // `start_call` opens the camera and builds the WebRTC peer
         // connection (`Runtime::block_on` over setup + offer): it
@@ -17612,6 +19630,24 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_start_audio_call(move |peer| {
         let peer = peer.to_string();
+        // Pre-call readiness pill: local-facts check shown
+        // while ringing/connecting (blocked verdicts also
+        // fail fast inside `start_call_with_kind`).
+        if let Some(app) = weak.upgrade() {
+            let peer_id = state_clone
+                .chat_peer
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&peer).cloned())
+                .unwrap_or_else(|| peer.clone());
+            let known = state_clone.peer_addr(&peer_id).is_some();
+            let report = call_readiness(&state_clone, &peer_id, MediaKind::Audio, known);
+            app.set_call_readiness_code(SharedString::from(report.verdict.code()));
+            app.set_call_readiness_text(SharedString::from(call_readiness_text(
+                &state_clone,
+                &report,
+            )));
+        }
         set_busy(&weak, "Setting up call…");
         // As `on_start_call` above: WebRTC setup blocks for
         // seconds, so it runs on a worker thread.
@@ -17637,6 +19673,31 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_start_group_call(move |video| {
+        // Group readiness pill: exact reachable counts from
+        // local facts, shown while legs ring/connect (a
+        // blocked verdict also fails fast inside
+        // `start_group_call`, before any invite is sent).
+        if let Some(app) = weak.upgrade() {
+            let members = state_clone
+                .current_conversation
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+                .and_then(|id| state_clone.session.group_members(id).ok())
+                .map(|members| {
+                    members
+                        .into_iter()
+                        .filter(|m| m != &state_clone.local_peer_id)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let report = group_call_readiness(&state_clone, &members, video);
+            app.set_call_readiness_code(SharedString::from(report.verdict.code()));
+            app.set_call_readiness_text(SharedString::from(group_call_readiness_text(
+                &state_clone,
+                &report,
+            )));
+        }
         let weak_for_done = weak.clone();
         let state_for_done = state_clone.clone();
         let state_for_work = state_clone.clone();
@@ -17713,6 +19774,50 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
 
     let weak = app.as_weak();
     let state_clone = state.clone();
+    app.on_accept_waiting_call(move || {
+        set_busy(&weak, "Answering call…");
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || accept_waiting_call(&state_for_work),
+            move |app, accepted| {
+                clear_busy(&weak_for_done);
+                match accepted {
+                    Ok(true) => clear_error(&weak_for_done),
+                    Ok(false) => {
+                        show_error(&weak_for_done, "no waiting call to accept");
+                    }
+                    Err(message) => show_error(&weak_for_done, &message),
+                }
+                sync_call_ui(app, &state_for_done);
+            },
+        );
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_decline_waiting_call(move || {
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || decline_waiting_call(&state_for_work),
+            move |app, declined| {
+                if declined {
+                    clear_error(&weak_for_done);
+                } else {
+                    show_error(&weak_for_done, "no waiting call to decline");
+                }
+                sync_call_ui(app, &state_for_done);
+            },
+        );
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_end_call(move || {
         group_call_app::end_group_call(&state_clone);
         // History: ending a still-ringing incoming call from
@@ -17766,6 +19871,7 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             *call = None;
         }
         end_call_cleanup(&state_clone);
+        promote_waiting_call(&state_clone);
         if let Some(app) = weak.upgrade() {
             sync_call_ui(&app, &state_clone);
         }
@@ -17814,6 +19920,32 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             if let Some(pipeline) = pipeline.as_ref() {
                 pipeline.set_peer_volume(&peer_id, gain);
             }
+        }
+    });
+
+    // Spatial audio rooms toggle (call volume panel):
+    // persist immediately and apply to the live pipeline
+    // so the room re-seats mid-call, click-free.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_spatial_audio_changed(move |enabled| {
+        if let Ok(mut extra) = state_clone.extra_settings.lock() {
+            extra.spatial_audio = enabled;
+            let snapshot = extra.clone();
+            drop(extra);
+            if let Err(e) =
+                save_extra_settings(&state_clone.store, &state_clone.data_dir, &snapshot)
+            {
+                warn!("could not persist spatial audio toggle: {e}");
+            }
+        }
+        if let Ok(pipeline) = state_clone.media_pipeline.lock() {
+            if let Some(pipeline) = pipeline.as_ref() {
+                pipeline.set_spatial_audio(enabled);
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_spatial_audio(enabled);
         }
     });
 
@@ -18005,6 +20137,306 @@ fn call_peer_addr(state: &Arc<AppState>, peer_id: &str) -> Option<iroh::Endpoint
     }
 }
 
+/// Gather the pre-call readiness report from local facts
+/// only (no network probe, no DHT lookup): route/session/
+/// presence/permissions/relay-policy/link/encoder. The
+/// dial path re-assesses after its DHT lookup with
+/// `has_known_addr` resolved; the UI pill uses this
+/// pre-lookup form, so "no address yet + DHT on" honestly
+/// reads as a lookup warning, not a failure.
+fn call_readiness(
+    state: &AppState,
+    peer_id: &str,
+    kind: MediaKind,
+    has_known_addr: bool,
+) -> call_readiness_app::ReadinessReport {
+    let settings = state.store.settings().ok();
+    let already_in_call = state.call.lock().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|call| {
+            matches!(
+                call.state,
+                CallState::Ringing | CallState::Connecting | CallState::Connected
+            )
+        })
+    });
+    #[cfg(target_os = "android")]
+    let permissions_granted = Some(call_permissions_granted_for_kind(kind));
+    #[cfg(not(target_os = "android"))]
+    let permissions_granted = None;
+    call_readiness_app::assess(&call_readiness_app::ReadinessInput {
+        video: kind == MediaKind::Video,
+        already_in_call,
+        blocked: is_blocked(state, peer_id),
+        has_session: state.session.has_session(peer_id),
+        has_known_addr,
+        dht_enabled: state.dht_enabled(),
+        presence: contact_presence::readiness_presence(state, peer_id),
+        permissions_granted,
+        always_relay: settings
+            .as_ref()
+            .is_some_and(|settings| settings.turn_relay_only),
+        turn_configured: settings
+            .as_ref()
+            .is_some_and(|settings| !settings.turn_url.trim().is_empty()),
+        use_stun: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.use_stun),
+        constrained_link: state
+            .node_schedule
+            .lock()
+            .is_ok_and(|schedule| schedule.defer_bulk_transfers),
+        video_send_available: (kind == MediaKind::Video)
+            .then(|| platform_video_caps().encoder_supported),
+    })
+}
+
+/// One-line readiness pill for the call screen: verdict +
+/// the single most important warning/blocker, EN/BN. A
+/// clean Ready still shows briefly while ringing so the
+/// user sees the check ran; `sync_call_ui` clears it once
+/// media connects (the coach pill owns quality from then).
+fn call_readiness_text(state: &AppState, report: &call_readiness_app::ReadinessReport) -> String {
+    use call_readiness_app::{Check, Verdict};
+    let detail = |check: Check| -> &'static str {
+        match check {
+            Check::NotInCall => tr(state, "another call is live", "অন্য কল চলছে"),
+            Check::NotBlocked => tr(state, "this contact is blocked", "এই কন্টাক্ট ব্লক করা"),
+            Check::Session => tr(
+                state,
+                "no secure session yet — message them first",
+                "নিরাপদ সেশন নেই — আগে মেসেজ করুন",
+            ),
+            Check::Route => tr(state, "looking up their address…", "তাদের ঠিকানা খোঁজা হচ্ছে…"),
+            Check::Presence => tr(state, "they may not be online", "তারা অনলাইনে নাও থাকতে পারেন"),
+            Check::Permissions => tr(
+                state,
+                "mic/camera permission is off",
+                "মাইক/ক্যামেরার অনুমতি বন্ধ",
+            ),
+            Check::RelayPolicy => tr(
+                state,
+                "always-relay is on but no TURN relay is set",
+                "অলওয়েজ-রিলে চালু কিন্তু TURN রিলে সেট নেই",
+            ),
+            Check::NatDiscovery => tr(
+                state,
+                "no STUN/TURN — may only connect on the same network",
+                "STUN/TURN নেই — একই নেটওয়ার্কেই শুধু যুক্ত হতে পারে",
+            ),
+            Check::LinkBudget => tr(
+                state,
+                "metered/battery-saver link — audio is safer",
+                "মিটার্ড/ব্যাটারি-সেভার লিংক — অডিও নিরাপদ",
+            ),
+            Check::VideoEncoder => tr(
+                state,
+                "this device cannot send video — audio only",
+                "এই ডিভাইস ভিডিও পাঠাতে পারে না — শুধু অডিও",
+            ),
+        }
+    };
+    match report.verdict {
+        Verdict::Ready => tr(state, "Ready to call", "কলের জন্য প্রস্তুত").to_string(),
+        Verdict::ReadyWithWarnings => {
+            let warn = report.top_warning.map_or("", detail);
+            format!(
+                "{} · {warn}",
+                tr(state, "Calling with a warning", "সতর্কতাসহ কল হচ্ছে")
+            )
+        }
+        Verdict::Blocked => {
+            let block = report.blocker.map_or("", detail);
+            format!(
+                "{} · {block}",
+                tr(state, "Call cannot start", "কল শুরু করা যাচ্ছে না")
+            )
+        }
+    }
+}
+
+/// Gather the group-call readiness report from local facts
+/// only (no probe, no per-member DHT lookup): the same
+/// permission / relay-policy / link / encoder facts as the
+/// 1:1 gate, plus per-member blocked/session/address/
+/// presence. `members` excludes the local peer. A live
+/// group call counts as already-in-call exactly like a
+/// live 1:1 call — neither may overwrite the other.
+pub(crate) fn group_call_readiness(
+    state: &AppState,
+    members: &[String],
+    video: bool,
+) -> call_readiness_app::GroupReadinessReport {
+    let kind = if video {
+        MediaKind::Video
+    } else {
+        MediaKind::Audio
+    };
+    let settings = state.store.settings().ok();
+    let live_1_to_1 = state.call.lock().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|call| {
+            matches!(
+                call.state,
+                CallState::Ringing | CallState::Connecting | CallState::Connected
+            )
+        })
+    });
+    #[cfg(target_os = "android")]
+    let permissions_granted = Some(call_permissions_granted_for_kind(kind));
+    #[cfg(not(target_os = "android"))]
+    let permissions_granted = None;
+    let member_inputs: Vec<call_readiness_app::GroupMemberInput> = members
+        .iter()
+        .map(|peer_id| call_readiness_app::GroupMemberInput {
+            blocked: is_blocked(state, peer_id),
+            has_session: state.session.has_session(peer_id),
+            has_known_addr: state.peer_addr(peer_id).is_some(),
+            presence: contact_presence::readiness_presence(state, peer_id),
+        })
+        .collect();
+    call_readiness_app::assess_group(&call_readiness_app::GroupReadinessInput {
+        video,
+        already_in_call: live_1_to_1 || group_call_app::group_call_live(state),
+        permissions_granted,
+        always_relay: settings
+            .as_ref()
+            .is_some_and(|settings| settings.turn_relay_only),
+        turn_configured: settings
+            .as_ref()
+            .is_some_and(|settings| !settings.turn_url.trim().is_empty()),
+        use_stun: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.use_stun),
+        constrained_link: state
+            .node_schedule
+            .lock()
+            .is_ok_and(|schedule| schedule.defer_bulk_transfers),
+        video_send_available: video.then(|| platform_video_caps().encoder_supported),
+        members: &member_inputs,
+    })
+}
+
+/// One-line group readiness pill: verdict + exact
+/// reachable counts + the top warning, EN/BN. Counts are
+/// local facts ("2 of 3 can be rung"), never a predicted
+/// answer rate.
+fn group_call_readiness_text(
+    state: &AppState,
+    report: &call_readiness_app::GroupReadinessReport,
+) -> String {
+    use call_readiness_app::{GroupBlocker, GroupWarning, Verdict};
+    let counts = format!(
+        "{} {}/{}",
+        tr(state, "can ring", "রিং করা যাবে"),
+        report.reachable,
+        report.total
+    );
+    match report.verdict {
+        Verdict::Ready => format!(
+            "{} · {counts}",
+            tr(state, "Ready for group call", "গ্রুপ কলের জন্য প্রস্তুত")
+        ),
+        Verdict::ReadyWithWarnings => {
+            let warn = match report.top_warning {
+                Some(GroupWarning::PartialReachability) => tr(
+                    state,
+                    "some members cannot be reached yet",
+                    "কিছু সদস্যের কাছে এখনো পৌঁছানো যাবে না",
+                ),
+                Some(GroupWarning::PresenceUnknown) => {
+                    tr(state, "nobody is known online", "কেউ অনলাইনে আছে জানা নেই")
+                }
+                Some(GroupWarning::NatDiscovery) => tr(
+                    state,
+                    "no STUN/TURN — may only connect on the same network",
+                    "STUN/TURN নেই — একই নেটওয়ার্কেই শুধু যুক্ত হতে পারে",
+                ),
+                Some(GroupWarning::LinkBudget) => tr(
+                    state,
+                    "metered/battery-saver link — audio is safer",
+                    "মিটার্ড/ব্যাটারি-সেভার লিংক — অডিও নিরাপদ",
+                ),
+                Some(GroupWarning::VideoEncoder) => tr(
+                    state,
+                    "this device cannot send video — audio only",
+                    "এই ডিভাইস ভিডিও পাঠাতে পারে না — শুধু অডিও",
+                ),
+                Some(GroupWarning::MeshFanout) => tr(
+                    state,
+                    "full video mesh — your uplink carries every leg",
+                    "পূর্ণ ভিডিও মেশ — সব লেগ আপনার আপলিংক দিয়ে যাবে",
+                ),
+                None => "",
+            };
+            format!(
+                "{} · {counts} · {warn}",
+                tr(state, "Group call with a warning", "সতর্কতাসহ গ্রুপ কল")
+            )
+        }
+        Verdict::Blocked => {
+            let block = match report.blocker {
+                Some(GroupBlocker::AlreadyInCall) => {
+                    tr(state, "another call is live", "অন্য কল চলছে")
+                }
+                Some(GroupBlocker::Permissions) => tr(
+                    state,
+                    "mic/camera permission is off",
+                    "মাইক/ক্যামেরার অনুমতি বন্ধ",
+                ),
+                Some(GroupBlocker::RelayPolicy) => tr(
+                    state,
+                    "always-relay is on but no TURN relay is set",
+                    "অলওয়েজ-রিলে চালু কিন্তু TURN রিলে সেট নেই",
+                ),
+                Some(GroupBlocker::NoMembers) => tr(state, "no other members", "অন্য সদস্য নেই"),
+                Some(GroupBlocker::NoReachableMember) => tr(
+                    state,
+                    "no member can be reached yet",
+                    "কোনো সদস্যের কাছেই এখনো পৌঁছানো যাবে না",
+                ),
+                None => "",
+            };
+            format!(
+                "{} · {block}",
+                tr(state, "Group call cannot start", "গ্রুপ কল শুরু করা যাচ্ছে না")
+            )
+        }
+    }
+}
+
+/// Fail-fast error for a blocked group readiness verdict,
+/// with the next step. `None` when the call may start
+/// (warnings ride the pill instead of blocking).
+pub(crate) fn group_call_readiness_error(
+    report: &call_readiness_app::GroupReadinessReport,
+    video: bool,
+) -> Option<String> {
+    use call_readiness_app::GroupBlocker;
+    report.blocker.map(|blocker| match blocker {
+        GroupBlocker::AlreadyInCall => {
+            "Finish the current call first.".to_string()
+        }
+        GroupBlocker::Permissions if video => {
+            "Group call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
+                .to_string()
+        }
+        GroupBlocker::Permissions => {
+            "Group call couldn't start — microphone permission is off. Turn it on in Android Settings, then try again."
+                .to_string()
+        }
+        GroupBlocker::RelayPolicy => {
+            "Group call couldn't start — always relay calls is on but no TURN relay is configured. Add a TURN relay in Settings or turn always relay off."
+                .to_string()
+        }
+        GroupBlocker::NoMembers => "This group has no other members to call.".to_string(),
+        GroupBlocker::NoReachableMember => format!(
+            "Group call couldn't start — none of the {} member(s) can be reached yet (blocked, no secure session, or no known address). Message them first and wait for a reply, then try again.",
+            report.total
+        ),
+    })
+}
+
 /// Start a call with a peer of the given kind. Returns an error
 /// with a human reason and next step when the call could not start
 /// (no address for the peer, no call permissions on Android, or
@@ -18019,7 +20451,6 @@ fn start_call_with_kind(
     // connect time must never time this one (the clock itself
     // only starts again at ICE Connected — see
     // `poll_call_and_mdns`).
-    clear_call_connected_at(state);
     let peer_id = state
         .chat_peer
         .lock()
@@ -18029,8 +20460,28 @@ fn start_call_with_kind(
     if peer_id != peer_name {
         info!("calling {peer_name} (first member) at {peer_id}");
     }
+    // Pre-call readiness gate: a live call must never be
+    // overwritten by a second dial (call waiting covers
+    // incoming; outgoing while busy is refused here, before
+    // the duration clock or history is touched).
+    let live_call = state.call.lock().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|call| {
+            matches!(
+                call.state,
+                CallState::Ringing | CallState::Connecting | CallState::Connected
+            )
+        })
+    });
+    if live_call {
+        return Err("A call is already in progress — end it before starting another.".to_string());
+    }
+    // A new call resets the duration clock: the previous call's
+    // connect time must never time this one (the clock itself
+    // only starts again at ICE Connected — see
+    // `poll_call_and_mdns`).
+    clear_call_connected_at(state);
     let peer_addr = call_peer_addr(state, &peer_id);
-    let mut call = CallSession::outgoing(peer_id, kind);
+    let mut call = CallSession::outgoing(peer_id.clone(), kind);
     // Call history: track from dial; every fail path below
     // finishes it, a connected call finishes at hangup.
     calls_app::begin(
@@ -18042,11 +20493,20 @@ fn start_call_with_kind(
         aether_messaging::call_history::HistoryDirection::Outgoing,
         calls_app::history_media(kind),
     );
-    // Fail fast when there is no address to send the offer to:
-    // otherwise the UI would sit on "Ringing" until the timeout
-    // even though nothing was ever sent.
-    if peer_addr.is_none() {
-        warn!("call refused: no address known for {peer_name}");
+    // Pre-flight over local facts (post-lookup route): a
+    // blocked verdict fails fast with the specific reason
+    // before the camera opens or WebRTC setup burns seconds
+    // on a call that can never carry media — no address, no
+    // permission, blocked contact, no ratchet session for
+    // sealed signalling, or always-relay with no TURN.
+    let readiness = call_readiness(state, &peer_id, kind, peer_addr.is_some());
+    info!(
+        "call readiness for {peer_name}: {:?} route={:?} blocker={:?} warning={:?}",
+        readiness.verdict, readiness.route, readiness.blocker, readiness.top_warning
+    );
+    if let Some(blocker) = readiness.blocker {
+        use call_readiness_app::Check;
+        warn!("call refused by readiness check: {blocker:?} for {peer_name}");
         calls_app::finish(
             state,
             call.id,
@@ -18056,42 +20516,38 @@ fn start_call_with_kind(
         if let Ok(mut guard) = state.call.lock() {
             *guard = Some(call);
         }
-        return Err(if state.dht_enabled() {
-            "Could not find this peer — they may be offline, or their DHT record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
-                .to_string()
-        } else {
-            "No address for this peer yet — ask them to come online or re-add them with a fresh invite."
-                .to_string()
-        });
-    }
-    // Calls need the microphone on Android, and the camera too
-    // for video; refuse early with a clear error instead of
-    // starting a call that can never carry media.
-    #[cfg(target_os = "android")]
-    if !call_permissions_granted_for_kind(kind) {
-        warn!(
-            "call refused: required permissions are not granted for a {} call",
-            if kind == MediaKind::Audio {
-                "audio"
-            } else {
-                "video"
+        return Err(match blocker {
+            Check::Route if state.dht_enabled() => {
+                "Could not find this peer — they may be offline, or their DHT record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
+                    .to_string()
             }
-        );
-        calls_app::finish(
-            state,
-            call.id,
-            aether_messaging::call_history::CallEndReason::SetupFailed,
-        );
-        call.fail();
-        if let Ok(mut guard) = state.call.lock() {
-            *guard = Some(call);
-        }
-        return Err(if kind == MediaKind::Audio {
-            "Call couldn't start — microphone permission is off. Turn it on in Android Settings, then try again."
-                .to_string()
-        } else {
-            "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
-                .to_string()
+            Check::Route => {
+                "No address for this peer yet — ask them to come online or re-add them with a fresh invite."
+                    .to_string()
+            }
+            Check::Permissions if kind == MediaKind::Audio => {
+                "Call couldn't start — microphone permission is off. Turn it on in Android Settings, then try again."
+                    .to_string()
+            }
+            Check::Permissions => {
+                "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
+                    .to_string()
+            }
+            Check::NotBlocked => {
+                "Call couldn't start — this contact is blocked. Unblock them first if you want to call."
+                    .to_string()
+            }
+            Check::Session => {
+                "Call couldn't start — no secure session with this peer yet. Send them a message and wait for a reply, then try again."
+                    .to_string()
+            }
+            Check::RelayPolicy => {
+                "Call couldn't start — always relay calls is on but no TURN relay is configured. Add a TURN relay in Settings or turn always relay off."
+                    .to_string()
+            }
+            // NotInCall is refused above, before history;
+            // warning-only checks never block.
+            _ => "Call couldn't start — try again.".to_string(),
         });
     }
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
@@ -18191,6 +20647,135 @@ fn send_call_offer(
     Ok(())
 }
 
+/// Seal one call-signalling message into its hybrid-signed
+/// authenticated envelope JSON (the plaintext that then goes
+/// inside the ratchet-sealed frame). `None` — and nothing is
+/// sent — when there is no completed session with the peer,
+/// no current call state for a non-offer message, or sealing
+/// fails: signalling never falls back to a bare
+/// `CallSignaling` frame (security audit C1).
+fn seal_signaling_envelope(
+    state: &AppState,
+    peer_id: &str,
+    signal: &CallSignaling,
+) -> Option<Vec<u8>> {
+    let secret = state.session.session_handshake_hash(peer_id).ok()?;
+    let identity = state.identity.identity().ok()?;
+    let signer = call_signaling_app::HybridSignalingSigner::new(identity);
+    let envelope = {
+        let mut book = state.call_signaling.lock().ok()?;
+        match book.seal(
+            &secret,
+            &state.local_peer_id,
+            peer_id,
+            signal.clone(),
+            now_millis(),
+            &signer,
+        ) {
+            Ok(envelope) => envelope,
+            Err(e) => {
+                warn!("could not seal call signalling for {peer_id}: {e}");
+                return None;
+            }
+        }
+    };
+    serde_json::to_vec(&envelope).ok()
+}
+
+/// Open one decrypted call-signalling plaintext: parse the
+/// authenticated envelope and verify MAC + detached hybrid
+/// signature (required) + replay / offer binding against the
+/// peer signing key the session was established with.
+/// `None` drops the frame — a bare `CallSignaling` JSON, an
+/// unsigned envelope, or a signature from any other key is
+/// never acted on.
+fn open_signaling_envelope(state: &AppState, peer_id: &str, plain: &[u8]) -> Option<CallSignaling> {
+    let envelope: aether_media::AuthenticatedSignaling = serde_json::from_slice(plain).ok()?;
+    let secret = state.session.session_handshake_hash(peer_id).ok()?;
+    let public = state.session.peer_signing_public(peer_id).ok()?;
+    let verifier = call_signaling_app::HybridSignalingVerifier::new(public);
+    let mut book = state.call_signaling.lock().ok()?;
+    match book.open(
+        &secret,
+        &state.local_peer_id,
+        peer_id,
+        &envelope,
+        now_millis(),
+        &verifier,
+    ) {
+        Ok(signal) => Some(signal),
+        Err(e) => {
+            warn!("rejected call signalling from {peer_id}: {e}");
+            None
+        }
+    }
+}
+
+/// Seal one group-leg signalling message into its
+/// hybrid-signed authenticated envelope (envelope call id =
+/// group call id). `None` — and nothing is sent — when
+/// there is no completed session with the peer, no leg
+/// state for a non-offer message, or sealing fails: a leg
+/// never falls back to a bare `CallSignaling` frame.
+pub(crate) fn seal_group_leg_envelope(
+    state: &AppState,
+    peer_id: &str,
+    call_id: Uuid,
+    signal: &CallSignaling,
+) -> Option<aether_media::AuthenticatedSignaling> {
+    let secret = state.session.session_handshake_hash(peer_id).ok()?;
+    let identity = state.identity.identity().ok()?;
+    let signer = call_signaling_app::HybridSignalingSigner::new(identity);
+    let mut book = state.group_leg_signaling.lock().ok()?;
+    match book.seal(
+        &secret,
+        &state.local_peer_id,
+        peer_id,
+        call_id,
+        signal.clone(),
+        now_millis(),
+        &signer,
+    ) {
+        Ok(envelope) => Some(envelope),
+        Err(e) => {
+            warn!("could not seal group leg signalling for {peer_id}: {e}");
+            None
+        }
+    }
+}
+
+/// Verify one incoming group-leg envelope: MAC + detached
+/// hybrid signature (required) + replay / offer binding,
+/// against the peer signing key the session was
+/// established with, for exactly this group call. `None`
+/// drops the frame.
+pub(crate) fn open_group_leg_envelope(
+    state: &AppState,
+    peer_id: &str,
+    call_id: Uuid,
+    envelope: &aether_media::AuthenticatedSignaling,
+) -> Option<CallSignaling> {
+    let secret = state.session.session_handshake_hash(peer_id).ok()?;
+    let public = state.session.peer_signing_public(peer_id).ok()?;
+    let verifier = call_signaling_app::HybridSignalingVerifier::new(public);
+    let mut book = state.group_leg_signaling.lock().ok()?;
+    match book.open(
+        &secret,
+        &state.local_peer_id,
+        peer_id,
+        call_id,
+        envelope,
+        now_millis(),
+        &verifier,
+    ) {
+        Ok(signal) => Some(signal),
+        Err(e) => {
+            warn!("rejected group leg signalling from {peer_id}: {e}");
+            None
+        }
+    }
+}
+
 /// Send one signalling message to a peer over P2P as JSON.
 fn send_signaling(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSignaling) {
     let _ = send_signaling_outcome(state, addr, signal);
@@ -18206,9 +20791,10 @@ fn send_signaling_outcome(
     addr: &iroh::EndpointAddr,
     signal: &CallSignaling,
 ) -> SendOutcome {
-    // Sealed sender: SDP/ICE (IP addresses) never plaintext.
-    match serde_json::to_vec(signal)
-        .ok()
+    // Sealed sender: SDP/ICE (IP addresses) never plaintext,
+    // and the plaintext itself is a hybrid-signed
+    // authenticated envelope, never bare signalling JSON.
+    match seal_signaling_envelope(state, &addr.id.to_string(), signal)
         .and_then(|plain| seal_frame(state, &addr.id.to_string(), &plain))
     {
         Some(bytes) => state
@@ -18235,8 +20821,7 @@ async fn send_signaling_async_outcome(
     addr: &iroh::EndpointAddr,
     signal: &CallSignaling,
 ) -> SendOutcome {
-    match serde_json::to_vec(signal)
-        .ok()
+    match seal_signaling_envelope(state, &addr.id.to_string(), signal)
         .and_then(|plain| seal_frame(state, &addr.id.to_string(), &plain))
     {
         Some(bytes) => state.send_envelope_async_outcome(addr, &bytes).await,
@@ -18258,7 +20843,15 @@ fn spawn_ice_forwarder(
     let runtime = state.runtime.handle().clone();
     runtime.spawn(async move {
         while let Some(signal) = receiver.recv().await {
-            let Ok(bytes) = serde_json::to_vec(&signal) else {
+            // ICE candidates carry IP addresses: same
+            // hybrid-signed envelope inside the ratchet-sealed
+            // frame as every other signalling message. (This
+            // forwarder previously sent bare JSON, which the
+            // receiver rightly rejects as plaintext.)
+            let Some(bytes) = seal_signaling_envelope(&state, &addr.id.to_string(), &signal)
+                .and_then(|plain| seal_frame(&state, &addr.id.to_string(), &plain))
+            else {
+                warn!("could not seal ICE candidate (no session?)");
                 continue;
             };
             state.send_envelope_async(&addr, &bytes).await;
@@ -18495,6 +21088,42 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         apply_incognito_keyboard(incognito);
     });
 
+    // Keep chats archived (Signal, Settings -> Messages &
+    // privacy): persist at once; the next incoming message
+    // already honours it via `unarchive_on_message`.
+    let state_clone = state.clone();
+    app.on_keep_chats_archived_changed(move |keep| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.keep_chats_archived = keep;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save keep-chats-archived: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+    });
+
+    // Cover traffic (innovation, Settings -> Messages &
+    // privacy): persist at once; the node tick honours the
+    // new level from the next housekeeping pass.
+    let state_clone = state.clone();
+    app.on_cover_traffic_changed(move |level| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.cover_traffic = u8::try_from(level).unwrap_or(0).min(2);
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save cover traffic: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+    });
+
     // Always relay calls (Signal privacy, Settings →
     // Messages & privacy + Network): persist at once into the
     // encrypted settings so the next call — incoming or
@@ -18513,6 +21142,11 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         Err(e) => warn!("failed to load settings for always-relay-calls: {e}"),
     });
 
+    // Notification profiles + per-chat mute durations
+    // (Signal style): callbacks persist immediately into the
+    // encrypted store; see notification_profiles_app.
+    notification_profiles_app::wire(&app, &state);
+
     // Read receipts (Settings → Messages & privacy, Signal
     // style): persist at once, never via Save, and repaint
     // the open conversation so reciprocity applies live —
@@ -18526,6 +21160,31 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         if let Some(app) = weak.upgrade() {
             app.set_read_receipts(read_receipts_app::enabled(&state_clone));
             refresh_messages(&app, &state_clone);
+        }
+    });
+
+    // Typing indicators (Settings → Messages & privacy,
+    // Signal style): persist at once, never via Save —
+    // flipping off and leaving Settings must not keep
+    // sending typing frames. Turning off sends one final
+    // stopped frame if the peer may be seeing us type, and
+    // clears recorded peer typing so reciprocity applies
+    // live on the header and every chat-list row.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_typing_indicators_changed(move |on| {
+        typing_indicators_app::set_enabled(&state_clone, on);
+        let stored = typing_indicators_app::enabled(&state_clone);
+        if !stored {
+            send_typing_stop(&state_clone);
+            if let Ok(mut guard) = state_clone.peer_typing.lock() {
+                guard.clear();
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_typing_indicators(stored);
+            sync_typing_ui(&app, &state_clone);
+            refresh_chats(&app, &state_clone);
         }
     });
 
@@ -18583,6 +21242,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     // in-app (see media_viewer_app).
     media_viewer_app::wire(app, state);
     view_once_app::wire(app, state);
+    ephemeral_room_app::wire(app, state);
 
     // Shared-media gallery: Signal "All media" per chat
     // (see media_gallery_app).
@@ -20062,6 +22722,18 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.incognito_keyboard),
+        keep_chats_archived: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.keep_chats_archived),
+        cover_traffic: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.cover_traffic),
+        spatial_audio: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.spatial_audio),
     };
     save_extra_settings(&state.store, &state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -20252,10 +22924,13 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // FLAG_SECURE must already be on when the window shows.
     apply_screenshot_block(extra.screenshot_block);
     app.set_incognito_keyboard(extra.incognito_keyboard);
+    app.set_spatial_audio(extra.spatial_audio);
     // Install the anchor view before the first keyboard
     // session so its EditorInfo already carries the
     // no-personalized-learning flag.
     apply_incognito_keyboard(extra.incognito_keyboard);
+    app.set_keep_chats_archived(extra.keep_chats_archived);
+    app.set_cover_traffic(i32::from(extra.cover_traffic.min(2)));
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
     app.set_custody_carry(extra.custody_carry);
     app.set_use_peer_help(extra.use_peer_help);
@@ -20728,6 +23403,9 @@ mod tests {
             app_lock_biometric: false,
             screenshot_block: true,
             incognito_keyboard: true,
+            keep_chats_archived: true,
+            spatial_audio: true,
+            cover_traffic: 2,
         };
         let store = test_store(dir.path(), "extra.redb");
         save_extra_settings(&store, dir.path(), &settings).unwrap();
@@ -20752,6 +23430,11 @@ mod tests {
         assert!(!parsed.screenshot_block);
         // No `incognito_keyboard` key either: off, like Signal.
         assert!(!parsed.incognito_keyboard);
+        // No `keep_chats_archived` key either: off, like Signal
+        // (a new message un-archives the chat).
+        assert!(!parsed.keep_chats_archived);
+        // No `cover_traffic` key either: off by default.
+        assert_eq!(parsed.cover_traffic, 0);
         // Settings saved before the DHT toggle existed have no
         // `use_dht` field either. A bare serde parse defaults
         // them to DHT on (the new default); the real load path
@@ -20762,6 +23445,17 @@ mod tests {
         // No `language` key either: English default, BN opt-in.
         assert_eq!(parsed.language, "en");
         assert_eq!(settings.language, "bn");
+    }
+
+    #[test]
+    fn keep_chats_archived_gates_unarchive_on_message() {
+        // Signal default: archived + message -> back to list.
+        assert!(should_unarchive_on_message(true, false));
+        // Keep chats archived on: stays archived.
+        assert!(!should_unarchive_on_message(true, true));
+        // Not archived: nothing to do either way.
+        assert!(!should_unarchive_on_message(false, false));
+        assert!(!should_unarchive_on_message(false, true));
     }
 
     #[test]
@@ -21727,6 +24421,51 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_label_relative_then_local_calendar() {
+        // 2026-12-20 00:00 UTC = day 20807 since epoch.
+        let day = 20_807_u64 * 86_400_000;
+        let now = day + 20 * 3_600_000; // 20:00 UTC
+        assert_eq!(scheduled_time_label(now - 1, now, 0, false), "sending soon");
+        assert_eq!(
+            scheduled_time_label(now + 45 * 60_000, now, 0, false),
+            "in 45m"
+        );
+        assert_eq!(
+            scheduled_time_label(now + 45 * 60_000, now, 0, true),
+            "45 মিনিটে"
+        );
+        // Dhaka (+06): 20:00 UTC is 02:00 local next day, so
+        // +3h is local Today 05:00, not a bare UTC clock.
+        assert_eq!(
+            scheduled_time_label(now + 3 * 3_600_000, now, 360, false),
+            "Today 05:00"
+        );
+        assert_eq!(
+            scheduled_time_label(now + 27 * 3_600_000, now, 360, false),
+            "Tomorrow 05:00"
+        );
+        assert_eq!(
+            scheduled_time_label(now + 27 * 3_600_000, now, 360, true),
+            "আগামীকাল 05:00"
+        );
+        // Days out: calendar date + local clock.
+        let label = scheduled_time_label(now + 5 * 86_400_000, now, 360, false);
+        assert!(label.ends_with("02:00"), "label: {label}");
+        assert!(label.contains("Dec"), "label: {label}");
+    }
+
+    #[test]
+    fn scheduled_transient_retry_classification() {
+        assert!(scheduled_send_is_transient("peer is not reachable right now"));
+        assert!(scheduled_send_is_transient("dial timed out"));
+        assert!(!scheduled_send_is_transient("scheduled media is gone from the store"));
+        assert!(!scheduled_send_is_transient("channel posting is admin-only"));
+        assert_eq!(scheduled_retry_attempts(None), 0);
+        assert_eq!(scheduled_retry_attempts(Some("retry:3:peer offline")), 3);
+        assert_eq!(scheduled_retry_attempts(Some("plain failure")), 0);
+    }
+
+    #[test]
     fn targeted_refresh_row_target_and_unread_text() {
         // Saved Messages itself always lands first.
         assert_eq!(chat_row_target_index(true, true, 0), 0);
@@ -22318,6 +25057,9 @@ mod tests {
             qr_scan: Mutex::new(None),
             voice_playing: Mutex::new(None),
             pending_call_offer: Mutex::new(None),
+            waiting_call_offer: Mutex::new(None),
+            call_signaling: Mutex::new(call_signaling_app::CallSignalingBook::default()),
+            group_leg_signaling: Mutex::new(call_signaling_app::GroupLegSignalingBook::default()),
             media_pipeline: Mutex::new(None),
             call_connected: Arc::new(AtomicBool::new(false)),
             call_connected_at: Mutex::new(None),

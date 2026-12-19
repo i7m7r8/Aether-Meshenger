@@ -26,13 +26,24 @@
 
 use std::sync::Arc;
 
-use aether_messaging::seen::{ReadReceiptPrivacy, should_send_read_receipt};
+use aether_messaging::seen::{
+    ReadReceiptPrivacy, SeenEventFrame, SeenStatus, should_send_media_event,
+    should_send_read_receipt,
+};
 use aether_messaging::{DeliveryStatus, Receipt};
 use aether_store::records::MessageRecord;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::{AppState, now_millis, send_envelope_to_peer};
+use crate::{AppState, NodeRequest, now_millis, send_envelope_to_peer};
+
+/// Encrypted-store key for the viewed/played dedupe log:
+/// `"<message_id>:<status>"` entries, oldest first, capped
+/// so it cannot grow without bound. Persisted (not just
+/// in-memory) so re-opening media after a restart does not
+/// re-send a receipt with a fresh, dishonest time.
+const APP_STATE_SEEN_EVENTS_SENT: &str = "seen_events_sent";
+const MAX_SEEN_EVENTS_SENT: usize = 2_000;
 
 /// Cap on read receipts sent for one conversation-open, so a
 /// huge backlog cannot flood the peer (or this device's dial
@@ -47,17 +58,6 @@ pub(crate) fn enabled(state: &AppState) -> bool {
         .store
         .settings()
         .is_ok_and(|settings| settings.read_receipts)
-}
-
-/// The core privacy value for the bool toggle: on shares with
-/// everyone, off shares with nobody (Signal has no
-/// contacts-only read-receipt mode).
-pub(crate) fn privacy(state: &AppState) -> ReadReceiptPrivacy {
-    if enabled(state) {
-        ReadReceiptPrivacy::Everyone
-    } else {
-        ReadReceiptPrivacy::Nobody
-    }
 }
 
 /// Pick the incoming messages a conversation-open should
@@ -145,6 +145,108 @@ pub(crate) fn send_read_receipts_for_open(
     });
 }
 
+/// Dedupe key for one viewed/played event.
+fn seen_event_key(message_id: &str, status: SeenStatus) -> String {
+    let status = match status {
+        SeenStatus::Delivered => "delivered",
+        SeenStatus::Read => "read",
+        SeenStatus::Viewed => "viewed",
+        SeenStatus::Played => "played",
+        SeenStatus::Unknown => "unknown",
+    };
+    format!("{message_id}:{status}")
+}
+
+/// Append to the dedupe log, dropping the oldest entries
+/// past the cap. Pure, for tests.
+fn remember_seen_event(log: &mut Vec<String>, key: String) {
+    if log.contains(&key) {
+        return;
+    }
+    log.push(key);
+    if log.len() > MAX_SEEN_EVENTS_SENT {
+        let excess = log.len() - MAX_SEEN_EVENTS_SENT;
+        log.drain(..excess);
+    }
+}
+
+/// Send one viewed/played seen-event for an incoming media
+/// message to its sender (only the sender, even in groups —
+/// the sender aggregates per-peer times in their seen book).
+///
+/// Callers must call this only when the event really
+/// happened: media actually opened/decoded for `Viewed`,
+/// first frame/packet actually played for `Played` — never
+/// on tap alone, so a decode failure sends nothing. Gated
+/// by the read-receipts toggle (reciprocity), own messages
+/// and implausible kind/status pairs send nothing, and each
+/// event is sent at most once per message (persisted
+/// dedupe). A failed queue (no known address yet, node
+/// queue full) does *not* mark the event sent, so the next
+/// open/play retries honestly with that later time.
+pub(crate) fn send_media_seen(state: &AppState, message_id: &str, status: SeenStatus) {
+    if !matches!(status, SeenStatus::Viewed | SeenStatus::Played) || !enabled(state) {
+        return;
+    }
+    let Ok(Some(record)) = state.store.get_message(message_id) else {
+        return;
+    };
+    let key = seen_event_key(message_id, status);
+    let mut log: Vec<String> = state
+        .store
+        .get_app_state(APP_STATE_SEEN_EVENTS_SENT)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if !should_send_media_event(
+        ReadReceiptPrivacy::Everyone,
+        true,
+        record.sender_id == state.local_peer_id,
+        log.contains(&key),
+        status,
+        &record.kind,
+    ) {
+        return;
+    }
+    let (Ok(message_uuid), Ok(conversation_id)) = (
+        Uuid::parse_str(&record.id),
+        Uuid::parse_str(&record.conversation_id),
+    ) else {
+        return;
+    };
+    let Some(addr) = state.peer_addr(&record.sender_id) else {
+        warn!("seen event for {}: no known address yet", record.sender_id);
+        return;
+    };
+    let event = SeenEventFrame {
+        message_id: message_uuid,
+        conversation_id,
+        peer_id: state.local_peer_id.clone(),
+        status,
+        message_kind: record.kind.clone(),
+        created_millis: now_millis(),
+    };
+    let Ok(frame) = event.to_custom_frame() else {
+        return;
+    };
+    if state
+        .node_tx
+        .try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame,
+        })
+        .is_err()
+    {
+        warn!("seen event for {}: node queue full", record.sender_id);
+        return;
+    }
+    remember_seen_event(&mut log, key);
+    if let Err(e) = state.store.put_app_state(APP_STATE_SEEN_EVENTS_SENT, &log) {
+        warn!("seen-event dedupe log could not be persisted: {e}");
+    }
+}
+
 /// Persist the toggle immediately (Settings tap, never the
 /// Save button) and report success.
 pub(crate) fn set_enabled(state: &AppState, on: bool) -> bool {
@@ -212,5 +314,20 @@ mod tests {
         assert_eq!(picked.len(), MAX_READ_RECEIPTS_PER_OPEN);
         assert_eq!(picked.first().unwrap().id, "150");
         assert_eq!(picked.last().unwrap().id, "249");
+    }
+
+    #[test]
+    fn seen_event_dedupe_is_per_status_and_capped() {
+        let mut log = Vec::new();
+        remember_seen_event(&mut log, seen_event_key("m1", SeenStatus::Viewed));
+        remember_seen_event(&mut log, seen_event_key("m1", SeenStatus::Viewed));
+        remember_seen_event(&mut log, seen_event_key("m1", SeenStatus::Played));
+        assert_eq!(log, ["m1:viewed", "m1:played"]);
+        for i in 0..MAX_SEEN_EVENTS_SENT {
+            remember_seen_event(&mut log, format!("x{i}:viewed"));
+        }
+        assert_eq!(log.len(), MAX_SEEN_EVENTS_SENT);
+        assert!(!log.contains(&"m1:viewed".to_string()), "oldest dropped");
+        assert!(log.contains(&format!("x{}:viewed", MAX_SEEN_EVENTS_SENT - 1)));
     }
 }

@@ -61,7 +61,12 @@ use aether_p2p::{
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use aether_messaging::delivery_planner::RouteKind;
+
+use aether_messaging::route_hops::HopOutcome;
+
 use crate::{AppState, Message, NodeRequest, hex_decode, hex_encode, now_millis};
+use crate::{delivery_planner_app, route_hops_app};
 
 /// Wire `kind` tag for store-and-forward app frames (JSON, like
 /// the group-call and mesh-VPN frames; disjoint from ratchet
@@ -80,6 +85,11 @@ const CAPABILITY_TTL_SECS: u64 = 3_600;
 const MAX_ENCOUNTER_ENVELOPES: usize = 8;
 /// Hops minted for a fresh deposit.
 const DEPOSIT_HOPS: u8 = 4;
+/// An initiated relay bind with no `Bound`/`Reject` inside this
+/// window is a learned relay-route failure (and falls back to a
+/// custody deposit); the session is dropped so a late `Bound`
+/// cannot resurrect a payload the planner already gave up on.
+const RELAY_BIND_TIMEOUT_MILLIS: u64 = 90_000;
 
 /// One store-and-forward app frame.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,6 +168,12 @@ struct RelaySession {
     /// Ratchet frames waiting for `Bound` (initiator side).
     queued_payloads: Vec<Vec<u8>>,
     created_millis: u64,
+    /// Queued message this bind carries (initiator side), so a
+    /// rejected/timed-out bind can fall back to custody.
+    message_id: Option<String>,
+    /// Planner outcome already recorded for this bind, so a
+    /// duplicate `Bound`/`Closed` never double-counts.
+    outcome_recorded: bool,
 }
 
 /// All relay + custody app state, held in one `AppState` field.
@@ -241,6 +257,19 @@ impl RelayForwardState {
             self.candidates.len(),
             self.sessions.values().filter(|s| s.bound).count(),
         )
+    }
+
+    /// Creation time of the pending custody deposit for one
+    /// message, if a sealed copy is still waiting for a
+    /// carrier. `None` once a carrier receipts it (the deposit
+    /// is dropped) — past custody is not claimed afterwards.
+    /// Used by the message-journey timeline.
+    #[must_use]
+    pub fn pending_deposit_created(&self, message_id: &str) -> Option<u64> {
+        self.pending_deposits
+            .iter()
+            .find(|deposit| deposit.message_id == message_id)
+            .map(|deposit| deposit.created_millis)
     }
 }
 
@@ -569,19 +598,53 @@ pub async fn handle_store_forward_frame(
                 return false;
             }
             let envelope_id = hex_encode(&receipt.envelope_id);
+            let mut receipted: Vec<(String, String, u64)> = Vec::new();
             if let Ok(mut guard) = state.relay_forward.lock() {
-                let before = guard.pending_deposits.len();
-                guard.pending_deposits.retain(|deposit| {
-                    hex_decode(&deposit.envelope_hex)
+                let mut kept = Vec::with_capacity(guard.pending_deposits.len());
+                for deposit in std::mem::take(&mut guard.pending_deposits) {
+                    let matches = hex_decode(&deposit.envelope_hex)
                         .ok()
                         .and_then(|bytes| SealedEnvelope::from_bytes(&bytes).ok())
-                        .is_none_or(|envelope| hex_encode(&envelope.envelope_id) != envelope_id)
-                });
-                if guard.pending_deposits.len() != before {
-                    guard.deposits_receipted += 1;
+                        .is_some_and(|envelope| hex_encode(&envelope.envelope_id) == envelope_id);
+                    if matches {
+                        receipted.push((
+                            deposit.message_id,
+                            deposit.recipient_peer_id,
+                            deposit.created_millis,
+                        ));
+                    } else {
+                        kept.push(deposit);
+                    }
+                }
+                guard.pending_deposits = kept;
+                if !receipted.is_empty() {
+                    guard.deposits_receipted += receipted.len() as u64;
                     guard.persist(&state.store);
                     info!("custody deposit receipted by {peer_id}");
                 }
+            }
+            // A verified receipt is the custody route succeeding
+            // for that recipient (carrier accepted; delivery is
+            // still the recipient receipt's job). Latency is
+            // deposit-to-receipt, so carriers that actually move
+            // mail rank ahead of routes that only look available.
+            for (message_id, recipient, created_millis) in receipted {
+                delivery_planner_app::record_route_outcome(
+                    state,
+                    &recipient,
+                    RouteKind::Custody,
+                    true,
+                    elapsed_millis(created_millis, now),
+                );
+                // Hop record: carrier accepted (not delivery).
+                route_hops_app::record(
+                    state,
+                    &message_id,
+                    RouteKind::Custody,
+                    HopOutcome::CarrierAccepted,
+                    Some(peer_id),
+                    Some(elapsed_millis(created_millis, now)),
+                );
             }
             false
         }
@@ -665,6 +728,57 @@ async fn deliver_opened(
     .is_handled()
 }
 
+/// Measured attempt latency for planner learning, at least 1 ms
+/// and immune to a backwards clock step.
+fn elapsed_millis(created_millis: u64, now: u64) -> u64 {
+    now.saturating_sub(created_millis).max(1)
+}
+
+/// Record a relay bind outcome against the target peer. Only
+/// binds we initiated teach the planner: an invite we accepted
+/// says nothing about our route to that peer.
+fn record_relay_outcome(state: &AppState, session: &RelaySession, outcome: HopOutcome) {
+    if session.we_initiated && !session.outcome_recorded {
+        delivery_planner_app::record_route_outcome(
+            state,
+            &session.remote.to_string(),
+            RouteKind::Relay,
+            false,
+            elapsed_millis(session.created_millis, now_millis()),
+        );
+        // Hop record for the message this bind carried.
+        if let Some(message_id) = &session.message_id {
+            route_hops_app::record(
+                state,
+                message_id,
+                RouteKind::Relay,
+                outcome,
+                Some(&session.remote.to_string()),
+                Some(elapsed_millis(session.created_millis, now_millis())),
+            );
+        }
+    }
+}
+
+/// Relay bind failed (reject/close/timeout): keep the mail
+/// moving via custody when the message is still queued.
+/// Deposit creation dedupes, so this is a no-op when the
+/// planner already ran custody alongside the relay attempt.
+fn deposit_after_relay_failure(state: &AppState, session: &RelaySession) {
+    let Some(message_id) = &session.message_id else {
+        return;
+    };
+    let Ok(Some(record)) = state.store.get_message(message_id) else {
+        return;
+    };
+    if record.status != "queued" {
+        return;
+    }
+    if let Some(message) = Message::from_record(&record) {
+        deposit_queued_message(state, &message);
+    }
+}
+
 /// Deposit on outbox failure: seal a queued 1:1 message to its
 /// recipient and hold it as a pending deposit for the next
 /// carry-consenting encounter. Also kicks an encounter with
@@ -726,12 +840,21 @@ pub fn deposit_queued_message(state: &AppState, message: &Message) -> bool {
     if let Ok(mut guard) = state.relay_forward.lock() {
         guard.pending_deposits.push(PendingDeposit {
             envelope_hex: hex_encode(&sealed.to_bytes()),
-            recipient_peer_id: peer_id,
+            recipient_peer_id: peer_id.clone(),
             message_id: message.id.to_string(),
             created_millis: now_millis(),
         });
         guard.persist(&state.store);
     }
+    // Hop record: sealed copy created, waiting for a carrier.
+    route_hops_app::record(
+        state,
+        &message.id.to_string(),
+        RouteKind::Custody,
+        HopOutcome::Deposited,
+        Some(&peer_id),
+        None,
+    );
     // A carrier may already be on the LAN.
     let lan_peers: Vec<String> = state
         .lan_peers
@@ -860,6 +983,8 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
                 next_seq: 0,
                 queued_payloads: vec![ratchet_bytes],
                 created_millis: now_millis(),
+                message_id: Some(message.id.to_string()),
+                outcome_recorded: false,
             },
         );
         (presence, bind)
@@ -1003,6 +1128,8 @@ async fn handle_client_control(
                         next_seq: 0,
                         queued_payloads: Vec::new(),
                         created_millis: now_millis(),
+                        message_id: None,
+                        outcome_recorded: false,
                     },
                 );
             }
@@ -1011,7 +1138,7 @@ async fn handle_client_control(
             false
         }
         RelayControl::Bound { session_id, .. } => {
-            let queued: Vec<Vec<u8>> = {
+            let (queued, bound_outcome): (Vec<Vec<u8>>, Option<(String, u64, Option<String>)>) = {
                 let Ok(mut guard) = state.relay_forward.lock() else {
                     return false;
                 };
@@ -1020,12 +1147,44 @@ async fn handle_client_control(
                 }
                 match guard.sessions.get_mut(&hex_encode(&session_id.0)) {
                     Some(session) => {
+                        // First Bound on a bind we initiated is the
+                        // relay route succeeding; duplicates and
+                        // accepted invites teach the planner nothing.
+                        let outcome =
+                            (session.we_initiated && !session.outcome_recorded).then(|| {
+                                (
+                                    session.remote.to_string(),
+                                    session.created_millis,
+                                    session.message_id.clone(),
+                                )
+                            });
+                        session.outcome_recorded = true;
                         session.bound = true;
-                        std::mem::take(&mut session.queued_payloads)
+                        (std::mem::take(&mut session.queued_payloads), outcome)
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), None),
                 }
             };
+            if let Some((remote, created_millis, message_id)) = bound_outcome {
+                delivery_planner_app::record_route_outcome(
+                    state,
+                    &remote,
+                    RouteKind::Relay,
+                    true,
+                    elapsed_millis(created_millis, now_millis()),
+                );
+                // Hop record: relay bound (not delivery).
+                if let Some(message_id) = &message_id {
+                    route_hops_app::record(
+                        state,
+                        message_id,
+                        RouteKind::Relay,
+                        HopOutcome::RelayBound,
+                        Some(&remote),
+                        Some(elapsed_millis(created_millis, now_millis())),
+                    );
+                }
+            }
             for payload in queued {
                 let datagram = {
                     let Ok(mut guard) = state.relay_forward.lock() else {
@@ -1052,11 +1211,23 @@ async fn handle_client_control(
             false
         }
         RelayControl::Reject { session_id, .. } | RelayControl::Closed { session_id, .. } => {
-            if let Ok(mut guard) = state.relay_forward.lock() {
-                guard.sessions.remove(&hex_encode(&session_id.0));
+            let removed = {
+                let Ok(mut guard) = state.relay_forward.lock() else {
+                    return false;
+                };
+                let removed = guard.sessions.remove(&hex_encode(&session_id.0));
                 if let Some(client) = guard.clients.get_mut(&relay.to_string()) {
                     client.on_control(&control, Instant::now());
                 }
+                removed
+            };
+            // Reject/close before Bound is a relay-route failure;
+            // close after Bound already recorded its success.
+            if let Some(session) = removed
+                && !session.bound
+            {
+                record_relay_outcome(state, &session, HopOutcome::Failed);
+                deposit_after_relay_failure(state, &session);
             }
             false
         }
@@ -1073,7 +1244,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     let now = now_millis();
     let consent = consent(state);
     let volunteer_active = volunteer_active(state, &consent);
-    let (publish_due, candidates) = {
+    let (publish_due, candidates, route_failures, timed_out_binds) = {
         let Ok(mut guard) = state.relay_forward.lock() else {
             return;
         };
@@ -1082,13 +1253,41 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
         }
         guard.last_tick_millis = now;
         let expired = guard.custody.expire(now);
-        guard
-            .pending_deposits
-            .retain(|deposit| now.saturating_sub(deposit.created_millis) < DEFAULT_TTL_MILLIS);
+        // Deposits expiring unreceipted are custody-route
+        // failures for their recipient: no carrier ever took
+        // them, so custody health must not keep its prior.
+        let mut route_failures: Vec<(RouteKind, String, String, u64)> = Vec::new();
+        let mut kept_deposits = Vec::with_capacity(guard.pending_deposits.len());
+        for deposit in std::mem::take(&mut guard.pending_deposits) {
+            if now.saturating_sub(deposit.created_millis) < DEFAULT_TTL_MILLIS {
+                kept_deposits.push(deposit);
+            } else {
+                route_failures.push((
+                    RouteKind::Custody,
+                    deposit.message_id,
+                    deposit.recipient_peer_id,
+                    deposit.created_millis,
+                ));
+            }
+        }
+        let deposits_expired = !route_failures.is_empty();
+        guard.pending_deposits = kept_deposits;
+        // Initiated binds still unbound past the timeout are
+        // relay-route failures; bound/accepted sessions keep
+        // the existing 30-minute idle drop.
+        let timed_out_binds: Vec<RelaySession> = guard
+            .sessions
+            .extract_if(|_, session| {
+                session.we_initiated
+                    && !session.bound
+                    && now.saturating_sub(session.created_millis) >= RELAY_BIND_TIMEOUT_MILLIS
+            })
+            .map(|(_, session)| session)
+            .collect();
         guard
             .sessions
             .retain(|_, session| now.saturating_sub(session.created_millis) < 30 * 60 * 1000);
-        if !expired.is_empty() {
+        if !expired.is_empty() || deposits_expired {
             guard.persist(&state.store);
         }
         let publish_due = guard.applied_volunteer != volunteer_active
@@ -1099,8 +1298,32 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
         (
             publish_due,
             guard.candidates.values().cloned().collect::<Vec<_>>(),
+            route_failures,
+            timed_out_binds,
         )
     };
+    for (route, message_id, peer_id, created_millis) in route_failures {
+        delivery_planner_app::record_route_outcome(
+            state,
+            &peer_id,
+            route,
+            false,
+            elapsed_millis(created_millis, now),
+        );
+        // Hop record: deposit expired unreceipted.
+        route_hops_app::record(
+            state,
+            &message_id,
+            route,
+            HopOutcome::Expired,
+            Some(&peer_id),
+            Some(elapsed_millis(created_millis, now)),
+        );
+    }
+    for session in &timed_out_binds {
+        record_relay_outcome(state, session, HopOutcome::TimedOut);
+        deposit_after_relay_failure(state, session);
+    }
     if publish_due {
         // Re-apply consent (contacts may have changed) and
         // publish or clear the capability segment.
@@ -1208,6 +1431,14 @@ mod tests {
         assert_eq!(parsed, frame);
         assert!(StoreForwardFrame::from_bytes(b"{\"kind\":\"other\"}").is_none());
         assert!(StoreForwardFrame::from_bytes(b"not json").is_none());
+    }
+
+    #[test]
+    fn elapsed_millis_is_saturating_and_at_least_one() {
+        assert_eq!(elapsed_millis(1_000, 2_500), 1_500);
+        assert_eq!(elapsed_millis(1_000, 1_000), 1);
+        // Backwards clock step never yields a huge latency.
+        assert_eq!(elapsed_millis(2_000, 1_000), 1);
     }
 
     #[test]

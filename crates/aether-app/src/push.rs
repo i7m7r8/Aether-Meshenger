@@ -32,8 +32,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use aether_push::{
-    LocalNotifier, NotificationLabels, NotificationRequest, PushEndpoint, PushManager,
-    RingtonePlayer,
+    LocalNotifier, MissedCallLabels, MissedCallRequest, NotificationLabels, NotificationRequest,
+    PushEndpoint, PushManager, RingtonePlayer,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -124,6 +124,24 @@ pub enum NotificationAction {
         /// Conversation to open.
         conversation_id: String,
     },
+    /// "Call back" tapped on a missed-call notification.
+    CallBack {
+        /// Caller to dial (host peer for a group).
+        peer_id: String,
+        /// Group conversation id, empty for 1:1.
+        group_id: String,
+        /// Redial with video, as the missed call was.
+        video: bool,
+    },
+    /// "Message" tapped on a missed-call notification.
+    Message {
+        /// Caller whose chat to open.
+        peer_id: String,
+        /// Group conversation id, empty for 1:1.
+        group_id: String,
+    },
+    /// Missed-call notification tapped: open the Calls tab.
+    OpenCalls,
 }
 
 /// Channel the notification-action natives forward into; the
@@ -254,11 +272,33 @@ pub fn start_push(state: &Arc<AppState>) {
                 "mark_read" => {
                     forward_notification_action(NotificationAction::MarkRead { conversation_id })
                 }
+                "call_back" | "message" => {
+                    // Queued text: "<group_id>\n<video 0|1>".
+                    let (group_id, video) = match text.split_once('\n') {
+                        Some((group, flag)) => (group.to_string(), flag == "1"),
+                        None => (text.clone(), false),
+                    };
+                    if kind == "call_back" {
+                        forward_notification_action(NotificationAction::CallBack {
+                            peer_id: conversation_id,
+                            group_id,
+                            video,
+                        });
+                    } else {
+                        forward_notification_action(NotificationAction::Message {
+                            peer_id: conversation_id,
+                            group_id,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(conversation_id) = consume_launch_conversation_id() {
             forward_notification_action(NotificationAction::Open { conversation_id });
+        }
+        if consume_launch_open_calls() {
+            forward_notification_action(NotificationAction::OpenCalls);
         }
     }
     #[cfg(not(target_os = "android"))]
@@ -499,8 +539,15 @@ pub fn notify_for_incoming_message(
         .ok()
         .and_then(|guard| *guard)
         .is_some_and(|open| open == conversation_id);
-    let muted =
-        crate::conversation_record(state, conversation_id).is_some_and(|record| record.muted);
+    // Per-chat mute (timed durations expire on their own)
+    // and any active notification profile silence the
+    // notification; profile allowed exceptions still notify.
+    let profile = crate::notification_profiles_app::profile_suppression(state, conversation_id);
+    if let Some(name) = &profile {
+        info!("push: notification profile {name:?} active for {conversation_id}");
+    }
+    let muted = crate::notification_profiles_app::conversation_muted(state, conversation_id)
+        || profile.is_some();
     let blocked = crate::is_blocked(state, peer_id);
     match aether_push::decide_notification(aether_push::NotificationContext {
         notifications_enabled: notifications_enabled(state),
@@ -541,6 +588,88 @@ pub fn notify_for_incoming_message(
             info!("push: no notification for {conversation_id} ({reason})");
         }
     }
+}
+
+/// Whether a missed-call notification is suppressed: the
+/// notifications toggle, a blocked caller, a muted chat, or
+/// an active notification profile all silence it — the same
+/// rules that silenced the ring. Pure, so it is unit-tested.
+#[must_use]
+pub fn missed_call_suppressed(
+    notifications_enabled: bool,
+    blocked: bool,
+    muted_or_profile: bool,
+) -> bool {
+    !notifications_enabled || blocked || muted_or_profile
+}
+
+/// Notify for one missed call, Signal-style: one notification
+/// per caller / group (replaced as more are missed, `count`
+/// unseen), Call back + Message actions, tap opens the Calls
+/// tab. Called by `calls_app` exactly when a missed record
+/// lands in history — never for declined / completed calls,
+/// which the user already saw.
+pub fn notify_missed_call(
+    state: &AppState,
+    peer_id: &str,
+    group_id: Option<Uuid>,
+    title: &str,
+    video: bool,
+    count: u32,
+) {
+    // Mute / profile key: the group conversation, else the
+    // caller's direct conversation when one exists.
+    let conversation_id = group_id.or_else(|| {
+        state
+            .store
+            .list_conversations()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|record| record.kind == "direct" && record.members.iter().any(|m| m == peer_id))
+            .map(|record| record.id)
+    });
+    let muted_or_profile = match (group_id, conversation_id) {
+        (Some(group), _) => {
+            crate::notification_profiles_app::conversation_muted(state, group)
+                || crate::notification_profiles_app::call_suppressed(state, group)
+        }
+        (None, Some(conversation)) => {
+            crate::notification_profiles_app::conversation_muted(state, conversation)
+                || crate::notification_profiles_app::call_suppressed_for_peer(state, peer_id)
+        }
+        (None, None) => crate::notification_profiles_app::call_suppressed_for_peer(state, peer_id),
+    };
+    if missed_call_suppressed(
+        notifications_enabled(state),
+        crate::is_blocked(state, peer_id),
+        muted_or_profile,
+    ) {
+        info!("push: missed-call notification suppressed for {peer_id}");
+        return;
+    }
+    let body = if count > 1 {
+        if crate::is_bn(state) {
+            format!("{count}টি মিসড কল")
+        } else {
+            format!("{count} missed calls")
+        }
+    } else if video {
+        crate::tr(state, "Missed video call", "মিসড ভিডিও কল").to_string()
+    } else {
+        crate::tr(state, "Missed audio call", "মিসড অডিও কল").to_string()
+    };
+    state.push.notify_missed_call(MissedCallRequest {
+        title: title.to_string(),
+        body,
+        peer_id: peer_id.to_string(),
+        group_id: group_id.map_or_else(String::new, |id| id.to_string()),
+        video,
+        count: count.max(1),
+        labels: MissedCallLabels {
+            call_back: crate::tr(state, "Call back", "ফিরতি কল করুন").to_string(),
+            message: crate::tr(state, "Message", "বার্তা পাঠান").to_string(),
+        },
+    });
 }
 
 /// Remember a peer's push endpoint: in the manager's cache (what
@@ -589,6 +718,18 @@ impl LocalNotifier for AndroidNotifier {
 
     fn cancel_conversation(&self, conversation_id: &str) -> bool {
         cancel_conversation_notification(conversation_id)
+    }
+
+    fn notify_missed_call(&self, request: &MissedCallRequest) -> bool {
+        show_missed_call_notification(request)
+    }
+
+    fn cancel_missed_call(&self, key: &str) -> bool {
+        cancel_missed_call_notification(key)
+    }
+
+    fn cancel_all_missed_calls(&self) -> bool {
+        cancel_all_missed_call_notifications()
     }
 }
 
@@ -820,6 +961,129 @@ pub fn cancel_conversation_notification(conversation_id: &str) -> bool {
     }
 }
 
+/// Show the missed-call notification through
+/// `PushNotifications.showMissedCallNotification`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn show_missed_call_notification(request: &MissedCallRequest) -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let title = env.new_string(&request.title)?;
+            let body = env.new_string(&request.body)?;
+            let peer_id = env.new_string(&request.peer_id)?;
+            let group_id = env.new_string(&request.group_id)?;
+            let call_back = env.new_string(&request.labels.call_back)?;
+            let message = env.new_string(&request.labels.message)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("showMissedCallNotification"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZIjava/lang/String;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(title.as_ref()),
+                    jni::objects::JValue::Object(body.as_ref()),
+                    jni::objects::JValue::Object(peer_id.as_ref()),
+                    jni::objects::JValue::Object(group_id.as_ref()),
+                    jni::objects::JValue::Bool(request.video),
+                    jni::objects::JValue::Int(
+                        i32::try_from(request.count).unwrap_or(i32::MAX),
+                    ),
+                    jni::objects::JValue::Object(call_back.as_ref()),
+                    jni::objects::JValue::Object(message.as_ref()),
+                ],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: showMissedCallNotification failed: {error}");
+            false
+        }
+    }
+}
+
+/// Cancel one missed-call notification through
+/// `PushNotifications.cancelMissedCallNotification`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn cancel_missed_call_notification(key: &str) -> bool {
+    call_push_notifications_bool("cancelMissedCallNotification", key)
+}
+
+/// Cancel every missed-call notification through
+/// `PushNotifications.cancelAllMissedCallNotifications`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn cancel_all_missed_call_notifications() -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("cancelAllMissedCallNotifications"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: cancelAllMissedCallNotifications failed: {error}");
+            false
+        }
+    }
+}
+
+/// Call a `PushNotifications` static `(Context, String) -> boolean`
+/// method by name (cancel helpers share this shape).
+#[cfg(target_os = "android")]
+fn call_push_notifications_bool(method: &str, arg: &str) -> bool {
+    let method_name = match method {
+        "cancelMissedCallNotification" => jni::jni_str!("cancelMissedCallNotification"),
+        _ => return false,
+    };
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let arg = env.new_string(arg)?;
+            env.call_static_method(
+                class,
+                method_name,
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(arg.as_ref()),
+                ],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: PushNotifications.{method} failed: {error}");
+            false
+        }
+    }
+}
+
 /// Start the incoming-call ringtone through `PushNotifications`.
 #[cfg(target_os = "android")]
 #[must_use]
@@ -953,19 +1217,42 @@ pub fn register_push_natives() {
                     notification_mark_read_native as *mut std::ffi::c_void,
                 )
             },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationCallBack"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;Z)V"),
+                    notification_call_back_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationMessage"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    notification_message_native as *mut std::ffi::c_void,
+                )
+            },
         ];
         unsafe {
             env.register_native_methods(action_class, &action_methods)?;
         }
         let open_class = env.find_class(jni::jni_str!("org/aether/NotificationOpenActivity"))?;
         // Safety: signature matches the Java declaration exactly.
-        let open_methods = [unsafe {
-            jni::NativeMethod::from_raw_parts(
-                jni::jni_str!("nativeOnNotificationOpen"),
-                jni::jni_str!("(Ljava/lang/String;)V"),
-                notification_open_native as *mut std::ffi::c_void,
-            )
-        }];
+        let open_methods = [
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationOpen"),
+                    jni::jni_str!("(Ljava/lang/String;)V"),
+                    notification_open_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationOpenCalls"),
+                    jni::jni_str!("()V"),
+                    notification_open_calls_native as *mut std::ffi::c_void,
+                )
+            },
+        ];
         unsafe {
             env.register_native_methods(open_class, &open_methods)?;
         }
@@ -1185,6 +1472,19 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
                 crate::open_conversation_from_notification(state, conversation_id);
             }
         }
+        NotificationAction::CallBack {
+            peer_id,
+            group_id,
+            video,
+        } => {
+            crate::call_back_from_notification(state, &peer_id, &group_id, video);
+        }
+        NotificationAction::Message { peer_id, group_id } => {
+            crate::message_from_missed_call(state, &peer_id, &group_id);
+        }
+        NotificationAction::OpenCalls => {
+            crate::open_calls_from_notification(state);
+        }
     }
 }
 
@@ -1336,9 +1636,107 @@ extern "system" fn notification_open_native(
     .resolve::<jni::errors::LogErrorAndDefault>();
 }
 
+/// Whether a cold-start missed-call tap asked for the Calls
+/// tab, consuming the launch extra.
+#[cfg(target_os = "android")]
+fn consume_launch_open_calls() -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("consumeLaunchOpenCalls"),
+                jni::jni_sig!("(Landroid/app/Activity;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(open) => open,
+        Err(error) => {
+            warn!("push: consuming launch open-calls failed: {error}");
+            false
+        }
+    }
+}
+
+/// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationCallBack`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_call_back_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    peer_id: jni::objects::JString<'_>,
+    group_id: jni::objects::JString<'_>,
+    video: jni::sys::jboolean,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(peer_id), Some(group_id)) =
+            (java_string(env, peer_id), java_string(env, group_id))
+        else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::CallBack {
+            peer_id,
+            group_id,
+            video,
+        });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationMessage`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_message_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    peer_id: jni::objects::JString<'_>,
+    group_id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(peer_id), Some(group_id)) =
+            (java_string(env, peer_id), java_string(env, group_id))
+        else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::Message { peer_id, group_id });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `NotificationOpenActivity.nativeOnNotificationOpenCalls`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_open_calls_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        forward_notification_action(NotificationAction::OpenCalls);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missed_call_suppression_matrix() {
+        assert!(!missed_call_suppressed(true, false, false));
+        assert!(missed_call_suppressed(false, false, false));
+        assert!(missed_call_suppressed(true, true, false));
+        assert!(missed_call_suppressed(true, false, true));
+    }
 
     #[test]
     fn distributor_choice_prefers_the_stored_one_when_installed() {
