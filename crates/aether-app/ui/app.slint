@@ -1251,6 +1251,12 @@ export component AppWindow inherits Window {
     // empty while not registered.
     in-out property <string> push-status: "";
     in-out property <string> push-endpoint: "";
+    // Android permission repair buttons under the push
+    // status, shown only while the matching grant is
+    // missing (Rust: notification_settings_needed /
+    // full_screen_settings_needed). Desktop: always false.
+    in-out property <bool> notification-settings-needed: false;
+    in-out property <bool> full-screen-settings-needed: false;
     in-out property <bool> read-receipts: true;
     in-out property <bool> typing-indicators: true;
     // Presence privacy ("everyone" | "contacts" | "hidden"),
@@ -1548,6 +1554,8 @@ export component AppWindow inherits Window {
     callback register-push();
     callback unregister-push();
     callback copy-push-endpoint();
+    callback open-notification-settings();
+    callback open-full-screen-settings();
     callback dismiss-dht-notice();
     callback dismiss-equivocation-warning();
     callback copy-equivocation-proof();
@@ -7355,6 +7363,22 @@ export component AppWindow inherits Window {
                         }
                         Text { text: S.notifications-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if push-status != "": Text { text: push-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if notification-settings-needed: Rectangle {
+                            height: 48px; background: col-accent; border-radius: 8px;
+                            Text { text: S.open-notification-settings; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.open-notification-settings;
+                                accessible-action-default => { root.open-notification-settings(); } clicked => { root.open-notification-settings(); } }
+                        }
+                        if full-screen-settings-needed: Rectangle {
+                            height: 48px; background: col-accent; border-radius: 8px;
+                            Text { text: S.open-full-screen-settings; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.open-full-screen-settings;
+                                accessible-action-default => { root.open-full-screen-settings(); } clicked => { root.open-full-screen-settings(); } }
+                        }
                         if push-endpoint != "": Text { text: S.push-endpoint-label + push-endpoint; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 8px;

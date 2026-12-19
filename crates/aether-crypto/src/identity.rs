@@ -192,10 +192,12 @@ impl Identity {
                 "trailing bytes after identity".to_string(),
             ));
         }
-        let ed25519_secret: [u8; 32] = ed25519_field.as_slice()
+        let ed25519_secret: [u8; 32] = ed25519_field
+            .as_slice()
             .try_into()
             .map_err(|_| CryptoError::InvalidInput("Ed25519 secret must be 32 bytes".into()))?;
-        let x25519_secret: [u8; 32] = x25519_field.as_slice()
+        let x25519_secret: [u8; 32] = x25519_field
+            .as_slice()
             .try_into()
             .map_err(|_| CryptoError::InvalidInput("X25519 secret must be 32 bytes".into()))?;
         let signing =
