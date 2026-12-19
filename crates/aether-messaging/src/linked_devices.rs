@@ -22,10 +22,12 @@
 //! than the one they hold, so a revoked device cannot replay
 //! an old list to resurrect itself.
 //!
-//! Self-sync: sent messages, read marks and settings changes
-//! fan out to own devices as [`LinkedDeviceFrame::SyncSent`]
-//! etc. over the per-device ratchet; [`SyncDedupe`] makes
-//! re-delivery harmless.
+//! Self-sync: sent messages, edits and deletes of our own
+//! messages, and read marks fan out to own devices as
+//! [`LinkedDeviceFrame::SyncSent`] etc. over the per-device
+//! ratchet; [`SyncDedupe`] makes re-delivery harmless, and
+//! edit/delete application is idempotent and stale-safe, so
+//! copies arriving in any order converge.
 //!
 //! Honest limits: there is no server directory, so a peer only
 //! learns our device list from us (signed, over an existing
@@ -166,6 +168,33 @@ pub enum LinkedDeviceFrame {
         body: String,
         /// Send time (Unix millis).
         sent_at_millis: u64,
+    },
+    /// Own device → own devices: we edited one of our own
+    /// messages. Carries the same fields as the peer-facing
+    /// edit frame; the receiver applies it only to a message
+    /// stored as ours, so a sync copy can never rewrite a
+    /// peer's message.
+    SyncEdit {
+        /// Conversation the message is in.
+        conversation_id: String,
+        /// Message being edited.
+        message_id: String,
+        /// New body (text or caption).
+        new_body: String,
+        /// Edit time (Unix millis); older edits never
+        /// overwrite newer ones.
+        edited_millis: u64,
+    },
+    /// Own device → own devices: we deleted one of our own
+    /// messages for everyone. The receiver tombstones its
+    /// copy; a peer's message is never tombstoned by sync.
+    SyncDelete {
+        /// Conversation the message is in.
+        conversation_id: String,
+        /// Message being deleted.
+        message_id: String,
+        /// Delete time (Unix millis).
+        deleted_millis: u64,
     },
     /// Own device → own devices: conversation read up to here.
     SyncRead {
@@ -522,6 +551,22 @@ mod tests {
         };
         let custom = frame.to_custom_frame().unwrap();
         assert_eq!(LinkedDeviceFrame::from_custom_frame(&custom), Some(frame));
+        for frame in [
+            LinkedDeviceFrame::SyncEdit {
+                conversation_id: "c1".into(),
+                message_id: "m1".into(),
+                new_body: "hi, edited".into(),
+                edited_millis: 6,
+            },
+            LinkedDeviceFrame::SyncDelete {
+                conversation_id: "c1".into(),
+                message_id: "m1".into(),
+                deleted_millis: 7,
+            },
+        ] {
+            let custom = frame.to_custom_frame().unwrap();
+            assert_eq!(LinkedDeviceFrame::from_custom_frame(&custom), Some(frame));
+        }
         let mut dedupe = SyncDedupe::default();
         assert!(dedupe.first_time("m1"));
         assert!(!dedupe.first_time("m1"));

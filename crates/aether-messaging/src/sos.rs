@@ -48,12 +48,10 @@
 //!   direct when a path exists, so the sender sees "3 people
 //!   saw this" instead of shouting into the void. An ack is a
 //!   signed statement by the acknowledger naming its target
-//!   origin; the origin counts each acknowledger once. When
-//!   no live route exists the ack (and the alert/cancel
-//!   itself) can also be deposited in the encrypted DHT
-//!   mailbox (`crate::sos_mailbox`) for the next time the
-//!   recipient is online — an SOS is the one payload that
-//!   must survive the sender going offline.
+//!   origin; the origin counts each acknowledger once.
+//!   Online-only: when no live route exists the ack (and
+//!   the alert/cancel itself) is not deposited anywhere
+//!   for later delivery — SOS included.
 
 use std::collections::BTreeMap;
 

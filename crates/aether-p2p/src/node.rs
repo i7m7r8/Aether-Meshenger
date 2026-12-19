@@ -779,6 +779,76 @@ impl Node {
         self.connections.lock().map_or(0, |pool| pool.len())
     }
 
+    /// Live QUIC/BBR3 diagnostics snapshot (see
+    /// [`crate::transport::QuicDiagnostics`] for the honest
+    /// scope): selected-path RTT / congestion window /
+    /// BBR3 bandwidth + pacing / MTU and packet totals,
+    /// read straight from iroh/noq connection state.
+    #[must_use]
+    pub fn quic_diagnostics(&self) -> crate::transport::QuicDiagnostics {
+        let pooled: Vec<Connection> = self
+            .connections
+            .lock()
+            .map_or_else(|_| Vec::new(), |pool| pool.values().cloned().collect());
+        let mut diag = crate::transport::QuicDiagnostics {
+            pooled_connections: pooled.len(),
+            inbound_connections: self.inbound_connections(),
+            dials_in_flight: self.dials_in_flight(),
+            ..crate::transport::QuicDiagnostics::default()
+        };
+        for conn in &pooled {
+            if conn.close_reason().is_some() {
+                continue;
+            }
+            let totals = conn.stats();
+            diag.sent_packets = diag.sent_packets.saturating_add(totals.sent_packets);
+            diag.lost_packets = diag.lost_packets.saturating_add(totals.lost_packets);
+            diag.sent_bytes = diag.sent_bytes.saturating_add(totals.sent_bytes);
+            diag.lost_bytes = diag.lost_bytes.saturating_add(totals.lost_bytes);
+            for path in conn.paths().iter().filter(|path| path.is_selected()) {
+                let stats = path.stats();
+                diag.selected_paths += 1;
+                if path.is_relay() {
+                    diag.relay_paths += 1;
+                } else if path.is_ip() {
+                    diag.direct_paths += 1;
+                }
+                let rtt_ms = u64::try_from(stats.rtt.as_millis()).unwrap_or(u64::MAX);
+                diag.best_rtt_ms = Some(diag.best_rtt_ms.map_or(rtt_ms, |best| best.min(rtt_ms)));
+                diag.worst_rtt_ms =
+                    Some(diag.worst_rtt_ms.map_or(rtt_ms, |worst| worst.max(rtt_ms)));
+                diag.total_cwnd_bytes = diag.total_cwnd_bytes.saturating_add(stats.cwnd);
+                if let Some(bw) = stats.bandwidth_estimate {
+                    diag.max_bandwidth_bps =
+                        Some(diag.max_bandwidth_bps.map_or(bw, |best| best.max(bw)));
+                }
+                diag.congestion_events = diag
+                    .congestion_events
+                    .saturating_add(stats.congestion_events);
+                if stats.current_mtu > 0 {
+                    diag.min_mtu = Some(
+                        diag.min_mtu
+                            .map_or(stats.current_mtu, |min| min.min(stats.current_mtu)),
+                    );
+                }
+                // BBR3's own pacing rate for this path. The
+                // controller is ours (Bbr3Config in
+                // transport.rs); metrics() is the trait
+                // surface, no downcast needed.
+                if let Some(controller) = conn.congestion_state(path.id()) {
+                    if let Some(pacing_bytes_per_sec) = controller.metrics().pacing_rate {
+                        let pacing_bps = pacing_bytes_per_sec.saturating_mul(8);
+                        diag.total_pacing_bps = Some(
+                            diag.total_pacing_bps
+                                .map_or(pacing_bps, |total| total.saturating_add(pacing_bps)),
+                        );
+                    }
+                }
+            }
+        }
+        diag
+    }
+
     /// A live connection to `addr`'s peer: the pooled warm
     /// one when it is still open, otherwise a fresh dial
     /// that replaces it in the pool.

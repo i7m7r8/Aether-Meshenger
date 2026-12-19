@@ -32,12 +32,10 @@
 //! prekeys is ~32 KiB. That does **not** fit a mainline DHT mutable
 //! item (BEP 44 values are ~1 KiB), and this module does not pretend
 //! otherwise. The DHT's job here is rendezvous only (below): it
-//! tells a contact where to find you this epoch. The bundle itself
-//! travels over the direct peer connection that rendezvous enables,
-//! or sealed inside a store-and-forward envelope
-//! (`crate::store_forward`), and its [`PrekeyBundle::commitment`]
-//! (a 32-byte hash, small enough to publish or pin) lets a contact
-//! verify the bundle it fetched is the one that was advertised.
+//! tells a contact where to find you this epoch, while you are
+//! online. The bundle itself travels only over the direct peer
+//! connection that rendezvous enables — online-only, never
+//! published to the DHT or deposited for later fetch.
 //!
 //! One-time prekey allocation matters: if the same bundle copy is
 //! handed to two initiators, both may pick the same one-time
@@ -45,16 +43,17 @@
 //! it. [`PrekeyStore::bundle`] therefore *allocates* the one-time
 //! prekeys it includes — each call hands out a fresh set, marked
 //! allocated until used or until the allocation ages out — so a
-//! bundle is per-requester. A publicly posted bundle should be
-//! signed-only ([`PrekeyStore::bundle_signed_only`]); requesters
-//! then ask the owner directly for a one-time batch.
+//! bundle is per-requester, handed out over the live direct
+//! connection to a known contact. There is no publicly posted
+//! bundle: when the one-time pool is empty the handout is
+//! signed-only and the initiation is flagged as such.
 //!
 //! # Rotating rendezvous infohashes
 //!
 //! Publishing presence under a permanent infohash lets any DHT
 //! observer link a peer across time. Instead, rendezvous uses a
 //! 20-byte mainline infohash derived per 6 h epoch and per purpose
-//! ([`RendezvousPurpose`]), so presence, prekey, and mailbox
+//! ([`RendezvousPurpose`]), so presence and prekey
 //! announcements are unlinkable to each other and across epochs for
 //! anyone who does not know the identity. Two flavours:
 //!
@@ -62,8 +61,7 @@
 //!   Any contact who knows the fingerprint can find the peer;
 //!   strangers cannot enumerate or link epochs. But anyone who
 //!   *learns* the fingerprint can compute every past and future
-//!   epoch and watch for announcements (a confirmation attack, as
-//!   with delivery tags in `crate::store_forward`).
+//!   epoch and watch for announcements (a confirmation attack).
 //! - [`secret_rendezvous_infohash`]: derived from a contact-shared
 //!   secret. Even knowing the fingerprint is not enough to find or
 //!   watch the peer. Preferred whenever a shared secret exists.
@@ -77,9 +75,10 @@
 //! # Integration status
 //!
 //! Wired end to end: the DHT half is `crate::prekey_dht` over
-//! `aether_p2p::rendezvous` (rotating-infohash announce/lookup and
-//! the BEP 44 signed-prekey advertisement), the app lifecycle
-//! (`aether-app` `rendezvous_app`) drives announce/publish timers,
+//! `aether_p2p::rendezvous` (rotating-infohash announce/lookup
+//! for online peers only; no advertisement record is stored),
+//! the app lifecycle (`aether-app` `rendezvous_app`) drives
+//! announce timers,
 //! bundle fetch over the direct connection, and encapsulation at
 //! handshake time, and the combined prekey secret mixes into the
 //! ratchet root (`derive_ratchet_root_key_with_prekey`, v2) via a
@@ -90,7 +89,6 @@
 use std::collections::BTreeMap;
 
 use aether_crypto::aead::derive_key;
-use aether_crypto::hash::blake3_hex;
 use aether_crypto::kem::{HybridKemKeypair, HybridKemPublicKey};
 use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 use aether_crypto::{CryptoError, Identity, PublicIdentity};
@@ -219,20 +217,6 @@ impl PrekeyBundle {
     #[must_use]
     pub fn fingerprint(&self) -> String {
         self.identity.fingerprint()
-    }
-
-    /// 32-byte BLAKE3 commitment to the exact bundle bytes, for
-    /// advertising/pinning in a size-constrained place (DHT record,
-    /// invite, store-and-forward header) while the bundle itself
-    /// travels over a fatter channel.
-    #[must_use]
-    pub fn commitment(&self) -> [u8; 32] {
-        let hex = blake3_hex(&self.to_bytes());
-        let mut out = [0u8; 32];
-        for (i, byte) in out.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
-        }
-        out
     }
 
     /// Canonical bytes the owner signs: domain, version, identity,
@@ -776,18 +760,6 @@ impl PrekeyStore {
         self.build_bundle(owner, &unallocated)
     }
 
-    /// Mint a signed-only bundle (no one-time prekeys) for public
-    /// posting, where per-requester allocation is impossible.
-    /// Initiations to it are flagged signed-only; see module docs.
-    ///
-    /// # Errors
-    ///
-    /// [`PrekeyError::Invalid`] if `owner` is not this store's
-    /// identity.
-    pub fn bundle_signed_only(&self, owner: &Identity) -> Result<PrekeyBundle> {
-        self.build_bundle(owner, &[])
-    }
-
     fn build_bundle(&self, owner: &Identity, one_time_ids: &[u32]) -> Result<PrekeyBundle> {
         if owner.fingerprint() != self.owner_fingerprint {
             return Err(invalid("prekey store belongs to a different identity"));
@@ -996,15 +968,15 @@ fn read_stored_signed(reader: &mut Reader<'_>) -> Result<StoredSignedPrekey> {
 
 /// What a rendezvous announcement is for. Purposes are
 /// domain-separated, so announcing presence does not reveal the
-/// mailbox or prekey rendezvous points, and vice versa.
+/// prekey rendezvous point, and vice versa. There is no mailbox
+/// purpose: Aether is online-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RendezvousPurpose {
     /// "I am online at this address" presence announcement.
     Presence,
-    /// "Fetch my current prekey bundle / its commitment here."
+    /// "I am online; fetch my current prekey bundle from me
+    /// directly at this address."
     PrekeyBundle,
-    /// "Store-and-forward carriers for me gather here."
-    Mailbox,
 }
 
 impl RendezvousPurpose {
@@ -1012,7 +984,6 @@ impl RendezvousPurpose {
         match self {
             Self::Presence => b"presence",
             Self::PrekeyBundle => b"prekey-bundle",
-            Self::Mailbox => b"mailbox",
         }
     }
 }
@@ -1177,7 +1148,7 @@ fn write_field(out: &mut Vec<u8>, field: &[u8]) {
     out.extend_from_slice(field);
 }
 
-/// Strict big-endian reader, same discipline as `store_forward`.
+/// Strict big-endian reader.
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -1256,10 +1227,9 @@ mod tests {
         let bundle = store.bundle(&owner, NOW, 5).unwrap();
         assert_eq!(bundle.one_time_prekeys.len(), 5);
         bundle.verify(NOW, Some(&owner.fingerprint())).unwrap();
-        // Serialised bundle verifies identically; commitment stable.
+        // Serialised bundle verifies identically.
         let parsed = PrekeyBundle::from_bytes(&bundle.to_bytes()).unwrap();
         assert_eq!(parsed, bundle);
-        assert_eq!(parsed.commitment(), bundle.commitment());
 
         let (initiator_root, encapsulation) =
             encapsulate_to_bundle(&bundle, NOW, Some(&owner.fingerprint())).unwrap();
@@ -1298,7 +1268,7 @@ mod tests {
     fn signed_only_bundle_is_flagged_and_refusable() {
         let owner = Identity::generate();
         let mut store = PrekeyStore::new(&owner, NOW);
-        let bundle = store.bundle_signed_only(&owner).unwrap();
+        let bundle = store.bundle(&owner, NOW, 0).unwrap();
         let (root, encapsulation) = encapsulate_to_bundle(&bundle, NOW, None).unwrap();
         assert!(!encapsulation.used_one_time_prekey());
         assert!(matches!(
@@ -1413,10 +1383,6 @@ mod tests {
         assert_ne!(
             presence,
             rendezvous_infohash(&fingerprint, epoch + 1, RendezvousPurpose::Presence).unwrap()
-        );
-        assert_ne!(
-            presence,
-            rendezvous_infohash(&fingerprint, epoch, RendezvousPurpose::Mailbox).unwrap()
         );
         assert_ne!(
             presence,

@@ -1,6 +1,5 @@
-// Removed: Aether is online-only P2P.
-//
-// Offline store-and-forward custody / mesh mailbox sync no
-// longer exists and this file is not part of the build. It is
-// kept only as a tombstone so snapshot pushes overwrite the
-// legacy copy on the branch.
+// Removed 2026-12-19 by owner directive: Aether is an ONLINE
+// P2P messenger. Offline store-and-forward custody / mesh mailbox sync is deleted from the build; this
+// tombstone overwrites legacy copies on snapshot push,
+// which cannot delete files. Delivery is direct / LAN /
+// live peer relay with a short online retry, then failed.

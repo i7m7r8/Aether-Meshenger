@@ -89,6 +89,15 @@ pub enum EditOutcome {
         /// Id from the frame.
         message_id: Uuid,
     },
+    /// A newer (or the same) edit is already stored: this
+    /// copy arrived late or twice — e.g. concurrent edits
+    /// from two linked devices, or a peer copy racing our
+    /// own-device sync copy — and must not roll the body
+    /// back.
+    StaleEdit {
+        /// Id from the frame.
+        message_id: Uuid,
+    },
     /// Legacy outcome kept for API compatibility; edits have
     /// no time limit, so this is never returned.
     WindowExpired {
@@ -186,6 +195,18 @@ pub fn apply_remote_edit(store: &Store, sender_id: &str, frame: &EditFrame) -> R
     }
     if frame.new_body.trim().is_empty() {
         return Ok(EditOutcome::EmptyBody { message_id });
+    }
+    // Stale/duplicate copy: an edit at or before the stored
+    // edit time never rolls the body back. Copies fan out
+    // per linked device and can race or repeat; the newest
+    // edit wins on every device. A zero timestamp (legacy
+    // frame) is treated as "now" below, never stale.
+    if frame.edited_millis != 0
+        && record
+            .edited_millis
+            .is_some_and(|stored| stored >= frame.edited_millis)
+    {
+        return Ok(EditOutcome::StaleEdit { message_id });
     }
     let edited_millis = if frame.edited_millis == 0 {
         now_millis()
@@ -346,6 +367,26 @@ mod tests {
         assert_eq!(stored.body, "from the peer");
         assert_eq!(stored.edited_millis, Some(5555));
         assert_eq!(stored.sent_millis, 1000);
+        // A late older copy (another linked device racing) and
+        // an exact re-delivery are stale: body never rolls back.
+        for (body, edited_millis) in [("older edit", 4444), ("from the peer", 5555)] {
+            assert_eq!(
+                apply_remote_edit(
+                    &store,
+                    "alice",
+                    &EditFrame {
+                        message_id: id,
+                        new_body: body.to_string(),
+                        edited_millis,
+                    },
+                )
+                .unwrap(),
+                EditOutcome::StaleEdit { message_id: id }
+            );
+        }
+        let stored = store.get_message(&id.to_string()).unwrap().unwrap();
+        assert_eq!(stored.body, "from the peer");
+        assert_eq!(stored.edited_millis, Some(5555));
         cleanup(&path);
     }
 

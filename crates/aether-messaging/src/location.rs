@@ -661,14 +661,44 @@ impl LiveLocationTracker {
         self.trails.get(&share_id)
     }
 
-    /// Add a receiver-local geofence watch to a share. The
-    /// fence is evaluated against future points only; it is
-    /// never transmitted to the sharer.
-    pub fn add_geofence(&mut self, share_id: Uuid, fence: Geofence) {
-        self.fences
-            .entry(share_id)
-            .or_default()
-            .push(GeofenceWatch::new(fence));
+    /// Add a receiver-local geofence watch to a share. A share
+    /// may carry any number of fences (Home, Office, … — no
+    /// cap); each is evaluated independently against future
+    /// points only and never transmitted to the sharer.
+    /// Returns `false` without stacking when an identical
+    /// fence (same label, centre, radius and trigger) already
+    /// watches this share, so re-tapping Add cannot duplicate
+    /// alerts; the existing watch keeps its proven side.
+    pub fn add_geofence(&mut self, share_id: Uuid, fence: Geofence) -> bool {
+        let watches = self.fences.entry(share_id).or_default();
+        let duplicate = watches.iter().any(|watch| {
+            watch.fence.label == fence.label
+                && watch.fence.lat == fence.lat
+                && watch.fence.lon == fence.lon
+                && watch.fence.radius_m == fence.radius_m
+                && watch.fence.trigger == fence.trigger
+        });
+        if duplicate {
+            return false;
+        }
+        watches.push(GeofenceWatch::new(fence));
+        true
+    }
+
+    /// Remove one geofence watch from a share by its local
+    /// fence id, leaving the share's other fences watching.
+    /// Returns whether a fence was removed.
+    pub fn remove_geofence(&mut self, share_id: Uuid, fence_id: Uuid) -> bool {
+        let Some(watches) = self.fences.get_mut(&share_id) else {
+            return false;
+        };
+        let before = watches.len();
+        watches.retain(|watch| watch.fence.id != fence_id);
+        let removed = watches.len() != before;
+        if watches.is_empty() {
+            self.fences.remove(&share_id);
+        }
+        removed
     }
 
     /// Geofence watches on a share (for status display).
@@ -1182,6 +1212,106 @@ mod tests {
         assert!(tracker.observe(dead, now).is_empty());
         assert!(tracker.get(id).is_none());
         assert!(tracker.trail(id).is_none());
+    }
+
+    #[test]
+    fn multiple_geofences_per_share_alert_and_remove_independently() {
+        use crate::location_trail::GeofenceTrigger;
+        let now = 1_000_000;
+        let mut tracker = LiveLocationTracker::new();
+        let mut share = share(now);
+        let id = share.share_id;
+        // Two fences on one share: Home (arrive) ~1.1 km south
+        // of the start, Office (leave) at the start. No cap:
+        // a third, far-away fence coexists too.
+        let home = crate::location_trail::Geofence::new(
+            "Home".into(),
+            23.8103,
+            90.4125,
+            250.0,
+            GeofenceTrigger::Arrive,
+        )
+        .unwrap();
+        let home_id = home.id;
+        assert!(tracker.add_geofence(id, home));
+        assert!(
+            tracker.add_geofence(
+                id,
+                crate::location_trail::Geofence::new(
+                    "Office".into(),
+                    23.8203,
+                    90.4125,
+                    250.0,
+                    GeofenceTrigger::Leave,
+                )
+                .unwrap(),
+            )
+        );
+        assert!(
+            tracker.add_geofence(
+                id,
+                crate::location_trail::Geofence::new(
+                    "Airport".into(),
+                    23.8433,
+                    90.3978,
+                    1_000.0,
+                    GeofenceTrigger::Both,
+                )
+                .unwrap(),
+            )
+        );
+        // Exact duplicate does not stack a second Home alert.
+        assert!(
+            !tracker.add_geofence(
+                id,
+                crate::location_trail::Geofence::new(
+                    "Home".into(),
+                    23.8103,
+                    90.4125,
+                    250.0,
+                    GeofenceTrigger::Arrive,
+                )
+                .unwrap(),
+            )
+        );
+        assert_eq!(tracker.geofences(id).len(), 3);
+        // Start at Office: first proven sides, no alerts.
+        share.lat = 23.8203;
+        assert!(tracker.observe(share.clone(), now).is_empty());
+        assert!(tracker.observe(share.clone(), now + 30_000).is_empty());
+        // Move to Home, twice: Office Left + Home Arrived fire
+        // from the same points, independently.
+        share.lat = 23.8103;
+        assert!(tracker.observe(share.clone(), now + 60_000).is_empty());
+        let mut alerts = tracker.observe(share.clone(), now + 90_000);
+        alerts.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            alerts,
+            vec![
+                (
+                    crate::location_trail::GeofenceAlert::Arrived,
+                    "Home".to_string()
+                ),
+                (
+                    crate::location_trail::GeofenceAlert::Left,
+                    "Office".to_string()
+                ),
+            ]
+        );
+        // Removing Home leaves Office + Airport watching;
+        // removing it again / an unknown id is a no-op.
+        assert!(tracker.remove_geofence(id, home_id));
+        assert!(!tracker.remove_geofence(id, home_id));
+        assert!(!tracker.remove_geofence(id, Uuid::now_v7()));
+        let labels: Vec<&str> = tracker
+            .geofences(id)
+            .iter()
+            .map(|watch| watch.fence.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Office", "Airport"]);
+        // Clear-all still removes every remaining fence.
+        assert_eq!(tracker.clear_geofences(id), 2);
+        assert!(tracker.geofences(id).is_empty());
     }
 
     #[test]

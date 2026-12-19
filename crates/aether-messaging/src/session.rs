@@ -178,6 +178,14 @@ pub struct MessagingSession {
     /// Peers' public keys (and handshake hashes) for established or
     /// in-progress sessions, keyed by peer id.
     peer_keys: Mutex<HashMap<String, PeerSessionKeys>>,
+    /// Linked-device endpoint id -> canonical identity id (the
+    /// primary device's endpoint id; for our own devices, our
+    /// local peer id). Installed by the app from the signed
+    /// device lists it holds, so a reaction sent from any of an
+    /// identity's devices is stored under that one identity —
+    /// never once per device, and a removal from a different
+    /// device of the same identity still lands.
+    device_identity: Mutex<HashMap<String, String>>,
 }
 
 /// What one incoming P2P frame carried, after decryption:
@@ -289,7 +297,53 @@ impl MessagingSession {
             local_keys: Mutex::new(None),
             pending_handshakes: Mutex::new(HashMap::new()),
             peer_keys: Mutex::new(HashMap::new()),
+            device_identity: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Replace the linked-device alias map (device endpoint id
+    /// -> canonical identity id). The app rebuilds it from its
+    /// own signed list plus every peer list it holds whenever
+    /// one changes, so a revoked device drops out of the map
+    /// with the list that revoked it. Self-aliases are dropped.
+    pub fn set_device_identity_aliases(&self, aliases: impl IntoIterator<Item = (String, String)>) {
+        if let Ok(mut map) = self.device_identity.lock() {
+            *map = aliases
+                .into_iter()
+                .filter(|(device, identity)| device != identity)
+                .collect();
+        }
+    }
+
+    /// The canonical identity a device endpoint belongs to:
+    /// itself, unless the alias map names a primary for it.
+    #[must_use]
+    pub fn canonical_identity(&self, device_id: &str) -> String {
+        self.device_identity
+            .lock()
+            .ok()
+            .and_then(|map| map.get(device_id).cloned())
+            .unwrap_or_else(|| device_id.to_string())
+    }
+
+    /// The stored author id to authorise an edit/delete frame
+    /// against: when the authenticated sending device belongs
+    /// to the same identity as the stored message's sender
+    /// (per the signed-list alias map), the frame is the
+    /// author's, whichever of their devices sent the original
+    /// and whichever sent this frame. Otherwise the raw peer
+    /// id, so the apply functions reject it as NotSender (or
+    /// UnknownMessage). The alias map only ever comes from
+    /// verified signed device lists, and a revoked device
+    /// drops out of it, so this grants nothing to strangers
+    /// or revoked devices.
+    fn authorised_author(&self, message_id: Uuid, peer_id: &str) -> String {
+        if let Ok(Some(record)) = self.store.get_message(&message_id.to_string())
+            && self.canonical_identity(&record.sender_id) == self.canonical_identity(peer_id)
+        {
+            return record.sender_id;
+        }
+        peer_id.to_string()
     }
 
     /// Install the local identity's key material for handshakes.
@@ -1290,11 +1344,19 @@ impl MessagingSession {
             return Ok(HandledFrame::default());
         }
         if let Some(edit) = envelope.edit {
-            let outcome = crate::edit::apply_remote_edit(&self.store, &peer_id, &edit)?;
+            // Authorised by identity, not endpoint: an edit
+            // from any linked device of the author's identity
+            // applies, exactly like a reaction copy. Without
+            // this, a message sent from the peer's phone could
+            // never be edited from their tablet (and vice
+            // versa) — the frame was dropped as NotSender.
+            let author = self.authorised_author(edit.message_id, &peer_id);
+            let outcome = crate::edit::apply_remote_edit(&self.store, &author, &edit)?;
             return Ok(HandledFrame::with_edit(outcome));
         }
         if let Some(delete) = envelope.delete {
-            let outcome = crate::delete::apply_remote_delete(&self.store, &peer_id, &delete)?;
+            let author = self.authorised_author(delete.message_id, &peer_id);
+            let outcome = crate::delete::apply_remote_delete(&self.store, &author, &delete)?;
             if matches!(outcome, DeleteOutcome::Applied { .. }) {
                 // The message was tombstoned: drop it from the
                 // online retry queue too, so a message deleted before
@@ -1444,7 +1506,14 @@ impl MessagingSession {
     }
 
     /// Apply a reaction that arrived from a peer: store it under
-    /// the peer's id (add) or remove the peer's reaction (remove).
+    /// the peer identity's canonical id (add) or remove that
+    /// identity's reaction (remove). The sender may be any of
+    /// the identity's linked devices — or one of our own, for
+    /// the self-sync copy — so the authenticated endpoint is
+    /// canonicalised through the device-alias map first (see
+    /// [`MessagingSession::set_device_identity_aliases`]): the
+    /// reaction is one row per identity, and a removal sent
+    /// from a different device of the same identity lands.
     /// This is what makes reactions shared instead of local-only:
     /// the sender's `toggle_reaction` sends a `ReactionFrame`
     /// (see [`MessagingSession::send_reaction_via_node`]) and the
@@ -1472,16 +1541,31 @@ impl MessagingSession {
             // error, so it cannot break the receive loop.
             return Ok(());
         }
+        let canonical = self.canonical_identity(peer_id);
+        // Heal rows stored under a device endpoint before its
+        // alias was known: the same identity's reaction with
+        // this emoji under any other device id is the same
+        // reaction, so it collapses into the canonical row
+        // instead of showing twice or surviving a removal.
+        for row in self.list_reactions_for(message_id)? {
+            if row.emoji == emoji
+                && row.peer_id != canonical
+                && self.canonical_identity(&row.peer_id) == canonical
+            {
+                self.store
+                    .remove_reaction(&message_id.to_string(), &row.peer_id, emoji)?;
+            }
+        }
         if added {
             self.store.put_reaction(&ReactionRecord {
                 message_id: message_id.to_string(),
-                peer_id: peer_id.to_string(),
+                peer_id: canonical,
                 emoji: emoji.to_string(),
                 created_millis: now_millis(),
             })?;
         } else {
             self.store
-                .remove_reaction(&message_id.to_string(), peer_id, emoji)?;
+                .remove_reaction(&message_id.to_string(), &canonical, emoji)?;
         }
         Ok(())
     }
@@ -2538,6 +2622,172 @@ mod tests {
             session
                 .apply_remote_reaction("remote-peer", Uuid::now_v7(), "👍", true)
                 .is_err()
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn reaction_from_linked_device_applies_under_canonical_identity() {
+        let (store, path) = temp_store("reaction-device-copy");
+        let session = MessagingSession::new("local-peer".into(), Arc::clone(&store));
+        let message_id = Uuid::now_v7();
+        store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: Uuid::now_v7().to_string(),
+                sender_id: "local-peer".into(),
+                kind: "text".into(),
+                body: "hello".into(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: 1,
+                status: "sent".into(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            })
+            .unwrap();
+        // Before the alias is known, a copy from the peer's
+        // tablet lands under the tablet endpoint.
+        session
+            .apply_remote_reaction("peer-tablet", message_id, "👍", true)
+            .unwrap();
+        assert_eq!(
+            session.list_reactions_for(message_id).unwrap()[0].peer_id,
+            "peer-tablet"
+        );
+        // The signed list arrives: tablet + our own second
+        // device alias to their canonical identities.
+        session.set_device_identity_aliases([
+            ("peer-tablet".to_string(), "remote-peer".to_string()),
+            ("own-tablet".to_string(), "local-peer".to_string()),
+            ("remote-peer".to_string(), "remote-peer".to_string()),
+        ]);
+        assert_eq!(session.canonical_identity("peer-tablet"), "remote-peer");
+        assert_eq!(session.canonical_identity("stranger"), "stranger");
+        // The phone's copy of the same reaction collapses the
+        // tablet row into one canonical row, never two.
+        session
+            .apply_remote_reaction("remote-peer", message_id, "👍", true)
+            .unwrap();
+        let reactions = session.list_reactions_for(message_id).unwrap();
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0].peer_id, "remote-peer");
+        // Removal from the tablet removes the identity's row.
+        session
+            .apply_remote_reaction("peer-tablet", message_id, "👍", false)
+            .unwrap();
+        assert_eq!(session.list_reactions_for(message_id).unwrap().len(), 0);
+        // The self-sync copy from our own other device is our
+        // own reaction here, so toggling recognises it.
+        session
+            .apply_remote_reaction("own-tablet", message_id, "❤️", true)
+            .unwrap();
+        let reactions = session.list_reactions_for(message_id).unwrap();
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0].peer_id, "local-peer");
+        session.remove_reaction(message_id, "❤️").unwrap();
+        assert_eq!(session.list_reactions_for(message_id).unwrap().len(), 0);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn edit_delete_from_linked_device_of_author_apply() {
+        use crate::delete::DELETED_KIND;
+        let (store, path) = temp_store("edit-delete-device-copy");
+        let session = MessagingSession::new("local-peer".into(), Arc::clone(&store));
+        let conv = Uuid::now_v7();
+        let message_id = Uuid::now_v7();
+        store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: conv.to_string(),
+                // Sent from the peer's primary phone.
+                sender_id: "remote-peer".into(),
+                kind: "text".into(),
+                body: "hello".into(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: 1,
+                status: "delivered".into(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            })
+            .unwrap();
+        let edit_from = |device: &str, body: &str, edited_millis: u64| {
+            session
+                .handle_envelope(
+                    device,
+                    Envelope::for_edit(
+                        device.to_string(),
+                        conv,
+                        EditFrame {
+                            message_id,
+                            new_body: body.to_string(),
+                            edited_millis,
+                        },
+                    ),
+                )
+                .unwrap()
+                .edit
+        };
+        // Before the signed list is known, the tablet is a
+        // stranger endpoint: its edit is rejected.
+        assert_eq!(
+            edit_from("peer-tablet", "edited on tablet", 10),
+            Some(EditOutcome::NotSender { message_id })
+        );
+        // Signed list known: tablet aliases to the author, so
+        // its edit and later delete apply; a stranger's do not.
+        session
+            .set_device_identity_aliases([("peer-tablet".to_string(), "remote-peer".to_string())]);
+        assert_eq!(
+            edit_from("stranger", "hijack", 11),
+            Some(EditOutcome::NotSender { message_id })
+        );
+        assert_eq!(
+            edit_from("peer-tablet", "edited on tablet", 10),
+            Some(EditOutcome::Applied {
+                message_id,
+                edited_millis: 10
+            })
+        );
+        assert_eq!(
+            store
+                .get_message(&message_id.to_string())
+                .unwrap()
+                .unwrap()
+                .body,
+            "edited on tablet"
+        );
+        let handled = session
+            .handle_envelope(
+                "peer-tablet",
+                Envelope::for_delete(
+                    "peer-tablet".to_string(),
+                    conv,
+                    DeleteFrame {
+                        message_id,
+                        deleted_millis: 12,
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            handled.delete,
+            Some(DeleteOutcome::Applied {
+                message_id,
+                deleted_millis: 12
+            })
+        );
+        assert_eq!(
+            store
+                .get_message(&message_id.to_string())
+                .unwrap()
+                .unwrap()
+                .kind,
+            DELETED_KIND
         );
         cleanup(&path);
     }

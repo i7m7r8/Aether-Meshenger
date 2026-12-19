@@ -475,8 +475,10 @@ pub enum GeofenceTrigger {
     Both,
 }
 
-/// A receiver-local geofence. Never serialised, never sent:
-/// the sharer does not learn it exists.
+/// A receiver-local geofence. Never sent: the sharer does
+/// not learn it exists. This type has no `Serialize` impl;
+/// receiver-only persistence uses an app-local DTO written
+/// only to the encrypted store.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Geofence {
     /// Fence id (local).

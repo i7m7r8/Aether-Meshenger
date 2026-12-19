@@ -5,17 +5,16 @@
 //! aggregate per-peer route health, and the message-journey
 //! sheet shows recorded receipt events — but neither could
 //! answer "what path did *this* message take?" A direct flush
-//! that timed out, a relay bind that was rejected, a custody
-//! deposit a carrier accepted three hours later: all of that
-//! happened and none of it was kept per message. This book
+//! that timed out, a relay bind that was rejected, an online
+//! retry that expired: all of that happened and none of it
+//! was kept per message. This book
 //! keeps it, so the journey sheet can show the real hop
 //! history instead of only the route that would be tried now.
 //!
 //! Honesty and privacy rules, enforced by construction:
 //! - A hop is recorded only where the attempt really ended
-//!   (direct flush result, relay `Bound`/reject/timeout,
-//!   custody deposit created / carrier receipt verified /
-//!   deposit expired, a media chunk transfer finishing,
+//!   (direct flush result, relay `Bound`/reject/timeout, a
+//!   media chunk transfer finishing,
 //!   one group member's fan-out copy being sent / queued /
 //!   failing, or an edit / delete / reaction frame's
 //!   fan-out copy reaching — or failing to reach — one
@@ -28,15 +27,15 @@
 //!   frames are best-effort with no retry queue, so their
 //!   undeliverable copies record `Failed`, never a
 //!   `Queued` that would imply a later flush; reactions
-//!   do have a pending-delivery queue, so theirs record
-//!   the real queued / sent / failed / expired lifecycle.
-//! - `CarrierAccepted` is custody acceptance, never delivery;
-//!   `RelayBound` is a bound relay session, never delivery.
+//!   retry only inside the short online window, so theirs
+//!   record the real queued / sent / failed / expired
+//!   lifecycle within that window.
+//! - `RelayBound` is a bound relay session, never delivery.
 //!   Delivery still needs the recipient's own receipt.
 //! - The book is local-only state for the encrypted store:
-//!   it is never transmitted, so a carrier or relay learns
-//!   nothing from it. Peer ids are kept only so the owner can
-//!   see who carried their mail.
+//!   it is never transmitted, so a relay learns nothing from
+//!   it. Peer ids are kept only so the owner can see which
+//!   peer a copy was aimed at.
 //! - Bounded: at most [`MAX_HOPS_PER_MESSAGE`] hops per
 //!   message (earlier ones are counted in `dropped_earlier`,
 //!   never silently vanished), at most
@@ -80,17 +79,20 @@ pub enum HopOutcome {
     Failed,
     /// The attempt timed out (direct flush, relay bind).
     TimedOut,
-    /// A sealed custody copy was created and is waiting for
-    /// a carrier peer.
-    Deposited,
-    /// A carrier's verified receipt: custody accepted.
-    /// Never presented as delivery.
-    CarrierAccepted,
-    /// A custody deposit expired before any carrier took it.
+    /// The online-retry window expired before the copy
+    /// could be sent; it was marked failed, never held for
+    /// an offline peer.
     Expired,
-    /// No dial was possible (no address, bulk deferral): the
-    /// copy was queued for a later flush. Never delivery.
+    /// No dial was possible yet (no address, bulk
+    /// deferral): the copy is in the short online-retry
+    /// window. Never delivery.
     Queued,
+    /// An outcome from an older/newer build (e.g. the
+    /// removed custody deposit/receipt outcomes in a
+    /// persisted hop book). Parses so the book still loads;
+    /// never recorded by this build.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What one hop was carrying. Older records have no scope
@@ -98,8 +100,7 @@ pub enum HopOutcome {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HopScope {
-    /// The message envelope itself (1:1 flush, relay,
-    /// custody).
+    /// The message envelope itself (1:1 flush, relay).
     #[default]
     Message,
     /// A media chunk transfer (header + chunks) for the
@@ -142,7 +143,7 @@ pub struct RouteHop {
     #[serde(default, skip_serializing_if = "HopScope::is_message")]
     pub scope: HopScope,
     /// Peer the attempt was aimed at (recipient for
-    /// direct/relay, carrier for a custody receipt), when
+    /// direct/relay, relay peer), when
     /// known. Local-only, never transmitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
@@ -277,10 +278,10 @@ mod tests {
         assert!(!book.record("m1", hop(RouteKind::Direct, HopOutcome::TimedOut, 1_500)));
         // Same outcome after the window: a real retry.
         assert!(book.record("m1", hop(RouteKind::Direct, HopOutcome::TimedOut, 60_000)));
-        assert!(book.record("m1", hop(RouteKind::Custody, HopOutcome::Deposited, 61_000)));
+        assert!(book.record("m1", hop(RouteKind::Relay, HopOutcome::Queued, 61_000)));
         let record = book.get("m1").expect("recorded");
         assert_eq!(record.hops.len(), 3);
-        assert_eq!(record.hops[2].outcome, HopOutcome::Deposited);
+        assert_eq!(record.hops[2].outcome, HopOutcome::Queued);
         assert_eq!(record.dropped_earlier, 0);
     }
 

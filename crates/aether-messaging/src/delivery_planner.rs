@@ -45,11 +45,13 @@ pub enum RouteKind {
     Direct,
     /// Through a consenting peer relay.
     Relay,
-    /// Legacy offline custody route from older builds. Kept
-    /// only so persisted planner books still deserialize; it
-    /// is never offered or planned — online-only P2P has no
+    /// A route kind from an older/newer build (e.g. the
+    /// removed offline custody route in a persisted planner
+    /// book). Parses so the book still loads; it is never
+    /// offered or planned — online-only P2P has no
     /// store-and-forward custody.
-    Custody,
+    #[serde(other)]
+    Unknown,
 }
 
 impl RouteKind {
@@ -58,14 +60,14 @@ impl RouteKind {
 
     /// Energy/privacy surcharge in expected-cost milliseconds:
     /// relay exposes metadata to a third peer, so it must
-    /// *win on evidence*, not by default. Legacy custody is
-    /// priced out and filtered from every plan.
+    /// *win on evidence*, not by default. `Unknown` (legacy
+    /// offline routes) is priced out and filtered from plans.
     fn surcharge_ms(self) -> f64 {
         match self {
             Self::Lan => 0.0,
             Self::Direct => 50.0,
             Self::Relay => 400.0,
-            Self::Custody => 1_000_000.0,
+            Self::Unknown => 1_000_000.0,
         }
     }
 
@@ -75,7 +77,7 @@ impl RouteKind {
             Self::Lan => 80.0,
             Self::Direct => 600.0,
             Self::Relay => 1_200.0,
-            Self::Custody => 5_000.0,
+            Self::Unknown => 5_000.0,
         }
     }
 }
@@ -147,7 +149,8 @@ pub const RETRY_MIN_MILLIS: u64 = 2_000;
 /// short online window while the app is running; after that
 /// the message is failed, not queued for an offline peer.
 pub const RETRY_MAX_MILLIS: u64 = 30_000;
-/// Peers tracked at most; oldest-sampled entries are pruned.
+/// Tracked peers have no fixed limit (Jami-style);
+/// kept as `usize::MAX` for API compatibility.
 pub const MAX_TRACKED_PEERS: usize = usize::MAX;
 
 const EWMA_ALPHA: f64 = 0.35;
@@ -259,7 +262,7 @@ impl DeliveryPlanner {
         };
         let mut ranked: Vec<(RouteKind, RouteHealth)> = offered
             .iter()
-            .filter(|&&k| k != RouteKind::Custody)
+            .filter(|&&k| k != RouteKind::Unknown)
             .map(|&k| (k, health_of(k)))
             .collect();
         ranked.sort_by(|a, b| {
@@ -336,7 +339,7 @@ impl DeliveryPlanner {
         let plan = self.plan(peer_id, offered, PlanConstraints::default(), 0, now_millis);
         let mut rows: Vec<RouteExplanation> = offered
             .iter()
-            .filter(|&&kind| kind != RouteKind::Custody)
+            .filter(|&&kind| kind != RouteKind::Unknown)
             .map(|&kind| {
                 let health = self.health(peer_id, kind);
                 let samples = health.map_or(0, |h| h.samples);

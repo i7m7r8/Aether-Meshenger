@@ -523,6 +523,20 @@ pub struct StoryBook {
     seen: BTreeSet<Uuid>,
     /// Our story id -> viewer peer id -> first viewed millis.
     viewers: BTreeMap<Uuid, BTreeMap<String, u64>>,
+    /// Author-bound delete tombstones, kept until the story
+    /// would have expired. A DHT-mailbox post can arrive
+    /// after its delete deposit; without this it would
+    /// resurrect a story the author already deleted.
+    #[serde(default)]
+    deleted: Vec<DeletedStory>,
+}
+
+/// One author-bound story delete tombstone.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct DeletedStory {
+    author: String,
+    story_id: Uuid,
+    expires_millis: u64,
 }
 
 impl StoryBook {
@@ -612,14 +626,22 @@ impl StoryBook {
     /// Delete one of our own stories; returns the frame to fan
     /// out, or `None` when it is not ours / already gone.
     pub fn delete_own(&mut self, local_peer_id: &str, story_id: Uuid) -> Option<StoryFrame> {
-        let before = self.stories.len();
+        let expires_millis = self
+            .stories
+            .iter()
+            .find(|story| story.id == story_id && story.author == local_peer_id)
+            .map(|story| story.created_millis.saturating_add(STORY_TTL_MILLIS))?;
         self.stories
             .retain(|story| !(story.id == story_id && story.author == local_peer_id));
-        if self.stories.len() == before {
-            return None;
-        }
         self.seen.remove(&story_id);
         self.viewers.remove(&story_id);
+        self.deleted
+            .retain(|entry| !(entry.author == local_peer_id && entry.story_id == story_id));
+        self.deleted.push(DeletedStory {
+            author: local_peer_id.to_string(),
+            story_id,
+            expires_millis,
+        });
         Some(StoryFrame {
             peer_id: local_peer_id.to_string(),
             story_id,
@@ -676,7 +698,13 @@ impl StoryBook {
                     created_millis: *created_millis,
                     media: media.clone(),
                 };
-                if !story.is_live(now_millis) {
+                if !story.is_live(now_millis)
+                    || self.deleted.iter().any(|entry| {
+                        entry.author == envelope_sender
+                            && entry.story_id == frame.story_id
+                            && now_millis <= entry.expires_millis
+                    })
+                {
                     return StoryOutcome::Ignored;
                 }
                 if self
@@ -691,14 +719,27 @@ impl StoryBook {
             }
             StoryAction::MediaChunk { .. } | StoryAction::Unknown => StoryOutcome::Ignored,
             StoryAction::Delete => {
-                let before = self.stories.len();
+                // Record an author-bound tombstone even when
+                // the post has not arrived yet (DHT deposits
+                // can land out of order); a delete from anyone
+                // else only tombstones their own author name
+                // and cannot block the real author's post.
+                if self.deleted.iter().any(|entry| {
+                    entry.author == envelope_sender
+                        && entry.story_id == frame.story_id
+                        && now_millis <= entry.expires_millis
+                }) {
+                    return StoryOutcome::Ignored;
+                }
                 self.stories.retain(|story| {
                     !(story.id == frame.story_id && story.author == envelope_sender)
                 });
-                if self.stories.len() == before {
-                    return StoryOutcome::Ignored;
-                }
                 self.seen.remove(&frame.story_id);
+                self.deleted.push(DeletedStory {
+                    author: envelope_sender.to_string(),
+                    story_id: frame.story_id,
+                    expires_millis: now_millis.saturating_add(STORY_TTL_MILLIS),
+                });
                 StoryOutcome::Deleted
             }
             StoryAction::Viewed { viewed_millis } => {
@@ -748,6 +789,8 @@ impl StoryBook {
         self.stories.retain(|story| live.contains(&story.id));
         self.seen.retain(|id| live.contains(id));
         self.viewers.retain(|id, _| live.contains(id));
+        self.deleted
+            .retain(|entry| now_millis <= entry.expires_millis);
         before - self.stories.len()
     }
 
@@ -1146,6 +1189,40 @@ mod tests {
         let own = book.own_stories("me", 1_000);
         assert_eq!(own.len(), 1);
         assert!(book.live_story_media_paths(1_000).is_empty());
+    }
+
+    #[test]
+    fn delete_before_post_tombstones_only_that_author() {
+        let mut book = StoryBook::new();
+        let post = post_frame("bob", "later", 1_000);
+        // Mallory's delete cannot block Bob's post.
+        let forged = StoryFrame {
+            peer_id: "mallory".into(),
+            story_id: post.story_id,
+            action: StoryAction::Delete,
+        };
+        book.apply_remote("mallory", "me", &forged, 1_100);
+        assert_eq!(
+            book.apply_remote("bob", "me", &post, 1_200),
+            StoryOutcome::Posted
+        );
+        // Bob's own delete arriving before a re-delivered
+        // post (DHT out-of-order) keeps it deleted.
+        let mut book = StoryBook::new();
+        let delete = StoryFrame {
+            peer_id: "bob".into(),
+            story_id: post.story_id,
+            action: StoryAction::Delete,
+        };
+        assert_eq!(
+            book.apply_remote("bob", "me", &delete, 1_100),
+            StoryOutcome::Deleted
+        );
+        assert_eq!(
+            book.apply_remote("bob", "me", &post, 1_200),
+            StoryOutcome::Ignored
+        );
+        assert!(book.stories_of("bob", 1_200).is_empty());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-// Removed 2026-12-19 by owner directive: online-only P2P.
-// Keeping DHT mailbox chunks alive for a later fetch is an
-// offline feature; deleted from the build. This tombstone
-// overwrites legacy copies on snapshot push.
+// Removed 2026-12-19 by owner directive: Aether is an ONLINE
+// P2P messenger. The DHT storage checker/keeper (keeping mailbox records alive until fetched) is deleted from the build; this
+// tombstone overwrites legacy copies on snapshot push,
+// which cannot delete files. Delivery is direct / LAN /
+// live peer relay with a short online retry, then failed.

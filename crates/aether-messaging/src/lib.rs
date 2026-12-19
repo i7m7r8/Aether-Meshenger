@@ -5,12 +5,13 @@
 //!
 //! A message is a JSON envelope, encrypted with the Double Ratchet
 //! session for its conversation (see `aether-crypto`), then sent as a
-//! single P2P frame (see `aether-p2p`). There is no message server:
-//! A message moves live while the recipient is reachable now
-//! (direct, LAN, or a live peer relay), with a short online
-//! retry while both peers/app are running. If the recipient
-//! is not online now it fails honestly: online-only P2P, no
-//! offline mailbox, no store-and-forward, no custody deposit.
+//! single P2P frame (see `aether-p2p`). There is no message server
+//! and no offline delivery (owner directive, 2026-12-19): a
+//! message moves only while the recipient is reachable now —
+//! direct, LAN, or a live peer relay — with a short in-session
+//! online retry, then it is marked failed for manual resend.
+//! Nothing is published to a DHT mailbox, deposited with a
+//! carrier, or held for a peer who returns later.
 //!
 //! Feature scope in v1:
 //! - Text, replies, reactions, images/video, voice notes, files,
@@ -65,7 +66,6 @@ pub mod schedule;
 pub mod seen;
 pub mod session;
 pub mod sos;
-pub mod sos_mailbox;
 pub mod stories;
 pub mod transfer;
 pub mod types;
@@ -139,11 +139,9 @@ pub use polls::{
     create_poll, percentages, tally, total_ballots, voter_choices,
 };
 pub use prekey_dht::{
-    AdvertisementLookup, PREKEY_ADVERTISEMENT_VERSION, PrekeyAdvertisement, PrekeyDhtError,
-    RENDEZVOUS_REANNOUNCE_MILLIS, announce_rendezvous, announce_secret_rendezvous,
-    is_lan_candidate, lookup_prekey_advertisement, lookup_rendezvous, lookup_secret_rendezvous,
-    prekey_record_salt, publish_prekey_advertisement, rendezvous_reannounce_delay_millis,
-    secret_prekey_record_salt, select_advertisement,
+    PrekeyDhtError, RENDEZVOUS_REANNOUNCE_MILLIS, announce_rendezvous, announce_secret_rendezvous,
+    is_lan_candidate, lookup_rendezvous, lookup_secret_rendezvous,
+    rendezvous_reannounce_delay_millis,
 };
 pub use prekeys::{
     INFOHASH_LEN, MAX_ONE_TIME_PREKEYS, OneTimePrekey, PrekeyBundle, PrekeyEncapsulation,
@@ -156,7 +154,7 @@ pub use presence::{
     PRESENCE_HEARTBEAT_MILLIS, PRESENCE_KIND, PRESENCE_TTL_MILLIS, PresenceFrame,
     PresenceHeartbeat, PresencePrivacy, PresenceState, PresenceStatus, PresenceTracker,
 };
-pub use queue::OnlineRetryQueue;
+pub use queue::{ONLINE_RETRY_WINDOW_MILLIS, OnlineRetryQueue};
 pub use route_hops::{
     HOP_RETENTION_MILLIS, HopOutcome, HopScope, MAX_HOPS_PER_MESSAGE, MAX_TRACKED_MESSAGES,
     MessageHops, RouteHop, RouteHopBook,
@@ -174,11 +172,6 @@ pub use sos::{
     SOS_ACK_DEFAULT_HOPS, SOS_ACK_FRAME_KIND, SOS_ALERT_FRAME_KIND, SOS_CANCEL_FRAME_KIND,
     SOS_DEFAULT_HOPS, SOS_DEFAULT_TTL_MILLIS, SosAck, SosAckRoute, SosAlert, SosBook, SosCancel,
     SosDecision, SosKind, SosLocation, SosRecord, TrustedCircle,
-};
-pub use sos_mailbox::{
-    SOS_MAILBOX_CHUNK_BYTES, SOS_MAILBOX_MAX_CHUNKS, SOS_MAILBOX_VERSION, SosMailboxDeposit,
-    SosMailboxLookup, SosMailboxPayload, SosMailboxReceipt, SosMailboxSlot, build_deposit,
-    chunk_salt, fetch_sos_mailbox, open_deposit, publish_sos_mailbox, slot_salt,
 };
 pub use stories::{
     MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, STORY_CHUNK_BYTES,
@@ -214,7 +207,8 @@ pub use view_once::{
 pub use whiteboard::{
     CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_WIDTH_MAX, CanvasBoard,
     CanvasBook, CanvasOp, CanvasOutcome, CanvasPoint, CanvasStroke, POINTS_PER_SEGMENT,
-    clamp_point, segment_ops, simplify_points,
+    SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_TOMBSTONES_PER_CHUNK, clamp_point, segment_ops,
+    simplify_points,
 };
 
 /// Errors returned by this crate.

@@ -26,10 +26,15 @@
 //!   survive. Two concurrent clears converge on the higher
 //!   epoch.
 //! - A member who was offline (or just joined) asks for a
-//!   snapshot; any member answers with the full board and
-//!   the requester merges it (union of strokes and
-//!   tombstones at the highest epoch). Merging is
-//!   idempotent and commutative.
+//!   snapshot; any member answers with the full board as
+//!   bounded snapshot chunks (see
+//!   [`SNAPSHOT_POINTS_PER_CHUNK`]) and the requester
+//!   merges each chunk as it arrives (union of strokes
+//!   and tombstones at the highest epoch). A board of any
+//!   size is simply more chunks — never one oversized
+//!   frame, never refused. Merging is idempotent and
+//!   commutative, so chunks may arrive in any order, be
+//!   duplicated, or interleave with live ops.
 //!
 //! Coordinates are normalised to `0..=10000` on both axes,
 //! so the same board renders identically on a 360px phone
@@ -56,6 +61,14 @@ pub const CANVAS_COORD_MAX: i32 = 10_000;
 pub const POINTS_PER_SEGMENT: usize = 256;
 /// Widest stroke width, normalised units (5% of board).
 pub const CANVAS_WIDTH_MAX: u32 = 500;
+/// Points carried by one snapshot chunk frame. A transport
+/// chunk size, not a feature limit: a board of any size is
+/// more chunks. At ~14 JSON bytes per point plus stroke
+/// metadata this keeps every snapshot frame well under
+/// 64 KiB, far inside the ratchet frame bound.
+pub const SNAPSHOT_POINTS_PER_CHUNK: usize = 2048;
+/// Tombstone ids carried by one snapshot chunk frame.
+pub const SNAPSHOT_TOMBSTONES_PER_CHUNK: usize = 512;
 
 /// One normalised point, `0..=CANVAS_COORD_MAX` per axis.
 pub type CanvasPoint = [i32; 2];
@@ -163,8 +176,37 @@ pub enum CanvasOp {
         /// Requester peer id (must equal the frame sender).
         author: String,
     },
-    /// Full board state answering a sync request. Sent to
-    /// the requester only, never fanned out.
+    /// One bounded chunk of a full-board snapshot answering
+    /// a sync request. Sent to the requester only, never
+    /// fanned out. Strokes may be split across chunks at
+    /// segment boundaries; each chunk merges independently
+    /// (idempotent, any order), so a board of any size
+    /// converges chunk by chunk. `index`/`total` are
+    /// progress/diagnostic only — merge never waits for
+    /// the whole set.
+    SnapshotChunk {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Sender peer id (must equal the frame sender).
+        author: String,
+        /// Board epoch every chunk of this snapshot shares.
+        epoch: u64,
+        /// Id shared by every chunk of one snapshot answer.
+        snapshot_id: Uuid,
+        /// Chunk index within the answer (`< total`).
+        index: u32,
+        /// Total chunks in the answer.
+        total: u32,
+        /// Stroke pieces in this chunk (whole segments).
+        strokes: Vec<CanvasStroke>,
+        /// Erased stroke ids in this chunk (tombstones).
+        tombstones: Vec<Uuid>,
+    },
+    /// Legacy whole-board snapshot in one frame, kept so
+    /// older builds' answers still merge. New code answers
+    /// with [`CanvasOp::SnapshotChunk`]s via
+    /// [`CanvasBoard::snapshot_ops`], which has no size
+    /// bound.
     Snapshot {
         /// Conversation the board belongs to.
         conversation_id: Uuid,
@@ -196,6 +238,9 @@ impl CanvasOp {
             | Self::SyncRequest {
                 conversation_id, ..
             }
+            | Self::SnapshotChunk {
+                conversation_id, ..
+            }
             | Self::Snapshot {
                 conversation_id, ..
             } => *conversation_id,
@@ -211,6 +256,7 @@ impl CanvasOp {
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
+            | Self::SnapshotChunk { author, .. }
             | Self::Snapshot { author, .. } => author,
         }
     }
@@ -310,7 +356,81 @@ impl CanvasBoard {
             .map(|stroke| stroke.id)
     }
 
-    /// Snapshot op carrying this board, for a sync answer.
+    /// Bounded snapshot chunk ops carrying this whole
+    /// board, for a sync answer of any size. Tombstone
+    /// chunks come first (so an erased stroke the
+    /// requester still holds dies before live pieces
+    /// land), then stroke pieces split at segment
+    /// boundaries, each chunk within
+    /// [`SNAPSHOT_POINTS_PER_CHUNK`] points /
+    /// [`SNAPSHOT_TOMBSTONES_PER_CHUNK`] tombstones. An
+    /// empty board still answers with one empty chunk, so
+    /// the requester adopts the epoch (a clear it missed
+    /// converges). Unlimited: a bigger board is more
+    /// chunks, never a refused or oversized frame.
+    #[must_use]
+    pub fn snapshot_ops(&self, conversation_id: Uuid, author: &str) -> Vec<CanvasOp> {
+        let mut chunks: Vec<(Vec<CanvasStroke>, Vec<Uuid>)> = Vec::new();
+        let tombstones: Vec<Uuid> = self.tombstones.iter().copied().collect();
+        for group in tombstones.chunks(SNAPSHOT_TOMBSTONES_PER_CHUNK) {
+            chunks.push((Vec::new(), group.to_vec()));
+        }
+        let mut current: Vec<CanvasStroke> = Vec::new();
+        let mut current_points = 0usize;
+        for stroke in self.ordered_strokes() {
+            let mut piece = CanvasStroke {
+                segments: BTreeMap::new(),
+                ..stroke.clone()
+            };
+            for (index, points) in &stroke.segments {
+                if current_points > 0 && current_points + points.len() > SNAPSHOT_POINTS_PER_CHUNK {
+                    if !piece.segments.is_empty() {
+                        current.push(std::mem::replace(
+                            &mut piece,
+                            CanvasStroke {
+                                segments: BTreeMap::new(),
+                                ..stroke.clone()
+                            },
+                        ));
+                    }
+                    chunks.push((std::mem::take(&mut current), Vec::new()));
+                    current_points = 0;
+                }
+                piece.segments.insert(*index, points.clone());
+                current_points += points.len();
+            }
+            // Keep segment-less strokes (defensive; live
+            // strokes always have segments) so the answer
+            // is the whole board, not a filtered subset.
+            if !piece.segments.is_empty() || stroke.segments.is_empty() {
+                current.push(piece);
+            }
+        }
+        if !current.is_empty() || chunks.is_empty() {
+            chunks.push((current, Vec::new()));
+        }
+        let snapshot_id = Uuid::new_v4();
+        let total = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(index, (strokes, tombstones))| CanvasOp::SnapshotChunk {
+                conversation_id,
+                author: author.to_string(),
+                epoch: self.epoch,
+                snapshot_id,
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                total,
+                strokes,
+                tombstones,
+            })
+            .collect()
+    }
+
+    /// Legacy whole-board snapshot op in one frame. Kept
+    /// for wire compatibility; sync answers use
+    /// [`CanvasBoard::snapshot_ops`] so board size is
+    /// never bounded by one frame.
     #[must_use]
     pub fn snapshot_op(&self, conversation_id: Uuid, author: &str) -> CanvasOp {
         CanvasOp::Snapshot {
@@ -381,6 +501,19 @@ impl CanvasBoard {
                 CanvasOutcome::Cleared
             }
             CanvasOp::SyncRequest { .. } => CanvasOutcome::SyncRequested,
+            CanvasOp::SnapshotChunk {
+                epoch,
+                index,
+                total,
+                strokes,
+                tombstones,
+                ..
+            } => {
+                if *total == 0 || index >= total {
+                    return CanvasOutcome::Invalid;
+                }
+                self.merge_snapshot(*epoch, strokes, tombstones)
+            }
             CanvasOp::Snapshot {
                 epoch,
                 strokes,
@@ -770,6 +903,144 @@ mod tests {
             assert_eq!(board.apply("alice", op), CanvasOutcome::SegmentApplied);
         }
         assert_eq!(board.ordered_strokes()[0].points().len(), 5000);
+    }
+
+    #[test]
+    fn snapshot_chunks_bounded_and_converge_unlimited_board() {
+        let conversation = Uuid::nil();
+        let mut alice = CanvasBoard::default();
+        // 300 strokes x 256 points: far beyond one frame.
+        for n in 0..300i32 {
+            let points: Vec<CanvasPoint> = (0..256).map(|i| [(n + i) % 10_000, i]).collect();
+            alice.apply("alice", &segment("alice", Uuid::new_v4(), 0, 0, points));
+        }
+        let ops = alice.snapshot_ops(conversation, "alice");
+        assert!(ops.len() > 1, "huge board must be many chunks");
+        for op in &ops {
+            let CanvasOp::SnapshotChunk {
+                index,
+                total,
+                strokes,
+                tombstones,
+                ..
+            } = op
+            else {
+                panic!("sync answer must be chunks, not one frame");
+            };
+            assert!(index < total);
+            assert_eq!(*total as usize, ops.len());
+            let points: usize = strokes
+                .iter()
+                .flat_map(|s| s.segments.values())
+                .map(Vec::len)
+                .sum();
+            assert!(points <= SNAPSHOT_POINTS_PER_CHUNK);
+            assert!(tombstones.len() <= SNAPSHOT_TOMBSTONES_PER_CHUNK);
+            let frame = op.to_custom_frame().expect("serialise");
+            assert!(
+                frame.payload_json.len() < 64 * 1024,
+                "chunk frame stays small: {}",
+                frame.payload_json.len()
+            );
+            // Wire round-trip keeps the chunk intact.
+            assert_eq!(
+                CanvasOp::from_custom_frame(&frame).expect("parse"),
+                Some(op.clone())
+            );
+        }
+        // Reverse order + duplicates still converge exactly.
+        let mut bob = CanvasBoard::default();
+        for op in ops.iter().rev() {
+            assert_eq!(bob.apply("alice", op), CanvasOutcome::SnapshotMerged);
+            assert_eq!(bob.apply("alice", op), CanvasOutcome::SnapshotMerged);
+        }
+        assert_eq!(bob.ordered_strokes().len(), 300);
+        let total_points: usize = bob.ordered_strokes().iter().map(|s| s.points().len()).sum();
+        assert_eq!(total_points, 300 * 256);
+    }
+
+    #[test]
+    fn snapshot_chunks_split_huge_stroke_and_tombstones() {
+        let conversation = Uuid::nil();
+        let mut alice = CanvasBoard::default();
+        // One stroke with 40 segments (10240 points) splits
+        // across chunks at segment boundaries.
+        let stroke = Uuid::new_v4();
+        for index in 0..40u32 {
+            alice.apply(
+                "alice",
+                &segment(
+                    "alice",
+                    stroke,
+                    0,
+                    index,
+                    (0..256).map(|i| [i, i]).collect(),
+                ),
+            );
+        }
+        // 2000 tombstones chunk separately, first.
+        let mut bob = CanvasBoard::default();
+        for _ in 0..2000 {
+            let erased = Uuid::new_v4();
+            bob.apply("alice", &segment("alice", erased, 0, 0, vec![[1, 1]]));
+            alice.apply(
+                "alice",
+                &CanvasOp::Erase {
+                    conversation_id: conversation,
+                    stroke_id: erased,
+                    author: "alice".to_string(),
+                },
+            );
+        }
+        let ops = alice.snapshot_ops(conversation, "alice");
+        let tombstone_chunks = ops
+            .iter()
+            .filter(|op| {
+                matches!(op, CanvasOp::SnapshotChunk { tombstones, .. } if !tombstones.is_empty())
+            })
+            .count();
+        assert_eq!(
+            tombstone_chunks,
+            2000usize.div_ceil(SNAPSHOT_TOMBSTONES_PER_CHUNK)
+        );
+        for op in &ops {
+            assert_eq!(bob.apply("alice", op), CanvasOutcome::SnapshotMerged);
+        }
+        // Erased strokes died, the huge stroke is whole.
+        assert_eq!(bob.ordered_strokes().len(), 1);
+        assert_eq!(bob.ordered_strokes()[0].points().len(), 40 * 256);
+    }
+
+    #[test]
+    fn snapshot_chunk_invalid_index_and_empty_board_epoch() {
+        let mut board = CanvasBoard::default();
+        board.apply(
+            "alice",
+            &segment("alice", Uuid::new_v4(), 0, 0, vec![[0, 0]]),
+        );
+        let bad = CanvasOp::SnapshotChunk {
+            conversation_id: Uuid::nil(),
+            author: "alice".to_string(),
+            epoch: 0,
+            snapshot_id: Uuid::new_v4(),
+            index: 3,
+            total: 3,
+            strokes: Vec::new(),
+            tombstones: Vec::new(),
+        };
+        assert_eq!(board.apply("alice", &bad), CanvasOutcome::Invalid);
+        assert_eq!(board.ordered_strokes().len(), 1);
+        // Empty board at a newer epoch: one empty chunk
+        // still carries the clear to the requester.
+        let cleared = CanvasBoard {
+            epoch: 5,
+            ..CanvasBoard::default()
+        };
+        let ops = cleared.snapshot_ops(Uuid::nil(), "alice");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(board.apply("alice", &ops[0]), CanvasOutcome::SnapshotMerged);
+        assert_eq!(board.epoch, 5);
+        assert!(board.ordered_strokes().is_empty());
     }
 
     #[test]

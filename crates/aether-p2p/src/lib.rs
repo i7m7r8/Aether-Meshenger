@@ -85,6 +85,7 @@ pub use search::{
     EndpointIdResolver, EndpointSearchResult, parse_endpoint_id, search_by_endpoint_id,
     search_by_endpoint_id_text, search_by_endpoint_id_with_timeout, search_with_resolver,
 };
+pub use transport::QuicDiagnostics;
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]
