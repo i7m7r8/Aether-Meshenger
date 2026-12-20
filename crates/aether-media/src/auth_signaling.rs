@@ -873,8 +873,8 @@ fn validate_payload(payload: &CallSignaling) -> Result<()> {
                             return Err(invalid("ICE candidate address not allowed"));
                         }
                     }
-                    "sdpMid" | "usernameFragment" => {
-                        if !field.is_null() && field.as_str().is_none_or(|text| text.len() > 256) {
+                    "sdpMid" | "usernameFragment" | "url" => {
+                        if !field.is_null() && field.as_str().is_none_or(|text| text.len() > 512) {
                             return Err(invalid("ICE candidate field out of range"));
                         }
                     }

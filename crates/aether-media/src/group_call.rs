@@ -403,10 +403,10 @@ impl GroupCallSession {
             .filter(|capacity| live.contains(capacity.peer_id.as_str()))
             .cloned()
             .collect();
-        let supplied: std::collections::BTreeSet<&str> =
-            owned.iter().map(|c| c.peer_id.as_str()).collect();
+        let supplied: std::collections::BTreeSet<String> =
+            owned.iter().map(|c| c.peer_id.clone()).collect();
         for peer_id in &live {
-            if !supplied.contains(peer_id) {
+            if !supplied.contains(*peer_id) {
                 owned.push(crate::relay_tree::RelayCapacity::new(peer_id));
             }
         }
@@ -1119,9 +1119,15 @@ mod tests {
         call.admit("a", 0).unwrap();
         call.admit("b", 0).unwrap();
         call.admit("c", 0).unwrap();
+        // Invitees are not sources yet: one copy (our own
+        // stream) per tree neighbour. Neighbour count
+        // itself depends on the call-id-seeded tree shape,
+        // so assert the accounting identity, not a degree.
+        let neighbors = call.relay_tree(&[]).neighbors("me").len() as u64;
+        assert!((1..=3).contains(&neighbors));
         assert_eq!(
             call.estimated_uplink_bps(),
-            3 * (VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS)
+            neighbors * (VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS)
         );
         assert!(!call.uplink_fits(1_000_000));
         assert!(call.uplink_fits(10_000_000));
@@ -1240,32 +1246,46 @@ mod tests {
 
     #[test]
     fn leg_demands_count_forwarded_stream_copies() {
-        let mut call = video_call();
-        for peer in ["a", "b", "c"] {
-            call.admit(peer, 0).unwrap();
-        }
+        // Tree shape is seeded by call id; pick (determin-
+        // istically) a call where the host is an internal
+        // relay with at least two neighbours.
+        let mut call = (1_u128..100)
+            .find_map(|seed| {
+                let mut call =
+                    GroupCallSession::new(Uuid::from_u128(seed), GroupCallKind::Video, "me", 0)
+                        .unwrap();
+                for i in 0..9 {
+                    call.admit(&format!("peer{i}"), 0).unwrap();
+                }
+                (call.relay_tree(&[]).neighbors("me").len() >= 2).then_some(call)
+            })
+            .expect("some seed gives the host two neighbours");
         // Invitees are not sources yet: one copy per leg.
         assert!(call.leg_demands().iter().all(|leg| leg.stream_copies == 1));
-        assert_eq!(
-            call.estimated_uplink_bps(),
-            3 * (VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS)
-        );
-        // All joined: host sends every source to every
-        // neighbour (4 joined - 1 in each neighbour's
-        // component = 3 copies per leg, 9 total).
-        for peer in ["a", "b", "c"] {
-            call.set_leg(peer, LegState::Connected).unwrap();
+        // All joined: per-leg copies are the joined sources
+        // outside each neighbour's component, summing to
+        // the tree's exact stream-copy count for the host
+        // — strictly more than the leg count, because the
+        // host forwards other participants' streams.
+        for i in 0..9 {
+            call.set_leg(&format!("peer{i}"), LegState::Connected)
+                .unwrap();
         }
         let demands = call.leg_demands();
-        assert_eq!(demands.len(), 3);
-        assert!(demands.iter().all(|leg| leg.stream_copies == 3));
+        let total_copies: usize = demands.iter().map(|leg| leg.stream_copies).sum();
+        assert_eq!(total_copies, call.relay_tree(&[]).stream_copies("me"));
+        assert!(
+            total_copies > demands.len(),
+            "copies {total_copies} vs legs {}",
+            demands.len()
+        );
         assert_eq!(
             call.estimated_uplink_bps(),
-            9 * (VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS)
+            total_copies as u64 * (VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS)
         );
         let budget = call.fanout_budget(Some(8_000_000));
-        assert_eq!(budget.copies, 3);
-        assert_eq!(budget.stream_copies, 9);
+        assert_eq!(budget.copies, demands.len());
+        assert_eq!(budget.stream_copies, total_copies);
     }
 
     #[test]

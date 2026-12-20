@@ -738,6 +738,9 @@ impl PeerConnectionEventHandler for CallEventHandler {
         // always-relay mode exists to hide. Candidates the
         // peer's policy would refuse (loopback, link-local)
         // are not signalled at all.
+        // The gathering-server URL (our TURN server) is
+        // local-only metadata; the peer never needs it.
+        init.url = None;
         init.candidate = strip_related_address(&init.candidate);
         if !init.candidate.is_empty() && !remote_ice_candidate_allowed(&init.candidate) {
             return;
@@ -1576,6 +1579,7 @@ pub async fn handle_ice_candidate(
             .username_fragment
             .as_ref()
             .is_some_and(|ufrag| ufrag.len() > 256)
+        || init.url.as_ref().is_some_and(|url| url.len() > 512)
     {
         return Err(MediaError::WebRtc(
             "ICE candidate field size out of range".into(),

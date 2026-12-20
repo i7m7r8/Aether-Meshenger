@@ -117,9 +117,14 @@ fn soft_clip(sum: i64) -> i16 {
     // sample count is unbounded, and an i32 sum would
     // overflow (panic in debug, wrap in release) once
     // enough full-scale voices mixed at once.
+    // tanh: linear near zero (tanh x ≈ x, so quiet mixes
+    // keep their level) and smoothly saturating at full
+    // scale. The previous x/(1+|x|) halved a full-scale
+    // sum (-6 dB), so two loud voices mixed *quieter*
+    // than one voice alone after the 1/sqrt(n) headroom.
     #[expect(clippy::cast_precision_loss)]
     let x = sum as f64 / f64::from(i16::MAX);
-    let y = x / (1.0 + x.abs());
+    let y = x.tanh();
     #[expect(clippy::cast_possible_truncation)] // |y| < 1, scaled to i16 range
     let sample = (y * f64::from(i16::MAX)) as i32;
     i16::try_from(sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)

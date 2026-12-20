@@ -898,7 +898,10 @@ mod tests {
             Err(SframeError::AuthenticationFailed)
         );
         let mut header_flip = sealed.clone();
-        header_flip[13] ^= 1;
+        // Counter 1 -> 257: in range, so this reaches AEAD
+        // (flipping the low bit would make counter 0, which
+        // is refused as malformed before verification).
+        header_flip[12] ^= 1;
         assert_eq!(
             bob.open("alice", AUDIO, &header_flip),
             Err(SframeError::AuthenticationFailed)
@@ -1021,6 +1024,10 @@ mod tests {
         // alice that passes AEAD — but she cannot sign as
         // alice. Unsigned forgery:
         let mut mallory = context(1, 9);
+        // Burn counter 1 so the forgery is not refused as a
+        // replay of alice's genuine first packet before
+        // authorship is even checked.
+        let _ = mallory.seal("alice", AUDIO, b"burn").unwrap();
         let forged_unsigned = mallory.seal("alice", AUDIO, b"forged").unwrap();
         assert_eq!(
             bob.open("alice", AUDIO, &forged_unsigned),
@@ -1046,9 +1053,11 @@ mod tests {
             bob.open("alice", AUDIO, &tampered),
             Err(SframeError::AuthorshipFailed)
         );
+        // Kind is bound into both AAD and signature; AEAD
+        // runs first, so the splice fails there.
         assert_eq!(
             bob.open("alice", VIDEO, &genuine),
-            Err(SframeError::AuthorshipFailed)
+            Err(SframeError::AuthenticationFailed)
         );
         // None of the forgeries burned alice's counter.
         assert_eq!(bob.open("alice", AUDIO, &genuine).unwrap(), b"second");
@@ -1202,7 +1211,6 @@ mod tests {
     fn previous_epoch_grace_is_bounded() {
         let mut alice = context(1, 9);
         let mut bob = context(1, 9);
-        #[expect(clippy::cast_possible_truncation)]
         let packets: Vec<Vec<u8>> = (0..=MAX_PREVIOUS_EPOCH_PACKETS)
             .map(|_| alice.seal("alice", AUDIO, b"old").unwrap())
             .collect();
