@@ -139,7 +139,7 @@
 //! [pkarr]: https://pkarr.org
 
 use std::net::SocketAddrV4;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
@@ -775,6 +775,88 @@ pub fn publish_retry_delay(consecutive_failures: u32, interval: Duration) -> Dur
 /// burst of endpoint-data updates only publishes the latest state.
 const PUBLISH_DEBOUNCE_DELAY: Duration = Duration::from_millis(50);
 
+/// Consecutive publish (or resolve) failures before the pkarr
+/// client is rebuilt. The rendezvous client already rebuilds
+/// after three failed cycles; the pkarr client — the one every
+/// dial's address book depends on — used to retry the same
+/// collapsed routing table / dead NAT mapping for the whole
+/// session, so the pill could sit on "Connecting" while the
+/// rendezvous DHT beside it answered fine. Three, so one
+/// dropped query never churns the socket.
+const REBUILD_AFTER_FAILURES: u32 = 3;
+
+/// Minimum spacing between pkarr client rebuilds. A rebuild
+/// re-joins through a rotated bootstrap window plus cached
+/// routing nodes; if the network itself is down, rebuilding
+/// faster only burns radio. Failures past the threshold during
+/// the cooldown rebuild on the first failure after it.
+const REBUILD_COOLDOWN_MILLIS: u64 = 60_000;
+
+/// Failure accounting for the pkarr client supervisor. Pure
+/// state, so the rebuild policy is unit-testable without a
+/// network.
+#[derive(Debug, Default)]
+struct ClientHealth {
+    consecutive_publish_failures: u32,
+    consecutive_resolve_failures: u32,
+    rebuilding: bool,
+    last_rebuild_millis: u64,
+}
+
+impl ClientHealth {
+    /// Record one publish outcome; returns true when a rebuild
+    /// is due (threshold reached, none in flight, cooldown
+    /// passed) and marks it in flight.
+    fn note_publish(&mut self, stored: bool, now_millis: u64) -> bool {
+        if stored {
+            self.consecutive_publish_failures = 0;
+            return false;
+        }
+        self.consecutive_publish_failures = self.consecutive_publish_failures.saturating_add(1);
+        self.rebuild_due(now_millis)
+    }
+
+    /// Record one resolve outcome. `answered` covers Found,
+    /// NotFound and Invalid — all three prove the DHT path
+    /// answered; only Unreachable counts against the client.
+    fn note_resolve(&mut self, answered: bool, now_millis: u64) -> bool {
+        if answered {
+            self.consecutive_resolve_failures = 0;
+            return false;
+        }
+        self.consecutive_resolve_failures = self.consecutive_resolve_failures.saturating_add(1);
+        self.rebuild_due(now_millis)
+    }
+
+    fn rebuild_due(&mut self, now_millis: u64) -> bool {
+        let threshold = self.consecutive_publish_failures >= REBUILD_AFTER_FAILURES
+            || self.consecutive_resolve_failures >= REBUILD_AFTER_FAILURES;
+        if !threshold
+            || self.rebuilding
+            || (self.last_rebuild_millis != 0
+                && now_millis.saturating_sub(self.last_rebuild_millis) < REBUILD_COOLDOWN_MILLIS)
+        {
+            return false;
+        }
+        self.rebuilding = true;
+        true
+    }
+
+    /// Close out a rebuild attempt, successful or not: the
+    /// cooldown runs from the attempt, and failure counters
+    /// reset only when a fresh client actually landed (a
+    /// failed rebuild keeps the counts, so the next failure
+    /// after the cooldown retries the rebuild).
+    fn finish_rebuild(&mut self, landed: bool, now_millis: u64) {
+        self.rebuilding = false;
+        self.last_rebuild_millis = now_millis;
+        if landed {
+            self.consecutive_publish_failures = 0;
+            self.consecutive_resolve_failures = 0;
+        }
+    }
+}
+
 /// Outcome of a DHT lookup for one endpoint id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DhtLookup {
@@ -905,6 +987,12 @@ pub struct DhtDiagnostics {
     /// Why the last lookup failed, when it did (`None` after a
     /// later lookup was answered).
     pub last_lookup_error: Option<String>,
+    /// How many times the supervisor rebuilt the pkarr client
+    /// after repeated publish/resolve failures.
+    pub client_rebuilds: u64,
+    /// Unix millis of the last client rebuild (`None` if the
+    /// original client is still in use).
+    pub last_rebuild_millis: Option<u64>,
 }
 
 impl DhtDiagnostics {
@@ -953,6 +1041,13 @@ impl DhtDiagnostics {
                 self.lookups_found,
                 self.lookups_not_found,
                 self.lookups_unavailable
+            ));
+        }
+        if self.client_rebuilds > 0 {
+            parts.push(format!(
+                "client rebuilt {} time{}",
+                self.client_rebuilds,
+                if self.client_rebuilds == 1 { "" } else { "s" }
             ));
         }
         let mut summary = parts.join(" · ");
@@ -1019,12 +1114,36 @@ pub struct DhtDiscovery {
 
 #[derive(Debug)]
 struct Inner {
-    client: pkarr::Client,
+    /// Swappable: the supervisor replaces a client whose
+    /// publish/resolve path keeps failing (see
+    /// [`ClientHealth`]). Readers clone the cheap handle.
+    client: RwLock<pkarr::Client>,
     secret_key: Option<SecretKey>,
     status: Mutex<DhtStatus>,
+    /// Last time the DHT demonstrably answered (lookup Found/
+    /// NotFound or a publish stored on >=1 node). One timed-out
+    /// lookup must not latch Unavailable over a recent success:
+    /// on mobile/CGNAT a single query wave can miss while the
+    /// DHT path is fine (screenshot: rendezvous + mailbox on
+    /// 18 nodes, pill stuck Connecting).
+    last_success: Mutex<Option<std::time::Instant>>,
     diagnostics: Mutex<DhtDiagnostics>,
-    bootstrap: Vec<String>,
-    publish_task: Mutex<Option<tokio::task::AbortHandle>>,
+    bootstrap: Mutex<Vec<String>>,
+    /// True when the caller named the bootstrap list
+    /// (testnet/custom): a rebuild reuses it verbatim instead
+    /// of rotating the public window.
+    custom_bootstrap: bool,
+    /// Proven routing nodes fed in by the app (the rendezvous
+    /// client's live table), sanitized on entry; merged into
+    /// every rebuild's join so a rebuild starts from nodes
+    /// known to answer on this network right now.
+    cached_bootstrap: Mutex<Vec<String>>,
+    health: Mutex<ClientHealth>,
+    /// JoinHandle, not AbortHandle: a publish task that
+    /// panicked or returned must be respawnable by the next
+    /// `publish()` instead of leaving a dead slot that
+    /// silently never publishes again.
+    publish_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Latest endpoint data awaiting publish. `publish()` only
     /// replaces this slot and wakes the single publish task, so an
     /// address-change burst can never abort a PUT already in
@@ -1064,14 +1183,19 @@ impl DhtDiscovery {
         client: pkarr::Client,
         secret_key: Option<SecretKey>,
         bootstrap: Vec<String>,
+        custom_bootstrap: bool,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                client,
+                client: RwLock::new(client),
                 secret_key,
                 status: Mutex::new(DhtStatus::NotStarted),
+                last_success: Mutex::new(None),
                 diagnostics: Mutex::new(DhtDiagnostics::default()),
-                bootstrap,
+                bootstrap: Mutex::new(bootstrap),
+                custom_bootstrap,
+                cached_bootstrap: Mutex::new(Vec::new()),
+                health: Mutex::new(ClientHealth::default()),
                 publish_task: Mutex::new(None),
                 pending_publish: Mutex::new(None),
                 publish_notify: tokio::sync::Notify::new(),
@@ -1199,7 +1323,7 @@ impl DhtDiscovery {
         spawn_bootstrap_health_probe();
         let bootstrap = Self::default_bootstrap_with_cached(cached)?;
         let client = Self::build_client(&bootstrap)?;
-        Ok(Self::from_parts(client, None, bootstrap))
+        Ok(Self::from_parts(client, None, bootstrap, false))
     }
 
     /// Like [`Self::with_secret`], plus cached routing nodes
@@ -1216,7 +1340,7 @@ impl DhtDiscovery {
         spawn_bootstrap_health_probe();
         let bootstrap = Self::default_bootstrap_with_cached(cached)?;
         let client = Self::build_client(&bootstrap)?;
-        Ok(Self::from_parts(client, Some(secret), bootstrap))
+        Ok(Self::from_parts(client, Some(secret), bootstrap, false))
     }
 
     /// Build a resolve-only DHT handle that bootstraps only from
@@ -1230,7 +1354,7 @@ impl DhtDiscovery {
     /// when no UDP socket can be bound).
     pub fn with_bootstrap(bootstrap: &[String]) -> crate::Result<Self> {
         let client = Self::build_client(bootstrap)?;
-        Ok(Self::from_parts(client, None, bootstrap.to_vec()))
+        Ok(Self::from_parts(client, None, bootstrap.to_vec(), true))
     }
 
     /// Build a publishing DHT handle that bootstraps only from
@@ -1247,7 +1371,12 @@ impl DhtDiscovery {
         bootstrap: &[String],
     ) -> crate::Result<Self> {
         let client = Self::build_client(bootstrap)?;
-        Ok(Self::from_parts(client, Some(secret), bootstrap.to_vec()))
+        Ok(Self::from_parts(
+            client,
+            Some(secret),
+            bootstrap.to_vec(),
+            true,
+        ))
     }
 
     /// The bootstrap nodes this handle joins the DHT through.
@@ -1257,8 +1386,111 @@ impl DhtDiscovery {
     /// a custom list is returned verbatim when one was passed to
     /// a `with_bootstrap` constructor.
     #[must_use]
-    pub fn bootstrap_nodes(&self) -> &[String] {
-        &self.inner.bootstrap
+    pub fn bootstrap_nodes(&self) -> Vec<String> {
+        lock(&self.inner.bootstrap).clone()
+    }
+
+    /// Feed proven routing nodes (the rendezvous client's
+    /// live table) into the next client rebuild's join.
+    /// Sanitized like the launch cache: only literal public
+    /// IPv4 endpoints survive. An empty/unusable list never
+    /// erases the last good one.
+    pub fn update_cached_bootstrap(&self, nodes: &[String]) {
+        let sanitized = crate::rendezvous::sanitize_cached_bootstrap(nodes);
+        if !sanitized.is_empty() {
+            *lock(&self.inner.cached_bootstrap) = sanitized;
+        }
+    }
+
+    /// The current pkarr client handle (cheap clone; the
+    /// supervisor may swap the underlying client between
+    /// calls, never during one).
+    fn client(&self) -> pkarr::Client {
+        self.inner
+            .client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Supervisor entry: after a publish/resolve failure
+    /// outcome, rebuild the client when the health policy
+    /// says so. Runs on its own task; callers never wait.
+    fn maybe_rebuild_client(&self, due: bool) {
+        if !due {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            lock(&self.inner.health).rebuilding = false;
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            // A panicking rebuild must not wedge the
+            // single-flight flag for the rest of the process.
+            let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                this.rebuild_client(),
+            ))
+            .await;
+            if outcome.is_err() {
+                warn!("pkarr client rebuild panicked; keeping current client");
+                lock(&this.inner.health).finish_rebuild(false, now_millis());
+            }
+        });
+    }
+
+    /// Build a fresh client (rotated bootstrap window +
+    /// cached proven nodes, or the caller's custom list) and
+    /// swap it in. The old client stays live until the new
+    /// one exists, so a failed rebuild loses nothing; the
+    /// fixed socket port may be held by the old client
+    /// during the build, in which case the builder's
+    /// ephemeral fallback applies for this generation and
+    /// the next rebuild reclaims the stable port.
+    async fn rebuild_client(&self) {
+        let bootstrap = if self.inner.custom_bootstrap {
+            lock(&self.inner.bootstrap).clone()
+        } else {
+            spawn_bootstrap_health_probe();
+            let mut cached = lock(&self.inner.cached_bootstrap).clone();
+            cached.extend(lock(&self.inner.bootstrap).iter().cloned());
+            Self::merge_bootstrap(resolve_bootstrap_fast(&Self::default_bootstrap()), &cached)
+        };
+        if bootstrap.is_empty() {
+            warn!(
+                "pkarr client rebuild skipped: no bootstrap address usable; keeping current client"
+            );
+            lock(&self.inner.health).finish_rebuild(false, now_millis());
+            return;
+        }
+        match Self::build_client(&bootstrap) {
+            Ok(client) => {
+                *self
+                    .inner
+                    .client
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+                *lock(&self.inner.bootstrap) = bootstrap;
+                lock(&self.inner.health).finish_rebuild(true, now_millis());
+                {
+                    let mut diagnostics = lock(&self.inner.diagnostics);
+                    diagnostics.client_rebuilds = diagnostics.client_rebuilds.saturating_add(1);
+                    diagnostics.last_rebuild_millis = Some(now_millis());
+                }
+                // Honest until re-proven; the publish wake
+                // below and the app's self-probe re-prove it
+                // within one cadence instead of the pill
+                // claiming Ready for an untested client.
+                *lock(&self.inner.last_success) = None;
+                self.set_status(DhtStatus::NotStarted);
+                warn!("pkarr DHT client rebuilt after repeated failures; republishing");
+                self.inner.publish_notify.notify_one();
+            }
+            Err(e) => {
+                warn!("pkarr client rebuild failed ({e}); keeping current client");
+                lock(&self.inner.health).finish_rebuild(false, now_millis());
+            }
+        }
     }
 
     /// Current honest status (see [`DhtStatus`]).
@@ -1381,6 +1613,25 @@ impl DhtDiscovery {
         timeout: Duration,
         network_only: bool,
     ) -> ResolveOutcome {
+        let outcome = self
+            .resolve_with_timeout_inner(peer, timeout, network_only)
+            .await;
+        // Supervisor accounting, once per finished lookup
+        // (not per internal retry): an answered DHT resets
+        // the failure run; a full-deadline Unreachable counts
+        // toward a client rebuild.
+        let answered = !matches!(outcome, ResolveOutcome::Unreachable(_));
+        let due = lock(&self.inner.health).note_resolve(answered, now_millis());
+        self.maybe_rebuild_client(due);
+        outcome
+    }
+
+    async fn resolve_with_timeout_inner(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+        network_only: bool,
+    ) -> ResolveOutcome {
         let timeout = timeout.min(MAX_DHT_LOOKUP_TIMEOUT);
         let deadline = tokio::time::Instant::now() + timeout;
         // Retry backoff: a flat 200 ms retry against an
@@ -1425,13 +1676,23 @@ impl DhtDiscovery {
     fn note_lookup(&self, outcome: &DhtLookup) {
         match outcome {
             DhtLookup::Found(_) | DhtLookup::NotFound => {
+                *lock(&self.inner.last_success) = Some(std::time::Instant::now());
                 self.set_status(DhtStatus::Ready);
             }
             DhtLookup::Unavailable(reason) => {
                 warn!("{reason}");
-                self.set_status(DhtStatus::Unavailable {
-                    reason: reason.clone(),
-                });
+                // Freshness-gated demotion: a recent success
+                // (<=15 min, inside the republish cadence)
+                // outranks one failed query wave. Only a DHT
+                // with no recent proof of life reports
+                // Unavailable.
+                let fresh = lock(&self.inner.last_success)
+                    .is_some_and(|t| t.elapsed() <= Duration::from_mins(15));
+                if !fresh {
+                    self.set_status(DhtStatus::Unavailable {
+                        reason: reason.clone(),
+                    });
+                }
             }
         }
     }
@@ -1515,8 +1776,7 @@ impl DhtDiscovery {
             }
         };
         match self
-            .inner
-            .client
+            .client()
             .resolve(
                 &key,
                 if network_only {
@@ -1650,6 +1910,12 @@ impl AddressLookup for DhtDiscovery {
         *lock(&self.inner.pending_publish) = Some(data);
         self.inner.publish_notify.notify_one();
         let mut task_slot = lock(&self.inner.publish_task);
+        // Respawn a publish task that panicked or returned:
+        // a dead slot used to mean the record silently
+        // expired and never republished for the session.
+        if task_slot.as_ref().is_some_and(|task| task.is_finished()) {
+            *task_slot = None;
+        }
         if task_slot.is_none() {
             // `tokio::spawn` panics outside a runtime; iroh
             // normally calls publish from within one, but a
@@ -1709,13 +1975,14 @@ impl AddressLookup for DhtDiscovery {
                     let Some(secret) = this.inner.secret_key.clone() else {
                         return;
                     };
+                    let mut local_build_error = false;
                     let result = match build_shrink_to_fit_packet(&secret, &data) {
                         // Bounded: a hung PUT must not wedge
                         // the single publish task forever while
                         // address updates queue behind it.
                         Ok(packet) => match tokio::time::timeout(
                             Duration::from_mins(1),
-                            this.inner.client.publish(&packet),
+                            this.client().publish(&packet),
                         )
                         .await
                         {
@@ -1733,6 +2000,10 @@ impl AddressLookup for DhtDiscovery {
                             }
                         },
                         Err(reason) => {
+                            // Local failure: rebuilding the
+                            // DHT client cannot fix it, so it
+                            // must not count toward a rebuild.
+                            local_build_error = true;
                             warn!("failed to build signed DHT record: {reason}");
                             Err(reason)
                         }
@@ -1749,6 +2020,10 @@ impl AddressLookup for DhtDiscovery {
                         consecutive_failures.saturating_add(1)
                     };
                     this.record_publish(&result);
+                    if !local_build_error {
+                        let due = lock(&this.inner.health).note_publish(stored, now_millis());
+                        this.maybe_rebuild_client(due);
+                    }
                     if stored {
                         // A publish the DHT stored proves the
                         // path works again. Status used to move
@@ -1761,11 +2036,12 @@ impl AddressLookup for DhtDiscovery {
                         // flip Ready -> Unavailable: lookups
                         // remain the failure authority, so one
                         // failed PUT cannot flap the status.
+                        *lock(&this.inner.last_success) = Some(std::time::Instant::now());
                         this.set_status(DhtStatus::Ready);
                     }
                 }
             });
-            *task_slot = Some(task.abort_handle());
+            *task_slot = Some(task);
         }
     }
 
@@ -2215,6 +2491,8 @@ mod tests {
             last_publish_millis: Some(now_millis()),
             last_publish_error: None,
             last_lookup_error: Some("DHT lookup timed out after 20s".to_string()),
+            client_rebuilds: 1,
+            last_rebuild_millis: Some(now_millis()),
         };
         let summary = diagnostics.summary();
         assert!(
@@ -2224,6 +2502,10 @@ mod tests {
         assert!(
             summary.contains("3 lookups: 1 found, 1 no record, 1 failed"),
             "expected lookup counts in {summary:?}"
+        );
+        assert!(
+            summary.contains("client rebuilt 1 time"),
+            "expected rebuild line in {summary:?}"
         );
         assert!(
             summary.contains("last error: DHT lookup timed out after 20s"),
@@ -2534,6 +2816,39 @@ mod tests {
         // though this peer has no record.
         assert_eq!(resolver.status(), DhtStatus::Ready);
     }
+    #[test]
+    fn client_health_rebuilds_after_repeated_failures_with_cooldown() {
+        let mut health = ClientHealth::default();
+        // Two failures, then a success resets the run.
+        assert!(!health.note_publish(false, 1_000));
+        assert!(!health.note_publish(false, 2_000));
+        assert!(!health.note_publish(true, 3_000));
+        assert!(!health.note_publish(false, 4_000));
+        assert!(!health.note_publish(false, 5_000));
+        // Third consecutive failure: rebuild due, single-flight.
+        assert!(health.note_publish(false, 6_000));
+        assert!(!health.note_resolve(false, 6_500));
+        health.finish_rebuild(true, 7_000);
+        // Counters reset by the landed rebuild; a fresh run of
+        // resolve failures inside the cooldown does not rebuild.
+        assert!(!health.note_resolve(false, 8_000));
+        assert!(!health.note_resolve(false, 9_000));
+        assert!(!health.note_resolve(false, 10_000));
+        // First failure after the cooldown rebuilds.
+        assert!(health.note_resolve(false, 7_000 + REBUILD_COOLDOWN_MILLIS));
+        // A failed rebuild keeps the counters, so the next
+        // failure after its cooldown retries.
+        health.finish_rebuild(false, 80_000);
+        assert!(!health.note_publish(false, 81_000));
+        assert!(health.note_publish(false, 80_000 + REBUILD_COOLDOWN_MILLIS));
+        // An answered resolve resets only the resolve run.
+        health.finish_rebuild(true, 200_000);
+        assert!(!health.note_resolve(false, 201_000));
+        assert!(!health.note_resolve(true, 202_000));
+        assert!(!health.note_resolve(false, 203_000));
+        assert!(!health.note_resolve(false, 204_000));
+    }
+
     #[test]
     fn shrink_to_fit_never_silently_drops_record() {
         // Many addrs + max-size user data: packet must still
