@@ -1078,6 +1078,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn cross_conversation_and_replayed_frames_and_id_collision_refused() {
         let (store, path) = temp_store("cross-conv");
         let (poll_id, conv) = make_poll(&store);

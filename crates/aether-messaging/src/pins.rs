@@ -467,7 +467,7 @@ mod tests {
         unpin_message(&store, conv, m1).unwrap();
         let frame = current_pin_state(&store, conv).unwrap();
         assert!(frame.updated_millis > now + 1_000);
-        assert!(frame.pinned_message_ids.is_empty());
+        assert_eq!(frame.pinned_message_ids.len(), 0);
         cleanup(&path);
     }
 

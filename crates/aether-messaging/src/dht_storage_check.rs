@@ -458,8 +458,7 @@ pub async fn ensure_seeded(
         (Some(source), crate::dht_mailbox::MailboxPayloadKind::MediaBytes) => {
             source.header.transfer_id == outbox.message_id
         }
-        (None, crate::dht_mailbox::MailboxPayloadKind::MediaBytes) => false,
-        (Some(_), _) => false,
+        (None, crate::dht_mailbox::MailboxPayloadKind::MediaBytes) | (Some(_), _) => false,
         (None, _) => true,
     };
     if outbox.message_id != seed.message_id

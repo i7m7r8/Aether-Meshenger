@@ -72,9 +72,9 @@ use crate::{Result, now_millis};
 const RATCHET_MESSAGE_AAD: &[u8] = b"aether ratchet message v1";
 
 /// Magic prefix of a prekey-carrying Initiate payload:
-/// `magic || u32be msg1_len || msg1 || prekey encapsulation ||
-/// initiator hybrid signature over
-/// `PREKEY_TRAILER_SIGNATURE_DOMAIN || msg1 || encapsulation``.
+/// `magic || u32be msg1_len || msg1 || prekey encapsulation`,
+/// followed by the initiator hybrid signature over
+/// `PREKEY_TRAILER_SIGNATURE_DOMAIN || msg1 || encapsulation`.
 /// A legacy Initiate payload is the bare msg1 (fixed length,
 /// starting with ML-KEM ciphertext bytes); the magic makes the
 /// two forms unambiguous, and stripping the trailer derives a
@@ -308,6 +308,10 @@ pub type PrekeyPersistCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
 /// hash of the Initiate it answered.
 type LastRespondByPeer = HashMap<String, ([u8; 32], Vec<u8>)>;
 
+/// Accepted Initiate payload hashes per peer id: the lookup set
+/// plus insertion order for oldest-first eviction.
+type AcceptedInitiatesByPeer = HashMap<String, (HashSet<[u8; 32]>, VecDeque<[u8; 32]>)>;
+
 /// A messaging session for one local identity.
 pub struct MessagingSession {
     /// Local peer id (fingerprint hex).
@@ -343,7 +347,7 @@ pub struct MessagingSession {
     /// after a restart, one-time consumption still blocks prekey
     /// replays, but a legacy Initiate replay is only stopped
     /// once it has been accepted again in this process.
-    accepted_initiates: Mutex<HashMap<String, (HashSet<[u8; 32]>, VecDeque<[u8; 32]>)>>,
+    accepted_initiates: Mutex<AcceptedInitiatesByPeer>,
     /// Serialises handshake state transitions (establish /
     /// accept / complete) so two concurrent copies of one
     /// Initiate cannot both pass the replay check and install
@@ -884,6 +888,7 @@ impl MessagingSession {
     /// not an initiate frame, or the signature, decapsulation, or
     /// Noise handshake fails. On error the installed session (if
     /// any) and the one-time prekey pool are untouched.
+    #[expect(clippy::too_many_lines)]
     pub fn accept_session(
         &self,
         peer_id: &str,

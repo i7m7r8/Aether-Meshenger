@@ -515,6 +515,7 @@ impl ContactBook {
     /// Apply a frame received from `envelope_sender` (the
     /// authenticated ratchet peer). A frame claiming a different
     /// `peer_id` is ignored, never trusted.
+    #[expect(clippy::too_many_lines)]
     pub fn apply_remote_frame(
         &mut self,
         envelope_sender: &str,
