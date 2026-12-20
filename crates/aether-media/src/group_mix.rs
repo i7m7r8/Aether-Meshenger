@@ -186,7 +186,7 @@ impl AudioMixer {
     /// path, so a misbehaving decoder cannot desync the mix.
     /// When the peer's queue is full the oldest frame drops
     /// (counted in [`Self::dropped_frames`]).
-    pub fn push(&mut self, peer_id: &str, pcm: Vec<i16>) {
+    pub fn push(&mut self, peer_id: &str, pcm: &[i16]) {
         if !valid_source_id(peer_id) {
             return;
         }
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn single_peer_passes_through_untouched() {
         let mut mixer = AudioMixer::new();
-        mixer.push("a", frame(12_000));
+        mixer.push("a", &frame(12_000));
         assert_eq!(mixer.mix_frame(), Some(frame(12_000)));
         assert_eq!(mixer.mix_frame(), None);
         assert_eq!(mixer.mixed_frames(), 1);
@@ -490,14 +490,14 @@ mod tests {
     #[test]
     fn two_peers_sum_with_headroom_and_never_clip_hard() {
         let mut mixer = AudioMixer::new();
-        mixer.push("a", frame(30_000));
-        mixer.push("b", frame(30_000));
+        mixer.push("a", &frame(30_000));
+        mixer.push("b", &frame(30_000));
         let output = mixer.mix_frame().unwrap();
         // Louder than one voice, below full scale, no wrap.
         assert!(output.iter().all(|&s| s > 20_000 && s < i16::MAX));
         // Opposite phases cancel.
-        mixer.push("a", frame(10_000));
-        mixer.push("b", frame(-10_000));
+        mixer.push("a", &frame(10_000));
+        mixer.push("b", &frame(-10_000));
         assert!(mixer.mix_frame().unwrap().iter().all(|&s| s == 0));
     }
 
@@ -505,7 +505,7 @@ mod tests {
     fn queue_is_bounded_and_drops_are_counted() {
         let mut mixer = AudioMixer::new();
         for i in 0..(MIXER_QUEUE_FRAMES + 3) {
-            mixer.push("a", frame(i16::try_from(i).unwrap()));
+            mixer.push("a", &frame(i16::try_from(i).unwrap()));
         }
         assert_eq!(mixer.dropped_frames(), 3);
         // Oldest surviving frame is the 4th pushed (value 3).
@@ -518,8 +518,8 @@ mod tests {
         mixer.set_peer_volume("loud", 0.0);
         assert_eq!(mixer.peer_volume("loud"), 0.0);
         assert_eq!(mixer.peer_volume("never-set"), 1.0);
-        mixer.push("loud", frame(20_000));
-        mixer.push("quiet", frame(1_000));
+        mixer.push("loud", &frame(20_000));
+        mixer.push("quiet", &frame(1_000));
         let output = mixer.mix_frame().unwrap();
         // Loud peer muted: only the quiet voice remains
         // (headroom-scaled), nowhere near the loud level.
@@ -530,7 +530,7 @@ mod tests {
             mixer.peer_volume("quiet"),
             crate::audio_quality::MAX_PEER_GAIN
         );
-        mixer.push("quiet", frame(30_000));
+        mixer.push("quiet", &frame(30_000));
         let boosted = mixer.mix_frame().unwrap();
         assert!(boosted.iter().all(|s| *s >= 30_000));
         assert!(*boosted.last().unwrap() > 30_000);
@@ -539,15 +539,15 @@ mod tests {
     #[test]
     fn levels_and_removal() {
         let mut mixer = AudioMixer::new();
-        mixer.push("loud", frame(16_384));
-        mixer.push("quiet", frame(0));
+        mixer.push("loud", &frame(16_384));
+        mixer.push("quiet", &frame(0));
         let levels = mixer.levels();
         assert!(levels.iter().any(|(p, l)| p == "loud" && *l > 0.4));
         assert!(levels.iter().any(|(p, l)| p == "quiet" && *l == 0.0));
         mixer.remove_peer("loud");
         assert_eq!(mixer.peer_count(), 1);
         // Wrong-length frames are normalised, not rejected.
-        mixer.push("quiet", vec![100; 10]);
+        mixer.push("quiet", &[100; 10]);
         assert_eq!(mixer.mix_frame().unwrap().len(), OPUS_FRAME_SAMPLES_STEREO);
     }
 
@@ -568,8 +568,8 @@ mod tests {
         mixer.set_spatial_audio(true);
         assert!(mixer.spatial_audio());
         for _ in 0..3 {
-            mixer.push("a", frame(12_000));
-            mixer.push("b", frame(4_000));
+            mixer.push("a", &frame(12_000));
+            mixer.push("b", &frame(4_000));
             let output = mixer.mix_frame().unwrap();
             // Last pair: delay lines are full by now.
             let left = i32::from(output[output.len() - 2]);
@@ -579,8 +579,8 @@ mod tests {
         }
         // Off again: plain sum, both ears equal.
         mixer.set_spatial_audio(false);
-        mixer.push("a", frame(12_000));
-        mixer.push("b", frame(4_000));
+        mixer.push("a", &frame(12_000));
+        mixer.push("b", &frame(4_000));
         let output = mixer.mix_frame().unwrap();
         assert_eq!(output[output.len() - 2], output[output.len() - 1]);
     }
@@ -597,23 +597,23 @@ mod tests {
     fn mixer_bounds_sources_and_decays_stale_levels() {
         let mut mixer = AudioMixer::new();
         // Invalid source ids never allocate a queue.
-        mixer.push("", frame(10_000));
-        mixer.push(&"x".repeat(256), frame(10_000));
+        mixer.push("", &frame(10_000));
+        mixer.push(&"x".repeat(256), &frame(10_000));
         mixer.set_peer_volume(&"x".repeat(256), 0.0);
         assert_eq!(mixer.peer_count(), 0);
         // Distinct sources are bounded; the quietest is
         // evicted for a new talker.
         for i in 0..MAX_MIXER_PEERS {
-            mixer.push(&format!("peer{i:04}"), frame(0));
+            mixer.push(&format!("peer{i:04}"), &frame(0));
         }
         assert_eq!(mixer.peer_count(), MAX_MIXER_PEERS);
-        mixer.push("new-talker", frame(20_000));
+        mixer.push("new-talker", &frame(20_000));
         assert_eq!(mixer.peer_count(), MAX_MIXER_PEERS);
         assert!(mixer.levels().iter().any(|(peer, _)| peer == "new-talker"));
         // A source that stops sending decays to silence
         // instead of reporting its last loud level forever.
         let mut mixer = AudioMixer::new();
-        mixer.push("loud", frame(30_000));
+        mixer.push("loud", &frame(30_000));
         let _ = mixer.mix_frame();
         let before = mixer.levels()[0].1;
         assert!(before > 0.8);

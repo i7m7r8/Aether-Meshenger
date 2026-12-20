@@ -1241,7 +1241,7 @@ mod tests {
         assert_eq!(guest.joined_peer_ids(), vec!["zed".to_string()]);
         guest.set_leg("zed", LegState::Failed).unwrap();
         assert!(!guest.is_joined("zed"));
-        assert!(guest.joined_peer_ids().is_empty());
+        assert_eq!(guest.joined_peer_ids().len(), 0);
     }
 
     #[test]

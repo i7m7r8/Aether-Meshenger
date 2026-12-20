@@ -26,6 +26,7 @@
 //! VP8 (video), built from `MediaStreamTrack` as the 0.21 API
 //! requires.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -318,14 +319,15 @@ fn strip_local_sdp(sdp: &str, relay_only: bool) -> String {
             let mut fields = rest.split_whitespace();
             match (fields.next(), fields.next()) {
                 (Some(net), Some(kind)) => {
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "c={net} {kind} {}",
                         if kind.eq_ignore_ascii_case("IP6") {
                             "::"
                         } else {
                             "0.0.0.0"
                         }
-                    ));
+                    );
                 }
                 _ => continue,
             }
@@ -333,7 +335,8 @@ fn strip_local_sdp(sdp: &str, relay_only: bool) -> String {
             // o=<user> <sess-id> <sess-version> IN IP4 <addr>
             let fields: Vec<&str> = rest.split_whitespace().collect();
             if fields.len() >= 6 {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "o={} {} {} {} {} {}",
                     fields[0],
                     fields[1],
@@ -345,7 +348,7 @@ fn strip_local_sdp(sdp: &str, relay_only: bool) -> String {
                     } else {
                         "0.0.0.0"
                     }
-                ));
+                );
             } else {
                 out.push_str(line);
             }
@@ -371,7 +374,7 @@ fn register_relay_only(pc: &Arc<dyn PeerConnection>, relay_only: bool) {
     let registry = RELAY_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     if let Ok(mut guard) = registry.lock() {
         guard.retain(|(_, weak, _)| weak.upgrade().is_some());
-        let key = Arc::as_ptr(pc) as *const () as usize;
+        let key = Arc::as_ptr(pc).cast::<()>() as usize;
         guard.retain(|(existing, _, _)| *existing != key);
         guard.push((key, Arc::downgrade(pc), relay_only));
     }
@@ -387,7 +390,7 @@ fn pc_relay_only(pc: &Arc<dyn PeerConnection>) -> bool {
         return true;
     };
     guard.retain(|(_, weak, _)| weak.upgrade().is_some());
-    let key = Arc::as_ptr(pc) as *const () as usize;
+    let key = Arc::as_ptr(pc).cast::<()>() as usize;
     guard
         .iter()
         .find(|(existing, weak, _)| {
@@ -561,7 +564,7 @@ impl RemoteTrackSink {
     /// the kind is not audio/video: this is live media, and a
     /// producer blocked on a full sink leaks its task once
     /// the pipeline stops consuming.
-    pub async fn send(&self, kind: &str, payload: Vec<u8>) {
+    pub fn send(&self, kind: &str, payload: Vec<u8>) {
         self.try_send_payload(RemoteTrackPayload::new(kind, payload));
     }
 
@@ -576,14 +579,14 @@ impl RemoteTrackSink {
     }
 
     /// Send one payload with its RTP header facts.
-    pub async fn send_rtp(&self, kind: &str, payload: Vec<u8>, sequence: u16, timestamp: u32) {
+    pub fn send_rtp(&self, kind: &str, payload: Vec<u8>, sequence: u16, timestamp: u32) {
         self.try_send_payload(RemoteTrackPayload::with_rtp(
             kind, payload, sequence, timestamp,
         ));
     }
 
     /// Send one payload with sequence, timestamp, marker.
-    pub async fn send_rtp_marker(
+    pub fn send_rtp_marker(
         &self,
         kind: &str,
         payload: Vec<u8>,
@@ -771,6 +774,12 @@ impl PeerConnectionEventHandler for CallEventHandler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        struct PumpSlot(Arc<AtomicUsize>);
+        impl Drop for PumpSlot {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         const MAX_TRACK_PUMPS: usize = 16;
         let Some(sink) = self.track_sink.clone() else {
             return;
@@ -785,12 +794,6 @@ impl PeerConnectionEventHandler for CallEventHandler {
         }
         // Decrement on drop, not only on clean exit: a
         // panicking pump must not leak its slot forever.
-        struct PumpSlot(Arc<AtomicUsize>);
-        impl Drop for PumpSlot {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
         let slot = PumpSlot(Arc::clone(&self.active_track_pumps));
         // Spawn the pump on the captured runtime handle when
         // there is one; only fall back to the ambient `tokio::
@@ -1261,6 +1264,9 @@ const MAX_ICE_CANDIDATE_JSON_BYTES: usize = 8 * 1024;
 /// candidate lines are dropped, not fatal — the call
 /// continues on its remaining candidates, as with trickle.
 fn sanitize_remote_sdp(sdp: &str) -> Result<String> {
+    const MAX_SDP_LINES: usize = 4096;
+    const MAX_MEDIA_SECTIONS: usize = 16;
+    const MAX_SDP_CANDIDATES: usize = 256;
     if sdp.is_empty() || sdp.len() > MAX_REMOTE_SDP_BYTES {
         return Err(MediaError::WebRtc("remote SDP size out of range".into()));
     }
@@ -1268,9 +1274,6 @@ fn sanitize_remote_sdp(sdp: &str) -> Result<String> {
     // m-lines would otherwise make the stack allocate
     // thousands of transceivers / remote tracks. A real
     // audio+video(+data) offer has a handful of each.
-    const MAX_SDP_LINES: usize = 4096;
-    const MAX_MEDIA_SECTIONS: usize = 16;
-    const MAX_SDP_CANDIDATES: usize = 256;
     let mut lines = 0usize;
     let mut media_sections = 0usize;
     let mut candidates = 0usize;
@@ -1315,14 +1318,15 @@ fn sanitize_remote_sdp(sdp: &str) -> Result<String> {
             let mut fields = rest.split_whitespace();
             match (fields.next(), fields.next()) {
                 (Some(net), Some(kind)) => {
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "c={net} {kind} {}",
                         if kind.eq_ignore_ascii_case("IP6") {
                             "::"
                         } else {
                             "0.0.0.0"
                         }
-                    ));
+                    );
                     out.push_str("\r\n");
                     continue;
                 }
@@ -3186,7 +3190,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        sink.send("video", vec![4, 5]).await;
+        sink.send("video", vec![4, 5]);
         assert_eq!(
             sink.recv().await,
             Some(crate::webrtc::RemoteTrackPayload::new(
@@ -3200,7 +3204,7 @@ mod tests {
         );
         // RTP header facts survive the sink: the jitter
         // buffer's loss/reorder detection depends on them.
-        sink.send_rtp("audio", vec![9], 65_535, 960).await;
+        sink.send_rtp("audio", vec![9], 65_535, 960);
         let payload = sink.recv().await.unwrap();
         assert_eq!(payload.sequence, Some(65_535));
         assert_eq!(payload.timestamp, Some(960));

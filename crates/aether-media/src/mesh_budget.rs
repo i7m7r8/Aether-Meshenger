@@ -247,6 +247,10 @@ impl MeshBudget {
 /// inputs, same decision. `uplink_bps: None` = unmeasured,
 /// budgeted at [`UNKNOWN_UPLINK_BPS`] and flagged as such.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single pure allocation decision; splitting would scatter the budget invariants"
+)]
 pub fn allocate_mesh_budget(uplink_bps: Option<u64>, legs: &[LegDemand]) -> MeshBudget {
     // Duplicate entries for one peer are one leg, however
     // the caller assembled the list: counting a peer twice

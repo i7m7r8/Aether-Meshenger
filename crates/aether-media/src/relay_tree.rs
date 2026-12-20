@@ -1026,13 +1026,13 @@ mod tests {
         let tree = RelayTree::build("peer0000", &roster(50), 40_000);
         let local = "peer0000";
         // A stranger's packet amplifies nowhere.
-        assert!(tree.forwarding_targets(local, "stranger").is_empty());
+        assert_eq!(tree.forwarding_targets(local, "stranger").len(), 0);
         // A non-neighbour roster member likewise.
         let non_neighbour = (0..50)
             .map(|i| format!("peer{i:04}"))
             .find(|id| id != local && !tree.neighbors(local).contains(id))
             .unwrap();
-        assert!(tree.forwarding_targets(local, &non_neighbour).is_empty());
+        assert_eq!(tree.forwarding_targets(local, &non_neighbour).len(), 0);
         // Originating locally and arriving from a neighbour
         // still flood to the other neighbours.
         assert_eq!(tree.forwarding_targets(local, local), tree.neighbors(local));

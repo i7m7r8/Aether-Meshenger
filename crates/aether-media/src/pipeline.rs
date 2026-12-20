@@ -117,8 +117,10 @@ const MAX_SOURCES_PER_LEG: usize = 128;
 const MAX_PEER_ID_BYTES: usize = 1024;
 /// Largest RTP payload the pipeline will process/forward
 /// (matches the remote-track sink cap, plus relay tag /
-/// SFrame overhead headroom for forwarding).
+/// `SFrame` overhead headroom for forwarding).
 const MAX_PIPELINE_PAYLOAD_BYTES: usize = 32 * 1024;
+/// Aggregate assembled-video cap across sources.
+const MAX_TOTAL_ASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 /// Bound on one track write: a wedged write must not hold
 /// the mic thread (and the mute lock) or stall a remote
 /// loop forever, past `stop`.
@@ -1162,6 +1164,10 @@ impl MediaPipeline {
     /// marker are preserved. Packet copy only — no
     /// decode, no re-encode, exactly an SFU's job spread
     /// over the participants. Returns packets written.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single relay forwarding pass; splitting would scatter per-target sequence state"
+    )]
     pub async fn forward_relay_packet(
         &self,
         from_neighbor: &str,
@@ -2088,7 +2094,6 @@ fn route_remote_video(
         .fetch_add(codec.len() as u64, Ordering::Release);
     // Aggregate cap across sources: per-source caps alone
     // still allow sources x 8 MiB of partial frames.
-    const MAX_TOTAL_ASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
     let total_assembled: usize = assemblers
         .values()
         .map(|(_, bytes)| *bytes)
@@ -2327,7 +2332,7 @@ pub(crate) async fn remote_media_loop(
                     if pipeline.group_mixing.load(Ordering::Acquire) {
                         if let Ok(mut mixer) = pipeline.mixer.lock() {
                             mixer.set_peer_volume(source, pipeline.peer_volume(source));
-                            mixer.push(source, pcm);
+                            mixer.push(source, &pcm);
                         }
                         continue;
                     }
@@ -2694,7 +2699,7 @@ async fn leg_media_loop(
                     };
                     if let Ok(mut mixer) = pipeline.mixer.lock() {
                         mixer.set_peer_volume(source, pipeline.peer_volume(source));
-                        mixer.push(source, pcm);
+                        mixer.push(source, &pcm);
                     }
                 }
             }

@@ -315,7 +315,7 @@ pub struct MeshVpn {
     own_id: String,
     own_vip: Ipv4Addr,
     peers_by_vip: BTreeMap<Ipv4Addr, PeerSession>,
-    /// peer_id -> vip index so the per-packet receive path
+    /// `peer_id` -> vip index so the per-packet receive path
     /// is O(log n), not a linear scan with string compares
     /// over up to `MAX_VPN_PEERS` peers per datagram.
     vip_by_peer: BTreeMap<String, Ipv4Addr>,
