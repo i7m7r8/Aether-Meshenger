@@ -61,7 +61,14 @@ const CAPABILITY_TTL_SECS: u64 = 3_600;
 /// An initiated live relay bind with no `Bound`/`Reject`
 /// inside this window is a relay-route failure. There is no
 /// custody fallback.
-const RELAY_BIND_TIMEOUT_MILLIS: u64 = 90_000;
+const RELAY_BIND_TIMEOUT_MILLIS: u64 = 25_000;
+/// How long a relay that rejected/timed out a bind is skipped
+/// for new binds (failover to the next candidate meanwhile).
+const RELAY_COOLDOWN_MILLIS: u64 = 10 * 60 * 1000;
+/// Parallel binds per message: first `Bound` wins, the rest are
+/// cancelled locally. One dead/slow volunteer must not strand
+/// a CGNAT message for the whole online-retry window.
+const RELAY_PARALLEL_BINDS: usize = 3;
 
 /// One live relay-encounter frame: "I am online now and I
 /// volunteer as a relay" (or not). It carries no delivery
@@ -70,6 +77,11 @@ const RELAY_BIND_TIMEOUT_MILLIS: u64 = 90_000;
 pub struct RelayEncounterFrame {
     pub kind: String,
     pub relay_volunteer: bool,
+    /// True when this frame answers an encounter, so the peer
+    /// learns our volunteering too without a reply ping-pong.
+    /// Serde-defaulted: older builds omit it and never reply.
+    #[serde(default)]
+    pub reply: bool,
 }
 
 impl RelayEncounterFrame {
@@ -77,6 +89,15 @@ impl RelayEncounterFrame {
         Self {
             kind: RELAY_ENCOUNTER_KIND.to_string(),
             relay_volunteer,
+            reply: false,
+        }
+    }
+
+    fn reply(relay_volunteer: bool) -> Self {
+        Self {
+            kind: RELAY_ENCOUNTER_KIND.to_string(),
+            relay_volunteer,
+            reply: true,
         }
     }
 
@@ -113,6 +134,12 @@ pub struct RelayForwardState {
     candidates: HashMap<String, RelayCandidate>,
     clients: HashMap<String, RelayClient>,
     sessions: HashMap<String, RelaySession>,
+    /// Relay endpoint id -> cooldown-until millis after a
+    /// rejected/timed-out bind (failover, see dial).
+    relay_cooldown_until: HashMap<String, u64>,
+    /// Contact peer id -> last DHT relay-capability lookup
+    /// millis (candidate discovery round-robin in `tick`).
+    last_candidate_lookup_millis: HashMap<String, u64>,
     last_encounter_millis: HashMap<String, u64>,
     last_tick_millis: u64,
     applied_volunteer: bool,
@@ -142,6 +169,8 @@ impl RelayForwardState {
             candidates: HashMap::new(),
             clients: HashMap::new(),
             sessions: HashMap::new(),
+            relay_cooldown_until: HashMap::new(),
+            last_candidate_lookup_millis: HashMap::new(),
             last_encounter_millis: HashMap::new(),
             last_tick_millis: 0,
             applied_volunteer: false,
@@ -343,6 +372,21 @@ pub fn handle_relay_encounter_frame(
             },
         );
     }
+    // Answer once so the sender learns whether *we* volunteer:
+    // encounter was one-way, so a reachable volunteer was never
+    // discovered by the peers who needed it. Reply-flagged
+    // frames are never answered (no ping-pong), and only
+    // accepted contacts get a reply.
+    if !frame.reply
+        && crate::peer_is_accepted_contact(state, peer_id)
+        && let Some(addr) = state.peer_addr(peer_id)
+    {
+        let consent = consent(state);
+        if consent.volunteer || consent.use_help {
+            let reply = RelayEncounterFrame::reply(volunteer_active(state, consent));
+            send_raw(state, addr, reply.to_bytes());
+        }
+    }
     false
 }
 
@@ -455,8 +499,7 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
         let Ok(guard) = state.relay_forward.lock() else {
             return false;
         };
-        // Already bound to this target: send straight away.
-        rank_relay_candidates(
+        let ranked = rank_relay_candidates(
             guard.candidates.values().cloned(),
             now_unix,
             RelayFeatures {
@@ -465,8 +508,24 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
             },
             1,
             Some(target),
-            3,
-        )
+            RELAY_PARALLEL_BINDS,
+        );
+        // Failover: relays that just rejected/timed out a bind
+        // are skipped while any alternative exists; if every
+        // candidate is cooling down, the best is still tried
+        // (a cooled relay beats no relay for a CGNAT peer).
+        let now = now_millis();
+        let warm: Vec<_> = ranked
+            .iter()
+            .filter(|candidate| {
+                guard
+                    .relay_cooldown_until
+                    .get(&candidate.capability.relay.to_string())
+                    .is_none_or(|until| *until <= now)
+            })
+            .cloned()
+            .collect();
+        if warm.is_empty() { ranked } else { warm }
     };
     // Fast path: an existing bound session to the target.
     let bound_send: Option<(iroh::EndpointId, Vec<Vec<u8>>)> = {
@@ -506,64 +565,82 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
         }
         return true;
     }
-    let Some(candidate) = ranked.into_iter().next() else {
+    if ranked.is_empty() {
         return false;
-    };
-    let relay = candidate.capability.relay;
-    let mut session_bytes = [0u8; 16];
-    {
-        use rand::TryRng;
-        if rand::rngs::SysRng
-            .try_fill_bytes(&mut session_bytes)
-            .is_err()
+    }
+    // Parallel binds to the top candidates: first Bound wins
+    // and cancels the rest (see handle_client_control). A
+    // single dead volunteer previously stranded the message
+    // for the whole bind timeout with no failover.
+    let mut started = false;
+    for candidate in ranked {
+        let relay = candidate.capability.relay;
+        let mut session_bytes = [0u8; 16];
         {
-            return false;
+            use rand::TryRng;
+            if rand::rngs::SysRng
+                .try_fill_bytes(&mut session_bytes)
+                .is_err()
+            {
+                continue;
+            }
         }
-    }
-    let session_id = RelaySessionId(session_bytes);
-    let (presence_frame, bind_frame) = {
-        let Ok(mut guard) = state.relay_forward.lock() else {
-            return false;
-        };
-        let client = guard.clients.entry(relay.to_string()).or_insert_with(|| {
-            RelayClient::new(
-                relay,
-                RelayFeatures {
-                    messaging: true,
-                    calls: false,
+        let session_id = RelaySessionId(session_bytes);
+        let (presence_frame, bind_frame) = {
+            let Ok(mut guard) = state.relay_forward.lock() else {
+                return started;
+            };
+            // Already binding this message through this relay:
+            // a retry flush must not stack duplicate binds.
+            if guard.sessions.values().any(|session| {
+                session.relay == relay
+                    && session.remote == target
+                    && session.we_initiated
+                    && session.message_id.as_deref() == Some(message.id.to_string().as_str())
+            }) {
+                continue;
+            }
+            let client = guard.clients.entry(relay.to_string()).or_insert_with(|| {
+                RelayClient::new(
+                    relay,
+                    RelayFeatures {
+                        messaging: true,
+                        calls: false,
+                    },
+                )
+            });
+            let presence = client
+                .presence_refresh_due(Instant::now())
+                .then(|| client.register_presence_frame());
+            let bind = client.bind_frame(session_id, target, 0, 0);
+            guard.sessions.insert(
+                hex_encode(&session_bytes),
+                RelaySession {
+                    relay,
+                    remote: target,
+                    we_initiated: true,
+                    bound: false,
+                    next_seq: 0,
+                    queued_payloads: payloads.clone(),
+                    created_millis: now_millis(),
+                    message_id: Some(message.id.to_string()),
+                    outcome_recorded: false,
                 },
-            )
-        });
-        let presence = client
-            .presence_refresh_due(Instant::now())
-            .then(|| client.register_presence_frame());
-        let bind = client.bind_frame(session_id, target, 0, 0);
-        guard.sessions.insert(
-            hex_encode(&session_bytes),
-            RelaySession {
-                relay,
-                remote: target,
-                we_initiated: true,
-                bound: false,
-                next_seq: 0,
-                queued_payloads: payloads,
-                created_millis: now_millis(),
-                message_id: Some(message.id.to_string()),
-                outcome_recorded: false,
-            },
+            );
+            (presence, bind)
+        };
+        let addr = candidate.addr;
+        if let Some(frame) = presence_frame {
+            send_raw(state, addr.clone(), frame);
+        }
+        send_raw(state, addr, bind_frame);
+        info!(
+            "relay bind started via {relay} for online message {}",
+            message.id
         );
-        (presence, bind)
-    };
-    let addr = candidate.addr;
-    if let Some(frame) = presence_frame {
-        send_raw(state, addr.clone(), frame);
+        started = true;
     }
-    send_raw(state, addr, bind_frame);
-    info!(
-        "relay bind started via {relay} for online message {}",
-        message.id
-    );
-    true
+    started
 }
 
 /// Frame-loop dispatch for relay frames. Returns `Some(changed)`
@@ -790,25 +867,41 @@ async fn handle_client_control(
                 if let Some(client) = guard.clients.get_mut(&relay.to_string()) {
                     client.on_control(&control, Instant::now());
                 }
-                match guard.sessions.get_mut(&hex_encode(&session_id.0)) {
-                    Some(session) => {
-                        // First Bound on a bind we initiated is the
-                        // relay route succeeding; duplicates and
-                        // accepted invites teach the planner nothing.
-                        let outcome =
-                            (session.we_initiated && !session.outcome_recorded).then(|| {
-                                (
-                                    session.remote.to_string(),
-                                    session.created_millis,
-                                    session.message_id.clone(),
-                                )
-                            });
-                        session.outcome_recorded = true;
-                        session.bound = true;
-                        (std::mem::take(&mut session.queued_payloads), outcome)
-                    }
-                    None => (Vec::new(), None),
+                let (queued, bound_outcome, winner_message) =
+                    match guard.sessions.get_mut(&hex_encode(&session_id.0)) {
+                        Some(session) => {
+                            // First Bound on a bind we initiated is the
+                            // relay route succeeding; duplicates and
+                            // accepted invites teach the planner nothing.
+                            let outcome =
+                                (session.we_initiated && !session.outcome_recorded).then(|| {
+                                    (
+                                        session.remote.to_string(),
+                                        session.created_millis,
+                                        session.message_id.clone(),
+                                    )
+                                });
+                            session.outcome_recorded = true;
+                            session.bound = true;
+                            let queued = std::mem::take(&mut session.queued_payloads);
+                            let winner_message = session.message_id.clone();
+                            (queued, outcome, winner_message)
+                        }
+                        None => (Vec::new(), None, None),
+                    };
+                // First Bound wins: cancel the parallel loser binds
+                // for this message so their queued copies never
+                // double-send and volunteers' session slots free up.
+                if let Some(message_id) = &winner_message {
+                    let winner = hex_encode(&session_id.0);
+                    guard.sessions.retain(|hex, other| {
+                        hex == &winner
+                            || !(other.we_initiated
+                                && !other.bound
+                                && other.message_id.as_deref() == Some(message_id.as_str()))
+                    });
                 }
+                (queued, bound_outcome)
             };
             if let Some((remote, created_millis, message_id)) = bound_outcome {
                 delivery_planner_app::record_route_outcome(
@@ -888,6 +981,14 @@ async fn handle_client_control(
             if let Some(session) = removed
                 && !session.bound
             {
+                if session.we_initiated
+                    && let Ok(mut guard) = state.relay_forward.lock()
+                {
+                    guard.relay_cooldown_until.insert(
+                        relay.to_string(),
+                        now_millis().saturating_add(RELAY_COOLDOWN_MILLIS),
+                    );
+                }
                 record_relay_outcome(state, &session, HopOutcome::Failed);
             }
             false
@@ -940,6 +1041,16 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             timed_out_binds,
         )
     };
+    if !timed_out_binds.is_empty()
+        && let Ok(mut guard) = state.relay_forward.lock()
+    {
+        for session in &timed_out_binds {
+            guard.relay_cooldown_until.insert(
+                session.relay.to_string(),
+                now.saturating_add(RELAY_COOLDOWN_MILLIS),
+            );
+        }
+    }
     for session in &timed_out_binds {
         record_relay_outcome(state, session, HopOutcome::TimedOut);
     }
@@ -969,6 +1080,70 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             None
         };
         node.publish_dht_user_data(state.push.our_endpoint().as_ref(), capability.as_ref());
+    }
+    // Candidate discovery: one accepted contact per tick is
+    // DHT-looked-up for a relay capability when we have no
+    // fresh candidate for them. Without this, volunteers were
+    // only learned from LAN encounters or an explicit dial-by-id
+    // lookup, so the CGNAT relay mesh never formed. Bounded:
+    // a single short lookup per 30 s tick, round-robin by
+    // last-lookup time, only while we use peer help.
+    if consent.use_help {
+        let stale_before = now / 1000 + 600;
+        // Contact/acceptance reads happen before taking the
+        // relay lock (never hold it across store/session locks).
+        let accepted: Vec<String> = state
+            .store
+            .list_contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|contact| !contact.blocked)
+            .filter(|contact| contact.peer_id != state.local_peer_id)
+            .filter(|contact| crate::peer_is_accepted_contact(state, &contact.peer_id))
+            .map(|contact| contact.peer_id)
+            .collect();
+        let next_lookup = state.relay_forward.lock().ok().and_then(|guard| {
+            accepted
+                .into_iter()
+                .filter(|peer_id| {
+                    guard.candidates.get(peer_id).is_none_or(|candidate| {
+                        candidate.capability.valid_until_unix < stale_before
+                    })
+                })
+                .min_by_key(|peer_id| {
+                    guard
+                        .last_candidate_lookup_millis
+                        .get(peer_id)
+                        .copied()
+                        .unwrap_or(0)
+                })
+        });
+        if let Some(peer_id) = next_lookup
+            && let Ok(peer) = peer_id.parse::<iroh::EndpointId>()
+        {
+            if let Ok(mut guard) = state.relay_forward.lock() {
+                guard
+                    .last_candidate_lookup_millis
+                    .insert(peer_id.clone(), now);
+            }
+            if let Some((addr, _push, capability)) = node
+                .find_peer_relay_info_with_timeout(peer, std::time::Duration::from_millis(1_200))
+                .await
+            {
+                state.remember_peer_addr(&peer_id, &addr);
+                if let Some(capability) = capability {
+                    note_candidate(
+                        state,
+                        RelayCandidate {
+                            capability,
+                            addr,
+                            trusted_contact: true,
+                            rtt_ms: None,
+                        },
+                    );
+                }
+            }
+        }
     }
     // Presence refresh with ranked candidates so targets can be
     // invited through them when a peer binds to us.
@@ -1064,6 +1239,17 @@ mod tests {
             RelayEncounterFrame::from_bytes(&frame.to_bytes()),
             Some(frame)
         );
+        let reply = RelayEncounterFrame::reply(false);
+        assert_eq!(
+            RelayEncounterFrame::from_bytes(&reply.to_bytes()),
+            Some(reply)
+        );
+        // Older builds omit `reply`: parses as a plain encounter.
+        let legacy = RelayEncounterFrame::from_bytes(
+            br#"{"kind":"aether-relay-encounter-v1","relay_volunteer":true}"#,
+        )
+        .unwrap();
+        assert!(legacy.relay_volunteer && !legacy.reply);
         assert!(
             RelayEncounterFrame::from_bytes(
                 br#"{"kind":"aether-store-forward-v1","action":"deposit"}"#

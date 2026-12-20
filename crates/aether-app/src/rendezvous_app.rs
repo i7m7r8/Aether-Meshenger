@@ -61,6 +61,20 @@ const BUNDLE_ONE_TIME_COUNT: usize = 3;
 const BUNDLE_REQUEST_SPACING_MILLIS: u64 = 60_000;
 /// DHT lookup timeout for rendezvous queries.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Retry spacing after a failed announce cycle. The node tick
+/// runs about once a second; a failed announce must retry soon
+/// (presence goes stale otherwise) but never spin against a
+/// dead DHT.
+const ANNOUNCE_RETRY_MILLIS: u64 = 60_000;
+/// Most unauthenticated rendezvous candidates merged per peer.
+/// Enough for IP/port churn fallbacks; a poisoned infohash
+/// cannot flood the persisted dial set or push the genuine
+/// known addresses out of it.
+const MAX_CANDIDATES_PER_PEER: usize = 8;
+/// Concurrent peer candidate lookups per refresh cycle, so a
+/// large contact list cannot serialise 10 s timeouts across
+/// the node tick.
+const REFRESH_CONCURRENCY: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BundleRequestFrame {
@@ -86,7 +100,10 @@ struct FetchedBundle {
 /// Rendezvous lifecycle state, owned by `AppState`.
 pub struct RendezvousState {
     dht: Option<RendezvousDht>,
+    /// Last *successful* announce cycle (both purposes).
     last_announce_millis: u64,
+    /// Last announce attempt, for failure-retry spacing.
+    last_announce_attempt_millis: u64,
     fetched: HashMap<String, FetchedBundle>,
     bundle_requested_at: HashMap<String, u64>,
     /// Last bundle handout per requesting peer (anti-drain
@@ -113,6 +130,7 @@ impl RendezvousState {
         Self {
             dht: None,
             last_announce_millis: 0,
+            last_announce_attempt_millis: 0,
             fetched: HashMap::new(),
             bundle_requested_at: HashMap::new(),
             bundle_served_at: HashMap::new(),
@@ -323,6 +341,17 @@ fn announce_due(last_millis: u64, now: u64, battery_announce: Duration) -> bool 
     now.saturating_sub(last_millis) >= delay
 }
 
+/// Whether a due announce cycle may run now: a username change
+/// is immediate (the old claim must be withdrawn), otherwise a
+/// failed cycle retries after [`ANNOUNCE_RETRY_MILLIS`] instead
+/// of waiting out the whole announce cadence with stale
+/// presence, and never spins on the 1 s node tick.
+fn announce_attempt_due(last_attempt_millis: u64, now: u64, username_changed: bool) -> bool {
+    username_changed
+        || last_attempt_millis == 0
+        || now.saturating_sub(last_attempt_millis) >= ANNOUNCE_RETRY_MILLIS
+}
+
 /// Shared BEP 44 client for the DHT mailbox modules (generic,
 /// story, group media): the rendezvous state's client, started
 /// lazily exactly as the announce tick starts it. `None` when
@@ -361,11 +390,17 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
         // announce cadence: the old claim keeps resolving to us
         // until its tombstone lands.
         let username_changed = guard.published_username != desired_published;
-        (username_changed || announce_due(guard.last_announce_millis, now, battery_announce))
-            .then(|| {
-                guard.last_announce_millis = now;
-            })
-            .is_some()
+        let due = (username_changed
+            || announce_due(guard.last_announce_millis, now, battery_announce))
+            && announce_attempt_due(guard.last_announce_attempt_millis, now, username_changed);
+        if due {
+            // Record the attempt, not success: marking success
+            // here meant one failed announce (DHT unreachable,
+            // start failure) left presence stale for the whole
+            // 15-30 min cadence with no retry.
+            guard.last_announce_attempt_millis = now;
+        }
+        due
     };
     if !due {
         return;
@@ -376,6 +411,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
     if !state.dht_enabled() {
         if let Ok(mut guard) = state.rendezvous.lock() {
             guard.dht = None;
+            guard.last_announce_attempt_millis = 0;
             guard.status = "rendezvous off (DHT discovery disabled)".to_string();
         }
         return;
@@ -399,10 +435,19 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
     let Some(dht) = dht else { return };
     let port = node.bound_port();
     let mut notes = Vec::new();
+    let mut all_announced = true;
     for purpose in [RendezvousPurpose::Presence, RendezvousPurpose::PrekeyBundle] {
         match announce_rendezvous(&dht, &state.fingerprint, purpose, port, now).await {
             Ok(epochs) => notes.push(format!("announced {purpose:?} epochs {epochs:?}")),
-            Err(e) => notes.push(format!("announce {purpose:?} failed: {e}")),
+            Err(e) => {
+                all_announced = false;
+                notes.push(format!("announce {purpose:?} failed: {e}"));
+            }
+        }
+    }
+    if all_announced {
+        if let Ok(mut guard) = state.rendezvous.lock() {
+            guard.last_announce_millis = now;
         }
     }
     notes.push(
@@ -552,11 +597,61 @@ pub async fn resolve_username(
     }
 }
 
-/// For known peers with an expected fingerprint and no live
-/// address, read rendezvous candidates from the DHT.
-/// Candidates are unauthenticated: they only become a dial
-/// address for the known endpoint id, and the identity
-/// handshake verifies who actually answers.
+/// Merge fresh rendezvous candidates ahead of a peer's known
+/// addresses, ranked and capped, preserving relay URLs.
+/// Candidates are unauthenticated, so only the first
+/// [`MAX_CANDIDATES_PER_PEER`] (LAN first, freshest epoch first
+/// from the lookup) are taken: enough churn fallbacks that one
+/// stale/poisoned address cannot wedge dialling, bounded so
+/// poison cannot evict the genuine known set. `None` when
+/// there is nothing dialable to remember.
+fn merged_candidate_addr(
+    endpoint_id: iroh::EndpointId,
+    existing: Option<&iroh::EndpointAddr>,
+    mut candidates: Vec<std::net::SocketAddrV4>,
+    local_ipv4: &[std::net::Ipv4Addr],
+) -> Option<iroh::EndpointAddr> {
+    // LAN candidates first, as in endpoint ranking; the sort
+    // is stable, so freshest-epoch order survives within a class.
+    candidates.sort_by_key(|addr| !aether_messaging::prekey_dht::is_lan_candidate(*addr.ip()));
+    candidates.truncate(MAX_CANDIDATES_PER_PEER);
+    let known: Vec<SocketAddr> = existing
+        .map(|addr| addr.ip_addrs().copied().collect())
+        .unwrap_or_default();
+    if candidates.is_empty() && known.is_empty() {
+        return None;
+    }
+    let merged = aether_p2p::endpoints::merge_ranked(
+        candidates.into_iter().map(SocketAddr::V4),
+        known,
+        aether_p2p::endpoints::AddrSource::Dht,
+        local_ipv4,
+    );
+    if merged.is_empty() {
+        return None;
+    }
+    let mut addr = iroh::EndpointAddr::new(endpoint_id);
+    if let Some(existing) = existing {
+        for relay in existing.relay_urls().take(16) {
+            addr = addr.with_relay_url(relay.clone());
+        }
+    }
+    for socket in merged {
+        addr = addr.with_ip_addr(socket);
+    }
+    Some(addr)
+}
+
+/// For known peers with an expected fingerprint, read
+/// rendezvous candidates from the DHT and merge them ahead of
+/// the known addresses. Every peer is refreshed, not only
+/// peers with no address: a persisted address goes stale on
+/// IP/port churn, and refreshing only address-less peers left
+/// that stale endpoint in place forever. Candidates are
+/// unauthenticated: they only become dial addresses for the
+/// known endpoint id, and the identity handshake verifies who
+/// actually answers. Lookups run with bounded concurrency so
+/// many contacts cannot serialise lookup timeouts.
 async fn refresh_peer_candidates(state: &Arc<AppState>, dht: &RendezvousDht, now: u64) {
     let peers: Vec<(String, String)> = {
         let Ok(fingerprints) = state.expected_fingerprints.lock() else {
@@ -564,39 +659,57 @@ async fn refresh_peer_candidates(state: &Arc<AppState>, dht: &RendezvousDht, now
         };
         fingerprints
             .iter()
-            .filter(|(peer_id, _)| state.peer_addr(peer_id).is_none())
             .map(|(peer_id, fingerprint)| (peer_id.clone(), fingerprint.clone()))
             .collect()
     };
-    for (peer_id, fingerprint) in peers {
-        let Ok(endpoint_id) = peer_id.parse::<iroh::EndpointId>() else {
-            continue;
-        };
-        match lookup_rendezvous(
-            dht,
-            &fingerprint,
-            RendezvousPurpose::Presence,
-            now,
-            LOOKUP_TIMEOUT,
-        )
-        .await
-        {
-            Ok(lookup) => {
-                // LAN candidates first, as in endpoint ranking.
-                let mut candidates = lookup.peers;
-                candidates.sort_by_key(|addr| {
-                    !aether_messaging::prekey_dht::is_lan_candidate(*addr.ip())
-                });
-                if let Some(candidate) = candidates.first() {
-                    let addr = iroh::EndpointAddr::new(endpoint_id)
-                        .with_ip_addr(SocketAddr::V4(*candidate));
-                    state.remember_peer_addr(&peer_id, &addr);
-                    info!(
-                        "rendezvous candidate for {peer_id}: {candidate} (unauthenticated, handshake will verify)"
-                    );
+    let local_ipv4 = aether_p2p::discovery::local_ipv4_addrs();
+    for chunk in peers.chunks(REFRESH_CONCURRENCY) {
+        let mut lookups = tokio::task::JoinSet::new();
+        for (peer_id, fingerprint) in chunk {
+            let Ok(endpoint_id) = peer_id.parse::<iroh::EndpointId>() else {
+                continue;
+            };
+            let dht = dht.clone();
+            let peer_id = peer_id.clone();
+            let fingerprint = fingerprint.clone();
+            lookups.spawn(async move {
+                let lookup = lookup_rendezvous(
+                    &dht,
+                    &fingerprint,
+                    RendezvousPurpose::Presence,
+                    now,
+                    LOOKUP_TIMEOUT,
+                )
+                .await;
+                (peer_id, endpoint_id, lookup)
+            });
+        }
+        while let Some(joined) = lookups.join_next().await {
+            let Ok((peer_id, endpoint_id, lookup)) = joined else {
+                continue;
+            };
+            match lookup {
+                Ok(lookup) => {
+                    if lookup.peers.is_empty() {
+                        continue;
+                    }
+                    let existing = state.peer_addr(&peer_id);
+                    if let Some(addr) = merged_candidate_addr(
+                        endpoint_id,
+                        existing.as_ref(),
+                        lookup.peers,
+                        &local_ipv4,
+                    ) && existing.as_ref() != Some(&addr)
+                    {
+                        info!(
+                            "rendezvous candidates for {peer_id} refreshed ({} dial addresses, unauthenticated, handshake will verify)",
+                            addr.ip_addrs().count()
+                        );
+                        state.remember_peer_addr(&peer_id, &addr);
+                    }
                 }
+                Err(e) => warn!("rendezvous lookup for {peer_id} failed: {e}"),
             }
-            Err(e) => warn!("rendezvous lookup for {peer_id} failed: {e}"),
         }
     }
 }
@@ -813,6 +926,54 @@ mod tests {
             epoch_start + 32 * 60_000,
             Duration::from_hours(1)
         ));
+    }
+
+    #[test]
+    fn announce_failure_retries_soon_without_spinning() {
+        // First attempt and username change: immediate.
+        assert!(announce_attempt_due(0, 1_000, false));
+        assert!(announce_attempt_due(1_000, 2_000, true));
+        // Failed cycle: no spin on the 1 s tick, retry at 60 s
+        // instead of waiting out the 15-30 min cadence stale.
+        assert!(!announce_attempt_due(1_000, 2_000, false));
+        assert!(!announce_attempt_due(
+            1_000,
+            1_000 + ANNOUNCE_RETRY_MILLIS - 1,
+            false
+        ));
+        assert!(announce_attempt_due(
+            1_000,
+            1_000 + ANNOUNCE_RETRY_MILLIS,
+            false
+        ));
+    }
+
+    #[test]
+    fn merged_candidates_put_fresh_ahead_of_stale_and_cap_poison() {
+        let endpoint_id: iroh::EndpointId = "55".repeat(32).parse().unwrap();
+        let stale: SocketAddr = "93.184.216.34:11111".parse().unwrap();
+        let existing = iroh::EndpointAddr::new(endpoint_id).with_ip_addr(stale);
+        let fresh: std::net::SocketAddrV4 = "93.184.216.34:42420".parse().unwrap();
+        let merged = merged_candidate_addr(endpoint_id, Some(&existing), vec![fresh], &[]).unwrap();
+        let addrs: Vec<SocketAddr> = merged.ip_addrs().copied().collect();
+        assert_eq!(
+            addrs[0],
+            SocketAddr::V4(fresh),
+            "fresh endpoint dials first"
+        );
+        assert!(addrs.contains(&stale), "known address kept as fallback");
+        // Poison flood: at most MAX_CANDIDATES_PER_PEER fresh
+        // addresses merge, known fallback survives.
+        let poison: Vec<std::net::SocketAddrV4> = (0..64u16)
+            .map(|i| {
+                std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(93, 184, 216, 35), 20_000 + i)
+            })
+            .collect();
+        let merged = merged_candidate_addr(endpoint_id, Some(&existing), poison, &[]).unwrap();
+        assert!(merged.ip_addrs().count() <= MAX_CANDIDATES_PER_PEER + 1);
+        assert!(merged.ip_addrs().any(|addr| *addr == stale));
+        // Nothing dialable: no fake address remembered.
+        assert!(merged_candidate_addr(endpoint_id, None, Vec::new(), &[]).is_none());
     }
 
     #[test]
