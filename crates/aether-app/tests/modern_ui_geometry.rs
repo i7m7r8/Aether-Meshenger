@@ -426,7 +426,7 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     // UnifiedPush endpoint description as
     // `PushEndpoint::describe` produces it.
     app.set_push_status(SharedString::from(
-        "Push: not registered — no UnifiedPush distributor found on this device yet. Install one (e.g. ntfy) and reopen Settings to register.",
+        "Push: not registered — no UnifiedPush distributor found on this device yet. Install one (e.g. ntfy) and AetherMesh will register automatically.",
     ));
     app.set_push_endpoint(SharedString::from("UnifiedPush via ntfy.example.com"));
     app.window().set_size(slint::PhysicalSize::new(360, 4000));

@@ -451,7 +451,8 @@ public class PushNotifications {
             Context context, String title, String body) {
         return showConversationNotification(
                 context, title, body, "", title, false, false, false, 1,
-                "Reply", "Reply…", "Mark as read", "New messages", KIND_MESSAGE);
+                "Reply", "Reply…", "Mark as read", "New messages", KIND_MESSAGE,
+                "", "Accept", "Decline");
     }
 
     /**
@@ -465,7 +466,7 @@ public class PushNotifications {
             String senderName, boolean isGroup, boolean allowReply, boolean silentUpdate,
             int unreadCount,
             String replyLabel, String replyHint, String markReadLabel, String summaryText,
-            int kind) {
+            int kind, String peerId, String acceptLabel, String declineLabel) {
         if (context == null || title == null || body == null) {
             return false;
         }
@@ -588,6 +589,41 @@ public class PushNotifications {
             builder.addAction(authenticated(new Notification.Action.Builder(
                     Icon.createWithResource(context, android.R.drawable.ic_menu_view),
                     markReadLabel, markReadPending))
+                    .build());
+        }
+
+        if (kind == KIND_CONTACT_REQUEST && peerId != null && !peerId.isEmpty()
+                && !convId.isEmpty()) {
+            // Accept / Decline right in the shade (Signal-style
+            // message request). No Reply: replying before
+            // accepting would bypass the accept flow. Rust
+            // re-checks the PIN lock at tap time and cancels
+            // this notification on the success paths, so the
+            // receiver must not cancel it unconditionally.
+            Intent acceptIntent = new Intent(context, NotificationActionReceiver.class)
+                    .setAction(NotificationActionReceiver.ACTION_ACCEPT_CONTACT)
+                    .putExtra(EXTRA_PEER_ID, peerId)
+                    .putExtra(EXTRA_CONVERSATION_ID, convId)
+                    .setData(Uri.parse("aether://accept-contact/" + Uri.encode(peerId)));
+            PendingIntent acceptPending = PendingIntent.getBroadcast(
+                    context, notificationId * 2, acceptIntent,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            builder.addAction(authenticated(new Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_add),
+                    acceptLabel, acceptPending))
+                    .build());
+
+            Intent declineIntent = new Intent(context, NotificationActionReceiver.class)
+                    .setAction(NotificationActionReceiver.ACTION_DECLINE_CONTACT)
+                    .putExtra(EXTRA_PEER_ID, peerId)
+                    .putExtra(EXTRA_CONVERSATION_ID, convId)
+                    .setData(Uri.parse("aether://decline-contact/" + Uri.encode(peerId)));
+            PendingIntent declinePending = PendingIntent.getBroadcast(
+                    context, notificationId * 2 + 1, declineIntent,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            builder.addAction(authenticated(new Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_close_clear_cancel),
+                    declineLabel, declinePending))
                     .build());
         }
 

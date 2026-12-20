@@ -40,6 +40,10 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     public static final String ACTION_ANSWER_CALL = "org.aether.NOTIFICATION_ANSWER_CALL";
     public static final String ACTION_DECLINE_CALL = "org.aether.NOTIFICATION_DECLINE_CALL";
     public static final String ACTION_MESSAGE = "org.aether.NOTIFICATION_MESSAGE";
+    public static final String ACTION_ACCEPT_CONTACT =
+            "org.aether.NOTIFICATION_ACCEPT_CONTACT";
+    public static final String ACTION_DECLINE_CONTACT =
+            "org.aether.NOTIFICATION_DECLINE_CONTACT";
     public static final String ACTION_DISMISSED = "org.aether.NOTIFICATION_DISMISSED";
     public static final String ACTION_SUMMARY_DISMISSED =
             "org.aether.NOTIFICATION_SUMMARY_DISMISSED";
@@ -56,6 +60,10 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             String peerId, String groupId);
     private static native void nativeOnNotificationDeclineCall(
             String peerId, String groupId);
+    private static native void nativeOnNotificationAcceptContact(
+            String peerId, String conversationId);
+    private static native void nativeOnNotificationDeclineContact(
+            String peerId, String conversationId);
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -146,6 +154,37 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             // PIN lock refuses it. Cancelling unconditionally
             // made a locked Call back / Message tap silently
             // erase the notification and do nothing.
+            return;
+        }
+        if (ACTION_ACCEPT_CONTACT.equals(intent.getAction())
+                || ACTION_DECLINE_CONTACT.equals(intent.getAction())) {
+            String peerId = intent.getStringExtra(PushNotifications.EXTRA_PEER_ID);
+            String convId =
+                    intent.getStringExtra(PushNotifications.EXTRA_CONVERSATION_ID);
+            peerId = peerId == null ? "" : peerId;
+            convId = convId == null ? "" : convId;
+            if (peerId.isEmpty()) {
+                return;
+            }
+            boolean accept = ACTION_ACCEPT_CONTACT.equals(intent.getAction());
+            try {
+                if (accept) {
+                    nativeOnNotificationAcceptContact(peerId, convId);
+                } else {
+                    nativeOnNotificationDeclineContact(peerId, convId);
+                }
+            } catch (UnsatisfiedLinkError e) {
+                // Rust core not running: queue + launch so the
+                // decision lands on startup (the id field
+                // carries the peer, text the conversation).
+                PushNotifications.queuePendingAction(
+                        context, accept ? "accept_contact" : "decline_contact",
+                        peerId, convId);
+                launchApp(context, "");
+            }
+            // No cancel here: Rust cancels on success and
+            // reposts an action-less "unlock first" notice
+            // when the PIN lock refuses the tap.
             return;
         }
         String conversationId =

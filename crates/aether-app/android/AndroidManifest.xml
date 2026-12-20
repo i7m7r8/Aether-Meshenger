@@ -64,6 +64,15 @@
          dataSync type on API 29-33; API 34+ claims shortService,
          which needs no typed permission. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Built-in push auto-registration hold (org.aether.
+         PushWatchService): when no UnifiedPush distributor app
+         is installed, the app auto-registers a topic on the
+         public FOSS push instance (ntfy.sh) and holds the
+         subscription itself; the specialUse foreground service
+         keeps Android from freezing/killing that subscription
+         in the background. Started only while the embedded
+         registration is current. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Partial wake lock held only by CallService during an
          active call (bounded 12 h acquire, released on destroy).
          Normal permission. No other wake lock is taken anywhere:
@@ -142,6 +151,10 @@
         <intent>
             <action android:name="org.unifiedpush.android.distributor.REGISTER" />
         </intent>
+        <!-- GMS WebPush registration (GmsPushConnector): package
+             visibility for Play services so the REGISTER intent
+             and the availability check resolve on Android 11+. -->
+        <package android:name="com.google.android.gms" />
     </queries>
 
     <application
@@ -232,6 +245,21 @@
              able to send these broadcasts. No new permissions:
              POST_NOTIFICATIONS is already declared above. -->
 
+        <!-- GMS WebPush receiver (see GmsPushReceiver.java):
+             Play services delivers REGISTRATION answers and
+             RECEIVE pushes here, waking a dead process. The
+             c2dm SEND permission is signature-level, held only
+             by Play services, so no other app can deliver. -->
+        <receiver
+            android:name="org.aether.GmsPushReceiver"
+            android:exported="true"
+            android:permission="com.google.android.c2dm.permission.SEND">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.REGISTRATION" />
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+                <category android:name="com.aethermesh.p2p.qzkxvm" />
+            </intent-filter>
+        </receiver>
         <receiver android:name="org.aether.PushReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
@@ -320,6 +348,19 @@
             android:name="org.aether.WakeService"
             android:foregroundServiceType="dataSync|shortService"
             android:exported="false" />
+
+        <!-- Built-in push subscription hold (see
+             PushWatchService.java): specialUse because the
+             dataSync type is time-boxed on API 35+ and a push
+             subscription is long-lived. Not exported: only
+             this app starts it. -->
+        <service
+            android:name="org.aether.PushWatchService"
+            android:foregroundServiceType="specialUse"
+            android:exported="false">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the built-in push subscription connected so message and call wake pings arrive while the app is in the background, when no UnifiedPush distributor app is installed." />
+        </service>
 
     </application>
 
