@@ -2090,6 +2090,8 @@ pub fn show_current(app: &AppWindow, state: &AppState) {
         index + 1,
         stories.len()
     )));
+    app.set_story_viewer_index(i32::try_from(index + 1).unwrap_or(i32::MAX));
+    app.set_story_viewer_total(i32::try_from(stories.len()).unwrap_or(i32::MAX));
     app.set_story_viewer_is_mine(is_mine);
     app.set_story_viewer_viewers(SharedString::from(viewers_text));
     app.set_story_viewer_visible(true);

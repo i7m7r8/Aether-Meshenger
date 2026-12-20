@@ -15913,6 +15913,17 @@ async fn answer_call_offer(
     // same kind: a callee who denied the microphone must be told
     // so, not left in a Connecting call that can never carry
     // audio. (Desktop has no runtime permission model.)
+    // Request mic/camera and wait for the dialog decision:
+    // granting answers this same call instead of refusing
+    // it. Blocking wait runs on a blocking thread so the
+    // async runtime keeps servicing signalling meanwhile.
+    #[cfg(target_os = "android")]
+    if !call_permissions_granted_for_kind(kind) {
+        let video = kind == MediaKind::Video;
+        let _ =
+            tokio::task::spawn_blocking(move || crate::android::wait_for_call_permissions(video))
+                .await;
+    }
     #[cfg(target_os = "android")]
     if !call_permissions_granted_for_kind(kind) {
         warn!("call answer refused: required permissions are not granted");
@@ -28058,6 +28069,14 @@ fn start_call_with_kind(
     if live_call {
         return Err("A call is already in progress — end it before starting another.".to_string());
     }
+    // Mic/camera permission: request it now and wait for
+    // the system dialog decision, so granting retries this
+    // same call automatically. Without this the readiness
+    // gate below failed the call as blocked-preflight and
+    // no dialog ever appeared (device report 2026-12-20).
+    // A denial falls through to the readiness gate, whose
+    // error names the Settings repair path.
+    let _ = crate::android::wait_for_call_permissions(kind == MediaKind::Video);
     // A new call resets the duration clock: the previous call's
     // connect time must never time this one (the clock itself
     // only starts again at ICE Connected — see
