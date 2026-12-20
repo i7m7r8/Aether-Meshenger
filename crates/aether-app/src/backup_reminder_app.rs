@@ -199,6 +199,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
         )
         .to_string(),
         conversation_id: String::new(),
+        peer_id: String::new(),
         sender_name: String::new(),
         is_group: false,
         unread_count: 1,
@@ -209,6 +210,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
             reply_hint: tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
             mark_read: tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন").to_string(),
             summary: tr(state, "Reminders", "মনে করানো").to_string(),
+            ..Default::default()
         },
     });
     info!("backup reminder fired (due {due})");

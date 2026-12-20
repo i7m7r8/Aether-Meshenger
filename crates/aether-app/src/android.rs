@@ -134,6 +134,7 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
     "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
     "android.permission.MANAGE_OWN_CALLS",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
     "android.permission.CAMERA",
     "android.permission.RECORD_AUDIO",
     "android.permission.POST_NOTIFICATIONS",
