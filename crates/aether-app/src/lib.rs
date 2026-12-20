@@ -1429,6 +1429,17 @@ pub struct ExtraSettings {
     /// silently left off.
     #[serde(default = "default_use_dht")]
     pub use_dht: bool,
+    /// Whether LAN mDNS discovery/advertisement runs.
+    /// **Off by default** (owner directive 2026-12-20: focus
+    /// online DHT call/messaging; LAN temporarily disabled).
+    /// The feature is kept whole behind this toggle: turning
+    /// it on in Settings restores mDNS browse + advertisement
+    /// on the next launch. A missing key (every install saved
+    /// before this toggle existed) parses as off, which is
+    /// exactly the temporary-disable intent; an explicit
+    /// opt-in afterwards sticks.
+    #[serde(default)]
+    pub use_lan_discovery: bool,
     /// Whether the first-run DHT notice still needs showing (see
     /// [`DHT_NOTICE_TEXT`]). Set by the migration in
     /// [`load_extra_settings`] for settings saved before DHT
@@ -2277,6 +2288,12 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "DHT: starting" => Some("DHT: শুরু হচ্ছে"),
         "DHT: working" => Some("DHT: চলছে"),
         "LAN discovery is starting…" => Some("LAN আবিষ্কার শুরু হচ্ছে…"),
+        "LAN discovery will start after a restart." => Some("LAN আবিষ্কার পুনরায় চালুর পর শুরু হবে।"),
+        "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi." => {
+            Some(
+                "LAN আবিষ্কার বন্ধ — বদলে অনলাইন DHT আবিষ্কার ব্যবহৃত হচ্ছে। Wi-Fi-তে কাছের পিয়ার খুঁজতে Settings-এ LAN আবিষ্কার চালু করুন।",
+            )
+        }
         "LAN discovery is unavailable on this device — add peers with an invite instead." => {
             Some("এই ডিভাইসে LAN আবিষ্কার পাওয়া যাচ্ছে না — বদলে invite দিয়ে পিয়ার যোগ করুন।")
         }
@@ -2975,6 +2992,7 @@ impl Default for ExtraSettings {
             use_stun: true,
             stun_default_migrated: true,
             use_dht: true,
+            use_lan_discovery: false,
             dht_notice_pending: false,
             language: default_language(),
             presence_privacy: default_presence_privacy(),
@@ -4346,6 +4364,15 @@ pub struct AppState {
     /// shared because there is only ever one call at a time; it is
     /// cleared when a call starts and when it ends.
     call_connected: Arc<AtomicBool>,
+    /// Persistent ICE-connected flag for the live call (the
+    /// WebRTC handler sets it; `call_connected` above is the
+    /// consumed event). The volunteer call-relay tap reads
+    /// this: relay media flows only while ICE has not
+    /// connected, and stops the moment direct media works.
+    call_ice_connected: Arc<AtomicBool>,
+    /// Set when call media first arrives over a volunteer
+    /// relay session (the TURN-like CGNAT path).
+    call_relay_media_live: Arc<AtomicBool>,
     /// When the current call connected (ICE reached Connected,
     /// see `poll_call_and_mdns`): the call-duration clock starts
     /// here, never when dialing starts. `None` before connect and
@@ -5619,8 +5646,21 @@ async fn send_public_identity_async(state: &AppState, addr: &iroh::EndpointAddr)
 /// Returns an error only when the handshake itself cannot be
 /// started (bad peer keys) or the node task is gone.
 pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyhow::Result<()> {
-    if state.session.has_session(peer_endpoint_id) {
+    if state.session.has_session(peer_endpoint_id) && !state.session.pq_rekey_due(peer_endpoint_id)
+    {
         return Ok(());
+    }
+    // Post-quantum rekey: the ratchet's DH rotation is
+    // X25519-only, so a long-lived session periodically
+    // re-runs the hybrid ML-KEM handshake (deterministic
+    // initiator, attempt cooldown — see
+    // `MessagingSession::pq_rekey_due`). The old ratchet
+    // stays installed until the peer answers, so sending
+    // never blocks on the rekey.
+    let pq_rekey = state.session.has_session(peer_endpoint_id);
+    if pq_rekey {
+        state.session.mark_pq_rekey_attempt(peer_endpoint_id);
+        info!("post-quantum rekey due for {peer_endpoint_id}; re-handshaking");
     }
     if state.handshake_inflight(peer_endpoint_id) {
         return Ok(());
@@ -7010,7 +7050,13 @@ fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
     let available = state.mdns_available.lock().is_ok_and(|guard| *guard);
     let lock_held = state.mdns_lock_held.lock().is_ok_and(|guard| *guard);
     let reason = state.mdns_error.lock().ok().and_then(|guard| guard.clone());
-    let status = if !available {
+    let lan_enabled = state
+        .extra_settings
+        .lock()
+        .is_ok_and(|guard| guard.use_lan_discovery);
+    let status = if !lan_enabled {
+        "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi.".to_string()
+    } else if !available {
         match reason {
             Some(reason) => format!(
                 "LAN discovery could not start: {reason} — add peers with an invite instead."
@@ -8899,10 +8945,21 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
                 || matching_conversations.contains(&conversation.id)
         }
     });
-    // Saved Messages first, then most-recently-active first.
+    // Pinned chats first (Signal "Pinned" section), then
+    // Saved Messages, then most-recently-active first.
+    let pinned_keys = chat_organization_app::pinned_keys(state);
+    let pinned_ids: std::collections::HashSet<String> = conversations
+        .iter()
+        .filter(|conversation| {
+            pinned_keys.contains(&chat_organization_app::key_for(state, conversation))
+        })
+        .map(|conversation| conversation.id.clone())
+        .collect();
+    let is_pinned = |conversation: &ConversationRecord| pinned_ids.contains(&conversation.id);
     conversations.sort_by(|a, b| {
-        b.is_saved_messages
-            .cmp(&a.is_saved_messages)
+        is_pinned(b)
+            .cmp(&is_pinned(a))
+            .then_with(|| b.is_saved_messages.cmp(&a.is_saved_messages))
             .then_with(|| b.last_message_millis.cmp(&a.last_message_millis))
             .then_with(|| a.title.cmp(&b.title))
     });
@@ -8918,6 +8975,11 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         .chat_peer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Section headers only on the plain main list (Signal):
+    // searching or a folder filter shows one flat list.
+    let show_sections = !searching && folder_filter.is_empty();
+    let mut seen_pinned = false;
+    let mut seen_unpinned = false;
     for conversation in conversations {
         // Only the newest message is shown; decrypting the whole
         // history per chat made every refresh O(total messages).
@@ -8997,6 +9059,22 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
                     .cloned()
                     .unwrap_or_default(),
             ),
+            pinned: is_pinned(&conversation),
+            section: SharedString::from({
+                let pinned = is_pinned(&conversation);
+                if show_sections && pinned && !seen_pinned {
+                    seen_pinned = true;
+                    "pinned".to_string()
+                } else if show_sections && !pinned && seen_pinned && !seen_unpinned {
+                    seen_unpinned = true;
+                    "chats".to_string()
+                } else {
+                    if pinned {
+                        seen_pinned = true;
+                    }
+                    String::new()
+                }
+            }),
         });
     }
     drop(chat_id);
@@ -14505,8 +14583,11 @@ fn mdns_status_from_snapshot(status: &MdnsStatus, lock_held: bool) -> String {
 /// proof in code form (see `default_path_contacts_no_central_server`):
 ///
 /// - `default`: DHT discovery is on by default, so the default
-///   path contacts the four public mainline DHT bootstrap nodes
-///   ([`DHT_BOOTSTRAP_NODES`]) to join the peer network — plus,
+///   path contacts a rotating health-ordered window of the nine
+///   public mainline DHT bootstrap routers
+///   ([`DHT_BOOTSTRAP_NODES`], all nine named here because any of
+///   them may be in a given launch's window) to join the peer
+///   network — plus,
 ///   at runtime, the DHT peers the lookup actually talks to and
 ///   the direct addresses a looked-up peer published. The
 ///   bootstrap nodes only introduce us to the peer network; they
@@ -14949,6 +15030,8 @@ fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow
         incoming_flood: Mutex::new(incoming_flood_app::IncomingFloodGuard::new()),
         media_pipeline: Mutex::new(None),
         call_connected: Arc::new(AtomicBool::new(false)),
+        call_ice_connected: Arc::new(AtomicBool::new(false)),
+        call_relay_media_live: Arc::new(AtomicBool::new(false)),
         call_connected_at: Mutex::new(None),
         call_video: Mutex::new(None),
         remote_sharing_screen: AtomicBool::new(false),
@@ -15196,11 +15279,13 @@ async fn setup_call_media(
     state.remote_sharing_screen.store(false, Ordering::SeqCst);
     let sink = RemoteTrackSink::new();
     state.call_connected.store(false, Ordering::SeqCst);
+    state.call_ice_connected.store(false, Ordering::SeqCst);
+    state.call_relay_media_live.store(false, Ordering::SeqCst);
     let adaptive_signalling_tx = signalling_tx.clone();
     let pc = Box::pin(create_peer_connection_configured(
         Some(signalling_tx),
         Some(sink.clone()),
-        Some(state.call_connected.clone()),
+        Some(state.call_ice_connected.clone()),
         &ice,
     ))
     .await?;
@@ -15355,8 +15440,11 @@ fn end_call_cleanup(state: &AppState) {
     if let Ok(mut pipeline) = state.media_pipeline.lock()
         && let Some(pipeline) = pipeline.take()
     {
+        pipeline.set_media_tap(None);
         pipeline.stop();
     }
+    state.call_ice_connected.store(false, Ordering::SeqCst);
+    state.call_relay_media_live.store(false, Ordering::SeqCst);
     if let Ok(mut pc) = state.peer_connection.lock() {
         *pc = None;
     }
@@ -16134,6 +16222,7 @@ async fn answer_call_offer(
     spawn_signaling_retransmit(state, addr.clone(), answer_bytes, false);
     diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
     spawn_ice_forwarder(state, signalling_rx, vec![addr.clone()]);
+    relay_forward_app::arm_call_relay(state, peer_id);
     Ok(())
 }
 
@@ -19910,9 +19999,11 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // refresh the call screen (roster + leg panel).
     let mut call_changed = group_call_app::poll_group_legs(state);
     let mut messages_changed = false;
-    // ICE reached Connected: mark the call connected (once).
-    if state.call_connected.load(Ordering::SeqCst) {
-        state.call_connected.store(false, Ordering::SeqCst);
+    // ICE reached Connected (persistent flag) or call media
+    // arrived over a volunteer relay session (event flag):
+    // mark the call connected (once).
+    let relay_media_event = state.call_connected.swap(false, Ordering::SeqCst);
+    if relay_media_event || state.call_ice_connected.load(Ordering::SeqCst) {
         if let Ok(mut guard) = state.call.lock()
             && let Some(call) = guard.as_mut()
             && call.mark_connected().is_ok()
@@ -20417,6 +20508,12 @@ async fn node_task(
                     let _ = done.send(found);
                 }
                 NodeRequest::WakeFetch { peer_id } => {
+                    // The sender may have deposited to the DHT
+                    // mailbox and gone offline: poll it now
+                    // (and burst), in parallel with the live
+                    // dial below — the dial alone finds
+                    // nobody in that case.
+                    dht_mailbox_app::wake_poll(&state);
                     // A distributor woke us: the peer has queued
                     // mail for us. Resolve them — learning their
                     // push endpoint from the DHT record when
@@ -24296,6 +24393,24 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
             Err(e) => show_error(&weak, &e.to_string()),
         }
     });
+    // Pin / unpin a chat to the top section (Signal).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_pin_chat(move |chat_name| {
+        let Some(id) = conversation_id_for_chat(&state_clone, chat_name.as_str()) else {
+            show_error(&weak, "unknown chat to pin");
+            return;
+        };
+        let Some(record) = conversation_record(&state_clone, id) else {
+            show_error(&weak, "unknown chat to pin");
+            return;
+        };
+        chat_organization_app::toggle_pinned(&state_clone, &record);
+        clear_error(&weak);
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
+        }
+    });
     // Mark as read / unread (chat sheet, Signal style):
     // both sync to own linked devices; mark-as-unread
     // never notifies and never tells the peer.
@@ -27937,9 +28052,13 @@ fn call_readiness(
         always_relay: settings
             .as_ref()
             .is_some_and(|settings| settings.turn_relay_only),
+        // A configured TURN server OR volunteer peer relay
+        // satisfies always-relay: call media then rides a
+        // consenting contact's relay session, no server.
         turn_configured: settings
             .as_ref()
-            .is_some_and(|settings| !settings.turn_url.trim().is_empty()),
+            .is_some_and(|settings| !settings.turn_url.trim().is_empty())
+            || relay_forward_app::consent(state).use_help,
         use_stun: state
             .extra_settings
             .lock()
@@ -28390,6 +28509,10 @@ fn start_call_with_kind(
                     }
                     return Err(message);
                 }
+                // Volunteer TURN-like relay path in parallel:
+                // bind now so media can flow the moment ICE
+                // proves it cannot connect (hard CGNAT).
+                relay_forward_app::arm_call_relay(state, &peer_id);
             }
             #[cfg(target_os = "android")]
             {
@@ -29678,6 +29801,41 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     // the node task.
     let weak = app.as_weak();
     let state_clone = state.clone();
+    // LAN discovery toggle: persist immediately; mDNS
+    // browse/advertisement starts on next launch (the node
+    // task owns the browse receiver). Off by default.
+    {
+        let weak = app.as_weak();
+        let state_clone = state.clone();
+        app.on_lan_discovery_changed(move |enabled| {
+            let mut extra = state_clone
+                .extra_settings
+                .lock()
+                .ok()
+                .map_or(ExtraSettings::default(), |guard| guard.clone());
+            extra.use_lan_discovery = enabled;
+            if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra)
+            {
+                warn!("could not persist LAN discovery toggle: {e}");
+                return;
+            }
+            if let Ok(mut guard) = state_clone.extra_settings.lock() {
+                *guard = extra;
+            }
+            if let Some(app) = weak.upgrade() {
+                app.set_use_lan_discovery(enabled);
+                app.set_mdns_status(SharedString::from(localise_ui(
+                    if enabled {
+                        "LAN discovery will start after a restart."
+                    } else {
+                        "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi."
+                    }
+                    .to_string(),
+                )));
+            }
+        });
+    }
+
     app.on_peer_help_changed(move |which, enabled| {
         let mut extra = state_clone
             .extra_settings
@@ -31183,6 +31341,72 @@ fn wire_username(app: &AppWindow, state: &Arc<AppState>) {
         privacy_settings_app::local_change(&state_clone);
     });
 
+    // Signal Reset: same name, fresh discriminator — old
+    // username links stop resolving to the new name.42.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_reset_username(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        let Ok(old) = aether_messaging::Username::parse(&extra.username) else {
+            return;
+        };
+        let mut entropy = [0u8; 8];
+        let _ = SysRng.try_fill_bytes(&mut entropy);
+        let discriminator = aether_messaging::Username::discriminator_from_entropy(&entropy);
+        if let Ok(username) = aether_messaging::Username::new(&old.name, &discriminator) {
+            extra.username = username.to_string();
+            save_username_settings(
+                &app,
+                &state_clone,
+                extra,
+                "Username reset. Share your new link or QR.",
+            );
+        }
+    });
+
+    // Share: Android system share sheet with the link as a
+    // text file; desktop falls back to clipboard, honestly.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_share_username_link(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let link = app.get_username_link().to_string();
+        if link.is_empty() {
+            app.set_settings_status(SharedString::from(localise_ui(
+                "Set a username first, then copy your link.",
+            )));
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let dir = state_clone.data_dir.join("share-exports");
+            let path = dir.join("aether-username-link.txt");
+            let written =
+                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, link.as_bytes()));
+            let ok = written.is_ok()
+                && crate::android::share_received_file(&state_clone.data_dir, &path, "text/plain")
+                    .is_ok();
+            app.set_settings_status(SharedString::from(localise_ui(if ok {
+                "Share sheet opened — nothing is sent until you pick an app."
+            } else {
+                "Copy didn't work — share the QR code instead."
+            })));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = &state_clone;
+            if copy_text_to_clipboard(&link) {
+                app.set_settings_status(SharedString::from(localise_ui(
+                    "Username link copied to clipboard.",
+                )));
+            }
+        }
+    });
+
     let weak = app.as_weak();
     app.on_copy_username_link(move || {
         let Some(app) = weak.upgrade() else { return };
@@ -31617,6 +31841,12 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
         // default-on migration must never flip it back.
         stun_default_migrated: true,
         use_dht: form.use_dht,
+        // LAN toggle persists immediately on its own callback;
+        // a Settings save must not reset it.
+        use_lan_discovery: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.use_lan_discovery),
         // The first-run DHT notice is not a Settings-page toggle:
         // it survives a save until the user dismisses it (see
         // `wire_settings` / `dismiss_dht_notice`).
@@ -32003,6 +32233,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     }
     app.set_use_stun(extra.use_stun);
     app.set_use_dht(extra.use_dht);
+    app.set_use_lan_discovery(extra.use_lan_discovery);
     app.set_dht_notice_pending(extra.dht_notice_pending);
     app.set_dht_notice(DHT_NOTICE_TEXT.into());
     app.set_dht_status(SharedString::from(localise_ui(state.dht_status_text())));
@@ -32067,7 +32298,21 @@ fn init_app(app: &AppWindow, startup: Startup) {
         // LAN peers learn a dialable address; read it before the
         // node moves into its background task below.
         let endpoint_addr = node.addr();
-        let mdns_rx = start_mdns(&state, &endpoint_addr);
+        // LAN mDNS is off by default (online DHT focus):
+        // only start browse/advertisement + multicast lock
+        // when the user explicitly opted in. Feature kept.
+        let lan_enabled = state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.use_lan_discovery);
+        let mdns_rx = if lan_enabled {
+            start_mdns(&state, &endpoint_addr)
+        } else {
+            if let Ok(mut guard) = state.mdns_status.lock() {
+                *guard = "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi.".to_string();
+            }
+            None
+        };
         let known: Vec<String> = state
             .known_peers
             .lock()
@@ -32576,6 +32821,7 @@ mod tests {
             use_stun: true,
             stun_default_migrated: true,
             use_dht: true,
+            use_lan_discovery: true,
             dht_notice_pending: true,
             language: "bn".to_string(),
             presence_privacy: "hidden".to_string(),
@@ -32932,7 +33178,7 @@ mod tests {
     /// server. This test enumerates every network endpoint the
     /// default path can touch — from the actual default configs,
     /// not a hardcoded list — and asserts the only well-known
-    /// hosts are the four public DHT bootstrap nodes (ordinary
+    /// hosts are the nine public DHT bootstrap routers (ordinary
     /// DHT peer nodes, not a aether server), plus pins the
     /// opt-in inventories from the same constants the wiring
     /// uses. It must fail if anyone re-adds a default central
@@ -32973,6 +33219,10 @@ mod tests {
         let extra = ExtraSettings::default();
         assert!(extra.use_stun, "STUN must be on by default");
         assert!(extra.use_dht, "DHT discovery must be on by default");
+        assert!(
+            !extra.use_lan_discovery,
+            "LAN mDNS discovery must be off by default (online DHT focus)"
+        );
         assert_eq!(
             extra.relay_url.len(),
             0,
@@ -33005,20 +33255,20 @@ mod tests {
         );
         assert!(!ice.turn.is_configured());
         // 3. The endpoint inventory of the default path names
-        // exactly the four DHT bootstrap nodes plus the two
+        // exactly the nine DHT bootstrap routers plus the
         // runtime entries — and no central server — and each
         // opt-in mode lists exactly its named endpoints.
         let inventory = network_endpoint_inventory("", "");
         let default_row = inventory_row(&inventory, "default");
         assert_eq!(
-            default_row[..4],
+            default_row[..9],
             DHT_BOOTSTRAP_NODES.map(ToString::to_string),
-            "the default inventory must name exactly the four DHT bootstrap nodes first"
+            "the default inventory must name exactly the nine DHT bootstrap routers first"
         );
         assert_eq!(
             default_row.len(),
-            13,
-            "the default inventory is the four bootstrap nodes plus the runtime/STUN/update/mDNS/push entries, got {default_row:?}"
+            18,
+            "the default inventory is the nine bootstrap routers plus the runtime/STUN/update/mDNS/push entries, got {default_row:?}"
         );
         assert!(
             default_row
@@ -34740,6 +34990,8 @@ mod tests {
             incoming_flood: Mutex::new(incoming_flood_app::IncomingFloodGuard::new()),
             media_pipeline: Mutex::new(None),
             call_connected: Arc::new(AtomicBool::new(false)),
+            call_ice_connected: Arc::new(AtomicBool::new(false)),
+            call_relay_media_live: Arc::new(AtomicBool::new(false)),
             call_connected_at: Mutex::new(None),
             call_video: Mutex::new(None),
             remote_sharing_screen: AtomicBool::new(false),

@@ -28,10 +28,20 @@
 //!   re-seeded via `ensure_seeded`, then all three books
 //!   are persisted again encrypted.
 //! - Receive path: while online, manifest slots of every
-//!   session peer are polled once a minute (current +
-//!   previous epoch). A fetched envelope goes through the
-//!   exact session ingest the live path uses, then the
-//!   slot is tombstoned as the delivery ack.
+//!   session peer (current + previous epoch) are polled on
+//!   an adaptive cadence — 8 s in the foreground or during
+//!   a post-activity burst, stretching with battery/metered
+//!   pressure and empty polls — with all slot reads in
+//!   parallel (bounded). A UnifiedPush wake ping, a
+//!   foreground return, or a landed deposit forces an
+//!   immediate poll and opens the burst window, so a
+//!   mailbox message lands in seconds, not a minute. A
+//!   fetched envelope goes through the exact session
+//!   ingest the live path uses, then the slot is
+//!   tombstoned as the delivery ack. Publishing a deposit
+//!   also wake-pings the recipient's push endpoint (when
+//!   they published one), so a sleeping phone fetches at
+//!   once instead of waiting for its next poll.
 //! - Key-rotation gossip deposits ride the same mailbox
 //!   (`KeyRotationGossipFrame` kind): the gossip sender
 //!   durably queues a pending deposit per fellow member
@@ -69,7 +79,7 @@
 //! deposit), and nothing runs with DHT discovery off.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use aether_messaging::dht_mailbox::{
@@ -102,6 +112,7 @@ use aether_messaging::sos_mailbox::{
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::battery_node::{NodeMode, NodePolicyReason};
 use crate::{
     AppState, FILE_CHUNK_BYTES, FileHeader, Message, app_weak, bump_unread, dht_storage_health_app,
     ensure_conversation, ensure_download_placeholder, finalize_partial_inner,
@@ -122,6 +133,84 @@ const APP_STATE_PENDING_LEAVE_DEPOSITS: &str = "dht_mailbox_pending_leave_deposi
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 static LAST_POLL_MILLIS: AtomicU64 = AtomicU64::new(0);
+static LAST_HOUSEKEEPING_MILLIS: AtomicU64 = AtomicU64::new(0);
+/// One poll at a time: at the 8 s fast cadence a slow DHT
+/// round must not stack overlapping polls (the old fixed
+/// 60 s cadence had no guard at all).
+static POLL_RUNNING: AtomicBool = AtomicBool::new(false);
+/// A wake arrived mid-poll: rerun once immediately after,
+/// so the wake is never swallowed by the overlap guard.
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Fast-cadence window after activity (wake ping,
+/// foreground return, landed deposit).
+static BURST_UNTIL_MILLIS: AtomicU64 = AtomicU64::new(0);
+/// Consecutive polls that landed nothing; stretches the
+/// background cadence (never foreground/burst).
+static EMPTY_STREAK: AtomicU64 = AtomicU64::new(0);
+static WAS_FOREGROUND: AtomicBool = AtomicBool::new(false);
+
+/// Foreground / burst poll cadence: a mailbox deposit is
+/// seen within roughly this plus one parallel slot round.
+const FAST_POLL_MILLIS: u64 = 8_000;
+/// How long activity keeps the fast cadence in background.
+const BURST_WINDOW_MILLIS: u64 = 120_000;
+/// Parallel manifest-slot reads per fetch round. Slot
+/// reads are independent BEP 44 lookups; serial reads made
+/// latency peers x epochs x slots x lookup-time.
+const SLOT_READ_CONCURRENCY: usize = 16;
+
+/// Adaptive mailbox poll interval. Pure over the battery
+/// schedule facts so the cadence table is unit-testable.
+/// Critical battery is never overridden by burst (an
+/// explicit wake still polls once immediately); metered /
+/// cellular floors the fast cadence; a long empty streak
+/// doubles only the idle background cadence.
+fn adaptive_poll_interval_millis(
+    mode: NodeMode,
+    foreground: bool,
+    metered_or_cellular: bool,
+    burst: bool,
+    empty_streak: u64,
+) -> u64 {
+    let fast = if metered_or_cellular {
+        15_000
+    } else {
+        FAST_POLL_MILLIS
+    };
+    let base = match mode {
+        NodeMode::Offline => MAILBOX_POLL_INTERVAL_MILLIS,
+        NodeMode::Critical => {
+            if foreground {
+                30_000
+            } else {
+                120_000
+            }
+        }
+        NodeMode::Saver => {
+            if foreground || burst {
+                fast.max(15_000)
+            } else {
+                MAILBOX_POLL_INTERVAL_MILLIS
+            }
+        }
+        NodeMode::Full | NodeMode::Balanced => {
+            if foreground || burst {
+                fast
+            } else if metered_or_cellular {
+                45_000
+            } else if mode == NodeMode::Full {
+                20_000
+            } else {
+                30_000
+            }
+        }
+    };
+    if !foreground && !burst && empty_streak >= 6 {
+        (base * 2).min(120_000)
+    } else {
+        base
+    }
+}
 
 fn load_outbox(state: &AppState) -> MailboxOutboxBook {
     state
@@ -320,6 +409,7 @@ pub(crate) async fn publish_queued(
         if backfill_seed_entries(&book, &mut seed_entries) {
             save_seed_entries(state, &seed_entries);
         }
+        wake_recipient(state, peer_id);
         return true;
     }
     let Some(slot) = book
@@ -333,6 +423,9 @@ pub(crate) async fn publish_queued(
             "dht mailbox slots full for {peer_id}; message {} stays queued",
             message.id
         );
+        // No slot, but a wake may still let the recipient
+        // pull the queued message live.
+        wake_recipient(state, peer_id);
         return false;
     };
     // Media messages deposit the actual bytes streamed
@@ -429,6 +522,7 @@ pub(crate) async fn publish_queued(
             record.last_checked_millis = Some(now);
             book.upsert(entry);
             persist_sender_books(state, &book, &seed_entries, &health);
+            wake_recipient(state, peer_id);
             true
         }
         Ok((receipt, _, _)) => {
@@ -553,37 +647,148 @@ fn session_peers(state: &AppState) -> Vec<String> {
     peers
 }
 
+/// Wake-ping the recipient after a deposit (or while one
+/// waits): their distributor wakes the app, which polls
+/// the mailbox at once instead of on its next cadence.
+/// Throttled inside the push manager; no endpoint / FCM
+/// endpoint is a silent no-op (poll cadence still covers
+/// delivery, just slower). Fire-and-forget.
+fn wake_recipient(state: &Arc<AppState>, peer_id: &str) {
+    let state = state.clone();
+    let peer_id = peer_id.to_string();
+    tokio::spawn(async move {
+        match state.push.wake_peer(&peer_id, &state.local_peer_id).await {
+            aether_push::WakeOutcome::Pinged => {
+                info!("dht mailbox wake ping sent to {peer_id}");
+            }
+            aether_push::WakeOutcome::Failed(e) => {
+                warn!("dht mailbox wake ping to {peer_id} failed: {e}");
+            }
+            // NoEndpoint / Throttled / FcmNeedsCredentials:
+            // expected steady states, not errors.
+            _ => {}
+        }
+    });
+}
+
+/// Force an immediate mailbox poll and open the fast
+/// burst window. Called on a UnifiedPush wake ping: the
+/// sender may have deposited and gone offline, so the
+/// live dial alone would find nobody — the mailbox is
+/// where the message actually is.
+pub(crate) fn wake_poll(state: &Arc<AppState>) {
+    BURST_UNTIL_MILLIS.store(
+        now_millis().saturating_add(BURST_WINDOW_MILLIS),
+        Ordering::SeqCst,
+    );
+    EMPTY_STREAK.store(0, Ordering::SeqCst);
+    start_poll(state, true);
+}
+
 /// Poll manifest slots, retire acked/expired deposits, run
 /// the storage keeper tick (verify + instant re-seed), and
-/// fetch incoming deposits. Throttled to
-/// [`MAILBOX_POLL_INTERVAL_MILLIS`], spawned off the node
-/// loop, no-op with DHT discovery off. Call every node
-/// tick.
+/// fetch incoming deposits. Adaptive cadence (see
+/// [`adaptive_poll_interval_millis`]), spawned off the node
+/// loop, overlapping runs coalesced, no-op with DHT
+/// discovery off. Call every node tick.
 pub(crate) fn poll(state: &Arc<AppState>) {
     if !state.dht_enabled() {
         return;
     }
     let now = now_millis();
+    let foreground = crate::android::app_in_foreground();
+    // Foreground return is a wake: whatever arrived while
+    // backgrounded is fetched now, not at the next cadence.
+    if foreground && !WAS_FOREGROUND.swap(true, Ordering::SeqCst) {
+        wake_poll(state);
+        return;
+    }
+    if !foreground {
+        WAS_FOREGROUND.store(false, Ordering::SeqCst);
+    }
+    let (mode, metered_or_cellular) =
+        state
+            .node_schedule
+            .lock()
+            .map_or((NodeMode::Balanced, false), |schedule| {
+                (
+                    schedule.mode,
+                    schedule.reasons.iter().any(|reason| {
+                        matches!(
+                            reason,
+                            NodePolicyReason::MeteredNetwork | NodePolicyReason::CellularNetwork
+                        )
+                    }),
+                )
+            });
+    let interval = adaptive_poll_interval_millis(
+        mode,
+        foreground,
+        metered_or_cellular,
+        now < BURST_UNTIL_MILLIS.load(Ordering::SeqCst),
+        EMPTY_STREAK.load(Ordering::SeqCst),
+    );
     let last = LAST_POLL_MILLIS.load(Ordering::SeqCst);
-    if now.saturating_sub(last) < MAILBOX_POLL_INTERVAL_MILLIS {
+    if now.saturating_sub(last) < interval {
         return;
     }
-    if LAST_POLL_MILLIS
-        .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    start_poll(state, false);
+}
+
+fn start_poll(state: &Arc<AppState>, force: bool) {
+    if !state.dht_enabled() {
         return;
     }
+    if POLL_RUNNING.swap(true, Ordering::SeqCst) {
+        if force {
+            WAKE_PENDING.store(true, Ordering::SeqCst);
+        }
+        return;
+    }
+    LAST_POLL_MILLIS.store(now_millis(), Ordering::SeqCst);
     let state = state.clone();
     tokio::spawn(async move {
-        let Some(dht) = rendezvous_app::dht_client(&state) else {
-            return;
-        };
-        drain_pending_rotation_deposits(&state, &dht).await;
-        drain_pending_leave_deposits(&state, &dht).await;
-        maintain_outbox(&state, &dht).await;
-        keeper_tick(&state, &dht).await;
-        fetch_incoming(&state, &dht).await;
+        loop {
+            if let Some(dht) = rendezvous_app::dht_client(&state) {
+                // Housekeeping (drain pending deposits, ack
+                // retire, keeper re-seed) stays on the slow
+                // cadence even when fetching is fast; a wake
+                // may pull it forward to 15 s so a waiting
+                // ack/drain is not stuck behind the minute.
+                let now = now_millis();
+                let housekeeping_due = now
+                    .saturating_sub(LAST_HOUSEKEEPING_MILLIS.load(Ordering::SeqCst))
+                    >= if force {
+                        15_000
+                    } else {
+                        MAILBOX_POLL_INTERVAL_MILLIS
+                    };
+                if housekeeping_due {
+                    LAST_HOUSEKEEPING_MILLIS.store(now, Ordering::SeqCst);
+                    drain_pending_rotation_deposits(&state, &dht).await;
+                    drain_pending_leave_deposits(&state, &dht).await;
+                    maintain_outbox(&state, &dht).await;
+                    keeper_tick(&state, &dht).await;
+                }
+                let landed = fetch_incoming(&state, &dht).await;
+                if landed > 0 {
+                    // A conversation is active: stay fast
+                    // for the follow-up messages.
+                    EMPTY_STREAK.store(0, Ordering::SeqCst);
+                    BURST_UNTIL_MILLIS.store(
+                        now_millis().saturating_add(BURST_WINDOW_MILLIS),
+                        Ordering::SeqCst,
+                    );
+                } else {
+                    EMPTY_STREAK.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            if !WAKE_PENDING.swap(false, Ordering::SeqCst) {
+                break;
+            }
+            LAST_POLL_MILLIS.store(now_millis(), Ordering::SeqCst);
+        }
+        POLL_RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -762,154 +967,203 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
 }
 
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
-async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) -> usize {
     let now = now_millis();
     let epoch = mailbox_epoch(now);
     let mut inbox = load_inbox(state);
     inbox.prune(now);
     let mut inbox_changed = false;
     let mut messages_changed = false;
+    let mut landed = 0usize;
+    // Phase 1: every manifest slot of every session peer
+    // read in parallel (bounded). Serial reads made one
+    // poll peers x 2 epochs x 4 slots sequential DHT
+    // lookups — minutes with a handful of contacts, which
+    // is where mailbox latency actually lived. Phase 2
+    // (ingest + ack) stays serial in the original
+    // peer/epoch/slot order: ingest mutates session/store.
+    struct SlotHit {
+        order: usize,
+        peer: String,
+        secret: [u8; 32],
+        epoch: u64,
+        slot: u8,
+        manifest: MailboxManifest,
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(SLOT_READ_CONCURRENCY));
+    let mut joins = tokio::task::JoinSet::new();
+    let mut order = 0usize;
     for peer in session_peers(state) {
         let Ok(secret) = state.session.session_handshake_hash(&peer) else {
             continue;
         };
         for check_epoch in [epoch, epoch.saturating_sub(1)] {
             for slot in 0..MANIFEST_SLOTS {
-                let slot_state = read_manifest_slot(
+                let dht = dht.clone();
+                let semaphore = semaphore.clone();
+                let peer = peer.clone();
+                let local = state.local_peer_id.clone();
+                joins.spawn(async move {
+                    let _permit = semaphore.acquire_owned().await.ok()?;
+                    let slot_state = read_manifest_slot(
+                        &dht,
+                        &secret,
+                        &peer,
+                        &local,
+                        check_epoch,
+                        slot,
+                        now,
+                        LOOKUP_TIMEOUT,
+                    )
+                    .await;
+                    match slot_state {
+                        ManifestSlotState::Manifest(manifest) => Some(SlotHit {
+                            order,
+                            peer,
+                            secret,
+                            epoch: check_epoch,
+                            slot,
+                            manifest,
+                        }),
+                        _ => None,
+                    }
+                });
+                order += 1;
+            }
+        }
+    }
+    let mut hits: Vec<SlotHit> = Vec::new();
+    while let Some(joined) = joins.join_next().await {
+        if let Ok(Some(hit)) = joined {
+            hits.push(hit);
+        }
+    }
+    hits.sort_by_key(|hit| hit.order);
+    for hit in hits {
+        let SlotHit {
+            peer,
+            secret,
+            epoch: check_epoch,
+            slot,
+            manifest,
+            ..
+        } = hit;
+        // Accepted-contact gate (inbound audit): a
+        // pending/declined/unknown peer's deposit is
+        // never fetched and never acked — no online
+        // confirmation, no bandwidth burn. It lands
+        // on the first poll after acceptance instead.
+        // SOS is the deliberate emergency exemption
+        // (blocked senders already excluded from
+        // `session_peers`; signature verified in the
+        // SOS handler), mirroring the live path.
+        if manifest.kind != MailboxPayloadKind::SosFrame && !peer_may_use_mailbox(state, &peer) {
+            continue;
+        }
+        // Media placeholder rows (header live, bytes
+        // missing) must still fetch; only a row with
+        // media landed counts as done.
+        let existing = state
+            .store
+            .get_message(&manifest.message_id.to_string())
+            .ok()
+            .flatten();
+        if inbox.contains(manifest.message_id)
+            || existing.as_ref().is_some_and(|record| {
+                manifest.kind != MailboxPayloadKind::MediaBytes || record.media_id.is_some()
+            })
+        {
+            // Already landed (or gate-refused and
+            // deduped locally): ack only deposits we
+            // were allowed to fetch, so a refused
+            // deposit never confirms we are online.
+            if manifest.kind == MailboxPayloadKind::SosFrame || peer_may_use_mailbox(state, &peer) {
+                let _ = ack_manifest_slot(
                     dht,
                     &secret,
                     &peer,
                     &state.local_peer_id,
                     check_epoch,
                     slot,
+                    manifest.message_id,
                     now,
-                    LOOKUP_TIMEOUT,
                 )
                 .await;
-                let ManifestSlotState::Manifest(manifest) = slot_state else {
-                    continue;
-                };
-                // Accepted-contact gate (inbound audit): a
-                // pending/declined/unknown peer's deposit is
-                // never fetched and never acked — no online
-                // confirmation, no bandwidth burn. It lands
-                // on the first poll after acceptance instead.
-                // SOS is the deliberate emergency exemption
-                // (blocked senders already excluded from
-                // `session_peers`; signature verified in the
-                // SOS handler), mirroring the live path.
-                if manifest.kind != MailboxPayloadKind::SosFrame
-                    && !peer_may_use_mailbox(state, &peer)
-                {
-                    continue;
-                }
-                // Media placeholder rows (header live, bytes
-                // missing) must still fetch; only a row with
-                // media landed counts as done.
-                let existing = state
-                    .store
-                    .get_message(&manifest.message_id.to_string())
-                    .ok()
-                    .flatten();
-                if inbox.contains(manifest.message_id)
-                    || existing.as_ref().is_some_and(|record| {
-                        manifest.kind != MailboxPayloadKind::MediaBytes || record.media_id.is_some()
-                    })
-                {
-                    // Already landed (or gate-refused and
-                    // deduped locally): ack only deposits we
-                    // were allowed to fetch, so a refused
-                    // deposit never confirms we are online.
-                    if manifest.kind == MailboxPayloadKind::SosFrame
-                        || peer_may_use_mailbox(state, &peer)
-                    {
-                        let _ = ack_manifest_slot(
-                            dht,
-                            &secret,
-                            &peer,
-                            &state.local_peer_id,
-                            check_epoch,
-                            slot,
-                            manifest.message_id,
-                            now,
-                        )
-                        .await;
-                    }
-                    continue;
-                }
-                if manifest.kind == MailboxPayloadKind::MediaBytes {
-                    // Media streams into a spool file; ack
-                    // only after successful finalize.
-                    let outcome =
-                        fetch_media_deposit(state, dht, &secret, &peer, check_epoch, &manifest)
-                            .await;
-                    if outcome == IngestOutcome::Landed {
-                        messages_changed = true;
-                        inbox.record(manifest.message_id, now);
-                        inbox_changed = true;
-                        let _ = ack_manifest_slot(
-                            dht,
-                            &secret,
-                            &peer,
-                            &state.local_peer_id,
-                            check_epoch,
-                            slot,
-                            manifest.message_id,
-                            now,
-                        )
-                        .await;
-                    }
-                    // Refused/Retry: no dedupe record, no
-                    // ack — retry next poll until expiry
-                    // instead of losing mail nobody received.
-                    continue;
-                }
-                match fetch_payload(
+            }
+            continue;
+        }
+        if manifest.kind == MailboxPayloadKind::MediaBytes {
+            // Media streams into a spool file; ack
+            // only after successful finalize.
+            let outcome =
+                fetch_media_deposit(state, dht, &secret, &peer, check_epoch, &manifest).await;
+            if outcome == IngestOutcome::Landed {
+                landed += 1;
+                messages_changed = true;
+                inbox.record(manifest.message_id, now);
+                inbox_changed = true;
+                let _ = ack_manifest_slot(
                     dht,
                     &secret,
                     &peer,
                     &state.local_peer_id,
                     check_epoch,
-                    &manifest,
-                    LOOKUP_TIMEOUT,
+                    slot,
+                    manifest.message_id,
+                    now,
                 )
-                .await
-                {
-                    Ok(Some(payload)) => {
-                        let outcome = ingest(state, &peer, manifest.kind, &payload);
-                        if outcome == IngestOutcome::Landed {
-                            messages_changed = true;
-                            // Dedupe + ack only after a
-                            // successful ingest (all kinds):
-                            // a refused deposit retries next
-                            // poll until mailbox expiry.
-                            inbox.record(manifest.message_id, now);
-                            inbox_changed = true;
-                            // Ack (= sender marks delivered)
-                            // only what actually landed; a
-                            // refused deposit confirms nothing.
-                            let _ = ack_manifest_slot(
-                                dht,
-                                &secret,
-                                &peer,
-                                &state.local_peer_id,
-                                check_epoch,
-                                slot,
-                                manifest.message_id,
-                                now,
-                            )
-                            .await;
-                        }
-                    }
-                    Ok(None) => {
-                        info!(
-                            "dht mailbox manifest {} from {peer} has missing chunks; retry next poll",
-                            manifest.message_id
-                        );
-                    }
-                    Err(e) => warn!("dht mailbox fetch from {peer} failed: {e}"),
+                .await;
+            }
+            // Refused/Retry: no dedupe record, no
+            // ack — retry next poll until expiry
+            // instead of losing mail nobody received.
+            continue;
+        }
+        match fetch_payload(
+            dht,
+            &secret,
+            &peer,
+            &state.local_peer_id,
+            check_epoch,
+            &manifest,
+            LOOKUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(Some(payload)) => {
+                let outcome = ingest(state, &peer, manifest.kind, &payload);
+                if outcome == IngestOutcome::Landed {
+                    landed += 1;
+                    messages_changed = true;
+                    // Dedupe + ack only after a
+                    // successful ingest (all kinds):
+                    // a refused deposit retries next
+                    // poll until mailbox expiry.
+                    inbox.record(manifest.message_id, now);
+                    inbox_changed = true;
+                    // Ack (= sender marks delivered)
+                    // only what actually landed; a
+                    // refused deposit confirms nothing.
+                    let _ = ack_manifest_slot(
+                        dht,
+                        &secret,
+                        &peer,
+                        &state.local_peer_id,
+                        check_epoch,
+                        slot,
+                        manifest.message_id,
+                        now,
+                    )
+                    .await;
                 }
             }
+            Ok(None) => {
+                info!(
+                    "dht mailbox manifest {} from {peer} has missing chunks; retry next poll",
+                    manifest.message_id
+                );
+            }
+            Err(e) => warn!("dht mailbox fetch from {peer} failed: {e}"),
         }
     }
     if inbox_changed {
@@ -918,6 +1172,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
     if messages_changed && let Some(weak) = app_weak() {
         refresh_messages_from_event_loop(state, &weak);
     }
+    landed
 }
 
 /// What one fetched deposit did, for ack/inbox honesty.
@@ -1897,5 +2152,31 @@ mod tests {
         upsert_seed_entry(&mut entries, entry);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].last_seq, 2);
+    }
+
+    #[test]
+    fn adaptive_poll_cadence_table() {
+        use NodeMode::{Balanced, Critical, Full, Offline, Saver};
+        let iv = adaptive_poll_interval_millis;
+        // Foreground / burst: instant-feel fast cadence.
+        assert_eq!(iv(Full, true, false, false, 0), 8_000);
+        assert_eq!(iv(Balanced, false, false, true, 0), 8_000);
+        // Metered/cellular floors the fast cadence.
+        assert_eq!(iv(Full, true, true, false, 0), 15_000);
+        assert_eq!(iv(Full, false, true, false, 0), 45_000);
+        // Idle background by mode.
+        assert_eq!(iv(Full, false, false, false, 0), 20_000);
+        assert_eq!(iv(Balanced, false, false, false, 0), 30_000);
+        assert_eq!(iv(Saver, false, false, false, 0), 60_000);
+        assert_eq!(iv(Saver, true, false, false, 0), 15_000);
+        // Critical: burst never overrides; foreground 30 s.
+        assert_eq!(iv(Critical, false, false, true, 0), 120_000);
+        assert_eq!(iv(Critical, true, false, false, 0), 30_000);
+        assert_eq!(iv(Offline, true, false, true, 0), 60_000);
+        // Empty streak doubles only idle background, capped.
+        assert_eq!(iv(Balanced, false, false, false, 6), 60_000);
+        assert_eq!(iv(Critical, false, false, false, 99), 120_000);
+        assert_eq!(iv(Full, true, false, false, 99), 8_000);
+        assert_eq!(iv(Full, false, false, true, 99), 8_000);
     }
 }
