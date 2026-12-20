@@ -69,3 +69,44 @@ back online by itself.
   data, then check the pill is Connected (or recovers ≤1 min),
   peer presence returns, and a message/call goes through without
   restarting the app.
+
+## pkarr client rebuild supervisor (2026-12-20)
+
+Device evidence: rendezvous DHT healthy (~5.1M nodes, 20 closest
+routing nodes, public address known, mailbox copies on 18 nodes)
+while the pkarr status sat on "Connecting" and contacts online
+stayed 0. The rendezvous client already rebuilt after three
+failed cycles; the pkarr client never rebuilt — publish retries
+(2s..15s backoff) and the 45s self-probe kept hitting the same
+collapsed routing table / dead NAT mapping for the whole session,
+and a publish task that panicked or returned left a dead
+AbortHandle slot that `publish()` never respawned.
+
+Fix (`crates/aether-p2p/src/dht.rs`):
+
+- `ClientHealth` supervisor: three consecutive publish failures
+  (error, timeout, or stored-on-0-nodes; local packet-build
+  errors excluded) or three consecutive Unreachable resolves
+  (Found/NotFound/Invalid all prove the DHT answered and reset)
+  trigger a rebuild, single-flight, 60s cooldown between
+  attempts. A failed rebuild keeps the counters so the next
+  failure after the cooldown retries.
+- Rebuild joins through a fresh rotated bootstrap window merged
+  with proven routing nodes the app feeds in from the rendezvous
+  client's live table (`update_cached_bootstrap`, wired in
+  `persist_bootstrap_cache`) plus the previous bootstrap
+  literals. Custom/testnet bootstrap lists are reused verbatim.
+  The old client stays live until the new one builds; status
+  returns to NotStarted (honest until re-proven) and the publish
+  task is woken to republish at once. Diagnostics count
+  rebuilds and the summary names them.
+- Publish task slot is a JoinHandle: `publish()` respawns it if
+  it finished, instead of silently never publishing again.
+
+Limits: iroh holds the `DhtDiscovery` handle, so AddressLookup
+re-registration is unnecessary — the swap is inside the handle.
+The fixed socket port may be held by the old client during the
+build, so that generation can land on an ephemeral port; the
+next rebuild reclaims the stable port. Device proof still owed:
+pill leaves Connecting and contacts come online on the same
+network where rendezvous already worked, without restart.

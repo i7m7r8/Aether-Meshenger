@@ -241,7 +241,7 @@ crates/aether-messaging/src/username.rs	198
 crates/aether-messaging/src/username_dht.rs	299
 crates/aether-messaging/src/view_once.rs	173
 crates/aether-messaging/src/whiteboard.rs	3623
-crates/aether-p2p/src/dht.rs	1117
+crates/aether-p2p/src/dht.rs	1483
 crates/aether-p2p/src/dht6.rs	713
 crates/aether-p2p/src/discovery.rs	615
 crates/aether-p2p/src/endpoints.rs	338
