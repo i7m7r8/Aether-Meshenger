@@ -3898,6 +3898,10 @@ enum NodeRequest {
     /// [`AppState::lookup_peer_via_dht`]).
     LookupPeer {
         peer_id: iroh::EndpointId,
+        /// Bypass the pkarr local cache (the caller already
+        /// dialled the cached set and failed; see
+        /// `AppState::lookup_peer_via_dht_fresh`).
+        fresh: bool,
         done: tokio::sync::oneshot::Sender<Option<iroh::EndpointAddr>>,
     },
     /// Fetch after a `UnifiedPush` wake ping: the peer's
@@ -4763,11 +4767,29 @@ impl AppState {
     /// to the id-only address (which still resolves through
     /// iroh's address lookup while dialing) or waits, as before.
     fn lookup_peer_via_dht(&self, peer_id: &str) -> Option<iroh::EndpointAddr> {
+        self.lookup_peer_via_dht_inner(peer_id, false)
+    }
+
+    /// Fresh variant for a caller that already dialled the
+    /// known/cached address set and failed (call-offer/answer
+    /// retransmit mid-ring): bypasses both caches that would
+    /// otherwise re-serve the same stale set for longer than
+    /// the ring timeout — the 60 s negative cache here and
+    /// the pkarr client's cache-first record (see
+    /// `Node::find_peer_relay_info_fresh_with_timeout`) — and
+    /// does not write the negative cache, so the next
+    /// retransmit round can ask again.
+    fn lookup_peer_via_dht_fresh(&self, peer_id: &str) -> Option<iroh::EndpointAddr> {
+        self.lookup_peer_via_dht_inner(peer_id, true)
+    }
+
+    fn lookup_peer_via_dht_inner(&self, peer_id: &str, fresh: bool) -> Option<iroh::EndpointAddr> {
         if !self.dht_enabled() {
             return None;
         }
         let peer: iroh::EndpointId = peer_id.parse().ok()?;
-        if let Ok(guard) = self.dht_lookup_negative.lock()
+        if !fresh
+            && let Ok(guard) = self.dht_lookup_negative.lock()
             && let Some(when) = guard.get(peer_id)
             && when.elapsed() < DHT_LOOKUP_NEGATIVE_TTL
         {
@@ -4779,6 +4801,7 @@ impl AppState {
                 .node_tx
                 .send(NodeRequest::LookupPeer {
                     peer_id: peer,
+                    fresh,
                     done: done_tx,
                 })
                 .await
@@ -4793,12 +4816,38 @@ impl AppState {
                 _ => None,
             }
         });
-        let Some(addr) = found else {
-            if let Ok(mut guard) = self.dht_lookup_negative.lock() {
+        let Some(found) = found else {
+            if !fresh && let Ok(mut guard) = self.dht_lookup_negative.lock() {
                 guard.insert(peer_id.to_string(), std::time::Instant::now());
             }
             info!("DHT lookup found nothing for {peer_id}");
             return None;
+        };
+        // Merge, never replace: the DHT set is one source
+        // (and can be a stale/poisoned one), while the known
+        // set may hold the LAN/invite/observed route that
+        // actually works. Replacing wholesale let one stale
+        // DHT answer evict every known candidate and persist
+        // the eviction. Fresh candidates first, known behind
+        // them, deduped and capped like the queue-flush merge.
+        let addr = match self.peer_addr(peer_id) {
+            Some(known) => {
+                let mut merged = iroh::EndpointAddr::new(found.id);
+                let mut seen_relays = std::collections::HashSet::new();
+                for relay in found.relay_urls().chain(known.relay_urls()).take(16) {
+                    if seen_relays.insert(relay.clone()) {
+                        merged = merged.with_relay_url(relay.clone());
+                    }
+                }
+                let mut seen_sockets = std::collections::HashSet::new();
+                for socket in found.ip_addrs().chain(known.ip_addrs()).take(128) {
+                    if seen_sockets.insert(*socket) {
+                        merged = merged.with_ip_addr(*socket);
+                    }
+                }
+                merged
+            }
+            None => found,
         };
         self.remember_peer_addr(peer_id, &addr);
         info!("DHT lookup found {peer_id}");
@@ -8000,14 +8049,110 @@ pub fn set_contact_blocked(state: &AppState, peer_id: &str, blocked: bool) -> an
 ///
 /// Returns an error when the store fails.
 pub fn open_direct_chat(state: &AppState, peer_id: &str) -> anyhow::Result<Uuid> {
-    for conversation in state.store.list_conversations()? {
-        if conversation.kind == "direct" && conversation.members.contains(&peer_id.to_string()) {
-            return Ok(Uuid::parse_str(&conversation.id)?);
-        }
+    if let Some(id) = heal_duplicate_direct_chats(state, peer_id)? {
+        return Ok(id);
     }
     let name = display_name_for(state, peer_id);
     let conversation = state.session.create_direct_conversation(peer_id, &name)?;
     Ok(conversation.id)
+}
+
+/// Collapse duplicate direct conversations with one peer into a
+/// single canonical chat, moving every message across, and
+/// return the canonical id (`None` when the peer has no direct
+/// chat yet).
+///
+/// Duplicates exist on real installs: re-adding a contact used
+/// to always create a fresh empty conversation, and the
+/// name-keyed chat-list selection then opened that empty row —
+/// the history looked deleted ("No messages yet") while it sat
+/// in the older conversation. Healing on open makes the
+/// history reappear instead of stranding it, and split
+/// histories (messages in both rows) reunite in send order.
+fn heal_duplicate_direct_chats(state: &AppState, peer_id: &str) -> anyhow::Result<Option<Uuid>> {
+    let mut direct: Vec<ConversationRecord> = state
+        .store
+        .list_conversations()?
+        .into_iter()
+        .filter(|conversation| {
+            conversation.kind == "direct"
+                && !conversation.is_saved_messages
+                && conversation.members.iter().any(|member| member == peer_id)
+        })
+        .collect();
+    if direct.len() <= 1 {
+        return direct
+            .first()
+            .map(|conversation| Uuid::parse_str(&conversation.id))
+            .transpose()
+            .map_err(anyhow::Error::from);
+    }
+    // Canonical: the row carrying real history wins over an
+    // empty duplicate; then the most recently active. Ties go
+    // to the earliest id (UUIDv7 sorts by creation time).
+    let mut ranked: Vec<(bool, u64, ConversationRecord)> = Vec::with_capacity(direct.len());
+    for conversation in direct.drain(..) {
+        let last = state.store.last_message_for(&conversation.id)?;
+        let activity = last
+            .as_ref()
+            .map_or(conversation.last_message_millis, |message| {
+                message.sent_millis.max(conversation.last_message_millis)
+            });
+        ranked.push((last.is_some(), activity, conversation));
+    }
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
+    let mut canonical = ranked.remove(0).2;
+    let canonical_id = Uuid::parse_str(&canonical.id)?;
+    for (_, _, duplicate) in ranked {
+        // Collect the duplicate's whole history before moving
+        // anything: re-homing a record rewrites its index
+        // entry, so paging while moving would skip rows.
+        let mut limit = 512usize;
+        let (mut messages, mut has_more) =
+            state
+                .store
+                .list_messages_for_before(&duplicate.id, None, limit)?;
+        while has_more {
+            limit = limit.saturating_mul(2);
+            let (grown, grown_has_more) =
+                state
+                    .store
+                    .list_messages_for_before(&duplicate.id, None, limit)?;
+            messages = grown;
+            has_more = grown_has_more;
+        }
+        for mut message in messages {
+            message.conversation_id.clone_from(&canonical.id);
+            state.store.put_message(&message)?;
+        }
+        canonical.unread_count = canonical
+            .unread_count
+            .saturating_add(duplicate.unread_count);
+        canonical.last_message_millis = canonical
+            .last_message_millis
+            .max(duplicate.last_message_millis);
+        for pinned in duplicate.pinned_message_ids {
+            if !canonical.pinned_message_ids.contains(&pinned) {
+                canonical.pinned_message_ids.push(pinned);
+            }
+        }
+        // An active duplicate un-archives the merged chat: the
+        // user re-added / reopened this peer, so the history
+        // must not stay hidden in Archived.
+        canonical.archived = canonical.archived && duplicate.archived;
+        state.store.delete_conversation(&duplicate.id)?;
+        if let Ok(mut current) = state.current_conversation.lock()
+            && current.is_some_and(|id| id.to_string() == duplicate.id)
+        {
+            *current = Some(canonical_id);
+        }
+    }
+    state.store.put_conversation(&canonical)?;
+    Ok(Some(canonical_id))
 }
 
 /// Add one unread to a conversation — but only when it is not the
@@ -8727,6 +8872,14 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         .chat_peer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A plain full-list refresh rebuilds the name maps from
+    // scratch (first row wins below); a searched/filtered
+    // refresh keeps entries for chats it is not showing, so
+    // the open chat's peer resolution never breaks.
+    if !searching && folder_filter.is_empty() {
+        chat_id.clear();
+        chat_peer.clear();
+    }
     // Section headers only on the plain main list (Signal):
     // searching or a folder filter shows one flat list.
     let show_sections = !searching && folder_filter.is_empty();
@@ -8747,7 +8900,13 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         let Ok(id) = Uuid::parse_str(&conversation.id) else {
             continue;
         };
-        chat_id.insert(conversation.title.clone(), id);
+        // First row wins the name key: rows are sorted most
+        // recently active first, so a duplicate empty direct
+        // chat (same title, no messages, sorted last) must not
+        // overwrite the history-carrying conversation — that
+        // overwrite opened "No messages yet" on tap. Opening
+        // then heals the duplicate away entirely.
+        chat_id.entry(conversation.title.clone()).or_insert(id);
         // First non-local member, found once: on a large
         // roster where the local peer sorts first this scan
         // is short, but deriving it twice per row per refresh
@@ -8758,7 +8917,9 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .find(|member| *member != &state.local_peer_id)
             .cloned();
         if let Some(peer) = &peer_id {
-            chat_peer.insert(conversation.title.clone(), peer.clone());
+            chat_peer
+                .entry(conversation.title.clone())
+                .or_insert_with(|| peer.clone());
         }
         let peer_id = peer_id.unwrap_or_default();
         let unread = i32::try_from(conversation.unread_count).unwrap_or(0);
@@ -10255,6 +10416,29 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     else {
         return;
     };
+    // Empty direct chat but a duplicate row for the same peer
+    // holds the history: merge and repaint the canonical chat
+    // instead of lying "No messages yet". Runs at most once —
+    // after the merge the canonical id is current, and a truly
+    // empty chat resolves to itself.
+    if records.is_empty()
+        && let Ok(Some(record)) = state.store.get_conversation(&conversation_id.to_string())
+        && record.kind == "direct"
+        && !record.is_saved_messages
+        && let Some(peer_id) = record
+            .members
+            .iter()
+            .find(|member| *member != &state.local_peer_id)
+            .cloned()
+        && let Ok(canonical) = open_direct_chat(state, &peer_id)
+        && canonical != conversation_id
+    {
+        if let Ok(mut current) = state.current_conversation.lock() {
+            *current = Some(canonical);
+        }
+        refresh_messages_inner(app, state, cascade);
+        return;
+    }
     // Search jump: grow the window (doubling, no cap) until
     // the target message is loaded or history runs out.
     if let Some(target) = &jump_message_id {
@@ -15701,7 +15885,8 @@ async fn setup_call_media(
         };
         let (restart_tx, mut restart_rx) = tokio::sync::mpsc::channel::<aether_media::SdpOffer>(4);
         let forward_tx = adaptive_signalling_tx;
-        state.runtime.spawn(async move {
+        let runtime = state.runtime.handle().clone();
+        runtime.spawn(async move {
             while let Some(offer) = restart_rx.recv().await {
                 if forward_tx.send(CallSignaling::Offer(offer)).await.is_err() {
                     break;
@@ -16512,6 +16697,19 @@ pub(crate) fn apply_incognito_keyboard(enabled: bool) {
     let _ = enabled;
 }
 
+/// Install the Android 15+ IME-inset padding so the composer
+/// rides above the soft keyboard instead of hiding behind it
+/// (edge-to-edge enforcement at targetSdk 37 defeats
+/// `adjustResize` alone; see `org.aether.ImeInsetsHelper`).
+/// Idempotent, UI thread, before the first keyboard session.
+/// Desktop windows resize natively, so it is a no-op there.
+pub(crate) fn apply_ime_insets() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::install_ime_insets();
+    }
+}
+
 fn copy_text_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "android")]
     let copied = crate::android::copy_text_to_clipboard(text);
@@ -16688,8 +16886,9 @@ async fn answer_call_offer(
                 .to_string(),
         );
     };
-    if state.send_envelope_async_outcome(addr, &answer_bytes).await == SendOutcome::Failed {
+    if state.send_envelope_async_outcome(addr, &answer_bytes).await != SendOutcome::Sent {
         warn!("call answer to {peer_id} not delivered yet; retransmitting while connecting");
+        signaling_fallback_delivery(state, peer_id, &answer_bytes, true);
     }
     spawn_signaling_retransmit(state, addr.clone(), answer_bytes, false);
     diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
@@ -16932,17 +17131,36 @@ fn call_hangup_addrs(state: &AppState, peer_id: &str) -> Vec<iroh::EndpointAddr>
     state.peer_addr(peer_id).into_iter().collect()
 }
 
+/// The live 1:1 call, if any. A terminal `Failed` /
+/// `Ended` session stays in `state.call` so the call
+/// screen can show the outcome; it is not busy, owns no
+/// peer connection, and must never gate an incoming offer,
+/// a waiting-call promotion, or the battery/tick cadences
+/// (see [`CallSession::is_live`]).
+pub(crate) fn live_call(state: &AppState) -> Option<CallSession> {
+    state
+        .call
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .filter(CallSession::is_live)
+}
+
+/// Whether a live 1:1 call exists (see [`live_call`]).
+pub(crate) fn has_live_call(state: &AppState) -> bool {
+    state
+        .call
+        .lock()
+        .is_ok_and(|guard| guard.as_ref().is_some_and(CallSession::is_live))
+}
+
 /// Whether `peer_id` is the peer of the live 1:1 call (the
 /// one the stored peer connection belongs to). The call
 /// itself is keyed by the dialled identity; when a linked
 /// device of that identity answered the fork, that device
 /// is the live endpoint.
 fn is_live_call_peer(state: &AppState, peer_id: &str) -> bool {
-    if state
-        .call
-        .lock()
-        .is_ok_and(|guard| guard.as_ref().is_some_and(|call| call.peer_id == peer_id))
-    {
+    if live_call(state).is_some_and(|call| call.peer_id == peer_id) {
         return true;
     }
     call_fork_snapshot(state).is_some_and(|fork| fork.winner() == Some(peer_id))
@@ -16970,16 +17188,15 @@ async fn handle_call_signaling(
         // (call waiting, Signal style); only a third caller
         // is busy-declined.
         CallSignaling::Offer(offer) => {
+            // Live calls only: a stored Failed/Ended session
+            // (the previous call's outcome screen) is not
+            // busy — counting it turned this offer into a
+            // renegotiation against a torn-down peer
+            // connection (same peer: dropped, no ring) or a
+            // wait behind a dead call (different peer).
             let current_peer = call_fork_snapshot(state)
                 .and_then(|fork| fork.winner().map(str::to_string))
-                .or_else(|| {
-                    state
-                        .call
-                        .lock()
-                        .ok()
-                        .and_then(|guard| guard.clone())
-                        .map(|call| call.peer_id)
-                });
+                .or_else(|| live_call(state).map(|call| call.peer_id));
             // Only an accepted contact may ring (see
             // `peer_may_call`). The one exception is a
             // renegotiation offer from the peer already in
@@ -17015,7 +17232,7 @@ async fn handle_call_signaling(
                 && fork.winner().is_none()
                 && fork.identity_id() != peer_id
             {
-                let current_call = state.call.lock().ok().and_then(|guard| guard.clone());
+                let current_call = live_call(state);
                 if let Some(call) = current_call.filter(|call| call.peer_id == fork.identity_id()) {
                     match call.glare_decision(&state.local_peer_id) {
                         GlareDecision::KeepOwnOffer => {
@@ -17073,7 +17290,7 @@ async fn handle_call_signaling(
                     }
                 }
             }
-            let current_call = state.call.lock().ok().and_then(|guard| guard.clone());
+            let current_call = live_call(state);
             if let Some(call) = current_call.filter(|call| call.peer_id == peer_id) {
                 match call.glare_decision(&state.local_peer_id) {
                     GlareDecision::KeepOwnOffer => {
@@ -17220,7 +17437,8 @@ async fn handle_call_signaling(
                         // answers arrive on its call id.
                         let yielding = state.call.lock().is_ok_and(|guard| {
                             guard.as_ref().is_some_and(|call| {
-                                call.peer_id == peer_id
+                                call.is_live()
+                                    && call.peer_id == peer_id
                                     && call.glare_decision(&state.local_peer_id)
                                         == GlareDecision::YieldToPeerOffer
                             })
@@ -17508,7 +17726,8 @@ async fn handle_call_signaling(
             // description lands. Hold for `apply_call_answer`.
             let awaiting_answer = state.call.lock().is_ok_and(|guard| {
                 guard.as_ref().is_some_and(|call| {
-                    (call.peer_id == peer_id || is_live_call_peer(state, &peer_id))
+                    call.is_live()
+                        && (call.peer_id == peer_id || is_live_call_peer(state, &peer_id))
                         && (!call.answered || call.local_offer_pending)
                 })
             });
@@ -17734,7 +17953,7 @@ fn promote_waiting_call(state: &Arc<AppState>) {
             .group_call
             .lock()
             .is_ok_and(|manager| manager.pending_invite().is_none() && !manager.is_active())
-        && state.call.lock().is_ok_and(|guard| guard.is_none());
+        && !has_live_call(state);
     if !ringing_free {
         return;
     }
@@ -20425,8 +20644,7 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
     let foreground_now = crate::android::app_in_foreground();
     let foreground_flipped =
         LAST_FOREGROUND.swap(foreground_now, std::sync::atomic::Ordering::SeqCst) != foreground_now;
-    let urgent_now =
-        state.session.queued_count() > 0 || state.call.lock().is_ok_and(|guard| guard.is_some());
+    let urgent_now = state.session.queued_count() > 0 || has_live_call(state);
     if last != 0 && now.saturating_sub(last) < 60_000 && !foreground_flipped {
         let schedule = state
             .node_schedule
@@ -20461,7 +20679,7 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
         },
         metered: facts.metered,
         foreground: crate::android::app_in_foreground(),
-        active_call: state.call.lock().is_ok_and(|guard| guard.is_some()),
+        active_call: has_live_call(state),
         pending_outbound: state.session.queued_count() > 0,
     };
     let schedule = battery_node::schedule_for(&context);
@@ -20604,7 +20822,7 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     // call, ringing caller hung up / expired, decline):
     // whoever was waiting starts ringing instead of
     // expiring on a banner over nothing.
-    let foreground_free = state.call.lock().is_ok_and(|guard| guard.is_none())
+    let foreground_free = !has_live_call(state)
         && state
             .pending_call_offer
             .lock()
@@ -21085,21 +21303,35 @@ async fn node_task(
                         conversation_id,
                         frame,
                     } => {
+                        // Presence beats are throttled as sent
+                        // when queued; feed the real outcome
+                        // back so a failed dial retries soon
+                        // instead of costing a whole cadence
+                        // of false away/last-seen.
+                        let presence_peer = (frame.kind
+                            == aether_messaging::presence::PRESENCE_KIND)
+                            .then(|| addr.id.to_string());
                         if let Err(e) = state
                             .session
                             .send_custom_frame_via_node(&node, addr, conversation_id, frame)
                             .await
                         {
                             warn!("custom frame could not be sent: {e}");
+                            if let Some(peer_id) = presence_peer {
+                                contact_presence::note_heartbeat_send_failed(&state, &peer_id);
+                            }
                         }
                     }
-                    NodeRequest::LookupPeer { peer_id, done } => {
+                    NodeRequest::LookupPeer {
+                        peer_id,
+                        fresh,
+                        done,
+                    } => {
                         // A DHT lookup can take seconds on a cold
-                        // start; it runs here, in the node task, so
-                        // the caller only waits on the oneshot. Other
-                        // sends queue behind it — this is a rare,
-                        // user-initiated lookup (add / dial / call by
-                        // ID), not a per-message path. The answer is
+                        // start; it runs in this spawned request
+                        // task, so the caller only waits on the
+                        // oneshot and other sends proceed in
+                        // parallel. The answer is
                         // `None` when DHT is off for this node, when
                         // the DHT cannot be reached, or when the id
                         // has no record — never a fake address.
@@ -21107,9 +21339,16 @@ async fn node_task(
                         // capability segments of the signed record:
                         // a volunteering peer becomes a relay
                         // candidate for later outbox failures.
-                        let info_found = node
-                            .find_peer_relay_info_with_timeout(peer_id, DHT_APP_LOOKUP_TIMEOUT)
-                            .await;
+                        let info_found = if fresh {
+                            node.find_peer_relay_info_fresh_with_timeout(
+                                peer_id,
+                                DHT_APP_LOOKUP_TIMEOUT,
+                            )
+                            .await
+                        } else {
+                            node.find_peer_relay_info_with_timeout(peer_id, DHT_APP_LOOKUP_TIMEOUT)
+                                .await
+                        };
                         let found = info_found.as_ref().map(|(addr, _, _)| addr.clone());
                         if let Some((addr, push_endpoint, capability)) = info_found {
                             if let Some(endpoint) = push_endpoint {
@@ -21556,7 +21795,7 @@ fn node_tick_interval(state: &AppState) -> std::time::Duration {
         .media_pipeline
         .lock()
         .is_ok_and(|guard| guard.is_some());
-    let call_or_recording = state.call.lock().is_ok_and(|guard| guard.is_some())
+    let call_or_recording = has_live_call(state)
         || state
             .pending_call_offer
             .lock()
@@ -21670,11 +21909,29 @@ fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
 /// share this): mark read, refresh, restore the draft.
 fn select_chat_by_name(app: &AppWindow, state: &Arc<AppState>, name: &str) {
     let name = name.to_string();
-    let id = state
+    let mut id = state
         .chat_id
         .lock()
         .ok()
         .and_then(|guard| guard.get(&name).copied());
+    // A direct chat opens through the canonical conversation:
+    // duplicate rows for one peer (an older build created an
+    // empty one on contact re-add) merge here, so tapping any
+    // of them shows the full history, never "No messages yet"
+    // over a stranded conversation.
+    if let Some(selected) = id
+        && let Ok(Some(record)) = state.store.get_conversation(&selected.to_string())
+        && record.kind == "direct"
+        && !record.is_saved_messages
+        && let Some(peer_id) = record
+            .members
+            .iter()
+            .find(|member| *member != &state.local_peer_id)
+            .cloned()
+        && let Ok(canonical) = open_direct_chat(state, &peer_id)
+    {
+        id = Some(canonical);
+    }
     // Leaving the previous chat: flush the composer draft
     // first (the debounced save may not have fired yet),
     // so the text — and its linked-device copy — is the
@@ -26349,11 +26606,21 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     if let Some(endpoint) = &parsed.push_endpoint {
         state.push.set_peer_endpoint(&peer_id, endpoint.clone());
     }
-    let conversation = state
-        .session
-        .create_direct_conversation(&peer_id, &display_name)?;
+    // Reuse the existing direct chat when re-adding: always
+    // creating a new row stranded the history in the old
+    // conversation and opened an empty "No messages yet" chat.
+    // `open_direct_chat` also heals duplicates an older build
+    // already created. The title follows the (possibly new)
+    // display name, like a rename.
+    let conversation_id = open_direct_chat(state, &peer_id)?;
+    if let Ok(Some(mut record)) = state.store.get_conversation(&conversation_id.to_string())
+        && record.title != display_name
+    {
+        record.title.clone_from(&display_name);
+        state.store.put_conversation(&record)?;
+    }
     if let Ok(mut current) = state.current_conversation.lock() {
-        *current = Some(conversation.id);
+        *current = Some(conversation_id);
     }
     // Snapshot the expected fingerprints first (outside the
     // `known_peers` lock): persisting a peer re-encodes its invite,
@@ -26385,12 +26652,12 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     // Recording first also means a handshake failure here
     // does not lose the request — the retransmit round
     // re-establishes and re-sends until accepted.
-    contact_presence::request_contact(state, &peer_id, conversation.id);
+    contact_presence::request_contact(state, &peer_id, conversation_id);
     // The address is recorded above, so the handshake (and the
     // identity exchange that precedes it) can start now.
     establish_peer_session(state, &peer_id)?;
     if let Some(room) = &room_invite {
-        ephemeral_room_app::send_redeem(state, &peer_id, conversation.id, room);
+        ephemeral_room_app::send_redeem(state, &peer_id, conversation_id, room);
     }
     info!("contact added: {display_name} ({peer_id})");
     Ok(())
@@ -28448,11 +28715,10 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
                 aether_messaging::call_history::CallEndReason::DeclinedLocally,
             );
         }
-        let live_peer = state_clone
-            .call
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|call| call.peer_id.clone()));
+        // Live only: End on a Failed/Ended outcome screen
+        // dismisses it; it must not re-finish history as a
+        // local hangup or send a Hangup for a dead call.
+        let live_peer = live_call(&state_clone).map(|call| call.peer_id);
         if let Some(peer_id) = &live_peer {
             calls_app::finish_peer(
                 &state_clone,
@@ -29546,10 +29812,11 @@ fn send_call_offer(
         let outcome = state
             .runtime
             .block_on(state.send_envelope_async_outcome(addr, &bytes));
-        if outcome == SendOutcome::Failed {
+        if outcome != SendOutcome::Sent {
             warn!(
                 "call offer to {peer_name} device {device_id} not delivered yet; retransmitting while ringing"
             );
+            signaling_fallback_delivery(state, device_id, &bytes, true);
         }
         // A single dial failure is not proof the peer is
         // gone (stale LAN address, NAT rebind, app waking):
@@ -29768,6 +30035,51 @@ pub(crate) fn open_group_leg_envelope(
     }
 }
 
+/// Wake-ping a peer for a live call (offer/answer): a
+/// frozen/killed phone whose node is asleep cannot receive
+/// the direct dial at all, so the call-kind distributor ping
+/// raises the app (Java `WakeService` launches the activity
+/// and holds a foreground service before Rust runs) and the
+/// retransmit/DHT-mailbox copy lands inside the ring window.
+/// Call wakes have their own short throttle inside the push
+/// manager, never the 90 s message throttle; no endpoint is
+/// a silent no-op.
+fn wake_peer_for_call(state: &Arc<AppState>, peer_id: &str) {
+    let state = state.clone();
+    let peer_id = peer_id.to_string();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        match state
+            .push
+            .wake_peer_for_call(&peer_id, &state.local_peer_id)
+            .await
+        {
+            aether_push::WakeOutcome::Pinged => {
+                info!("call wake ping sent to {peer_id}");
+            }
+            aether_push::WakeOutcome::Failed(e) => {
+                warn!("call wake ping to {peer_id} failed: {e}");
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Fallback delivery for one sealed call-signalling frame
+/// whose direct dial did not confirm: volunteer relay
+/// (both online, hard CGNAT) plus, for offer/answer, a
+/// short-TTL DHT mailbox deposit with wake ping
+/// (backgrounded peer). Duplicates are replay-safe.
+fn signaling_fallback_delivery(state: &Arc<AppState>, peer_id: &str, bytes: &[u8], mailbox: bool) {
+    if relay_forward_app::send_signaling_via_relay(state, peer_id, bytes) {
+        info!("call signalling fallback: relay path started for {peer_id}");
+    }
+    if mailbox {
+        dht_mailbox_app::deposit_call_signal(state, peer_id, bytes);
+        wake_peer_for_call(state, peer_id);
+    }
+}
+
 /// Send one signalling message to a peer over P2P as JSON.
 fn send_signaling(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSignaling) {
     let _ = send_signaling_outcome(state, addr, signal);
@@ -29789,9 +30101,17 @@ fn send_signaling_outcome(
     if let Some(bytes) = seal_signaling_envelope(state, &addr.id.to_string(), signal)
         .and_then(|plain| seal_frame(state, &addr.id.to_string(), &plain))
     {
-        state
+        let outcome = state
             .runtime
-            .block_on(state.send_envelope_async_outcome(addr, &bytes))
+            .block_on(state.send_envelope_async_outcome(addr, &bytes));
+        if outcome != SendOutcome::Sent {
+            // Direct dial unconfirmed (hard CGNAT / stale
+            // address): the volunteer relay carries the
+            // identical sealed frame; duplicates are
+            // replay-dropped by the peer.
+            relay_forward_app::send_signaling_via_relay(state, &addr.id.to_string(), &bytes);
+        }
+        outcome
     } else {
         warn!("could not seal signalling message (no session?)");
         SendOutcome::Failed
@@ -29815,7 +30135,11 @@ async fn send_signaling_async_outcome(
     if let Some(bytes) = seal_signaling_envelope(state, &addr.id.to_string(), signal)
         .and_then(|plain| seal_frame(state, &addr.id.to_string(), &plain))
     {
-        state.send_envelope_async_outcome(addr, &bytes).await
+        let outcome = state.send_envelope_async_outcome(addr, &bytes).await;
+        if outcome != SendOutcome::Sent {
+            relay_forward_app::send_signaling_via_relay(state, &addr.id.to_string(), &bytes);
+        }
+        outcome
     } else {
         warn!("could not seal signalling message (no session?)");
         SendOutcome::Failed
@@ -29894,11 +30218,13 @@ fn spawn_signaling_retransmit(
             }
             if attempt % 3 == 1 {
                 // DHT refresh off the runtime threads: the
-                // lookup block_ons internally.
+                // lookup block_ons internally. Fresh (cache-
+                // bypassing): the set we just failed to dial
+                // is exactly what the caches would re-serve.
                 let lookup_state = state.clone();
                 let lookup_peer = peer_id.clone();
                 if let Ok(Some(fresh)) = tokio::task::spawn_blocking(move || {
-                    lookup_state.lookup_peer_via_dht(&lookup_peer)
+                    lookup_state.lookup_peer_via_dht_fresh(&lookup_peer)
                 })
                 .await
                 {
@@ -29913,6 +30239,15 @@ fn spawn_signaling_retransmit(
                 "call {} retransmit {attempt} to {peer_id}: {outcome:?}",
                 if offer { "offer" } else { "answer" }
             );
+            if outcome != SendOutcome::Sent {
+                // Direct still unconfirmed: relay bind/queue
+                // + DHT mailbox deposit + wake ping, every
+                // attempt (all deduped/throttled inside) —
+                // a peer that was asleep or behind hard
+                // CGNAT at dial time is reached as soon as
+                // any path opens, inside the ring window.
+                signaling_fallback_delivery(&state, &peer_id, &bytes, true);
+            }
             if outcome == SendOutcome::NodeGone {
                 return;
             }
@@ -29979,8 +30314,21 @@ fn spawn_ice_forwarder(
                         tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt) + 1))
                             .await;
                     } else {
-                        warn!("ICE candidate to {} could not be delivered", addr.id);
-                        diag_with(&state, |diag| diag.local_send_failed += 1);
+                        // Direct dial dead (hard CGNAT):
+                        // the volunteer relay carries the
+                        // candidate; without it ICE never
+                        // sees the srflx/relay pair and the
+                        // answered call still fails.
+                        if relay_forward_app::send_signaling_via_relay(
+                            &state,
+                            &addr.id.to_string(),
+                            &bytes,
+                        ) {
+                            info!("ICE candidate relayed to {}", addr.id);
+                        } else {
+                            warn!("ICE candidate to {} could not be delivered", addr.id);
+                            diag_with(&state, |diag| diag.local_send_failed += 1);
+                        }
                     }
                 }
             }
@@ -33135,6 +33483,9 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // session so its EditorInfo already carries the
     // no-personalized-learning flag.
     apply_incognito_keyboard(extra.incognito_keyboard);
+    // Same moment for the IME-inset padding: the composer
+    // must ride above the keyboard from the first session.
+    apply_ime_insets();
     app.set_keep_chats_archived(extra.keep_chats_archived);
     app.set_strip_media_metadata(extra.strip_media_metadata);
     app.set_media_send_quality(SharedString::from(extra.media_send_quality.clone()));
@@ -33272,6 +33623,9 @@ fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
     // after a successful unlock.
     app.set_incognito_keyboard(true);
     apply_incognito_keyboard(true);
+    // The passphrase field and Unlock button must also stay
+    // above the keyboard on Android 15+ (IME-inset padding).
+    apply_ime_insets();
     // Force FLAG_SECURE on the unlock screen regardless of
     // the screenshot-block toggle (which lives in the
     // encrypted store and cannot be read yet): a recents
@@ -37531,6 +37885,43 @@ mod tests {
     }
 
     #[test]
+    fn offer_after_failed_call_rings_instead_of_renegotiating_a_dead_call() {
+        // The previous outgoing call to this peer failed and
+        // its terminal session is still stored for the call
+        // screen (peer connection torn down). The peer
+        // calling back must ring as a new incoming call —
+        // before the live-state filter it was decided as a
+        // renegotiation against the dead connection and
+        // dropped with no ring, no pending offer, no missed
+        // entry: every retry after a failure silently died.
+        let local_id = iroh::SecretKey::generate().public().to_string();
+        let (state, caller_state, peer, _dir, _caller_dir) = call_test_states(&local_id);
+        let offer = state
+            .runtime
+            .block_on(async {
+                let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+                add_audio_track(&pc).await.unwrap();
+                create_offer(&pc).await
+            })
+            .unwrap();
+        let mut failed = CallSession::outgoing(peer.to_string(), MediaKind::Audio);
+        assert!(failed.fail());
+        assert_eq!(failed.state, CallState::Failed);
+        *state.call.lock().unwrap() = Some(failed);
+        assert!(!has_live_call(&state));
+        assert!(!is_live_call_peer(&state, &peer.to_string()));
+        let handled =
+            deliver_caller_signal(&state, &caller_state, &peer, &CallSignaling::Offer(offer));
+        assert!(handled, "call-back after a failed call must be handled");
+        let pending = state.pending_call_offer.lock().unwrap();
+        assert_eq!(
+            pending.as_ref().map(|offer| offer.peer_id.as_str()),
+            Some(peer.to_string().as_str()),
+            "the call-back rings as a pending incoming offer"
+        );
+    }
+
+    #[test]
     fn glare_losing_side_answers_winning_offer_capped_to_dialled_kind() {
         // The larger endpoint id loses the glare tie-break,
         // so the peer's offer wins: we answer it immediately
@@ -38346,6 +38737,88 @@ mod tests {
                 .iter()
                 .all(|c| c.id != conversation_id.to_string())
         );
+    }
+
+    #[test]
+    fn duplicate_direct_chats_merge_into_history() {
+        // Regression: re-adding a contact created a second,
+        // empty direct conversation and opening the chat showed
+        // "No messages yet" while the history sat in the older
+        // row. Opening must heal the duplicate away and reunite
+        // split histories.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let history_id = Uuid::now_v7();
+        let empty_id = Uuid::now_v7();
+        for (id, last_message_millis, unread_count) in [(history_id, 3_000, 1), (empty_id, 0, 0)] {
+            state
+                .store
+                .put_conversation(&ConversationRecord {
+                    id: id.to_string(),
+                    kind: "direct".to_string(),
+                    title: "'mmm".to_string(),
+                    members: vec!["local-peer".to_string(), "peer-a".to_string()],
+                    last_message_millis,
+                    unread_count,
+                    muted: false,
+                    folder: None,
+                    archived: false,
+                    disappearing_timer_secs: None,
+                    is_saved_messages: false,
+                    pinned_message_ids: Vec::new(),
+                })
+                .unwrap();
+        }
+        let put = |conversation_id: Uuid, body: &str, sent_millis: u64| {
+            state
+                .store
+                .put_message(&MessageRecord {
+                    id: Uuid::now_v7().to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    sender_id: "peer-a".to_string(),
+                    kind: "text".to_string(),
+                    body: body.to_string(),
+                    reply_to: None,
+                    media_id: None,
+                    sent_millis,
+                    status: "delivered".to_string(),
+                    edited_millis: None,
+                    forwarded_from: None,
+                    expires_at_millis: None,
+                })
+                .unwrap();
+        };
+        put(history_id, "salam", 1_000);
+        // Split history: a newer message landed in the
+        // duplicate row and must move across too.
+        put(empty_id, "hi again", 2_000);
+        if let Ok(mut current) = state.current_conversation.lock() {
+            *current = Some(empty_id);
+        }
+        assert_eq!(open_direct_chat(&state, "peer-a").unwrap(), history_id);
+        let conversations = state.store.list_conversations().unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].id, history_id.to_string());
+        assert_eq!(conversations[0].unread_count, 1);
+        let (messages, has_more) = state
+            .store
+            .list_messages_for_before(&history_id.to_string(), None, 10)
+            .unwrap();
+        assert!(!has_more);
+        let bodies: Vec<&str> = messages.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, ["salam", "hi again"]);
+        // The open chat followed the merge off the deleted row.
+        assert_eq!(
+            state
+                .current_conversation
+                .lock()
+                .ok()
+                .and_then(|guard| *guard),
+            Some(history_id)
+        );
+        // Idempotent: opening again creates nothing new.
+        assert_eq!(open_direct_chat(&state, "peer-a").unwrap(), history_id);
+        assert_eq!(state.store.list_conversations().unwrap().len(), 1);
     }
 
     #[test]
