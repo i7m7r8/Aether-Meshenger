@@ -758,7 +758,7 @@ fn ensure_embedded_registered(state: &Arc<AppState>) {
                         .push
                         .unifiedpush_registration()
                         .is_some_and(|(_, current)| {
-                            current.as_str() == subscribed_endpoint.as_str()
+                            current.expose_secret() == subscribed_endpoint.as_str()
                         })
             },
             move |bytes| {
