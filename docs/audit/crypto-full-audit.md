@@ -64,3 +64,53 @@ Local `cargo clippy/check -p aether-crypto` could not complete:
 parallel build agents held the build-directory lock (90s+ wait,
 twice). Touched files rustfmt edition-2024 clean. CI is the verdict.
 Prior CI176: aether-crypto checked clean in clippy job raw log.
+
+## Re-audit 2026-12-20 (blocker fixes)
+
+Fixed from the findings list above:
+1. Contributory DH everywhere: ratchet constructors are now
+   fallible (`new_initiator`/`new_responder -> Result`) and
+   reject low-order remote keys; `step_receiving_chain`
+   rejects a low-order header DH key before mutating state
+   (trial copy discarded); `rotate` aborts keeping the current
+   chain if the remote key is non-contributory. Noise IK
+   checks es/ss/ee/se on both sides.
+2. `mlkem_secret_bytes`: seed stored explicitly in the keypair
+   at generate/restore; no `unwrap_or_default` silent zero seed.
+3. Zero-secret `initiator_start`/`responder_respond` wrappers
+   removed (only tests used them; they now pass an explicit
+   zero secret to the `*_with_kem` forms). Session path unchanged.
+5. Persist: atomic no-clobber write (temp file `0600` before
+   bytes, fsync, hard-link into place, directory fsync);
+   create-race loser loads the winner's identity; keychain and
+   passphrase keys are `Zeroizing` end to end; keychain
+   decrypt-ok/parse-fail falls back to passphrase.
+6. `PublicIdentity` manual `Deserialize` validates both key
+   shapes (serde wire format unchanged), so peer-supplied
+   bundles cannot construct arbitrary-length identities.
+8. ML-DSA hedged randomized signing (`rand_core` feature,
+   OS randomness) instead of deterministic.
+9. `padding::pad` is fallible: payload over `u32::MAX` errors
+   instead of truncating the length prefix. Callers updated
+   (ratchet encrypt, messaging media).
+10. Ratchet `encrypt` commits chain step + message number
+    only after header and body encryption succeed; overflow
+    checked before encrypting.
+
+Also: AEAD random-nonce per-key message bound documented;
+`identity.rs read_field` offset arithmetic fully checked.
+Pre-existing test failures found and fixed: padding bucket
+neighbour assertion (1000/1100 are different buckets),
+padding tampered-length case (250 fits the same bucket with
+zero tail and is indistinguishable from an honest payload;
+253 crosses buckets), identity Debug length bound (202 chars).
+
+Remaining, not blockers: Noise transcript is not a full `h`
+chain and msg1 replay dedupe is the caller's job (session
+signatures + handshake hash bind the full handshake;
+messaging keeps a replay cache); public fields on
+`HybridKemPublicKey`/`HybridVerifyingKey`/`HybridSignature`
+can still hold unvalidated lengths, but every parse/verify/
+encapsulate path validates before use; keychain create race
+between two processes can still interleave key storage (the
+identity file itself no longer clobbers).
