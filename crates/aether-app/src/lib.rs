@@ -1951,6 +1951,18 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "invalid message id for forward" => Some("ফরোয়ার্ডের জন্য অবৈধ মেসেজ আইডি"),
         "invalid message id for pin" => Some("পিনের জন্য অবৈধ মেসেজ আইডি"),
         "unknown message" => Some("অজানা মেসেজ"),
+        "copy to clipboard failed" => Some("ক্লিপবোর্ডে কপি করা যায়নি"),
+        "identity unavailable" => Some("পরিচয় পাওয়া যাচ্ছে না"),
+        "invalid location precision" => Some("অবৈধ অবস্থান নির্ভুলতা"),
+        "invalid message id for copy" => Some("কপির জন্য অবৈধ মেসেজ আইডি"),
+        "no waiting call to accept" => Some("গ্রহণ করার মতো অপেক্ষমাণ কল নেই"),
+        "no waiting call to decline" => Some("প্রত্যাখ্যান করার মতো অপেক্ষমাণ কল নেই"),
+        "nothing selected can be forwarded" => Some("নির্বাচিত কোনো কিছু ফরোয়ার্ড করা যাবে না"),
+        "only text messages can be copied" => Some("শুধু টেক্সট মেসেজ কপি করা যায়"),
+        "only your own messages can be deleted for everyone" => {
+            Some("শুধু নিজের মেসেজ সবার জন্য মুছে ফেলা যায়")
+        }
+        "set an automatic backup passphrase first" => Some("আগে স্বয়ংক্রিয় ব্যাকআপ পাসফ্রেজ সেট করুন"),
         "only your own messages can be edited" => Some("শুধু নিজের মেসেজ সম্পাদনা করা যায়"),
         "only text messages can be edited" => Some("শুধু টেক্সট মেসেজ সম্পাদনা করা যায়"),
         "only your own messages can be deleted" => Some("শুধু নিজের মেসেজ মুছে ফেলা যায়"),
@@ -7074,7 +7086,6 @@ fn new_join_secret() -> SecretString {
     SysRng
         .try_fill_bytes(&mut secret)
         .expect("OS random source unavailable");
-    use std::fmt::Write as _;
     let hex = secret
         .iter()
         .fold(String::with_capacity(secret.len() * 2), |mut hex, byte| {
@@ -15304,7 +15315,10 @@ pub fn start_mesh_vpn(
     tun_fd: std::os::unix::io::RawFd,
     peers: &[(String, Vec<u8>)],
 ) -> Result<std::net::Ipv4Addr, String> {
-    let (tx, rx) = std::sync::mpsc::channel::<mesh_vpn_app::VpnOutboundDatagram>();
+    // Bounded: the TUN loop drops+counts when full instead
+    // of queueing sealed packets without bound behind the
+    // serial forwarder below.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<mesh_vpn_app::VpnOutboundDatagram>(256);
     let vpn = mesh_vpn_app::MeshVpnLoop::start(&state.local_peer_id, tun_fd, tx)?;
     for (peer_id, secret) in peers {
         // Mesh VPN routes are accepted-contact only: a TUN
@@ -17238,7 +17252,7 @@ async fn handle_incoming_frame(
         return FrameOutcome::legacy(relay_forward_app::handle_relay_encounter_frame(
             state,
             &frame.peer.to_string(),
-            sf_frame,
+            &sf_frame,
         ));
     }
     // Any authenticated frame is a live encounter: exchange
@@ -17325,7 +17339,7 @@ async fn handle_incoming_frame(
             // Chunk progress/finalize touches one message row:
             // patch that conversation, not every surface.
             let transfer_id = chunk.transfer_id;
-            return if handle_chunk_frame(state, &frame.peer, chunk) {
+            return if handle_chunk_frame(state, &frame.peer, &chunk) {
                 match state
                     .store
                     .get_message(&transfer_id.to_string())
@@ -18725,7 +18739,7 @@ fn send_typing_frame(state: &AppState, conversation_id: Uuid, action: TypingActi
 
 /// Handle one incoming media chunk frame. Chunks that arrive
 /// before their header are buffered; finalization waits for both.
-fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -> bool {
+fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: &Chunk) -> bool {
     let transfer_id = chunk.transfer_id;
     let total = chunk.total;
     let (done_bytes, total_bytes, pruned) = {
@@ -18736,7 +18750,7 @@ fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -
         // peer-binding/shape violations are refused, and
         // silently here (a flooding peer must not flood
         // the log either).
-        let Ok(outcome) = guard.accept_chunk(&peer.to_string(), &chunk, std::time::Instant::now())
+        let Ok(outcome) = guard.accept_chunk(&peer.to_string(), chunk, std::time::Instant::now())
         else {
             return false;
         };
@@ -35474,7 +35488,7 @@ mod tests {
         // requested); the rest are throttled until finalize.
         let mut first = true;
         for chunk in chunks.into_iter().rev() {
-            assert_eq!(handle_chunk_frame(&state, &peer, chunk), first);
+            assert_eq!(handle_chunk_frame(&state, &peer, &chunk), first);
             first = false;
         }
         // Header arrives last: attach it to the buffered transfer.
@@ -35565,7 +35579,7 @@ mod tests {
         // First chunk: progress is recorded and a refresh is
         // requested (the progress bar animates).
         let first = chunks[0].clone();
-        assert!(handle_chunk_frame(&state, &peer, first));
+        assert!(handle_chunk_frame(&state, &peer, &first));
         let progress = download_progress_for(&state, &transfer_id.to_string());
         assert!(
             progress > 0.0 && progress < 1.0,
@@ -35573,7 +35587,7 @@ mod tests {
         );
         // Remaining chunks: throttled (no refresh) until finalize.
         for chunk in chunks.into_iter().skip(1) {
-            assert!(!handle_chunk_frame(&state, &peer, chunk));
+            assert!(!handle_chunk_frame(&state, &peer, &chunk));
         }
         // Header attaches to the buffered transfer (as the real
         // header branch does) and the transfer finalizes.
@@ -35697,9 +35711,9 @@ mod tests {
         state: &Arc<AppState>,
         caller_state: &Arc<AppState>,
         caller: &iroh::EndpointId,
-        signal: CallSignaling,
+        signal: &CallSignaling,
     ) -> bool {
-        let plain = seal_signaling_envelope(caller_state, &state.local_peer_id, &signal)
+        let plain = seal_signaling_envelope(caller_state, &state.local_peer_id, signal)
             .expect("caller must seal signalling under the session");
         let opened = open_signaling_envelope(state, &caller.to_string(), &plain)
             .expect("sealed caller signalling must open");
@@ -35724,7 +35738,7 @@ mod tests {
         // An offer is NOT auto-answered any more: it waits as a
         // pending offer and no peer connection exists yet.
         let received =
-            deliver_caller_signal(&state, &caller_state, &peer, CallSignaling::Offer(offer));
+            deliver_caller_signal(&state, &caller_state, &peer, &CallSignaling::Offer(offer));
         assert!(received);
         assert!(state.pending_call_offer.lock().unwrap().is_some());
         assert!(state.peer_connection.lock().unwrap().is_none());
@@ -35755,7 +35769,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Hangup
+            &CallSignaling::Hangup
         ));
         assert!(state.call.lock().unwrap().is_none());
         assert!(state.peer_connection.lock().unwrap().is_none());
@@ -35777,7 +35791,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Offer(offer)
+            &CallSignaling::Offer(offer)
         ));
         // The caller trickles while this phone rings: no peer
         // connection exists yet, so the candidate is held,
@@ -35788,7 +35802,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::IceCandidate(candidate.clone())
+            &CallSignaling::IceCandidate(candidate.clone())
         ));
         assert_eq!(
             state.early_ice.lock().unwrap().len(&peer.to_string()),
@@ -35831,13 +35845,13 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Offer(offer)
+            &CallSignaling::Offer(offer)
         ));
         assert!(deliver_caller_signal(
             &state,
             &caller_state,
             &peer,
-            CallSignaling::IceCandidate(
+            &CallSignaling::IceCandidate(
                 "{\"candidate\":\"candidate:1 1 udp 2130706431 192.168.1.2 54321 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}"
                     .to_string(),
             )
@@ -35867,7 +35881,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Offer(offer)
+            &CallSignaling::Offer(offer)
         ));
         assert!(state.pending_call_offer.lock().unwrap().is_some());
         assert!(decline_pending_call(&state));
@@ -35897,7 +35911,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Offer(make_offer(&state)),
+            &CallSignaling::Offer(make_offer(&state)),
         ));
         // Backdate the ring clock to just inside the timeout,
         // then re-offer: the SDP refreshes, the clock does not.
@@ -35909,7 +35923,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Offer(make_offer(&state)),
+            &CallSignaling::Offer(make_offer(&state)),
         ));
         assert_eq!(
             state
@@ -35940,7 +35954,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Offer(make_offer(&state)),
+            &CallSignaling::Offer(make_offer(&state)),
         ));
         if let Ok(mut guard) = state.pending_call_offer.lock() {
             guard.as_mut().unwrap().received_millis =
@@ -35972,7 +35986,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Offer(offer)
+            &CallSignaling::Offer(offer)
         ));
         assert!(accept_pending_call(&state).unwrap());
         let call = state.call.lock().unwrap().clone().unwrap();
@@ -35988,7 +36002,7 @@ mod tests {
             &state,
             &caller_state,
             &peer,
-            CallSignaling::Hangup
+            &CallSignaling::Hangup
         ));
         assert!(state.call.lock().unwrap().is_none());
         assert!(state.peer_connection.lock().unwrap().is_none());
@@ -36062,7 +36076,7 @@ mod tests {
         call.connect().unwrap();
         *state.call.lock().unwrap() = Some(call);
         let handled =
-            deliver_caller_signal(&state, &caller_state, &peer, CallSignaling::Offer(offer));
+            deliver_caller_signal(&state, &caller_state, &peer, &CallSignaling::Offer(offer));
         assert!(handled, "winning glare offer must be answered");
         assert!(state.pending_call_offer.lock().unwrap().is_none());
         assert!(state.peer_connection.lock().unwrap().is_some());
