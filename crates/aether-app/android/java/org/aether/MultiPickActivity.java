@@ -7,7 +7,10 @@ import android.content.ContentResolver;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
+import android.webkit.MimeTypeMap;
 import android.provider.OpenableColumns;
 
 import java.io.File;
@@ -19,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Transparent activity that runs the system document picker
@@ -58,28 +62,40 @@ public class MultiPickActivity extends Activity {
     private static volatile int state = STATE_PENDING;
     private static volatile String pathsJoined = "";
     private static volatile String error = "";
+    private static volatile boolean galleryMode;
+    // Bumped per request (and when a finishing activity
+    // cancels a copy still in flight): a stale copy thread
+    // from a cancelled pick must never publish its result
+    // into the next pick, or the wrong files would send.
+    private static final AtomicLong GENERATION = new AtomicLong(0);
 
     private boolean launched;
+    private long pickGeneration;
 
     /**
      * Open the multi-select picker. Call from any thread.
      * Returns false when a pick is already in flight (the
      * caller reports that instead of stacking pickers).
      */
-    public static boolean request(Activity activity) {
+    public static boolean request(Activity activity, boolean gallery) {
         if (!ACTIVE.compareAndSet(false, true)) {
             return false;
         }
         state = STATE_PENDING;
         pathsJoined = "";
         error = "";
-        try {
-            activity.startActivity(new Intent(activity, MultiPickActivity.class));
-            return true;
-        } catch (RuntimeException e) {
-            ACTIVE.set(false);
-            return false;
-        }
+        galleryMode = gallery;
+        long generation = GENERATION.incrementAndGet();
+        // Rust calls this from a worker thread; starting an
+        // activity must happen on the UI thread.
+        activity.runOnUiThread(() -> {
+            try {
+                activity.startActivity(new Intent(activity, MultiPickActivity.class));
+            } catch (RuntimeException e) {
+                fail("could not open the file picker: " + e.getMessage(), generation);
+            }
+        });
+        return true;
     }
 
     /** Current pick state; terminal states stay until taken. */
@@ -115,7 +131,10 @@ public class MultiPickActivity extends Activity {
         ACTIVE.set(false);
     }
 
-    private static void fail(String message) {
+    private static void fail(String message, long generation) {
+        if (generation != GENERATION.get()) {
+            return;
+        }
         error = message;
         state = STATE_ERROR;
     }
@@ -123,6 +142,7 @@ public class MultiPickActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        pickGeneration = GENERATION.get();
         if (savedInstanceState != null) {
             launched = savedInstanceState.getBoolean("launched", false);
         }
@@ -133,15 +153,51 @@ public class MultiPickActivity extends Activity {
             return;
         }
         launched = true;
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        Intent intent;
+        if (galleryMode && Build.VERSION.SDK_INT >= 33) {
+            // System photo picker: images + videos, no
+            // storage permission, Signal-style gallery.
+            intent = new Intent(MediaStore.ACTION_PICK_IMAGES);
+            intent.setType("*/*");
+            intent.putExtra(
+                    MediaStore.EXTRA_PICK_IMAGES_MAX,
+                    MediaStore.getPickImagesMaxLimit());
+        } else {
+            intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            if (galleryMode) {
+                intent.setType("image/*");
+                intent.putExtra(
+                        Intent.EXTRA_MIME_TYPES,
+                        new String[] {"image/*", "video/*"});
+            } else {
+                intent.setType("*/*");
+            }
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
         try {
             startActivityForResult(intent, REQUEST_PICK);
         } catch (ActivityNotFoundException e) {
-            fail("no document picker is available on this device");
+            fail("no document picker is available on this device", pickGeneration);
             finish();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        // Destroyed while finishing with no result delivered
+        // (backed out of the transparent activity, system
+        // teardown): report a cancel instead of leaving the
+        // Rust poll pending forever and ACTIVE stuck true,
+        // which made every later pick fail to open.
+        if (isFinishing() && state == STATE_PENDING
+                && pickGeneration == GENERATION.get()) {
+            // Invalidate any copy thread still running for
+            // this pick: its late DONE must not land in the
+            // next pick after Rust took this cancel.
+            GENERATION.incrementAndGet();
+            state = STATE_CANCELLED;
         }
     }
 
@@ -181,10 +237,11 @@ public class MultiPickActivity extends Activity {
             return;
         }
         // Copying can be gigabytes; never on the UI thread.
-        new Thread(() -> copyPicks(uris), "aether-multi-pick-copy").start();
+        long generation = pickGeneration;
+        new Thread(() -> copyPicks(uris, generation), "aether-multi-pick-copy").start();
     }
 
-    private void copyPicks(List<Uri> uris) {
+    private void copyPicks(List<Uri> uris, long generation) {
         File dir = new File(getCacheDir(), "multi-pick/" + UUID.randomUUID());
         List<File> copied = new ArrayList<>();
         try {
@@ -219,8 +276,8 @@ public class MultiPickActivity extends Activity {
                 file.delete();
             }
             dir.delete();
-            fail("could not read the picked files: " + e.getMessage());
-            finish();
+            fail("could not read the picked files: " + e.getMessage(), generation);
+            runOnUiThread(this::finish);
             return;
         }
         StringBuilder joined = new StringBuilder();
@@ -230,9 +287,20 @@ public class MultiPickActivity extends Activity {
             }
             joined.append(file.getAbsolutePath());
         }
+        if (generation != GENERATION.get()) {
+            // Cancelled (or superseded) while copying: drop
+            // the temp copies instead of publishing them
+            // into a later pick.
+            for (File file : copied) {
+                file.delete();
+            }
+            dir.delete();
+            runOnUiThread(this::finish);
+            return;
+        }
         pathsJoined = joined.toString();
         state = STATE_DONE;
-        finish();
+        runOnUiThread(this::finish);
     }
 
     private static String displayName(ContentResolver resolver, Uri uri, int index) {
@@ -267,6 +335,19 @@ public class MultiPickActivity extends Activity {
         String result = clean.toString().trim();
         if (result.isEmpty() || result.equals(".") || result.equals("..")) {
             result = "picked-" + index;
+        }
+        if (!result.contains(".")) {
+            // Photo-picker URIs often carry no extension;
+            // the send path derives kind/MIME from it, so
+            // recover it from the content type or an image
+            // would travel as a generic file.
+            String mime = resolver.getType(uri);
+            String ext = mime == null
+                    ? null
+                    : MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+            if (ext != null && !ext.isEmpty()) {
+                result = result + "." + ext;
+            }
         }
         return result;
     }

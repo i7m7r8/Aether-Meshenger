@@ -1822,6 +1822,7 @@ export component AppWindow inherits Window {
     callback set-reply(string);
     callback clear-reply();
     callback pick-media();
+    callback pick-gallery();
     callback send-media-caption(string);
     callback cancel-media-caption();
     callback replace-media-caption(string);
@@ -5551,7 +5552,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.attach-gallery;
-                                    accessible-action-default => { attach-open = false; root.pick-media(); } clicked => { attach-open = false; root.pick-media(); } }
+                                    accessible-action-default => { attach-open = false; root.pick-gallery(); } clicked => { attach-open = false; root.pick-gallery(); } }
                             }
                             Rectangle {
                                 horizontal-stretch: 1; height: 92px; background: transparent; min-width: 0px;
@@ -7816,8 +7817,7 @@ export component AppWindow inherits Window {
                         property <length> bottom-h: call-diagnostics-text != "" || group-leg-diagnostics-text != ""
                             ? (is-narrow ? 356px : 340px)
                             : call-error != "" ? (is-narrow ? 252px : 248px)
-                            : group-mode ? (is-android ? 152px : 128px)
-                            : (is-narrow ? 196px : 204px);
+                            : (is-android ? 152px : 128px);
                         // Status-bar-safe header height. Group
                         // calls get Signal's compact title bar
                         // (name + roster/state) over the grid.
@@ -7927,8 +7927,17 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: S.audio-call;
-                                font-size: 13px * Theme.font-scale;
+                                text: call-peer;
+                                font-size: 24px * Theme.font-scale;
+                                font-weight: 700;
+                                color: white;
+                                width: parent.width;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: call-duration != "" ? call-duration : call-state-label;
+                                font-size: 14px * Theme.font-scale;
                                 color: col-on-dark-2;
                                 width: parent.width;
                                 horizontal-alignment: center;
@@ -8056,7 +8065,7 @@ export component AppWindow inherits Window {
                         // invented). Below the share pill when both.
                         if call-coach-grade != "" && !call-terminal: HorizontalLayout {
                             x: 0px;
-                            y: group-call-tiles.length > 0 ? header-h + 8px : (call-sharing-screen || remote-sharing-screen) ? header-h + 48px : header-h + 12px;
+                            y: group-call-tiles.length > 0 ? header-h + 8px : call-is-video ? header-h + 152px : (call-sharing-screen || remote-sharing-screen) ? header-h + 48px : header-h + 12px;
                             width: parent.width;
                             alignment: center;
                             Rectangle {
@@ -8090,7 +8099,7 @@ export component AppWindow inherits Window {
                         // warning, red blocked.
                         if call-readiness-text != "" && call-coach-grade == "" && !call-terminal: HorizontalLayout {
                             x: 0px;
-                            y: group-call-tiles.length > 0 ? header-h + 8px : (call-sharing-screen || remote-sharing-screen) ? header-h + 48px : header-h + 12px;
+                            y: group-call-tiles.length > 0 ? header-h + 8px : call-is-video ? header-h + 152px : (call-sharing-screen || remote-sharing-screen) ? header-h + 48px : header-h + 12px;
                             width: parent.width;
                             alignment: center;
                             accessible-role: text;
@@ -8126,16 +8135,16 @@ export component AppWindow inherits Window {
                         // stale frame.
                         if call-is-video && !group-mode && !call-terminal: Rectangle {
                             x: parent.width - self.width - 16px;
-                            y: parent.height - bottom-h - 12px - self.height - (volume-open-live ? volume-panel-h + 8px : 0px);
-                            width: is-narrow ? 108px : 160px;
-                            height: is-narrow ? 72px : 100px;
+                            y: header-h + 12px;
+                            width: is-narrow ? 96px : 120px;
+                            height: is-narrow ? 128px : 160px;
                             background: col-camera;
                             // Local audio ring: border thickens
                             // with your own voice (muted = hairline),
                             // same language as group tiles.
                             border-width: 1px + call-local-ring * 4px;
                             border-color: call-local-ring > 0.05 ? col-accent : #FFFFFF40;
-                            border-radius: 12px;
+                            border-radius: 16px;
                             clip: true;
                             animate border-width { duration: Theme.motion-fast; }
                             if !call-video-swapped: Image {
@@ -8268,16 +8277,19 @@ export component AppWindow inherits Window {
                             y: parent.height - bottom-h - filmstrip-h;
                             width: parent.width;
                             height: filmstrip-h;
-                            content-width: 84px + Math.max(0, group-call-tiles.length - 6) * 80px + 8px;
+                            content-width: 56px + Math.max(0, group-call-tiles.length - 6) * 56px + 8px;
                             content-height: filmstrip-h;
                             Rectangle {
                                 width: parent.content-width;
                                 height: filmstrip-h;
                                 // Local preview thumb (tap swaps
                                 // views, same as the 1:1 PiP).
+                                // Portrait 3:4: the upright phone
+                                // frame is portrait, a landscape
+                                // thumb cover-cropped most of it.
                                 Rectangle {
                                     x: 8px; y: 6px;
-                                    width: 72px; height: 64px;
+                                    width: 48px; height: 64px;
                                     background: #24242B;
                                     border-width: 1px + call-local-ring * 3px;
                                     border-color: call-local-ring > 0.05 ? white : #FFFFFF40;
@@ -8292,7 +8304,7 @@ export component AppWindow inherits Window {
                                     if !call-is-video || call-camera-off: Icon {
                                         name: call-camera-off ? "video-off" : "user";
                                         size: 24px; tint: col-on-dark-2;
-                                        x: 24px; y: 20px;
+                                        x: 12px; y: 20px;
                                     }
                                     if call-muted: Rectangle {
                                         x: 4px; y: 4px; width: 22px; height: 22px;
@@ -8308,9 +8320,9 @@ export component AppWindow inherits Window {
                                 }
                                 for tile[tile-idx] in group-call-tiles: Rectangle {
                                     visible: tile-idx >= 6;
-                                    x: 88px + (tile-idx - 6) * 80px;
+                                    x: 64px + (tile-idx - 6) * 56px;
                                     y: 6px;
-                                    width: 72px;
+                                    width: 48px;
                                     height: 64px;
                                     background: #24242B;
                                     border-width: tile.speaking ? 2px : 0px;
@@ -8325,7 +8337,7 @@ export component AppWindow inherits Window {
                                     }
                                     if !tile.live: Icon {
                                         name: "user"; size: 24px; tint: col-on-dark-2;
-                                        x: 24px; y: 12px;
+                                        x: 12px; y: 12px;
                                     }
                                     Text {
                                         text: tile.name;
@@ -8491,10 +8503,10 @@ export component AppWindow inherits Window {
                             y: parent.height - bottom-h;
                             width: parent.width;
                             height: bottom-h;
-                            background: group-mode ? #1B1B21 : col-scrim;
-                            border-top-left-radius: group-mode ? 20px : 0px;
-                            border-top-right-radius: group-mode ? 20px : 0px;
-                            if group-mode && call-diagnostics-text == "" && group-leg-diagnostics-text == "": Rectangle {
+                            background: #1B1B21;
+                            border-top-left-radius: 20px;
+                            border-top-right-radius: 20px;
+                            if call-diagnostics-text == "" && group-leg-diagnostics-text == "": Rectangle {
                                 x: (parent.width - 36px) / 2; y: 8px;
                                 width: 36px; height: 4px; border-radius: 2px;
                                 background: #FFFFFF59;
@@ -8530,10 +8542,13 @@ export component AppWindow inherits Window {
                                 // toggles are hidden (ringing/ended).
                                 HorizontalLayout {
                                     alignment: space-evenly;
-                                    // Signal group order: video, mic,
-                                    // more, end. 1:1 keeps mic first
-                                    // with labels (below).
-                                    if group-mode && call-is-video && call-controls-live: CallButton {
+                                    // Signal 1:1 + group order:
+                                    // video, mic, share, speaker,
+                                    // (group: more), end. Icon-only
+                                    // 56px circles on the dark
+                                    // sheet; accessible labels keep
+                                    // every control named.
+                                    if call-is-video && call-controls-live: CallButton {
                                         icon: call-camera-off ? "video-off" : "video";
                                         label: call-camera-off ? S.camera-on : S.camera-off;
                                         kind: call-camera-off ? "active" : "normal";
@@ -8545,29 +8560,24 @@ export component AppWindow inherits Window {
                                         icon: call-muted ? "mic-off" : "mic";
                                         label: call-muted ? S.unmute : S.mute;
                                         kind: call-muted ? "active" : "normal";
-                                        size: group-mode ? 56px : is-narrow ? 52px : 64px;
-                                        show-label: !group-mode;
+                                        size: 56px;
+                                        show-label: false;
                                         clicked => { root.toggle-mute(); }
                                     }
-                                    if !group-mode && call-is-video && (call-controls-live): CallButton {
-                                        icon: call-camera-off ? "video-off" : "video";
-                                        label: call-camera-off ? S.camera-on : S.camera-off;
-                                        kind: call-camera-off ? "active" : "normal";
-                                        size: is-narrow ? 52px : 64px;
-                                        clicked => { root.toggle-camera(); }
-                                    }
-                                    if !group-mode && call-is-video && (call-controls-live): CallButton {
+                                    if !group-mode && call-is-video && call-controls-live: CallButton {
                                         icon: "monitor";
                                         label: call-sharing-screen ? S.stop-share : S.share-screen;
                                         kind: call-sharing-screen ? "active" : "normal";
-                                        size: is-narrow ? 52px : 64px;
+                                        size: 56px;
+                                        show-label: false;
                                         clicked => { root.toggle-screen-share(); }
                                     }
-                                    if !group-mode && is-android && (call-controls-live): CallButton {
+                                    if !group-mode && is-android && call-controls-live: CallButton {
                                         icon: call-speakerphone ? "speaker" : "earpiece";
                                         label: call-speakerphone ? S.earpiece : S.speaker;
                                         kind: call-speakerphone ? "active" : "normal";
-                                        size: is-narrow ? 52px : 64px;
+                                        size: 56px;
+                                        show-label: false;
                                         clicked => { root.toggle-speakerphone(); }
                                     }
                                     if group-mode && call-controls-live: CallButton {
@@ -8582,8 +8592,8 @@ export component AppWindow inherits Window {
                                         icon: "phone-down";
                                         label: S.end-call;
                                         kind: "end";
-                                        size: group-mode ? 56px : is-narrow ? 52px : 64px;
-                                        show-label: !group-mode;
+                                        size: 56px;
+                                        show-label: false;
                                         clicked => { call-video-swapped = false; call-volume-open = false; root.end-call(); current-page = "chats"; }
                                     }
                                 }

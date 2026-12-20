@@ -64,8 +64,10 @@ public class PushNotifications {
     public static final String MESSAGE_CHANNEL_ID = "aether-messages";
     /** Heads-up message channel; see {@link #messageChannelId}. */
     public static final String MESSAGE_CHANNEL_ID_V2 = "aether-messages-v2";
-    /** Contact-request channel (separate from messages). */
+    /** Legacy contact-request channel (IMPORTANCE_DEFAULT: no heads-up). */
     public static final String CONTACT_CHANNEL_ID = "aether-contact-requests";
+    /** Heads-up contact-request channel; see {@link #contactChannelId}. */
+    public static final String CONTACT_CHANNEL_ID_V2 = "aether-contact-requests-v2";
     /** SOS channel: high importance, its own user control. */
     public static final String SOS_CHANNEL_ID = "aether-sos";
     /** Geofence arrival/departure channel. */
@@ -219,6 +221,15 @@ public class PushNotifications {
                 "Missed calls", "Missed aether calls");
     }
 
+    private static String contactChannelId(Context context) {
+        // Contact requests were DEFAULT importance: they landed
+        // silently in the shade with no heads-up, so requests
+        // were missed entirely. Migrate like messages/calls,
+        // respecting a user-changed legacy channel.
+        return migratedChannelId(context, CONTACT_CHANNEL_ID, CONTACT_CHANNEL_ID_V2,
+                "Contact requests", "New aether contact requests");
+    }
+
     private static String messageChannelId(Context context) {
         return migratedChannelId(context, MESSAGE_CHANNEL_ID, MESSAGE_CHANNEL_ID_V2,
                 "Messages", "New aether messages");
@@ -241,10 +252,7 @@ public class PushNotifications {
     private static String channelIdForKind(Context context, int kind) {
         switch (kind) {
             case KIND_CONTACT_REQUEST:
-                createKindChannel(context, CONTACT_CHANNEL_ID, "Contact requests",
-                        "New aether contact requests",
-                        NotificationManager.IMPORTANCE_DEFAULT);
-                return CONTACT_CHANNEL_ID;
+                return contactChannelId(context);
             case KIND_SOS:
                 createKindChannel(context, SOS_CHANNEL_ID, "SOS alerts",
                         "Emergency SOS alerts from your trusted circle",
@@ -292,10 +300,13 @@ public class PushNotifications {
             // while the active v2 channel alerts fine — and
             // the reverse: checking both hid which one the
             // user actually needs to fix.
+            // Core channels only: silencing an optional SOS /
+            // geofence channel must not report all notifications
+            // off. contactChannelId also runs the heads-up
+            // migration so Settings sees the active channel.
             String[] ids = {
                 messageChannelId(context), callChannelId(context),
-                CONTACT_CHANNEL_ID, SOS_CHANNEL_ID, GEOFENCE_CHANNEL_ID,
-                INCOMING_CALL_CHANNEL_ID,
+                contactChannelId(context), incomingCallChannelId(context),
             };
             for (String id : ids) {
                 NotificationChannel channel = manager.getNotificationChannel(id);

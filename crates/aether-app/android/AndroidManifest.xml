@@ -224,6 +224,7 @@
         <activity
             android:name="org.aether.ScreenCaptureActivity"
             android:exported="false"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- UnifiedPush receiver + foreground raiser (see
@@ -265,6 +266,7 @@
         <activity
             android:name="org.aether.BiometricUnlockActivity"
             android:exported="false"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- Transparent activity for the album multi-select
@@ -275,6 +277,7 @@
         <activity
             android:name="org.aether.MultiPickActivity"
             android:exported="false"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- Notification Reply / Mark-as-read actions (see
