@@ -459,6 +459,20 @@ pub async fn discover_reflexive_classified(
     })
 }
 
+/// Probe from an ephemeral local port. This is the only
+/// probe possible while the iroh endpoint already holds the
+/// canonical port: binding a second socket to 42420 fails
+/// `EADDRINUSE` (neither tokio nor iroh sets SO_REUSEPORT),
+/// so a canonical re-probe after bind can never succeed.
+/// The samples still reveal the current egress IP and the
+/// allocator's port step; the caller derives the dialable
+/// candidate (`egress_ip:bound_port`, exact under cone /
+/// port-preserved NAT) and keeps the samples for spray
+/// prediction under symmetric NAT.
+pub async fn discover_reflexive_ephemeral_classified(timeout: Duration) -> Option<Reflexive> {
+    discover_reflexive_classified(&DEFAULT_STUN_SERVERS, 0, timeout).await
+}
+
 /// Probe with the default servers from the canonical port.
 /// See [`discover_reflexive`].
 pub async fn discover_reflexive_canonical(timeout: Duration) -> Option<SocketAddr> {

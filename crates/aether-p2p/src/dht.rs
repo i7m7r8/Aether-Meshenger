@@ -424,22 +424,13 @@ fn krpc_ping_response_ok(response: &[u8], transaction: [u8; 2]) -> bool {
         && contains(response, b"2:id20:")
 }
 
-/// One router probe: resolve, KRPC-ping the first IPv4 address,
-/// and return the round-trip millis. IPv4 only, because that is
-/// what the `mainline` bootstrap path can use — a router with
-/// only an AAAA record is a failure *for us*, however healthy it
-/// is for IPv6 clients.
-async fn probe_bootstrap_router(
-    node: &str,
+/// KRPC-ping one resolved router address; round-trip millis
+/// on a valid response.
+async fn probe_bootstrap_addr(
+    addr: std::net::SocketAddr,
     transaction: [u8; 2],
     seed: u64,
 ) -> std::result::Result<u64, String> {
-    let mut addrs = tokio::net::lookup_host(node)
-        .await
-        .map_err(|e| format!("DNS failed: {e}"))?;
-    let addr = addrs
-        .find(std::net::SocketAddr::is_ipv4)
-        .ok_or_else(|| "no IPv4 address".to_string())?;
     let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0))
         .await
         .map_err(|e| format!("UDP bind failed: {e}"))?;
@@ -462,6 +453,52 @@ async fn probe_bootstrap_router(
     } else {
         Err("not a KRPC ping response".to_string())
     }
+}
+
+/// One router probe: resolve, KRPC-ping every IPv4 address the
+/// hostname publishes (bounded like the join path,
+/// [`BOOTSTRAP_ADDRS_PER_HOST`]) concurrently, first valid
+/// answer wins. Probing only the first A record marked a
+/// router dead — and demoted it out of windows — when that one
+/// address was down while its second address (which the join
+/// path does try) answered fine. IPv4 only, because that is
+/// what the `mainline` bootstrap path can use — a router with
+/// only an AAAA record is a failure *for us*, however healthy
+/// it is for IPv6 clients.
+async fn probe_bootstrap_router(
+    node: &str,
+    transaction: [u8; 2],
+    seed: u64,
+) -> std::result::Result<u64, String> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(node)
+        .await
+        .map_err(|e| format!("DNS failed: {e}"))?
+        .filter(std::net::SocketAddr::is_ipv4)
+        .take(BOOTSTRAP_ADDRS_PER_HOST)
+        .collect();
+    if addrs.is_empty() {
+        return Err("no IPv4 address".to_string());
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, addr) in addrs.into_iter().enumerate() {
+        probes.spawn(probe_bootstrap_addr(
+            addr,
+            transaction,
+            seed ^ (u64::try_from(index).unwrap_or(0) + 1),
+        ));
+    }
+    let mut last_error = "probe did not run".to_string();
+    while let Some(joined) = probes.join_next().await {
+        match joined {
+            Ok(Ok(rtt)) => {
+                probes.abort_all();
+                return Ok(rtt);
+            }
+            Ok(Err(reason)) => last_error = reason,
+            Err(e) => last_error = format!("probe task failed: {e}"),
+        }
+    }
+    Err(last_error)
 }
 
 /// Probe every [`DHT_BOOTSTRAP_NODES`] router concurrently with a
@@ -589,8 +626,24 @@ pub(crate) fn resolve_bootstrap_fast(bootstrap: &[String]) -> Vec<String> {
     if bootstrap.is_empty() {
         return Vec::new();
     }
+    // Literal IPv4 entries (the cached routing nodes, and the
+    // already-resolved window on its second pass through the
+    // builder) need no DNS and no thread: spawning one thread
+    // per entry made every client build/rebuild start ~70
+    // threads just to re-parse literals. Only hostnames get a
+    // resolver thread, so thread count stays bounded by the
+    // router window, never by the cache size.
+    let mut by_index: Vec<Vec<String>> = vec![Vec::new(); bootstrap.len()];
+    let mut hostnames = 0usize;
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
     for (index, entry) in bootstrap.iter().enumerate() {
+        if let Ok(addr) = entry.parse::<SocketAddrV4>() {
+            if let Some(slot) = by_index.get_mut(index) {
+                *slot = vec![addr.to_string()];
+            }
+            continue;
+        }
+        hostnames += 1;
         let tx = tx.clone();
         let entry = entry.clone();
         std::thread::spawn(move || {
@@ -608,10 +661,9 @@ pub(crate) fn resolve_bootstrap_fast(bootstrap: &[String]) -> Vec<String> {
         });
     }
     drop(tx);
-    let mut by_index: Vec<Vec<String>> = vec![Vec::new(); bootstrap.len()];
     let deadline = std::time::Instant::now() + BOOTSTRAP_RESOLVE_DEADLINE;
     let mut received = 0usize;
-    while received < bootstrap.len() {
+    while received < hostnames {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
         };
@@ -625,7 +677,15 @@ pub(crate) fn resolve_bootstrap_fast(bootstrap: &[String]) -> Vec<String> {
             Err(_) => break,
         }
     }
-    let resolved: Vec<String> = by_index.into_iter().flatten().collect();
+    // Dedupe preserving order: two routers can publish the
+    // same address, and a resolved router can duplicate a
+    // cached node; duplicates only fan the join query out.
+    let mut seen = std::collections::HashSet::new();
+    let resolved: Vec<String> = by_index
+        .into_iter()
+        .flatten()
+        .filter(|addr| seen.insert(addr.clone()))
+        .collect();
     if resolved.is_empty() {
         debug!(
             "no bootstrap hostname resolved within {BOOTSTRAP_RESOLVE_DEADLINE:?}; \
@@ -635,6 +695,63 @@ pub(crate) fn resolve_bootstrap_fast(bootstrap: &[String]) -> Vec<String> {
     } else {
         resolved
     }
+}
+
+/// Fewest distinct resolved router addresses a default join
+/// should start from before reaching outside its rotating
+/// window. Below this, one dead/blocked address can isolate
+/// the client even though other public routers would answer.
+const MIN_RESOLVED_BOOTSTRAP_ROUTERS: usize = 3;
+
+/// Resolve one rotating bootstrap `window` to literal
+/// addresses, expanding to the remaining
+/// [`DHT_BOOTSTRAP_NODES`] routers when the window resolves
+/// to fewer than [`MIN_RESOLVED_BOOTSTRAP_ROUTERS`] distinct
+/// addresses.
+///
+/// Partial DNS failure is the common hostile case (an ISP
+/// blocks some router names, a resolver answers some queries
+/// and drops others): the old join then started from one or
+/// two addresses, and if those were UDP-blocked or down the
+/// client was isolated despite six other public routers
+/// existing — health demotion only helps a later rebuild,
+/// after two probe rounds up to 30 minutes apart. Expansion
+/// keeps the window primary (rotation still spreads load in
+/// the healthy case, where nothing extra is contacted) and
+/// only pays the extra DNS when redundancy is actually lost.
+/// Returns literals only; empty means nothing resolved and
+/// the caller must retry rather than build isolated.
+pub(crate) fn resolve_default_bootstrap_window(window: &[String]) -> Vec<String> {
+    let mut resolved: Vec<String> = resolve_bootstrap_fast(window)
+        .into_iter()
+        .filter(|entry| entry.parse::<SocketAddrV4>().is_ok())
+        .collect();
+    if resolved.len() >= MIN_RESOLVED_BOOTSTRAP_ROUTERS {
+        return resolved;
+    }
+    // Health-order the outsiders the same way windows are
+    // ordered, so expansion reaches for proven routers first.
+    let health = bootstrap_health();
+    let mut outside: Vec<&str> = DHT_BOOTSTRAP_NODES
+        .iter()
+        .copied()
+        .filter(|node| !window.iter().any(|entry| entry == node))
+        .collect();
+    outside.sort_by_key(|node| {
+        health
+            .iter()
+            .find(|entry| entry.node == *node)
+            .map_or((1, u64::MAX), |entry| {
+                (entry.tier(), entry.last_rtt_millis.unwrap_or(u64::MAX))
+            })
+    });
+    let outside: Vec<String> = outside.into_iter().map(str::to_string).collect();
+    for addr in resolve_bootstrap_fast(&outside) {
+        if addr.parse::<SocketAddrV4>().is_ok() && !resolved.contains(&addr) {
+            resolved.push(addr);
+        }
+    }
+    resolved
 }
 
 /// How long a DHT lookup may take before it is reported as
@@ -1240,7 +1357,7 @@ impl DhtDiscovery {
     /// instead of trusting a dead-at-launch table).
     fn default_bootstrap_with_cached(cached: &[String]) -> crate::Result<Vec<String>> {
         let window = Self::default_bootstrap();
-        let bootstrap = Self::merge_bootstrap(resolve_bootstrap_fast(&window), cached);
+        let bootstrap = Self::merge_bootstrap(resolve_default_bootstrap_window(&window), cached);
         if bootstrap.is_empty() {
             return Err(crate::P2pError::Transport(
                 "no DHT bootstrap router resolved and no cached routing nodes; will retry".into(),
@@ -1454,7 +1571,10 @@ impl DhtDiscovery {
             spawn_bootstrap_health_probe();
             let mut cached = lock(&self.inner.cached_bootstrap).clone();
             cached.extend(lock(&self.inner.bootstrap).iter().cloned());
-            Self::merge_bootstrap(resolve_bootstrap_fast(&Self::default_bootstrap()), &cached)
+            Self::merge_bootstrap(
+                resolve_default_bootstrap_window(&Self::default_bootstrap()),
+                &cached,
+            )
         };
         if bootstrap.is_empty() {
             warn!(
@@ -1869,11 +1989,21 @@ fn outcome_to_lookup(outcome: ResolveOutcome) -> DhtLookup {
         // Rank/filter for dialing: drop the peer's loopback/
         // link-local and foreign-LAN private addrs, canonical
         // port first — never hand the dialer raw record order.
-        ResolveOutcome::Found(info) => DhtLookup::Found(crate::endpoints::rank_endpoint_addr(
-            &info.to_endpoint_addr(),
-            crate::endpoints::AddrSource::Dht,
-            &crate::discovery::local_ipv4_addrs(),
-        )),
+        ResolveOutcome::Found(info) => {
+            let ranked = crate::endpoints::rank_endpoint_addr(
+                &info.to_endpoint_addr(),
+                crate::endpoints::AddrSource::Dht,
+                &crate::discovery::local_ipv4_addrs(),
+            );
+            // Found-but-undialable (every address filtered:
+            // private/CGNAT/loopback only) is not a find —
+            // same masking fix as `Node::find_peer_*`.
+            if ranked.ip_addrs().next().is_none() && ranked.relay_urls().next().is_none() {
+                DhtLookup::NotFound
+            } else {
+                DhtLookup::Found(ranked)
+            }
+        }
         ResolveOutcome::NotFound => DhtLookup::NotFound,
         ResolveOutcome::Invalid(reason) | ResolveOutcome::Unreachable(reason) => {
             DhtLookup::Unavailable(reason)
@@ -2349,6 +2479,19 @@ mod tests {
         assert_eq!(resolve_bootstrap_fast(&dead), dead);
         // Empty stays empty (testnet / no-bootstrap callers).
         assert!(resolve_bootstrap_fast(&[]).is_empty());
+        // Duplicates (two routers publishing one address, a
+        // router duplicating a cached node) collapse, order
+        // preserved, so the join query does not fan out twice
+        // to the same address.
+        let duplicated = vec![
+            "127.0.0.1:6881".to_string(),
+            "127.0.0.2:6881".to_string(),
+            "127.0.0.1:6881".to_string(),
+        ];
+        assert_eq!(
+            resolve_bootstrap_fast(&duplicated),
+            vec!["127.0.0.1:6881".to_string(), "127.0.0.2:6881".to_string()]
+        );
     }
 
     #[test]
@@ -2588,6 +2731,20 @@ mod tests {
             DhtLookup::Unavailable("bad record".to_string())
         );
         assert!(!outcome_to_lookup(ResolveOutcome::NotFound).is_found());
+        // Found-but-undialable: a record carrying only a
+        // foreign private address filters to empty and must
+        // surface as NotFound, never Found(empty) — the
+        // masking that kept messages Queued behind a
+        // "DHT lookup found" log line.
+        let id = SecretKey::generate().public();
+        let data = EndpointData::from_iter(crate::endpoints::transport_addrs(&["10.9.9.9:42420"
+            .parse()
+            .unwrap()]));
+        let info = EndpointInfo::from_parts(id, data);
+        assert_eq!(
+            outcome_to_lookup(ResolveOutcome::Found(info)),
+            DhtLookup::NotFound
+        );
     }
 
     #[test]

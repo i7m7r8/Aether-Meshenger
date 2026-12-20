@@ -363,6 +363,32 @@ pub struct Node {
 /// next send, so this never caps legitimate use.
 pub const MAX_POOLED_CONNECTIONS: usize = 512;
 
+/// Dialable reflexive candidates derived from STUN samples
+/// for an endpoint bound to `bound_port`: `egress_ip:bound_port`
+/// first (exact when the NAT is cone / port-preserving, the
+/// common case), then the raw samples (a dialer infers the
+/// allocator step from them for predicted-port spray under
+/// symmetric NAT). Samples taken from the canonical socket
+/// itself already carry the right port and dedupe against
+/// the derived candidate. Capped at four, like every
+/// published reflexive set.
+fn reflexive_candidates(samples: &[SocketAddr], bound_port: u16) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for sample in samples {
+        let candidate = SocketAddr::new(sample.ip(), bound_port);
+        if bound_port != 0 && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    for sample in samples {
+        if !out.contains(sample) {
+            out.push(*sample);
+        }
+    }
+    out.truncate(4);
+    out
+}
+
 impl Node {
     #[expect(clippy::too_many_lines)] // one linear bind sequence: STUN, canonical, fallback, DHT attach
     async fn bind(
@@ -467,34 +493,29 @@ impl Node {
                 (endpoint, port)
             }
         };
-        // Publish the reflexive address only when the endpoint
-        // actually holds the canonical socket the STUN probe
-        // mapped; on ephemeral fallback it would be a wrong guess.
+        // Publish reflexive candidates for the socket the
+        // endpoint actually holds. On the canonical port the
+        // probe mapped that very socket, so the samples are
+        // exact. On ephemeral fallback the samples mapped a
+        // different (now closed) socket; publishing them raw
+        // would advertise a dead port, and publishing nothing
+        // (the old behaviour) left a private/CGNAT-only DHT
+        // record no remote peer could dial all session. The
+        // derived `egress_ip:bound_port` candidate is exact
+        // under cone / port-preserved NAT, and the samples
+        // still feed a dialer's port prediction.
         let mut published_reflexive: Vec<SocketAddr> = Vec::new();
-        let reflexive_addr = if bound_port == crate::endpoints::CANONICAL_PORT {
-            // Publish every reflexive sample, not just the
-            // first: a dialer infers our allocator step from
-            // the sample ports and predicts the mapping we
-            // get when we dial it (simultaneous-open punch).
-            for addr in reflexive_samples.iter().take(4) {
-                endpoint.add_external_addr(*addr).await;
-                published_reflexive.push(*addr);
-            }
-            if reflexive_samples.is_empty()
-                && let Some(addr) = reflexive
-            {
-                endpoint.add_external_addr(addr).await;
-                published_reflexive.push(addr);
-            }
-            reflexive
-        } else {
-            if reflexive.is_some() {
-                warn!(
-                    "STUN reflexive address not published: endpoint on ephemeral port {bound_port}"
-                );
-            }
-            None
-        };
+        let mut samples = reflexive_samples.clone();
+        if samples.is_empty()
+            && let Some(addr) = reflexive
+        {
+            samples.push(addr);
+        }
+        for addr in reflexive_candidates(&samples, bound_port) {
+            endpoint.add_external_addr(addr).await;
+            published_reflexive.push(addr);
+        }
+        let reflexive_addr = published_reflexive.first().copied();
         // In DHT mode, attach one shared DHT node to the endpoint.
         // The endpoint's address-lookup services publish our current
         // addresses to it automatically (including on every address
@@ -532,6 +553,61 @@ impl Node {
         } else {
             (None, None)
         };
+        let reflexive_state = std::sync::Arc::new(std::sync::Mutex::new(ReflexiveState {
+            addr: reflexive_addr,
+            published: published_reflexive.clone(),
+            nat_kind,
+            port_allocation,
+        }));
+        // One-shot bind-time STUN is not enough: a cold DNS
+        // lookup past the 1.5 s budget used to leave a
+        // private/CGNAT-only DHT record for the whole session
+        // (online on the rendezvous DHT, undialable by QUIC,
+        // contact requests never arriving). Retry in the
+        // background from an ephemeral socket — the endpoint
+        // holds the canonical port now, so an exact re-probe
+        // cannot bind — and publish the derived candidates
+        // the moment a probe answers. Bounded attempts; the
+        // network-change hook re-probes after that.
+        if mode == NodeMode::WithDht && published_reflexive.is_empty() {
+            let endpoint = endpoint.clone();
+            let reflexive_state = reflexive_state.clone();
+            tokio::spawn(async move {
+                for delay_secs in [2_u64, 5, 15, 30, 60] {
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    let Some(probed) = crate::stun::discover_reflexive_ephemeral_classified(
+                        Duration::from_millis(2500),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let mut samples = probed.samples.clone();
+                    if samples.is_empty() {
+                        samples.push(probed.addr);
+                    }
+                    let fresh = reflexive_candidates(&samples, bound_port);
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    for addr in &fresh {
+                        endpoint.add_external_addr(*addr).await;
+                    }
+                    if let Ok(mut state) = reflexive_state.lock() {
+                        state.addr = fresh.first().copied();
+                        state.published.clone_from(&fresh);
+                        state.nat_kind = probed.nat;
+                        state.port_allocation = probed.allocation;
+                    }
+                    info!(
+                        "STUN retry published reflexive candidate(s) {fresh:?} (NAT {:?})",
+                        probed.nat
+                    );
+                    return;
+                }
+                warn!("STUN retries exhausted; no reflexive candidate published this session");
+            });
+        }
         let router = Router::builder(endpoint.clone())
             .accept(ALPN, handler.clone())
             .spawn();
@@ -543,12 +619,7 @@ impl Node {
             mode,
             dht,
             bound_port,
-            reflexive: std::sync::Arc::new(std::sync::Mutex::new(ReflexiveState {
-                addr: reflexive_addr,
-                published: published_reflexive,
-                nat_kind,
-                port_allocation,
-            })),
+            reflexive: reflexive_state,
             dht_error,
             dial_gate: Arc::new(DialGate::new(DEFAULT_MAX_CONCURRENT_DIALS)),
             connections: Mutex::new(HashMap::new()),
@@ -817,15 +888,26 @@ impl Node {
         let relay = user_data
             .as_deref()
             .and_then(|data| crate::relay::capability_from_user_data(data, peer));
-        Some((
-            crate::endpoints::rank_endpoint_addr(
-                &info.to_endpoint_addr(),
-                crate::endpoints::AddrSource::Dht,
-                &crate::discovery::local_ipv4_addrs(),
-            ),
-            push,
-            relay,
-        ))
+        let ranked = crate::endpoints::rank_endpoint_addr(
+            &info.to_endpoint_addr(),
+            crate::endpoints::AddrSource::Dht,
+            &crate::discovery::local_ipv4_addrs(),
+        );
+        // A record whose every address filtered out (the
+        // peer published only private/CGNAT/loopback — e.g.
+        // its reflexive address was withdrawn) is not a
+        // find: reporting `Some(empty)` made callers log
+        // "DHT lookup found", skip the negative cache, and
+        // re-dial the same undialable set every flush while
+        // the message sat Queued. `None` surfaces honestly
+        // and lets the caller's retry/negative-cache logic
+        // work. Push/relay segments alone do not make the
+        // peer dialable.
+        if ranked.ip_addrs().next().is_none() && ranked.relay_urls().next().is_none() {
+            warn!("DHT record for {peer} carries no dialable address; treating as not found");
+            return None;
+        }
+        Some((ranked, push, relay))
     }
 
     /// Publish (or clear) our push endpoint in the signed DHT
@@ -1078,15 +1160,27 @@ impl Node {
         // neither dial is cancelled-and-restarted, so an
         // exact path completing at 1.5 s still wins.
         let spray = crate::endpoints::with_predicted_port_variants(&candidates);
+        // Id-only dial (no candidate survived ranking): the
+        // only route is iroh's address lookup, whose DHT
+        // budget is 20 s. Wrapping it in the 10 s connect
+        // timeout cancelled cold lookups deterministically
+        // before they could succeed. Give the lookup its
+        // budget plus handshake slack; candidate dials keep
+        // the tight timeout.
+        let connect_budget = if candidates.is_empty() && self.mode == NodeMode::WithDht {
+            Duration::from_secs(25)
+        } else {
+            CONNECT_TIMEOUT
+        };
         if spray.len() <= candidates.len() {
             // No spray candidates (cone/canonical): one
             // honest full attempt on the exact set.
-            return tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(dial, ALPN))
+            return tokio::time::timeout(connect_budget, self.endpoint.connect(dial, ALPN))
                 .await
                 .map_err(|_| {
                     P2pError::Transport(format!(
                         "connect timed out after {}s (dead or foreign endpoint?)",
-                        CONNECT_TIMEOUT.as_secs()
+                        connect_budget.as_secs()
                     ))
                 })?
                 .map_err(|e| P2pError::Transport(e.to_string()));
@@ -1098,7 +1192,7 @@ impl Node {
         for socket in &spray {
             dial2 = dial2.with_ip_addr(*socket);
         }
-        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + connect_budget;
         let exact = self.endpoint.connect(dial, ALPN);
         tokio::pin!(exact);
         // Head start for the exact path.
@@ -1152,7 +1246,7 @@ impl Node {
                     return Err(P2pError::Transport(format!(
                         "connect timed out after {}s incl. predicted-port spray \
                          (dead or foreign endpoint?)",
-                        CONNECT_TIMEOUT.as_secs()
+                        connect_budget.as_secs()
                     )));
                 }
             }
@@ -1373,6 +1467,12 @@ impl Node {
         {
             pool.remove(&peer);
         }
+        // Close, not just unpool: dropping the handle leaves
+        // the connection (and the receiver's admission slot)
+        // alive until its 120 s idle close, so retry storms
+        // piled up admitted connections until the per-peer
+        // cap started closing fresh handshakes.
+        failed.close(0u32.into(), b"evicted");
     }
 
     /// Open a bidirectional stream to `addr`'s peer,
@@ -1471,44 +1571,69 @@ impl Node {
     /// connection) and re-probe STUN in the background,
     /// swapping the published external addresses so the DHT
     /// record stops advertising the old network's reflexive
-    /// address. No-op re-probe outside DHT mode / on the
-    /// ephemeral fallback port, where no reflexive address
-    /// was ever published.
+    /// address. The re-probe runs from an ephemeral socket
+    /// (see inside); outside DHT mode only the pool drop and
+    /// the iroh notification happen.
     pub fn on_network_change(&self) {
         if let Ok(mut pool) = self.connections.lock() {
             for (_, conn) in pool.drain() {
                 conn.close(0u32.into(), b"network change");
             }
         }
-        if self.mode != NodeMode::WithDht || self.bound_port != crate::endpoints::CANONICAL_PORT {
+        // Tell iroh itself: on Android it cannot detect the
+        // change natively, and without this its sockets /
+        // address discovery keep the old network's state.
+        // Harmless when nothing actually changed.
+        let endpoint = self.endpoint.clone();
+        tokio::spawn(async move {
+            endpoint.network_change().await;
+        });
+        if self.mode != NodeMode::WithDht {
             return;
         }
         let endpoint = self.endpoint.clone();
         let reflexive = self.reflexive.clone();
+        let bound_port = self.bound_port;
         tokio::spawn(async move {
+            // Ephemeral probe, never canonical: the endpoint
+            // already holds 42420, so binding a probe socket
+            // to it fails EADDRINUSE deterministically. The
+            // old canonical re-probe therefore failed on
+            // *every* network change and then withdrew every
+            // reflexive sample — the peer stayed online on
+            // the rendezvous DHT (different sockets) while
+            // its pkarr record carried only private/CGNAT
+            // addresses, so no contact request or message
+            // could ever dial it until app restart.
             let probed =
-                crate::stun::discover_reflexive_canonical_classified(Duration::from_millis(1500))
+                crate::stun::discover_reflexive_ephemeral_classified(Duration::from_millis(2500))
                     .await;
             let Some(probed) = probed else {
-                // New network gives no STUN answer (offline /
-                // blocked): withdraw the stale samples rather
-                // than keep advertising a dead address.
-                let stale = reflexive
-                    .lock()
-                    .map(|mut state| {
-                        state.addr = None;
-                        std::mem::take(&mut state.published)
-                    })
-                    .unwrap_or_default();
-                for addr in stale {
-                    endpoint.remove_external_addr(&addr).await;
-                }
-                warn!("network change: STUN re-probe unanswered, stale reflexive withdrawn");
+                // No STUN answer (offline / blocked): keep
+                // the previous candidates. The watchdog also
+                // fires on metered flips and interface churn
+                // where the egress never changed, and a stale
+                // candidate costs a dialer one parallel probe
+                // while a withdrawn one costs reachability.
+                warn!("network change: STUN re-probe unanswered, keeping previous reflexive");
                 return;
             };
-            let mut fresh: Vec<SocketAddr> = probed.samples.iter().take(4).copied().collect();
-            if fresh.is_empty() {
-                fresh.push(probed.addr);
+            let mut samples = probed.samples.clone();
+            if samples.is_empty() {
+                samples.push(probed.addr);
+            }
+            let mut fresh = reflexive_candidates(&samples, bound_port);
+            // Same egress IP as before: the old samples are
+            // mappings of the canonical socket itself and
+            // stay valid; keep them behind the fresh set.
+            let old = reflexive
+                .lock()
+                .map(|state| state.published.clone())
+                .unwrap_or_default();
+            for addr in &old {
+                if addr.ip() == probed.addr.ip() && !fresh.contains(addr) && fresh.len() < 4 {
+                    fresh.push(*addr);
+                }
             }
             for addr in &fresh {
                 endpoint.add_external_addr(*addr).await;
@@ -1516,7 +1641,7 @@ impl Node {
             let stale = reflexive
                 .lock()
                 .map(|mut state| {
-                    state.addr = Some(probed.addr);
+                    state.addr = fresh.first().copied();
                     state.nat_kind = probed.nat;
                     state.port_allocation = probed.allocation;
                     std::mem::replace(&mut state.published, fresh.clone())
@@ -1528,8 +1653,9 @@ impl Node {
                 }
             }
             info!(
-                "network change: reflexive refreshed to {} (NAT {:?})",
-                probed.addr, probed.nat
+                "network change: reflexive refreshed to {:?} (NAT {:?})",
+                fresh.first(),
+                probed.nat
             );
         });
     }
@@ -1675,35 +1801,53 @@ impl Node {
             )));
         }
         let peer = addr.id;
-        let (conn, mut send, mut recv) = self.open_stream(addr).await?;
-        // Bound the write too: on a silently-dead pooled
-        // connection an unbounded write pins the sending task
-        // (and, before parallel node requests, every queued
-        // frame behind it). Size-scaled: a message/call-
-        // signalling frame gets 3 s (dead path fails fast,
-        // retransmit redials), large media frames keep up to
-        // the old 15 s. Note a small write into a dead
-        // connection usually does not stall at all — it
-        // buffers locally — so the drain confirmation in
-        // `drain_response`, not this budget, is what catches
-        // that case.
-        let write_budget = Duration::from_secs((3 + payload.len() / (1024 * 1024)).min(15) as u64);
-        let sent = async {
-            tokio::time::timeout(write_budget, write_frame(&mut send, payload))
-                .await
-                .map_err(|_| P2pError::Transport("frame write timed out".to_string()))??;
-            send.finish()
-                .map_err(|e| P2pError::Transport(e.to_string()))?;
-            Self::drain_response(&mut recv, payload.len()).await
+        // Two attempts: a silently-dead pooled connection
+        // (NAT mapping expired, peer restarted) only reveals
+        // itself at drain, and the old code evicted it but
+        // sacrificed this send — every mapping expiry cost a
+        // full failed send and a Queued row until the outbox
+        // retry. Evict + close + redial once inside the same
+        // call; a duplicate frame is dropped receiver-side by
+        // ratchet/replay checks, as with any retransmit.
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let (conn, mut send, mut recv) = match self.open_stream(addr.clone()).await {
+                Ok(opened) => opened,
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            };
+            // Bound the write too: on a silently-dead pooled
+            // connection an unbounded write pins the sending
+            // task. Size-scaled: a message/call-signalling
+            // frame gets 3 s (dead path fails fast), large
+            // media frames keep up to 15 s. A small write into
+            // a dead connection usually buffers locally — the
+            // drain confirmation, not this budget, catches it.
+            let write_budget =
+                Duration::from_secs((3 + payload.len() / (1024 * 1024)).min(15) as u64);
+            let sent = async {
+                tokio::time::timeout(write_budget, write_frame(&mut send, payload))
+                    .await
+                    .map_err(|_| P2pError::Transport("frame write timed out".to_string()))??;
+                send.finish()
+                    .map_err(|e| P2pError::Transport(e.to_string()))?;
+                Self::drain_response(&mut recv, payload.len()).await
+            }
+            .await;
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.evict_connection(peer, &conn);
+                    last_err = Some(e);
+                    if attempt == 1 {
+                        break;
+                    }
+                }
+            }
         }
-        .await;
-        if sent.is_err() {
-            // Evict so the retransmit/outbox retry redials
-            // (fresh NAT punch, fresh candidates) instead of
-            // reusing the connection that just failed.
-            self.evict_connection(peer, &conn);
-        }
-        sent
+        Err(last_err.expect("two attempts always record an error"))
     }
 
     /// Send one handshake frame to a peer over a fresh stream.
@@ -1825,6 +1969,29 @@ mod tests {
             .unwrap();
         assert_eq!(gate.limit(), 4);
         assert_eq!(gate.in_flight(), 2);
+    }
+
+    #[test]
+    fn reflexive_candidates_derive_bound_port_first() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        // Ephemeral-probe samples: derived egress:bound_port
+        // first (cone-exact), raw samples behind for spray.
+        assert_eq!(
+            reflexive_candidates(&[sa("93.184.216.7:50000"), sa("93.184.216.7:50016")], 42420),
+            vec![
+                sa("93.184.216.7:42420"),
+                sa("93.184.216.7:50000"),
+                sa("93.184.216.7:50016")
+            ]
+        );
+        // Canonical-socket samples already carry the bound
+        // port and dedupe.
+        assert_eq!(
+            reflexive_candidates(&[sa("93.184.216.7:42420")], 42420),
+            vec![sa("93.184.216.7:42420")]
+        );
+        assert!(reflexive_candidates(&[], 42420).is_empty());
+        assert!(reflexive_candidates(&[sa("93.184.216.7:50000")], 0).len() == 1);
     }
 
     #[test]

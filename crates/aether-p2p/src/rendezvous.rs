@@ -588,6 +588,34 @@ pub fn sanitize_cached_bootstrap(cached: &[String]) -> Vec<String> {
 /// cache to span at least 16 subnets.
 pub const MAX_CACHED_BOOTSTRAP_PER_SUBNET: usize = 4;
 
+/// Candidate pool [`diversify_bootstrap_sample`] hands to
+/// [`sanitize_cached_bootstrap`]: several times the cache cap,
+/// so per-/24 and validity filtering still leaves a full,
+/// diverse cache.
+const BOOTSTRAP_SAMPLE_POOL: usize = MAX_CACHED_BOOTSTRAP_NODES * 4;
+
+/// Evenly stride-sample a live routing table for the
+/// persisted bootstrap cache.
+///
+/// `mainline`'s `to_bootstrap` walks buckets in ascending XOR
+/// distance, so taking the first entries (what the sanitize
+/// cap alone did) persisted only the closest three or four
+/// buckets — one neighbourhood, however large the table was.
+/// If that neighbourhood churned or was eclipsed while the
+/// phone was away, the whole cache was dead weight. Striding
+/// across the full list spans every populated bucket, so the
+/// 64 persisted nodes are independent join paths. Pure, for
+/// tests.
+fn diversify_bootstrap_sample(nodes: Vec<String>) -> Vec<String> {
+    if nodes.len() <= BOOTSTRAP_SAMPLE_POOL {
+        return nodes;
+    }
+    let stride = nodes.len() as f64 / BOOTSTRAP_SAMPLE_POOL as f64;
+    (0..BOOTSTRAP_SAMPLE_POOL)
+        .map(|index| nodes[(index as f64 * stride) as usize].clone())
+        .collect()
+}
+
 /// XOR distances whose k-buckets the warm sweep refreshes.
 /// The public mainline DHT holds millions of nodes, so the
 /// closest populated buckets sit around distance 136-145 and
@@ -673,6 +701,13 @@ pub struct RendezvousDht {
     /// hostnames are kept for it. Empty means use
     /// `bootstrap` verbatim (custom/testnet lists).
     dht6_bootstrap_hosts: Vec<String>,
+    /// Consecutive dual-stack walks where no node answered
+    /// at all. Three in a row drops the cached client so the
+    /// next call re-resolves bootstrap DNS and rebinds —
+    /// after a network change the cached seed addresses can
+    /// be dead forever, and a client built while DNS was
+    /// down seeds from nothing.
+    dht6_silent_walks: Arc<AtomicUsize>,
 }
 
 impl RendezvousDht {
@@ -731,10 +766,12 @@ impl RendezvousDht {
         // nothing-resolved fallback returns the hostnames,
         // which is exactly the dead-at-launch case that must
         // error here so the caller retries with fresh DNS.
-        let mut bootstrap: Vec<String> = crate::dht::resolve_bootstrap_fast(&window)
-            .into_iter()
-            .filter(|entry| entry.parse::<SocketAddrV4>().is_ok())
-            .collect();
+        // Expand outside the window when partial DNS failure
+        // leaves too few distinct router addresses (see
+        // `resolve_default_bootstrap_window`): one surviving
+        // address that is UDP-blocked must not isolate the
+        // client while other public routers would answer.
+        let mut bootstrap: Vec<String> = crate::dht::resolve_default_bootstrap_window(&window);
         for node in sanitize_cached_bootstrap(cached) {
             if !bootstrap.contains(&node) {
                 bootstrap.push(node);
@@ -758,7 +795,7 @@ impl RendezvousDht {
     /// bootstrap answers — persist only a non-empty result,
     /// never overwrite a good cache with an empty one.
     pub async fn to_bootstrap(&self) -> Vec<String> {
-        sanitize_cached_bootstrap(&self.dht.to_bootstrap().await)
+        sanitize_cached_bootstrap(&diversify_bootstrap_sample(self.dht.to_bootstrap().await))
     }
 
     /// Whether the bootstrap query has completed (routing
@@ -938,6 +975,7 @@ impl RendezvousDht {
             bucket_refresh_cursor: Arc::new(AtomicUsize::new(0)),
             dht6: Arc::new(Mutex::new(None)),
             dht6_bootstrap_hosts: Vec::new(),
+            dht6_silent_walks: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -973,14 +1011,18 @@ impl RendezvousDht {
         // presence announce.
         let announce6 = async {
             match self.dht6_client().await {
-                Some(client) => client
-                    .announce(
-                        infohash,
-                        port.unwrap_or(crate::endpoints::CANONICAL_PORT),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    .map(|_| ()),
+                Some(client) => {
+                    let result = client
+                        .announce(
+                            infohash,
+                            port.unwrap_or(crate::endpoints::CANONICAL_PORT),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        .map(|_| ());
+                    self.note_dht6_walk(usize::from(result.is_ok()));
+                    result
+                }
                 None => Err(crate::P2pError::Transport(
                     "dual-stack DHT client unavailable".into(),
                 )),
@@ -1012,10 +1054,36 @@ impl RendezvousDht {
         let client = crate::dht6::Dht6Client::with_bootstrap_hosts(hosts)
             .await
             .ok()?;
-        if let Ok(mut guard) = self.dht6.lock() {
+        // A client whose bootstrap resolved to nothing (DNS
+        // down at first use) must not be cached: it would
+        // seed every later walk from an empty set for the
+        // life of the process. Use it for this call (it
+        // honestly answers nothing) and rebuild next time.
+        if !client.bootstrap_addrs().is_empty()
+            && let Ok(mut guard) = self.dht6.lock()
+        {
             *guard = Some(client.clone());
         }
         Some(client)
+    }
+
+    /// Record one dual-stack walk's outcome. Any answer
+    /// resets the silence counter; three consecutive walks
+    /// with zero answers drop the cached client so the next
+    /// announce/lookup re-resolves bootstrap DNS and
+    /// rebinds sockets (network-change recovery, mirroring
+    /// the pkarr/rendezvous rebuild supervisors).
+    fn note_dht6_walk(&self, answered: usize) {
+        if answered > 0 {
+            self.dht6_silent_walks.store(0, Ordering::Relaxed);
+            return;
+        }
+        if self.dht6_silent_walks.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+            self.dht6_silent_walks.store(0, Ordering::Relaxed);
+            if let Ok(mut guard) = self.dht6.lock() {
+                *guard = None;
+            }
+        }
     }
 
     /// Whether the dual-stack client has an IPv6 socket
@@ -1857,6 +1925,28 @@ mod tests {
             sanitize_cached_bootstrap(&diverse).len(),
             MAX_CACHED_BOOTSTRAP_NODES
         );
+    }
+
+    #[test]
+    fn diversify_bootstrap_sample_spans_the_whole_table() {
+        // mainline walks buckets closest-first; the persisted
+        // cache must not be only the closest neighbourhood.
+        let table: Vec<String> = (0..1280u32)
+            .map(|i| format!("11.{}.{}.1:6881", (i >> 8) % 256, i % 256))
+            .collect();
+        let sample = diversify_bootstrap_sample(table.clone());
+        assert_eq!(sample.len(), BOOTSTRAP_SAMPLE_POOL);
+        assert_eq!(sample.first(), table.first());
+        // The tail of the table (farthest buckets) is sampled,
+        // not just the head.
+        let last_index = table.iter().position(|node| node == sample.last().unwrap());
+        assert!(
+            last_index.is_some_and(|index| index > table.len() * 9 / 10),
+            "sample must reach the far buckets, last index {last_index:?}"
+        );
+        // Small tables pass through untouched.
+        let small = table[..10].to_vec();
+        assert_eq!(diversify_bootstrap_sample(small.clone()), small);
     }
 
     #[test]

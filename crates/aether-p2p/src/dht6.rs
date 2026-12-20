@@ -59,11 +59,14 @@
 //!   `mainline` client takes behind CGNAT (adaptive client
 //!   mode), and it is enough for rendezvous: announce and
 //!   lookup are the operations messaging/calls need.
-//! - If the device/network has no IPv6 at all, the v6 socket
-//!   bind fails and the client still bridges over IPv4
-//!   (`want n6` learns `nodes6`/peers6 it cannot dial itself
-//!   but can hand to the dialer); [`Dht6Client::ipv6_available`]
-//!   reports the truth, never a fake dual-stack claim.
+//! - If the device/network has no IPv6 at all, the client
+//!   still bridges over IPv4 (`want n6` learns
+//!   `nodes6`/peers6 it cannot dial itself but can hand to
+//!   the dialer). A bound `[::]` socket alone is not proof
+//!   of an IPv6 route (it binds on IPv4-only networks), so
+//!   [`Dht6Client::ipv6_available`] additionally requires an
+//!   IPv6 bootstrap seed or an IPv6 node that has answered —
+//!   never a fake dual-stack claim.
 //! - `get_peers` answers are unauthenticated claims, exactly as
 //!   on IPv4: candidates are filtered (global unicast only —
 //!   loopback/ULA/link-local/documentation/transition-embedded
@@ -77,7 +80,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -613,7 +616,55 @@ fn random_node_id() -> [u8; 20] {
     out
 }
 
-type PendingQueries = Mutex<HashMap<[u8; 2], oneshot::Sender<(SocketAddr, Vec<u8>)>>>;
+/// One in-flight query awaiting its answer: the only source
+/// address whose reply may satisfy it, a generation (so a
+/// dropped/aborted query's cleanup can never evict a later
+/// query that reused the transaction id), and the waiter.
+struct PendingQuery {
+    expected: SocketAddr,
+    generation: u64,
+    waiter: oneshot::Sender<(SocketAddr, Vec<u8>)>,
+}
+
+type PendingQueries = Mutex<HashMap<[u8; 2], PendingQuery>>;
+
+/// Normalize an IPv4-mapped IPv6 source (`::ffff:a.b.c.d`,
+/// what a dual-stack `[::]` socket reports for IPv4 senders)
+/// to its IPv4 form so source validation compares like with
+/// like. Everything else passes through.
+fn normalize_source(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::from((v4, v6.port())),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// Removes its pending-query entry on drop — including when
+/// the query future is aborted (quiet-batch early exit),
+/// which previously leaked the entry (and its dead waiter)
+/// for the life of the client. Generation-checked: if the
+/// receiver already consumed our entry and a new query
+/// reused the transaction id, that entry is not ours to drop.
+struct PendingGuard {
+    inner: Arc<Inner>,
+    txn: [u8; 2],
+    generation: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.inner.pending.lock()
+            && pending
+                .get(&self.txn)
+                .is_some_and(|query| query.generation == self.generation)
+        {
+            pending.remove(&self.txn);
+        }
+    }
+}
 
 struct Inner {
     id: [u8; 20],
@@ -622,7 +673,12 @@ struct Inner {
     bootstrap: Vec<SocketAddr>,
     allow_loopback: bool,
     txn: AtomicU16,
+    generation: AtomicU64,
     pending: PendingQueries,
+    /// An IPv6 node has actually answered us: proof of a
+    /// working IPv6 route, which a bound `[::]` socket alone
+    /// is not (it binds happily on IPv4-only networks).
+    v6_answered: AtomicBool,
 }
 
 /// Dual-stack BEP 32 DHT client. Cheap to clone (shared
@@ -686,14 +742,21 @@ impl Dht6Client {
                 "dual-stack DHT: no UDP socket could be bound".into(),
             ));
         }
+        let id = random_node_id();
         let inner = Arc::new(Inner {
-            id: random_node_id(),
+            id,
             sock6,
             sock4,
             bootstrap,
             allow_loopback,
-            txn: AtomicU16::new(0),
+            // Seed the transaction counter from the random
+            // node id: a counter starting at 0 every launch
+            // makes the first queries' ids trivially guessable
+            // to anyone who wants to race a forged reply.
+            txn: AtomicU16::new(u16::from_be_bytes([id[0], id[1]])),
+            generation: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
+            v6_answered: AtomicBool::new(false),
         });
         for socket in [&inner.sock6, &inner.sock4].into_iter().flatten() {
             spawn_receiver(Arc::clone(socket), Arc::downgrade(&inner));
@@ -701,12 +764,19 @@ impl Dht6Client {
         Ok(Self { inner })
     }
 
-    /// Whether an IPv6 socket is bound — the honest
-    /// dual-stack signal. `false` means IPv4 bridging only
-    /// (`want n6` still learns nodes6/peers6).
+    /// Whether IPv6 DHT traffic can actually flow — the
+    /// honest dual-stack signal. A bound `[::]` socket alone
+    /// proves nothing (it binds on IPv4-only networks too),
+    /// so this also requires an IPv6 bootstrap seed to talk
+    /// to or an IPv6 node that has already answered us.
+    /// `false` means IPv4 bridging only (`want n6` still
+    /// learns nodes6/peers6, and a learned node answering
+    /// flips this true).
     #[must_use]
     pub fn ipv6_available(&self) -> bool {
         self.inner.sock6.is_some()
+            && (self.inner.v6_answered.load(Ordering::Relaxed)
+                || self.inner.bootstrap.iter().any(SocketAddr::is_ipv6))
     }
 
     /// Bootstrap addresses this client seeds lookups from,
@@ -745,31 +815,62 @@ impl Dht6Client {
         let Some(socket) = self.socket_for(addr) else {
             return (None, false);
         };
-        let counter = self.inner.txn.fetch_add(1, Ordering::SeqCst);
-        let txn = counter.to_be_bytes();
+        // Allocate a transaction id no in-flight query holds:
+        // the 16-bit space wraps under a burst of concurrent
+        // lookups, and inserting over a live entry would
+        // silently orphan that query's waiter.
+        let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut pending) = self.inner.pending.lock() {
-            pending.insert(txn, tx);
-        }
-        let sent = socket.send_to(&build(txn), addr).await.is_ok();
-        let outcome = if sent {
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok((from, bytes))) if from == addr => {
-                    if let Some(response) = parse_krpc_response(&bytes, txn) {
-                        (Some(response), true)
-                    } else {
-                        (None, krpc_is_error_reply(&bytes, txn))
-                    }
+        let txn = {
+            let Ok(mut pending) = self.inner.pending.lock() else {
+                return (None, false);
+            };
+            let mut txn = [0u8; 2];
+            for _ in 0..=u16::MAX {
+                txn = self.inner.txn.fetch_add(1, Ordering::SeqCst).to_be_bytes();
+                if !pending.contains_key(&txn) {
+                    break;
                 }
-                _ => (None, false),
             }
-        } else {
-            (None, false)
+            if pending.contains_key(&txn) {
+                return (None, false);
+            }
+            pending.insert(
+                txn,
+                PendingQuery {
+                    expected: addr,
+                    generation,
+                    waiter: tx,
+                },
+            );
+            txn
         };
-        if let Ok(mut pending) = self.inner.pending.lock() {
-            pending.remove(&txn);
+        // Cleanup on every exit path, abort included.
+        let _guard = PendingGuard {
+            inner: Arc::clone(&self.inner),
+            txn,
+            generation,
+        };
+        let sent = socket.send_to(&build(txn), addr).await.is_ok();
+        if !sent {
+            return (None, false);
         }
-        outcome
+        // The receiver only dispatches replies whose source
+        // is the node we asked, so `from` is already checked;
+        // keep the comparison as a belt-and-braces guard.
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok((from, bytes))) if normalize_source(from) == addr => {
+                if addr.is_ipv6() {
+                    self.inner.v6_answered.store(true, Ordering::Relaxed);
+                }
+                if let Some(response) = parse_krpc_response(&bytes, txn) {
+                    (Some(response), true)
+                } else {
+                    (None, krpc_is_error_reply(&bytes, txn))
+                }
+            }
+            _ => (None, false),
+        }
     }
 
     /// KRPC `ping` one node (either family): did it answer
@@ -794,20 +895,29 @@ impl Dht6Client {
         // Known nodes by address; bootstrap seeds start with
         // no id (queried first, id learned from the answer).
         let mut known: HashMap<SocketAddr, Option<[u8; 20]>> = HashMap::new();
-        // Seed from at most 12 bootstrap addresses, IPv6
-        // first: a caller may hand us a long cached-routing
-        // list, and querying every seed before walking would
-        // burn the whole query budget on entry points.
-        let mut seeds: Vec<SocketAddr> = self
-            .inner
-            .bootstrap
-            .iter()
-            .copied()
-            .filter(|addr| self.socket_for(*addr).is_some())
-            .collect();
-        seeds.sort_by_key(|addr| u8::from(addr.is_ipv4()));
-        for addr in seeds.into_iter().take(12) {
-            known.insert(addr, None);
+        // Seed from at most 8 bootstrap addresses per family:
+        // a caller may hand us a long cached-routing list, and
+        // querying every seed before walking would burn the
+        // whole query budget on entry points. Per-family caps
+        // (not one mixed cap, IPv6 first) keep the IPv4 bridge
+        // seeded even when every router resolved AAAA — the
+        // bridge is how a v6-dead network still learns nodes6,
+        // and how a v4-dead one still learns nodes.
+        let mut seeded6 = 0usize;
+        let mut seeded4 = 0usize;
+        for addr in self.inner.bootstrap.iter().copied() {
+            if self.socket_for(addr).is_none() {
+                continue;
+            }
+            let slot = if addr.is_ipv6() {
+                &mut seeded6
+            } else {
+                &mut seeded4
+            };
+            if *slot < 8 {
+                *slot += 1;
+                known.insert(addr, None);
+            }
         }
         let mut queried: HashSet<SocketAddr> = HashSet::new();
         let mut peers: Vec<SocketAddr> = Vec::new();
@@ -827,12 +937,19 @@ impl Dht6Client {
                 .filter(|(addr, _)| !queried.contains(addr))
                 .map(|(addr, id)| (*id, *addr))
                 .collect();
-            candidates.sort_by_key(|(id, _)| {
-                id.map_or(([0xff; 20], 0u8), |id| (xor_distance(&id, &target), 1))
+            // Deterministic order: unknown-id seeds first
+            // (IPv6 seeds before IPv4 — this client exists for
+            // the v6 path), then known nodes by XOR distance.
+            // The address itself breaks remaining ties so the
+            // walk never depends on hash-map iteration order.
+            candidates.sort_by_key(|(id, addr)| {
+                (
+                    u8::from(id.is_some()),
+                    id.map_or([0xff; 20], |id| xor_distance(&id, &target)),
+                    u8::from(addr.is_ipv4()),
+                    *addr,
+                )
             });
-            // Seeds (unknown id) sort last by distance key
-            // above; pull them to the front explicitly.
-            candidates.sort_by_key(|(id, _)| u8::from(id.is_some()));
             // Completion: every one of the closest K known
             // nodes (by id) has been queried.
             let mut by_distance: Vec<([u8; 20], SocketAddr)> = known
@@ -1033,8 +1150,13 @@ impl Dht6Client {
                 outcome.answered
             )));
         }
-        // Closest token holders first, at most 8, both
-        // families mixed by XOR distance.
+        // Closest token holders first, at most 8 *per family*.
+        // One mixed top-8 let closer IPv4 holders crowd out
+        // every IPv6 holder, so the peers6 entry — the whole
+        // point of this client — was never stored on exactly
+        // the networks that need it. Announcing to a v4 node
+        // stores only our v4 peer; only a v6 node stores the
+        // peers6 entry.
         let distance_of: HashMap<SocketAddr, [u8; 20]> = outcome
             .known
             .iter()
@@ -1043,12 +1165,27 @@ impl Dht6Client {
         let mut holders = outcome.tokens;
         holders.sort_by_key(|(addr, _)| distance_of.get(addr).copied().unwrap_or([0xff; 20]));
         holders.dedup_by_key(|(addr, _)| *addr);
+        let mut kept6 = 0usize;
+        let mut kept4 = 0usize;
+        holders.retain(|(addr, _)| {
+            let slot = if addr.is_ipv6() {
+                &mut kept6
+            } else {
+                &mut kept4
+            };
+            if *slot < 8 {
+                *slot += 1;
+                true
+            } else {
+                false
+            }
+        });
         let remaining = timeout
             .saturating_sub(started.elapsed())
             .max(Duration::from_millis(200));
         let id = self.inner.id;
         let mut in_flight = tokio::task::JoinSet::new();
-        for (addr, token) in holders.into_iter().take(8) {
+        for (addr, token) in holders {
             let client = self.clone();
             in_flight.spawn(async move {
                 client
@@ -1101,11 +1238,21 @@ fn spawn_receiver(socket: Arc<UdpSocket>, inner: Weak<Inner>) {
                         return;
                     };
                     let packet = &buf[..len];
+                    // Source validation happens *before* the
+                    // pending entry is consumed: previously any
+                    // sender who guessed the (sequential)
+                    // transaction id could eat the slot with a
+                    // forged packet, and the real node's reply
+                    // arriving after it was dropped — a one-
+                    // packet denial of every lookup.
                     if let Some(txn) = txn_of(packet)
                         && let Ok(mut pending) = inner.pending.lock()
-                        && let Some(tx) = pending.remove(&txn)
+                        && pending
+                            .get(&txn)
+                            .is_some_and(|query| query.expected == normalize_source(from))
+                        && let Some(query) = pending.remove(&txn)
                     {
-                        let _ = tx.send((from, packet.to_vec()));
+                        let _ = query.waiter.send((from, packet.to_vec()));
                     }
                 }
                 Ok(Err(_)) => return,
@@ -1326,6 +1473,32 @@ mod tests {
         );
         assert!(is_global_ipv6("2606:4700:4700::1111".parse().unwrap()));
         assert!(!is_global_ipv6(Ipv6Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn source_normalization_unmaps_ipv4_mapped() {
+        assert_eq!(
+            normalize_source("[::ffff:93.184.216.34]:6881".parse().unwrap()),
+            "93.184.216.34:6881".parse::<SocketAddr>().unwrap()
+        );
+        let v6: SocketAddr = "[2606:4700:4700::1111]:6881".parse().unwrap();
+        assert_eq!(normalize_source(v6), v6);
+    }
+
+    #[tokio::test]
+    async fn ipv6_available_needs_a_v6_seed_or_answer() {
+        // A bound [::] socket on an IPv4-only network is not
+        // dual-stack: with only an IPv4 bootstrap seed and no
+        // IPv6 answer yet, availability must report false.
+        let client = Dht6Client::with_bootstrap_addrs(vec!["127.0.0.1:9".parse().unwrap()])
+            .await
+            .unwrap();
+        assert!(!client.ipv6_available());
+        // An IPv6 seed is a real path to try: available.
+        let client = Dht6Client::with_bootstrap_addrs(vec!["[::1]:9".parse().unwrap()])
+            .await
+            .unwrap();
+        assert!(client.ipv6_available());
     }
 
     /// Fake dual-stack DHT node on loopback: answers

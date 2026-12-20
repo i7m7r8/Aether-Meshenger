@@ -432,6 +432,18 @@ pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         if scope(addr) != Scope::GlobalV4 {
             continue;
         }
+        // The canonical port is never an allocator sample:
+        // it enters the set as a variant / derived candidate
+        // (`egress:42420`), and grouping it with the STUN
+        // samples destroyed step inference in production —
+        // ports [50000, 50016, 42420] give diffs [7580, 16],
+        // not all multiples of 16, so inference fell back to
+        // step 1 and the spray window collapsed around the
+        // max sample. The unit test passed only because it
+        // fed samples without canonical variants.
+        if addr.port() == CANONICAL_PORT {
+            continue;
+        }
         let IpAddr::V4(ip) = addr.ip() else { continue };
         match groups.iter_mut().find(|(g, _)| *g == ip) {
             Some((_, ports)) => {
@@ -648,6 +660,16 @@ mod tests {
         assert!(single.contains(&sa("93.184.216.7:50024")));
         assert!(single.contains(&sa("93.184.216.7:49992")));
         assert!(!single.contains(&sa("93.184.216.7:50025")));
+        // Canonical variant in the set must not destroy
+        // step inference (production dial set shape).
+        let mixed = with_predicted_port_variants(&[
+            sa("93.184.216.7:42420"),
+            sa("93.184.216.7:50000"),
+            sa("93.184.216.7:50016"),
+            sa("93.184.216.7:50032"),
+        ]);
+        assert!(mixed.contains(&sa("93.184.216.7:50048")));
+        assert!(!mixed.contains(&sa("93.184.216.7:50001")));
         // Cone/canonical and private/LAN: no spray at all.
         assert_eq!(
             with_predicted_port_variants(&[sa("93.184.216.7:42420")]),
