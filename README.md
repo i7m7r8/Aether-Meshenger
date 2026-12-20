@@ -31,14 +31,14 @@ proprietary component, no tracking, no ads, no telemetry.
   no phone number, no message/call server. Your identity is your
   public key. Messages and calls go peer to peer over iroh QUIC;
   rendezvous uses the public BitTorrent Mainline DHT (BEP5/BEP44,
-  pkarr records) like Jami, plus LAN mDNS. A relay is used only if
+  pkarr records) like Jami. There is no LAN discovery: the app is
+  online-only. A relay is used only if
   you opt in or configure your own, and it forwards encrypted
   packets only.
 - **Default-on network contacts, all disclosed in Settings:** DHT
-  discovery (signed pkarr record with direct addresses incl. LAN
-  and push wake endpoint; can be turned off), a launch STUN
-  reflexive probe to public Google/Cloudflare servers while DHT is
-  on, LAN mDNS (endpoint id + identity fingerprint), a GitHub
+  discovery (signed pkarr record with direct addresses and push
+  wake endpoint; can be turned off), a launch STUN reflexive probe
+  to public Google/Cloudflare servers while DHT is on, a GitHub
   Releases update check at launch, and UnifiedPush wake
   registration if a distributor is installed. Relay and call STUN
   are opt-in. There is no Firebase/FCM in core messaging.

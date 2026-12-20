@@ -11,6 +11,7 @@
 # below). The guard fails on any unmanifested in-scope file.
 # Intentional tombstones (peer custody removed, renamed modules)
 # are NOT listed here; they are allowlisted in the guard script.
+# manifest-update 2026-12-20: lower crates/aether-app/src/constellation_app.rs 49->17 reason: owner directive 2026-12-20: LAN/mDNS removed, constellation no longer plots nearby peers
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
 crates/aether-app/android/java/org/aether/CallService.java	212
@@ -55,7 +56,7 @@ crates/aether-app/src/channel_views_app.rs	286
 crates/aether-app/src/chat_export_app.rs	643
 crates/aether-app/src/chat_organization_app.rs	245
 crates/aether-app/src/clipboard_app.rs	233
-crates/aether-app/src/constellation_app.rs	49
+crates/aether-app/src/constellation_app.rs	17
 crates/aether-app/src/contact_presence.rs	306
 crates/aether-app/src/cover_traffic_app.rs	63
 crates/aether-app/src/delivery_planner_app.rs	155

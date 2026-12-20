@@ -31,12 +31,12 @@ proprietary কিছু নেই, tracking নেই, বিজ্ঞাপন
   পরিচয়ই আপনার public key। মেসেজ ও কল iroh QUIC দিয়ে সরাসরি
   peer-to-peer যায়; খোঁজাখুঁজি (rendezvous) হয় public BitTorrent
   Mainline DHT দিয়ে (BEP5/BEP44, pkarr record), Jami-র মতো, সঙ্গে
-  LAN mDNS। Relay শুধু আপনি চালু করলে বা নিজেরটা দিলে ব্যবহৃত
+  LAN discovery নেই, শুধু online DHT। Relay শুধু আপনি চালু করলে বা নিজেরটা দিলে ব্যবহৃত
   হয়, আর তা শুধু encrypted packet পাঠায়।
 - **Default-on network যোগাযোগ, সব Settings-এ জানানো আছে:**
   DHT discovery (signed pkarr record-এ direct address, LAN address
   ও push wake endpoint থাকে; বন্ধ করা যায়), DHT চালু থাকলে
-  launch-এ public Google/Cloudflare STUN probe, LAN mDNS
+  launch-এ public Google/Cloudflare STUN probe
   (endpoint id + identity fingerprint), launch-এ GitHub Releases
   update check, আর UnifiedPush distributor থাকলে wake
   registration। Relay ও call STUN opt-in। Core messaging-এ

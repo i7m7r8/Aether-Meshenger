@@ -254,13 +254,9 @@ build commands, permissions, icon, and limits — is in
   instead of failing at startup — both feed the same
   Argon2id-wrapped store key (`key-wrap.bin`) the command-line
   prompt uses.
-- mDNS advertises the device's real LAN IPv4 address
-  (`advertise_addr` in `discovery.rs`: `if-addrs` interface list,
-  private ranges preferred), loopback only when no LAN address
-  exists, and the fallback is logged — and the node's bound UDP
-  port (`advertise_port` from `Node::addr()`), so LAN peers learn
-  a dialable `LAN_IP:port`; port 0 is advertised only when the
-  endpoint has no IPv4 direct address yet, and that is logged.
+- There is no LAN/mDNS discovery (removed 2026-12-20 by owner
+  directive): rendezvous is invite/QR/username plus the public
+  BitTorrent DHT only, online P2P.
 - Not yet proven: no APK has been built or run (no NDK in this
   sandbox; the CI `android-apk` job is the first real build), the
   Android camera/mic/screen capture backend is not built yet. CI

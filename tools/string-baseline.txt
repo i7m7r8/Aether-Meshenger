@@ -10,6 +10,25 @@
 # --allow-remove + --reason, recorded below).
 # baseline-update 2026-12-20: remove gallery-files-tab reason: Signal A2Z gallery: Files tab renamed Docs with Audio tab added; same gallery feature, strings replaced by gallery-docs-tab/gallery-no-docs/gallery-audio-tab/gallery-no-audio
 # baseline-update 2026-12-20: remove gallery-no-files reason: Signal A2Z gallery: Files tab renamed Docs with Audio tab added; same gallery feature, strings replaced by gallery-docs-tab/gallery-no-docs/gallery-audio-tab/gallery-no-audio
+# baseline-update 2026-12-20: remove add reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove call-diagnostics reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove call-diagnostics-copy reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove call-diagnostics-note reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove chat-capabilities-note reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove constellation-empty reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove disappearing-label reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove group-leg-diagnostics reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove lan-discovery reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove lan-discovery-note reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove lan-discovery-starting reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove local-network-denied reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove local-network-rationale reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove nearby-lan reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove nearby-lan-heading reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove nearby-peers-hint reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove no-nearby-peers reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove refresh reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove refresh-nearby reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
 a11y-attach
 a11y-avatar
 a11y-camera
@@ -43,7 +62,6 @@ a11y-voice-message
 about-heading
 about-note
 accept
-add
 add-contact
 add-contact-first-hint
 add-contact-heading
@@ -126,9 +144,6 @@ buffering-video
 call-back
 call-connected
 call-connecting
-call-diagnostics
-call-diagnostics-copy
-call-diagnostics-note
 call-ended
 call-export-note
 call-failed
@@ -184,7 +199,6 @@ channel-subscribers
 channel-transfer-owner
 channel-views-self-reported
 channel-visibility
-chat-capabilities-note
 chat-export-encrypt-note
 chat-export-note
 chat-settings
@@ -209,7 +223,6 @@ close-poll
 confirm-delete
 confirm-restore
 constellation
-constellation-empty
 constellation-note
 constellation-open
 constellation-you
@@ -260,7 +273,6 @@ dht-discovery
 dht-discovery-note
 dht-notice-heading
 disappearing
-disappearing-label
 disappearing-note
 display-name-label
 display-name-optional
@@ -401,7 +413,6 @@ group-call
 group-call-note
 group-info
 group-leave
-group-leg-diagnostics
 group-name-label
 group-prefix
 groups
@@ -425,9 +436,6 @@ key-rotation-import
 key-rotation-input-label
 key-rotation-note
 key-rotation-sign
-lan-discovery
-lan-discovery-note
-lan-discovery-starting
 language
 latitude
 leave-owner-channel-note
@@ -443,8 +451,6 @@ linked-devices-title
 live-location-note
 load-older
 loading-identity
-local-network-denied
-local-network-rationale
 location-precision-area
 location-precision-city
 location-precision-exact
@@ -470,6 +476,7 @@ media-quality-standard
 members-hint
 message-hint
 message-journey
+message-requests
 message-verb
 messages-privacy-heading
 minutes-from-now
@@ -489,9 +496,6 @@ my-invite-qr
 my-invite-qr-note
 my-qr
 my-story
-nearby-lan
-nearby-lan-heading
-nearby-peers-hint
 network-discovery-heading
 new-chat
 new-group
@@ -515,7 +519,6 @@ no-groups-yet
 no-match
 no-messages
 no-missed-calls
-no-nearby-peers
 no-server
 node-ready
 node-searching
@@ -598,8 +601,6 @@ read-receipts
 read-receipts-note
 reduce-motion
 reduce-motion-note
-refresh
-refresh-nearby
 reg-lock
 reg-lock-alphanumeric
 reg-lock-alphanumeric-note
