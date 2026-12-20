@@ -863,6 +863,102 @@ pub fn request_call_permissions(video: bool) {
 #[cfg(not(target_os = "android"))]
 pub fn request_call_permissions(_video: bool) {}
 
+/// Whether Android says a rationale should be shown for
+/// `permission`: true only after a plain denial (not before
+/// the first ask, not after a permanent denial).
+#[cfg(target_os = "android")]
+fn permission_rationale(permission: &str) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, non-owning borrow.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let name = env.new_string(permission)?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("shouldShowRequestPermissionRationale"),
+            jni::jni_sig!("(Ljava/lang/String;)Z"),
+            &[jni::objects::JValue::Object(name.as_ref())],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+
+/// Request the call permissions and wait for the user's
+/// decision, so granting in the system dialog retries the
+/// same call automatically instead of failing it first
+/// (device report 2026-12-20: blocked-preflight with no
+/// dialog ever shown — the request was never wired).
+/// Returns true once every needed permission is granted.
+/// A fresh plain denial (rationale flips false→true) ends
+/// the wait early; a permanent denial shows no dialog, so
+/// the wait is bounded and the caller then offers the
+/// Settings deep link. Blocking: worker threads only,
+/// never the UI thread.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn wait_for_call_permissions(video: bool) -> bool {
+    let wanted: &[&'static str] = if video {
+        &[CAMERA_PERMISSION, RECORD_AUDIO_PERMISSION]
+    } else {
+        &[RECORD_AUDIO_PERMISSION]
+    };
+    let Some(app) = android_app() else {
+        return false;
+    };
+    if wanted
+        .iter()
+        .all(|permission| runtime_permission_granted(&app, permission))
+    {
+        return true;
+    }
+    let rationale_before: Vec<bool> = wanted
+        .iter()
+        .map(|permission| permission_rationale(permission))
+        .collect();
+    request_call_permissions(video);
+    // 30 s: enough to read and answer the system dialog;
+    // a permanent denial (no dialog) must not hang the
+    // call screen longer than that before the Settings
+    // repair path is offered.
+    for _ in 0..150 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if wanted
+            .iter()
+            .all(|permission| runtime_permission_granted(&app, permission))
+        {
+            return true;
+        }
+        // Fresh denial: rationale appeared for a permission
+        // that had none before this request.
+        if wanted
+            .iter()
+            .zip(&rationale_before)
+            .any(|(permission, before)| {
+                !before
+                    && !runtime_permission_granted(&app, permission)
+                    && permission_rationale(permission)
+            })
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Desktop: no runtime permission model, always allowed.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn wait_for_call_permissions(_video: bool) -> bool {
+    true
+}
+
 /// Request the camera only, on demand (QR scan tap).
 #[cfg(target_os = "android")]
 pub fn request_camera_permission() {
