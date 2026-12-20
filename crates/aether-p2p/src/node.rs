@@ -474,7 +474,7 @@ impl Node {
         // and `Node::find_peer` resolves through the same handle, so
         // there is exactly one DHT node per process. If the DHT node
         // itself cannot start (no UDP socket), the node still binds:
-        // direct dial, mDNS, and invites keep working, and
+        // direct dial and invites keep working, and
         // `dht_status` reports the failure honestly instead of the
         // bind failing or the DHT silently pretending to work.
         let (dht, dht_error) = if mode == NodeMode::WithDht {
@@ -597,7 +597,7 @@ impl Node {
     /// the `BitTorrent` mainline DHT so any peer can find us by
     /// endpoint id. If the DHT node itself cannot start, the node
     /// still binds and [`Node::dht_status`] reports the failure —
-    /// direct dial, mDNS, and invites keep working.
+    /// direct dial and invites keep working.
     ///
     /// # Errors
     ///
@@ -918,7 +918,7 @@ impl Node {
         source: crate::endpoints::AddrSource,
     ) -> Result<Connection> {
         if addr.id == self.id() {
-            // Self-dial (own invite, own mDNS service) would
+            // Self-dial (own invite) would
             // pool a connection to ourselves and deliver our
             // own frames as if from a peer.
             return Err(P2pError::InvalidAddress(
@@ -1316,6 +1316,23 @@ impl Node {
     #[must_use]
     pub fn reflexive_addr(&self) -> Option<SocketAddr> {
         self.reflexive.lock().ok().and_then(|state| state.addr)
+    }
+
+    /// Every STUN reflexive sample currently published for
+    /// this node (up to four), freshest probe first. The
+    /// rendezvous announce publishes each sample's port:
+    /// `announce_peer` stores the DHT-observed source IP with
+    /// the port it is given, so announcing the local bound
+    /// port (42420) behind a NAT that does not preserve ports
+    /// stores a candidate nobody can dial — the reflexive
+    /// port is the mapping the NAT actually created for the
+    /// canonical socket. Several samples also let a dialer
+    /// infer the allocator step for port prediction.
+    #[must_use]
+    pub fn reflexive_addrs(&self) -> Vec<SocketAddr> {
+        self.reflexive
+            .lock()
+            .map_or_else(|_| Vec::new(), |state| state.published.clone())
     }
 
     /// Network-change watchdog hook: the interface set changed
@@ -1794,10 +1811,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dht_off_local_node_reports_disabled_and_mdns_still_works() {
+    async fn dht_off_local_node_reports_disabled() {
         // DHT-off behaviour: a Local node reports Disabled, a DHT
         // lookup is honestly Unavailable (never a fake address),
-        // and mDNS + direct dial keep working unchanged.
+        // and direct dial keeps working unchanged.
         let node = Node::bind_local().await.unwrap();
         assert_eq!(node.mode(), &NodeMode::Local);
         assert_eq!(node.dht_status(), DhtStatus::Disabled);
@@ -1811,10 +1828,6 @@ mod tests {
             "DHT-off lookup must be Unavailable, got {outcome:?}"
         );
         assert!(outcome.into_endpoint_addr().is_none());
-        // mDNS discovery is unaffected by DHT being off.
-        let mdns = crate::MdnsDiscovery::new().unwrap();
-        let fullname = mdns.register(node.id(), node.bound_port()).unwrap();
-        mdns.unregister(&fullname).unwrap();
         node.shutdown().await.unwrap();
     }
 

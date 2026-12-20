@@ -925,7 +925,7 @@ pub enum NatKind {
 #[derive(Clone, Debug)]
 pub struct RoutePlanInput {
     /// A dialable direct address is known (DHT record, invite,
-    /// LAN discovery, observed address).
+    /// observed address).
     pub has_direct_addr: bool,
     /// A reflexive address is known for hole-punching.
     pub has_reflexive_addr: bool,

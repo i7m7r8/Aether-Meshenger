@@ -4,7 +4,7 @@
 //! # Why this exists
 //!
 //! v1 discovery (`discovery.rs`) only finds peers you already know
-//! (invite / QR, known-peer cache) or peers on your LAN (mDNS). It
+//! (invite / QR, known-peer cache) It
 //! cannot find a peer anywhere in the world by endpoint id alone.
 //! This module adds that: publish our own dialable address under our
 //! endpoint id, and look a peer's endpoint id up, with no central
@@ -130,7 +130,7 @@
 //! [`DhtLookup::Unavailable`] (or `NotFound` when the DHT answered
 //! and the id simply has no record), [`DhtStatus`] reports
 //! `Unavailable` with the reason, and the node keeps working for
-//! direct dial, mDNS, and invites.
+//! direct dial and invites.
 //!
 //! [pkarr]: https://pkarr.org
 
@@ -689,7 +689,7 @@ impl DhtStatus {
     pub fn message(&self) -> String {
         match self {
             Self::Disabled => {
-                "DHT discovery is off — worldwide lookup by endpoint id is unavailable; use an invite/QR code or LAN discovery instead".to_string()
+                "DHT discovery is off — worldwide lookup by endpoint id is unavailable; use an invite/QR code instead".to_string()
             }
             Self::NotStarted => {
                 "DHT discovery is starting — no DHT lookup has been attempted yet".to_string()

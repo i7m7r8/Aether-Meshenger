@@ -85,7 +85,7 @@ pub fn safety_number_for_invite(
 ) -> Option<String> {
     // A malformed fingerprint (not 64 hex chars) is no
     // fingerprint: never mint a plausible-looking safety number
-    // from garbage an invite/mDNS record supplied.
+    // from garbage an invite supplied.
     let local = normalized_fingerprint(local_fingerprint)?;
     let remote = normalized_fingerprint(remote_fingerprint?)?;
     Some(safety_number(&local, &remote))

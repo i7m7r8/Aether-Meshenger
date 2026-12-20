@@ -13,9 +13,9 @@
 //!   forwards encrypted QUIC packets and cannot read messages. A
 //!   self-hosted relay can be used instead — see `Node::bind_with_relay`,
 //!   which builds a custom `RelayMap` from the user's relay URL.
-//! - **Discovery is local first.** `Discovery` is a trait: the v1
-//!   implementation is manual peer exchange + a local known-peer cache,
-//!   plus mDNS discovery on the LAN via `MdnsDiscovery`.
+//! - **Discovery is online only.** `Discovery` is a trait: manual
+//!   peer exchange + a local known-peer cache + public-DHT lookup.
+//!   There is no LAN/mDNS discovery.
 //! - **Worldwide discovery is DHT, not a server.** `NodeMode::WithDht`
 //!   (see `dht`) publishes our direct addresses as a signed pkarr
 //!   record to the `BitTorrent` mainline DHT and resolves peers by
@@ -55,10 +55,7 @@ pub use dht::{
     DHT_RECORD_TTL_SECS, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, bootstrap_health,
     endpoint_data_for, probe_bootstrap_health, rotated_bootstrap_nodes,
 };
-pub use discovery::{
-    Discovery, KnownPeerCache, MDNS_SERVICE_TYPE, MdnsDiscovery, MdnsEvent, MdnsStatus, PeerInfo,
-    advertise_port,
-};
+pub use discovery::{Discovery, KnownPeerCache, PeerInfo};
 pub use identity::{
     PeerId, fingerprint_of, safety_number_for, safety_number_for_invite,
     safety_number_from_fingerprints, safety_number_from_public_identity,

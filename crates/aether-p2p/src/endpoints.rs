@@ -22,8 +22,8 @@ use iroh::{EndpointAddr, TransportAddr};
 /// Canonical UDP port for the iroh endpoint (Kotlin parity: 42420).
 /// Binding a stable port kills the "7 ephemeral ports" class: DHT
 /// records, invites and known-peer entries stay valid across restarts,
-/// and a LAN peer can be re-dialed at `LAN_IP:42420` even when mDNS
-/// and DHT both miss. Fall back to ephemeral only if taken.
+/// and a peer can be re-dialed at its last address even when
+/// DHT lookup misses. Fall back to ephemeral only if taken.
 pub const CANONICAL_PORT: u16 = 42420;
 
 /// Max IP addresses considered for one pkarr record / invite.
@@ -44,8 +44,9 @@ pub const MAX_DIAL_ADDRS: usize = 128;
 /// Where an address set came from; decides which scopes are dialable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddrSource {
-    /// mDNS / same-LAN discovery: private addrs are the point.
-    Lan,
+    /// Persisted known-peer / own publishable set: private addrs
+    /// already handed to us are kept; nothing is discovered locally.
+    Stored,
     /// Mainline DHT record: loopback/link-local are never us-reachable;
     /// private addrs only help if we share that subnet (checked by caller
     /// via `local_subnets`); global addrs are the WAN path.
@@ -207,7 +208,7 @@ pub fn rank_addrs(
     cap: usize,
 ) -> Vec<SocketAddr> {
     // Bound the scan itself: the iterator is untrusted-sized
-    // (mDNS address sets, persisted cache entries), and
+    // (persisted cache entries), and
     // collecting it all before truncating to `cap` would let
     // its length, not `cap`, decide memory use. 4096 examined
     // is far beyond any real address set (dial cap is 128).
@@ -227,7 +228,7 @@ pub fn rank_addrs(
             // ULA from the DHT is a foreign LAN's private space
             // exactly like RFC1918 (we have no local-v6 subnet
             // list to prove same-LAN), so it is dropped too;
-            // Invite/Lan sources keep it.
+            // Invite/Stored sources keep it.
             | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal | Scope::UlaV6)
             | (AddrSource::Invite, Scope::Loopback) => false,
             (AddrSource::Dht, Scope::PrivateV4) => match a.ip() {
@@ -295,12 +296,12 @@ pub fn rank_endpoint_addr(
 /// peer resolving via DHT), capped for the 1000-byte BEP44 packet.
 #[must_use]
 pub fn publishable_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
-    // Source=Lan keeps private; scope filter still drops unusable.
+    // Source=Stored keeps private; scope filter still drops unusable.
     // Loopback/link-local are dropped explicitly: publishing them is
     // the foreign-IP bug from the sender side.
     rank_addrs(
         addr.ip_addrs().copied(),
-        AddrSource::Lan,
+        AddrSource::Stored,
         &[],
         MAX_PUBLISHED_ADDRS,
     )
@@ -313,8 +314,8 @@ pub fn publishable_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
 /// preferring `CANONICAL_PORT`. Replaces `discovery::advertise_port`'s
 /// "first IPv4 wins", which picks a VPN/CGNAT interface's port when
 /// address order changes (port-churn class). Returns 0 only when the
-/// endpoint has no IPv4 addr yet — caller must then NOT register mDNS
-/// with port 0 (see discovery patch); it must retry after addr change.
+/// endpoint has no IPv4 addr yet — caller must not advertise
+/// port 0; it must retry after addr change.
 #[must_use]
 pub fn canonical_advertise_port(addr: &EndpointAddr) -> u16 {
     let mut counts: Vec<(u16, usize)> = Vec::new();
@@ -664,7 +665,7 @@ mod tests {
         let known: Vec<SocketAddr> = (0..200u16)
             .map(|i| sa(&format!("192.168.{}.{}:55555", i / 250, 10 + i % 240)))
             .collect();
-        let merged = merge_ranked(fresh, known, AddrSource::Lan, &[]);
+        let merged = merge_ranked(fresh, known, AddrSource::Stored, &[]);
         assert_eq!(merged.len(), MAX_DIAL_ADDRS);
         assert_eq!(merged[0], sa("192.168.0.111:42420"));
         let variants = with_canonical_variants(&[sa("192.168.0.111:55555")]);
