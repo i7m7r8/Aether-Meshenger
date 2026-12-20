@@ -13,6 +13,17 @@
 #     android-check are manual (workflow_dispatch) + nightly
 #     only, so a push produces the signed APK ASAP instead of
 #     waiting ~15 min of quality jobs first.
+#   - APK speed (2026-12-20, no quality loss): ONE compile
+#     (cargo-apk2 builds the lib itself; the old separate
+#     cargo-ndk build duplicated ~11 min), rust-cache shared
+#     key + cache-on-failure, NDK/SDK + cargo-tool caches,
+#     shallow checkout, upload compression off (APK already
+#     compressed). opt-level 2 + fat LTO + codegen-units 1 +
+#     strip in Cargo.toml are KEPT: thin LTO / more codegen
+#     units would build faster but change size/perf quality.
+#     sccache deliberately not used: with fat LTO the final
+#     link/codegen dominates and is not sccache-cacheable;
+#     rust-cache target restore is the effective cache here.
 #   - zero warnings: RUSTFLAGS=-D warnings + clippy -D warnings +
 #     SLINT_COMPILER_DENY_WARNINGS=1 (Slint diagnostics fail too)
 #   - arm64-v8a only; tag v* publishes a GitHub Release with
@@ -206,22 +217,42 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
       - run: sh tools/decode-assets.sh
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Stable key across runs of this job so the Android
+          # target/ + registry cache is actually reused;
+          # save even when a later step fails so a fix push
+          # does not start from a cold cache.
+          shared-key: android-apk-arm64
+          cache-on-failure: true
       # Direct sdkmanager install (proven in the yzchat tree): do NOT
       # use android-actions/setup-android here.
+      - name: Cache Android NDK, build-tools and platform
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
+            /usr/local/lib/android/sdk/build-tools/${{ env.BUILD_TOOLS }}
+            /usr/local/lib/android/sdk/platforms/${{ env.ANDROID_PLATFORM_PACKAGE }}
+            /usr/local/lib/android/sdk/licenses
+          key: android-sdk-ndk${{ env.NDK_VERSION }}-bt${{ env.BUILD_TOOLS }}-${{ env.ANDROID_PLATFORM_PACKAGE }}
       - name: Install Android NDK, build-tools and platform
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           fi
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;$ANDROID_PLATFORM_PACKAGE"
+          # Skip the sdkmanager download entirely on cache hit.
+          if [ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] && [ -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ] && [ -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" ]; then
+            echo "Android SDK/NDK restored from cache; skipping sdkmanager"
+          else
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;$ANDROID_PLATFORM_PACKAGE"
+          fi
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
@@ -242,10 +273,19 @@ jobs:
           echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+      - name: Cache cargo-ndk and cargo-apk2 binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/bin/cargo-apk2
+          key: cargo-tools-ndk4.1.2-apk2-1.6.0-${{ runner.os }}
       - name: Install cargo-ndk and cargo-apk2
         run: |
-          cargo install cargo-ndk --version 4.1.2 --locked
-          cargo install cargo-apk2 --version 1.6.0 --locked
+          # cargo install compiles from source (minutes each);
+          # only pay it on a cache miss. Same pinned versions.
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+          command -v cargo-apk2 >/dev/null || cargo install cargo-apk2 --version 1.6.0 --locked
       - name: Resolve version from manifest and guard tag
         id: version
         run: |
@@ -275,9 +315,13 @@ jobs:
           test -s "$RUNNER_TEMP/aether.keystore"
           echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/aether.keystore" >> "$GITHUB_ENV"
           echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
-      # cpal links AAudio (API 26+): pin platform to minSdk 26.
-      - name: Build the Android shared library
-        run: cargo ndk --platform 26 -t aarch64-linux-android build --release -p aether-app --lib
+      # ONE compile only: cargo-apk2 builds the release lib
+      # itself during packaging. The old separate
+      # `cargo ndk build` step duplicated it (~11 min + ~10 min
+      # packaging in CI #358/#359) because apk2 uses its own
+      # cargo invocation/fingerprint. Symbol checks below run
+      # on the lib apk2 produced. cpal links AAudio (API 26+);
+      # minSdk 26 is pinned in the manifest/apk2 config.
       # Skia is C++: libc++_shared.so must ship in the APK, and
       # libaether.so must define __hash_memory itself (the shim in
       # src/libcxx_hash_memory.rs; NDK 27.2 libc++ lacked the symbol.
@@ -290,6 +334,13 @@ jobs:
           test -f "$LIBCXX"
           mkdir -p crates/aether-app/android/runtime-libs/arm64-v8a
           cp "$LIBCXX" crates/aether-app/android/runtime-libs/arm64-v8a/libc++_shared.so
+      - name: Package the release APK
+        working-directory: crates/aether-app
+        run: |
+          # rust-cache can restore target/ with a stale APK from an
+          # earlier run; never let the verify step pick that up.
+          rm -rf ../../target/release/apk
+          cargo apk2 build --release --lib --target aarch64-linux-android
       - name: Check libaether.so symbols and DT_NEEDED
         run: |
           SO=target/aarch64-linux-android/release/libaether.so
@@ -308,13 +359,6 @@ jobs:
           done)
           test -z "$MISSING" || { echo "FATAL: undefined __ndk1 symbols:"; echo "$MISSING"; exit 1; }
           echo "libaether.so symbol checks passed"
-      - name: Package the release APK
-        working-directory: crates/aether-app
-        run: |
-          # rust-cache can restore target/ with a stale APK from an
-          # earlier run; never let the verify step pick that up.
-          rm -rf ../../target/release/apk
-          cargo apk2 build --release --lib --target aarch64-linux-android
       - name: Verify APK identity, signature and contents
         env:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
@@ -369,6 +413,9 @@ jobs:
           name: AetherMesh-rust-arm64-apk
           path: dist/
           if-no-files-found: error
+          # APK is already zip-compressed; recompressing only
+          # burns upload time, zero quality/size benefit.
+          compression-level: 0
 
   release:
     name: Publish GitHub Release (delta + update manifest)
