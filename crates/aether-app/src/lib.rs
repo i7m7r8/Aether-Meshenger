@@ -461,12 +461,14 @@ pub const BACKUP_VERSION: u32 = 4;
 /// Identity file format version.
 const IDENTITY_FILE_VERSION: u32 = 2;
 /// Backoff (millis) before attempt `n` (0-based) of a pending
-/// reaction / group delivery. Online-only P2P: retries happen
-/// only inside the short online window
-/// (`ONLINE_RETRY_WINDOW_MILLIS`); after that the row expires
-/// and is dropped — no offline delivery when a peer returns
-/// later.
+/// reaction / group delivery.
 const DELIVERY_BACKOFF_MILLIS: [u64; 6] = [2_000, 5_000, 10_000, 20_000, 30_000, 30_000];
+/// No-miss retention: pending reaction / group-delivery rows
+/// (and queued direct rows with no DHT deposit yet) are kept
+/// retrying for a week, not dropped when the short online
+/// window passes — a peer who returns later still receives
+/// them. Backoff caps at 30 s, so retention is cheap.
+const NO_MISS_RETENTION_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// How often the node task retries due pending reactions and
 /// group deliveries (millis). The loop itself polls every ~50 ms;
 /// this throttle keeps the retry scan cheap.
@@ -15680,25 +15682,6 @@ async fn flush_queued_messages_forced(
         }
         let forced_early =
             force_conversation.is_some_and(|id| id.to_string() == record.conversation_id);
-        if record.status == "queued"
-            && !forced_early
-            && now_millis().saturating_sub(record.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS
-            && !Uuid::parse_str(&record.id).is_ok_and(|id| {
-                group_media_app::has_deposits(state, id) || dht_mailbox_app::is_published(state, id)
-            })
-        {
-            // Online retry window spent and no live DHT-mailbox
-            // deposit holds this row: fail honestly. Rows with
-            // group-media deposits stay queued until the keeper
-            // resolves them (ack/live copy -> sent, expiry ->
-            // failed); the flush itself cannot rebuild a group
-            // fan-out (no single peer), so it leaves them be.
-            set_message_status(state, &record, "failed");
-            let _ = state
-                .session
-                .drop_queued(Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()));
-            continue;
-        }
         let Some(message) = Message::from_record(&record).or_else(|| {
             // Text-only `from_record` cannot rebuild media kinds:
             // forwarded media (image / video / file / …) is
@@ -15714,13 +15697,47 @@ async fn flush_queued_messages_forced(
             continue;
         };
         let Ok(peer_id) = state.session.peer_of_conversation(message.conversation_id) else {
+            // Group/channel row: per-member pending deliveries
+            // and group-media deposits own retry; never fail
+            // the row here just because the online window
+            // passed (that silently dropped group copies).
             continue;
         };
+        // No-miss rule: passing the online retry window must
+        // never by itself fail a queued message. First make
+        // sure a public-DHT mailbox deposit holds a copy
+        // (keeper re-seeds until ack/expiry, recipient
+        // dedupes by id); live retry then continues for a
+        // week even if the deposit could not be made (DHT
+        // off, slots full, no session yet, bulk deferral).
+        // Only a week-old row with still no deposit fails.
+        if record.status == "queued"
+            && !forced_early
+            && age_millis > ONLINE_RETRY_WINDOW_MILLIS
+            && !Uuid::parse_str(&record.id).is_ok_and(|id| {
+                group_media_app::has_deposits(state, id) || dht_mailbox_app::is_published(state, id)
+            })
+        {
+            let published = dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
+            if !published && age_millis > NO_MISS_RETENTION_MILLIS {
+                set_message_status(state, &record, "failed");
+                let _ = state
+                    .session
+                    .drop_queued(Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()));
+                continue;
+            }
+        }
         if unreceipted_sent && !forced_early && !presence_for(state, &peer_id).1 {
             // Peer not present now: do not dial into the void
-            // (or deposit to the DHT) for a message that may
-            // already be delivered with only its receipt lost.
-            // The next LAN sighting / online presence retries.
+            // for a message that may already be delivered
+            // with only its receipt lost. Past the online
+            // window, deposit to the DHT mailbox instead —
+            // the recipient dedupes a duplicate and acks, so
+            // a lost receipt can no longer strand the row on
+            // a single tick if presence never fires again.
+            if age_millis > ONLINE_RETRY_WINDOW_MILLIS {
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
+            }
             continue;
         }
         let Some(addr) = state.peer_addr(&peer_id) else {
@@ -15864,6 +15881,41 @@ async fn flush_queued_messages_forced(
             );
             if !resent {
                 continue;
+            }
+        }
+        // Self-healing route switch: follow the planner's
+        // learned order (the same order the delivery-route
+        // diagnostics sheet shows) instead of always burning
+        // a direct dial first. Media whose chunks still owe
+        // the direct path is exempt — an envelope racing ahead
+        // of its chunks would strand the recipient with a
+        // header and no bytes. A forced Send-now always probes
+        // direct too (the user asked for an attempt now).
+        let mut relay_started = false;
+        if media_action != queued_media_app::QueuedMediaAction::ResendChunks {
+            match delivery_planner_app::route_switch(state, &peer_id) {
+                delivery_planner_app::RouteSwitch::RelayOnlyDirectParked if !forced => {
+                    // Direct is breaker-parked after repeated
+                    // failures: relay + DHT mailbox carry this
+                    // flush, the row stays queued, and the
+                    // half-open direct probe happens after the
+                    // breaker cooldown instead of a doomed 10 s
+                    // dial every cycle.
+                    info!(
+                        "queued message {}: direct route parked, switching to peer relay + DHT mailbox",
+                        message.id
+                    );
+                    relay_forward_app::dial_relay_for_message(state, &message);
+                    dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
+                    continue;
+                }
+                delivery_planner_app::RouteSwitch::RelayFirstRace
+                | delivery_planner_app::RouteSwitch::RelayOnlyDirectParked => {
+                    // Relay learned better: start its bind now
+                    // and probe direct in the same flush.
+                    relay_started = relay_forward_app::dial_relay_for_message(state, &message);
+                }
+                delivery_planner_app::RouteSwitch::DirectFirst => {}
             }
         }
         let flush_started = std::time::Instant::now();
@@ -16871,7 +16923,12 @@ async fn handle_call_signaling(
                 // `begin_incoming` below.
                 let mut refresh = false;
                 let superseded = {
-                    let mut received_millis = now_millis();
+                    // A re-offer after this process died
+                    // mid-ring keeps the persisted episode's
+                    // original ring clock.
+                    let mut received_millis =
+                        push::recovered_ring_received(state, &peer_id, "", "")
+                            .unwrap_or_else(now_millis);
                     let mut superseded = None;
                     if let Ok(mut guard) = state.pending_call_offer.lock() {
                         if let Some(existing) = guard.as_ref() {
@@ -19991,6 +20048,59 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
     schedule
 }
 
+/// Network fingerprint the connection watchdog compares:
+/// platform network kind + metered-ness + the sorted local
+/// IPv4 set. Any difference is a path change.
+type NetworkFingerprint = (u8, bool, Vec<std::net::Ipv4Addr>);
+
+/// Pure watchdog decision: act on a fingerprint change, but
+/// at most once per cooldown so a flapping interface cannot
+/// storm reconnects. A suppressed change keeps the old
+/// fingerprint, so a further change still fires once the
+/// cooldown passes; flapping back to the original network
+/// needs no second reconnect (the first already redialed).
+fn watchdog_should_reconnect(
+    previous: Option<&NetworkFingerprint>,
+    current: &NetworkFingerprint,
+    last_reconnect_millis: u64,
+    now_millis: u64,
+) -> bool {
+    previous.is_some_and(|prev| prev != current)
+        && now_millis.saturating_sub(last_reconnect_millis) >= 3_000
+}
+
+/// Sample the network fingerprint (at most once a second;
+/// the node loop ticks as fast as 50 ms with live media)
+/// and report whether the path changed since the last
+/// accepted fingerprint. First sample never fires: startup
+/// state is already fresh.
+fn connection_watchdog_changed() -> bool {
+    static WATCHDOG: Mutex<(u64, u64, Option<NetworkFingerprint>)> = Mutex::new((0, 0, None));
+    let now = now_millis();
+    let Ok(mut guard) = WATCHDOG.lock() else {
+        return false;
+    };
+    if now.saturating_sub(guard.0) < 1_000 {
+        return false;
+    }
+    guard.0 = now;
+    let facts = crate::android::call_platform_facts();
+    let mut addrs = aether_p2p::discovery::local_ipv4_addrs();
+    addrs.sort_unstable();
+    addrs.dedup();
+    let current: NetworkFingerprint = (facts.network_kind_code, facts.metered, addrs);
+    if guard.2.is_none() {
+        guard.2 = Some(current);
+        return false;
+    }
+    if watchdog_should_reconnect(guard.2.as_ref(), &current, guard.1, now) {
+        guard.1 = now;
+        guard.2 = Some(current);
+        return true;
+    }
+    false
+}
+
 /// Poll call and queue state from the node task. Returns
 /// `(call UI changed, messages changed)`.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
@@ -20119,13 +20229,34 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
         );
         warn!("call with {peer_id} failed: no answer within the ring timeout");
     }
+    // Connection watchdog: a network change (WiFi<->mobile,
+    // VPN up/down, offline->online) invalidates pooled QUIC
+    // paths, the published reflexive address, the DHT
+    // announce and every cadence clock at once. Detect it
+    // within ~1 s and reconnect instantly instead of letting
+    // messages/calls miss until the next 15 s flush / 45 s
+    // heartbeat / 15 min announce.
+    let network_changed = connection_watchdog_changed();
+    if network_changed {
+        info!("connection watchdog: network changed, reconnecting instantly");
+        node.on_network_change();
+        rendezvous_app::force_reannounce(state);
+        if let Ok(mut guard) = state.last_battery_check_millis.lock() {
+            *guard = 0;
+        }
+        dht_mailbox_app::wake_poll(state);
+    }
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, schedule.announce_interval).await;
     contact_presence::send_presence_heartbeats_with_interval(
         state,
         aether_messaging::presence::PresenceState::Online,
-        u64::try_from(schedule.heartbeat_interval.as_millis()).unwrap_or(45_000),
+        if network_changed {
+            0
+        } else {
+            u64::try_from(schedule.heartbeat_interval.as_millis()).unwrap_or(45_000)
+        },
     );
     // mDNS re-registration (throttled inside).
     reregister_mdns_if_needed(state, node);
@@ -20162,8 +20293,10 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     if group_media_app::tick(state) {
         messages_changed = true;
     }
-    // Offline-queue flush, at most once every 15 s.
-    if flush_if_due(state, node, 15_000).await {
+    // Offline-queue flush, at most once every 15 s — but a
+    // network change flushes at once: queued messages were
+    // waiting on exactly this path coming back.
+    if flush_if_due(state, node, if network_changed { 0 } else { 15_000 }).await {
         messages_changed = true;
     }
     (call_changed, messages_changed)
@@ -20816,7 +20949,7 @@ async fn node_task(
                 // Peer reachable on LAN now: flush queued /
                 // unreceipted mail immediately instead of
                 // waiting for the 15 s housekeeping cycle.
-                if flush_if_due(state, node, 5_000).await {
+                if flush_if_due(&state, &node, 5_000).await {
                     messages_changed = true;
                 }
                 let weak = weak.clone();
@@ -22085,7 +22218,7 @@ fn schedule_reaction_retry(state: &AppState, pending: &PendingReactionRecord, er
     {
         return false;
     }
-    if now_millis().saturating_sub(pending.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+    if now_millis().saturating_sub(pending.created_millis) > NO_MISS_RETENTION_MILLIS {
         let _ = state.store.remove_pending_reaction(
             &pending.message_id,
             &pending.peer_id,
@@ -22164,7 +22297,7 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
     let now = now_millis();
     let mut changed = false;
     for record in pending {
-        if now.saturating_sub(record.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+        if now.saturating_sub(record.created_millis) > NO_MISS_RETENTION_MILLIS {
             let _ = state.store.remove_pending_reaction(
                 &record.message_id,
                 &record.peer_id,
@@ -22319,7 +22452,7 @@ fn schedule_group_delivery_retry(
     pending: &PendingGroupDeliveryRecord,
     error: &str,
 ) -> bool {
-    if now_millis().saturating_sub(pending.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+    if now_millis().saturating_sub(pending.created_millis) > NO_MISS_RETENTION_MILLIS {
         let _ = state.store.remove_pending_group_delivery(
             &pending.group_id,
             &pending.message_id,
@@ -22357,7 +22490,7 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
     let now = now_millis();
     let mut changed = false;
     for record in pending {
-        if now.saturating_sub(record.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+        if now.saturating_sub(record.created_millis) > NO_MISS_RETENTION_MILLIS {
             let _ = state.store.remove_pending_group_delivery(
                 &record.group_id,
                 &record.message_id,
@@ -28599,8 +28732,6 @@ fn send_call_offer(
             warn!(
                 "call offer to {peer_name} device {device_id} not delivered yet; retransmitting while ringing"
             );
-        } else {
-            any_reachable = true;
         }
         // A single dial failure is not proof the peer is
         // gone (stale LAN address, NAT rebind, app waking):
@@ -31884,6 +32015,9 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.use_peer_help),
+        // Saving Settings is an explicit peer-relay choice;
+        // the default-on migration must never flip it back.
+        peer_relay_defaults_migrated: true,
         last_backup_at_millis: state
             .extra_settings
             .lock()
@@ -32452,6 +32586,32 @@ fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
 mod tests {
     use super::*;
     use aether_store::records::{ConversationRecord, MessageRecord};
+
+    #[test]
+    fn connection_watchdog_reconnects_on_change_not_flap() {
+        let wifi: NetworkFingerprint = (1, false, vec![std::net::Ipv4Addr::new(192, 168, 0, 5)]);
+        let mobile: NetworkFingerprint = (2, true, vec![std::net::Ipv4Addr::new(100, 80, 1, 2)]);
+        let other: NetworkFingerprint = (1, false, vec![std::net::Ipv4Addr::new(10, 0, 0, 9)]);
+        // First sample / no change: never.
+        assert!(!watchdog_should_reconnect(None, &wifi, 0, 10_000));
+        assert!(!watchdog_should_reconnect(Some(&wifi), &wifi, 0, 10_000));
+        // Handover: instant.
+        assert!(watchdog_should_reconnect(Some(&wifi), &mobile, 0, 10_000));
+        // Flap inside the cooldown: suppressed, and the kept
+        // fingerprint means a further change fires after it.
+        assert!(!watchdog_should_reconnect(
+            Some(&mobile),
+            &other,
+            10_000,
+            11_000
+        ));
+        assert!(watchdog_should_reconnect(
+            Some(&mobile),
+            &other,
+            10_000,
+            13_000
+        ));
+    }
 
     #[test]
     fn runtime_workers_are_capped() {
