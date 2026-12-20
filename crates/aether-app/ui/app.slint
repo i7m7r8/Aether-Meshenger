@@ -1643,6 +1643,12 @@ export component AppWindow inherits Window {
     in-out property <bool> unlocking: false;
 
     in-out property <[ChatItem]> chats: [];
+    // False until Rust's first chat-list refresh lands. The
+    // window paints before startup (store open + node bind)
+    // finishes, and the model starts empty — without this
+    // gate every restart flashed "No chats yet" at users who
+    // have chats, then the real list replaced it.
+    in-out property <bool> chats-loaded: false;
     in-out property <[MessageItem]> messages: [];
     // Paged history: Rust loads the newest page first and
     // grows it on `load-older-messages`; triggers scroll the
@@ -3020,7 +3026,25 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if chats.length == 0 && search-results.length == 0: VerticalLayout {
+                    if !chats-loaded: VerticalLayout {
+                        spacing: 10px;
+                        padding-left: 32px; padding-right: 32px;
+                        padding-top: 28px; padding-bottom: 20px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 64px; height: 64px; background: Theme.cobalt-soft; border-radius: 32px;
+                                Text { text: "æ"; font-size: 24px * Theme.font-scale; font-weight: 700; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        Text {
+                            text: S.loading-chats;
+                            font-size: 15px * Theme.font-scale;
+                            color: col-text2;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    if chats-loaded && chats.length == 0 && search-results.length == 0: VerticalLayout {
                         spacing: 10px;
                         padding-left: 32px; padding-right: 32px;
                         padding-top: 28px; padding-bottom: 20px;

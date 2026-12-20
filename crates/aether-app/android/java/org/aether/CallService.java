@@ -85,7 +85,15 @@ public class CallService extends Service {
     private static final long RINGING_WINDOW_MILLIS = 55_000L;
 
     /** Promote retries inside the ~5 s startForeground deadline. */
-    private static final int MAX_PROMOTE_ATTEMPTS = 6;
+    private static final int MAX_PROMOTE_ATTEMPTS = 8;
+
+    /**
+     * Upgrade retries after a shortService fallback promotion:
+     * the deadline is already satisfied, so these only try to
+     * regain the proper call type (e.g. once the full-screen
+     * surface grants the while-in-use exemption).
+     */
+    private static final int MAX_UPGRADE_ATTEMPTS = 40;
     private static final long PROMOTE_RETRY_MILLIS = 600L;
 
     /**
@@ -125,6 +133,8 @@ public class CallService extends Service {
     private boolean pendingRinging;
     private int pendingStartId;
     private int promoteAttempts;
+    /** Type set actually claimed by the last promotion, 0 = none. */
+    private int promotedType;
     private final Runnable promoteRetry = this::retryPromote;
     private final Runnable ringingDeadlineStop = () -> {
         clearRingingDeadline();
@@ -194,7 +204,7 @@ public class CallService extends Service {
         pendingStartId = startId;
         promoteAttempts = 0;
         handler.removeCallbacks(promoteRetry);
-        if (!tryPromote()) {
+        if (!tryPromote() || onlyShortService()) {
             // A refused type claim (permission revoked mid-ring,
             // background-start race) gets bounded retries inside
             // the startForeground deadline instead of one shot:
@@ -226,23 +236,53 @@ public class CallService extends Service {
         return builder.build();
     }
 
+    /** True when only the shortService fallback type is claimed. */
+    private boolean onlyShortService() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                && promotedType == ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE;
+    }
+
     private void retryPromote() {
         if (pendingNotification == null) {
             return;
         }
-        if (tryPromote()) {
+        if (tryPromote() && !onlyShortService()) {
+            return;
+        }
+        if (promotedType != 0) {
+            // Already promoted (shortService fallback): the
+            // startForeground deadline is satisfied and the
+            // process cannot be killed for it. Keep trying to
+            // upgrade to the proper call type for a bounded
+            // window, then stay on shortService until its
+            // system timeout stops us cleanly.
+            if (promoteAttempts < MAX_UPGRADE_ATTEMPTS) {
+                handler.postDelayed(promoteRetry, PROMOTE_RETRY_MILLIS);
+            }
             return;
         }
         if (promoteAttempts >= MAX_PROMOTE_ATTEMPTS) {
-            // No type combination was accepted after retries:
-            // stop rather than linger as a started service that
-            // never promoted — Android kills the process for
-            // the latter. Rust's poll retries the start with
-            // backoff while the call still rings.
+            // No type combination was accepted after retries
+            // (shortService included, so this should be
+            // unreachable): stop rather than linger as a
+            // started service that never promoted. Rust's
+            // poll retries the start with backoff while the
+            // call still rings.
             stopSelf(pendingStartId);
             return;
         }
         handler.postDelayed(promoteRetry, PROMOTE_RETRY_MILLIS);
+    }
+
+    /**
+     * shortService time budget exhausted (API 35+): the proper
+     * call type was never regained, so stop cleanly instead
+     * of letting the system kill the process.
+     */
+    @Override
+    public void onTimeout(int startId) {
+        Log.w(TAG, "shortService timeout, stopping call service");
+        stopSelf(startId);
     }
 
     private boolean tryPromote() {
@@ -306,6 +346,7 @@ public class CallService extends Service {
             try {
                 startForeground(NOTIFICATION_ID, notification);
                 screenTypeActive = screen;
+                promotedType = -1;
                 return true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "startForeground refused", e);
@@ -324,13 +365,20 @@ public class CallService extends Service {
             try {
                 startForeground(NOTIFICATION_ID, notification, ringingType);
                 screenTypeActive = false;
+                promotedType = ringingType;
                 return true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "startForeground refused for ringing type "
                         + ringingType, e);
-                screenTypeActive = false;
-                return false;
             }
+            // phoneCall refused (no self-managed Telecom
+            // registration on some builds): fall through to
+            // the shortService last resort below instead of
+            // never promoting — a startForegroundService that
+            // never promotes gets the whole process killed
+            // (ForegroundServiceDidNotStartInTimeException),
+            // which is the call-tap-to-home-screen crash.
+            return promoteShortService(notification);
         }
         int wanted = phoneCall | microphone;
         if (video) {
@@ -342,6 +390,7 @@ public class CallService extends Service {
         try {
             startForeground(NOTIFICATION_ID, notification, wanted);
             screenTypeActive = screen;
+            promotedType = wanted;
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "startForeground refused for type " + wanted, e);
@@ -357,6 +406,7 @@ public class CallService extends Service {
             try {
                 startForeground(NOTIFICATION_ID, notification, reduced);
                 screenTypeActive = screen;
+                promotedType = reduced;
                 return true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "startForeground refused for reduced type " + reduced, e);
@@ -370,6 +420,7 @@ public class CallService extends Service {
             try {
                 startForeground(NOTIFICATION_ID, notification, phoneCall);
                 screenTypeActive = false;
+                promotedType = phoneCall;
                 return true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "startForeground refused for phoneCall type", e);
@@ -378,9 +429,43 @@ public class CallService extends Service {
         try {
             startForeground(NOTIFICATION_ID, notification, microphone);
             screenTypeActive = false;
+            promotedType = microphone;
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "startForeground refused for microphone type", e);
+        }
+        return promoteShortService(notification);
+    }
+
+    /**
+     * Last-resort promotion: shortService needs no runtime
+     * permission and no while-in-use exemption, so it is
+     * accepted whenever the proper call types are refused
+     * (permission revoked, backgrounded answer, phoneCall
+     * without Telecom registration). Claiming it satisfies
+     * the startForeground deadline — without it Android
+     * kills the whole process ~5 s after
+     * startForegroundService, dumping the user on the home
+     * screen mid-call-tap. The retry loop keeps trying to
+     * upgrade to the proper type; if that never succeeds
+     * the system shortService budget (~3 min) ends in
+     * {@link #onTimeout}, a clean stop, not a kill.
+     */
+    private boolean promoteShortService(Notification notification) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            screenTypeActive = false;
+            return false;
+        }
+        try {
+            startForeground(NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE);
+            screenTypeActive = false;
+            promotedType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE;
+            Log.w(TAG, "promoted as shortService fallback; "
+                    + "retrying proper call type");
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "startForeground refused for shortService", e);
             screenTypeActive = false;
             return false;
         }
@@ -391,6 +476,7 @@ public class CallService extends Service {
         handler.removeCallbacks(promoteRetry);
         handler.removeCallbacks(ringingDeadlineStop);
         pendingNotification = null;
+        promotedType = 0;
         // A normal stop (settle / answer upgrade handled by a
         // fresh start) clears the persisted ring deadline; a
         // process kill never reaches onDestroy, so the sticky

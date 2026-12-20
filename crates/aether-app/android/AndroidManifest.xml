@@ -155,7 +155,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode">
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode|fontScale|locale|touchscreen|navigation|colorMode|mcc|mnc">
             <!-- `adjustResize`: the window resizes when the soft
                  keyboard shows, so the Slint content rect shrinks
                  and the chat composer is never covered by the
@@ -198,7 +198,7 @@
              background messaging/node service. -->
         <service
             android:name="org.aether.CallService"
-            android:foregroundServiceType="phoneCall|microphone|camera|mediaProjection"
+            android:foregroundServiceType="phoneCall|microphone|camera|mediaProjection|shortService"
             android:exported="false" />
 
         <!-- Transparent activity for the MediaProjection permission

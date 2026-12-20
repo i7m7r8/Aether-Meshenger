@@ -286,7 +286,7 @@ name = "android.app.NativeActivity"
 label = "AetherMesh"
 exported = true
 launch_mode = "singleTask"
-config_changes = "orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode"
+config_changes = "orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode|fontScale|locale|touchscreen|navigation|colorMode|mcc|mnc"
 
 [[package.metadata.android.application.activity.meta_data]]
 name = "android.app.lib_name"
