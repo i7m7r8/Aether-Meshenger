@@ -353,7 +353,13 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     assert_controls_visible(&audio, false);
 
     // Wide window: the video stage still fills the main area
-    // (sidebar takes 272px; the stage is the remaining 828px).
+    // (sidebar takes 272px; the stage is the remaining 828px)
+    // and the bottom controls paint inside the 720px height.
+    // Regression (CI #317): the sidebar's fixed rows sum to a
+    // minimum height above 720px, which forced the root row
+    // taller than the window and pushed the wide End call
+    // button below the viewport (0 red pixels) while the
+    // narrow phone layout stayed fine.
     app.window().set_size(slint::PhysicalSize::new(1100, 720));
     set_connected_call(&app, true, true);
     show_call(&app);

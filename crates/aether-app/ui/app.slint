@@ -2268,12 +2268,25 @@ export component AppWindow inherits Window {
         spacing: 0px;
         HorizontalLayout {
             vertical-stretch: 1;
+            // The row must never be taller than the window: the
+            // sidebar's fixed rows (header, search, folders,
+            // stories, empty state, nearby strip, nav rows) sum
+            // to a minimum height above a 720px-tall wide
+            // window, and without this the row overflowed the
+            // window bottom, pushing the main area's bottom
+            // (call controls, composer) off-screen (CI #317:
+            // wide End call button painted 0 red pixels).
+            min-height: 0px;
             // ---- sidebar: chats + nearby-LAN presence rail ----
             // Wide: always visible at 272px. Narrow: only the chats
             // list (no chat open) — every other narrow screen is
             // the main area full-width instead.
             if !is-narrow || (current-page == "chats" && current-chat == ""): Rectangle {
                 width: is-narrow ? root.width : 272px;
+                // Same overflow guard as the row: the sidebar
+                // clips to the window height instead of forcing
+                // the row (and the main area beside it) taller.
+                min-height: 0px;
                 background: col-bg;
                 VerticalLayout {
                     padding-left: 0px; padding-right: 0px;
@@ -3348,6 +3361,15 @@ export component AppWindow inherits Window {
             // Wide: always visible beside the sidebar. Narrow: only
             // when a conversation is open or on a non-chats page.
             if !is-narrow || current-page != "chats" || current-chat != "": Rectangle {
+                // Take exactly the width the sidebar leaves and
+                // never force the row past the window in either
+                // axis (see the row's min-height note): page
+                // content minimums must shrink/clip inside the
+                // main area, not push its bottom or right edge
+                // (call controls) off-screen.
+                horizontal-stretch: 1;
+                min-width: 0px;
+                min-height: 0px;
                 background: col-window;
                 // Chat view
                 // Chat view — Jami structure, Signal vibe (W3 redesign):
