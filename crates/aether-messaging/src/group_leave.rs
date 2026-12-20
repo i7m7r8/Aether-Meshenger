@@ -65,7 +65,7 @@ impl GroupLeaveFrame {
     /// check, not this frame's.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        self.group_uuid().is_some() && !self.peer_id.is_empty()
+        self.group_uuid().is_some() && crate::roles::valid_peer_id(&self.peer_id)
     }
 
     /// Wrap as a [`CustomFrame`] for the session passthrough.
@@ -135,7 +135,7 @@ pub fn is_leave_frame(frame: &CustomFrame) -> bool {
         };
         return parsed.action == crate::channels_v2::ChannelAction::Leave
             && Uuid::parse_str(&parsed.channel_id).is_ok()
-            && !parsed.peer_id.is_empty()
+            && crate::roles::valid_peer_id(&parsed.peer_id)
             && parsed
                 .join_secret
                 .as_ref()

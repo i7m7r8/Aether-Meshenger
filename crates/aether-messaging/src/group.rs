@@ -162,7 +162,7 @@ impl GroupSession {
         let mut seen = std::collections::HashSet::new();
         let members: Vec<String> = members
             .into_iter()
-            .filter(|member| !member.is_empty() && seen.insert(member.clone()))
+            .filter(|member| crate::roles::valid_peer_id(member) && seen.insert(member.clone()))
             .collect();
         let mut group_key = Zeroizing::new([0u8; 32]);
         SysRng
@@ -337,9 +337,16 @@ impl GroupSession {
     ) -> Result<Zeroizing<[u8; 32]>> {
         let key_bytes =
             zeroize::Zeroizing::new(ratchet.decrypt(msg, aad).map_err(MessagingError::Crypto)?);
-        let key: [u8; 32] = (*key_bytes).clone().try_into().map_err(|_| {
-            MessagingError::Invalid("distributed group key must be 32 bytes".into())
-        })?;
+        // Length-check before copying: never clone an
+        // attacker-sized payload, and never leave an
+        // un-zeroized copy of the key behind.
+        if key_bytes.len() != 32 {
+            return Err(MessagingError::Invalid(
+                "distributed group key must be 32 bytes".into(),
+            ));
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&key_bytes);
         // An all-zero key is known to everyone: accepting one
         // (buggy or malicious distributor) would make every
         // later group message readable by any outsider.
@@ -382,7 +389,7 @@ impl GroupSession {
     /// for an empty id or an existing member: a replayed add
     /// must not fork the epoch/key.
     pub fn add_member(&mut self, peer_id: &str) -> bool {
-        if peer_id.is_empty() || self.members.iter().any(|m| m == peer_id) {
+        if !crate::roles::valid_peer_id(peer_id) || self.members.iter().any(|m| m == peer_id) {
             return false;
         }
         self.members.push(peer_id.to_string());
@@ -399,7 +406,7 @@ impl GroupSession {
     /// simply removed, still with one rotation.
     pub fn replace_member(&mut self, old_peer_id: &str, new_peer_id: &str) -> bool {
         if old_peer_id == new_peer_id
-            || new_peer_id.is_empty()
+            || !crate::roles::valid_peer_id(new_peer_id)
             || !self.members.iter().any(|m| m == old_peer_id)
         {
             return false;
@@ -488,8 +495,8 @@ mod tests {
         let b_pub = *PublicKey::from(&b_secret).as_bytes();
         let shared = [7u8; 32];
         (
-            Ratchet::new_initiator(&shared, a_secret, b_pub),
-            Ratchet::new_responder(&shared, b_secret, a_pub),
+            Ratchet::new_initiator(&shared, a_secret, b_pub).unwrap(),
+            Ratchet::new_responder(&shared, b_secret, a_pub).unwrap(),
         )
     }
 

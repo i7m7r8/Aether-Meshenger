@@ -43,6 +43,17 @@ pub enum Role {
     Member,
 }
 
+/// Whether `peer` has the shape of a real peer id: non-empty,
+/// bounded, and free of whitespace/control characters. A
+/// forged roster entry that fails this is a ghost: it must
+/// never hold a role, block an owner from leaving, or be
+/// added as a member.
+pub(crate) fn valid_peer_id(peer: &str) -> bool {
+    !peer.is_empty()
+        && peer.len() <= 256
+        && !peer.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Read access to the role-relevant shape shared by [`Group`] and
 /// [`GroupRecord`]. Implementations are the two group types; other
 /// crates should use the free functions below instead of this trait.
@@ -140,8 +151,12 @@ impl GroupShapeMut for GroupRecord {
 pub fn effective_owner(group: &impl GroupShape) -> Option<&str> {
     // Membership is required: a roster that names an owner or
     // admin who is not a member (removed, or forged by a peer)
-    // must not keep handing that peer owner powers.
+    // must not keep handing that peer owner powers. An empty
+    // id is never a peer (`role_of` refuses it), so a forged
+    // empty owner/admin entry must not block the fallback to
+    // a real admin and leave the group unmanageable.
     if let Some(owner) = group.owner_id()
+        && valid_peer_id(owner)
         && group.members().iter().any(|member| member == owner)
     {
         return Some(owner);
@@ -149,7 +164,7 @@ pub fn effective_owner(group: &impl GroupShape) -> Option<&str> {
     group
         .admins()
         .iter()
-        .find(|admin| group.members().iter().any(|member| member == *admin))
+        .find(|admin| valid_peer_id(admin) && group.members().iter().any(|member| member == *admin))
         .map(String::as_str)
 }
 
@@ -158,7 +173,7 @@ pub fn effective_owner(group: &impl GroupShape) -> Option<&str> {
 /// a plain member, `None` for a peer who is not a member at all.
 #[must_use]
 pub fn role_of(group: &impl GroupShape, peer: &str) -> Option<Role> {
-    if peer.is_empty() || !group.members().iter().any(|member| member == peer) {
+    if !valid_peer_id(peer) || !group.members().iter().any(|member| member == peer) {
         return None;
     }
     if effective_owner(group) == Some(peer) {
@@ -355,7 +370,7 @@ pub fn apply_add_member(
             "only the group owner or an admin can add members".into(),
         ));
     }
-    if new_member.is_empty() {
+    if !valid_peer_id(new_member) {
         return Err(MessagingError::Invalid(
             "a member peer id must not be empty".into(),
         ));
@@ -364,6 +379,15 @@ pub fn apply_add_member(
         return Err(MessagingError::Invalid(
             "that peer is already a member of the group".into(),
         ));
+    }
+    // A newly added member starts as a plain member. A stale
+    // or forged roster may still name them in `admins` (or as
+    // `owner_id`) from before a removal: keeping those entries
+    // would resurrect admin/owner powers the moment they are
+    // re-added, bypassing promote/transfer entirely.
+    group.admins_mut().retain(|admin| admin != new_member);
+    if group.owner_id() == Some(new_member) {
+        group.set_owner_id(None);
     }
     group.members_mut().push(new_member.to_string());
     Ok(())
@@ -413,9 +437,14 @@ pub fn apply_remove_member(
 #[must_use]
 pub fn can_leave(group: &impl GroupShape, peer: &str) -> bool {
     // Distinct other members, not roster length: a duplicated
-    // sole-owner entry must not strand the owner forever.
+    // sole-owner entry must not strand the owner forever, and
+    // neither must a forged empty-id ghost entry.
     is_member(group, peer)
-        && !(is_owner(group, peer) && group.members().iter().any(|member| member != peer))
+        && !(is_owner(group, peer)
+            && group
+                .members()
+                .iter()
+                .any(|member| valid_peer_id(member) && member != peer))
 }
 
 /// Leave `group`: remove `peer` from members and admins,
@@ -434,14 +463,23 @@ pub fn apply_leave(group: &mut impl GroupShapeMut, peer: &str) -> Result<()> {
             "only a member of the group can leave it".into(),
         ));
     }
-    if is_owner(group, peer) && group.members().iter().any(|member| member != peer) {
+    if is_owner(group, peer)
+        && group
+            .members()
+            .iter()
+            .any(|member| valid_peer_id(member) && member != peer)
+    {
         return Err(MessagingError::Invalid(
             "the group owner cannot leave while members remain; transfer ownership first".into(),
         ));
     }
+    let was_tracked_owner = group.owner_id() == Some(peer);
     group.members_mut().retain(|member| member != peer);
     group.admins_mut().retain(|admin| admin != peer);
-    if group.members().is_empty() {
+    // The tracked owner only leaves a dissolved group (see
+    // above); clear the pointer even if ghost entries remain,
+    // so re-adding them later cannot resurrect ownership.
+    if was_tracked_owner || group.members().is_empty() || group.owner_id() == Some("") {
         group.set_owner_id(None);
     }
     Ok(())
@@ -736,6 +774,34 @@ mod tests {
         assert!(can_leave(&sole, "owner"));
         apply_leave(&mut sole, "owner").unwrap();
         assert!(sole.members.is_empty() && sole.owner_id.is_none());
+    }
+
+    #[test]
+    fn readding_ghost_admin_or_owner_does_not_resurrect_powers() {
+        // Stale/forged roster: mallory is named admin and
+        // owner but is not a member. Re-adding her (by the
+        // real admin) must land her as a plain member.
+        let mut g = group();
+        g.owner_id = Some("mallory".to_string());
+        g.admins = vec!["admin".to_string(), "mallory".to_string()];
+        assert_eq!(role_of(&g, "mallory"), None);
+        apply_add_member(&mut g, "admin", "mallory").unwrap();
+        assert_eq!(role_of(&g, "mallory"), Some(Role::Member));
+        assert!(!g.admins.contains(&"mallory".to_string()));
+        assert_eq!(g.owner_id, None);
+        // Empty-id ghost owner/admin entries neither hold
+        // powers nor block the oldest-admin fallback, and a
+        // ghost member entry does not strand a sole owner.
+        let mut g = group();
+        g.members = vec!["owner".to_string(), String::new()];
+        g.admins = vec![String::new()];
+        g.owner_id = Some(String::new());
+        assert_eq!(effective_owner(&g), None);
+        g.admins = vec!["owner".to_string()];
+        assert_eq!(effective_owner(&g), Some("owner"));
+        assert!(can_leave(&g, "owner"));
+        apply_leave(&mut g, "owner").unwrap();
+        assert_eq!(g.owner_id, None);
     }
 
     #[test]

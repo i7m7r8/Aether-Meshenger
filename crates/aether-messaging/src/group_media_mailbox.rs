@@ -488,6 +488,11 @@ impl GroupMediaDeposit {
             return false;
         }
         self.last_published_millis == 0
+            // Future publish stamp (clock rollback): age is
+            // unknown and copies may have churned out; a
+            // saturating age of 0 would park the deposit
+            // until that future time plus the horizon.
+            || self.last_published_millis > now_millis.saturating_add(MAX_SKEW_MILLIS)
             || now_millis.saturating_sub(self.last_published_millis) >= RESEED_AFTER_MILLIS
     }
 
@@ -628,6 +633,11 @@ mod tests {
         assert!(d.publish_due(1_000 + RESEED_AFTER_MILLIS));
         d.next_retry_millis = u64::MAX;
         assert!(!d.publish_due(1_000 + RESEED_AFTER_MILLIS));
+        // Future publish stamp (clock rollback) is due,
+        // not parked until that future time + horizon.
+        d.next_retry_millis = 0;
+        d.last_published_millis = 1_000 + MAX_SKEW_MILLIS + 1;
+        assert!(d.publish_due(1_000));
         assert_eq!(d.next_seq(5), 11);
         assert_eq!(d.next_seq(1_000), 1_000);
 

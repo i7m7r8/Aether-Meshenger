@@ -64,6 +64,13 @@ pub const HISTORY_PINS_MAX: usize = 10_000;
 /// Longest reaction emoji accepted from history (grapheme
 /// clusters are far shorter; this is anti-flood only).
 pub const HISTORY_REACTION_EMOJI_MAX_CHARS: usize = 32;
+/// Largest history-batch JSON accepted from a peer, checked
+/// before parsing (the per-field count bounds below only run
+/// after serde has allocated the whole page). Matches the
+/// transport frame bound; a serving admin shrinks a page to
+/// fit (see `serve_page_with_extras`), so legitimate history
+/// still walks by cursor instead of stalling on one huge page.
+pub const HISTORY_BATCH_MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Position in the newest-first history walk.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -319,9 +326,11 @@ fn valid_reactions(
             &b.emoji,
         ))
     });
-    out.dedup_by(|a, b| {
-        a.message_id == b.message_id && a.peer_id == b.peer_id && a.emoji == b.emoji
-    });
+    // Dedupe by (post, peer, emoji) keeping the oldest:
+    // `dedup_by` would only catch adjacent rows, and the
+    // time-first sort separates duplicates of one triple.
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|r| seen.insert((r.message_id.clone(), r.peer_id.clone(), r.emoji.clone())));
     out.truncate(HISTORY_REACTIONS_MAX);
     out
 }
@@ -453,7 +462,7 @@ pub fn serve_page_with_extras(
                 .and_then(|poll| valid_poll(state, post, poll))
         })
         .collect();
-    Some(HistoryBatch {
+    let mut batch = HistoryBatch {
         channel_id: meta.channel_id.clone(),
         peer_id: server.to_string(),
         polls: page_polls,
@@ -463,7 +472,36 @@ pub fn serve_page_with_extras(
         posts: eligible,
         next_before,
         complete,
-    })
+    };
+    shrink_batch_to(&mut batch, HISTORY_BATCH_MAX_PAYLOAD_BYTES);
+    Some(batch)
+}
+
+/// Shrink a served page until its JSON fits `cap` bytes by
+/// dropping the oldest posts of the page (extras follow the
+/// remaining posts; the cursor then continues from the last
+/// kept post, so nothing is skipped). A single post larger
+/// than the cap is kept as-is: the receiver's payload bound
+/// refuses it, but silently dropping the newest post would
+/// corrupt the walk worse.
+fn shrink_batch_to(batch: &mut HistoryBatch, cap: usize) {
+    while batch.posts.len() > 1 && serde_json::to_string(&*batch).is_ok_and(|json| json.len() > cap)
+    {
+        batch.posts.pop();
+        batch.complete = false;
+        batch.next_before = batch.posts.last().map(HistoryPost::cursor);
+        let kept: std::collections::BTreeSet<&str> =
+            batch.posts.iter().map(|post| post.id.as_str()).collect();
+        batch
+            .polls
+            .retain(|poll| kept.contains(poll.poll_id.as_str()));
+        batch
+            .reactions
+            .retain(|reaction| kept.contains(reaction.message_id.as_str()));
+        batch
+            .view_counts
+            .retain(|count| kept.contains(count.message_id.as_str()));
+    }
 }
 
 /// Validate an incoming batch against local channel state and
@@ -562,6 +600,9 @@ pub enum MergeDecision {
 pub fn merge_decision(existing: Option<&HistoryPost>, incoming: &HistoryPost) -> MergeDecision {
     match existing {
         None => MergeDecision::Insert,
+        // The existing row must be the same post; a mismatched
+        // id is a caller bug or a forgery, never an edit.
+        Some(local) if local.id != incoming.id => MergeDecision::Skip,
         // An "edit" may change the body, never the author,
         // kind, send time or reply target: a same-id copy
         // with different attribution is a forgery, not an edit.
@@ -639,6 +680,11 @@ impl HistoryBatch {
     pub fn from_custom_frame(frame: &CustomFrame) -> Result<Option<Self>> {
         if frame.kind != CHANNEL_HISTORY_BATCH_KIND {
             return Ok(None);
+        }
+        if frame.payload_json.len() > HISTORY_BATCH_MAX_PAYLOAD_BYTES {
+            return Err(MessagingError::Invalid(
+                "channel history page payload too large".into(),
+            ));
         }
         let batch: Self = serde_json::from_str(&frame.payload_json)?;
         if batch.channel_id.is_empty()
@@ -1025,5 +1071,71 @@ mod tests {
                 .polls,
             [] as [HistoryPoll; 0]
         );
+    }
+
+    #[test]
+    fn oversized_batch_payload_rejected_before_parse_and_page_shrinks_to_fit() {
+        let frame = CustomFrame {
+            kind: CHANNEL_HISTORY_BATCH_KIND.into(),
+            payload_json: "x".repeat(HISTORY_BATCH_MAX_PAYLOAD_BYTES + 1),
+        };
+        assert!(HistoryBatch::from_custom_frame(&frame).is_err());
+        // A served page over the byte cap drops its oldest
+        // posts (extras follow), stays incomplete, and the
+        // cursor continues from the last kept post.
+        let s = state();
+        let posts: Vec<HistoryPost> = (1..=4)
+            .map(|i| {
+                let mut p = post(&format!("p{i}"), "owner", i * 10);
+                p.body = "y".repeat(400);
+                p
+            })
+            .collect();
+        let mut batch = serve_page(&s, "owner", "alice", &request(None, 10), posts, 1_000).unwrap();
+        assert!(batch.complete && batch.posts.len() == 4);
+        shrink_batch_to(&mut batch, 1_000);
+        assert!(serde_json::to_string(&batch).unwrap().len() <= 1_000);
+        assert!(!batch.complete);
+        assert_eq!(batch.posts[0].id, "p4");
+        assert_eq!(
+            batch.next_before.as_ref().unwrap().id,
+            batch.posts.last().unwrap().id
+        );
+    }
+
+    #[test]
+    fn duplicate_reactions_and_mismatched_merge_id_never_apply() {
+        let s = state();
+        let reaction = |peer: &str, at: u64| HistoryReaction {
+            message_id: "p1".into(),
+            peer_id: peer.into(),
+            emoji: "🔥".into(),
+            created_millis: at,
+        };
+        // Alice's duplicate is separated by Bob's reaction in
+        // time order; it must still dedupe to one.
+        let batch = serve_page_with_extras(
+            &s,
+            "owner",
+            "alice",
+            &request(None, 10),
+            vec![post("p1", "owner", 10)],
+            &[],
+            &[
+                reaction("alice", 11),
+                reaction("bob", 12),
+                reaction("alice", 13),
+            ],
+            &[],
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(batch.reactions.len(), 2);
+        // An "edit" for a different post id is never an update.
+        let local = post("p1", "owner", 10);
+        let mut other = post("p2", "owner", 10);
+        other.edited_millis = Some(50);
+        assert_eq!(merge_decision(Some(&local), &other), MergeDecision::Skip);
     }
 }

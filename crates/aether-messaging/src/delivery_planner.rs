@@ -110,8 +110,19 @@ impl RouteHealth {
 
     /// Expected cost of one attempt: latency paid per success.
     fn expected_cost_ms(&self, kind: RouteKind) -> f64 {
-        let p = self.success_ewma.clamp(0.02, 1.0);
-        self.latency_ewma_ms / p + kind.surcharge_ms()
+        // A persisted book is untrusted input on load: NaN or
+        // infinite EWMA values must not poison route ordering.
+        let success = if self.success_ewma.is_finite() {
+            self.success_ewma
+        } else {
+            0.7
+        };
+        let latency = if self.latency_ewma_ms.is_finite() {
+            self.latency_ewma_ms.clamp(0.0, 600_000.0)
+        } else {
+            kind.prior_latency_ms()
+        };
+        latency / success.clamp(0.02, 1.0) + kind.surcharge_ms()
     }
 }
 
@@ -149,9 +160,12 @@ pub const RETRY_MIN_MILLIS: u64 = 2_000;
 /// short online window while the app is running; after that
 /// the message is failed, not queued for an offline peer.
 pub const RETRY_MAX_MILLIS: u64 = 30_000;
-/// Tracked peers have no fixed limit (Jami-style);
-/// kept as `usize::MAX` for API compatibility.
-pub const MAX_TRACKED_PEERS: usize = usize::MAX;
+/// Most peers with learned route health held at once. The book
+/// is persisted and peer ids are caller/peer influenced, so an
+/// uncapped book grows without bound; outcomes for new peers
+/// past the cap are simply not learned (the static order still
+/// plans for them).
+pub const MAX_TRACKED_PEERS: usize = 4_096;
 
 const EWMA_ALPHA: f64 = 0.35;
 
@@ -203,17 +217,30 @@ impl DeliveryPlanner {
         latency_millis: u64,
         now_millis: i64,
     ) {
+        if route == RouteKind::Unknown || peer_id.is_empty() || peer_id.len() > 512 {
+            return;
+        }
+        if !self.peers.contains_key(peer_id) && self.peers.len() >= MAX_TRACKED_PEERS {
+            return;
+        }
         let health = self
             .peers
             .entry(peer_id.to_string())
             .or_default()
             .entry(route)
             .or_insert_with(|| RouteHealth::prior(route));
+        if !health.success_ewma.is_finite() {
+            health.success_ewma = 0.7;
+        }
+        if !health.latency_ewma_ms.is_finite() {
+            health.latency_ewma_ms = route.prior_latency_ms();
+        }
         let outcome = if success { 1.0 } else { 0.0 };
         health.success_ewma += EWMA_ALPHA * (outcome - health.success_ewma);
+        health.success_ewma = health.success_ewma.clamp(0.0, 1.0);
         if success {
             #[expect(clippy::cast_precision_loss)]
-            let sample = latency_millis.max(1) as f64;
+            let sample = latency_millis.clamp(1, 600_000) as f64;
             health.latency_ewma_ms += EWMA_ALPHA * (sample - health.latency_ewma_ms);
             health.failure_streak = 0;
             health.parked_until_millis = 0;
@@ -248,9 +275,21 @@ impl DeliveryPlanner {
                 .cloned()
                 .unwrap_or_else(|| RouteHealth::prior(kind))
         };
+        let mut seen = [false; 3];
         let mut ranked: Vec<(RouteKind, RouteHealth)> = offered
             .iter()
             .filter(|&&k| k != RouteKind::Unknown)
+            .filter(|&&k| {
+                // A duplicated offered route must not be tried
+                // (or explained) twice.
+                let slot = match k {
+                    RouteKind::Lan => 0,
+                    RouteKind::Direct => 1,
+                    RouteKind::Relay => 2,
+                    RouteKind::Unknown => 3,
+                };
+                slot < 3 && !std::mem::replace(&mut seen[slot], true)
+            })
             .map(|&k| (k, health_of(k)))
             .collect();
         ranked.sort_by(|a, b| {
@@ -282,7 +321,13 @@ impl DeliveryPlanner {
             .unwrap_or(0);
         let best_success = ranked
             .iter()
-            .map(|(_, h)| h.success_ewma)
+            .map(|(_, h)| {
+                if h.success_ewma.is_finite() {
+                    h.success_ewma
+                } else {
+                    0.0
+                }
+            })
             .fold(0.0_f64, f64::max);
         let mut delay = RETRY_MIN_MILLIS
             .saturating_mul(1_u64 << worst_streak.min(6))
@@ -325,9 +370,18 @@ impl DeliveryPlanner {
         now_millis: i64,
     ) -> Vec<RouteExplanation> {
         let plan = self.plan(peer_id, offered, PlanConstraints::default(), 0, now_millis);
+        let mut seen_kinds: Vec<RouteKind> = Vec::new();
         let mut rows: Vec<RouteExplanation> = offered
             .iter()
             .filter(|&&kind| kind != RouteKind::Unknown)
+            .filter(|&&kind| {
+                if seen_kinds.contains(&kind) {
+                    false
+                } else {
+                    seen_kinds.push(kind);
+                    true
+                }
+            })
             .map(|&kind| {
                 let health = self.health(peer_id, kind);
                 let samples = health.map_or(0, |h| h.samples);
@@ -496,6 +550,37 @@ mod tests {
         let mut back = back;
         back.forget("peer-a");
         assert!(back.health("peer-a", RouteKind::Lan).is_none());
+    }
+
+    #[test]
+    fn duplicate_and_unknown_routes_and_huge_latency_are_sane() {
+        let mut planner = DeliveryPlanner::new();
+        planner.record_outcome("peer-a", RouteKind::Unknown, true, 1, 0);
+        assert!(planner.health("peer-a", RouteKind::Unknown).is_none());
+        planner.record_outcome("peer-a", RouteKind::Direct, true, u64::MAX, 0);
+        let health = planner.health("peer-a", RouteKind::Direct).unwrap();
+        assert!(health.latency_ewma_ms.is_finite());
+        assert!(health.latency_ewma_ms <= 600_000.0);
+        let plan = planner.plan(
+            "peer-a",
+            &[
+                RouteKind::Direct,
+                RouteKind::Direct,
+                RouteKind::Unknown,
+                RouteKind::Relay,
+                RouteKind::Relay,
+            ],
+            PlanConstraints::default(),
+            0,
+            1_000,
+        );
+        assert_eq!(plan.routes.len(), 2);
+        assert_eq!(
+            planner
+                .explain("peer-a", &[RouteKind::Direct, RouteKind::Direct], 1_000)
+                .len(),
+            1
+        );
     }
 
     #[test]

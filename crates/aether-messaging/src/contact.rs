@@ -37,11 +37,13 @@ pub const CONTACT_DECLINE_KIND: &str = "contact_decline";
 /// `CustomFrame.kind` for blocking (also sent on block-after-accept).
 pub const CONTACT_BLOCK_KIND: &str = "contact_block";
 
-/// Display name has no fixed length limit (Jami-style);
-/// kept as `usize::MAX` for API compatibility.
-pub const MAX_CONTACT_NAME_CHARS: usize = usize::MAX;
-/// Greeting has no fixed length limit (Jami-style).
-pub const MAX_CONTACT_GREETING_CHARS: usize = usize::MAX;
+/// Longest display name stored from a contact frame. The name
+/// is peer-supplied and persisted in the book, so it is bounded
+/// even though the transport frame that carried it may be far
+/// larger.
+pub const MAX_CONTACT_NAME_CHARS: usize = 256;
+/// Longest greeting stored from a contact frame (see above).
+pub const MAX_CONTACT_GREETING_CHARS: usize = 1_024;
 
 /// What a [`ContactFrame`] does.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,6 +122,11 @@ impl ContactFrame {
             CONTACT_BLOCK_KIND => ContactAction::Block,
             _ => return Ok(None),
         };
+        if frame.payload_json.len() > 64 * 1024 {
+            return Err(MessagingError::Invalid(
+                "contact frame payload too large".into(),
+            ));
+        }
         let parsed: Self = serde_json::from_str(&frame.payload_json)?;
         if parsed.action != expected {
             return Err(MessagingError::Invalid(
@@ -258,11 +265,13 @@ impl ContactBook {
     /// presence fan-out), sorted for stable ordering.
     #[must_use]
     pub fn accepted_peers(&self) -> Vec<String> {
+        // Keyed by peer id: trust the map key, not the entry's
+        // copy of it (a deserialised book could disagree).
         let mut peers: Vec<String> = self
             .entries
-            .values()
-            .filter(|e| e.state == ContactState::Accepted)
-            .map(|e| e.peer_id.clone())
+            .iter()
+            .filter(|(_, e)| e.state == ContactState::Accepted)
+            .map(|(peer_id, _)| peer_id.clone())
             .collect();
         peers.sort();
         peers
@@ -282,6 +291,11 @@ impl ContactBook {
         display_name: Option<&str>,
         greeting: Option<&str>,
     ) -> Result<ContactFrame> {
+        if peer_id.is_empty() || peer_id == local_peer_id {
+            return Err(MessagingError::Invalid(
+                "cannot request contact with ourselves or an empty peer id".into(),
+            ));
+        }
         if let Some(entry) = self.entries.get(peer_id) {
             match entry.state {
                 ContactState::Blocked => {
@@ -467,7 +481,17 @@ impl ContactBook {
     /// wins by `updated_millis`; an equal-or-older entry
     /// changes nothing, so sync echoes terminate. Returns
     /// true when the entry was applied.
-    pub fn apply_synced_entry(&mut self, entry: ContactEntry) -> bool {
+    pub fn apply_synced_entry(&mut self, mut entry: ContactEntry) -> bool {
+        if entry.peer_id.is_empty() || entry.peer_id.len() > 512 {
+            return false;
+        }
+        // A far-future timestamp would win last-writer-wins
+        // forever, freezing this contact against every later
+        // sync (including a block). Clamp to now: the entry
+        // still applies, it just cannot poison the future.
+        entry.updated_millis = entry.updated_millis.min(now_millis());
+        entry.display_name = clean(entry.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
+        entry.greeting = clean(entry.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS);
         if let Some(existing) = self.entries.get(&entry.peer_id)
             && existing.updated_millis >= entry.updated_millis
         {
@@ -521,17 +545,25 @@ impl ContactBook {
                     };
                 };
                 match entry.state {
-                    ContactState::PendingOutgoing if frame.request_id != entry.request_id => {
+                    ContactState::PendingOutgoing
+                        if frame.request_id != entry.request_id
+                            || frame.conversation_id != entry.conversation_id =>
+                    {
+                        // The accept must echo the request it
+                        // accepts, conversation included: adopting
+                        // a substituted conversation id would
+                        // unlock messaging into a conversation the
+                        // requester never proposed (cross-
+                        // conversation injection).
                         ContactOutcome::Ignored {
                             peer_id,
                             reason: "stale accept for a superseded request",
                         }
                     }
                     ContactState::PendingOutgoing => {
-                        // Accept is enough: unlock now, adopt the
-                        // agreed conversation id.
+                        // Accept is enough: unlock now. The
+                        // conversation is the one we proposed.
                         entry.state = ContactState::Accepted;
-                        entry.conversation_id = frame.conversation_id;
                         entry.updated_millis = now_millis();
                         ContactOutcome::Accepted {
                             peer_id,
@@ -556,7 +588,8 @@ impl ContactBook {
                     };
                 };
                 if entry.state == ContactState::PendingOutgoing
-                    && frame.request_id != entry.request_id
+                    && (frame.request_id != entry.request_id
+                        || frame.conversation_id != entry.conversation_id)
                 {
                     ContactOutcome::Ignored {
                         peer_id,
@@ -574,20 +607,24 @@ impl ContactBook {
                 }
             }
             ContactAction::Block => {
-                // They blocked us: messaging locks. Keep the
-                // entry so the UI can say so honestly.
-                let entry = self
-                    .entries
-                    .entry(peer_id.clone())
-                    .or_insert_with(|| ContactEntry {
-                        peer_id: peer_id.clone(),
-                        state: ContactState::Declined,
-                        request_id: frame.request_id,
-                        conversation_id: frame.conversation_id,
-                        display_name: None,
-                        greeting: None,
-                        updated_millis: now_millis(),
-                    });
+                // They blocked us: messaging locks. Only a block
+                // bound to the live request counts: an unbound or
+                // replayed block frame must not lock an accepted
+                // contact, and a block from a peer we have no
+                // relationship with creates no entry (unbounded
+                // spam entries from strangers).
+                let Some(entry) = self.entries.get_mut(envelope_sender) else {
+                    return ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "block for unknown peer",
+                    };
+                };
+                if frame.request_id != entry.request_id {
+                    return ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "stale block for a superseded request",
+                    };
+                }
                 if entry.state == ContactState::Blocked {
                     // Our own block stands.
                     return ContactOutcome::Ignored {
@@ -604,6 +641,21 @@ impl ContactBook {
 
     fn apply_remote_request(&mut self, frame: &ContactFrame) -> ContactOutcome {
         let peer_id = frame.peer_id.clone();
+        // A replay of the exact request we already declined
+        // (mailbox re-delivery, captured frame) must not
+        // resurrect it as pending; a genuine re-request carries
+        // a fresh request id and is allowed below.
+        if self.state(&peer_id) == Some(ContactState::Declined)
+            && self
+                .entries
+                .get(&peer_id)
+                .is_some_and(|entry| entry.request_id == frame.request_id)
+        {
+            return ContactOutcome::Ignored {
+                peer_id,
+                reason: "replay of a declined request",
+            };
+        }
         match self.state(&peer_id) {
             Some(ContactState::Accepted) => ContactOutcome::Ignored {
                 peer_id,
@@ -833,6 +885,67 @@ mod tests {
         assert_eq!(accept.request_id, req2.request_id);
         alice.apply_remote_frame("bob", &accept);
         assert!(alice.can_message("bob"));
+    }
+
+    #[test]
+    fn accept_cannot_substitute_conversation_and_stale_block_is_ignored() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req = alice.request("alice", "bob", None, None).unwrap();
+        bob.apply_remote_frame("alice", &req);
+        let mut accept = bob.accept("bob", "alice").unwrap();
+        // Accept echoing the request id but substituting another
+        // conversation must not unlock that conversation.
+        accept.conversation_id = Uuid::now_v7();
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &accept),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert!(!alice.can_message("bob"));
+        // The genuine accept unlocks the proposed conversation.
+        accept.conversation_id = req.conversation_id;
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &accept),
+            ContactOutcome::Accepted { .. }
+        ));
+        // A block bound to some other request (replay/forgery)
+        // does not lock the accepted contact.
+        let stale_block = ContactFrame {
+            action: ContactAction::Block,
+            request_id: Uuid::now_v7(),
+            peer_id: "bob".into(),
+            conversation_id: req.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: 1,
+        };
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &stale_block),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert!(alice.can_message("bob"));
+        // A block from a stranger creates no entry.
+        let mut stranger_block = stale_block.clone();
+        stranger_block.peer_id = "mallory".into();
+        assert!(matches!(
+            alice.apply_remote_frame("mallory", &stranger_block),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert_eq!(alice.state("mallory"), None);
+    }
+
+    #[test]
+    fn replayed_declined_request_does_not_resurrect() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req = alice.request("alice", "bob", None, None).unwrap();
+        bob.apply_remote_frame("alice", &req);
+        bob.decline("bob", "alice").unwrap();
+        assert!(matches!(
+            bob.apply_remote_frame("alice", &req),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert_eq!(bob.state("alice"), Some(ContactState::Declined));
     }
 
     #[test]

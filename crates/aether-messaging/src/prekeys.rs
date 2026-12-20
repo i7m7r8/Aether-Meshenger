@@ -98,8 +98,25 @@ use zeroize::Zeroizing;
 
 /// Wire version of a [`PrekeyBundle`].
 pub const PREKEY_BUNDLE_VERSION: u8 = 1;
-/// Most one-time prekeys a bundle may carry (also the store cap).
+/// Most one-time prekeys the store may hold.
 pub const MAX_ONE_TIME_PREKEYS: usize = 1_000_000;
+/// Most one-time prekeys one bundle may carry. A bundle is a
+/// per-requester allocation handed over a live connection;
+/// more than this in one handout only serves to make the
+/// verifier parse/hash thousands of peer-supplied keys and to
+/// burn the allocation pool, so bundles past it are refused
+/// before signature verification.
+pub const MAX_BUNDLE_ONE_TIME_PREKEYS: usize = 1_024;
+/// Serialised hybrid KEM public key length.
+const KEM_PUBLIC_LEN: usize = 1_216;
+/// Serialised hybrid KEM ciphertext length.
+const KEM_CIPHERTEXT_LEN: usize = 1_120;
+/// Serialised hybrid verifying key length.
+const SIGNING_PUBLIC_LEN: usize = 1_984;
+/// Serialised hybrid signature length.
+const SIGNATURE_LEN: usize = 3_373;
+/// Stored ML-KEM secret (seed) length.
+const MLKEM_SECRET_LEN: usize = 64;
 /// Default one-time prekey batch size for a fresh store/bundle.
 pub const DEFAULT_ONE_TIME_PREKEY_COUNT: usize = 20;
 /// How long a signed prekey stays valid for new initiations (14 d).
@@ -270,11 +287,25 @@ impl PrekeyBundle {
         {
             return Err(invalid("prekey bundle fingerprint mismatch"));
         }
-        if self.one_time_prekeys.len() > MAX_ONE_TIME_PREKEYS {
+        if self.one_time_prekeys.len() > MAX_BUNDLE_ONE_TIME_PREKEYS {
             return Err(invalid(format!(
-                "bundle carries {} one-time prekeys, max {MAX_ONE_TIME_PREKEYS}",
+                "bundle carries {} one-time prekeys, max {MAX_BUNDLE_ONE_TIME_PREKEYS}",
                 self.one_time_prekeys.len()
             )));
+        }
+        // Exact field shapes before `signing_bytes` copies the
+        // whole bundle: a peer-supplied bundle with megabyte
+        // "keys" must be refused by length, not hashed first.
+        if self.identity.signing_public.len() != SIGNING_PUBLIC_LEN
+            || self.identity.kem_public.len() != KEM_PUBLIC_LEN
+            || self.signed_prekey.kem_public.len() != KEM_PUBLIC_LEN
+            || self.signature.len() != SIGNATURE_LEN
+            || self
+                .one_time_prekeys
+                .iter()
+                .any(|prekey| prekey.kem_public.len() != KEM_PUBLIC_LEN)
+        {
+            return Err(invalid("prekey bundle field has the wrong length"));
         }
         if self.signed_prekey.id == 0 {
             return Err(invalid("zero signed prekey id"));
@@ -367,27 +398,27 @@ impl PrekeyBundle {
         reader.expect_magic(BUNDLE_MAGIC)?;
         let version = reader.u8()?;
         let identity = PublicIdentity {
-            signing_public: reader.field()?,
-            kem_public: reader.field()?,
+            signing_public: reader.field_exact(SIGNING_PUBLIC_LEN)?,
+            kem_public: reader.field_exact(KEM_PUBLIC_LEN)?,
         };
         let signed_prekey = SignedPrekey {
             id: reader.u32()?,
-            kem_public: reader.field()?,
+            kem_public: reader.field_exact(KEM_PUBLIC_LEN)?,
             created_at_millis: reader.u64()?,
             expires_at_millis: reader.u64()?,
         };
         let count = reader.u32()?;
-        if usize::try_from(count).unwrap_or(usize::MAX) > MAX_ONE_TIME_PREKEYS {
+        if usize::try_from(count).unwrap_or(usize::MAX) > MAX_BUNDLE_ONE_TIME_PREKEYS {
             return Err(invalid("bundle one-time prekey count exceeds maximum"));
         }
         let mut one_time_prekeys = Vec::new();
         for _ in 0..count {
             one_time_prekeys.push(OneTimePrekey {
                 id: reader.u32()?,
-                kem_public: reader.field()?,
+                kem_public: reader.field_exact(KEM_PUBLIC_LEN)?,
             });
         }
-        let signature = reader.field()?;
+        let signature = reader.field_exact(SIGNATURE_LEN)?;
         reader.finish()?;
         Ok(Self {
             version,
@@ -459,12 +490,18 @@ impl PrekeyEncapsulation {
         let mut reader = Reader::new(bytes);
         reader.expect_magic(ENCAPSULATION_MAGIC)?;
         let signed_prekey_id = reader.u32()?;
-        let signed_ciphertext = reader.field()?;
+        if signed_prekey_id == 0 {
+            return Err(invalid("zero signed prekey id in encapsulation"));
+        }
+        let signed_ciphertext = reader.field_exact(KEM_CIPHERTEXT_LEN)?;
         let (one_time_prekey_id, one_time_ciphertext) = match reader.u8()? {
             0 => (None, None),
             1 => {
                 let id = reader.u32()?;
-                let ciphertext = reader.field()?;
+                if id == 0 {
+                    return Err(invalid("zero one-time prekey id in encapsulation"));
+                }
+                let ciphertext = reader.field_exact(KEM_CIPHERTEXT_LEN)?;
                 (Some(id), Some(ciphertext))
             }
             other => return Err(invalid(format!("bad one-time flag {other}"))),
@@ -725,8 +762,21 @@ impl PrekeyStore {
     /// generations older than the previous will fail, which is the
     /// documented grace bound).
     pub fn rotate_signed_prekey(&mut self, now_millis: u64) {
-        let mut outgoing =
-            std::mem::replace(&mut self.signed, StoredSignedPrekey::generate(now_millis));
+        // The new generation id must differ from the outgoing
+        // one: a collision would make the retained previous
+        // generation unreachable (current id wins lookup) and
+        // initiations to it silently decapsulate under the
+        // wrong key.
+        let mut fresh = StoredSignedPrekey::generate(now_millis);
+        while fresh.id == self.signed.id
+            || self
+                .previous
+                .as_ref()
+                .is_some_and(|prev| prev.id == fresh.id)
+        {
+            fresh.id = random_prekey_id();
+        }
+        let mut outgoing = std::mem::replace(&mut self.signed, fresh);
         outgoing.retained_until_millis =
             now_millis.saturating_add(PREVIOUS_SIGNED_PREKEY_GRACE_MILLIS);
         self.previous = Some(outgoing);
@@ -775,14 +825,16 @@ impl PrekeyStore {
         if owner.fingerprint() != self.owner_fingerprint {
             return Err(invalid("prekey store belongs to a different identity"));
         }
-        if now_millis >= self.signed.expires_at_millis {
+        if now_millis >= self.signed.expires_at_millis
+            || self.signed.created_at_millis > now_millis.saturating_add(MAX_CLOCK_SKEW_MILLIS)
+        {
             return Err(PrekeyError::ExpiredBundle);
         }
         let unallocated: Vec<u32> = self
             .one_time
             .keys()
             .filter(|id| !self.allocated_at.contains_key(id))
-            .take(max_one_time.min(MAX_ONE_TIME_PREKEYS))
+            .take(max_one_time.min(MAX_BUNDLE_ONE_TIME_PREKEYS))
             .copied()
             .collect();
         let bundle = self.build_bundle(owner, &unallocated)?;
@@ -966,7 +1018,7 @@ impl PrekeyStore {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(bytes);
         reader.expect_magic(STORE_MAGIC)?;
-        let owner_fingerprint = String::from_utf8(reader.field()?)
+        let owner_fingerprint = String::from_utf8(reader.field_exact(64)?)
             .map_err(|_| invalid("owner fingerprint is not UTF-8"))?;
         decode_fingerprint(&owner_fingerprint)?;
         let signed = read_stored_signed(&mut reader)?;
@@ -986,21 +1038,32 @@ impl PrekeyStore {
         }
         let mut one_time = BTreeMap::new();
         let mut allocated_at = BTreeMap::new();
+        // The same secret under two ids (or as both signed and
+        // one-time) would survive one-time consumption under
+        // the other id, defeating forward secrecy on restore.
+        let mut seen_publics = std::collections::HashSet::new();
+        seen_publics.insert(signed.keypair.public_key().to_bytes());
+        if let Some(previous) = &previous
+            && !seen_publics.insert(previous.keypair.public_key().to_bytes())
+        {
+            return Err(invalid("previous signed prekey reuses the current key"));
+        }
         for _ in 0..count {
             let id = reader.u32()?;
-            let mlkem_secret = reader.field()?;
+            let mlkem_secret = reader.field_exact(MLKEM_SECRET_LEN)?;
             let x25519_secret = reader.array::<32>()?;
             let allocated = reader.u64()?;
             if id == 0 || one_time.contains_key(&id) {
                 return Err(invalid("duplicate or zero one-time prekey id in store"));
             }
-            one_time.insert(
-                id,
-                HybridKemKeypair::from_secret_bytes(
-                    Zeroizing::new(mlkem_secret),
-                    Zeroizing::new(x25519_secret),
-                )?,
-            );
+            let keypair = HybridKemKeypair::from_secret_bytes(
+                Zeroizing::new(mlkem_secret),
+                Zeroizing::new(x25519_secret),
+            )?;
+            if !seen_publics.insert(keypair.public_key().to_bytes()) {
+                return Err(invalid("one-time prekey reuses another prekey secret"));
+            }
+            one_time.insert(id, keypair);
             if allocated != 0 {
                 allocated_at.insert(id, allocated);
             }
@@ -1030,13 +1093,24 @@ fn read_stored_signed(reader: &mut Reader<'_>) -> Result<StoredSignedPrekey> {
     if id == 0 {
         return Err(invalid("zero signed prekey id in store"));
     }
-    let mlkem_secret = reader.field()?;
+    let mlkem_secret = reader.field_exact(MLKEM_SECRET_LEN)?;
     let x25519_secret = reader.array::<32>()?;
     let created_at_millis = reader.u64()?;
     let expires_at_millis = reader.u64()?;
     let retained_until_millis = reader.u64()?;
     if expires_at_millis <= created_at_millis || retained_until_millis < created_at_millis {
         return Err(invalid("stored signed prekey has inverted timestamps"));
+    }
+    // A restored snapshot must not pin an ancient signed secret
+    // forever: validity and retention are bounded exactly as
+    // bundle verification bounds them.
+    if expires_at_millis - created_at_millis > MAX_SIGNED_PREKEY_VALIDITY_MILLIS
+        || retained_until_millis
+            > created_at_millis
+                .saturating_add(MAX_SIGNED_PREKEY_VALIDITY_MILLIS)
+                .saturating_add(2 * PREVIOUS_SIGNED_PREKEY_GRACE_MILLIS)
+    {
+        return Err(invalid("stored signed prekey validity exceeds maximum"));
     }
     Ok(StoredSignedPrekey {
         id,
@@ -1306,8 +1380,11 @@ impl<'a> Reader<'a> {
             .map_err(|_| invalid("bad fixed array"))
     }
 
-    fn field(&mut self) -> Result<Vec<u8>> {
+    fn field_exact(&mut self, expected: usize) -> Result<Vec<u8>> {
         let len = usize::try_from(self.u32()?).map_err(|_| invalid("field too large"))?;
+        if len != expected {
+            return Err(invalid("field has the wrong length"));
+        }
         Ok(self.take(len)?.to_vec())
     }
 
@@ -1566,6 +1643,29 @@ mod tests {
             Err(PrekeyError::ExpiredBundle)
         ));
         assert_eq!(store.allocated_one_time_count(), 0);
+    }
+
+    #[test]
+    fn oversized_bundle_and_wrong_length_fields_are_refused() {
+        let owner = Identity::generate();
+        let mut store = PrekeyStore::new(&owner, NOW);
+        let mut bundle = store.bundle(&owner, NOW, 2).unwrap();
+        // Wrong-length key field: refused by shape, before the
+        // signature over a copied bundle is checked.
+        bundle.one_time_prekeys[0].kem_public = vec![0u8; 64 * 1024];
+        assert!(bundle.verify(NOW, None).is_err());
+        // More one-time prekeys than one handout may carry.
+        let mut bundle = store.bundle(&owner, NOW, 2).unwrap();
+        let filler = bundle.one_time_prekeys[0].clone();
+        bundle.one_time_prekeys = vec![filler; MAX_BUNDLE_ONE_TIME_PREKEYS + 1];
+        assert!(bundle.verify(NOW, None).is_err());
+        // Encapsulation with a truncated ciphertext is malformed
+        // at parse, never decapsulated.
+        let (_root, encapsulation) =
+            encapsulate_to_bundle(&store.bundle(&owner, NOW, 1).unwrap(), NOW, None).unwrap();
+        let mut wire = encapsulation.to_bytes();
+        wire.truncate(wire.len() - 1);
+        assert!(PrekeyEncapsulation::from_bytes(&wire).is_err());
     }
 
     #[test]

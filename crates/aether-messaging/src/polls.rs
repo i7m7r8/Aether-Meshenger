@@ -48,6 +48,20 @@ pub const MAX_POLL_QUESTION_CHARS: usize = usize::MAX;
 /// Poll option length has no fixed limit (Jami-style);
 /// kept as `usize::MAX` for API compatibility.
 pub const MAX_POLL_OPTION_CHARS: usize = usize::MAX;
+/// Clock-skew allowance for a remote frame's timestamp: a
+/// vote dated further into the future is refused (it would
+/// poison the anti-replay watermark below), and a create/
+/// close stamp is clamped to now instead of poisoning
+/// message ordering.
+const POLL_FRAME_MAX_SKEW_MILLIS: u64 = 5 * 60 * 1000;
+
+/// App-state key holding the newest applied `voted_millis`
+/// for one voter on one poll: a re-delivered older ballot
+/// (mailbox copy landing after a vote change) must not
+/// revert the voter's current ballot.
+fn vote_watermark_key(poll_id: Uuid, voter_id: &str) -> String {
+    format!("poll_vote_watermark:{poll_id}:{voter_id}")
+}
 
 /// What applying a remote poll frame did. Anything but the
 /// `Created` / `VoteApplied` / `Closed` variants leaves the
@@ -195,14 +209,25 @@ fn checked_ballot(poll: &PollRecord, option_indexes: &[usize]) -> Result<Vec<usi
     Ok(indexes)
 }
 
-/// Vote counts per option, in option order.
+/// Vote counts per option, in option order. One ballot per
+/// voter and one count per option per ballot, even if a
+/// stored record somehow holds duplicate ballot rows or
+/// repeated indexes (a forged/corrupt record must not
+/// inflate the tally).
 #[must_use]
 pub fn tally(poll: &PollRecord) -> Vec<u64> {
     let mut counts = vec![0u64; poll.options.len()];
+    let mut seen_voters = std::collections::HashSet::new();
     for vote in &poll.votes {
+        if vote.peer_id.is_empty() || !seen_voters.insert(vote.peer_id.as_str()) {
+            continue;
+        }
+        let mut seen_indexes = std::collections::HashSet::new();
         for index in &vote.option_indexes {
-            if let Some(count) = counts.get_mut(*index) {
-                *count += 1;
+            if seen_indexes.insert(*index)
+                && let Some(count) = counts.get_mut(*index)
+            {
+                *count = count.saturating_add(1);
             }
         }
     }
@@ -214,7 +239,13 @@ pub fn tally(poll: &PollRecord) -> Vec<u64> {
 /// [`tally`]: one ballot can count for several options.
 #[must_use]
 pub fn total_ballots(poll: &PollRecord) -> u64 {
-    u64::try_from(poll.votes.len()).unwrap_or(u64::MAX)
+    let mut seen_voters = std::collections::HashSet::new();
+    let ballots = poll
+        .votes
+        .iter()
+        .filter(|vote| !vote.peer_id.is_empty() && seen_voters.insert(vote.peer_id.as_str()))
+        .count();
+    u64::try_from(ballots).unwrap_or(u64::MAX)
 }
 
 /// Vote share per option, in option order, as whole percents
@@ -256,6 +287,11 @@ pub fn create_poll(
     options: &[String],
     multiple_choice: bool,
 ) -> Result<(MessageRecord, PollRecord, PollCreateFrame)> {
+    if creator_id.is_empty() {
+        return Err(MessagingError::Invalid(
+            "poll creator peer id must not be empty".to_string(),
+        ));
+    }
     let (question, options) = checked_question_and_options(question, options)?;
     let poll_id = Uuid::now_v7();
     let created_millis = now_millis();
@@ -311,15 +347,27 @@ pub fn apply_remote_poll_create(
     frame: &PollCreateFrame,
 ) -> Result<PollOutcome> {
     let poll_id = frame.poll_id;
-    if store.get_poll(&poll_id.to_string())?.is_some() {
+    if sender_id.is_empty() {
+        return Ok(PollOutcome::InvalidPoll { poll_id });
+    }
+    // The poll id is also a message id and the store is an
+    // upsert: a create reusing an existing message's id
+    // (another conversation's, or another author's) must
+    // never overwrite that message and flip its authorship.
+    if store.get_poll(&poll_id.to_string())?.is_some()
+        || store.get_message(&poll_id.to_string())?.is_some()
+    {
         return Ok(PollOutcome::AlreadyExists { poll_id });
     }
     let Ok((question, options)) = checked_question_and_options(&frame.question, &frame.options)
     else {
         return Ok(PollOutcome::InvalidPoll { poll_id });
     };
-    let created_millis = if frame.created_millis == 0 {
-        now_millis()
+    let now = now_millis();
+    let created_millis = if frame.created_millis == 0
+        || frame.created_millis > now.saturating_add(POLL_FRAME_MAX_SKEW_MILLIS)
+    {
+        now
     } else {
         frame.created_millis
     };
@@ -371,6 +419,11 @@ pub fn cast_vote(
     poll_id: Uuid,
     option_indexes: &[usize],
 ) -> Result<(PollRecord, PollVoteFrame)> {
+    if voter_id.is_empty() {
+        return Err(MessagingError::Invalid(
+            "voter peer id must not be empty".to_string(),
+        ));
+    }
     let Some(mut poll) = store.get_poll(&poll_id.to_string())? else {
         return Err(MessagingError::Invalid(format!("unknown poll {poll_id}")));
     };
@@ -381,20 +434,27 @@ pub fn cast_vote(
     let conversation_id = Uuid::parse_str(&poll.conversation_id).map_err(|_| {
         MessagingError::Invalid(format!("poll {poll_id} has a bad conversation id"))
     })?;
-    if let Some(ballot) = poll.votes.iter_mut().find(|vote| vote.peer_id == voter_id) {
-        ballot.option_indexes.clone_from(&indexes);
-    } else {
-        poll.votes.push(PollVoteRecord {
-            peer_id: voter_id.to_string(),
-            option_indexes: indexes.clone(),
-        });
-    }
+    // Collapse any duplicate ballot rows for this voter into
+    // the one current ballot.
+    poll.votes.retain(|vote| vote.peer_id != voter_id);
+    poll.votes.push(PollVoteRecord {
+        peer_id: voter_id.to_string(),
+        option_indexes: indexes.clone(),
+    });
     store.put_poll(&poll)?;
+    // Strictly newer than any ballot already applied for
+    // this voter, so receivers (and our own re-delivered
+    // copies) order this change after them.
+    let watermark = store
+        .get_app_state::<u64>(&vote_watermark_key(poll_id, voter_id))?
+        .unwrap_or(0);
+    let voted_millis = now_millis().max(watermark.saturating_add(1));
+    store.put_app_state(&vote_watermark_key(poll_id, voter_id), &voted_millis)?;
     let frame = PollVoteFrame {
         poll_id,
         conversation_id,
         option_indexes: indexes,
-        voted_millis: now_millis(),
+        voted_millis,
     };
     Ok((poll, frame))
 }
@@ -417,22 +477,40 @@ pub fn apply_remote_vote(
     let Some(mut poll) = store.get_poll(&poll_id.to_string())? else {
         return Ok(PollOutcome::UnknownPoll { poll_id });
     };
+    // The frame must act in the poll's own conversation: the
+    // session gates membership on the envelope/frame
+    // conversation, so a vote naming a conversation the
+    // sender belongs to must not reach a poll in one they
+    // were removed from (or never joined).
+    if sender_id.is_empty() || frame.conversation_id.to_string() != poll.conversation_id {
+        return Ok(PollOutcome::UnknownPoll { poll_id });
+    }
     if poll.closed {
         return Ok(PollOutcome::ClosedPoll { poll_id });
     }
     let Ok(indexes) = checked_ballot(&poll, &frame.option_indexes) else {
         return Ok(PollOutcome::InvalidOption { poll_id });
     };
-    let changed = poll.votes.iter().any(|vote| vote.peer_id == sender_id);
-    if let Some(ballot) = poll.votes.iter_mut().find(|vote| vote.peer_id == sender_id) {
-        ballot.option_indexes = indexes;
-    } else {
-        poll.votes.push(PollVoteRecord {
-            peer_id: sender_id.to_string(),
-            option_indexes: indexes,
-        });
+    // Anti-replay: a re-delivered older (or duplicate) ballot
+    // never reverts a newer vote change, and a future-dated
+    // ballot never poisons the watermark.
+    if frame.voted_millis > now_millis().saturating_add(POLL_FRAME_MAX_SKEW_MILLIS) {
+        return Ok(PollOutcome::InvalidOption { poll_id });
     }
+    let watermark_key = vote_watermark_key(poll_id, sender_id);
+    if let Some(watermark) = store.get_app_state::<u64>(&watermark_key)?
+        && frame.voted_millis <= watermark
+    {
+        return Ok(PollOutcome::InvalidOption { poll_id });
+    }
+    let changed = poll.votes.iter().any(|vote| vote.peer_id == sender_id);
+    poll.votes.retain(|vote| vote.peer_id != sender_id);
+    poll.votes.push(PollVoteRecord {
+        peer_id: sender_id.to_string(),
+        option_indexes: indexes,
+    });
     store.put_poll(&poll)?;
+    store.put_app_state(&watermark_key, &frame.voted_millis)?;
     Ok(PollOutcome::VoteApplied {
         poll_id,
         voter_id: sender_id.to_string(),
@@ -501,18 +579,29 @@ pub fn apply_remote_close(
     let Some(mut poll) = store.get_poll(&poll_id.to_string())? else {
         return Ok(PollOutcome::UnknownPoll { poll_id });
     };
-    if poll.creator_id != sender_id {
+    // Same conversation binding as votes: a creator removed
+    // from the poll's conversation cannot close it through a
+    // different conversation they still belong to.
+    if frame.conversation_id.to_string() != poll.conversation_id {
+        return Ok(PollOutcome::UnknownPoll { poll_id });
+    }
+    if sender_id.is_empty() || poll.creator_id != sender_id {
         return Ok(PollOutcome::NotCreator { poll_id });
     }
     if poll.closed {
         return Ok(PollOutcome::AlreadyClosed { poll_id });
     }
     poll.closed = true;
-    poll.closed_millis = Some(if frame.closed_millis == 0 {
-        now_millis()
-    } else {
-        frame.closed_millis
-    });
+    let now = now_millis();
+    poll.closed_millis = Some(
+        if frame.closed_millis == 0
+            || frame.closed_millis > now.saturating_add(POLL_FRAME_MAX_SKEW_MILLIS)
+        {
+            now
+        } else {
+            frame.closed_millis
+        },
+    );
     store.put_poll(&poll)?;
     Ok(PollOutcome::Closed { poll_id })
 }
@@ -985,6 +1074,119 @@ mod tests {
             .unwrap(),
             PollOutcome::UnknownPoll { poll_id: ghost }
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn cross_conversation_and_replayed_frames_and_id_collision_refused() {
+        let (store, path) = temp_store("cross-conv");
+        let (poll_id, conv) = make_poll(&store);
+        let other_conv = Uuid::now_v7();
+        // Vote/close naming a different conversation than the
+        // poll's never apply, even from the creator.
+        assert_eq!(
+            apply_remote_vote(
+                &store,
+                "bob",
+                &PollVoteFrame {
+                    poll_id,
+                    conversation_id: other_conv,
+                    option_indexes: vec![0],
+                    voted_millis: 100,
+                },
+            )
+            .unwrap(),
+            PollOutcome::UnknownPoll { poll_id }
+        );
+        assert_eq!(
+            apply_remote_close(
+                &store,
+                "alice",
+                &PollCloseFrame {
+                    poll_id,
+                    conversation_id: other_conv,
+                    closed_millis: 100,
+                },
+            )
+            .unwrap(),
+            PollOutcome::UnknownPoll { poll_id }
+        );
+        // A newer ballot, then a re-delivered older one: the
+        // stale copy must not revert the vote change.
+        apply_remote_vote(
+            &store,
+            "bob",
+            &PollVoteFrame {
+                poll_id,
+                conversation_id: conv,
+                option_indexes: vec![1],
+                voted_millis: 200,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            apply_remote_vote(
+                &store,
+                "bob",
+                &PollVoteFrame {
+                    poll_id,
+                    conversation_id: conv,
+                    option_indexes: vec![0],
+                    voted_millis: 100,
+                },
+            )
+            .unwrap(),
+            PollOutcome::InvalidOption { poll_id }
+        );
+        let stored = store.get_poll(&poll_id.to_string()).unwrap().unwrap();
+        assert_eq!(tally(&stored), vec![0, 1, 0]);
+        // A create reusing an existing message id must not
+        // overwrite that message.
+        let victim = Uuid::now_v7();
+        store
+            .put_message(&MessageRecord {
+                id: victim.to_string(),
+                conversation_id: other_conv.to_string(),
+                sender_id: "carol".to_string(),
+                kind: "text".to_string(),
+                body: "original".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: 1,
+                status: "sent".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            })
+            .unwrap();
+        assert_eq!(
+            apply_remote_poll_create(
+                &store,
+                "mallory",
+                &PollCreateFrame {
+                    poll_id: victim,
+                    conversation_id: conv,
+                    question: "Hijack?".to_string(),
+                    options: options(&["X", "Y"]),
+                    multiple_choice: false,
+                    created_millis: 300,
+                },
+            )
+            .unwrap(),
+            PollOutcome::AlreadyExists { poll_id: victim }
+        );
+        let message = store.get_message(&victim.to_string()).unwrap().unwrap();
+        assert_eq!(message.body, "original");
+        assert_eq!(message.sender_id, "carol");
+        // Duplicate ballot rows / repeated indexes in a stored
+        // record never inflate the tally.
+        let mut forged = stored.clone();
+        forged.votes.push(PollVoteRecord {
+            peer_id: "bob".to_string(),
+            option_indexes: vec![1, 1, 1],
+        });
+        assert_eq!(tally(&forged), vec![0, 1, 0]);
+        assert_eq!(total_ballots(&forged), 1);
         cleanup(&path);
     }
 

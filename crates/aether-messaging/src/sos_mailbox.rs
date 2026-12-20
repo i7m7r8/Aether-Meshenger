@@ -121,12 +121,17 @@ fn verified_sos_frame(frame: &CustomFrame) -> bool {
         SOS_CANCEL_FRAME_KIND => SosCancel::from_custom_frame(frame)
             .ok()
             .flatten()
-            .is_some_and(|cancel| !cancel.alert_id.is_nil() && cancel.verify().is_ok()),
+            .is_some_and(|cancel| {
+                !cancel.alert_id.is_nil()
+                    && valid_peer_id(&cancel.origin_peer_id)
+                    && cancel.verify().is_ok()
+            }),
         SOS_ACK_FRAME_KIND => SosAck::from_custom_frame(frame)
             .ok()
             .flatten()
             .is_some_and(|ack| {
                 !ack.alert_id.is_nil()
+                    && valid_peer_id(&ack.from_peer_id)
                     && valid_peer_id(&ack.target_peer_id)
                     && ack.from_name.len() <= 4096
                     && !ack.from_name.chars().any(char::is_control)

@@ -298,33 +298,72 @@ fn open_exact_regular_file(path: &str, size_bytes: u64) -> io::Result<std::fs::F
 pub struct MediaMailboxReader {
     prefix: Cursor<Vec<u8>>,
     file: io::Take<std::fs::File>,
+    /// Media bytes still owed; EOF before this reaches
+    /// zero is an error, never a truncated deposit.
+    remaining: u64,
 }
 
 impl MediaMailboxReader {
-    /// Open `source.local_path` for deposit/re-seed.
+    /// Open `source.local_path` for deposit/re-seed. The
+    /// opened file is hash-verified on the same handle
+    /// that will stream, then rewound: a verify-by-path
+    /// followed by a separate open would let a swapped
+    /// same-size file deposit wrong bytes under the
+    /// header's hash (receiver finalize then fails until
+    /// expiry). A rename-swap after this open cannot
+    /// affect the handle; in-place truncation mid-stream
+    /// surfaces as a read error instead of a short
+    /// deposit.
     ///
     /// # Errors
-    /// Header validation/serialisation or open failure.
+    /// Header validation/serialisation, open failure, or
+    /// the file not matching the header size + BLAKE3.
     pub fn open(source: &MailboxMediaSource) -> io::Result<Self> {
         source
             .header
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let file = open_exact_regular_file(&source.local_path, source.header.size_bytes)?;
+        let mut file = open_exact_regular_file(&source.local_path, source.header.size_bytes)?;
+        let mut hasher = blake3::Hasher::new();
+        let copied = io::copy(&mut (&file).take(source.header.size_bytes), &mut hasher)?;
+        if copied != source.header.size_bytes
+            || hasher.finalize().to_hex().as_str() != source.header.blake3_hex
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "media source does not match header hash",
+            ));
+        }
+        file.seek(SeekFrom::Start(0))?;
         Ok(Self {
             prefix: Cursor::new(source.header.prefix_bytes()?),
             file: file.take(source.header.size_bytes),
+            remaining: source.header.size_bytes,
         })
     }
 }
 
 impl Read for MediaMailboxReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let read = self.prefix.read(buf)?;
         if read > 0 {
             return Ok(read);
         }
-        self.file.read(buf)
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let read = self.file.read(buf)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "media source shrank while streaming",
+            ));
+        }
+        self.remaining = self.remaining.saturating_sub(read as u64);
+        Ok(read)
     }
 }
 
@@ -569,6 +608,28 @@ mod tests {
         assert!(!verify_media_source(&source));
         let shown = format!("{source:?}");
         assert!(shown.contains("redacted"), "{shown}");
+    }
+
+    #[test]
+    fn reader_open_verifies_hash_and_shrink_errors() {
+        let bytes = b"hello media";
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let file = TempFile::new(bytes);
+        // Same size, wrong bytes: open itself refuses, so
+        // no caller can stream unverified bytes by
+        // skipping a separate verify step (or racing it).
+        let mut source = MailboxMediaSource {
+            local_path: file.shown(),
+            header: header(bytes.len() as u64, &blake3::hash(b"hello MEDIA").to_hex()),
+        };
+        assert!(MediaMailboxReader::open(&source).is_err());
+        source.header = header(bytes.len() as u64, &hash);
+        let mut reader = MediaMailboxReader::open(&source).unwrap();
+        // Truncation after open: read errors instead of
+        // silently ending the deposit short.
+        std::fs::write(&file.0, b"hi").unwrap();
+        let mut out = Vec::new();
+        assert!(reader.read_to_end(&mut out).is_err());
     }
 
     #[test]

@@ -272,9 +272,18 @@ pub fn assess(
     }
     // Earliest re-seed attempt the spacing rules allow.
     let reseed_not_before = |spacing: u64| {
-        health
-            .last_reseed_millis
-            .map_or(0, |at| at.saturating_add(spacing))
+        health.last_reseed_millis.map_or(0, |at| {
+            // Future attempt stamp (clock rollback): it
+            // cannot space anything, and waiting until it
+            // plus the spacing (capped at expiry) would
+            // park a damaged deposit unseeded until expiry.
+            // The re-seed itself re-stamps with `now`.
+            if at > now_millis {
+                0
+            } else {
+                at.saturating_add(spacing)
+            }
+        })
     };
     let reseed_or_wait = |spacing: u64| {
         let not_before = reseed_not_before(spacing);
@@ -440,10 +449,24 @@ pub async fn ensure_seeded(
     env: StorageCheckEnv,
     now_millis: u64,
 ) -> Result<StorageAction, MailboxError> {
+    // A media source whose header names another transfer
+    // (or a kind/media mismatch) can only ever seed a
+    // deposit the recipient refuses on header/manifest
+    // mismatch; fail here instead of re-uploading it
+    // until expiry.
+    let media_consistent = match (&outbox.media, outbox.kind) {
+        (Some(source), crate::dht_mailbox::MailboxPayloadKind::MediaBytes) => {
+            source.header.transfer_id == outbox.message_id
+        }
+        (None, crate::dht_mailbox::MailboxPayloadKind::MediaBytes) => false,
+        (Some(_), _) => false,
+        (None, _) => true,
+    };
     if outbox.message_id != seed.message_id
         || outbox.message_id != health.message_id
         || outbox.to_peer != seed.to_peer
         || outbox.expires_millis != seed.expires_millis
+        || !media_consistent
     {
         return Err(MailboxError::Invalid(
             "storage check entries describe different deposits".into(),
@@ -866,6 +889,15 @@ mod tests {
             StorageAction::Wait {
                 until_millis: NOW + 60_000
             }
+        );
+        // A future re-seed stamp cannot space a damaged
+        // deposit into waiting until expiry.
+        let mut future_reseed = healthy(1);
+        future_reseed.missing_chunks = 1;
+        future_reseed.last_reseed_millis = Some(NOW + DAY);
+        assert_eq!(
+            assess(&entry(1), &future_reseed, StorageCheckEnv::default(), NOW),
+            StorageAction::ReseedNow
         );
         // Future stamps (clock rollback) are stale.
         let mut future = healthy(1);

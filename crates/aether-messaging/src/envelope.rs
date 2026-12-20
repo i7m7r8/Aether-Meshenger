@@ -615,9 +615,34 @@ impl Envelope {
                 self.version
             )));
         }
-        if self.sender.is_empty() {
+        if self.sender.is_empty() || self.sender.len() > 512 {
             return Err(MessagingError::Invalid(
-                "envelope sender must not be empty".into(),
+                "envelope sender must be 1..=512 bytes".into(),
+            ));
+        }
+        // A receipt names its sender in `peer_id`; if that could
+        // differ from the envelope sender, a peer could forge
+        // seen state in another peer's name (receipt poisoning)
+        // on any path that trusts the inner field.
+        if let Some(receipt) = &self.receipt
+            && receipt.peer_id != self.sender
+        {
+            return Err(MessagingError::Invalid(
+                "envelope sender does not match receipt peer".into(),
+            ));
+        }
+        if let Some(reaction) = &self.reaction
+            && (reaction.emoji.is_empty() || reaction.emoji.len() > 256)
+        {
+            return Err(MessagingError::Invalid(
+                "reaction emoji must be 1..=256 bytes".into(),
+            ));
+        }
+        if let Some(custom) = &self.custom
+            && (custom.kind.trim().is_empty() || custom.kind.len() > 128)
+        {
+            return Err(MessagingError::Invalid(
+                "custom frame kind must be 1..=128 bytes".into(),
             ));
         }
         let payloads = usize::from(self.message.is_some())
@@ -1122,5 +1147,19 @@ mod tests {
         envelope.version = 1;
         envelope.conversation_id = Uuid::now_v7();
         assert!(envelope.validate().is_err());
+        // Receipt claiming another peer as its sender is refused
+        // at the envelope layer, not only in session handling.
+        let forged_receipt = Envelope::for_receipt(
+            "peer-a".to_string(),
+            conversation_id,
+            Receipt {
+                message_id: Uuid::now_v7(),
+                peer_id: "peer-b".to_string(),
+                status: crate::types::DeliveryStatus::Read,
+                created_millis: 1,
+            },
+        );
+        assert!(forged_receipt.validate().is_err());
+        assert!(encrypt_envelope(&[7u8; 32], &forged_receipt).is_err());
     }
 }

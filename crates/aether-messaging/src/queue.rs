@@ -14,6 +14,13 @@ use uuid::Uuid;
 /// How long an outgoing message may stay in online retry.
 pub const ONLINE_RETRY_WINDOW_MILLIS: u64 = 120_000;
 
+/// Most messages held for online retry at once. The queue is
+/// in-memory and every entry carries a full message body, so an
+/// uncapped queue is an unbounded memory sink for a flush loop
+/// or a caller enqueueing in a spin; the oldest entry is
+/// evicted past this bound (it is the closest to expiry anyway).
+pub const MAX_QUEUED_MESSAGES: usize = 1_024;
+
 use crate::now_millis;
 
 /// In-memory FIFO of messages awaiting a live send attempt.
@@ -44,6 +51,12 @@ impl OnlineRetryQueue {
         if let Some(slot) = self.messages.iter_mut().find(|m| m.id == message.id) {
             *slot = message;
         } else {
+            // Future-dated entries (clock rollback) sort as
+            // newest and would otherwise never expire or be
+            // evicted; the count bound still applies to them.
+            while self.messages.len() >= MAX_QUEUED_MESSAGES {
+                self.messages.remove(0);
+            }
             self.messages.push(message);
         }
     }
@@ -99,5 +112,21 @@ mod tests {
         assert!(q.is_empty());
         q.enqueue(msg(now_millis()));
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn queue_is_bounded_and_evicts_oldest() {
+        let mut q = OnlineRetryQueue::new();
+        let first = msg(now_millis());
+        let first_id = first.id;
+        q.enqueue(first);
+        for _ in 0..MAX_QUEUED_MESSAGES {
+            q.enqueue(msg(now_millis()));
+        }
+        assert_eq!(q.len(), MAX_QUEUED_MESSAGES);
+        assert!(
+            q.snapshot().iter().all(|m| m.id != first_id),
+            "oldest entry evicted past the cap"
+        );
     }
 }

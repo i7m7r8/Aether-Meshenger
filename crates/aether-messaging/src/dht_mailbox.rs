@@ -126,6 +126,12 @@ const STATE_TOMBSTONE: u8 = 2;
 const STATE_SEGMENT: u8 = 3;
 const SLOT_PLAINTEXT_BYTES: usize = 128;
 const PUBLISH_BATCH: usize = 8;
+/// Largest payload [`fetch_payload`] will hold in RAM.
+/// The deposit itself stays uncapped: larger payloads
+/// must stream through [`fetch_payload_to_writer`] into
+/// a spool, so a pair member depositing a huge envelope
+/// cannot OOM the recipient's auto-poll.
+const MAX_IN_MEMORY_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const SEQ_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const ACK_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -365,7 +371,8 @@ impl MailboxManifest {
         // the promised maximum (replayable long after the
         // recipient's dedupe retention), is not a deposit
         // this build ever seals and must not be fetched.
-        if self.payload_len == 0
+        if self.message_id.is_nil()
+            || self.payload_len == 0
             || self.chunk_count == 0
             || self.slot >= MANIFEST_SLOTS
             || u64::from(self.chunk_count) != mailbox_chunk_count(self.sealed_len)
@@ -528,7 +535,7 @@ pub enum ManifestSlotState {
 }
 
 /// One unacked deposit the sender keeps auto-seeding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxOutboxEntry {
     /// Recipient peer id.
     pub to_peer: String,
@@ -552,6 +559,28 @@ pub struct MailboxOutboxEntry {
     /// never bytes). `serde(default)` for old outboxes.
     #[serde(default)]
     pub media: Option<crate::media_mailbox::MailboxMediaSource>,
+}
+
+impl std::fmt::Debug for MailboxOutboxEntry {
+    /// Redacted: `payload` is plaintext user content
+    /// (envelope/SOS JSON) and must never reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailboxOutboxEntry")
+            .field("to_peer", &self.to_peer)
+            .field("message_id", &self.message_id)
+            .field("slot", &self.slot)
+            .field("epoch", &self.epoch)
+            .field("last_seq", &self.last_seq)
+            .field("last_published_millis", &self.last_published_millis)
+            .field("expires_millis", &self.expires_millis)
+            .field(
+                "payload",
+                &format_args!("[{} bytes redacted]", self.payload.len()),
+            )
+            .field("kind", &self.kind)
+            .field("media", &self.media)
+            .finish()
+    }
 }
 
 impl MailboxOutboxEntry {
@@ -960,6 +989,9 @@ pub fn seal_payload(
 ) -> Result<SealedPayload> {
     check_parties(sender, recipient)?;
     check_slot(slot)?;
+    if message_id.is_nil() {
+        return Err(invalid("mailbox message id is nil"));
+    }
     if payload.is_empty() {
         return Err(invalid("mailbox payload must not be empty"));
     }
@@ -1211,7 +1243,7 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
     let padding_zero = |from: usize| bytes[from..].iter().all(|byte| *byte == 0);
     match bytes[7] {
         STATE_TOMBSTONE => {
-            if version != VERSION || !padding_zero(24) {
+            if version != VERSION || message_id.is_nil() || !padding_zero(24) {
                 return Err(invalid("mailbox tombstone layout inconsistent"));
             }
             Ok(ManifestSlotState::Tombstone { message_id })
@@ -1453,14 +1485,46 @@ async fn probe_slot(
     (next_seq(now_millis, last_seq, existing_seq), state)
 }
 
-/// Whether the probed slot already acked `message_id`:
-/// publishing over that tombstone would resurrect a
-/// delivered deposit and burn a full re-upload.
-fn slot_acked(state: Option<&ManifestSlotState>, message_id: Uuid) -> bool {
-    matches!(
-        state,
-        Some(ManifestSlotState::Tombstone { message_id: acked }) if *acked == message_id
-    )
+/// Whether publishing `message_id` into the probed slot
+/// would resurrect or clobber something: the probe timed
+/// out (occupant unknown — it may be this deposit's ack
+/// tombstone or a newer live deposit that reused the
+/// slot, and a blind publish with a wall-clock seq can
+/// beat both), the slot already acked this deposit, or
+/// a different live deposit occupies it (double slot
+/// allocation across devices/backups must lose the
+/// newcomer, never the deposit already visible). An
+/// expired or invalid occupant may be overwritten: it
+/// can never be fetched again either way.
+fn slot_blocks_publish(
+    state: Option<&ManifestSlotState>,
+    message_id: Uuid,
+    now_millis: u64,
+) -> bool {
+    match state {
+        None => true,
+        Some(ManifestSlotState::Tombstone { message_id: acked }) => *acked == message_id,
+        Some(ManifestSlotState::Manifest(manifest)) => {
+            manifest.message_id != message_id && manifest.is_live(now_millis)
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether acking `message_id` may tombstone the probed
+/// slot: only when it is empty or still holds (or
+/// already acked) exactly this deposit. A timed-out
+/// probe, a different deposit (live, expired or
+/// future-dated), another deposit's tombstone, or
+/// undecodable bytes (possibly a newer build's manifest)
+/// must never be clobbered by a stale ack.
+fn slot_allows_ack(state: Option<&ManifestSlotState>, message_id: Uuid) -> bool {
+    match state {
+        Some(ManifestSlotState::Empty) => true,
+        Some(ManifestSlotState::Manifest(manifest)) => manifest.message_id == message_id,
+        Some(ManifestSlotState::Tombstone { message_id: acked }) => *acked == message_id,
+        _ => false,
+    }
 }
 
 /// Publish chunk records `start_index..` in bounded
@@ -1612,10 +1676,11 @@ pub async fn publish_payload(
         SEQ_PROBE_TIMEOUT,
     )
     .await;
-    if slot_acked(occupant.as_ref(), sealed.manifest.message_id) {
-        // Already delivered and acked: stored nowhere on
-        // purpose, `min_stored_at == 0` is the retry/stop
-        // signal callers already honour.
+    if slot_blocks_publish(occupant.as_ref(), sealed.manifest.message_id, now_millis) {
+        // Acked, occupied by a different live deposit, or
+        // probe timed out: stored nowhere on purpose,
+        // `min_stored_at == 0` is the retry/stop signal
+        // callers already honour.
         return Ok((ReceiptBuilder::new().finish(), seq));
     }
     let mut builder = ReceiptBuilder::new();
@@ -1654,7 +1719,7 @@ pub async fn publish_payload(
 
 /// Parameters for one streaming deposit; see
 /// [`publish_payload_streaming`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MailboxStreamingDeposit<'a> {
     /// Pairwise session secret.
     pub secret: &'a [u8; 32],
@@ -1674,6 +1739,24 @@ pub struct MailboxStreamingDeposit<'a> {
     pub ttl_millis: u64,
     /// Seq of the previous publish round (0 if none).
     pub last_seq: i64,
+}
+
+impl std::fmt::Debug for MailboxStreamingDeposit<'_> {
+    /// Redacted: the pairwise secret is a bearer key for
+    /// the whole direction and must never reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailboxStreamingDeposit")
+            .field("secret", &"[redacted]")
+            .field("from_peer", &self.from_peer)
+            .field("to_peer", &self.to_peer)
+            .field("slot", &self.slot)
+            .field("message_id", &self.message_id)
+            .field("kind", &self.kind)
+            .field("now_millis", &self.now_millis)
+            .field("ttl_millis", &self.ttl_millis)
+            .field("last_seq", &self.last_seq)
+            .finish()
+    }
 }
 
 /// Read up to `limit` bytes from `reader`; `Ok(None)` at
@@ -1726,6 +1809,9 @@ pub async fn publish_payload_streaming(
 ) -> Result<(MailboxPublishReceipt, i64, Option<MailboxManifest>)> {
     check_parties(deposit.from_peer, deposit.to_peer)?;
     check_slot(deposit.slot)?;
+    if deposit.message_id.is_nil() {
+        return Err(invalid("mailbox message id is nil"));
+    }
     if deposit.ttl_millis == 0 || deposit.ttl_millis > MAX_MAILBOX_TTL_MILLIS {
         return Err(invalid("mailbox TTL out of range"));
     }
@@ -1749,9 +1835,10 @@ pub async fn publish_payload_streaming(
         SEQ_PROBE_TIMEOUT,
     )
     .await;
-    if slot_acked(occupant.as_ref(), deposit.message_id) {
-        // Acked already: do not even read the stream, let
-        // alone re-upload it over the tombstone.
+    if slot_blocks_publish(occupant.as_ref(), deposit.message_id, deposit.now_millis) {
+        // Acked, occupied, or probe timed out: do not even
+        // read the stream, let alone re-upload it over an
+        // occupant we cannot identify.
         return Ok((ReceiptBuilder::new().finish(), seq, None));
     }
     let expires_millis = deposit.now_millis.saturating_add(deposit.ttl_millis);
@@ -1947,6 +2034,17 @@ pub async fn read_manifest_slot(
                 return ManifestSlotState::Invalid;
             };
             match decode_slot_plaintext(&plaintext, slot) {
+                // Future-dated beyond skew is forged, not
+                // expired: reporting `Expired` would make
+                // the keeper treat the slot as blocked
+                // until the forged expiry (potentially
+                // years out) instead of re-seeding over it.
+                Ok(ManifestSlotState::Manifest(manifest))
+                    if manifest.created_millis
+                        > now_millis.saturating_add(MAILBOX_MAX_SKEW_MILLIS) =>
+                {
+                    ManifestSlotState::Invalid
+                }
                 Ok(ManifestSlotState::Manifest(manifest)) if !manifest.is_live(now_millis) => {
                     ManifestSlotState::Expired {
                         message_id: manifest.message_id,
@@ -2269,11 +2367,14 @@ pub async fn fetch_payload_to_writer(
 
 /// Fetch + unseal a manifest's payload into memory.
 /// `Ok(None)` = not yet whole on the DHT; retry next poll,
-/// never "message does not exist". For large payloads
-/// prefer [`fetch_payload_to_writer`] with a spool file.
+/// never "message does not exist". Payloads past the
+/// in-memory bound are refused before any chunk is
+/// fetched — use [`fetch_payload_to_writer`] with a
+/// spool file for those (the deposit stays uncapped).
 ///
 /// # Errors
-/// Invalid parties/slot/geometry or unseal failure.
+/// Invalid parties/slot/geometry, payload past the
+/// in-memory bound, or unseal failure.
 pub async fn fetch_payload(
     dht: &RendezvousDht,
     secret: &[u8; 32],
@@ -2283,6 +2384,11 @@ pub async fn fetch_payload(
     manifest: &MailboxManifest,
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>> {
+    if manifest.payload_len > MAX_IN_MEMORY_PAYLOAD_BYTES {
+        return Err(invalid(
+            "mailbox payload too large for in-memory fetch; stream to a spool",
+        ));
+    }
     let mut payload = Vec::new();
     match fetch_payload_to_writer(
         dht,
@@ -2303,9 +2409,10 @@ pub async fn fetch_payload(
 
 /// Ack a deposit: sealed tombstone over its manifest slot,
 /// seq probed so it beats the manifest despite clock skew.
-/// If the slot has since been reused by a different live
-/// deposit, nothing is published (`items == 0`): acking
-/// the old message must not tombstone the new one.
+/// If the slot has since been reused by a different
+/// deposit, holds undecodable bytes, or the probe timed
+/// out, nothing is published (`items == 0`): acking the
+/// old message must not tombstone whatever is there now.
 /// Best-effort: a lost ack only means republish + dedupe.
 ///
 /// # Errors
@@ -2323,6 +2430,9 @@ pub async fn ack_manifest_slot(
 ) -> Result<MailboxPublishReceipt> {
     check_parties(sender, recipient)?;
     check_slot(slot)?;
+    if message_id.is_nil() {
+        return Err(invalid("mailbox message id is nil"));
+    }
     let seed = manifest_signing_seed(secret, sender, recipient, epoch, slot);
     let (seq, occupant) = probe_slot(
         dht,
@@ -2336,10 +2446,8 @@ pub async fn ack_manifest_slot(
         ACK_PROBE_TIMEOUT,
     )
     .await;
-    if let Some(ManifestSlotState::Manifest(manifest)) = &occupant
-        && manifest.message_id != message_id
-        && manifest.is_live(now_millis)
-    {
+    let _ = now_millis; // occupant identity, not liveness, gates the ack
+    if !slot_allows_ack(occupant.as_ref(), message_id) {
         return Ok(ReceiptBuilder::new().finish());
     }
     let value = tombstone_slot_value(secret, sender, recipient, epoch, slot, message_id)?;
@@ -2835,6 +2943,76 @@ mod tests {
         assert!(book.contains(Uuid::from_u128(2)));
         book.upsert(entry(3, 1));
         assert_eq!(book.entries.len(), 2);
+    }
+
+    #[test]
+    fn slot_guards_never_clobber_unknown_or_foreign_occupants() {
+        let sealed = seal(b"hello mailbox");
+        let mine = sealed.manifest.clone();
+        let mut foreign = mine.clone();
+        foreign.message_id = Uuid::from_u128(99);
+        let live_foreign = ManifestSlotState::Manifest(foreign.clone());
+        // Probe timeout: occupant unknown, publish and ack
+        // both stand down instead of blindly overwriting.
+        assert!(slot_blocks_publish(None, mine.message_id, NOW));
+        assert!(!slot_allows_ack(None, mine.message_id));
+        // A different live deposit owns the slot.
+        assert!(slot_blocks_publish(
+            Some(&live_foreign),
+            mine.message_id,
+            NOW
+        ));
+        assert!(!slot_allows_ack(Some(&live_foreign), mine.message_id));
+        // Expired foreign occupant may be overwritten by a
+        // publish, but a stale ack still must not touch it.
+        assert!(!slot_blocks_publish(
+            Some(&live_foreign),
+            mine.message_id,
+            foreign.expires_millis
+        ));
+        // Own manifest / own tombstone / empty slot ack fine;
+        // another deposit's tombstone and invalid bytes do not.
+        let own = ManifestSlotState::Manifest(mine.clone());
+        assert!(!slot_blocks_publish(Some(&own), mine.message_id, NOW));
+        assert!(slot_allows_ack(Some(&own), mine.message_id));
+        let acked = ManifestSlotState::Tombstone {
+            message_id: mine.message_id,
+        };
+        assert!(slot_blocks_publish(Some(&acked), mine.message_id, NOW));
+        assert!(slot_allows_ack(Some(&acked), mine.message_id));
+        let foreign_ack = ManifestSlotState::Tombstone {
+            message_id: foreign.message_id,
+        };
+        assert!(!slot_allows_ack(Some(&foreign_ack), mine.message_id));
+        assert!(!slot_allows_ack(
+            Some(&ManifestSlotState::Invalid),
+            mine.message_id
+        ));
+        assert!(slot_allows_ack(
+            Some(&ManifestSlotState::Empty),
+            mine.message_id
+        ));
+        // Nil ids are never a deposit or an ack.
+        let mut nil = mine;
+        nil.message_id = Uuid::nil();
+        assert!(!nil.is_structurally_valid());
+        let nil_tombstone = encode_slot_plaintext(STATE_TOMBSTONE, None, Uuid::nil());
+        assert!(decode_slot_plaintext(&nil_tombstone, 1).is_err());
+        assert!(
+            seal_payload(
+                &SECRET,
+                "alice",
+                "bob",
+                1,
+                mailbox_epoch(NOW),
+                Uuid::nil(),
+                MailboxPayloadKind::Envelope,
+                b"x",
+                NOW,
+                DEFAULT_MAILBOX_TTL_MILLIS,
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -13,10 +13,54 @@ use std::collections::HashSet;
 
 use aether_store::Store;
 use aether_store::records::{ConversationRecord, MessageRecord};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::envelope::PinStateFrame;
 use crate::{MessagingError, Result, now_millis};
+
+/// Clock-skew allowance for a remote pin state's
+/// `updated_millis`: a frame dated further into the future
+/// is dropped, never applied, so it cannot poison the
+/// anti-replay watermark and block every later pin update.
+const PIN_STATE_MAX_SKEW_MILLIS: u64 = 5 * 60 * 1000;
+
+/// Newest pin state applied (or produced locally) for one
+/// conversation. Last-writer-wins needs this watermark: a
+/// re-delivered older pin state (mailbox copy landing after
+/// a newer unpin) must not resurrect stale pins.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct PinWatermark {
+    millis: u64,
+    /// Produced by a local pin/unpin (so
+    /// [`current_pin_state`] re-broadcasts that exact stamp)
+    /// rather than applied from a peer.
+    local: bool,
+}
+
+fn watermark_key(conversation_id: Uuid) -> String {
+    format!("pin_state_watermark:{conversation_id}")
+}
+
+fn load_watermark(store: &Store, conversation_id: Uuid) -> Result<Option<PinWatermark>> {
+    Ok(store.get_app_state(&watermark_key(conversation_id))?)
+}
+
+/// Record a local pin/unpin as the newest pin state,
+/// strictly newer than anything applied so far, and return
+/// its stamp for the broadcast frame.
+fn bump_local_watermark(store: &Store, conversation_id: Uuid) -> Result<u64> {
+    let previous = load_watermark(store, conversation_id)?.map_or(0, |mark| mark.millis);
+    let millis = now_millis().max(previous.saturating_add(1));
+    store.put_app_state(
+        &watermark_key(conversation_id),
+        &PinWatermark {
+            millis,
+            local: true,
+        },
+    )?;
+    Ok(millis)
+}
 
 /// Load a conversation record, or an error naming it.
 fn conversation(store: &Store, conversation_id: Uuid) -> Result<ConversationRecord> {
@@ -41,10 +85,18 @@ pub fn pinned_ids(store: &Store, conversation_id: Uuid) -> Result<Vec<String>> {
 ///
 /// Returns an error when the conversation is unknown.
 pub fn current_pin_state(store: &Store, conversation_id: Uuid) -> Result<PinStateFrame> {
+    let pinned_message_ids = pinned_ids(store, conversation_id)?;
+    // A locally produced state keeps its bump stamp (newer
+    // than any peer state it superseded, even under clock
+    // skew); otherwise stamp now.
+    let updated_millis = match load_watermark(store, conversation_id)? {
+        Some(mark) if mark.local => mark.millis,
+        _ => now_millis(),
+    };
     Ok(PinStateFrame {
         conversation_id,
-        pinned_message_ids: pinned_ids(store, conversation_id)?,
-        updated_millis: now_millis(),
+        pinned_message_ids,
+        updated_millis,
     })
 }
 
@@ -72,6 +124,7 @@ pub fn pin_message(store: &Store, conversation_id: Uuid, message_id: Uuid) -> Re
     if !record.pinned_message_ids.contains(&id) {
         record.pinned_message_ids.push(id);
         store.put_conversation(&record)?;
+        bump_local_watermark(store, conversation_id)?;
     }
     Ok(record.pinned_message_ids)
 }
@@ -95,6 +148,7 @@ pub fn unpin_message(
     if record.pinned_message_ids.contains(&id) {
         record.pinned_message_ids.retain(|pinned| pinned != &id);
         store.put_conversation(&record)?;
+        bump_local_watermark(store, conversation_id)?;
     }
     Ok(record.pinned_message_ids)
 }
@@ -126,6 +180,18 @@ pub fn list_pinned(store: &Store, conversation_id: Uuid) -> Result<Vec<MessageRe
 /// store fails.
 pub fn apply_remote_pin_state(store: &Store, frame: &PinStateFrame) -> Result<Vec<String>> {
     let mut record = conversation(store, frame.conversation_id)?;
+    // Anti-replay / last-writer-wins: a stale or duplicate
+    // state never overwrites a newer one, and a future-dated
+    // state is dropped instead of poisoning the watermark.
+    // Either way the current list stands and is returned.
+    if frame.updated_millis > now_millis().saturating_add(PIN_STATE_MAX_SKEW_MILLIS) {
+        return Ok(record.pinned_message_ids);
+    }
+    if let Some(mark) = load_watermark(store, frame.conversation_id)?
+        && frame.updated_millis <= mark.millis
+    {
+        return Ok(record.pinned_message_ids);
+    }
     let mut applied = Vec::new();
     // Dedupe through a set: pin lists are unlimited, and a
     // peer-supplied frame must not make applying it quadratic.
@@ -134,7 +200,11 @@ pub fn apply_remote_pin_state(store: &Store, frame: &PinStateFrame) -> Result<Ve
         if !seen.insert(id.as_str()) {
             continue;
         }
-        if let Some(message) = store.get_message(id)?
+        // Only canonical message ids can be pinned; anything
+        // else is dropped without a store lookup, so a frame
+        // full of huge junk ids costs no per-id store work.
+        if Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == *id)
+            && let Some(message) = store.get_message(id)?
             && message.conversation_id == frame.conversation_id.to_string()
         {
             applied.push(id.clone());
@@ -142,6 +212,13 @@ pub fn apply_remote_pin_state(store: &Store, frame: &PinStateFrame) -> Result<Ve
     }
     record.pinned_message_ids = applied;
     store.put_conversation(&record)?;
+    store.put_app_state(
+        &watermark_key(frame.conversation_id),
+        &PinWatermark {
+            millis: frame.updated_millis,
+            local: false,
+        },
+    )?;
     Ok(record.pinned_message_ids)
 }
 
@@ -327,6 +404,70 @@ mod tests {
             )
             .is_err()
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn stale_and_future_pin_states_never_overwrite_newer() {
+        let (store, path) = temp_store("stale");
+        let conv = Uuid::now_v7();
+        put_conversation(&store, conv);
+        let m1 = Uuid::now_v7();
+        let m2 = Uuid::now_v7();
+        put_message(&store, m1, conv, "one");
+        put_message(&store, m2, conv, "two");
+        let now = now_millis();
+        // Newer state first (unpin-all at `now`), then a
+        // re-delivered older state: pins stay cleared.
+        let applied = apply_remote_pin_state(
+            &store,
+            &PinStateFrame {
+                conversation_id: conv,
+                pinned_message_ids: vec![m2.to_string()],
+                updated_millis: now,
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![m2.to_string()]);
+        let applied = apply_remote_pin_state(
+            &store,
+            &PinStateFrame {
+                conversation_id: conv,
+                pinned_message_ids: vec![m1.to_string()],
+                updated_millis: now - 1_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![m2.to_string()], "stale state dropped");
+        // A future-dated state is dropped and does not poison
+        // the watermark: the next honest update still applies.
+        let applied = apply_remote_pin_state(
+            &store,
+            &PinStateFrame {
+                conversation_id: conv,
+                pinned_message_ids: Vec::new(),
+                updated_millis: u64::MAX,
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![m2.to_string()], "future state dropped");
+        let applied = apply_remote_pin_state(
+            &store,
+            &PinStateFrame {
+                conversation_id: conv,
+                pinned_message_ids: vec![m1.to_string()],
+                updated_millis: now + 1_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![m1.to_string()]);
+        // A local unpin stamps strictly newer than the applied
+        // peer state, so its broadcast wins on peers that saw
+        // that state.
+        unpin_message(&store, conv, m1).unwrap();
+        let frame = current_pin_state(&store, conv).unwrap();
+        assert!(frame.updated_millis > now + 1_000);
+        assert!(frame.pinned_message_ids.is_empty());
         cleanup(&path);
     }
 

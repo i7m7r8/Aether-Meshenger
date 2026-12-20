@@ -112,8 +112,13 @@ pub struct ChannelMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Result of a join request.
 pub enum JoinOutcome {
-    /// Joined immediately.
+    /// Joined immediately (newly added subscriber).
     Joined,
+    /// Already a subscriber: nothing changed. Distinct from
+    /// [`JoinOutcome::Joined`] so callers do not re-distribute
+    /// the group key / re-push history on every replayed or
+    /// repeated join request from an existing subscriber.
+    AlreadyJoined,
     /// Waiting for an admin to approve.
     PendingApproval,
     /// Refused, with an honest reason for the UI.
@@ -259,7 +264,7 @@ impl ChannelState {
             // skip approval on a later rejoin after leaving.
             self.invited.remove(peer);
             self.pending_join.remove(peer);
-            return JoinOutcome::Joined;
+            return JoinOutcome::AlreadyJoined;
         }
         if !self.admins.iter().any(|admin| self.is_admin(admin)) {
             // Dissolved/ownerless with no admin to distribute
@@ -624,8 +629,15 @@ impl ChannelState {
         local.max(usize::try_from(reported).unwrap_or(usize::MAX))
     }
     /// Merge an admin-reported aggregate count (monotonic).
-    /// Returns true when the count grew.
+    /// Returns true when the count grew. The count is clipped
+    /// to the current subscriber count: views are deduplicated
+    /// per subscriber, so a larger report is forged or poisoned
+    /// and must not pin the count at an absurd value forever
+    /// (merges never shrink). A stale local roster can clip a
+    /// legitimate count, but a later report after the roster
+    /// catches up grows it again.
     pub fn merge_reported_view_count(&mut self, post_id: &str, count: u64) -> bool {
+        let count = count.min(self.subscribers.len() as u64);
         if post_id.is_empty() || count == 0 {
             return false;
         }
@@ -862,10 +874,13 @@ impl ChannelFrame {
             .join_secret
             .as_ref()
             .is_some_and(|secret| !secret.is_empty());
+        // Post ids are message UUIDs (see the `view` builder);
+        // anything else is a forged key for the view maps,
+        // whose entries persist per distinct post id.
         let has_post = parsed
             .post_id
             .as_ref()
-            .is_some_and(|post_id| !post_id.is_empty());
+            .is_some_and(|post_id| Uuid::parse_str(post_id).is_ok());
         let well_formed = !parsed.channel_id.is_empty()
             && !parsed.peer_id.is_empty()
             && match parsed.action {
@@ -936,17 +951,32 @@ impl ChannelState {
             return "ignored: frame is future-dated";
         }
         match frame.action {
+            // Join requests go to admins only: a plain
+            // subscriber applying one would add the joiner to
+            // their roster and (in the app) hand out the group
+            // key and history, bypassing admin approval/bans
+            // their local state may not know about.
             ChannelAction::JoinRequest => {
+                if !self.is_admin(local_peer) {
+                    return "ignored: join requests go to admins only";
+                }
                 match self.request_join(
                     envelope_sender,
                     frame.join_secret.as_deref().unwrap_or_default(),
                 ) {
                     JoinOutcome::Joined => "joined",
+                    JoinOutcome::AlreadyJoined => "already subscribed",
                     JoinOutcome::PendingApproval => "pending approval",
                     JoinOutcome::Rejected(reason) => reason,
                 }
             }
+            // Leave frames likewise go to admins (key rotation
+            // is theirs); applying one on a subscriber only
+            // desyncs that subscriber's roster.
             ChannelAction::Leave => {
+                if !self.is_admin(local_peer) {
+                    return "ignored: leave frames go to admins only";
+                }
                 if self.leave(envelope_sender) {
                     "left"
                 } else {
@@ -1294,5 +1324,60 @@ mod tests {
         // Banned viewers do not count.
         admin.ban("owner", "bob");
         assert_eq!(admin.record_view(&post.to_string(), "bob"), 2);
+    }
+
+    #[test]
+    fn join_and_leave_frames_are_admin_only_and_rejoin_is_distinct() {
+        let mut s = state(ChannelVisibility::Public, JoinPolicy::Open);
+        assert_eq!(s.request_join("alice", "s3cret"), JoinOutcome::Joined);
+        // A join request delivered to a plain subscriber must
+        // not add the joiner (the app would hand them the
+        // group key + history on a "joined" outcome).
+        let join = ChannelFrame::join_request("chan-1".into(), "mallory".into(), "s3cret".into());
+        assert_eq!(
+            s.apply_remote_frame("alice", "mallory", &join),
+            "ignored: join requests go to admins only"
+        );
+        assert!(!s.subscribers.contains("mallory"));
+        // Same for a leave frame reaching a subscriber.
+        let leave = ChannelFrame::leave("chan-1".into(), "alice".into());
+        assert_eq!(
+            s.apply_remote_frame("alice", "alice", &leave),
+            "ignored: leave frames go to admins only"
+        );
+        assert!(s.subscribers.contains("alice"));
+        // An existing subscriber re-requesting is distinct
+        // from a new join, so no key/history re-push triggers.
+        assert_eq!(
+            s.request_join("alice", "s3cret"),
+            JoinOutcome::AlreadyJoined
+        );
+        let rejoin = ChannelFrame::join_request("chan-1".into(), "alice".into(), "s3cret".into());
+        assert_eq!(
+            s.apply_remote_frame("owner", "alice", &rejoin),
+            "already subscribed"
+        );
+    }
+
+    #[test]
+    fn reported_view_counts_are_clipped_to_subscriber_count() {
+        let mut s = state(ChannelVisibility::Public, JoinPolicy::Open);
+        s.request_join("alice", "s3cret");
+        // Roster is owner + alice: a forged/poisoned report
+        // cannot pin the count above the possible viewers.
+        assert!(s.merge_reported_view_count("p1", u64::MAX));
+        assert_eq!(s.view_count("p1"), 2);
+        let post = Uuid::now_v7();
+        let forged =
+            ChannelFrame::view_count("chan-1".into(), "owner".into(), &post.to_string(), 99);
+        assert_eq!(
+            s.apply_remote_frame("alice", "owner", &forged),
+            "view count updated"
+        );
+        assert_eq!(s.view_count(&post.to_string()), 2);
+        // A non-UUID post id is malformed on the wire.
+        let mut bad = ChannelFrame::view("chan-1".into(), "alice".into(), post);
+        bad.post_id = Some("not-a-uuid".into());
+        assert!(ChannelFrame::from_custom_frame(&bad.to_custom_frame().unwrap()).is_err());
     }
 }
