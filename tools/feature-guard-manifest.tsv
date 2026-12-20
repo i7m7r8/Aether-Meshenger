@@ -223,7 +223,7 @@ crates/aether-messaging/src/route_hops.rs	197
 crates/aether-messaging/src/saved.rs	93
 crates/aether-messaging/src/schedule.rs	255
 crates/aether-messaging/src/seen.rs	400
-crates/aether-messaging/src/session.rs	1910
+crates/aether-messaging/src/session.rs	2400
 crates/aether-messaging/src/sos.rs	1013
 crates/aether-messaging/src/sos_mailbox.rs	189
 crates/aether-messaging/src/stories.rs	622
