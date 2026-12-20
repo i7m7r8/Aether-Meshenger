@@ -145,12 +145,12 @@ pub(crate) fn load_passphrase(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let plain = aether_crypto::aead::decrypt(store_key, &sealed, PASSPHRASE_AAD).map_err(|_| {
+    let plain = Zeroizing::new(aether_crypto::aead::decrypt(store_key, &sealed, PASSPHRASE_AAD).map_err(|_| {
         anyhow::anyhow!(
             "stored auto-backup passphrase no longer decrypts (store key changed?) — set it again"
         )
-    })?;
-    let text = String::from_utf8(plain)
+    })?);
+    let text = String::from_utf8(plain.to_vec())
         .map_err(|_| anyhow::anyhow!("stored auto-backup passphrase is corrupt — set it again"))?;
     Ok(Some(Zeroizing::new(text)))
 }
@@ -214,14 +214,16 @@ fn update_extra(state: &AppState, change: impl FnOnce(&mut ExtraSettings)) {
     let mut extra = state
         .extra_settings
         .lock()
-        .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     change(&mut extra);
     if let Err(e) = save_extra_settings(&state.store, &state.data_dir, &extra) {
         warn!("auto backup: could not persist settings: {e}");
     }
-    if let Ok(mut guard) = state.extra_settings.lock() {
-        *guard = extra;
-    }
+    *state
+        .extra_settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = extra;
 }
 
 pub(crate) fn set_schedule(state: &AppState, days: u32) {
@@ -304,7 +306,8 @@ fn run_backup(state: Arc<AppState>) {
             let extra = state
                 .extra_settings
                 .lock()
-                .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let path = dir.join(backup_file_name(now_millis()));
             crate::export_backup(&state.store, &state.identity, &extra, &path, &passphrase)?;
             let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
@@ -348,7 +351,8 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     let extra = state
         .extra_settings
         .lock()
-        .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     if !is_due(&extra, now) || !has_passphrase(&state.data_dir) {
         return;
     }
