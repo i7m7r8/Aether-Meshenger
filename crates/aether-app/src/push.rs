@@ -423,6 +423,13 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
 /// peers stop pinging a dead distributor). Spawned on the runtime
 /// because the unregister path awaits the node channel.
 pub fn apply_notifications_setting(state: &Arc<AppState>) {
+    if notifications_enabled(state) {
+        // Turning notifications on must also (re-)ask Android
+        // for POST_NOTIFICATIONS: the startup ask happens once,
+        // and a denial there silently dropped every contact /
+        // message / call notification afterwards.
+        crate::android::request_notification_permission();
+    }
     let state_clone = state.clone();
     state.runtime.spawn(async move {
         if notifications_enabled(&state_clone) {
@@ -1485,7 +1492,10 @@ fn android_push_bool_or(method: &str, fallback: bool) -> bool {
                 vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
                     // Safety: as in `discover_distributors`.
                     let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-                    let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+                    let class = crate::android::load_app_class_current(
+                        env,
+                        "org.aether.PushNotifications",
+                    )?;
                     env.call_static_method(
                         class,
                         jni::jni_str!($name),
@@ -1593,7 +1603,7 @@ pub fn discover_distributors() -> Vec<String> {
             // reference, and the wrapper is a non-owning borrow
             // tied to this JNI frame.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushConnector"))?;
+            let class = crate::android::load_app_class_current(env, "org.aether.PushConnector")?;
             let result = env
                 .call_static_method(
                     class,
@@ -1668,7 +1678,7 @@ fn call_push_connector_bool(method: &str, distributor: &str, token: &str) -> boo
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushConnector"))?;
+            let class = crate::android::load_app_class_current(env, "org.aether.PushConnector")?;
             let distributor = env.new_string(distributor)?;
             let token = env.new_string(token)?;
             env.call_static_method(
@@ -1704,7 +1714,7 @@ pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class = crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             let title = env.new_string(&request.title)?;
             let body = env.new_string(&request.body)?;
             let conversation_id = env.new_string(&request.conversation_id)?;
@@ -1759,7 +1769,8 @@ pub fn cancel_conversation_notification(conversation_id: &str) -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             let conversation_id = env.new_string(conversation_id)?;
             env.call_static_method(
                 class,
@@ -1793,7 +1804,7 @@ pub fn show_missed_call_notification(request: &MissedCallRequest) -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class = crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             let title = env.new_string(&request.title)?;
             let body = env.new_string(&request.body)?;
             let peer_id = env.new_string(&request.peer_id)?;
@@ -1851,7 +1862,8 @@ pub fn cancel_all_missed_call_notifications() -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             env.call_static_method(
                 class,
                 jni::jni_str!("cancelAllMissedCallNotifications"),
@@ -1882,7 +1894,7 @@ pub fn show_incoming_call_notification(request: &IncomingCallRequest) -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class = crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             let title = env.new_string(&request.title)?;
             let body = env.new_string(&request.body)?;
             let peer_id = env.new_string(&request.peer_id)?;
@@ -1929,7 +1941,8 @@ pub fn cancel_incoming_call_notification() -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             env.call_static_method(
                 class,
                 jni::jni_str!("cancelIncomingCallNotification"),
@@ -1962,7 +1975,8 @@ fn call_push_notifications_bool(method: &str, arg: &str) -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             let arg = env.new_string(arg)?;
             env.call_static_method(
                 class,
@@ -1995,7 +2009,8 @@ pub fn play_ringtone() -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             env.call_static_method(
                 class,
                 jni::jni_str!("playRingtone"),
@@ -2023,7 +2038,8 @@ pub fn play_ringtone() -> bool {
 pub fn stop_ringtone() {
     let Some(outcome) = with_android_vm(|vm, _activity_raw| {
         vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             env.call_static_method(
                 class,
                 jni::jni_str!("stopRingtone"),
@@ -2057,7 +2073,7 @@ pub fn register_push_natives() {
         return;
     };
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let class = env.find_class(jni::jni_str!("org/aether/PushReceiver"))?;
+        let class = crate::android::load_app_class_current(env, "org.aether.PushReceiver")?;
         // Safety: each function matches the declared signature
         // exactly (see its docs), and each method is registered
         // on the class it belongs to.
@@ -2104,7 +2120,7 @@ pub fn register_push_natives() {
         // Notification actions (Reply / Mark as read) and
         // tap-to-open natives, same registration pattern.
         let action_class =
-            env.find_class(jni::jni_str!("org/aether/NotificationActionReceiver"))?;
+            crate::android::load_app_class_current(env, "org.aether.NotificationActionReceiver")?;
         // Safety: signatures match the Java declarations exactly.
         let action_methods = [
             unsafe {
@@ -2153,7 +2169,8 @@ pub fn register_push_natives() {
         unsafe {
             env.register_native_methods(action_class, &action_methods)?;
         }
-        let open_class = env.find_class(jni::jni_str!("org/aether/NotificationOpenActivity"))?;
+        let open_class =
+            crate::android::load_app_class_current(env, "org.aether.NotificationOpenActivity")?;
         // Safety: signature matches the Java declaration exactly.
         let open_methods = [
             unsafe {
@@ -2600,7 +2617,8 @@ fn consume_pending_notification_actions() -> Vec<(String, String, String)> {
         vm.attach_current_thread(|env| -> jni::errors::Result<Vec<String>> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             let result = env
                 .call_static_method(
                     class,
@@ -2653,7 +2671,8 @@ fn consume_launch_conversation_id() -> Option<String> {
         vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             let result = env
                 .call_static_method(
                     class,
@@ -2747,7 +2766,8 @@ fn consume_launch_open_calls() -> bool {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
             env.call_static_method(
                 class,
                 jni::jni_str!("consumeLaunchOpenCalls"),

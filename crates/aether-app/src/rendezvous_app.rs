@@ -687,7 +687,14 @@ async fn refresh_peer_candidates(state: &Arc<AppState>, dht: &RendezvousDht, now
             let peer_id = peer_id.clone();
             let fingerprint = fingerprint.clone();
             lookups.spawn(async move {
-                let lookup = lookup_rendezvous(
+                // Both purposes: peers announce Presence and
+                // PrekeyBundle infohashes, but only Presence
+                // was ever looked up — a peer whose presence
+                // record expired / was poisoned while its
+                // prekey record was live stayed undialable and
+                // its bundle unfetchable. Merge both candidate
+                // sets (deduplicated by the merge ranking).
+                let mut combined = lookup_rendezvous(
                     &dht,
                     &fingerprint,
                     RendezvousPurpose::Presence,
@@ -695,7 +702,28 @@ async fn refresh_peer_candidates(state: &Arc<AppState>, dht: &RendezvousDht, now
                     LOOKUP_TIMEOUT,
                 )
                 .await;
-                (peer_id, endpoint_id, lookup)
+                if let Ok(prekey) = lookup_rendezvous(
+                    &dht,
+                    &fingerprint,
+                    RendezvousPurpose::PrekeyBundle,
+                    now,
+                    LOOKUP_TIMEOUT,
+                )
+                .await
+                {
+                    match &mut combined {
+                        Ok(lookup) => {
+                            for peer in prekey.peers {
+                                if !lookup.peers.contains(&peer) {
+                                    lookup.peers.push(peer);
+                                }
+                            }
+                        }
+                        Err(_) if !prekey.peers.is_empty() => combined = Ok(prekey),
+                        Err(_) => {}
+                    }
+                }
+                (peer_id, endpoint_id, combined)
             });
         }
         while let Some(joined) = lookups.join_next().await {
@@ -721,6 +749,46 @@ async fn refresh_peer_candidates(state: &Arc<AppState>, dht: &RendezvousDht, now
                         );
                         state.remember_peer_addr(&peer_id, &addr);
                     }
+                    // The peer is announcing on the DHT (online
+                    // now) but no session exists: this is the
+                    // moment bundle fetch + handshake can
+                    // succeed. Without this trigger the fresh
+                    // candidates sat unused and the peer stayed
+                    // session-less until a message send — calls
+                    // blocked at preflight. Deterministic
+                    // initiator only (no glare); worker thread
+                    // because establishment blocks on the node
+                    // task this tick runs on.
+                    if !state.session.has_session(&peer_id)
+                        && state.local_peer_id.as_str() < peer_id.as_str()
+                    {
+                        let state = Arc::clone(state);
+                        std::thread::spawn(move || {
+                            if !has_fetched_bundle(&state, &peer_id)
+                                && request_bundle(&state, &peer_id)
+                            {
+                                // Short grace for the bundle
+                                // response so the initiation
+                                // mixes the PQXDH prekey secret
+                                // instead of the flagged legacy
+                                // root merely because the
+                                // response was in flight.
+                                for _ in 0..25 {
+                                    if has_fetched_bundle(&state, &peer_id)
+                                        || state.session.has_session(&peer_id)
+                                    {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                            }
+                            if let Err(e) = crate::establish_peer_session(&state, &peer_id) {
+                                warn!(
+                                    "session establishment for DHT-online {peer_id} deferred: {e}"
+                                );
+                            }
+                        });
+                    }
                 }
                 Err(e) => warn!("rendezvous lookup for {peer_id} failed: {e}"),
             }
@@ -734,7 +802,7 @@ async fn refresh_peer_candidates(state: &Arc<AppState>, dht: &RendezvousDht, now
 pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
     let now = now_millis();
     {
-        let Ok(mut guard) = state.rendezvous.lock() else {
+        let Ok(guard) = state.rendezvous.lock() else {
             return false;
         };
         if guard
@@ -744,8 +812,14 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
         {
             return false;
         }
-        guard.bundle_requested_at.insert(peer_id.to_string(), now);
     }
+    // No address / failed send must not burn the spacing
+    // window: recording the attempt before dialling meant one
+    // transient failure (peer address not yet resolved, dial
+    // timeout) suppressed every bundle request for a minute,
+    // and session establishment kept falling back / failing
+    // with no bundle ever fetched. Only a request that
+    // actually went out starts the spacing clock.
     let Some(addr) = state.peer_addr(peer_id) else {
         return false;
     };
@@ -753,10 +827,28 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
         kind: BUNDLE_REQUEST_KIND.to_string(),
         peer_id: state.local_peer_id.clone(),
     };
-    match serde_json::to_vec(&frame) {
+    let sent = match serde_json::to_vec(&frame) {
         Ok(bytes) => state.send_envelope(&addr, &bytes),
         Err(_) => false,
+    };
+    if sent && let Ok(mut guard) = state.rendezvous.lock() {
+        guard.bundle_requested_at.insert(peer_id.to_string(), now);
     }
+    sent
+}
+
+/// Whether a verified prekey bundle fetched from `peer_id`
+/// is currently held (not yet consumed by an initiation).
+/// The pre-call auto-handshake polls this for a short grace
+/// window after `request_bundle`, so the session it starts
+/// mixes the PQXDH prekey secret instead of falling back to
+/// the flagged legacy root merely because the bundle
+/// response was still in flight.
+pub fn has_fetched_bundle(state: &AppState, peer_id: &str) -> bool {
+    state
+        .rendezvous
+        .lock()
+        .is_ok_and(|guard| guard.fetched.contains_key(peer_id))
 }
 
 /// Handle a bundle request/response frame. Returns `true` when
@@ -860,13 +952,41 @@ pub async fn handle_frame(
                 bundle.one_time_prekeys.len()
             );
             if let Ok(mut guard) = state.rendezvous.lock() {
+                // The request was answered: clear its spacing
+                // entry so a later stale/expired bundle can be
+                // re-requested at once instead of waiting out
+                // the minute with no usable bundle.
+                guard.bundle_requested_at.remove(&peer_id);
                 guard.fetched.insert(
-                    peer_id,
+                    peer_id.clone(),
                     FetchedBundle {
                         bundle,
                         fetched_at_millis: now,
                     },
                 );
+            }
+            // A bundle arriving while no session exists is the
+            // missing piece session establishment was waiting
+            // for (e.g. the legacy Initiate's Respond was lost
+            // and the in-flight marker expired): start the
+            // handshake now instead of leaving the peer
+            // session-less until the user happens to send
+            // another message — calls block on exactly that.
+            if !state.session.has_session(&peer_id)
+                && state.peer_public_identity(&peer_id).is_some()
+            {
+                // On a worker thread, never inline:
+                // `establish_peer_session` blocks on the node
+                // task (identity send / DHT lookup), and this
+                // handler runs *on* that task.
+                let state = Arc::clone(state);
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::establish_peer_session(&state, &peer_id) {
+                        warn!(
+                            "session establishment after bundle fetch from {peer_id} deferred: {e}"
+                        );
+                    }
+                });
             }
             true
         }
@@ -901,7 +1021,12 @@ pub fn take_encapsulation(
             Some(pair)
         }
         Err(e) => {
-            warn!("prekey encapsulation to {peer_id} failed: {e}");
+            // The held bundle was consumed and proved unusable
+            // (expired / rotated): ask for a fresh one now, or
+            // every later initiation repeats the legacy
+            // fallback with nothing ever re-fetching.
+            warn!("prekey encapsulation to {peer_id} failed: {e}; requesting a fresh bundle");
+            request_bundle(state, peer_id);
             None
         }
     }

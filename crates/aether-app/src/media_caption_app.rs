@@ -145,22 +145,82 @@ fn kind_label(state: &AppState, kind: &str) -> &'static str {
     }
 }
 
+/// Sniff the real container from magic bytes. Android
+/// document providers often hand back display names with
+/// no extension (or a wrong one), and kind/MIME derivation
+/// is extension-based — without this a picked photo staged
+/// as `.bin`, kind `file`, with no preview and no image
+/// pipeline. Returns `(kind, extension)` when recognised.
+fn sniff_kind(path: &Path) -> Option<(&'static str, &'static str)> {
+    let mut head = [0_u8; 16];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..read];
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("image", "jpg"))
+    } else if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("image", "png"))
+    } else if head.starts_with(b"GIF8") {
+        Some(("gif", "gif"))
+    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some(("image", "webp"))
+    } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        // MP4/MOV/HEIC family: brand decides image vs video.
+        let brand = &head[8..12];
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"mif1" | b"mif2" | b"avif"
+        ) {
+            Some(("image", "heic"))
+        } else if brand == b"M4A " {
+            Some(("voice", "m4a"))
+        } else {
+            Some(("video", "mp4"))
+        }
+    } else if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        Some(("video", "webm"))
+    } else if head.starts_with(b"ID3") || head.starts_with(&[0xFF, 0xFB]) {
+        Some(("voice", "mp3"))
+    } else if head.starts_with(b"OggS") {
+        Some(("voice", "ogg"))
+    } else if head.starts_with(b"fLaC") {
+        Some(("voice", "flac"))
+    } else {
+        None
+    }
+}
+
 /// Stage one picked file into app-private staging and
 /// decode its preview. Nothing is sent here.
 fn stage_one(state: &AppState, picked_path: &Path) -> anyhow::Result<PendingItem> {
-    let kind = kind_for_path(picked_path).to_string();
+    // Extension first, magic bytes as the authority when
+    // the name carries no usable extension (kind `file`).
+    let by_name = kind_for_path(picked_path);
+    let (kind, extension) = if by_name == "file" {
+        match sniff_kind(picked_path) {
+            Some((kind, ext)) => (kind.to_string(), ext.to_string()),
+            None => (by_name.to_string(), safe_extension(picked_path)),
+        }
+    } else {
+        (by_name.to_string(), safe_extension(picked_path))
+    };
     let original_name = picked_path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("file")
         .to_string();
+    // The send path re-derives kind from the staged name,
+    // so a sniffed pick also needs a name with the real
+    // extension, not the provider's extensionless one.
+    let original_name = if Path::new(&original_name).extension().is_none() && extension != "bin" {
+        format!("{original_name}.{extension}")
+    } else {
+        original_name
+    };
     let dir = state.data_dir.join("media-caption-stage");
     std::fs::create_dir_all(&dir)?;
-    let staged_path = dir.join(format!(
-        "{}.{}",
-        Uuid::now_v7(),
-        safe_extension(picked_path)
-    ));
+    let staged_path = dir.join(format!("{}.{}", Uuid::now_v7(), extension));
     let size_bytes = match stream_copy(picked_path, &staged_path) {
         Ok(size) => size,
         Err(e) => {
@@ -622,7 +682,7 @@ pub(crate) fn add_caption_items(weak: &Weak<AppWindow>, state: &Arc<AppState>, f
     run_in_background(
         weak.clone(),
         move || -> anyhow::Result<usize> {
-            let picked = pick_files_to_send()?;
+            let picked = pick_files_to_send(false)?;
             if picked.is_empty() {
                 return Ok(0);
             }
@@ -670,7 +730,7 @@ pub(crate) fn replace_caption_preview(
     run_in_background(
         weak.clone(),
         move || -> anyhow::Result<bool> {
-            let picked = pick_files_to_send()?;
+            let picked = pick_files_to_send(false)?;
             let paths = picked.paths();
             let Some(path) = paths.first() else {
                 return Ok(false);
@@ -768,6 +828,24 @@ mod tests {
         let copied = stream_copy(&source, &dest).expect("copy");
         assert_eq!(copied, bytes.len() as u64);
         assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sniff_kind_recognises_extensionless_picks() {
+        let dir = std::env::temp_dir().join(format!("aether-sniff-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cases: [(&str, &[u8], Option<(&str, &str)>); 4] = [
+            ("photo", b"\xFF\xD8\xFF\xE0rest", Some(("image", "jpg"))),
+            ("clip", b"\0\0\0\x18ftypmp42rest", Some(("video", "mp4"))),
+            ("shot", b"\0\0\0\x18ftypheicrest", Some(("image", "heic"))),
+            ("doc", b"%PDF-1.7 rest", None),
+        ];
+        for (name, bytes, expected) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).expect("write");
+            assert_eq!(sniff_kind(&path), expected, "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -137,6 +137,29 @@ pub fn decode_rgba_frame(frame: &VideoFrame) -> Option<String> {
     decode_grayscale(&gray, frame.width, frame.height)
 }
 
+/// Rotate one camera frame upright for the scanner preview.
+/// Android image-reader frames arrive in sensor orientation
+/// (back sensor typically 90°), so the raw frame is sideways
+/// in the portrait preview; `rotation_degrees` is the camera's
+/// `upright_rotation_degrees`. Decoding does not need this
+/// (`rqrr` is rotation-invariant) — only the preview the user
+/// aims with does. A 0 rotation or a non-RGBA / malformed frame
+/// is returned unchanged.
+#[must_use]
+pub fn upright_preview_frame(frame: &VideoFrame, rotation_degrees: i32) -> VideoFrame {
+    if rotation_degrees.rem_euclid(360) == 0 || frame.format != "RGBA" {
+        return frame.clone();
+    }
+    let (data, width, height) =
+        aether_media::rotate_rgba_degrees(&frame.data, frame.width, frame.height, rotation_degrees);
+    VideoFrame {
+        width,
+        height,
+        format: frame.format.clone(),
+        data,
+    }
+}
+
 /// Decode the first QR code in a PNG image (for example an invite
 /// QR PNG produced by [`crate::invite_qr::invite_qr_png`]).
 /// Accepts 8-bit grayscale, RGB and RGBA PNGs; anything else
@@ -340,6 +363,31 @@ mod tests {
         let decoded = decode_qr_png(&png_bytes).unwrap();
         assert_eq!(decoded, "https://example.com/not-an-invite");
         assert!(KnownPeerCache::parse_invite_full(&decoded).is_err());
+    }
+
+    #[test]
+    fn upright_preview_rotates_sensor_frame_to_portrait() {
+        // 2x1 landscape sensor frame (red, green) rotated 90 CW
+        // for a portrait preview: 1x2, red on top. 0 and
+        // non-RGBA frames pass through unchanged.
+        let frame = VideoFrame {
+            width: 2,
+            height: 1,
+            format: "RGBA".to_string(),
+            data: vec![255, 0, 0, 255, 0, 255, 0, 255],
+        };
+        let upright = upright_preview_frame(&frame, 90);
+        assert_eq!((upright.width, upright.height), (1, 2));
+        assert_eq!(upright.data, frame.data);
+        let upright = upright_preview_frame(&frame, 270);
+        assert_eq!((upright.width, upright.height), (1, 2));
+        assert_eq!(&upright.data[..4], &[0, 255, 0, 255]);
+        assert_eq!(upright_preview_frame(&frame, 0).width, 2);
+        let i420 = VideoFrame {
+            format: "I420".to_string(),
+            ..frame
+        };
+        assert_eq!(upright_preview_frame(&i420, 90).width, 2);
     }
 
     #[test]
