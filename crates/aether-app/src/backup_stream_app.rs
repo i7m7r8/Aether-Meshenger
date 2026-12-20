@@ -379,7 +379,7 @@ pub(crate) fn export_streaming<W: Write>(
     let mut seen = HashSet::new();
     let (mut media_files, mut media_bytes) = (0u64, 0u64);
     let (mut missing, mut mismatched) = (0usize, 0usize);
-    for record in store.list_media().unwrap_or_default() {
+    for record in store.list_media()? {
         if !seen.insert(record.blake3_hex.clone()) {
             continue;
         }
@@ -868,8 +868,26 @@ fn consume_media<R: Read>(
     // Write to a partial sibling and rename only after the hash
     // verifies, so a corrupt or interrupted restore never leaves
     // a plausible-looking media file behind.
+    // An existing target is only reused when its bytes hash
+    // to the header: the name carries just a 16-hex-char hash
+    // prefix, so a planted/corrupt/colliding file at that path
+    // must never be pointed at by the restored record.
+    let existing_verified = target.as_ref().is_some_and(|path| {
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|file| {
+                let size_ok = file
+                    .metadata()
+                    .map(|m| m.len() == header.size_bytes)
+                    .unwrap_or(false);
+                size_ok
+                    .then(|| aether_crypto::blake3_hex_reader(file).ok())
+                    .flatten()
+            })
+            .is_some_and(|hash| hash == header.blake3_hex)
+    });
     let partial = target.as_ref().and_then(|path| {
-        if path.exists() {
+        if existing_verified {
             return None;
         }
         let parent = path.parent()?;
@@ -922,6 +940,11 @@ fn consume_media<R: Read>(
     match (copy_result, partial, target) {
         (Ok(()), Some(partial), Some(target)) => {
             drop(file);
+            // Replace an unverified existing file (see above);
+            // rename alone does not overwrite everywhere.
+            if target.exists() {
+                std::fs::remove_file(&target)?;
+            }
             std::fs::rename(&partial, &target)?;
             Ok(Some(target.to_string_lossy().into_owned()))
         }
@@ -995,7 +1018,11 @@ fn scan<R: Read>(
                 }
                 let header: MediaHeader =
                     serde_json::from_slice(&read_payload(&mut reader, header_len)?)?;
-                if payload_len != 4 + header_len + header.size_bytes {
+                if Some(payload_len)
+                    != 4_u64
+                        .checked_add(header_len)
+                        .and_then(|n| n.checked_add(header.size_bytes))
+                {
                     anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file");
                 }
                 // Space accounting before the bytes stream:
@@ -1019,8 +1046,12 @@ fn scan<R: Read>(
                 if let Some(path) = consume_media(&mut reader, &header, data_dir)? {
                     restored.insert(header.blake3_hex.clone(), path);
                 }
-                media_files += 1;
-                media_bytes += header.size_bytes;
+                media_files = media_files.checked_add(1).ok_or_else(|| {
+                    anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
+                })?;
+                media_bytes = media_bytes.checked_add(header.size_bytes).ok_or_else(|| {
+                    anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
+                })?;
             }
             RECORD_ROW if phase == 1 || phase == 2 => {
                 phase = 2;
@@ -1048,9 +1079,27 @@ fn scan<R: Read>(
                     .map_err(|_| anyhow::anyhow!("backup row has a non-UTF8 record key"))?;
                 let json = &payload[key_start + key_len..];
                 match table {
-                    "contacts" => contacts += 1,
-                    "conversations" => conversations += 1,
-                    "messages" => messages += 1,
+                    "contacts" => {
+                        contacts = contacts.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "backup decryption failed: wrong passphrase or corrupt file"
+                            )
+                        })?
+                    }
+                    "conversations" => {
+                        conversations = conversations.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "backup decryption failed: wrong passphrase or corrupt file"
+                            )
+                        })?
+                    }
+                    "messages" => {
+                        messages = messages.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "backup decryption failed: wrong passphrase or corrupt file"
+                            )
+                        })?
+                    }
                     "settings" => saw_settings_row = true,
                     "app_state" if key == registration_lock_app::APP_STATE_REGISTRATION_LOCK => {
                         reg_lock = serde_json::from_slice::<RegistrationLockRecord>(json)
@@ -1059,7 +1108,9 @@ fn scan<R: Read>(
                     }
                     _ => {}
                 }
-                records += 1;
+                records = records.checked_add(1).ok_or_else(|| {
+                    anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
+                })?;
                 if let Some(writer) = row_writer.as_mut() {
                     if table == "media" {
                         // Repoint at the restored file, or clear

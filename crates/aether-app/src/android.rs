@@ -4228,6 +4228,13 @@ mod tests {
             manifest.contains("org.aether.AetherFileProvider"),
             "AndroidManifest.xml must declare the file provider received files are shared through"
         );
+        // Package visibility (API 30+): without this <queries>
+        // declaration, UnifiedPush distributor discovery returns
+        // nothing and push registration can never start.
+        assert!(
+            manifest.contains("org.unifiedpush.android.distributor.REGISTER"),
+            "AndroidManifest.xml must declare the UnifiedPush distributor query"
+        );
     }
 
     #[test]
