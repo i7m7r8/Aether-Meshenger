@@ -2299,6 +2299,49 @@ pub fn set_incognito_keyboard(enabled: bool) -> bool {
     }
 }
 
+/// Install the IME-inset helper (`org.aether.ImeInsetsHelper`)
+/// that pads the content view by the keyboard height on
+/// Android 15+. Targeting SDK 37 makes the platform enforce
+/// edge-to-edge there, so `adjustResize` alone no longer
+/// shrinks the window and the chat composer would sit hidden
+/// behind the keyboard while typing; the helper applies the
+/// IME inset itself (see that class for the full reasoning).
+/// No-op success below API 35, where `adjustResize` still
+/// works. Idempotent; must be called on the UI thread (view
+/// hierarchy mutation), before the first keyboard session.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn install_ime_insets() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this
+        // JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let class = load_app_class_current(env, "org.aether.ImeInsetsHelper")?;
+        let result = env.call_static_method(
+            class,
+            jni::jni_str!("install"),
+            jni::jni_sig!("(Landroid/app/Activity;)Z"),
+            &[jni::objects::JValue::Object(activity.as_ref())],
+        )?;
+        result.z()
+    });
+    match outcome {
+        Ok(applied) => applied,
+        Err(error) => {
+            eprintln!("aether: IME insets install failed: {error}");
+            false
+        }
+    }
+}
+
 /// Authority of the app's file provider: `content://` URIs of
 /// this form are served by `org.aether.AetherFileProvider`
 /// (`android/java/org/aether/AetherFileProvider.java`, declared
@@ -4235,9 +4278,14 @@ mod tests {
 
     #[test]
     fn manifest_sets_adjust_resize() {
-        // The chat composer must not sit under the keyboard: the
-        // activity resizes when the soft keyboard shows, so the
-        // Slint content rect shrinks instead of being covered.
+        // The chat composer must not sit under the keyboard.
+        // `adjustResize` shrinks the window on Android 14 and
+        // below; on Android 15+ (edge-to-edge enforced at
+        // targetSdk 37) it no longer does, so the IME inset is
+        // applied by `org.aether.ImeInsetsHelper` instead —
+        // both halves are pinned here so neither can silently
+        // regress (device screenshot 2026-12-20: composer
+        // hidden behind the keyboard while typing).
         let manifest = std::fs::read_to_string(format!(
             "{}/android/AndroidManifest.xml",
             env!("CARGO_MANIFEST_DIR")
@@ -4246,6 +4294,19 @@ mod tests {
         assert!(
             manifest.contains("android:windowSoftInputMode=\"adjustResize\""),
             "AndroidManifest.xml must set android:windowSoftInputMode=\"adjustResize\" on the activity"
+        );
+        let ime_helper = std::fs::read_to_string(format!(
+            "{}/android/java/org/aether/ImeInsetsHelper.java",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("ImeInsetsHelper.java must exist next to the crate");
+        assert!(
+            ime_helper.contains("WindowInsets.Type.ime()"),
+            "ImeInsetsHelper must pad by the IME inset on Android 15+"
+        );
+        assert!(
+            ime_helper.contains("SDK_INT < 35"),
+            "ImeInsetsHelper must stay a no-op below API 35, where adjustResize already shrinks the window (padding there would double-count the keyboard)"
         );
         assert!(
             manifest.contains("org.aether.AetherFileProvider"),
