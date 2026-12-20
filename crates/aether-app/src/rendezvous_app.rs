@@ -251,6 +251,13 @@ pub struct RendezvousState {
     dht: Option<RendezvousDht>,
     /// Last *successful* announce cycle (both purposes).
     last_announce_millis: u64,
+    /// Ports the last successful announce advertised. A
+    /// reflexive-port change (STUN re-probe landing seconds
+    /// after a network-change announce, startup probe
+    /// retries) makes the next tick due at once instead of
+    /// leaving contacts dialling the old mapping for a whole
+    /// cadence.
+    last_announced_ports: Vec<u16>,
     /// Last announce attempt, for failure-retry spacing.
     last_announce_attempt_millis: u64,
     fetched: HashMap<String, FetchedBundle>,
@@ -309,6 +316,7 @@ impl RendezvousState {
         Self {
             dht: None,
             last_announce_millis: 0,
+            last_announced_ports: Vec::new(),
             last_announce_attempt_millis: 0,
             fetched: HashMap::new(),
             bundle_requested_at: HashMap::new(),
@@ -573,8 +581,18 @@ fn announce_attempt_due(last_attempt_millis: u64, now: u64, username_changed: bo
 pub(crate) fn force_reannounce(state: &AppState) {
     if let Ok(mut guard) = state.rendezvous.lock() {
         guard.last_announce_millis = 0;
+        guard.last_announced_ports.clear();
         guard.last_announce_attempt_millis = 0;
         guard.last_success_millis = 0;
+        // Drop the client too: BEP 5 write tokens are bound
+        // to the requester IP, and mainline reuses the cached
+        // iterative query (tokens included) for up to 5 min —
+        // after an IP change every announce retry was
+        // deterministically rejected as bad-token while the
+        // cached tokens aged out. The next tick rebuilds
+        // from the persisted routing cache with a fresh
+        // socket and fresh tokens.
+        guard.dht = None;
         // Our network changed, so same-/24 judgements about
         // peer candidates changed too: refresh them next tick.
         guard.last_candidate_refresh_millis = 0;
@@ -735,6 +753,9 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     let desired_published = (username_privacy.may_publish_dht()
         && Username::parse(&username_setting).is_ok())
     .then(|| username_setting.clone());
+    // Current dialable ports, for the ports-changed due
+    // check below and the announce cycle itself.
+    let ports = announce_ports(node);
     let (due, refresh_due, generation) = {
         let Ok(mut guard) = state.rendezvous.lock() else {
             return;
@@ -764,7 +785,14 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
         // announce cadence: the old claim keeps resolving to us
         // until its tombstone lands.
         let username_changed = guard.published_username != desired_published;
+        // Reflexive ports changed since the last successful
+        // announce (STUN re-probe landing after the
+        // network-change tick, startup probe retries): the
+        // stored announcement names a dead mapping, so
+        // re-announce now instead of at cadence end.
+        let ports_changed = guard.last_announce_millis != 0 && guard.last_announced_ports != ports;
         let due = (username_changed
+            || ports_changed
             || announce_due(guard.last_announce_millis, now, battery_announce))
             && announce_attempt_due(guard.last_announce_attempt_millis, now, username_changed);
         if due {
@@ -841,7 +869,6 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     // frames, presence heartbeats and queue flushes until it
     // finished. `cycle_in_flight` (set above, cleared by the
     // task) keeps rounds from overlapping.
-    let ports = announce_ports(node);
     let pkarr = node.dht_discovery().cloned();
     let schedule = schedule.clone();
     let state = Arc::clone(state);
@@ -853,55 +880,90 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
         // answered (announce stored, routing warm found
         // nodes); `cycle_failed` is any hard failure signal.
         let cycle = async {
-            let mut cycle_ok = false;
-            let mut cycle_failed = false;
+            // Honest cycle accounting: when an announce was
+            // due, only the announce outcome counts — a
+            // routing-warm answer must not mask a persistently
+            // failing announce (pill Connected, watchdog never
+            // rebuilds, nothing stored). Warm only proves
+            // reachability on refresh-only cycles.
+            let mut announce_ok = !due;
+            let mut warm_ok = false;
             if due {
-                // Announce every reflexive sample port under both
-                // purposes, concurrently: storing nodes keep one
-                // candidate per (IP, port), so contacts get the
-                // dialable mapping(s), not `publicIP:42420`.
+                // Announce every reflexive sample port under
+                // both purposes: storing nodes keep one
+                // candidate per (IP, port), so contacts get
+                // the dialable mapping(s), not
+                // `publicIP:42420`. Purposes run concurrently
+                // (different infohashes), ports within a
+                // purpose sequentially: mainline keys put
+                // queries by target only, so concurrent
+                // same-infohash announces overwrote each
+                // other — only one port was ever sent, all
+                // tasks still reported Ok, and the survivor
+                // was often a dead probe-sample port.
                 let mut announces = tokio::task::JoinSet::new();
                 for purpose in [RendezvousPurpose::Presence, RendezvousPurpose::PrekeyBundle] {
-                    for port in &ports {
-                        let dht = dht.clone();
-                        let fingerprint = state.fingerprint.clone();
-                        let port = *port;
-                        announces.spawn(async move {
-                            (
-                                purpose,
-                                port,
-                                announce_rendezvous(&dht, &fingerprint, purpose, port, now).await,
-                            )
-                        });
-                    }
+                    let dht = dht.clone();
+                    let fingerprint = state.fingerprint.clone();
+                    let ports = ports.clone();
+                    announces.spawn(async move {
+                        let mut results = Vec::new();
+                        for port in ports {
+                            let result =
+                                announce_rendezvous(&dht, &fingerprint, purpose, port, now).await;
+                            results.push((port, result));
+                        }
+                        (purpose, results)
+                    });
                 }
                 let mut notes = Vec::new();
-                let mut all_announced = true;
+                let mut purposes_ok = 0usize;
+                let mut announced_ports: Vec<u16> = Vec::new();
                 while let Some(joined) = announces.join_next().await {
                     match joined {
-                        Ok((purpose, port, Ok(epochs))) => {
-                            notes.push(format!(
-                                "announced {purpose:?} port {port} epochs {epochs:?}"
-                            ));
-                        }
-                        Ok((purpose, port, Err(e))) => {
-                            all_announced = false;
-                            notes.push(format!("announce {purpose:?} port {port} failed: {e}"));
+                        Ok((purpose, results)) => {
+                            let mut purpose_ok = false;
+                            for (port, result) in results {
+                                match result {
+                                    Ok(epochs) => {
+                                        purpose_ok = true;
+                                        if purpose == RendezvousPurpose::Presence
+                                            && !announced_ports.contains(&port)
+                                        {
+                                            announced_ports.push(port);
+                                        }
+                                        notes.push(format!(
+                                            "announced {purpose:?} port {port} epochs {epochs:?}"
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        notes.push(format!(
+                                            "announce {purpose:?} port {port} failed: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                            if purpose_ok {
+                                purposes_ok += 1;
+                            }
                         }
                         Err(e) => {
-                            all_announced = false;
                             notes.push(format!("announce task failed: {e}"));
                         }
                     }
                 }
-                if all_announced {
-                    cycle_ok = true;
+                // Partial success is success: one stored port
+                // per purpose makes us findable; requiring
+                // every sample port kept `last_announce`
+                // unset and re-ran the full announce set
+                // every retry spacing forever.
+                announce_ok = purposes_ok == 2;
+                if announce_ok {
                     if let Ok(mut guard) = state.rendezvous.lock() {
                         guard.last_announce_millis = now;
+                        guard.last_announced_ports = announced_ports;
                         guard.last_success_millis = now_millis();
                     }
-                } else {
-                    cycle_failed = true;
                 }
                 notes.push(
                     username_lifecycle(
@@ -935,11 +997,12 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                     dht.warm_routing(WARM_ROUTING_TIMEOUT),
                 );
                 if warm_nodes == 0 {
-                    cycle_failed = true;
                     warn!("rendezvous routing warm found no answering DHT nodes");
                 } else {
-                    cycle_ok = true;
-                    if let Ok(mut guard) = state.rendezvous.lock() {
+                    warm_ok = true;
+                    // Pill success signal only when no announce
+                    // was due (see accounting note above).
+                    if !due && let Ok(mut guard) = state.rendezvous.lock() {
                         guard.last_success_millis = now_millis();
                     }
                 }
@@ -950,10 +1013,12 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                 // encrypted-store write every 30 s.
                 persist_bootstrap_cache(&state, &dht, pkarr.as_ref()).await;
             }
-            (cycle_ok, cycle_failed)
+            // Announce-due cycles are judged by the announce;
+            // refresh-only cycles by the routing warm.
+            if due { announce_ok } else { warm_ok }
         };
         let success = match tokio::time::timeout(CYCLE_TIMEOUT, cycle).await {
-            Ok((ok, _failed)) => ok,
+            Ok(ok) => ok,
             Err(_) => {
                 warn!(
                     "rendezvous cycle timed out after {}s; counting as failed",
@@ -985,6 +1050,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                 guard.dht = None;
                 guard.last_success_millis = 0;
                 guard.last_announce_millis = 0;
+                guard.last_announced_ports.clear();
                 guard.last_announce_attempt_millis = 0;
                 guard.last_candidate_refresh_millis = 0;
                 guard.status = "rendezvous DHT rebuilding after repeated failures".to_string();
@@ -1239,14 +1305,64 @@ async fn refresh_peer_candidates(
         schedule.mode,
         NodeMode::Saver | NodeMode::Critical | NodeMode::Offline
     ) || schedule.defer_bulk_transfers;
+    // Peer universe: pinned fingerprints ∪ accepted /
+    // pending-outgoing book entries ∪ unblocked store
+    // contacts. Refreshing only pinned fingerprints meant a
+    // contact added by v1 invite / bare id — and the
+    // accepting side, who never added the requester — never
+    // got candidate refresh, the DHT-online heartbeat, or
+    // the session trigger, even after acceptance. For
+    // unpinned peers the rendezvous fingerprint comes from
+    // the recorded public identity; candidates stay
+    // unauthenticated and the handshake still verifies, so
+    // this is not a TOFU pin.
     let peers: Vec<(String, String)> = {
-        let Ok(fingerprints) = state.expected_fingerprints.lock() else {
-            return;
-        };
-        fingerprints
-            .iter()
-            .map(|(peer_id, fingerprint)| (peer_id.clone(), fingerprint.clone()))
-            .collect()
+        let mut by_peer: HashMap<String, String> = HashMap::new();
+        if let Ok(fingerprints) = state.expected_fingerprints.lock() {
+            for (peer_id, fingerprint) in fingerprints.iter() {
+                by_peer.insert(peer_id.clone(), fingerprint.clone());
+            }
+        }
+        let mut extra_ids: Vec<String> = Vec::new();
+        if let Ok(book) = state.contact_book.lock() {
+            extra_ids.extend(book.accepted_peers());
+            extra_ids.extend(
+                book.pending_outgoing()
+                    .into_iter()
+                    .map(|entry| entry.peer_id.clone()),
+            );
+        }
+        if let Ok(contacts) = state.store.list_contacts() {
+            extra_ids.extend(
+                contacts
+                    .into_iter()
+                    .filter(|contact| !contact.blocked)
+                    .map(|contact| contact.peer_id.clone()),
+            );
+        }
+        for peer_id in extra_ids {
+            if by_peer.contains_key(&peer_id) {
+                continue;
+            }
+            // Declined/blocked book entries override a legacy
+            // contact row, exactly as the accepted gate does.
+            let refused = state.contact_book.lock().is_ok_and(|book| {
+                matches!(
+                    book.state(&peer_id),
+                    Some(
+                        aether_messaging::contact::ContactState::Declined
+                            | aether_messaging::contact::ContactState::Blocked
+                    )
+                )
+            });
+            if refused {
+                continue;
+            }
+            if let Some(identity) = state.peer_public_identity(&peer_id) {
+                by_peer.insert(peer_id, identity.fingerprint());
+            }
+        }
+        by_peer.into_iter().collect()
     };
     let peers: Vec<(String, String)> = if thrifty {
         peers
@@ -1315,10 +1431,18 @@ async fn refresh_peer_candidates(
                     },
                 );
                 let mut candidates: Vec<SocketAddr> = signed;
+                // Only a rendezvous announcement is evidence
+                // the peer is online now; the signed pkarr
+                // record persists while they are offline, and
+                // counting it as online force-heartbeated and
+                // session-spawned against offline peers every
+                // refresh round.
+                let mut announcing = false;
                 let mut lookup_error = None;
                 for result in [presence, prekey] {
                     match result {
                         Ok(lookup) => {
+                            announcing |= !lookup.peers.is_empty() || !lookup.peers6.is_empty();
                             for peer in lookup.peers {
                                 let addr = SocketAddr::V4(peer);
                                 if !candidates.contains(&addr) {
@@ -1339,11 +1463,11 @@ async fn refresh_peer_candidates(
                         Err(e) => lookup_error = Some(e),
                     }
                 }
-                (peer_id, endpoint_id, candidates, lookup_error)
+                (peer_id, endpoint_id, candidates, announcing, lookup_error)
             });
         }
         while let Some(joined) = lookups.join_next().await {
-            let Ok((peer_id, endpoint_id, candidates, lookup_error)) = joined else {
+            let Ok((peer_id, endpoint_id, candidates, announcing, lookup_error)) = joined else {
                 continue;
             };
             if candidates.is_empty() {
@@ -1352,7 +1476,9 @@ async fn refresh_peer_candidates(
                 }
                 continue;
             }
-            online_peers.push(peer_id.clone());
+            if announcing {
+                online_peers.push(peer_id.clone());
+            }
             {
                 let existing = state.peer_addr(&peer_id);
                 if let Some(addr) =
@@ -1375,7 +1501,8 @@ async fn refresh_peer_candidates(
                 // initiator only (no glare); worker thread
                 // because establishment blocks on the node
                 // task this tick runs on.
-                if !state.session.has_session(&peer_id)
+                if announcing
+                    && !state.session.has_session(&peer_id)
                     && state.local_peer_id.as_str() < peer_id.as_str()
                 {
                     let state = Arc::clone(state);
@@ -1457,7 +1584,13 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
         peer_id: state.local_peer_id.clone(),
     };
     let sent = match serde_json::to_vec(&frame) {
-        Ok(bytes) => state.send_envelope(&addr, &bytes),
+        // Direct first, volunteer relay on failure: the
+        // bundle fetch is pre-session bootstrap, and a
+        // direct-only fetch never lands behind CGNAT.
+        Ok(bytes) => {
+            state.send_envelope(&addr, &bytes)
+                || crate::relay_forward_app::send_bootstrap_via_relay(state, peer_id, &bytes)
+        }
         Err(_) => false,
     };
     if sent && let Ok(mut guard) = state.rendezvous.lock() {
@@ -1556,9 +1689,13 @@ pub async fn handle_frame(
                     // queueing a send request for that same task
                     // and awaiting it deadlocked for the full
                     // timeout — the bundle response never left.
-                    let _ =
+                    let direct =
                         tokio::time::timeout(Duration::from_secs(8), node.send_to(addr, &bytes))
-                            .await;
+                            .await
+                            .is_ok_and(|result| result.is_ok());
+                    if !direct {
+                        crate::relay_forward_app::send_bootstrap_via_relay(state, &peer_id, &bytes);
+                    }
                 }
             }
             true

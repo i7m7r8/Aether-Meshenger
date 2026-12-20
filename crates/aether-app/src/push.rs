@@ -94,6 +94,22 @@ pub enum PushEvent {
         /// choice, not a silent switch.
         use_distributor: Option<String>,
     },
+    /// Play services issued our GMS WebPush token
+    /// (`GmsPushReceiver` REGISTRATION answer).
+    GmsToken {
+        /// Registration token (endpoint suffix).
+        token: SecretString,
+    },
+    /// Play services refused GMS registration.
+    GmsError {
+        /// GMS error string (`SERVICE_NOT_AVAILABLE`, …).
+        error: String,
+    },
+    /// A GMS push arrived: RFC 8291-encrypted `rawData` body.
+    GmsMessage {
+        /// Encrypted body bytes.
+        bytes: Vec<u8>,
+    },
 }
 
 /// Channel the native callbacks forward distributor events into,
@@ -149,6 +165,20 @@ pub enum NotificationAction {
     /// Contact-request notification tapped: open Contacts,
     /// where the pending request can be accepted/declined.
     OpenContacts,
+    /// "Accept" tapped on a contact-request notification.
+    AcceptContact {
+        /// Requester to accept.
+        peer_id: String,
+        /// Conversation the request named (notification key).
+        conversation_id: String,
+    },
+    /// "Decline" tapped on a contact-request notification.
+    DeclineContact {
+        /// Requester to decline.
+        peer_id: String,
+        /// Conversation the request named (notification key).
+        conversation_id: String,
+    },
     /// "Answer" tapped on the ringing incoming-call
     /// notification / full-screen surface.
     AnswerCall {
@@ -194,16 +224,38 @@ pub fn new_push_manager(
 ) -> PushManager {
     let state = crate::load_push_state(&store, data_dir);
     let data_dir = data_dir.to_path_buf();
-    PushManager::new_with_state(
+    let store_for_save = store.clone();
+    let manager = PushManager::new_with_state(
         state,
         Arc::new(move |state| {
-            crate::save_push_state_to(&store, &data_dir, state)
+            crate::save_push_state_to(&store_for_save, &data_dir, state)
                 .map_err(|e| aether_push::PushError::Storage(std::io::Error::other(e.to_string())))
         }),
         platform_notifier(),
         platform_ringtone(),
-    )
+    );
+    // Peer endpoints learned before their contact record
+    // existed (DHT lookup during a contact request): reload
+    // them so a wake ping works after a restart, not only in
+    // the process that happened to learn the endpoint.
+    if let Ok(Some(pending)) =
+        store.get_app_state::<std::collections::BTreeMap<String, String>>(PENDING_PEER_PUSH_KEY)
+    {
+        for (peer_id, encoded) in pending {
+            if let Some(endpoint) = PushEndpoint::from_contact_str(&encoded) {
+                manager.set_peer_endpoint(&peer_id, endpoint);
+            }
+        }
+    }
+    manager
 }
+
+/// Store key for peer push endpoints learned before the
+/// contact record exists (see [`note_peer_push_endpoint`]).
+const PENDING_PEER_PUSH_KEY: &str = "pending_peer_push_endpoints_v1";
+/// Bound on that map: a flood of lookups for strangers must
+/// not grow the store without limit.
+const PENDING_PEER_PUSH_MAX: usize = 256;
 
 /// The platform local notifier: Android JNI on Android,
 /// `notify-send` elsewhere.
@@ -300,6 +352,20 @@ pub fn start_push(state: &Arc<AppState>) {
                 "mark_read" => {
                     forward_notification_action(NotificationAction::MarkRead { conversation_id })
                 }
+                // Queued contact decision: the id field carries
+                // the requester peer id, text the conversation id.
+                "accept_contact" => {
+                    forward_notification_action(NotificationAction::AcceptContact {
+                        peer_id: conversation_id,
+                        conversation_id: text,
+                    })
+                }
+                "decline_contact" => {
+                    forward_notification_action(NotificationAction::DeclineContact {
+                        peer_id: conversation_id,
+                        conversation_id: text,
+                    })
+                }
                 "call_back" | "message" => {
                     // Queued text: "<group_id>\n<video 0|1>".
                     let (group_id, video) = match text.split_once('\n') {
@@ -344,6 +410,14 @@ pub fn start_push(state: &Arc<AppState>) {
                 "push_unregistered" => forward_push_event(PushEvent::Unregistered {
                     token: conversation_id.into(),
                 }),
+                "gms_token" => forward_push_event(PushEvent::GmsToken { token: text.into() }),
+                "gms_error" => forward_push_event(PushEvent::GmsError { error: text }),
+                "gms_message" => {
+                    use base64::Engine as _;
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&text) {
+                        forward_push_event(PushEvent::GmsMessage { bytes });
+                    }
+                }
                 "push_temp" => forward_push_event(PushEvent::TempUnavailable {
                     token: conversation_id.into(),
                     use_distributor: (!text.is_empty()).then_some(text),
@@ -367,11 +441,104 @@ pub fn start_push(state: &Arc<AppState>) {
         let _ = state;
     }
     // Registration itself is async-free JNI + a file write; run
-    // it on the runtime so startup never blocks on it.
+    // it on the runtime so startup never blocks on it. The
+    // supervisor keeps auto-registering until an endpoint
+    // exists: a one-shot attempt at launch left push dead
+    // forever when no distributor was installed yet, the
+    // REGISTER broadcast failed, NEW_ENDPOINT never arrived,
+    // or the distributor later unregistered us — the user had
+    // to find Settings and tap Register by hand.
     let state_clone = state.clone();
     state.runtime.spawn(async move {
-        ensure_push_registered(&state_clone);
+        push_registration_supervisor(&state_clone).await;
     });
+}
+
+/// Delay before the next auto-register attempt, by consecutive
+/// unregistered rounds: quick at first (distributor still
+/// starting / just installed), then capped so a phone with no
+/// distributor at all is not woken constantly. Pure, tested.
+#[must_use]
+pub fn auto_register_backoff_secs(unregistered_rounds: u32) -> u64 {
+    match unregistered_rounds {
+        0 => 15,
+        1 => 30,
+        2 => 60,
+        3 => 120,
+        _ => 300,
+    }
+}
+
+/// Whether the supervisor should (re-)register now: whenever
+/// notifications are on and we hold no endpoint, or the
+/// distributor we registered with is no longer installed
+/// (its endpoint is dead even though it is still stored).
+/// Pure, tested.
+#[must_use]
+pub fn auto_register_needed(
+    notifications_on: bool,
+    registered: bool,
+    stored_distributor: Option<&str>,
+    discovered: &[String],
+) -> bool {
+    if !notifications_on {
+        return false;
+    }
+    if !registered {
+        return true;
+    }
+    match stored_distributor {
+        // The built-in embedded fallback is not an installed
+        // package, so discovery never lists it; its endpoint
+        // is live while the subscription runs. A real
+        // distributor appearing later is handled by the
+        // registration path, not by tearing this down here.
+        Some(stored) if stored == aether_push::EMBEDDED_DISTRIBUTOR => discovered.is_empty(),
+        Some(stored) => !discovered.iter().any(|package| package == stored),
+        None => true,
+    }
+}
+
+/// Auto-register loop: register at startup, retry with backoff
+/// until registered, then re-check every 15 minutes so a
+/// distributor uninstall / silent unregister heals without a
+/// restart or a manual Settings tap. Desktop has no
+/// distributor, so it registers once (a log line) and stops.
+async fn push_registration_supervisor(state: &Arc<AppState>) {
+    #[cfg(not(target_os = "android"))]
+    {
+        ensure_push_registered(state);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let mut unregistered_rounds: u32 = 0;
+        loop {
+            let discovered = discover_distributors();
+            let stored = state.push.registration_distributor();
+            if auto_register_needed(
+                notifications_enabled(state),
+                state.push.is_registered(),
+                stored.as_deref(),
+                &discovered,
+            ) {
+                ensure_push_registered(state);
+            }
+            // GMS registration runs alongside every round until
+            // Play services issues a token (and re-registers
+            // periodically after, so a rotated token heals).
+            if notifications_enabled(state) {
+                ensure_gms_registered(state);
+            }
+            if state.push.is_registered() {
+                unregistered_rounds = 0;
+                tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+            } else {
+                let delay = auto_register_backoff_secs(unregistered_rounds);
+                unregistered_rounds = unregistered_rounds.saturating_add(1);
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+        }
+    }
 }
 
 /// Register with a distributor when notifications are on, or do
@@ -394,9 +561,13 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
     {
         let discovered = discover_distributors();
         if discovered.is_empty() {
-            info!(
-                "push: no UnifiedPush distributor installed — install one (e.g. ntfy) to receive pushes while the app is closed"
-            );
+            // No distributor app: auto-register the built-in
+            // fallback instead of leaving push dead until the
+            // user installs one (the "notifications must
+            // auto-register" requirement). A distributor
+            // installed later can still take over from
+            // Settings; GMS registration runs alongside.
+            ensure_embedded_registered(state);
             return;
         }
         let stored_distributor = state.push.registration_distributor();
@@ -412,16 +583,243 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
             Some(token) if stored_distributor.as_deref() == Some(distributor.as_str()) => token,
             _ => Uuid::new_v4().to_string().into(),
         };
-        if !register_with_distributor(&distributor, &token) {
-            warn!("push: REGISTER broadcast to {distributor} could not be sent");
-            return;
-        }
+        // Persist the pending token BEFORE the broadcast: a
+        // fast distributor can answer NEW_ENDPOINT before this
+        // function returns, and the event handler drops events
+        // for a token the manager does not know yet — that race
+        // left registration permanently unanswered.
         if let Err(e) = state.push.note_registration_started(&token, &distributor) {
             warn!("push: could not persist the registration attempt: {e}");
             return;
         }
+        if !register_with_distributor(&distributor, &token) {
+            warn!("push: REGISTER broadcast to {distributor} could not be sent");
+            return;
+        }
         info!("push: REGISTER sent to {distributor}; waiting for NEW_ENDPOINT");
     }
+}
+
+/// Auto-register with Google Play services (GMS WebPush, see
+/// `aether_push::gms`): generate keys on first use, send the
+/// raw C2DM REGISTER intent, and let the `REGISTRATION`
+/// broadcast deliver the token to [`handle_push_event`]. No
+/// Firebase project, no SDK, no user step. Runs alongside
+/// UnifiedPush/embedded: GMS is the path that wakes a killed
+/// app on a stock phone, the others cover no-GMS devices and
+/// the pre-accept contact-request bootstrap (GMS wake keys are
+/// only shared with accepted contacts).
+#[cfg(target_os = "android")]
+fn ensure_gms_registered(state: &Arc<AppState>) {
+    if !notifications_enabled(state) {
+        return;
+    }
+    let (vapid_public, subtype) = match state.push.gms_registration_material() {
+        Ok(material) => material,
+        Err(e) => {
+            warn!("push: GMS registration material failed: {e}");
+            return;
+        }
+    };
+    if call_gms_connector_bool("register", &vapid_public, &subtype) {
+        info!("push: GMS REGISTER sent to Play services; waiting for token");
+    } else {
+        info!("push: Play services unavailable; GMS push not registered");
+    }
+}
+
+/// Call a `GmsPushConnector` static method with the shape
+/// `(Context, String, String) -> boolean`.
+#[cfg(target_os = "android")]
+fn call_gms_connector_bool(method: &str, vapid_public: &str, subtype: &str) -> bool {
+    let method_name = match method {
+        "register" => jni::jni_str!("register"),
+        "unregister" => jni::jni_str!("unregister"),
+        _ => return false,
+    };
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = crate::android::load_app_class_current(env, "org.aether.GmsPushConnector")?;
+            let vapid_public = env.new_string(vapid_public)?;
+            let subtype = env.new_string(subtype)?;
+            env.call_static_method(
+                class,
+                method_name,
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(vapid_public.as_ref()),
+                    jni::objects::JValue::Object(subtype.as_ref()),
+                ],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: GmsPushConnector.{method} failed: {error}");
+            false
+        }
+    }
+}
+
+/// Endpoint the embedded subscription task is currently
+/// holding, so the supervisor's periodic re-check does not
+/// spawn a second subscription for the same registration.
+#[cfg(target_os = "android")]
+static EMBEDDED_SUBSCRIPTION: Mutex<Option<String>> = Mutex::new(None);
+
+/// Auto-register the built-in push fallback (see
+/// `aether_push::embedded`): generate the topic endpoint once,
+/// store + publish it like a distributor endpoint, hold the
+/// subscription, and start the foreground hold so Android does
+/// not freeze it in the background. Idempotent — the supervisor
+/// calls this on every re-check while no distributor exists,
+/// which also heals a subscription task that died.
+#[cfg(target_os = "android")]
+fn ensure_embedded_registered(state: &Arc<AppState>) {
+    let existing = state
+        .push
+        .unifiedpush_registration()
+        .and_then(|(distributor, endpoint)| {
+            (distributor == aether_push::EMBEDDED_DISTRIBUTOR
+                && aether_push::is_embedded_endpoint(&endpoint))
+            .then(|| endpoint.to_string())
+        });
+    let endpoint = match existing {
+        Some(endpoint) => endpoint,
+        None => {
+            let Some(endpoint) =
+                aether_push::embedded_endpoint(&aether_push::new_embedded_topic_secret())
+            else {
+                warn!("push: could not generate the built-in push endpoint");
+                return;
+            };
+            let token: SecretString = Uuid::new_v4().to_string().into();
+            match state.push.set_unifiedpush_registration(
+                &token,
+                aether_push::EMBEDDED_DISTRIBUTOR,
+                &endpoint,
+            ) {
+                Ok(published) => {
+                    info!(
+                        "push: auto-registered built-in push ({})",
+                        published.describe()
+                    );
+                    let state_clone = state.clone();
+                    state.runtime.spawn(async move {
+                        let _ = state_clone
+                            .node_tx
+                            .send(NodeRequest::PublishPush {
+                                endpoint: Some(published),
+                            })
+                            .await;
+                    });
+                }
+                Err(e) => {
+                    warn!("push: built-in push registration could not be stored: {e}");
+                    return;
+                }
+            }
+            endpoint
+        }
+    };
+    start_push_watch_service();
+    let already_running = EMBEDDED_SUBSCRIPTION
+        .lock()
+        .map(|guard| guard.as_deref() == Some(endpoint.as_str()))
+        .unwrap_or(false);
+    if already_running {
+        return;
+    }
+    if let Ok(mut guard) = EMBEDDED_SUBSCRIPTION.lock() {
+        *guard = Some(endpoint.clone());
+    }
+    let state_clone = state.clone();
+    state.runtime.spawn(async move {
+        let client = aether_push::embedded_http_client();
+        let subscribed_endpoint = endpoint.clone();
+        let state_for_continue = state_clone.clone();
+        aether_push::run_embedded_subscription(
+            &client,
+            &endpoint,
+            move || {
+                // Stop when notifications go off, a real
+                // distributor replaces the fallback, or the
+                // endpoint rotates: the current registration
+                // must still be exactly this embedded endpoint.
+                notifications_enabled(&state_for_continue)
+                    && state_for_continue
+                        .push
+                        .unifiedpush_registration()
+                        .is_some_and(|(_, current)| {
+                            current.as_str() == subscribed_endpoint.as_str()
+                        })
+            },
+            move |bytes| {
+                // Same gate as a distributor MESSAGE broadcast:
+                // forward through the event handler, which
+                // checks the token, the accepted-contact /
+                // bootstrap rules, and sends WakeFetch.
+                if let Some(token) = state_clone.push.registration_token() {
+                    forward_push_event(PushEvent::Message {
+                        token,
+                        bytes: bytes.to_vec(),
+                        id: None,
+                    });
+                }
+            },
+        )
+        .await;
+        if let Ok(mut guard) = EMBEDDED_SUBSCRIPTION.lock()
+            && guard.as_deref() == Some(endpoint.as_str())
+        {
+            *guard = None;
+        }
+        info!("push: built-in push subscription stopped");
+    });
+}
+
+/// Start/stop the Java foreground hold for the embedded
+/// subscription (`PushWatchService`). Best-effort: a refused
+/// background FGS start is logged in Java and retried on the
+/// next supervisor round / launch.
+#[cfg(target_os = "android")]
+fn start_push_watch_service() {
+    call_push_watch_service("start");
+}
+
+#[cfg(target_os = "android")]
+fn stop_push_watch_service() {
+    call_push_watch_service("stop");
+}
+
+#[cfg(target_os = "android")]
+fn call_push_watch_service(method: &str) {
+    let method_name = match method {
+        "start" => jni::jni_str!("start"),
+        "stop" => jni::jni_str!("stop"),
+        _ => return,
+    };
+    let _ = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = crate::android::load_app_class_current(env, "org.aether.PushWatchService")?;
+            env.call_static_method(
+                class,
+                method_name,
+                jni::jni_sig!("(Landroid/content/Context;)V"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?;
+            Ok(())
+        })
+    });
 }
 
 /// Apply the notifications toggle after Settings are saved: turn
@@ -450,9 +848,21 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
                 state_clone.push.registration_distributor(),
                 state_clone.push.registration_token(),
             ) && state_clone.push.is_registered()
+                && distributor != aether_push::EMBEDDED_DISTRIBUTOR
             {
                 let _ = unregister_from_distributor(&distributor, &token);
             }
+            // Built-in fallback: clearing the registration
+            // below stops the subscription (its continue-check
+            // reads the registration); stop the foreground
+            // hold with it.
+            stop_push_watch_service();
+            if let Ok((vapid_public, subtype)) = state_clone.push.gms_registration_material() {
+                let _ = call_gms_connector_bool("unregister", &vapid_public, &subtype);
+            }
+        }
+        if let Err(e) = state_clone.push.clear_gms_registration() {
+            warn!("push: could not clear the GMS registration: {e}");
         }
         if let Err(e) = state_clone.push.clear_unifiedpush_registration() {
             warn!("push: could not clear the push registration: {e}");
@@ -468,6 +878,46 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
 /// Handle one distributor event, on the runtime.
 #[cfg(target_os = "android")]
 async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
+    // GMS events carry no UnifiedPush connection token (Play
+    // services is authenticated by the c2dm SEND signature
+    // permission on the receiver, and the payload still has to
+    // decrypt under our subscription keys).
+    match event {
+        PushEvent::GmsToken { token } => {
+            match state.push.set_gms_token(&token) {
+                Ok(endpoint) => info!(
+                    "push: registered with Google Play services ({})",
+                    endpoint.describe()
+                ),
+                Err(e) => warn!("push: GMS token unusable, not storing it: {e}"),
+            }
+            return;
+        }
+        PushEvent::GmsError { error } => {
+            // Transient on most builds (SERVICE_NOT_AVAILABLE
+            // while Play services updates): the supervisor
+            // re-registers on its next round; nothing to clear.
+            warn!("push: GMS registration failed: {error}; will retry");
+            return;
+        }
+        PushEvent::GmsMessage { bytes } => {
+            match state.push.on_gms_wake(&bytes) {
+                Some((sender_id, kind)) => {
+                    handle_wake_ping(state, sender_id, kind).await;
+                }
+                None => {
+                    warn!("push: ignoring a GMS push that does not decrypt to a wake ping");
+                }
+            }
+            return;
+        }
+        event => return handle_distributor_event(state, event).await,
+    }
+}
+
+/// Handle one UnifiedPush distributor event, on the runtime.
+#[cfg(target_os = "android")]
+async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
     // Every event echoes the connection token: ignore anything
     // that is not for our current registration (a stale broadcast
     // for a previous token, or a token from before a
@@ -481,6 +931,10 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
         | PushEvent::RegistrationFailed { token, .. }
         | PushEvent::Unregistered { token }
         | PushEvent::TempUnavailable { token, .. } => token.clone(),
+        // Handled in `handle_push_event` before this point.
+        PushEvent::GmsToken { .. } | PushEvent::GmsError { .. } | PushEvent::GmsMessage { .. } => {
+            return;
+        }
     };
     if current_token.as_deref() != Some(event_token.expose_secret()) {
         warn!("push: ignoring distributor event for an unknown token");
@@ -500,6 +954,12 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
                         "push: registered with {distributor} ({})",
                         published.describe()
                     );
+                    // A real distributor replaces the built-in
+                    // fallback: its endpoint no longer needs
+                    // the in-app subscription foreground hold.
+                    if distributor != aether_push::EMBEDDED_DISTRIBUTOR {
+                        stop_push_watch_service();
+                    }
                     let _ = state
                         .node_tx
                         .send(NodeRequest::PublishPush {
@@ -515,33 +975,7 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
         PushEvent::Message { bytes, .. } => {
             match state.push.on_wake_ping_kind(&bytes) {
                 Some((sender_id, kind)) => {
-                    // The ping is unauthenticated (anyone who
-                    // learned the endpoint can POST one naming
-                    // any peer): only an accepted contact may
-                    // make this device wake and dial out. (The
-                    // Java layer already raised the app on a
-                    // call ping before Rust could check this;
-                    // it is rate-limited there, and nothing
-                    // rings until a verified offer is fetched.)
-                    if !crate::peer_is_accepted_contact(state, &sender_id) {
-                        warn!("push: wake ping from non-accepted {sender_id} ignored");
-                        return;
-                    }
-                    // WakeFetch polls the DHT mailbox at once
-                    // (a deposited call offer rings from there)
-                    // and dials the caller, whose retransmit /
-                    // queue flush then lands live.
-                    info!(
-                        "push: {} wake ping from {sender_id}; fetching over P2P",
-                        match kind {
-                            aether_push::WakeKind::Call => "call",
-                            aether_push::WakeKind::Message => "message",
-                        }
-                    );
-                    let _ = state
-                        .node_tx
-                        .send(NodeRequest::WakeFetch { peer_id: sender_id })
-                        .await;
+                    handle_wake_ping(state, sender_id, kind).await;
                 }
                 None => {
                     // Not a aether wake ping (spam POST to the
@@ -594,7 +1028,59 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
                 ))
             );
         }
+        // Handled in `handle_push_event` before this point.
+        PushEvent::GmsToken { .. } | PushEvent::GmsError { .. } | PushEvent::GmsMessage { .. } => {}
     }
+}
+
+/// Act on a decoded wake ping from any push path (UnifiedPush
+/// distributor, embedded subscription, GMS): the accepted-
+/// contact / bootstrap gate, then WakeFetch.
+#[cfg(target_os = "android")]
+async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether_push::WakeKind) {
+    // The ping is unauthenticated (anyone who learned the
+    // endpoint can POST one naming any peer): a call ping still
+    // needs an accepted contact. A message ping from a
+    // not-yet-accepted sender is the contact-request bootstrap
+    // wake — the requester cannot become accepted while this
+    // device sleeps through every identity/handshake/request
+    // frame — so it is honoured under a strict global bound
+    // (one non-accepted wake per minute, never for a blocked
+    // sender). WakeFetch only dials the named peer and sends
+    // our public identity; no message, ring, or notification
+    // follows until verified frames pass the usual inbound
+    // gates.
+    if !crate::peer_is_accepted_contact(state, &sender_id) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_BOOTSTRAP_WAKE_MILLIS: AtomicU64 = AtomicU64::new(0);
+        let now = crate::now_millis();
+        let last = LAST_BOOTSTRAP_WAKE_MILLIS.load(Ordering::Relaxed);
+        if kind != aether_push::WakeKind::Message
+            || crate::is_blocked(state, &sender_id)
+            || now.saturating_sub(last) < 60_000
+            || LAST_BOOTSTRAP_WAKE_MILLIS
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            warn!("push: wake ping from non-accepted {sender_id} ignored");
+            return;
+        }
+        info!("push: bootstrap wake ping from {sender_id}; fetching over P2P");
+    }
+    // WakeFetch polls the DHT mailbox at once (a deposited
+    // call offer rings from there) and dials the caller, whose
+    // retransmit / queue flush then lands live.
+    info!(
+        "push: {} wake ping from {sender_id}; fetching over P2P",
+        match kind {
+            aether_push::WakeKind::Call => "call",
+            aether_push::WakeKind::Message => "message",
+        }
+    );
+    let _ = state
+        .node_tx
+        .send(NodeRequest::WakeFetch { peer_id: sender_id })
+        .await;
 }
 
 /// Whether the notifications toggle is on, from the extra
@@ -686,6 +1172,7 @@ pub fn notify_for_incoming_message(
                 title,
                 body: crate::tr(state, "New message", "নতুন বার্তা").to_string(),
                 conversation_id: conversation_id.to_string(),
+                peer_id: String::new(),
                 sender_name,
                 is_group,
                 unread_count: record.map_or(1, |r| r.unread_count.max(1)),
@@ -697,6 +1184,7 @@ pub fn notify_for_incoming_message(
                     mark_read: crate::tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন")
                         .to_string(),
                     summary: crate::tr(state, "New messages", "নতুন বার্তা").to_string(),
+                    ..Default::default()
                 },
             });
         }
@@ -1392,6 +1880,7 @@ pub fn notify_geofence_alert(
         title: sender_name.clone(),
         body,
         conversation_id: conversation_id.to_string(),
+        peer_id: peer_id.to_string(),
         sender_name,
         is_group: false,
         unread_count: 1,
@@ -1402,6 +1891,7 @@ pub fn notify_geofence_alert(
             reply_hint: crate::tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
             mark_read: crate::tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন").to_string(),
             summary: crate::tr(state, "New messages", "নতুন বার্তা").to_string(),
+            ..Default::default()
         },
     });
 }
@@ -1411,12 +1901,39 @@ pub fn notify_geofence_alert(
 /// survives a restart). Learned from their invite or DHT record.
 pub fn note_peer_push_endpoint(state: &Arc<AppState>, peer_id: &str, endpoint: &PushEndpoint) {
     state.push.set_peer_endpoint(peer_id, endpoint.clone());
-    let Ok(Some(mut contact)) = state.store.get_contact(peer_id) else {
-        return;
-    };
-    contact.push_endpoint = endpoint.to_user_data_string();
-    if let Err(e) = state.store.put_contact(&contact) {
-        warn!("push: could not persist {peer_id}'s push endpoint: {e}");
+    let encoded = endpoint.to_contact_string();
+    match state.store.get_contact(peer_id) {
+        Ok(Some(mut contact)) => {
+            contact.push_endpoint = encoded;
+            if let Err(e) = state.store.put_contact(&contact) {
+                warn!("push: could not persist {peer_id}'s push endpoint: {e}");
+            }
+        }
+        // No contact record yet (endpoint learned from a DHT
+        // lookup while the contact request is still in
+        // flight): persist it in the pending map instead of
+        // dropping it, so the wake path survives a restart
+        // and contact creation. The old code returned here
+        // and the endpoint lived only in this process.
+        _ => {
+            let Some(encoded) = encoded else {
+                return;
+            };
+            let mut pending = state
+                .store
+                .get_app_state::<std::collections::BTreeMap<String, String>>(PENDING_PEER_PUSH_KEY)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if pending.len() >= PENDING_PEER_PUSH_MAX && !pending.contains_key(peer_id) {
+                warn!("push: pending peer endpoint map full; not persisting {peer_id}");
+                return;
+            }
+            pending.insert(peer_id.to_string(), encoded);
+            if let Err(e) = state.store.put_app_state(PENDING_PEER_PUSH_KEY, &pending) {
+                warn!("push: could not persist pending endpoint for {peer_id}: {e}");
+            }
+        }
     }
 }
 
@@ -1425,6 +1942,14 @@ pub fn note_peer_push_endpoint(state: &Arc<AppState>, peer_id: &str, endpoint: &
 #[must_use]
 pub fn our_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
     state.push.our_endpoint()
+}
+
+/// Our GMS endpoint for accepted contacts, if Play services
+/// registered us. Carries wake keys: share only inside the
+/// encrypted session, never in an invite or the DHT record.
+#[must_use]
+pub fn our_gms_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
+    state.push.our_gms_endpoint()
 }
 
 /// Human push status for the Settings page, for the UI worker to
@@ -1601,6 +2126,10 @@ impl LocalNotifier for AndroidNotifier {
 
     fn cancel_conversation(&self, conversation_id: &str) -> bool {
         cancel_conversation_notification(conversation_id)
+    }
+
+    fn cancel_contact_request(&self, conversation_id: &str) -> bool {
+        call_push_notifications_bool("cancelContactRequestNotification", conversation_id)
     }
 
     fn notify_missed_call(&self, request: &MissedCallRequest) -> bool {
@@ -1783,10 +2312,13 @@ pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
             let reply_hint = env.new_string(&request.labels.reply_hint)?;
             let mark_read = env.new_string(&request.labels.mark_read)?;
             let summary = env.new_string(&request.labels.summary)?;
+            let peer_id = env.new_string(&request.peer_id)?;
+            let accept = env.new_string(&request.labels.accept)?;
+            let decline = env.new_string(&request.labels.decline)?;
             env.call_static_method(
                 class,
                 jni::jni_str!("showConversationNotification"),
-                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Z"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
                 &[
                     jni::objects::JValue::Object(activity.as_ref()),
                     jni::objects::JValue::Object(title.as_ref()),
@@ -1804,6 +2336,9 @@ pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
                     jni::objects::JValue::Object(mark_read.as_ref()),
                     jni::objects::JValue::Object(summary.as_ref()),
                     jni::objects::JValue::Int(request.kind.code()),
+                    jni::objects::JValue::Object(peer_id.as_ref()),
+                    jni::objects::JValue::Object(accept.as_ref()),
+                    jni::objects::JValue::Object(decline.as_ref()),
                 ],
             )?
             .z()
@@ -2029,6 +2564,9 @@ pub fn cancel_incoming_call_notification() -> bool {
 fn call_push_notifications_bool(method: &str, arg: &str) -> bool {
     let method_name = match method {
         "cancelMissedCallNotification" => jni::jni_str!("cancelMissedCallNotification"),
+        "cancelContactRequestNotification" => {
+            jni::jni_str!("cancelContactRequestNotification")
+        }
         _ => return false,
     };
     let Some(outcome) = with_android_vm(|vm, activity_raw| {
@@ -2220,6 +2758,20 @@ pub fn register_push_natives() {
             },
             unsafe {
                 jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationAcceptContact"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    notification_accept_contact_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationDeclineContact"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    notification_decline_contact_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
                     jni::jni_str!("nativeOnNotificationDeclineCall"),
                     jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
                     notification_decline_call_native as *mut std::ffi::c_void,
@@ -2257,6 +2809,35 @@ pub fn register_push_natives() {
         ];
         unsafe {
             env.register_native_methods(open_class, &open_methods)?;
+        }
+        // GMS WebPush receiver natives (token / error / message).
+        let gms_class = crate::android::load_app_class_current(env, "org.aether.GmsPushReceiver")?;
+        // Safety: signatures match the Java declarations exactly.
+        let gms_methods = [
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnGmsToken"),
+                    jni::jni_str!("(Ljava/lang/String;)V"),
+                    gms_token_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnGmsError"),
+                    jni::jni_str!("(Ljava/lang/String;)V"),
+                    gms_error_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnGmsMessage"),
+                    jni::jni_str!("([B)V"),
+                    gms_message_native as *mut std::ffi::c_void,
+                )
+            },
+        ];
+        unsafe {
+            env.register_native_methods(gms_class, &gms_methods)?;
         }
         Ok(())
     });
@@ -2366,6 +2947,59 @@ extern "system" fn push_message_native(
     .resolve::<jni::errors::LogErrorAndDefault>();
 }
 
+/// Native callback for `GmsPushReceiver.nativeOnGmsToken(String)`.
+#[cfg(target_os = "android")]
+extern "system" fn gms_token_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    token: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(token) = java_string(env, token) else {
+            return Ok(());
+        };
+        forward_push_event(PushEvent::GmsToken {
+            token: token.into(),
+        });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for `GmsPushReceiver.nativeOnGmsError(String)`.
+#[cfg(target_os = "android")]
+extern "system" fn gms_error_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    error: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(error) = java_string(env, error) else {
+            return Ok(());
+        };
+        forward_push_event(PushEvent::GmsError { error });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for `GmsPushReceiver.nativeOnGmsMessage(byte[])`:
+/// the RFC 8291-encrypted `rawData` body; decryption and the
+/// wake gate happen in the handler.
+#[cfg(target_os = "android")]
+extern "system" fn gms_message_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    bytes: jni::objects::JByteArray<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let bytes = env.convert_byte_array(&bytes)?;
+        forward_push_event(PushEvent::GmsMessage { bytes });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
 /// Native callback for
 /// `PushReceiver.nativeOnRegistrationFailed(String, String)`.
 #[cfg(target_os = "android")]
@@ -2466,6 +3100,7 @@ fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uui
         title: record.title.clone(),
         body: crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন").to_string(),
         conversation_id: conversation_id.to_string(),
+        peer_id: String::new(),
         sender_name: record.title,
         is_group: matches!(record.kind.as_str(), "group" | "channel"),
         unread_count: record.unread_count.max(1),
@@ -2476,6 +3111,7 @@ fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uui
             reply_hint: crate::tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
             mark_read: crate::tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন").to_string(),
             summary: crate::tr(state, "New messages", "নতুন বার্তা").to_string(),
+            ..Default::default()
         },
     });
 }
@@ -2540,6 +3176,25 @@ fn repost_locked_missed_call_notice(
 /// Calls tab) leaves its notification in the shade — the
 /// Java side no longer cancels it — while the tap itself
 /// brings the app forward onto the PIN pad.
+/// Repost a contact-request notification without actions
+/// after a shade Accept / Decline was refused by the screen
+/// lock: same tag/id, "unlock first" body, empty peer id so
+/// Java posts no Accept / Decline. Silent update. The request
+/// itself stays pending in the banner/list.
+#[cfg(target_os = "android")]
+fn repost_locked_contact_notice(state: &Arc<AppState>, peer_id: &str, conversation_id: &str) {
+    let name = crate::display_name_for(state, peer_id);
+    let mut request = NotificationRequest::plain_with_kind(
+        NotificationKind::ContactRequest,
+        &name,
+        crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন"),
+        conversation_id,
+    );
+    request.silent_update = true;
+    request.labels.summary = crate::tr(state, "New messages", "নতুন বার্তা").to_string();
+    state.push.notify_request(request);
+}
+
 #[cfg(target_os = "android")]
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
@@ -2574,6 +3229,22 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             NotificationAction::Open { .. }
             | NotificationAction::OpenCalls
             | NotificationAction::OpenContacts => {}
+            // Accept / Decline behind the PIN pad: refused
+            // like every shade action. Java did not cancel
+            // the notification, so replace it in place with
+            // the action-less "unlock first" form; after
+            // unlocking, the banner/list still holds the
+            // request.
+            NotificationAction::AcceptContact {
+                peer_id,
+                conversation_id,
+            }
+            | NotificationAction::DeclineContact {
+                peer_id,
+                conversation_id,
+            } => {
+                repost_locked_contact_notice(state, peer_id, conversation_id);
+            }
             // Answer / Decline behind the PIN pad: refused
             // like every shade action (the call keeps
             // ringing; unlock and answer in-app). The Java
@@ -2632,6 +3303,34 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
         }
         NotificationAction::OpenContacts => {
             crate::open_contacts_from_notification(state);
+        }
+        NotificationAction::AcceptContact {
+            peer_id,
+            conversation_id,
+        } => {
+            match crate::contact_presence::accept_contact(state, &peer_id) {
+                Ok(()) => info!("push: contact request from {peer_id} accepted from shade"),
+                Err(e) => warn!("push: shade accept for {peer_id} failed: {e}"),
+            }
+            // Settled either way (accepted, or no longer
+            // pending): the shade entry must not linger.
+            state
+                .push
+                .cancel_contact_request_notification(&conversation_id);
+            crate::refresh_contacts_from_notification(state);
+        }
+        NotificationAction::DeclineContact {
+            peer_id,
+            conversation_id,
+        } => {
+            match crate::contact_presence::decline_contact(state, &peer_id) {
+                Ok(()) => info!("push: contact request from {peer_id} declined from shade"),
+                Err(e) => warn!("push: shade decline for {peer_id} failed: {e}"),
+            }
+            state
+                .push
+                .cancel_contact_request_notification(&conversation_id);
+            crate::refresh_contacts_from_notification(state);
         }
         NotificationAction::AnswerCall { peer_id, group_id } => {
             // Stale-tap guard: only answer the exact call
@@ -2980,6 +3679,54 @@ extern "system" fn notification_decline_call_native(
 }
 
 /// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationAcceptContact`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_accept_contact_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    peer_id: jni::objects::JString<'_>,
+    conversation_id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(peer_id), Some(conversation_id)) =
+            (java_string(env, peer_id), java_string(env, conversation_id))
+        else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::AcceptContact {
+            peer_id,
+            conversation_id,
+        });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationDeclineContact`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_decline_contact_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    peer_id: jni::objects::JString<'_>,
+    conversation_id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(peer_id), Some(conversation_id)) =
+            (java_string(env, peer_id), java_string(env, conversation_id))
+        else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::DeclineContact {
+            peer_id,
+            conversation_id,
+        });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
 /// `NotificationOpenActivity.nativeOnNotificationOpenCalls`.
 #[cfg(target_os = "android")]
 extern "system" fn notification_open_calls_native(
@@ -3121,5 +3868,60 @@ mod tests {
         );
         // Nothing discovered: no registration possible.
         assert_eq!(choose_distributor(Some("io.heckel.ntfy"), &[]), None);
+    }
+
+    #[test]
+    fn auto_register_retries_until_registered_and_heals_loss() {
+        let discovered = vec!["io.heckel.ntfy".to_string()];
+        // Notifications off: never register.
+        assert!(!auto_register_needed(false, false, None, &discovered));
+        // No endpoint yet: auto-register (no manual tap).
+        assert!(auto_register_needed(true, false, None, &discovered));
+        assert!(auto_register_needed(
+            true,
+            false,
+            Some("io.heckel.ntfy"),
+            &[]
+        ));
+        // Registered with an installed distributor: leave it.
+        assert!(!auto_register_needed(
+            true,
+            true,
+            Some("io.heckel.ntfy"),
+            &discovered
+        ));
+        // Distributor uninstalled: stored endpoint is dead.
+        assert!(auto_register_needed(
+            true,
+            true,
+            Some("io.heckel.ntfy"),
+            &[]
+        ));
+        // Registered flag without a distributor is inconsistent.
+        assert!(auto_register_needed(true, true, None, &discovered));
+        // Embedded fallback with no distributor installed: live.
+        assert!(!auto_register_needed(
+            true,
+            true,
+            Some(aether_push::EMBEDDED_DISTRIBUTOR),
+            &[]
+        ));
+        // A real distributor appearing replaces the fallback.
+        assert!(auto_register_needed(
+            true,
+            true,
+            Some(aether_push::EMBEDDED_DISTRIBUTOR),
+            &discovered
+        ));
+    }
+
+    #[test]
+    fn auto_register_backoff_widens_and_caps() {
+        assert_eq!(auto_register_backoff_secs(0), 15);
+        assert_eq!(auto_register_backoff_secs(1), 30);
+        assert_eq!(auto_register_backoff_secs(2), 60);
+        assert_eq!(auto_register_backoff_secs(3), 120);
+        assert_eq!(auto_register_backoff_secs(4), 300);
+        assert_eq!(auto_register_backoff_secs(10_000), 300);
     }
 }

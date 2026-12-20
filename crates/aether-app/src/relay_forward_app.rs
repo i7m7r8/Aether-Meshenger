@@ -160,6 +160,10 @@ pub struct RelayForwardState {
     /// millis (candidate discovery round-robin in `tick`).
     last_candidate_lookup_millis: HashMap<String, u64>,
     last_encounter_millis: HashMap<String, u64>,
+    /// Non-accepted initiator id -> last bootstrap relay
+    /// invite accepted millis (anti-spam throttle; see the
+    /// Invite gate in `handle_client_control`).
+    last_bootstrap_invite_millis: HashMap<String, u64>,
     last_tick_millis: u64,
     applied_volunteer: bool,
     last_publish_millis: u64,
@@ -197,6 +201,7 @@ impl RelayForwardState {
             relay_cooldown_until: HashMap::new(),
             last_candidate_lookup_millis: HashMap::new(),
             last_encounter_millis: HashMap::new(),
+            last_bootstrap_invite_millis: HashMap::new(),
             last_tick_millis: 0,
             applied_volunteer: false,
             last_publish_millis: 0,
@@ -691,6 +696,35 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
 /// retransmit loop keeps running either way and duplicates
 /// are dropped by the ratchet/signalling replay checks.
 pub fn send_signaling_via_relay(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
+    send_payload_via_relay(state, peer_id, payload, "call-signaling")
+}
+
+/// Relay one pre-session bootstrap frame (public-identity
+/// exchange, handshake Initiate/Respond, prekey-bundle
+/// request/response, ratchet-sealed contact request/accept)
+/// to `peer_id` through a consenting volunteer when the
+/// direct dial failed. Bootstrap used to be direct-dial
+/// only: identity exchange needs a dial, the handshake
+/// needs the identity, and the contact request is
+/// ratchet-encrypted so it needs the session — under
+/// CGNAT/symmetric NAT on both phones every step failed
+/// silently and the request never arrived, however long
+/// the retransmit loop ran. The payloads are public keys,
+/// KEM-sealed handshake bytes, or ratchet ciphertext, so
+/// the volunteer learns nothing the direct path would not
+/// expose to the network. Same bound/queue/bind mechanics
+/// and honesty as [`send_signaling_via_relay`]: `true`
+/// means sent or queued on a bind, not delivered.
+pub fn send_bootstrap_via_relay(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
+    send_payload_via_relay(state, peer_id, payload, "bootstrap")
+}
+
+fn send_payload_via_relay(
+    state: &AppState,
+    peer_id: &str,
+    payload: &[u8],
+    tag_prefix: &str,
+) -> bool {
     let consent = consent(state);
     if !consent.use_help || payload.len() > aether_p2p::MAX_RELAY_PLAINTEXT_BYTES {
         return false;
@@ -698,7 +732,7 @@ pub fn send_signaling_via_relay(state: &AppState, peer_id: &str, payload: &[u8])
     let Ok(target) = peer_id.parse::<iroh::EndpointId>() else {
         return false;
     };
-    let tag = format!("call-signaling:{peer_id}");
+    let tag = format!("{tag_prefix}:{peer_id}");
     // Bound session: send now. In-flight bind(s): queue on
     // every one (first Bound wins and cancels the losers, so
     // the winner must hold a copy), deduped by bytes.
@@ -750,11 +784,11 @@ pub fn send_signaling_via_relay(state: &AppState, peer_id: &str, payload: &[u8])
     match queued_or_sent {
         Some(Some((relay, frame))) => {
             send_raw(state, addr_for(state, relay), frame);
-            info!("call signalling relayed via bound session to {peer_id}");
+            info!("{tag_prefix} frame relayed via bound session to {peer_id}");
             return true;
         }
         Some(None) => {
-            info!("call signalling queued on in-flight relay bind to {peer_id}");
+            info!("{tag_prefix} frame queued on in-flight relay bind to {peer_id}");
             return true;
         }
         None => {}
@@ -839,7 +873,7 @@ pub fn send_signaling_via_relay(state: &AppState, peer_id: &str, payload: &[u8])
             send_raw(state, candidate.addr.clone(), frame);
         }
         send_raw(state, candidate.addr, bind_frame);
-        info!("call-signalling relay bind started via {relay} for {peer_id}");
+        info!("{tag_prefix} relay bind started via {relay} for {peer_id}");
         started = true;
     }
     started
@@ -1177,46 +1211,46 @@ pub async fn handle_relay_frame(
                     &datagram,
                 )),
                 Some((remote, RelayPurpose::Messaging)) => {
-                    // A sealed (`AESS01`) payload is call
-                    // signalling / media, not a ratchet
-                    // envelope: route it through the full
-                    // incoming handler exactly like a direct
-                    // frame, or a relayed offer/answer/ICE
-                    // would die in envelope parsing and the
-                    // call would ring to timeout despite the
-                    // relay delivering it.
-                    if datagram
-                        .ciphertext
-                        .starts_with(crate::SEALED_MEDIA_MAGIC.as_slice())
+                    // Route through the full incoming handler
+                    // exactly like a direct frame: a sealed
+                    // (`AESS01`) payload is call signalling /
+                    // media, a bootstrap payload is a public
+                    // identity / handshake / bundle frame, and
+                    // a ratchet envelope (message, contact
+                    // request) falls through to the ratchet
+                    // path there. Routing only `AESS01` here
+                    // and everything else straight to envelope
+                    // parsing killed relayed bootstrap frames
+                    // — the contact request could never cross
+                    // a relay, so CGNAT pairs never connected.
+                    // A nested relay frame is never legitimate
+                    // inner payload; drop it instead of letting
+                    // it re-enter relay dispatch as the remote.
+                    // A non-accepted remote is capped at
+                    // bootstrap size (identity/bundle/handshake
+                    // are tens of KiB at most): the session
+                    // must not become a bulk pipe before the
+                    // user accepts the contact.
+                    const BOOTSTRAP_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+                    if is_relay_frame(&datagram.ciphertext)
+                        || (!crate::peer_is_accepted_contact(state, &remote.to_string())
+                            && datagram.ciphertext.len() > BOOTSTRAP_MAX_PAYLOAD_BYTES)
                     {
-                        Some(
-                            Box::pin(crate::handle_incoming_frame(
-                                state,
-                                node,
-                                IncomingFrame {
-                                    peer: remote,
-                                    payload: datagram.ciphertext,
-                                },
-                                weak,
-                            ))
-                            .await
-                            .is_handled(),
-                        )
-                    } else {
-                        Some(
-                            crate::handle_ratchet_frame(
-                                state,
-                                node,
-                                weak,
-                                IncomingFrame {
-                                    peer: remote,
-                                    payload: datagram.ciphertext,
-                                },
-                            )
-                            .await
-                            .is_handled(),
-                        )
+                        return Some(false);
                     }
+                    Some(
+                        Box::pin(crate::handle_incoming_frame(
+                            state,
+                            node,
+                            IncomingFrame {
+                                peer: remote,
+                                payload: datagram.ciphertext,
+                            },
+                            weak,
+                        ))
+                        .await
+                        .is_handled(),
+                    )
                 }
                 None => Some(dispatch_volunteer(state, node, frame).await),
             }
@@ -1334,11 +1368,26 @@ async fn handle_client_control(
             granted_session_bytes,
             features,
         } => {
-            // Accept only with use-help consent and an
-            // *accepted-contact* initiator: a relay session is
-            // never forced on us, and a pending requester (who
-            // has a contact row but was never accepted) must not
-            // open one either — a row alone proves nothing.
+            // Accept only with use-help consent. Call-media
+            // sessions still need an *accepted-contact*
+            // initiator. A messaging session may also be
+            // opened by a not-yet-accepted initiator for
+            // bootstrap (identity / handshake / bundle /
+            // contact request): the direct path already
+            // accepts exactly those frames from a stranger,
+            // and refusing them here made first contact
+            // impossible whenever both phones sat behind
+            // CGNAT/symmetric NAT — the requester could
+            // never become accepted because the request
+            // itself had no route. Bootstrap parity is
+            // bounded instead of open: blocked initiators
+            // never, one accepted invite per initiator per
+            // 30 s, at most 4 concurrent non-accepted
+            // sessions, and datagrams from a non-accepted
+            // remote are size-capped and still pass every
+            // inbound gate (only contact_* ratchet frames
+            // act before acceptance; messages/media/calls
+            // stay dropped).
             // The sender must also be a relay we registered
             // presence with (a client entry exists): a real relay
             // can only invite us for a presence registration it
@@ -1347,16 +1396,67 @@ async fn handle_client_control(
             // accepting would let the forger pose as that contact
             // for the session. Zero session ids/caps are never
             // granted by a real relay either.
-            let known = crate::peer_is_accepted_contact(state, &initiator.to_string());
+            let initiator_id = initiator.to_string();
+            let known = crate::peer_is_accepted_contact(state, &initiator_id);
             if !consent.use_help
-                || !known
+                || (features.calls && !known)
+                || crate::is_blocked(state, &initiator_id)
                 || session_id.0 == [0u8; 16]
                 || granted_bytes_per_sec == 0
                 || granted_session_bytes == 0
                 || initiator == relay
-                || initiator.to_string() == state.local_peer_id
+                || initiator_id == state.local_peer_id
             {
                 return false;
+            }
+            if !known {
+                const BOOTSTRAP_INVITE_SPACING_MILLIS: u64 = 30_000;
+                const MAX_BOOTSTRAP_SESSIONS: usize = 4;
+                let now = now_millis();
+                let Ok(mut guard) = state.relay_forward.lock() else {
+                    return false;
+                };
+                // A retransmitted identical invite (same
+                // session, still pending) is not a new
+                // bootstrap attempt and must not trip the
+                // throttle it already passed.
+                let retransmit =
+                    guard
+                        .sessions
+                        .get(&hex_encode(&session_id.0))
+                        .is_some_and(|existing| {
+                            existing.relay == relay
+                                && existing.remote == initiator
+                                && !existing.we_initiated
+                                && !existing.bound
+                        });
+                if !retransmit {
+                    if guard
+                        .last_bootstrap_invite_millis
+                        .get(&initiator_id)
+                        .is_some_and(|at| now.saturating_sub(*at) < BOOTSTRAP_INVITE_SPACING_MILLIS)
+                    {
+                        return false;
+                    }
+                    let bootstrap_sessions = guard
+                        .sessions
+                        .values()
+                        .filter(|session| {
+                            !session.we_initiated
+                                && !crate::peer_is_accepted_contact(
+                                    state,
+                                    &session.remote.to_string(),
+                                )
+                        })
+                        .count();
+                    if bootstrap_sessions >= MAX_BOOTSTRAP_SESSIONS {
+                        return false;
+                    }
+                    guard
+                        .last_bootstrap_invite_millis
+                        .retain(|_, at| now.saturating_sub(*at) < 3_600_000);
+                    guard.last_bootstrap_invite_millis.insert(initiator_id, now);
+                }
             }
             let accept = {
                 let Ok(mut guard) = state.relay_forward.lock() else {

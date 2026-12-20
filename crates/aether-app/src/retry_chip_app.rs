@@ -91,14 +91,15 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
         return String::new();
     }
     if gates.is_empty() {
-        // No live-dial gate: the sealed copy is being
-        // deposited to the public DHT mailbox and live
-        // retry continues — never claim the peer must be
-        // online now (that was the old online-only copy).
+        // No live-dial gate and (checked by the caller) no
+        // live mailbox deposit yet: say the deposit is
+        // still pending, never imply it already happened —
+        // a no-session / deposit-failing row sat for hours
+        // under copy that read as if the DHT copy existed.
         return pick(
             bn,
-            "Queued — DHT mailbox deposit + retry",
-            "অপেক্ষমাণ — DHT mailbox deposit + retry",
+            "Queued — retrying · mailbox deposit pending",
+            "অপেক্ষমাণ — আবার চেষ্টা চলছে · mailbox deposit বাকি",
         )
         .to_string();
     }
@@ -162,6 +163,20 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
             is_bn(state),
             "On DHT mailbox — delivers when peer is online",
             "DHT mailbox-এ আছে — peer online হলেই পৌঁছবে",
+        )
+        .to_string();
+    }
+    // No ratchet session yet: neither live send nor a
+    // sealed mailbox deposit can succeed (the deposit
+    // seals under the session secret), so the honest
+    // blocker is the session/contact-request handshake,
+    // not the mailbox. Naming it stops the chip claiming
+    // a deposit path that cannot even start.
+    if others.len() == 1 && !state.session.has_session(others[0]) {
+        return pick(
+            is_bn(state),
+            "Waiting for secure session — contact request retrying",
+            "নিরাপদ সংযোগের অপেক্ষায় — যোগাযোগের অনুরোধ আবার যাচ্ছে",
         )
         .to_string();
     }
@@ -333,11 +348,11 @@ mod tests {
     fn no_gate_never_invents_a_deadline() {
         assert_eq!(
             chip_label(1, &[], false),
-            "Queued — DHT mailbox deposit + retry"
+            "Queued — retrying · mailbox deposit pending"
         );
         assert_eq!(
             chip_label(3, &[], true),
-            "অপেক্ষমাণ — DHT mailbox deposit + retry"
+            "অপেক্ষমাণ — আবার চেষ্টা চলছে · mailbox deposit বাকি"
         );
         assert_eq!(chip_label(0, &[(5_000, 2)], false), "");
     }
