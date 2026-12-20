@@ -135,6 +135,18 @@
         android:name="android.hardware.location.gps"
         android:required="false" />
 
+    <!-- Package visibility (API 30+): UnifiedPush distributor
+         discovery (PushConnector.discoverDistributors) queries
+         broadcast receivers for the distributor REGISTER action.
+         Without this <queries> declaration the query returns
+         nothing on Android 11+, so no distributor is ever found
+         and push registration can never start. -->
+    <queries>
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
+    </queries>
+
     <application
         android:label="AetherMesh"
         android:icon="@mipmap/ic_launcher"

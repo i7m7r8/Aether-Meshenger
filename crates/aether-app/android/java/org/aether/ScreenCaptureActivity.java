@@ -127,6 +127,16 @@ public class ScreenCaptureActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (width <= 0 || height <= 0) {
+            // Recreated after process death: the statics (size,
+            // registered onFrame native, Rust receiver) are gone,
+            // so there is nobody to capture for. Relaunching the
+            // consent dialog would build a zero-size ImageReader
+            // and crash on the first frame.
+            stopped = true;
+            finish();
+            return;
+        }
         MediaProjectionManager manager = (MediaProjectionManager)
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         Intent intent = manager.createScreenCaptureIntent();
@@ -225,7 +235,14 @@ public class ScreenCaptureActivity extends Activity {
                 byte[] y = packPlane(planes[0], w, h);
                 byte[] u = packPlane(planes[1], cw, ch);
                 byte[] v = packPlane(planes[2], cw, ch);
-                onFrame(w, h, y, u, v);
+                try {
+                    onFrame(w, h, y, u, v);
+                } catch (UnsatisfiedLinkError e) {
+                    // Native not registered (process restarted
+                    // under a live projection): stop instead of
+                    // crashing the capture thread every frame.
+                    stopCapture();
+                }
             } finally {
                 image.close();
             }
