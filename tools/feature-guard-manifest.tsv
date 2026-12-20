@@ -22,7 +22,7 @@ crates/aether-app/android/java/org/aether/ImeInsetsHelper.java	73
 crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
 crates/aether-app/android/java/org/aether/IncomingCallActivity.java	137
 crates/aether-app/android/java/org/aether/MeshVpnService.java	57
-crates/aether-app/android/java/org/aether/MultiPickActivity.java	231
+crates/aether-app/android/java/org/aether/MultiPickActivity.java	308
 crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	101
 crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	49
 crates/aether-app/android/java/org/aether/PushConnector.java	108
@@ -159,7 +159,7 @@ crates/aether-media/src/android_vp8.rs	836
 crates/aether-media/src/audio.rs	463
 crates/aether-media/src/audio_quality.rs	504
 crates/aether-media/src/auth_signaling.rs	629
-crates/aether-media/src/call.rs	210
+crates/aether-media/src/call.rs	272
 crates/aether-media/src/capture.rs	446
 crates/aether-media/src/document_strip.rs	957
 crates/aether-media/src/document_strip_stream.rs	1313

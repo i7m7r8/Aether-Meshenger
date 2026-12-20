@@ -36,6 +36,7 @@
 # baseline-update 2026-12-20: remove relay-map reason: Signal-clean network status: dummy constellation/relay-map text removed
 # baseline-update 2026-12-20: remove relay-map-empty reason: Signal-clean network status: dummy constellation/relay-map text removed
 # baseline-update 2026-12-20: remove relay-map-note reason: Signal-clean network status: dummy constellation/relay-map text removed
+# baseline-update 2026-12-20: remove save-settings reason: Settings auto-save: giant Save button removed per user directive 2026-12-21; toggles save immediately, text fields on Enter/leaving subpage
 a11y-attach
 a11y-avatar
 a11y-camera
@@ -342,6 +343,9 @@ equivocation-import-verify
 equivocation-proof-note
 equivocation-share-proof
 equivocation-title
+exit-app-body
+exit-app-confirm
+exit-app-title
 export-backup
 export-calls-csv
 export-chat
@@ -422,6 +426,7 @@ group-name-label
 group-prefix
 groups
 groups-intro
+help-intro
 hide
 identity-passphrase
 identity-passphrase-protected-note
@@ -653,7 +658,6 @@ safety-verified-note
 save
 save-member-changes
 save-rename
-save-settings
 save-to-device
 saved-hello
 saved-trails-clear
@@ -723,6 +727,7 @@ set-about
 set-account
 set-backup
 set-calls
+set-help
 set-invite
 set-name-hint
 set-network

@@ -21,3 +21,5 @@ profile	alias of wired S.profile-menu (identical EN/BN)
 search-you	Rust search sender label (tr pair in lib.rs)
 trail-map-note	Rust map note with scale suffix (location_trail_app.rs)
 update-ready	Rust update status (tr pair in lib.rs)
+contacts-intro	long intro removed from compact Contacts page 2026-12-21; explanation lives in Settings Help
+groups-intro	long intro removed from compact Groups page 2026-12-21; explanation lives in Settings Help
