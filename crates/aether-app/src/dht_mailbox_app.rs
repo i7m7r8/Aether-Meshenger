@@ -1594,6 +1594,46 @@ fn ingest(
                 leave_app::LeaveIngest::Refused => IngestOutcome::Refused,
             }
         }
+        MailboxPayloadKind::CallSignalFrame => {
+            // Call offer/answer deposit: the payload is the
+            // exact sealed (`AESS01`) signalling frame the
+            // live path carries. Decrypt + hybrid-verify +
+            // ring through the identical gates
+            // (`open_signaling_envelope` +
+            // `handle_call_signaling`); a deposit can never
+            // ring anyone the live copy could not. Handling
+            // is async (answer setup), so it runs on the
+            // runtime; Landed here means the frame verified
+            // and was handed to the call handler — the ack
+            // then stops the keeper re-seeding a ringing
+            // offer. A frame that does not verify (duplicate
+            // of a live copy already consumed, expired,
+            // forged) is Refused and retries until the
+            // short deposit expiry, never acked.
+            let Some(sealed) = payload.strip_prefix(crate::SEALED_MEDIA_MAGIC.as_slice()) else {
+                warn!("dht mailbox call-signal payload from {peer} is not a sealed frame");
+                return IngestOutcome::Refused;
+            };
+            let Ok(plain) = state.session.decrypt_bytes_for_peer(peer, sealed) else {
+                info!("dht mailbox call-signal from {peer} did not decrypt (duplicate or stale)");
+                return IngestOutcome::Refused;
+            };
+            let Some(signal) = crate::open_signaling_envelope(state, peer, &plain) else {
+                info!("dht mailbox call-signal from {peer} refused by signalling gates");
+                return IngestOutcome::Refused;
+            };
+            let Ok(peer_id) = peer.parse::<iroh::EndpointId>() else {
+                return IngestOutcome::Refused;
+            };
+            let state = state.clone();
+            let peer_owned = peer.to_string();
+            let runtime = state.runtime.handle().clone();
+            runtime.spawn(async move {
+                let handled = crate::handle_call_signaling(&state, &peer_id, signal).await;
+                info!("dht mailbox call-signal from {peer_owned} handled={handled}");
+            });
+            IngestOutcome::Landed
+        }
     }
 }
 
@@ -1885,6 +1925,82 @@ async fn deposit_sos_one(
         },
     )
     .await;
+}
+
+/// Deposit TTL for a call offer/answer: just past the
+/// 45 s ring window, so a sleeping peer woken by the push
+/// ping (or returning to the app) still fetches and rings
+/// inside the caller's retransmit window, and a stale
+/// offer never rings minutes later.
+const CALL_SIGNAL_DEPOSIT_TTL_MILLIS: u64 = 60_000;
+
+/// Deposit one sealed call-signalling frame (offer/answer)
+/// on the recipient's DHT mailbox and wake-ping them: the
+/// last-resort delivery path when the direct dial fails
+/// (backgrounded app, stale address, hard CGNAT) and no
+/// volunteer relay is bound. Fire-and-forget; deduped by
+/// payload hash, so offer retransmits deposit once. No-op
+/// with DHT off, no session, or no free manifest slot —
+/// the direct/relay retransmits keep running regardless.
+pub(crate) fn deposit_call_signal(state: &Arc<AppState>, peer_id: &str, payload: &[u8]) {
+    if !state.dht_enabled()
+        || peer_id == state.local_peer_id
+        || is_blocked(state, peer_id)
+        || !state.session.has_session(peer_id)
+        || !payload.starts_with(crate::SEALED_MEDIA_MAGIC.as_slice())
+    {
+        return;
+    }
+    let mut material = b"aether call signal dht deposit v1".to_vec();
+    material.extend_from_slice(peer_id.as_bytes());
+    material.push(0);
+    material.extend_from_slice(payload);
+    let hex = aether_crypto::blake3_hex(&material);
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    let message_id = Uuid::from_bytes(bytes);
+    if load_outbox(state).contains(message_id) {
+        return;
+    }
+    let state = state.clone();
+    let peer_id = peer_id.to_string();
+    let payload = payload.to_vec();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        let book = load_outbox(&state);
+        if book.contains(message_id) {
+            return;
+        }
+        let Some(slot) = book.free_slot(&peer_id) else {
+            info!("dht mailbox slots full for {peer_id}; call signal not deposited");
+            wake_recipient(&state, &peer_id);
+            return;
+        };
+        let Some(dht) = rendezvous_app::dht_client(&state) else {
+            return;
+        };
+        let registered = publish_and_register_deposit(
+            &state,
+            &dht,
+            DepositPublish {
+                message_id,
+                recipient: &peer_id,
+                payload,
+                kind: MailboxPayloadKind::CallSignalFrame,
+                label: "call-signal",
+                slot,
+                last_seq: 0,
+                ttl_millis: CALL_SIGNAL_DEPOSIT_TTL_MILLIS,
+                superseded_ids: &[],
+            },
+        )
+        .await;
+        if registered {
+            wake_recipient(&state, &peer_id);
+        }
+    });
 }
 
 /// One frame deposit to publish + register with the keeper.

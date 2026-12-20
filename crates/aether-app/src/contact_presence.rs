@@ -800,6 +800,25 @@ pub fn send_presence_heartbeats_to(state: &AppState, peer_ids: &[String], presen
     );
 }
 
+/// A heartbeat frame was queued but the actual send failed
+/// (dial to a stale address, no session yet, transport
+/// error): schedule the throttle's retry instead of leaving
+/// the peer marked beaten for the whole cadence. Queueing
+/// alone used to count as sent, so one failed dial at saver
+/// cadence cost up to 10 minutes of false away/last-seen —
+/// and a foreground return whose first Online beat failed
+/// kept showing the previous Away until the next beat.
+/// `peer_id` is the device the frame was addressed to; for
+/// the primary device that is the identity the throttle is
+/// keyed by.
+pub(crate) fn note_heartbeat_send_failed(state: &AppState, peer_id: &str) {
+    if let Ok(mut beats) = state.presence_heartbeats.lock()
+        && let Some(beat) = beats.get_mut(peer_id)
+    {
+        beat.note_failed(now_millis(), current_heartbeat_interval_millis(state));
+    }
+}
+
 fn send_heartbeats(
     state: &AppState,
     only_peers: Option<&[String]>,

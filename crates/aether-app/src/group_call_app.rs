@@ -3371,7 +3371,7 @@ async fn reconcile_legs(
 /// or no member reachable.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String> {
-    if state.call.lock().is_ok_and(|guard| guard.is_some()) {
+    if crate::has_live_call(state) {
         return Err("Finish the current call first.".to_string());
     }
     let conversation_id = state
@@ -4038,7 +4038,7 @@ pub async fn handle_group_call_frame(
             // 1:1 caller gets. Only one call waits across
             // both kinds; a further invite is busy-declined
             // (missed in history).
-            let busy = state.call.lock().is_ok_and(|guard| guard.is_some())
+            let busy = crate::has_live_call(state)
                 || state
                     .pending_call_offer
                     .lock()
