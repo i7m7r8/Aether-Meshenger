@@ -131,7 +131,7 @@ crates/aether-app/ui/app.slint	5671
 crates/aether-app/ui/components.slint	245
 crates/aether-app/ui/icons.slint	37
 crates/aether-app/ui/strings.slint	419
-crates/aether-app/ui/theme.slint	42
+crates/aether-app/ui/theme.slint	58
 crates/aether-crypto/src/aead.rs	54
 crates/aether-crypto/src/hash.rs	85
 crates/aether-crypto/src/identity.rs	177

@@ -66,12 +66,17 @@ TEXT_PAIRS = [
     ("danger", ["window", "surface", "raised", "btn"], 4.5),
     ("amber", ["window", "surface", "raised", "btn", "amber-bg"], 4.5),
     ("on-cobalt", ["cobalt", "cobalt-deep"], 4.5),
+    ("on-dark", ["call-bg"], 4.5),
+    ("on-dark-2", ["call-bg"], 4.5),
+    ("selection-fg", ["selection-bg"], 4.5),
+    ("text", ["incoming-bubble"], 4.5),
     ("on-teal", ["teal-deep"], 4.5),
 ]
 # White text/icon on these fills (danger buttons, SOS banner).
 WHITE_ON = [("cobalt", 4.5), ("danger-bg", 4.5), ("teal-deep", 4.5)]
 # Essential non-text: presence/node dots on soft fills.
-NON_TEXT_PAIRS = [("teal-deep", ["window", "cobalt-soft", "teal-soft"], 3.0)]
+NON_TEXT_PAIRS = [("teal-deep", ["window", "cobalt-soft", "teal-soft"], 3.0),
+                  ("focus", ["window", "surface", "raised", "btn"], 3.0)]
 
 
 def check(theme_text, app_text):
