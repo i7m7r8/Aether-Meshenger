@@ -146,3 +146,24 @@ subtle 2.6.1 (2024) — no newer release exists; not backdated pins.
 - WARNING: plain `cargo update` will re-select prettyplease
   0.3.0 and re-break Android until bindgen moves to syn 3.
   Re-apply the precise pin after any blanket update.
+
+## CI516 bindgen syn edge flipped to 3 (2026-12-21)
+- Same pair, other direction: prettyplease stayed pinned
+  0.2.37 (syn 2), but the lock re-resolution for the new
+  aether-push deps (p256/aes-gcm/hkdf/rand; windows-sys
+  also moved to 0.61.2) flipped bindgen 0.73.2's own syn
+  edge `2.0.119 -> 3.0.10` (its range is `>=2, <4`, so
+  the resolver may pick either major; data-encoding-
+  macro-internal flipped the same way, harmlessly).
+  bindgen syn-3 types vs prettyplease syn-2 `ParseQuote`
+  = CI516 Android compile failure. No manifest declares
+  prettyplease/bindgen/syn — all transitive via
+  skia-bindings 0.157, so no manifest pin can express it.
+- Fix: Cargo.lock bindgen 0.73.2 syn edge back to
+  `syn 2.0.119` (one line; inside its declared range,
+  cargo accepts the lock as-is). prettyplease 0.2.37
+  unchanged. `tools/prepush_guard.py` now checks both
+  pins (prettyplease == 0.2.37; every bindgen using
+  prettyplease resolves syn 2.x) and blocks the push on
+  drift, since any blanket `cargo update` can re-flip
+  either edge until bindgen moves to syn 3 for real.

@@ -42,6 +42,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 MAX_PASSES = 5
@@ -95,6 +96,51 @@ def tool_pass(root, write):
         digest(root / rel) != before[rel] for _, _, rel in BASELINES
     )
     return results, changed
+
+
+def lock_pin_errors(root):
+    """bindgen/prettyplease/syn lock pins (CI265, CI516).
+
+    bindgen 0.73.2 declares syn `>=2, <4` and prettyplease
+    `>=0.2.7, <0.4`, but its code is syn-2 `ParseQuote`:
+    prettyplease 0.3 (syn 3) breaks it, and so does the
+    resolver flipping bindgen's own syn edge to 3.x while
+    prettyplease stays 0.2.37 (syn 2) — CI516, after the
+    p256/aes-gcm/hkdf/rand lock re-resolution. Neither pin
+    is expressible in a manifest (both are transitive), so
+    guard the lockfile directly: prettyplease must be
+    0.2.37 and every bindgen that depends on prettyplease
+    must resolve syn 2.x.
+    """
+    lock = root / "Cargo.lock"
+    try:
+        packages = tomllib.loads(lock.read_text())["package"]
+    except (OSError, tomllib.TOMLDecodeError, KeyError) as exc:
+        return [f"Cargo.lock unreadable for pin check: {exc}"]
+    errors = []
+    for pkg in packages:
+        if pkg["name"] == "prettyplease" and pkg["version"] != "0.2.37":
+            errors.append(
+                f"prettyplease {pkg['version']} in Cargo.lock, "
+                "must be 0.2.37 (syn-2; 0.3 breaks bindgen). "
+                "Fix: cargo update -p "
+                f"prettyplease@{pkg['version']} --precise 0.2.37"
+            )
+        if pkg["name"] == "bindgen":
+            deps = pkg.get("dependencies", [])
+            syn = [d for d in deps if d.startswith("syn ")]
+            if "prettyplease" in deps and syn and not syn[0].startswith(
+                "syn 2."
+            ):
+                errors.append(
+                    f"bindgen {pkg['version']} resolves {syn[0]} "
+                    "with prettyplease 0.2.37 (syn 2) — "
+                    "parse_quote mismatch (CI516). Fix: edit "
+                    "Cargo.lock bindgen syn edge back to "
+                    "'syn 2.0.119' (inside its >=2, <4 range); "
+                    "do not blanket cargo update."
+                )
+    return errors
 
 
 def classify(results):
@@ -176,6 +222,13 @@ def main(argv=None):
                     "passes (parallel slice mid-flight?); re-run",
             }]
 
+    pin_errors = lock_pin_errors(root)
+    if pin_errors:
+        blocked = blocked + [{
+            "label": "lock-pins", "exit": 1,
+            "stdout": "", "stderr": "\n".join(pin_errors),
+        }]
+
     guard_exit = None
     guard_out = ""
     if not args.no_guard and not blocked and not errors:
@@ -237,6 +290,13 @@ def main(argv=None):
               "removed. Fix the tool input named above; do "
               "not push.", file=sys.stderr)
         return 2
+    if pin_errors:
+        for line in pin_errors:
+            print(f"[lock-pins] {line}", file=sys.stderr)
+        print("PREPUSH GUARD: BLOCKED — Cargo.lock pin drift "
+              "(bindgen/prettyplease/syn); fix above, do not push.",
+              file=sys.stderr)
+        return 1
     if blocked:
         print("PREPUSH GUARD: BLOCKED — a baseline entry vanished "
               "or a value is invalid. That is a possible feature "
