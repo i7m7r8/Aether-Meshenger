@@ -47,10 +47,7 @@
 //!    Android.
 //! 5. Platform services the call flow needs, all over JNI from Rust
 //!    (no Kotlin/Gradle layer): the system clipboard
-//!    (`copy_text_to_clipboard`, for the invite link), the Wi-Fi
-//!    multicast lock mDNS needs (`acquire_multicast_lock` /
-//!    `release_multicast_lock`, released on pause / exit by the
-//!    lifecycle hook in [`on_android_lifecycle_event`]), the
+//!    (`copy_text_to_clipboard`, for the invite link), the
 //!    foreground call service (`start_call_service` /
 //!    `stop_call_service`, backed by the Java
 //!    `org.aether.CallService` declared in the manifest), and
@@ -97,10 +94,8 @@
 //! from that store key, exactly as on desktop.
 //!
 //! Lifecycle: the Slint backend is installed with an event
-//! listener (`slint::android::init_with_event_listener`), which
-//! is the app-exit hook for the Wi-Fi multicast lock
-//! ([`on_android_lifecycle_event`]): pause / stop / destroy
-//! release the lock, resume re-acquires it when mDNS wanted it.
+//! listener (`slint::android::init_with_event_listener`) that
+//! tracks foreground/background ([`on_android_lifecycle_event`]).
 //! android-activity can still call `android_main` more than once
 //! over a process lifetime (the activity is destroyed and
 //! re-created, e.g. on configuration changes the manifest does not
@@ -130,7 +125,6 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.ACCESS_WIFI_STATE",
-    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.FOREGROUND_SERVICE_CAMERA",
@@ -143,7 +137,6 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.ACCESS_FINE_LOCATION",
     "android.permission.ACCESS_COARSE_LOCATION",
     "android.permission.REQUEST_INSTALL_PACKAGES",
-    "android.permission.ACCESS_LOCAL_NETWORK",
     "android.permission.WAKE_LOCK",
     "android.permission.VIBRATE",
     "android.permission.USE_FULL_SCREEN_INTENT",
@@ -164,18 +157,6 @@ pub const LOCATION_COARSE_PERMISSION: &str = "android.permission.ACCESS_COARSE_L
 /// How long a GPS fix request waits for a live fix, in
 /// milliseconds (see [`request_gps_fix`]).
 pub const GPS_FIX_TIMEOUT_MILLIS: u64 = 20_000;
-/// Android 17 (API 37) local-network runtime permission. Apps
-/// targeting 37+ are blocked from LAN traffic (mDNS, UDP/TCP
-/// to local addresses) until granted; it lives in the
-/// `NEARBY_DEVICES` group, so a prior nearby-devices grant
-/// pre-grants it. Only requested on API 37+ devices (see
-/// [`runtime_permissions_for_sdk`]): older Android grants LAN
-/// access implicitly via `INTERNET`, and Google says not to
-/// request it there. Denial disables LAN discovery/direct LAN
-/// routes only — internet P2P keeps working.
-pub const LOCAL_NETWORK_PERMISSION: &str = "android.permission.ACCESS_LOCAL_NETWORK";
-/// First API level enforcing local-network protection.
-pub const LOCAL_NETWORK_PERMISSION_SDK: i32 = 37;
 /// Notification runtime permission; only exists on API 33+.
 /// Below that, notifications are governed by the channel and
 /// the app-level toggle, and requesting an unknown permission
@@ -189,16 +170,13 @@ pub const POST_NOTIFICATIONS_PERMISSION_SDK: i32 = 33;
 /// disables only the feature that needs it (calls, notifications,
 /// picking existing media), never messaging itself.
 pub const RUNTIME_PERMISSIONS: &[&str] = &[
-    // Startup only (external-handoffs audit): notifications and
-    // LAN access are core messaging. Camera/mic are requested
+    // Startup only (external-handoffs audit): notifications are
+    // core messaging. Camera/mic are requested
     // on demand at call time ([`request_call_permissions`]);
     // media-library permissions are never requested — picking
     // uses the system document picker (SAF), which needs no
     // library access at all.
     "android.permission.POST_NOTIFICATIONS",
-    // API 37+ only; filtered out below that in
-    // `runtime_permissions_for_sdk`.
-    "android.permission.ACCESS_LOCAL_NETWORK",
 ];
 /// Camera, requested on demand for a video call / screen share.
 pub const CAMERA_PERMISSION: &str = "android.permission.CAMERA";
@@ -210,7 +188,6 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.ACCESS_WIFI_STATE",
-    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.FOREGROUND_SERVICE_CAMERA",
@@ -339,8 +316,7 @@ const PERMISSION_GRANTED: i32 = 0;
 
 /// Runtime permissions to request on a device at this SDK level:
 /// [`RUNTIME_PERMISSIONS`], filtered to the permissions that
-/// exist there — `POST_NOTIFICATIONS` only on API 33+ and
-/// `ACCESS_LOCAL_NETWORK` only on API 37+. Asking for a
+/// exist there — `POST_NOTIFICATIONS` only on API 33+. Asking for a
 /// permission the device does not know is ignored by the
 /// system and would read as denied forever.
 #[must_use]
@@ -351,9 +327,6 @@ pub fn runtime_permissions_for_sdk(sdk_int: i32) -> Vec<&'static str> {
         .filter(|permission| {
             *permission != POST_NOTIFICATIONS_PERMISSION
                 || sdk_int >= POST_NOTIFICATIONS_PERMISSION_SDK
-        })
-        .filter(|permission| {
-            *permission != LOCAL_NETWORK_PERMISSION || sdk_int >= LOCAL_NETWORK_PERMISSION_SDK
         })
         .collect()
 }
@@ -756,8 +729,8 @@ pub fn granted_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'st
 }
 
 /// Request the startup runtime permissions for this device's
-/// SDK level ([`runtime_permissions_for_sdk`]: notifications,
-/// plus local-network on API 37+) that are not granted yet,
+/// SDK level ([`runtime_permissions_for_sdk`]: notifications)
+/// that are not granted yet,
 /// and return the permissions asked for — the ones still
 /// undecided when `android_main` continues. Camera/mic and
 /// location are deliberately not startup permissions; they
@@ -1241,27 +1214,6 @@ fn request_permissions_on_ui_thread(
 // no GPS source: the host versions below return
 // [`LocationFixError::Unavailable`], so the UI falls back to
 // pasted coordinates and labels them manual, never GPS.
-
-/// Whether LAN traffic is allowed right now: always true
-/// below API 37 (implicit via `INTERNET`) and on desktop;
-/// on API 37+ only when the user granted
-/// [`LOCAL_NETWORK_PERMISSION`]. Callers surface the EN/BN
-/// rationale/status instead of silently failing LAN routes.
-#[must_use]
-pub fn local_network_access_granted() -> bool {
-    #[cfg(target_os = "android")]
-    {
-        let Some(app) = android_app() else {
-            return false;
-        };
-        android_sdk_int(&app) < LOCAL_NETWORK_PERMISSION_SDK
-            || runtime_permission_granted(&app, LOCAL_NETWORK_PERMISSION)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        true
-    }
-}
 
 /// Whether the fine-location permission is granted right now.
 /// Returns `false` when the activity is not published yet: the
@@ -2793,174 +2745,6 @@ fn export_file_to_external_files_dir(
     Ok(target.display().to_string())
 }
 
-/// The `WifiManager.MulticastLock` held while mDNS discovery runs,
-/// as a global reference so it survives the JNI frame that created
-/// it. `None` means no lock is held. mDNS multicast packets are
-/// dropped by Android's Wi-Fi stack without a lock, so LAN
-/// discovery silently finds nothing; the lock is acquired when
-/// mDNS starts and released when the app stops.
-#[cfg(target_os = "android")]
-static MULTICAST_LOCK: std::sync::Mutex<
-    Option<jni::objects::Global<jni::objects::JObject<'static>>>,
-> = std::sync::Mutex::new(None);
-
-/// Whether the Wi-Fi multicast lock is currently held (see
-/// [`acquire_multicast_lock`]). The app reports this alongside the
-/// mDNS daemon status (`aether_p2p::discovery::MdnsStatus`): the
-/// daemon can be up and joined while the lock is missing, and on
-/// Android that combination discovers nothing — the Wi-Fi stack
-/// drops every multicast packet without the lock, with no error
-/// anywhere. Returns `false` on a poisoned lock mutex (treated as
-/// "not held").
-#[cfg(target_os = "android")]
-#[must_use]
-pub fn multicast_lock_held() -> bool {
-    MULTICAST_LOCK.lock().is_ok_and(|guard| guard.is_some())
-}
-
-/// Acquire the Wi-Fi multicast lock for mDNS discovery. Returns
-/// `true` when the lock is held afterwards (including when it was
-/// already held). Returns `false` when the activity is not
-/// published yet or the JNI call fails; mDNS still runs, but LAN
-/// discovery may find nothing on that device.
-#[cfg(target_os = "android")]
-#[must_use]
-pub fn acquire_multicast_lock() -> bool {
-    if let Ok(guard) = MULTICAST_LOCK.lock()
-        && guard.is_some()
-    {
-        MULTICAST_LOCK_WANTED.store(true, Ordering::SeqCst);
-        return true;
-    }
-    let Some(app) = android_app() else {
-        eprintln!(
-            "aether: cannot acquire multicast lock: Android app not published yet \
-             (set_android_app was not called before mDNS started)"
-        );
-        return false;
-    };
-    let Some(vm) = java_vm(&app) else {
-        eprintln!("aether: cannot acquire multicast lock: no JavaVM available");
-        return false;
-    };
-    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    let acquired = acquire_multicast_lock_via_vm(&vm, activity_raw);
-    if acquired {
-        // mDNS wants the lock from now on: the lifecycle hook
-        // re-acquires it on resume after a pause released it.
-        MULTICAST_LOCK_WANTED.store(true, Ordering::SeqCst);
-    }
-    acquired
-}
-
-/// Acquire the multicast lock over JNI (see
-/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
-#[cfg(target_os = "android")]
-fn acquire_multicast_lock_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject) -> bool {
-    let outcome = vm.attach_current_thread(
-        |env| -> jni::errors::Result<jni::objects::Global<jni::objects::JObject<'static>>> {
-            // Safety: `activity_raw` is the live activity
-            // reference, and the wrapper is a non-owning borrow
-            // tied to this JNI frame.
-            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let service_name = env.new_string("wifi")?;
-            let wifi = env
-                .call_method(
-                    &activity,
-                    jni::jni_str!("getSystemService"),
-                    jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                    &[jni::objects::JValue::Object(service_name.as_ref())],
-                )?
-                .l()?;
-            let tag = env.new_string("aether-mdns")?;
-            let lock = env
-                .call_method(
-                    &wifi,
-                    jni::jni_str!("createMulticastLock"),
-                    jni::jni_sig!(
-                        "(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;"
-                    ),
-                    &[jni::objects::JValue::Object(tag.as_ref())],
-                )?
-                .l()?;
-            env.call_method(
-                &lock,
-                jni::jni_str!("setReferenceCounted"),
-                jni::jni_sig!("(Z)V"),
-                &[jni::objects::JValue::Bool(false)],
-            )?
-            .v()?;
-            env.call_method(&lock, jni::jni_str!("acquire"), jni::jni_sig!("()V"), &[])?
-                .v()?;
-            env.new_global_ref(&lock)
-        },
-    );
-    match outcome {
-        Ok(global) => {
-            if let Ok(mut guard) = MULTICAST_LOCK.lock() {
-                *guard = Some(global);
-            }
-            true
-        }
-        Err(error) => {
-            eprintln!("aether: acquiring multicast lock failed: {error}");
-            false
-        }
-    }
-}
-
-/// Release the Wi-Fi multicast lock, if one is held. Safe to call
-/// when no lock is held. The global reference is dropped, which
-/// deletes it; if the activity is gone by now the `release()` call
-/// is skipped and the lock stays held until the process exits,
-/// which is the best that can be done without an activity.
-///
-/// Called from the lifecycle hook ([`on_android_lifecycle_event`])
-/// on pause / stop / destroy, and never from anywhere else: the
-/// lock is held for exactly the foreground lifetime of the app,
-/// so a backgrounded or dead app does not keep the Wi-Fi radio
-/// in multicast mode and drain the battery.
-#[cfg(target_os = "android")]
-pub fn release_multicast_lock() {
-    let taken = MULTICAST_LOCK
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take());
-    let Some(lock) = taken else {
-        return;
-    };
-    let Some(app) = android_app() else {
-        return;
-    };
-    let Some(vm) = java_vm(&app) else {
-        return;
-    };
-    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        env.call_method(
-            lock.as_obj(),
-            jni::jni_str!("release"),
-            jni::jni_sig!("()V"),
-            &[],
-        )?
-        .v()?;
-        Ok(())
-    });
-    if let Err(error) = outcome {
-        eprintln!("aether: releasing multicast lock failed: {error}");
-    }
-}
-
-/// Whether mDNS still wants the Wi-Fi multicast lock: set when
-/// the lock is acquired for mDNS, cleared only when the activity
-/// is destroyed (the next activity creation re-acquires from
-/// scratch). Pause / stop release the lock but leave this set, so
-/// resume re-acquires it; without the flag, resume would have no
-/// way to know mDNS was running — the lock state lives in
-/// [`MULTICAST_LOCK`], the "mDNS is running" state lives in the
-/// app state, and this module must not reach into it.
-#[cfg(target_os = "android")]
-static MULTICAST_LOCK_WANTED: AtomicBool = AtomicBool::new(false);
-
 /// Whether the activity is in the foreground, for the battery
 /// node policy (foreground presence is fresher; background
 /// cadence stretches). Starts true: the activity that launched
@@ -2983,24 +2767,8 @@ pub fn app_in_foreground() -> bool {
     true
 }
 
-/// Re-acquire the Wi-Fi multicast lock when mDNS wanted it and
-/// it is not currently held (the resume half of the lifecycle
-/// hook). A no-op when mDNS never wanted the lock, or when the
-/// lock survived the pause (it is not reference-counted, so a
-/// second acquire would be a no-op anyway — the check keeps the
-/// log honest).
-#[cfg(target_os = "android")]
-fn reacquire_multicast_lock_if_wanted() {
-    if !MULTICAST_LOCK_WANTED.load(Ordering::SeqCst) || multicast_lock_held() {
-        return;
-    }
-    if acquire_multicast_lock() {
-        eprintln!("aether: Wi-Fi multicast lock re-acquired on resume");
-    }
-}
-
-/// An Android activity lifecycle transition, reduced to what the
-/// Wi-Fi multicast lock cares about.
+/// An Android activity lifecycle transition, reduced to what
+/// foreground tracking cares about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifecycleEvent {
     /// Activity paused (no longer in the foreground).
@@ -3015,41 +2783,9 @@ pub enum LifecycleEvent {
     Other,
 }
 
-/// What the app does with the Wi-Fi multicast lock on an Android
-/// lifecycle transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LifecycleLockAction {
-    /// Release the lock, but remember mDNS still wants it
-    /// (pause / stop): resume re-acquires.
-    Release,
-    /// Release the lock and forget mDNS wanted it (destroy): the
-    /// next activity creation re-acquires from scratch.
-    ReleaseAndForget,
-    /// Re-acquire the lock if mDNS wanted it (resume).
-    Reacquire,
-    /// Nothing to do for the lock.
-    None,
-}
-
-/// The multicast-lock action for one lifecycle transition.
-/// Pure decision, host-testable: pause / stop release the lock
-/// (a backgrounded app must not hold the Wi-Fi radio in
-/// multicast mode), destroy releases and forgets, resume
-/// re-acquires, everything else is a no-op.
-#[must_use]
-pub fn lifecycle_lock_action(event: LifecycleEvent) -> LifecycleLockAction {
-    match event {
-        LifecycleEvent::Pause | LifecycleEvent::Stop => LifecycleLockAction::Release,
-        LifecycleEvent::Destroy => LifecycleLockAction::ReleaseAndForget,
-        LifecycleEvent::Resume => LifecycleLockAction::Reacquire,
-        LifecycleEvent::Other => LifecycleLockAction::None,
-    }
-}
-
 /// Handle one android-activity event from the Slint backend's
-/// event listener (installed by [`android_main`]): release the
-/// Wi-Fi multicast lock when the app pauses or exits, and
-/// re-acquire it on resume when mDNS wanted it. The listener
+/// event listener (installed by [`android_main`]): track
+/// foreground/background for the battery node policy. The listener
 /// runs on the Slint event-loop thread; the JNI calls attach
 /// that thread, like every other helper in this module.
 #[cfg(target_os = "android")]
@@ -3068,15 +2804,6 @@ pub fn on_android_lifecycle_event(event: &slint::android::android_activity::Poll
         }
         LifecycleEvent::Resume => APP_IN_FOREGROUND.store(true, Ordering::SeqCst),
         LifecycleEvent::Other => {}
-    }
-    match lifecycle_lock_action(event) {
-        LifecycleLockAction::Release => release_multicast_lock(),
-        LifecycleLockAction::ReleaseAndForget => {
-            MULTICAST_LOCK_WANTED.store(false, Ordering::SeqCst);
-            release_multicast_lock();
-        }
-        LifecycleLockAction::Reacquire => reacquire_multicast_lock_if_wanted(),
-        LifecycleLockAction::None => {}
     }
 }
 
@@ -4184,11 +3911,8 @@ pub fn android_main(app: slint::android::AndroidApp) {
     // The Slint backend must be installed before any Slint call. A
     // second entry (activity re-created) finds the backend already
     // installed; that is logged and tolerated, not fatal. The
-    // event listener is the app-exit hook for the Wi-Fi multicast
-    // lock: pause / stop / destroy release it (see
-    // `on_android_lifecycle_event`), resume re-acquires it when
-    // mDNS wanted it — without this, a backgrounded or dead app
-    // kept the Wi-Fi radio in multicast mode.
+    // event listener tracks foreground/background for the
+    // battery node policy (see `on_android_lifecycle_event`).
     if let Err(error) = slint::android::init_with_event_listener(app.clone(), |event| {
         on_android_lifecycle_event(event);
     }) {
@@ -4269,8 +3993,9 @@ mod tests {
     #[test]
     fn runtime_permissions_for_sdk_filters_by_api_level() {
         // Below API 33 there is no notification runtime
-        // permission and no local-network permission: asking
-        // for either would read as denied forever.
+        // permission: asking for it would read as denied forever.
+        // No LAN/local-network permission is ever requested:
+        // discovery is online DHT only.
         for sdk in [26, 30, 32] {
             assert_eq!(
                 runtime_permissions_for_sdk(sdk).len(),
@@ -4278,33 +4003,25 @@ mod tests {
                 "SDK {sdk} must request no startup runtime permission"
             );
         }
-        for sdk in [33, 34, 36] {
+        for sdk in [33, 34, 36, 37, 38] {
             assert!(
                 runtime_permissions_for_sdk(sdk).contains(&POST_NOTIFICATIONS_PERMISSION),
                 "SDK {sdk} must request notification permission"
-            );
-            assert!(
-                !runtime_permissions_for_sdk(sdk).contains(&LOCAL_NETWORK_PERMISSION),
-                "SDK {sdk} must not request local-network permission before API 37"
-            );
-            assert_eq!(
-                runtime_permissions_for_sdk(sdk).len(),
-                RUNTIME_PERMISSIONS.len() - 1
-            );
-        }
-        // API 37+: local-network permission is required for LAN.
-        for sdk in [37, 38] {
-            assert!(
-                runtime_permissions_for_sdk(sdk).contains(&LOCAL_NETWORK_PERMISSION),
-                "SDK {sdk} must request local-network permission"
             );
             assert_eq!(
                 runtime_permissions_for_sdk(sdk).len(),
                 RUNTIME_PERMISSIONS.len()
             );
         }
-        assert!(MANIFEST_PERMISSIONS.contains(&LOCAL_NETWORK_PERMISSION));
         assert!(MANIFEST_PERMISSIONS.contains(&POST_NOTIFICATIONS_PERMISSION));
+        assert!(
+            !MANIFEST_PERMISSIONS.contains(&"android.permission.ACCESS_LOCAL_NETWORK"),
+            "LAN discovery is removed: no local-network permission"
+        );
+        assert!(
+            !MANIFEST_PERMISSIONS.contains(&"android.permission.CHANGE_WIFI_MULTICAST_STATE"),
+            "LAN discovery is removed: no multicast permission"
+        );
     }
 
     #[test]
@@ -4383,40 +4100,12 @@ mod tests {
             "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
             "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
             "android.permission.MANAGE_OWN_CALLS",
-            "android.permission.CHANGE_WIFI_MULTICAST_STATE",
         ] {
             assert!(
                 INSTALL_TIME_PERMISSIONS.contains(&permission),
                 "{permission} must be install-time so it is granted from first launch"
             );
         }
-    }
-
-    #[test]
-    fn lifecycle_lock_action_matrix() {
-        // A backgrounded app must not hold the Wi-Fi radio in
-        // multicast mode; destroy also forgets, so a later
-        // activity creation re-acquires from scratch.
-        assert_eq!(
-            lifecycle_lock_action(LifecycleEvent::Pause),
-            LifecycleLockAction::Release
-        );
-        assert_eq!(
-            lifecycle_lock_action(LifecycleEvent::Stop),
-            LifecycleLockAction::Release
-        );
-        assert_eq!(
-            lifecycle_lock_action(LifecycleEvent::Destroy),
-            LifecycleLockAction::ReleaseAndForget
-        );
-        assert_eq!(
-            lifecycle_lock_action(LifecycleEvent::Resume),
-            LifecycleLockAction::Reacquire
-        );
-        assert_eq!(
-            lifecycle_lock_action(LifecycleEvent::Other),
-            LifecycleLockAction::None
-        );
     }
 
     #[test]

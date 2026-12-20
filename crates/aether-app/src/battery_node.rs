@@ -188,8 +188,6 @@ pub struct NodeSchedule {
     /// How often to heartbeat connected peers (presence /
     /// keepalive).
     pub heartbeat_interval: Duration,
-    /// How often to scan the LAN for nearby peers.
-    pub lan_discovery_interval: Duration,
     /// Maximum simultaneous outbound dials. Zero offline.
     pub max_concurrent_dials: u8,
     /// Whether this node may spend its battery/bandwidth
@@ -287,47 +285,17 @@ impl Default for BatteryNodePolicy {
 }
 
 /// Base cadence per mode, before urgency/metered modifiers:
-/// (announce, heartbeat, LAN discovery, dials, defer bulk).
-fn base_cadence(mode: NodeMode) -> (Duration, Duration, Duration, u8, bool) {
+/// (announce, heartbeat, dials, defer bulk).
+fn base_cadence(mode: NodeMode) -> (Duration, Duration, u8, bool) {
     match mode {
         // Announce matches the p2p crate's 15-minute republish
         // cadence when nothing constrains us.
-        NodeMode::Full => (
-            Duration::from_mins(15),
-            Duration::from_secs(30),
-            Duration::from_secs(60),
-            8,
-            false,
-        ),
-        NodeMode::Balanced => (
-            Duration::from_mins(20),
-            Duration::from_secs(60),
-            Duration::from_mins(3),
-            4,
-            false,
-        ),
-        NodeMode::Saver => (
-            MAX_ANNOUNCE_INTERVAL,
-            Duration::from_mins(3),
-            Duration::from_mins(10),
-            2,
-            true,
-        ),
-        NodeMode::Critical => (
-            MAX_ANNOUNCE_INTERVAL,
-            Duration::from_mins(5),
-            Duration::from_mins(15),
-            1,
-            true,
-        ),
+        NodeMode::Full => (Duration::from_mins(15), Duration::from_secs(30), 8, false),
+        NodeMode::Balanced => (Duration::from_mins(20), Duration::from_secs(60), 4, false),
+        NodeMode::Saver => (MAX_ANNOUNCE_INTERVAL, Duration::from_mins(3), 2, true),
+        NodeMode::Critical => (MAX_ANNOUNCE_INTERVAL, Duration::from_mins(5), 1, true),
         // Timers are paused offline; these are resume values.
-        NodeMode::Offline => (
-            MAX_ANNOUNCE_INTERVAL,
-            Duration::from_mins(5),
-            Duration::from_mins(15),
-            0,
-            true,
-        ),
+        NodeMode::Offline => (MAX_ANNOUNCE_INTERVAL, Duration::from_mins(5), 0, true),
     }
 }
 
@@ -435,7 +403,7 @@ impl BatteryNodePolicy {
         context: &NodePowerContext,
         reasons: Vec<NodePolicyReason>,
     ) -> NodeSchedule {
-        let (announce, mut heartbeat, lan, mut dials, mut defer_bulk) = base_cadence(mode);
+        let (announce, mut heartbeat, mut dials, mut defer_bulk) = base_cadence(mode);
 
         if mode != NodeMode::Offline {
             // Metered/cellular background heartbeats cost data
@@ -482,7 +450,6 @@ impl BatteryNodePolicy {
             // of what the table above ever becomes.
             announce_interval: announce.min(MAX_ANNOUNCE_INTERVAL),
             heartbeat_interval: heartbeat,
-            lan_discovery_interval: lan,
             max_concurrent_dials: dials,
             may_help_peers,
             defer_bulk_transfers: defer_bulk,
