@@ -75,3 +75,43 @@ not just the constellation screen.
   mobile data, announce stored, peer get_peers finds us;
   second cold start with router hostnames blocked joins via
   cache.
+
+## Bootstrap/routing follow-up (2026-12-20 late)
+
+Bugs found and fixed:
+
+1. **Partial DNS failure isolated the join.** The rotating
+   window resolves concurrently and drops unresolvable
+   hostnames; when an ISP/resolver answered only one or two
+   of six names, the client joined through just those
+   addresses — if they were UDP-blocked or down it stayed
+   isolated despite other public routers existing, and
+   health demotion only helped a rebuild after two probe
+   rounds up to 30 minutes apart.
+   Fix: `resolve_default_bootstrap_window` expands to the
+   remaining routers (health-ordered) when the window
+   resolves to fewer than three distinct addresses. Healthy
+   joins contact nothing extra. Both clients (pkarr +
+   rendezvous) use it, including pkarr rebuilds.
+2. **Health probe tried only the first A record.** A router
+   whose first address was down was marked failing and
+   demoted even when its second address — which the join
+   path does try — answered. The probe now pings every
+   published IPv4 address (same bound as the join),
+   concurrently, first valid answer wins.
+3. **Persisted cache was one neighbourhood.** mainline's
+   `to_bootstrap` walks buckets closest-first, so the
+   64-node sanitize cap kept only the closest three or four
+   buckets. `to_bootstrap` now stride-samples the whole
+   table before sanitizing, so persisted nodes span every
+   populated bucket.
+4. **Resolver thread fan-out.** `resolve_bootstrap_fast`
+   spawned a thread per entry, including ~64 cached
+   literals (and again on the builder's second pass).
+   Literals now pass through thread-free; only hostnames
+   get resolver threads. Resolved output is deduped.
+
+Honest limits unchanged: live join still not provable from
+the build VM (UDP egress blocked); device proof owed —
+cold start with some router hostnames blocked still joins,
+second cold start joins via the diversified cache.

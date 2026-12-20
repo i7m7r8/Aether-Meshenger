@@ -181,3 +181,49 @@ Push include: `crates/aether-app/src/lib.rs`,
 `view_once_app.rs`, `rendezvous_app.rs`,
 `group_media_app.rs`, `push.rs`,
 `crates/aether-messaging/src/session.rs`, this doc.
+
+## Contact-request bootstrap route (2026-12-20)
+
+Device report: contact request never arrives, message stuck
+"Queued — DHT mailbox deposit + retry" for hours. Root cause
+was architectural, not the gate above: first contact is a
+four-step chain — public-identity exchange, handshake,
+session, ratchet-encrypted contact request — and every step
+was direct-dial only. The DHT mailbox cannot carry any of
+it (sealed/keyed by the session secret that does not exist
+yet), the prekey bundle is fetched over the direct
+connection too, the volunteer relay refused Invite from a
+non-accepted initiator, relay datagrams were routed only
+to envelope parsing (identity/handshake/bundle payloads
+died there), and a wake ping from a non-accepted sender
+was ignored. Behind CGNAT/symmetric NAT on both phones
+the chain deadlocked at step zero however long the 15 s
+retransmit loop ran.
+
+Fix (bootstrap parity with the direct path, bounded):
+identity send/reply, handshake Initiate/Respond, bundle
+request/response, and contact request/accept custom frames
+fall back to a volunteer relay (`send_bootstrap_via_relay`)
+when the direct dial fails; relay datagrams route through
+the full incoming handler (nested relay frames dropped,
+non-accepted remote capped at 256 KiB); a messaging relay
+Invite from a non-accepted initiator is accepted under
+anti-spam bounds (blocked never, 1 invite/initiator/30 s,
+max 4 concurrent bootstrap sessions, call-media still
+accepted-only) and every inbound gate above still applies
+to what crosses it; the request retransmit round sends a
+message-kind wake ping, and the receiver honours a
+non-accepted message wake at most once a minute (call
+wakes stay accepted-only).
+
+Honest limits: a relay route needs an online consenting
+volunteer both sides can reach — with only the two CGNAT
+phones online and no volunteer, bootstrap still waits for
+a direct path (same-LAN, cone NAT, port prediction) or a
+volunteer to appear. Publishing the identity/prekey bundle
+in the signed DHT record (offline PQXDH initiation) is the
+remaining structural cure and is not in this slice.
+Two-phone proof owed: both phones on mobile data (CGNAT),
+add by invite/QR, request notification + banner on the
+receiver, Accept, message ticks both ways; repeat with
+receiver backgrounded/swipe-killed with UnifiedPush.

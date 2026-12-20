@@ -68,3 +68,43 @@ networks the DHT depended entirely on the carrier's IPv4 path.
   (UDP egress sandbox-blocked). Device proof owed: mobile
   data with IPv6, contact accept/message/call, and a
   v6-only peer found via peers6.
+
+## Follow-up audit (2026-12-20, later)
+
+Gaps found in the shipped client and fixed:
+
+- **Reply-slot theft:** the receiver consumed the pending
+  transaction entry before source validation, and transaction
+  ids were sequential from 0 — any sender could eat a query's
+  slot with a forged packet and the real reply was dropped.
+  Now the receiver validates the source (IPv4-mapped forms
+  normalized) before consuming, the counter is seeded from
+  the random node id, and allocation skips ids still in
+  flight (16-bit wrap under concurrent lookups).
+- **Pending-entry leak:** quiet-batch aborts dropped query
+  futures before their cleanup ran, leaking pending entries
+  for the life of the client. A generation-checked drop
+  guard now cleans up on every exit path without evicting a
+  later query that reused the id.
+- **peers6 announce crowding:** announce went to one mixed
+  top-8 token holders; closer IPv4 holders could crowd out
+  every IPv6 holder, so the peers6 entry was never stored.
+  Now up to 8 closest holders per family.
+- **Seed crowding:** one mixed 12-seed cap, IPv6 first, could
+  starve the IPv4 bridge. Now 8 seeds per family, and the
+  candidate order is deterministic (seeds, then XOR
+  distance, address tiebreak) instead of hash-map order.
+- **Fake dual-stack signal:** `ipv6_available()` was "the
+  `[::]` socket bound", which is true on IPv4-only networks.
+  It now also requires an IPv6 bootstrap seed or an IPv6
+  node that has actually answered.
+- **Cached dead client:** a dual-stack client built while
+  DNS was down (empty bootstrap) was cached for the life of
+  the process, and stale seed addresses after a network
+  change were never refreshed. Empty-bootstrap clients are
+  no longer cached, and three consecutive zero-answer walks
+  drop the cached client so the next call re-resolves and
+  rebinds.
+
+Still owed: device proof on IPv6 mobile data (see above);
+pkarr BEP 44 transport remains IPv4-only.

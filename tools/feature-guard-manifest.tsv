@@ -15,6 +15,8 @@
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
 crates/aether-app/android/java/org/aether/CallService.java	212
+crates/aether-app/android/java/org/aether/GmsPushConnector.java	54
+crates/aether-app/android/java/org/aether/GmsPushReceiver.java	100
 crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
 crates/aether-app/android/java/org/aether/ImeInsetsHelper.java	73
 crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
@@ -26,6 +28,7 @@ crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	49
 crates/aether-app/android/java/org/aether/PushConnector.java	108
 crates/aether-app/android/java/org/aether/PushNotifications.java	630
 crates/aether-app/android/java/org/aether/PushReceiver.java	110
+crates/aether-app/android/java/org/aether/PushWatchService.java	62
 crates/aether-app/android/java/org/aether/RaiseToForegroundService.java	14
 crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java	137
 crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	492
@@ -95,7 +98,7 @@ crates/aether-app/src/message_select_app.rs	202
 crates/aether-app/src/messaging_security_app.rs	211
 crates/aether-app/src/notification_profiles_app.rs	478
 crates/aether-app/src/privacy_settings_app.rs	154
-crates/aether-app/src/push.rs	1283
+crates/aether-app/src/push.rs	1746
 crates/aether-app/src/qr_scan.rs	183
 crates/aether-app/src/queued_media_app.rs	97
 crates/aether-app/src/quic_diagnostics_app.rs	112
@@ -103,9 +106,9 @@ crates/aether-app/src/read_receipts_app.rs	172
 crates/aether-app/src/read_state_app.rs	145
 crates/aether-app/src/registration_lock.rs	175
 crates/aether-app/src/registration_lock_app.rs	200
-crates/aether-app/src/relay_forward_app.rs	868
+crates/aether-app/src/relay_forward_app.rs	1091
 crates/aether-app/src/relay_map_app.rs	211
-crates/aether-app/src/rendezvous_app.rs	765
+crates/aether-app/src/rendezvous_app.rs	1001
 crates/aether-app/src/retry_chip_app.rs	176
 crates/aether-app/src/rich_typing_app.rs	123
 crates/aether-app/src/roster_gossip_app.rs	669
@@ -258,13 +261,15 @@ crates/aether-p2p/src/search.rs	149
 crates/aether-p2p/src/strict_verify.rs	155
 crates/aether-p2p/src/stun.rs	288
 crates/aether-p2p/src/transport.rs	130
-crates/aether-push/src/endpoint.rs	228
+crates/aether-push/src/embedded.rs	232
+crates/aether-push/src/endpoint.rs	302
 crates/aether-push/src/fcm.rs	353
+crates/aether-push/src/gms.rs	242
 crates/aether-push/src/lib.rs	67
 crates/aether-push/src/notifier.rs	282
 crates/aether-push/src/ringtone.rs	108
-crates/aether-push/src/sender.rs	421
-crates/aether-push/src/state.rs	118
+crates/aether-push/src/sender.rs	545
+crates/aether-push/src/state.rs	155
 crates/aether-push/src/unifiedpush.rs	194
 crates/aether-push/src/update.rs	786
 crates/aether-store/src/emoji_sets.rs	207
