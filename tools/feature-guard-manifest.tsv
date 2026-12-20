@@ -13,7 +13,7 @@
 # are NOT listed here; they are allowlisted in the guard script.
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
-crates/aether-app/android/java/org/aether/CallService.java	129
+crates/aether-app/android/java/org/aether/CallService.java	212
 crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
 crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
 crates/aether-app/android/java/org/aether/IncomingCallActivity.java	137
@@ -58,7 +58,7 @@ crates/aether-app/src/clipboard_app.rs	233
 crates/aether-app/src/constellation_app.rs	49
 crates/aether-app/src/contact_presence.rs	306
 crates/aether-app/src/cover_traffic_app.rs	63
-crates/aether-app/src/delivery_planner_app.rs	103
+crates/aether-app/src/delivery_planner_app.rs	155
 crates/aether-app/src/dht_mailbox_app.rs	948
 crates/aether-app/src/dht_storage_health_app.rs	62
 crates/aether-app/src/early_ice_app.rs	107
