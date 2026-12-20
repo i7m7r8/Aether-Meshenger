@@ -58,7 +58,9 @@ const MAX_CAMERAS_LISTED: usize = 64;
 
 use ndk_sys as ffi;
 
-use crate::capture::{CaptureError, CaptureSessionState, VideoCapture};
+use crate::capture::{
+    CaptureError, CaptureSessionState, VideoCapture, normalize_sensor_orientation,
+};
 use crate::video::VideoFrame;
 
 // `ndk-sys` 0.6 declares the `ACameraManager_*` / `AImageReader_*`
@@ -484,6 +486,48 @@ fn camera_facing(manager: *mut ffi::ACameraManager, camera_id: &CStr) -> Option<
     }
 }
 
+/// Sensor orientation of one camera id, from its
+/// characteristics: the clockwise angle its frames must be
+/// rotated to be upright in the device's natural (portrait)
+/// orientation (`ACAMERA_SENSOR_ORIENTATION`, typically 90 for
+/// a back camera, 270 for a front camera). Image-reader buffers
+/// arrive in sensor orientation, so without this the QR scanner
+/// preview is sideways in portrait. 0 when the characteristic
+/// cannot be read — the frame is then shown as delivered rather
+/// than rotated by a guess.
+fn camera_sensor_orientation(manager: *mut ffi::ACameraManager, camera_id: &CStr) -> i32 {
+    // Safety: `manager` is the live manager; the metadata is
+    // freed before this function returns.
+    unsafe {
+        let mut metadata: *mut ffi::ACameraMetadata = ptr::null_mut();
+        if !status_ok(ffi::ACameraManager_getCameraCharacteristics(
+            manager,
+            camera_id.as_ptr(),
+            &mut metadata,
+        )) || metadata.is_null()
+        {
+            return 0;
+        }
+        let mut entry = std::mem::zeroed::<ffi::ACameraMetadata_const_entry>();
+        let orientation = if status_ok(ffi::ACameraMetadata_getConstEntry(
+            metadata,
+            ffi::acamera_metadata_tag::ACAMERA_SENSOR_ORIENTATION.0,
+            &mut entry,
+        )) && entry.count >= 1
+            && !entry.data.i32_.is_null()
+        {
+            // Safety: `getConstEntry` filled `entry` and its
+            // `i32_` pointer points at `count` values; the
+            // sensor-orientation characteristic is one int32.
+            normalize_sensor_orientation(*entry.data.i32_)
+        } else {
+            0
+        };
+        ffi::ACameraMetadata_free(metadata);
+        orientation
+    }
+}
+
 /// List camera ids in sorted order, with their lens facing.
 fn list_cameras_with_facing(manager: *mut ffi::ACameraManager) -> Vec<(String, Option<u8>)> {
     // Safety: `manager` is the live manager; the id list is
@@ -582,6 +626,9 @@ pub struct AndroidCamera {
     started: bool,
     width: u32,
     height: u32,
+    /// Clockwise rotation that makes delivered frames upright
+    /// in portrait (see [`camera_sensor_orientation`]).
+    sensor_orientation_degrees: i32,
 }
 
 impl std::fmt::Debug for AndroidCamera {
@@ -592,6 +639,10 @@ impl std::fmt::Debug for AndroidCamera {
             .field("started", &self.started)
             .field("width", &self.width)
             .field("height", &self.height)
+            .field(
+                "sensor_orientation_degrees",
+                &self.sensor_orientation_degrees,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -707,7 +758,9 @@ impl AndroidCamera {
                     .unwrap_or(0),
             )
             .unwrap_or(0);
-            Self::open(manager, camera_id, index)
+            let c_id = CString::new(camera_id.clone()).unwrap_or_default();
+            let sensor_orientation_degrees = camera_sensor_orientation(manager, &c_id);
+            Self::open(manager, camera_id, index, sensor_orientation_degrees)
         }
     }
 
@@ -722,6 +775,7 @@ impl AndroidCamera {
         manager: *mut ffi::ACameraManager,
         camera_id: String,
         index: u32,
+        sensor_orientation_degrees: i32,
     ) -> Result<Self, CaptureError> {
         // Safety: the caller hands over a live manager; the
         // shared state is leaked for the C callbacks exactly as
@@ -778,6 +832,7 @@ impl AndroidCamera {
                 started: false,
                 width: 0,
                 height: 0,
+                sensor_orientation_degrees,
             })
         }
     }
@@ -1180,6 +1235,10 @@ impl VideoCapture for AndroidCamera {
 
     fn stop(&mut self) {
         self.teardown();
+    }
+
+    fn upright_rotation_degrees(&self) -> i32 {
+        self.sensor_orientation_degrees
     }
 }
 

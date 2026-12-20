@@ -3261,6 +3261,57 @@ impl VideoTrackSender {
     }
 }
 
+/// Rotate a captured frame upright for portrait display.
+///
+/// Phone sensors are mounted landscape and Camera2 buffers
+/// arrive in sensor orientation, so the raw frame is sideways
+/// on a portrait phone: the self-view preview showed the
+/// caller rotated 90° and the peer received the same sideways
+/// picture. Rotating once here — before both the preview and
+/// the encoder — fixes both, and a 90/270° rotation swaps the
+/// dimensions, turning the landscape sensor size (1920x1080)
+/// into the portrait frame (1080x1920) a phone call actually
+/// is. Screen capture and desktop cameras report 0° and pass
+/// through untouched; non-RGBA frames are never reinterpreted.
+fn upright_frame(frame: VideoFrame, rotation_degrees: i32) -> VideoFrame {
+    if rotation_degrees.rem_euclid(360) == 0 || frame.format != "RGBA" {
+        return frame;
+    }
+    let (data, width, height) = crate::rotation::rotate_rgba_degrees(
+        &frame.data,
+        frame.width,
+        frame.height,
+        rotation_degrees,
+    );
+    VideoFrame {
+        width,
+        height,
+        format: frame.format,
+        data,
+    }
+}
+
+/// Orient an adaptive-ladder bounding box to the frame's
+/// aspect: a portrait frame (upright phone camera) scaled into
+/// a landscape rung box would be shrunk to a narrow strip
+/// (1080x1920 into 1280x720 fits as 405x720), so swap the box
+/// when the orientations disagree. Same pixel budget, correct
+/// aspect, no distortion either way.
+fn orient_box_to_frame(
+    box_width: u32,
+    box_height: u32,
+    frame_width: u32,
+    frame_height: u32,
+) -> (u32, u32) {
+    let frame_portrait = frame_height > frame_width;
+    let box_portrait = box_height > box_width;
+    if frame_portrait != box_portrait {
+        (box_height, box_width)
+    } else {
+        (box_width, box_height)
+    }
+}
+
 /// Video loop: own the camera (or screen) source, keep the
 /// latest frame as the local preview, and switch sources when
 /// the flags change. Runs on a plain thread until `stop` is set.
@@ -3298,6 +3349,10 @@ fn video_loop(
     });
     let mut source: Option<Box<dyn VideoCapture>> = None;
     let mut source_is_screen = false;
+    // Rotation that makes the current source's frames upright
+    // in portrait (phone sensor orientation; 0 for screen /
+    // desktop). Read once per source open, applied per frame.
+    let mut source_rotation_degrees = 0;
     let mut last_open_attempt = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(2))
         .unwrap_or_else(std::time::Instant::now);
@@ -3320,6 +3375,7 @@ fn video_loop(
                 source.stop();
             }
             source_is_screen = false;
+            source_rotation_degrees = 0;
             screen_opened_at = None;
             screen_frames = 0;
             screen_timeout_reported = false;
@@ -3372,6 +3428,7 @@ fn video_loop(
                 opened.start(width, height, fps).map(|()| opened)
             }) {
                 Ok(opened) => {
+                    source_rotation_degrees = opened.upright_rotation_degrees();
                     source = Some(opened);
                     if want_screen {
                         screen_opened_at = Some(std::time::Instant::now());
@@ -3422,6 +3479,10 @@ fn video_loop(
         }
         match source.as_mut().map(|source| source.next_frame()) {
             Some(Ok(Some(frame))) => {
+                // Upright before preview AND encode, so the
+                // self-view and the peer see the same portrait
+                // picture instead of a sideways landscape one.
+                let frame = upright_frame(frame, source_rotation_degrees);
                 if source_is_screen {
                     // Frames flowing means the share is live:
                     // clear any earlier failure (open retry, or
@@ -3444,6 +3505,8 @@ fn video_loop(
                         ),
                         _ => (width, height, fps),
                     };
+                    let (box_width, box_height) =
+                        orient_box_to_frame(box_width, box_height, frame.width, frame.height);
                     let pace_ok = last_video_sent.is_none_or(|last| {
                         last.elapsed()
                             >= std::time::Duration::from_millis(u64::from(1000 / send_fps.max(1)))
@@ -3634,6 +3697,45 @@ mod tests {
     use crate::webrtc::{add_audio_track, create_peer_connection};
     #[cfg(not(target_os = "android"))]
     use rtc::rtp::packetizer::Payloader;
+
+    #[test]
+    fn upright_frame_rotates_sensor_frame_to_portrait() {
+        // 2x1 landscape sensor frame (red, green): a back
+        // sensor's 90° rotation makes it 1x2 portrait, red on
+        // top; a front sensor's 270° puts green on top.
+        let frame = VideoFrame {
+            width: 2,
+            height: 1,
+            format: "RGBA".to_string(),
+            data: vec![255, 0, 0, 255, 0, 255, 0, 255],
+        };
+        let upright = upright_frame(frame.clone(), 90);
+        assert_eq!((upright.width, upright.height), (1, 2));
+        assert_eq!(&upright.data[..4], &[255, 0, 0, 255]);
+        let upright = upright_frame(frame.clone(), 270);
+        assert_eq!((upright.width, upright.height), (1, 2));
+        assert_eq!(&upright.data[..4], &[0, 255, 0, 255]);
+        // No rotation (screen/desktop) and non-RGBA frames pass
+        // through byte-identical.
+        assert_eq!(upright_frame(frame.clone(), 0).data, frame.data);
+        let i420 = VideoFrame {
+            format: "I420".to_string(),
+            ..frame
+        };
+        assert_eq!(upright_frame(i420.clone(), 90).data, i420.data);
+    }
+
+    #[test]
+    fn orient_box_matches_frame_aspect() {
+        // Portrait phone frame into a landscape rung box: swap,
+        // so 1080x1920 scales to 720x1280, not a 405x720 strip.
+        assert_eq!(orient_box_to_frame(1280, 720, 1080, 1920), (720, 1280));
+        // Landscape frame into a portrait box swaps back.
+        assert_eq!(orient_box_to_frame(720, 1280, 1920, 1080), (1280, 720));
+        // Matching orientations are untouched.
+        assert_eq!(orient_box_to_frame(1280, 720, 1920, 1080), (1280, 720));
+        assert_eq!(orient_box_to_frame(720, 1280, 1080, 1920), (720, 1280));
+    }
 
     #[test]
     fn remote_source_gate_refuses_invented_sources() {

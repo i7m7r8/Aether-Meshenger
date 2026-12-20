@@ -25,6 +25,7 @@
 //! VP8 (video), built from `MediaStreamTrack` as the 0.21 API
 //! requires.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -668,6 +669,20 @@ pub struct CallEventHandler {
     /// must not be able to spawn unbounded pump tasks (each
     /// holding a track and buffering into the sink).
     active_track_pumps: Arc<AtomicUsize>,
+    /// Candidates already handed to signalling, by exact
+    /// candidate string. Gathering reports the same srflx
+    /// candidate once per STUN server (three by default) and
+    /// the same host candidate once per socket family, and
+    /// every duplicate used to burn a slot in the app's
+    /// 32-deep signalling channel — which is drained by a
+    /// forwarder that only starts after the offer send, and
+    /// that retries each send for seconds. A full channel
+    /// silently dropped the late-arriving srflx candidates
+    /// (the ones that cross NAT) while the duplicates of
+    /// the early host candidates got through. Dedupe here,
+    /// at the source, so the channel only ever carries
+    /// distinct candidates plus one end-of-candidates.
+    signalled_candidates: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl CallEventHandler {
@@ -682,6 +697,7 @@ impl CallEventHandler {
             spawn_handle: None,
             relay_only: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
+            signalled_candidates: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 
@@ -699,6 +715,7 @@ impl CallEventHandler {
             spawn_handle: None,
             relay_only: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
+            signalled_candidates: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 
@@ -717,6 +734,7 @@ impl CallEventHandler {
             spawn_handle: None,
             relay_only: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
+            signalled_candidates: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 
@@ -736,6 +754,17 @@ impl CallEventHandler {
     pub fn with_spawn_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.spawn_handle = Some(handle);
         self
+    }
+
+    /// Claim one candidate string for signalling: `true`
+    /// the first time it is seen on this connection, `false`
+    /// for every duplicate gathering report of it. The
+    /// empty end-of-candidates marker is claimed once too.
+    fn claim_candidate(&self, candidate: &str) -> bool {
+        self.signalled_candidates
+            .lock()
+            .map(|mut seen| seen.insert(candidate.to_string()))
+            .unwrap_or(true)
     }
 
     /// Mark the attached connected flag, if any.
@@ -770,14 +799,42 @@ impl PeerConnectionEventHandler for CallEventHandler {
         if !init.candidate.is_empty() && !remote_ice_candidate_allowed(&init.candidate) {
             return;
         }
+        if !self.claim_candidate(&init.candidate) {
+            return;
+        }
         let Ok(json) = serde_json::to_string(&init) else {
             return;
         };
-        // Drop, never block the ICE driver task on a full
-        // signalling channel: later candidates (and the
-        // end-of-candidates marker) still get through once
-        // the app drains it.
-        let _ = signalling.try_send(CallSignaling::IceCandidate(json));
+        // Never block the ICE driver task on a full
+        // signalling channel (that stalls gathering itself:
+        // STUN responses stop being processed and srflx
+        // candidates never arrive), but never drop the
+        // candidate either — WebRTC does not re-trickle, so
+        // a dropped srflx candidate can be the difference
+        // between connecting and the ring timeout. On a
+        // full channel, hand the send to a spawned task
+        // that waits for room; the forwarder drains within
+        // seconds, and a closed channel ends the task.
+        match signalling.try_send(CallSignaling::IceCandidate(json)) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(signal)) => {
+                let signalling = signalling.clone();
+                let deliver = async move {
+                    let _ = signalling.send(signal).await;
+                };
+                match &self.spawn_handle {
+                    Some(handle) => {
+                        handle.spawn(deliver);
+                    }
+                    None => {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(deliver);
+                        }
+                    }
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
@@ -995,9 +1052,14 @@ pub async fn create_peer_connection_configured(
         .with_setting_engine(setting_engine)
         .with_runtime(Arc::new(TokioRuntime))
         .with_handler(Arc::new(handler))
-        // Two UDP sockets: the wildcard socket gathers the
+        // Three UDP sockets: the IPv4 wildcard gathers the
         // device's LAN address (the candidate a remote peer on
-        // the same Wi-Fi dials), and the loopback socket gathers
+        // the same Wi-Fi dials), the IPv6 wildcard gathers its
+        // global/ULA IPv6 addresses (without it an IPv6-only
+        // or dual-stack mobile network produced no IPv6 host
+        // or srflx candidate at all — gathering was IPv4-only
+        // while the peer may be reachable over IPv6 first),
+        // and the loopback socket gathers
         // a 127.0.0.1 candidate. The wildcard socket alone only
         // ever yields the default-route address, so two aether
         // instances on the same device (or a test pair in one
@@ -1008,7 +1070,7 @@ pub async fn create_peer_connection_configured(
         // harmless: only a pair whose checks get answered is ever
         // nominated, so the LAN candidate still wins on real
         // devices.
-        .with_udp_addrs(vec!["0.0.0.0:0", "127.0.0.1:0"])
+        .with_udp_addrs(vec!["0.0.0.0:0", "[::]:0", "127.0.0.1:0"])
         .build()
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -2979,6 +3041,21 @@ mod tests {
         assert_eq!(applied, 1, "no ICE candidate gathered in 5s");
         initiator.close().await.unwrap();
         responder.close().await.unwrap();
+    }
+
+    #[test]
+    fn duplicate_candidates_are_claimed_once() {
+        // Gathering reports one srflx candidate per STUN
+        // server; only the first report may reach the
+        // signalling channel (see `signalled_candidates`).
+        let handler = CallEventHandler::new(None);
+        let srflx = "candidate:2 1 udp 1694498815 45.67.89.10 6000 typ srflx";
+        assert!(handler.claim_candidate(srflx));
+        assert!(!handler.claim_candidate(srflx));
+        assert!(handler.claim_candidate("candidate:1 1 udp 2130706431 192.168.0.5 5000 typ host"));
+        // The end-of-candidates marker goes out exactly once.
+        assert!(handler.claim_candidate(""));
+        assert!(!handler.claim_candidate(""));
     }
 
     #[test]

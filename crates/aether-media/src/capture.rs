@@ -278,6 +278,33 @@ pub trait VideoCapture: Send {
     fn next_frame(&mut self) -> Result<Option<VideoFrame>, CaptureError>;
     /// Stop capturing.
     fn stop(&mut self);
+    /// Clockwise rotation, in degrees, to apply to delivered
+    /// frames so they are upright when the device is in its
+    /// natural (portrait) orientation. Phone camera sensors are
+    /// mounted landscape (back sensors typically report 90), and
+    /// Camera2 image-reader buffers arrive in sensor orientation,
+    /// so an Android back-camera frame shown as-is is sideways
+    /// in a portrait UI — the QR scanner preview bug. Desktop
+    /// cameras deliver upright frames, hence the 0 default.
+    fn upright_rotation_degrees(&self) -> i32 {
+        0
+    }
+}
+
+/// Normalize a camera sensor-orientation characteristic to the
+/// right-angle clockwise rotation that makes frames upright in
+/// the device's natural orientation. The characteristic is
+/// specified as 0/90/180/270; anything else is a broken HAL
+/// report and yields 0 (show the frame as delivered) rather
+/// than a guessed rotation.
+#[must_use]
+pub fn normalize_sensor_orientation(degrees: i32) -> i32 {
+    match degrees.rem_euclid(360) {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
 }
 
 /// Screen capture (for screen sharing).
@@ -833,6 +860,20 @@ mod tests {
     use super::*;
     #[cfg(not(target_os = "android"))]
     use nokhwa::utils::{FrameFormat, Resolution};
+
+    #[test]
+    fn sensor_orientation_normalizes_to_right_angles() {
+        // Typical back sensor (90) and front sensor (270) pass
+        // through; wrapped values normalize; a non-right-angle
+        // HAL report is not guessed at.
+        assert_eq!(normalize_sensor_orientation(90), 90);
+        assert_eq!(normalize_sensor_orientation(270), 270);
+        assert_eq!(normalize_sensor_orientation(0), 0);
+        assert_eq!(normalize_sensor_orientation(180), 180);
+        assert_eq!(normalize_sensor_orientation(-90), 270);
+        assert_eq!(normalize_sensor_orientation(450), 90);
+        assert_eq!(normalize_sensor_orientation(45), 0);
+    }
 
     #[test]
     fn list_cameras_never_fails() {
