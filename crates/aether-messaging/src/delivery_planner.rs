@@ -39,8 +39,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteKind {
-    /// Same-LAN direct (mDNS / known LAN address).
-    Lan,
     /// Direct internet dial (DHT/STUN-resolved address).
     Direct,
     /// Through a consenting peer relay.
@@ -56,7 +54,7 @@ pub enum RouteKind {
 
 impl RouteKind {
     /// All kinds, static preference order.
-    pub const ALL: [Self; 3] = [Self::Lan, Self::Direct, Self::Relay];
+    pub const ALL: [Self; 2] = [Self::Direct, Self::Relay];
 
     /// Energy/privacy surcharge in expected-cost milliseconds:
     /// relay exposes metadata to a third peer, so it must
@@ -64,7 +62,6 @@ impl RouteKind {
     /// offline routes) is priced out and filtered from plans.
     fn surcharge_ms(self) -> f64 {
         match self {
-            Self::Lan => 0.0,
             Self::Direct => 50.0,
             Self::Relay => 400.0,
             Self::Unknown => 1_000_000.0,
@@ -74,7 +71,6 @@ impl RouteKind {
     /// Prior latency guess before any outcome is observed.
     fn prior_latency_ms(self) -> f64 {
         match self {
-            Self::Lan => 80.0,
             Self::Direct => 600.0,
             Self::Relay => 1_200.0,
             Self::Unknown => 5_000.0,
@@ -275,7 +271,7 @@ impl DeliveryPlanner {
                 .cloned()
                 .unwrap_or_else(|| RouteHealth::prior(kind))
         };
-        let mut seen = [false; 3];
+        let mut seen = [false; 2];
         let mut ranked: Vec<(RouteKind, RouteHealth)> = offered
             .iter()
             .filter(|&&k| k != RouteKind::Unknown)
@@ -283,12 +279,11 @@ impl DeliveryPlanner {
                 // A duplicated offered route must not be tried
                 // (or explained) twice.
                 let slot = match k {
-                    RouteKind::Lan => 0,
-                    RouteKind::Direct => 1,
-                    RouteKind::Relay => 2,
-                    RouteKind::Unknown => 3,
+                    RouteKind::Direct => 0,
+                    RouteKind::Relay => 1,
+                    RouteKind::Unknown => 2,
                 };
-                slot < 3 && !std::mem::replace(&mut seen[slot], true)
+                slot < 2 && !std::mem::replace(&mut seen[slot], true)
             })
             .map(|&k| (k, health_of(k)))
             .collect();
@@ -447,10 +442,7 @@ mod tests {
     fn new_peer_gets_static_order() {
         let planner = DeliveryPlanner::new();
         let plan = planner.plan("peer-a", ALL, PlanConstraints::default(), 0, 1_000);
-        assert_eq!(
-            plan.routes,
-            vec![RouteKind::Lan, RouteKind::Direct, RouteKind::Relay]
-        );
+        assert_eq!(plan.routes, vec![RouteKind::Direct, RouteKind::Relay]);
     }
 
     #[test]
@@ -543,13 +535,13 @@ mod tests {
     #[test]
     fn serde_round_trip_and_forget() {
         let mut planner = DeliveryPlanner::new();
-        planner.record_outcome("peer-a", RouteKind::Lan, true, 42, 0);
+        planner.record_outcome("peer-a", RouteKind::Direct, true, 42, 0);
         let json = serde_json::to_string(&planner).unwrap();
         let back: DeliveryPlanner = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.health("peer-a", RouteKind::Lan).unwrap().samples, 1);
+        assert_eq!(back.health("peer-a", RouteKind::Direct).unwrap().samples, 1);
         let mut back = back;
         back.forget("peer-a");
-        assert!(back.health("peer-a", RouteKind::Lan).is_none());
+        assert!(back.health("peer-a", RouteKind::Direct).is_none());
     }
 
     #[test]
@@ -587,8 +579,8 @@ mod tests {
     fn explain_new_peer_shows_no_learned_figures() {
         let planner = DeliveryPlanner::new();
         let rows = planner.explain("peer-a", ALL, 1_000);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].kind, RouteKind::Lan);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, RouteKind::Direct);
         assert_eq!(rows[0].rank, Some(1));
         assert!(rows.iter().all(|row| row.samples == 0));
         assert!(rows.iter().all(|row| row.success_pct.is_none()));
