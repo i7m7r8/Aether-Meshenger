@@ -100,7 +100,7 @@ crates/aether-app/src/read_receipts_app.rs	172
 crates/aether-app/src/read_state_app.rs	145
 crates/aether-app/src/registration_lock.rs	175
 crates/aether-app/src/registration_lock_app.rs	200
-crates/aether-app/src/relay_forward_app.rs	495
+crates/aether-app/src/relay_forward_app.rs	639
 crates/aether-app/src/relay_map_app.rs	211
 crates/aether-app/src/rendezvous_app.rs	437
 crates/aether-app/src/retry_chip_app.rs	176
@@ -144,7 +144,7 @@ crates/aether-crypto/src/ratchet.rs	601
 crates/aether-crypto/src/secret_string.rs	108
 crates/aether-crypto/src/sig.rs	159
 crates/aether-media/src/adaptive.rs	653
-crates/aether-media/src/android_audio.rs	201
+crates/aether-media/src/android_audio.rs	341
 crates/aether-media/src/android_camera.rs	511
 crates/aether-media/src/android_player.rs	265
 crates/aether-media/src/android_vp8.rs	836
