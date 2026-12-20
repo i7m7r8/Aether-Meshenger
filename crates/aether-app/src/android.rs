@@ -96,15 +96,18 @@
 //! Lifecycle: the Slint backend is installed with an event
 //! listener (`slint::android::init_with_event_listener`) that
 //! tracks foreground/background ([`on_android_lifecycle_event`]).
-//! android-activity can still call `android_main` more than once
-//! over a process lifetime (the activity is destroyed and
-//! re-created, e.g. on configuration changes the manifest does not
-//! list in `android:configChanges`). The manifest lists the changes
-//! the app handles itself, which avoids re-creation in practice,
-//! and the Slint backend install tolerates a second call. A second
-//! full run of the shared `run_app()` entry point is a lifecycle
-//! hazard the app layer must guard; this module does not pretend
-//! to solve it.
+//! The Slint platform can be installed only once per process and
+//! its window adapter is bound to the first activity, so an
+//! activity destroy (recents swipe, finish, unlisted config
+//! change) can never be followed by a working second
+//! `android_main` in the same process — the relaunch sits on the
+//! system splash forever with no first frame. Therefore
+//! `android_main` exits the process when `run_app` returns (the
+//! event loop only ends on destroy/quit/startup failure), and a
+//! defensive second entry exits immediately: the next launcher /
+//! recents tap then starts a fresh process with a fresh backend,
+//! exactly like a system process kill. Backgrounding (pause/stop
+//! without destroy) is unaffected — the node keeps running.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -259,24 +262,28 @@ pub fn read_asset(app: &slint::android::AndroidApp, relative_path: &str) -> Opti
 /// The `AndroidApp` of the running activity, published by
 /// `android_main` so code that runs after startup — for example the
 /// sticker/GIF pickers, which run from the Slint UI thread, not from
-/// `android_main` — can read APK assets. `AndroidApp` is `Send` +
-/// `Sync` (reference-counted activity handle), so a process-wide
-/// `OnceLock` is safe.
+/// `android_main` — can read APK assets. Replaced on every
+/// `android_main` entry: a `OnceLock` kept the first (destroyed)
+/// activity forever, so every later JNI helper talked to a dead
+/// activity.
 #[cfg(target_os = "android")]
-static ANDROID_APP: std::sync::OnceLock<slint::android::AndroidApp> = std::sync::OnceLock::new();
+static ANDROID_APP: std::sync::RwLock<Option<slint::android::AndroidApp>> =
+    std::sync::RwLock::new(None);
 
-/// Publish the activity's `AndroidApp` for later asset reads.
-/// Called once from `android_main`; later calls are ignored.
+/// Publish the activity's `AndroidApp` for later asset reads,
+/// replacing any previous (destroyed) activity.
 #[cfg(target_os = "android")]
 pub fn set_android_app(app: slint::android::AndroidApp) {
-    let _ = ANDROID_APP.set(app);
+    if let Ok(mut guard) = ANDROID_APP.write() {
+        *guard = Some(app);
+    }
 }
 
 /// The published `AndroidApp`, if `android_main` has run.
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn android_app() -> Option<slint::android::AndroidApp> {
-    ANDROID_APP.get().cloned()
+    ANDROID_APP.read().ok().and_then(|guard| guard.clone())
 }
 
 /// List the file names in an APK `assets/` directory (for example
@@ -3891,6 +3898,20 @@ pub fn pick_multiple_files_blocking(_gallery: bool) -> Result<Option<Vec<PathBuf
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: slint::android::AndroidApp) {
+    // One UI per process (see the module lifecycle note): a second
+    // entry means the first activity was destroyed but the process
+    // survived. The Slint backend/window adapter still point at the
+    // dead activity, so a second run_app would never paint — the
+    // relaunch would hang on the system splash. Exit instead; the
+    // next tap starts a fresh process.
+    static ANDROID_MAIN_RAN: AtomicBool = AtomicBool::new(false);
+    if ANDROID_MAIN_RAN.swap(true, Ordering::SeqCst) {
+        eprintln!(
+            "aether: android_main re-entered after activity destroy; \
+             exiting so the next launch starts a fresh process"
+        );
+        std::process::exit(0);
+    }
     // Publish the activity handle first: asset reads (sticker/GIF
     // pickers) run after startup, from the UI thread.
     set_android_app(app.clone());
@@ -3928,6 +3949,13 @@ pub fn android_main(app: slint::android::AndroidApp) {
     if let Err(error) = crate::run_app() {
         eprintln!("aether: app exited with error: {error:#}");
     }
+    // The event loop only returns on activity destroy, quit, or
+    // startup failure. The Slint platform cannot be reinstalled in
+    // this process, so staying alive would make every relaunch hang
+    // on the splash screen. Exit like a system process kill; the
+    // next launcher/recents tap gets a fresh process and backend.
+    eprintln!("aether: activity destroyed; exiting for a fresh relaunch");
+    std::process::exit(0);
 }
 
 #[cfg(test)]
