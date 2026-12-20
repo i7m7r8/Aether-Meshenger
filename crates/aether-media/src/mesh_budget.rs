@@ -10,8 +10,13 @@
 //! This module is the missing accountant. Given one measured
 //! total-uplink estimate and the live legs, it decides:
 //!
-//! - audio is reserved for **every** leg first (voice never
-//!   starves because video multiplied);
+//! - audio is reserved for **every stream copy** first
+//!   (voice never starves because video multiplied). On a
+//!   relay-tree leg one leg carries many participants'
+//!   streams, so each leg declares how many stream copies
+//!   it uploads ([`LegDemand::stream_copies`]); dividing
+//!   by leg count alone would oversubscribe an internal
+//!   relay by the joined-source count;
 //! - the remaining budget is divided by the copy count to get
 //!   a per-copy encode budget, mapped onto the shared
 //!   [`QUALITY_LADDER`] as a rung cap the 1:1 controller must
@@ -68,6 +73,15 @@ pub struct LegDemand {
     pub connected: bool,
     /// This leg receives our video (camera on, video call).
     pub wants_video: bool,
+    /// Stream copies uploaded on this leg: 1 for a mesh
+    /// leg carrying only our own stream; on a relay-tree
+    /// leg, every joined source we send that neighbour
+    /// (our own plus forwarded streams). The uplink is
+    /// divided by the sum over legs, audio reserved per
+    /// copy. Values below 1 are treated as 1 (a live leg
+    /// always carries at least our own stream).
+    #[serde(default = "default_stream_copies")]
+    pub stream_copies: usize,
     /// Measured packet loss on this leg, permille, if known.
     pub packet_loss_permille: Option<u16>,
     /// Measured round-trip time on this leg, ms, if known.
@@ -85,6 +99,12 @@ pub struct LegHealth {
     pub round_trip_ms: Option<u32>,
 }
 
+/// Serde default for [`LegDemand::stream_copies`] in
+/// payloads written before the field existed.
+const fn default_stream_copies() -> usize {
+    1
+}
+
 impl LegDemand {
     /// Stamp measured health onto this demand.
     pub fn apply_health(&mut self, health: LegHealth) {
@@ -99,6 +119,7 @@ impl LegDemand {
             peer_id: peer_id.to_string(),
             connected: true,
             wants_video: true,
+            stream_copies: 1,
             packet_loss_permille: None,
             round_trip_ms: None,
         }
@@ -159,6 +180,12 @@ pub enum MeshBudgetMode {
 pub struct MeshBudget {
     /// Live legs the budget was divided over.
     pub copies: usize,
+    /// Total stream copies across those legs (the divisor
+    /// the uplink was actually split by; equals `copies`
+    /// for plain mesh, larger for a relay-tree internal
+    /// node forwarding other participants' streams).
+    #[serde(default)]
+    pub stream_copies: usize,
     /// Total uplink the decision was made against (measured
     /// or [`UNKNOWN_UPLINK_BPS`]).
     pub uplink_bps: u64,
@@ -221,20 +248,56 @@ impl MeshBudget {
 /// budgeted at [`UNKNOWN_UPLINK_BPS`] and flagged as such.
 #[must_use]
 pub fn allocate_mesh_budget(uplink_bps: Option<u64>, legs: &[LegDemand]) -> MeshBudget {
+    // Duplicate entries for one peer are one leg, however
+    // the caller assembled the list: counting a peer twice
+    // would halve the rung for a bookkeeping bug, and
+    // listing it twice in `weak_legs` would double-shed
+    // its copy. Merge deterministically, worst health wins.
+    let mut by_peer: std::collections::BTreeMap<&str, LegDemand> =
+        std::collections::BTreeMap::new();
+    for leg in legs {
+        match by_peer.get_mut(leg.peer_id.as_str()) {
+            Some(existing) => {
+                existing.connected |= leg.connected;
+                existing.wants_video |= leg.wants_video;
+                existing.stream_copies = existing.stream_copies.max(leg.stream_copies);
+                existing.packet_loss_permille =
+                    existing.packet_loss_permille.max(leg.packet_loss_permille);
+                existing.round_trip_ms = existing.round_trip_ms.max(leg.round_trip_ms);
+            }
+            None => {
+                by_peer.insert(leg.peer_id.as_str(), leg.clone());
+            }
+        }
+    }
+    let legs: Vec<LegDemand> = by_peer.into_values().collect();
+    let legs = legs.as_slice();
     let copies = legs.len();
+    // The divisor is stream copies, not legs: a relay leg
+    // carrying 40 forwarded sources costs 40 copies of
+    // audio reserve and rung bitrate on this uplink.
+    let stream_copies = legs
+        .iter()
+        .fold(0_usize, |total, leg| {
+            total.saturating_add(leg.stream_copies.max(1))
+        })
+        .max(copies);
     let (uplink, measured) = match uplink_bps {
         Some(bps) => (bps, true),
         None => (UNKNOWN_UPLINK_BPS, false),
     };
+    // Frame-drop is a video policy; an audio-only leg has
+    // no video copy to shed.
     let mut weak_legs: Vec<(String, u16)> = legs
         .iter()
-        .filter(|leg| leg.is_weak())
+        .filter(|leg| leg.wants_video && leg.is_weak())
         .map(|leg| (leg.peer_id.clone(), leg.frame_drop_permille()))
         .collect();
     weak_legs.sort();
     if copies == 0 {
         return MeshBudget {
             copies: 0,
+            stream_copies: 0,
             uplink_bps: uplink,
             uplink_measured: measured,
             audio_reserve_bps: 0,
@@ -246,7 +309,7 @@ pub fn allocate_mesh_budget(uplink_bps: Option<u64>, legs: &[LegDemand]) -> Mesh
             weak_legs,
         };
     }
-    let copies_u64 = u64::try_from(copies).unwrap_or(u64::MAX);
+    let copies_u64 = u64::try_from(stream_copies).unwrap_or(u64::MAX);
     let audio_reserve = LEG_AUDIO_RESERVE_BPS.saturating_mul(copies_u64);
     let usable = u64::try_from(u128::from(uplink) * u128::from(MESH_HEADROOM_PERMILLE) / 1000)
         .unwrap_or(u64::MAX);
@@ -256,6 +319,7 @@ pub fn allocate_mesh_budget(uplink_bps: Option<u64>, legs: &[LegDemand]) -> Mesh
         let per_copy = usable / copies_u64;
         return MeshBudget {
             copies,
+            stream_copies,
             uplink_bps: uplink,
             uplink_measured: measured,
             audio_reserve_bps: audio_reserve,
@@ -306,6 +370,7 @@ pub fn allocate_mesh_budget(uplink_bps: Option<u64>, legs: &[LegDemand]) -> Mesh
         .saturating_mul(copies_u64);
     MeshBudget {
         copies,
+        stream_copies,
         uplink_bps: uplink,
         uplink_measured: measured,
         audio_reserve_bps: audio_reserve,
@@ -374,8 +439,13 @@ impl MeshBudgetController {
         now_ms: u64,
     ) -> MeshBudget {
         // Asymmetric smoothing, same doctrine as adaptive:
-        // collapse believed at once, rises slowly.
-        if let Some(measured) = measured_uplink_bps {
+        // collapse believed at once, rises slowly. A
+        // reported 0 is the transport saying "unknown"
+        // (`availableOutgoingBitrate` is 0/absent without
+        // congestion feedback), not a measured collapse:
+        // believing it would pin the call audio-only and
+        // then take a rung per dwell period to recover.
+        if let Some(measured) = measured_uplink_bps.filter(|bps| *bps > 0) {
             self.smoothed_uplink_bps = Some(match self.smoothed_uplink_bps {
                 None => measured,
                 Some(previous) if measured <= previous / 2 => measured,
@@ -390,6 +460,15 @@ impl MeshBudgetController {
             });
         }
         let mut budget = allocate_mesh_budget(self.smoothed_uplink_bps, legs);
+        if legs.is_empty() {
+            // Transient empty demand (tree repair moved
+            // every leg, last peer briefly gone) must not
+            // reset the held rung to audio-only: recovery
+            // is one rung per dwell period, so a one-tick
+            // gap would cost ~30 s of degraded video.
+            // Call end / network change use `reset`.
+            return budget;
+        }
         let target = budget.rung_cap;
         let held = match self.current_rung_cap {
             None => {
@@ -437,7 +516,7 @@ impl MeshBudgetController {
                 .map_or(rung_video, |next| next.video_bitrate_bps);
             budget.per_copy_video_bps = budget.per_copy_video_bps.min(probe_cap);
             budget.per_copy_budget_bps = LEG_AUDIO_RESERVE_BPS + budget.per_copy_video_bps;
-            let copies_u64 = u64::try_from(budget.copies).unwrap_or(0);
+            let copies_u64 = u64::try_from(budget.stream_copies).unwrap_or(0);
             budget.predicted_uplink_bps =
                 (rung_video + LEG_AUDIO_RESERVE_BPS).saturating_mul(copies_u64);
             if held == AUDIO_ONLY_RUNG && budget.mode != MeshBudgetMode::OverBudget {
@@ -557,6 +636,43 @@ mod tests {
         let mut budget = allocate_mesh_budget(Some(8_000_000), &legs(1));
         budget.rung_cap = usize::MAX;
         assert_ne!(budget.status_line(), "");
+    }
+
+    #[test]
+    fn relay_stream_copies_divide_not_just_legs() {
+        // One relay leg carrying 10 forwarded sources costs
+        // 10 copies: same decision as 10 mesh legs, not 1.
+        let mut relay_leg = legs(1);
+        relay_leg[0].stream_copies = 10;
+        let relay = allocate_mesh_budget(Some(8_000_000), &relay_leg);
+        let mesh = allocate_mesh_budget(Some(8_000_000), &legs(10));
+        assert_eq!(relay.copies, 1);
+        assert_eq!(relay.stream_copies, 10);
+        assert_eq!(relay.rung_cap, mesh.rung_cap);
+        assert_eq!(relay.audio_reserve_bps, mesh.audio_reserve_bps);
+        assert_eq!(relay.predicted_uplink_bps, mesh.predicted_uplink_bps);
+        // Duplicate leg entries merge instead of double
+        // counting; worst health wins, listed once.
+        let mut dup = legs(2);
+        dup.push(dup[0].clone());
+        dup[2].packet_loss_permille = Some(250);
+        let budget = allocate_mesh_budget(Some(20_000_000), &dup);
+        assert_eq!(budget.copies, 2);
+        assert_eq!(budget.stream_copies, 2);
+        assert_eq!(budget.weak_legs.len(), 1);
+    }
+
+    #[test]
+    fn empty_tick_and_zero_uplink_do_not_reset_rung() {
+        let mut controller = MeshBudgetController::new();
+        let first = controller.update(Some(8_000_000), &legs(1), 0);
+        assert!(first.rung_cap >= 4);
+        // Repair gap: no legs for one tick.
+        let idle = controller.update(Some(8_000_000), &[], 100);
+        assert_eq!(idle.mode, MeshBudgetMode::Idle);
+        // Reported 0 uplink is "unknown", not a collapse.
+        let back = controller.update(Some(0), &legs(1), 200);
+        assert_eq!(back.rung_cap, first.rung_cap);
     }
 
     #[test]

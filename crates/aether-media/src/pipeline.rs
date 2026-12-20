@@ -102,6 +102,47 @@ pub const SFRAME_KIND_AUDIO: u8 = 1;
 /// `SFrame` kind byte for VP8 video payloads.
 pub const SFRAME_KIND_VIDEO: u8 = 2;
 
+/// Resource bounds for group/relay state. A roster is
+/// authenticated, but its size is still peer-influenced:
+/// without caps, distinct legs/sources each allocate tracks,
+/// decoders, assemblers (up to 8 MiB each) and tasks until
+/// OOM. The caps are far above any call this device can
+/// actually mix/forward; excess legs/sources are refused,
+/// never queued.
+const MAX_GROUP_LEGS: usize = 128;
+const MAX_RELAY_NEIGHBORS: usize = 128;
+const MAX_RELAY_ROSTER: usize = 4096;
+const MAX_PEER_VOLUMES: usize = 4096;
+const MAX_SOURCES_PER_LEG: usize = 128;
+const MAX_PEER_ID_BYTES: usize = 1024;
+/// Largest RTP payload the pipeline will process/forward
+/// (matches the remote-track sink cap, plus relay tag /
+/// SFrame overhead headroom for forwarding).
+const MAX_PIPELINE_PAYLOAD_BYTES: usize = 32 * 1024;
+/// Bound on one track write: a wedged write must not hold
+/// the mic thread (and the mute lock) or stall a remote
+/// loop forever, past `stop`.
+const TRACK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn peer_id_ok(peer_id: &str) -> bool {
+    !peer_id.is_empty() && peer_id.len() <= MAX_PEER_ID_BYTES
+}
+
+/// Write one RTP packet with a timeout, from a blocking
+/// thread. Returns whether the write succeeded.
+fn block_on_write_rtp(
+    runtime: &tokio::runtime::Handle,
+    track: &Arc<TrackLocalStaticRTP>,
+    packet: RtpPacket,
+) -> bool {
+    let track = Arc::clone(track);
+    runtime
+        .block_on(async move {
+            tokio::time::timeout(TRACK_WRITE_TIMEOUT, track.write_rtp(packet)).await
+        })
+        .is_ok_and(|result| result.is_ok())
+}
+
 /// Factory that builds a screen capturer (Android's
 /// `MediaProjection` bridge) when the pipeline switches to screen
 /// sharing.
@@ -366,6 +407,10 @@ pub struct MediaPipeline {
     remote_audio_concealed: AtomicU64,
     /// Latest primary-leg jitter-buffer counters.
     jitter_stats: Mutex<JitterStats>,
+    /// Runtime the pipeline's tasks run on, kept so relay
+    /// arming can start the mixer task even when no extra
+    /// leg was ever attached.
+    runtime: Mutex<Option<tokio::runtime::Handle>>,
 }
 
 /// One extra leg's audio track in the capture fan-out /
@@ -503,6 +548,7 @@ impl MediaPipeline {
             echo: Arc::new(Mutex::new(EchoSuppressor::new())),
             remote_audio_concealed: AtomicU64::new(0),
             jitter_stats: Mutex::new(JitterStats::default()),
+            runtime: Mutex::new(None),
         }
     }
 
@@ -519,6 +565,9 @@ impl MediaPipeline {
         config: PipelineConfig,
     ) -> Arc<Self> {
         let pipeline = Arc::new(Self::new_idle());
+        if let Ok(mut guard) = pipeline.runtime.lock() {
+            *guard = Some(runtime.clone());
+        }
         {
             let ssrc = audio_track.ssrcs().await.into_iter().next().unwrap_or(0);
             if let Ok(mut guard) = pipeline.primary_audio_track.lock() {
@@ -735,6 +784,9 @@ impl MediaPipeline {
     /// starts its audio level and video tile are filed under
     /// the real peer id (active-speaker + tile order need it).
     pub fn set_primary_peer(&self, peer_id: &str) {
+        if !peer_id_ok(peer_id) {
+            return;
+        }
         if let Ok(mut guard) = self.primary_peer.lock() {
             peer_id.clone_into(&mut guard);
         }
@@ -760,8 +812,14 @@ impl MediaPipeline {
     /// ramped per frame so it never clicks. Safe to call
     /// before the leg exists — the setting is kept.
     pub fn set_peer_volume(&self, peer_id: &str, gain: f32) {
+        if !peer_id_ok(peer_id) {
+            return;
+        }
         let gain = clamp_gain(gain);
         if let Ok(mut guard) = self.peer_volumes.lock() {
+            if !guard.contains_key(peer_id) && guard.len() >= MAX_PEER_VOLUMES {
+                return;
+            }
             guard.insert(peer_id.to_string(), gain);
         }
         if let Ok(mut mixer) = self.mixer.lock() {
@@ -800,8 +858,15 @@ impl MediaPipeline {
     /// timestamp). Encode happens once — fan-out is packet
     /// copies, not re-encodes.
     pub async fn add_fanout_audio_track(&self, peer_id: &str, track: Arc<TrackLocalStaticRTP>) {
+        if !peer_id_ok(peer_id) || self.is_stopped() {
+            return;
+        }
         let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
         if let Ok(mut guard) = self.fanout_audio.lock() {
+            if !guard.iter().any(|leg| leg.peer_id == peer_id) && guard.len() >= MAX_GROUP_LEGS {
+                self.set_error("group leg limit reached; fan-out leg refused".to_string());
+                return;
+            }
             guard.retain(|leg| leg.peer_id != peer_id);
             guard.push(FanoutAudioTrack {
                 peer_id: peer_id.to_string(),
@@ -817,12 +882,16 @@ impl MediaPipeline {
     /// by the app whenever the tree changes (join / leave
     /// repair); neighbours are the only legs held, however
     /// large the roster grows.
-    pub fn set_relay_neighbors(&self, local_id: &str, neighbors: &[String]) {
+    pub fn set_relay_neighbors(self: &Arc<Self>, local_id: &str, neighbors: &[String]) {
+        if !peer_id_ok(local_id) {
+            return;
+        }
         if let Ok(mut relay) = self.relay.lock() {
             relay.local_id = local_id.to_string();
             relay.neighbors = neighbors
                 .iter()
-                .filter(|n| n.as_str() != local_id)
+                .filter(|n| n.as_str() != local_id && peer_id_ok(n))
+                .take(MAX_RELAY_NEIGHBORS)
                 .cloned()
                 .collect();
             // Sequence counters for departed neighbours /
@@ -833,7 +902,33 @@ impl MediaPipeline {
                 .sequences
                 .retain(|(target, _, _), _| live.contains(target));
         }
-        self.group_mixing.store(true, Ordering::Release);
+        // Group mixing routes primary audio through the
+        // mixer: only enable it once the mixer tick is
+        // actually running, or remote audio would be pushed
+        // into a mixer nobody drains (silence). Arming relay
+        // before any leg attaches used to do exactly that.
+        if self.ensure_mixer_task() {
+            self.group_mixing.store(true, Ordering::Release);
+        }
+    }
+
+    /// Start the mixer tick task if it is not running and a
+    /// runtime is known. Returns whether it is running.
+    fn ensure_mixer_task(self: &Arc<Self>) -> bool {
+        if self.mixer_task_started.load(Ordering::Acquire) {
+            return true;
+        }
+        let runtime = self.runtime.lock().ok().and_then(|guard| guard.clone());
+        let Some(runtime) = runtime else {
+            return false;
+        };
+        if !self.mixer_task_started.swap(true, Ordering::AcqRel) {
+            let pipeline = Arc::clone(self);
+            runtime.spawn(async move {
+                mixer_loop(pipeline).await;
+            });
+        }
+        true
     }
 
     /// Set the signed-roster remote peer ids allowed as
@@ -844,7 +939,8 @@ impl MediaPipeline {
         if let Ok(mut relay) = self.relay.lock() {
             relay.roster = roster
                 .iter()
-                .filter(|peer| peer.as_str() != relay.local_id)
+                .filter(|peer| peer.as_str() != relay.local_id && peer_id_ok(peer))
+                .take(MAX_RELAY_ROSTER)
                 .cloned()
                 .collect();
             let allowed = relay.roster.clone();
@@ -866,37 +962,64 @@ impl MediaPipeline {
 
     /// Arm `SFrame` E2E sealing for this group call with the
     /// host-distributed call secret. Call after
-    /// `set_relay_neighbors`; re-arming with a newer epoch
-    /// rotates (previous epoch stays openable for in-flight
-    /// packets), re-arming the same epoch is a no-op so a
-    /// repeated key frame cannot reset counters/replay
-    /// state. Returns whether sealing is armed afterwards.
+    /// `set_relay_neighbors`. Re-arming the exact same
+    /// `(call, epoch, secret)` is a no-op so a repeated key
+    /// frame cannot reset counters/replay state; a newer
+    /// epoch in the same call rotates (previous epoch stays
+    /// openable for in-flight packets); a different call, or
+    /// the same epoch under a different secret, replaces the
+    /// context outright — silently keeping the old context
+    /// would seal this call's media under another call's
+    /// key (readable by that call's members) or refuse every
+    /// genuine packet. A stale epoch in the same call is
+    /// refused. Returns whether sealing is armed for
+    /// exactly this `(call, epoch, secret)` afterwards.
     pub fn arm_sframe(
         &self,
         call_id: [u8; 16],
         epoch: u32,
         secret: zeroize::Zeroizing<[u8; 32]>,
     ) -> bool {
+        if epoch == 0 || call_id == [0_u8; 16] || *secret == [0_u8; 32] {
+            // Never report armed for a key `seal` would
+            // refuse (epoch 0 / nil call / all-zero secret
+            // whose derived keys anyone could compute).
+            return false;
+        }
         let Ok(mut relay) = self.relay.lock() else {
             return false;
         };
-        match relay.sframe.as_mut() {
-            None => {
-                let mut context = SframeContext::new(call_id, epoch, secret);
-                if let Some(config) = &relay.sframe_authorship {
-                    // A config that fails validation must not
-                    // arm a membership-only context the app
-                    // believes is authorship-checked.
-                    if config.apply(&mut context).is_err() {
-                        return false;
-                    }
-                }
-                relay.sframe = Some(context);
-                true
+        if let Some(context) = relay.sframe.as_mut() {
+            if context.is_current(call_id, epoch, &secret) {
+                return true;
             }
-            Some(context) if epoch == context.epoch() => true,
-            Some(context) => context.rotate(epoch, secret).is_ok(),
+            if context.call_id() == call_id && epoch > context.epoch() {
+                return context.rotate(epoch, secret).is_ok();
+            }
+            if context.call_id() == call_id && epoch < context.epoch() {
+                return false;
+            }
+            // Different call, or same call+epoch under a
+            // different secret: fall through and replace.
+            // Counter/replay reset is safe here because the
+            // sender keys differ (call id and secret are
+            // both bound into key derivation), so no
+            // `(key, nonce)` pair repeats and no packet
+            // accepted under the old key can replay under
+            // the new one.
         }
+        let mut context = SframeContext::new(call_id, epoch, secret);
+        if let Some(config) = &relay.sframe_authorship {
+            // A config that fails validation must not arm a
+            // membership-only context the app believes is
+            // authorship-checked; on replacement the old
+            // context stays armed rather than half-switching.
+            if config.apply(&mut context).is_err() {
+                return false;
+            }
+        }
+        relay.sframe = Some(context);
+        true
     }
 
     /// Whether `SFrame` sealing is armed for this call.
@@ -1047,6 +1170,10 @@ impl MediaPipeline {
         timestamp: u32,
         marker: bool,
     ) -> u64 {
+        if (kind != "audio" && kind != "video") || tagged_payload.len() > MAX_PIPELINE_PAYLOAD_BYTES
+        {
+            return 0;
+        }
         let Some((source, _)) = untag_payload(tagged_payload) else {
             return 0;
         };
@@ -1141,7 +1268,8 @@ impl MediaPipeline {
                 },
                 payload: Bytes::copy_from_slice(tagged_payload),
             };
-            if track.write_rtp(packet).await.is_ok() {
+            let write = tokio::time::timeout(TRACK_WRITE_TIMEOUT, track.write_rtp(packet)).await;
+            if write.is_ok_and(|result| result.is_ok()) {
                 written += 1;
                 self.relay_forwarded_packets.fetch_add(1, Ordering::Release);
             }
@@ -1154,8 +1282,15 @@ impl MediaPipeline {
     /// and the same fragments are written to every track
     /// (per-track SSRC + sequence).
     pub async fn add_fanout_video_track(&self, peer_id: &str, track: Arc<TrackLocalStaticRTP>) {
+        if !peer_id_ok(peer_id) || self.is_stopped() {
+            return;
+        }
         let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
         if let Ok(mut guard) = self.fanout_video.lock() {
+            if !guard.iter().any(|leg| leg.peer_id == peer_id) && guard.len() >= MAX_GROUP_LEGS {
+                self.set_error("group leg limit reached; fan-out leg refused".to_string());
+                return;
+            }
             guard.retain(|leg| leg.peer_id != peer_id);
             guard.push(FanoutVideoTrack {
                 peer_id: peer_id.to_string(),
@@ -1233,13 +1368,21 @@ impl MediaPipeline {
         peer_id: &str,
         sink: RemoteTrackSink,
     ) {
-        self.group_mixing.store(true, Ordering::Release);
-        if !self.mixer_task_started.swap(true, Ordering::AcqRel) {
-            let pipeline = Arc::clone(self);
-            runtime.spawn(async move {
-                mixer_loop(pipeline).await;
-            });
+        if !peer_id_ok(peer_id) || self.is_stopped() {
+            return;
         }
+        if let Ok(guard) = self.leg_tasks.lock()
+            && !guard.contains_key(peer_id)
+            && guard.len() >= MAX_GROUP_LEGS
+        {
+            self.set_error("group leg limit reached; remote leg refused".to_string());
+            return;
+        }
+        if let Ok(mut guard) = self.runtime.lock() {
+            *guard = Some(runtime.clone());
+        }
+        self.group_mixing.store(true, Ordering::Release);
+        self.ensure_mixer_task();
         let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
         let pipeline = Arc::clone(self);
         let peer = peer_id.to_string();
@@ -1706,7 +1849,7 @@ pub(crate) fn mic_loop(
         sequence = sequence.wrapping_add(1);
         timestamp = timestamp.wrapping_add(OPUS_RTP_TIMESTAMP_STEP);
         let payload = rtp.payload.clone();
-        let sent = runtime.block_on(audio_track.write_rtp(rtp)).is_ok();
+        let sent = block_on_write_rtp(runtime, &audio_track, rtp);
         if sent {
             pipeline.sent_audio_packets.fetch_add(1, Ordering::Release);
         }
@@ -1762,7 +1905,7 @@ fn send_fanout_audio(
             },
             payload: payload.clone(),
         };
-        if runtime.block_on(track.write_rtp(leg_rtp)).is_ok() {
+        if block_on_write_rtp(runtime, &track, leg_rtp) {
             pipeline
                 .group_fanout_packets
                 .fetch_add(1, Ordering::Release);
@@ -1931,10 +2074,29 @@ fn route_remote_video(
     tile_txs: &mut TileTxMap,
     video_frame_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
+    if codec.len() > MAX_PIPELINE_PAYLOAD_BYTES {
+        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if !assemblers.contains_key(source) && assemblers.len() >= MAX_SOURCES_PER_LEG {
+        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+        return;
+    }
     pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
     pipeline
         .remote_video_bytes
         .fetch_add(codec.len() as u64, Ordering::Release);
+    // Aggregate cap across sources: per-source caps alone
+    // still allow sources x 8 MiB of partial frames.
+    const MAX_TOTAL_ASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
+    let total_assembled: usize = assemblers
+        .values()
+        .map(|(_, bytes)| *bytes)
+        .fold(0usize, usize::saturating_add);
+    if total_assembled > MAX_TOTAL_ASSEMBLED_BYTES {
+        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+        return;
+    }
     let (assembler, assembled_bytes) = assemblers.entry(source.to_string()).or_default();
     *assembled_bytes = assembled_bytes.saturating_add(codec.len());
     if *assembled_bytes > MAX_ASSEMBLED_VIDEO_FRAME_BYTES {
@@ -1966,6 +2128,12 @@ fn route_remote_video(
     } else {
         // Forwarded participant: decode into their own
         // tile, spawned on demand.
+        if !tile_txs.contains_key(source) && tile_txs.len() >= MAX_SOURCES_PER_LEG {
+            pipeline
+                .remote_video_decode_dropped
+                .fetch_add(1, Ordering::Release);
+            return;
+        }
         let tx = tile_txs.entry(source.to_string()).or_insert_with(|| {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
             let pipeline = Arc::clone(pipeline);
@@ -1996,7 +2164,13 @@ fn queue_remote_audio(
     started: std::time::Instant,
     error_message: &str,
 ) {
+    if codec.len() > MAX_PIPELINE_PAYLOAD_BYTES {
+        return;
+    }
     if !sources.contains_key(source) {
+        if sources.len() >= MAX_SOURCES_PER_LEG {
+            return;
+        }
         if let Ok(opus) = OpusAudio::new() {
             sources.insert(
                 source.to_string(),
@@ -2075,7 +2249,9 @@ pub(crate) async fn remote_media_loop(
                 let Some(received) = received else {
                     return;
                 };
-                if received.kind != "audio" && received.kind != "video" {
+                if (received.kind != "audio" && received.kind != "video")
+                    || received.payload.len() > MAX_PIPELINE_PAYLOAD_BYTES
+                {
                     continue;
                 }
                 let primary_peer = pipeline
@@ -2381,7 +2557,7 @@ fn fanout_video_fragment(
         }
     }
     for (track, packet) in writes {
-        if runtime.block_on(track.write_rtp(packet)).is_ok() {
+        if block_on_write_rtp(runtime, &track, packet) {
             pipeline
                 .group_fanout_packets
                 .fetch_add(1, Ordering::Release);
@@ -2461,7 +2637,9 @@ async fn leg_media_loop(
                 let Some(received) = received else {
                     return;
                 };
-                if received.kind != "audio" && received.kind != "video" {
+                if (received.kind != "audio" && received.kind != "video")
+                    || received.payload.len() > MAX_PIPELINE_PAYLOAD_BYTES
+                {
                     continue;
                 }
                 let (source, codec, tagged) = relay_source(&peer_id, &received.payload);
@@ -2712,7 +2890,7 @@ impl VideoTrackSender {
                     payload: fragment.clone(),
                 };
                 self.sequence = self.sequence.wrapping_add(1);
-                if runtime.block_on(self.track.write_rtp(packet)).is_ok() {
+                if block_on_write_rtp(runtime, &self.track, packet) {
                     pipeline.sent_video_packets.fetch_add(1, Ordering::Release);
                 }
             }
@@ -2897,7 +3075,7 @@ impl VideoTrackSender {
                         payload: fragment.clone(),
                     };
                     self.sequence = self.sequence.wrapping_add(1);
-                    if runtime.block_on(self.track.write_rtp(packet)).is_ok() {
+                    if block_on_write_rtp(runtime, &self.track, packet) {
                         pipeline.sent_video_packets.fetch_add(1, Ordering::Release);
                     }
                 }

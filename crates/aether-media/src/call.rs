@@ -183,6 +183,9 @@ impl CallSession {
     /// answered theirs): no local offer is outstanding
     /// any more, and later offers are renegotiations.
     pub fn mark_answered(&mut self) {
+        if matches!(self.state, CallState::Ended | CallState::Failed) {
+            return;
+        }
         self.answered = true;
         self.local_offer_pending = false;
     }
@@ -191,7 +194,12 @@ impl CallSession {
     /// until its answer is applied, an incoming offer from
     /// the same peer is glare.
     pub fn note_local_offer(&mut self) {
-        self.local_offer_pending = true;
+        if matches!(
+            self.state,
+            CallState::Ringing | CallState::Connecting | CallState::Connected
+        ) {
+            self.local_offer_pending = true;
+        }
     }
 
     /// Glare tie-break for an incoming offer from this
@@ -289,14 +297,19 @@ impl CallSession {
         self.local_offer_pending = false;
     }
 
-    /// Toggle mute.
+    /// Toggle mute (no-op once the call is terminal, so a
+    /// late UI tap cannot mutate a finished session).
     pub fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
+        if !matches!(self.state, CallState::Ended | CallState::Failed) {
+            self.muted = !self.muted;
+        }
     }
 
-    /// Toggle camera.
+    /// Toggle camera (no-op once terminal).
     pub fn toggle_camera(&mut self) {
-        self.camera_off = !self.camera_off;
+        if !matches!(self.state, CallState::Ended | CallState::Failed) {
+            self.camera_off = !self.camera_off;
+        }
     }
 
     /// Toggle screen sharing. Only meaningful on a video call.
@@ -308,6 +321,14 @@ impl CallSession {
         if self.media != MediaKind::Video {
             return Err(crate::MediaError::Invalid(
                 "screen share requires a video call".into(),
+            ));
+        }
+        if matches!(
+            self.state,
+            CallState::Idle | CallState::Ended | CallState::Failed
+        ) {
+            return Err(crate::MediaError::Invalid(
+                "screen share requires a live call".into(),
             ));
         }
         self.screen_sharing = !self.screen_sharing;

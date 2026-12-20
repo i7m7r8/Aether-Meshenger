@@ -84,6 +84,14 @@
 //!   sees only ciphertext.
 //! - Packet sizes and timing stay visible to relays, as in
 //!   `SFrame`. Padding is the cover-traffic layer's job.
+//! - Counter uniqueness is per context: recreating a
+//!   context for the same `(call, epoch, secret, sender)`
+//!   restarts the counter and would reuse `(key, nonce)`
+//!   pairs. The pipeline guards re-arming (same key is a
+//!   no-op, never a reset); a sender that rejoins must do
+//!   so under a rotated epoch, which the host distributes
+//!   on join, and only one device per identity may seal
+//!   under one source id at a time.
 
 use std::collections::BTreeMap;
 
@@ -120,6 +128,29 @@ pub const MAX_FRAMES_PER_EPOCH: u64 = 1 << 32;
 /// out of order (tree hops reorder); older or repeated
 /// counters are rejected.
 pub const SFRAME_REPLAY_WINDOW: u64 = 128;
+/// Largest codec payload one sealed packet may carry.
+/// Local payloads are one Opus frame or one MTU-sized VP8
+/// fragment (~1.2 KiB) and the transport drops RTP payloads
+/// over 16 KiB, so this bounds every allocation `seal` /
+/// `open` makes from caller or network input without
+/// refusing a frame the pipeline can actually produce.
+pub const MAX_SFRAME_PLAINTEXT_BYTES: usize = 16 * 1024;
+/// Largest sealed payload `open` will process (plaintext
+/// bound plus header, tag and authorship signature).
+pub const MAX_SFRAME_SEALED_BYTES: usize = MAX_SFRAME_PLAINTEXT_BYTES + SFRAME_SIGNED_OVERHEAD;
+/// Longest source id bound into keys/AAD/signatures: the
+/// relay source tag carries at most 255 bytes, so a longer
+/// id can never be attributed on the wire anyway.
+pub const MAX_SFRAME_SOURCE_ID_BYTES: usize = 255;
+/// Previous-epoch packets accepted per sender after a
+/// rotation, for media still crossing the tree. Bounded so
+/// a member removed at rotation cannot keep injecting
+/// old-epoch media indefinitely: at a combined ~350
+/// packets/s this is still ~12 s of in-flight grace, and a
+/// sender whose rotation frame is delayed longer than
+/// that fails closed until it rotates instead of sealing
+/// under a secret a removed member may hold forever.
+pub const MAX_PREVIOUS_EPOCH_PACKETS: u64 = 4096;
 
 const AUTHORSHIP_CONTEXT: &[u8] = b"aether sframe authorship v1";
 const KEY_CONTEXT: &str = "aether sframe sender key v1";
@@ -151,6 +182,12 @@ pub enum SframeError {
     /// be established at all. Refused, never downgraded to
     /// membership-only authentication.
     UnknownAuthor,
+    /// Local input that must never seal/open: empty or
+    /// oversized payload, empty/oversized/NUL-bearing
+    /// source id, epoch 0, nil call id, or an all-zero
+    /// secret/signer seed (an uninitialised buffer, whose
+    /// derived keys anyone could compute).
+    InvalidInput,
 }
 
 impl std::fmt::Display for SframeError {
@@ -163,6 +200,7 @@ impl std::fmt::Display for SframeError {
             Self::RekeyRequired => "SFrame epoch exhausted; rotate the call secret",
             Self::AuthorshipFailed => "SFrame authorship signature failed",
             Self::UnknownAuthor => "SFrame author key not pinned",
+            Self::InvalidInput => "invalid SFrame input",
         };
         f.write_str(text)
     }
@@ -182,11 +220,17 @@ impl Drop for EpochSecret {
     }
 }
 
-/// Per-(sender, epoch) receive replay state.
+/// Per-(sender, epoch) receive replay state: a fixed
+/// 128-bit window bitmap, so per-source state is constant
+/// size and marking is O(1) however the counters jump.
 #[derive(Default)]
 struct ReplayState {
     highest: Option<u64>,
-    seen: std::collections::HashSet<u64>,
+    /// Bit `d` set = counter `highest - d` already accepted.
+    seen: u128,
+    /// Packets accepted under this state since its epoch
+    /// became the retained previous epoch (grace budget).
+    previous_accepted: u64,
 }
 
 impl ReplayState {
@@ -194,25 +238,58 @@ impl ReplayState {
     /// when the caller confirms authentication succeeded
     /// (a tampered copy must not burn the genuine counter).
     fn check(&self, counter: u64) -> Result<(), SframeError> {
-        if counter == 0 {
+        if counter == 0 || counter > MAX_FRAMES_PER_EPOCH {
             return Err(SframeError::Malformed);
         }
         if let Some(highest) = self.highest
-            && (counter <= highest.saturating_sub(SFRAME_REPLAY_WINDOW)
-                || self.seen.contains(&counter))
+            && counter <= highest
         {
-            return Err(SframeError::Replay);
+            let behind = highest - counter;
+            if behind >= SFRAME_REPLAY_WINDOW || (self.seen >> behind) & 1 == 1 {
+                return Err(SframeError::Replay);
+            }
         }
         Ok(())
     }
 
     fn mark(&mut self, counter: u64) {
-        let highest = self.highest.map_or(counter, |h| h.max(counter));
-        self.highest = Some(highest);
-        self.seen.insert(counter);
-        let floor = highest.saturating_sub(SFRAME_REPLAY_WINDOW);
-        self.seen.retain(|seen| *seen > floor);
+        match self.highest {
+            None => {
+                self.highest = Some(counter);
+                self.seen = 1;
+            }
+            Some(highest) if counter > highest => {
+                let shift = counter - highest;
+                self.seen = if shift >= SFRAME_REPLAY_WINDOW {
+                    1
+                } else {
+                    // shift < 128 here, so the cast cannot wrap.
+                    #[expect(clippy::cast_possible_truncation)]
+                    let shifted = self.seen << (shift as u32);
+                    shifted | 1
+                };
+                self.highest = Some(counter);
+            }
+            Some(highest) => {
+                // `check` already refused counters at or
+                // beyond the window edge.
+                #[expect(clippy::cast_possible_truncation)]
+                let behind = (highest - counter) as u32;
+                self.seen |= 1_u128 << behind;
+            }
+        }
     }
+}
+
+/// A source id that can be bound into keys, AAD and
+/// authorship signatures unambiguously: non-empty, within
+/// the relay tag's length, and NUL-free (the authorship
+/// encoding is NUL-delimited, so a NUL-bearing id could
+/// alias another `(source, kind, sealed)` split).
+fn valid_source_id(source_id: &str) -> bool {
+    !source_id.is_empty()
+        && source_id.len() <= MAX_SFRAME_SOURCE_ID_BYTES
+        && !source_id.as_bytes().contains(&0)
 }
 
 /// Authorship configuration the app hands the pipeline:
@@ -250,8 +327,22 @@ impl SframeAuthorshipConfig {
     /// installed in that case (validate-then-apply, so a
     /// bad roster key cannot half-arm authorship).
     pub fn apply(&self, context: &mut SframeContext) -> Result<(), SframeError> {
+        if self
+            .signer_secret
+            .as_ref()
+            .is_some_and(|secret| **secret == [0_u8; 32])
+        {
+            return Err(SframeError::InvalidInput);
+        }
         let mut parsed = Vec::with_capacity(self.verifiers.len());
         for (source_id, key) in &self.verifiers {
+            if !valid_source_id(source_id) || parsed.iter().any(|(seen, _)| seen == source_id) {
+                // A duplicate pin must not silently win over
+                // the first: which key authorship checks
+                // against is a roster decision, not a
+                // last-write accident.
+                return Err(SframeError::InvalidInput);
+            }
             let verifying =
                 VerifyingKey::from_bytes(key).map_err(|_| SframeError::AuthorshipFailed)?;
             if verifying.is_weak() {
@@ -330,9 +421,22 @@ impl SframeContext {
     /// bound to this call, the claimed source and the media
     /// kind. Only enable once receivers have pinned the
     /// matching public key (see module docs).
+    ///
+    /// # Errors
+    ///
+    /// [`SframeError::InvalidInput`] for an all-zero seed
+    /// (a known keypair anyone could sign with); the
+    /// previous signer, if any, stays armed.
     #[expect(clippy::needless_pass_by_value)]
-    pub fn set_authorship_signer(&mut self, secret: Zeroizing<[u8; 32]>) {
+    pub fn set_authorship_signer(
+        &mut self,
+        secret: Zeroizing<[u8; 32]>,
+    ) -> Result<(), SframeError> {
+        if *secret == [0_u8; 32] {
+            return Err(SframeError::InvalidInput);
+        }
         self.authorship_signer = Some(SigningKey::from_bytes(&secret));
+        Ok(())
     }
 
     /// Whether local authorship signing is armed.
@@ -350,16 +454,33 @@ impl SframeContext {
     /// # Errors
     ///
     /// [`SframeError::AuthorshipFailed`] when `key` is not
-    /// a valid Ed25519 verifying key.
+    /// a valid Ed25519 verifying key or conflicts with the
+    /// key already pinned for `source_id`;
+    /// [`SframeError::InvalidInput`] for an unusable
+    /// `source_id`.
     pub fn pin_authorship_key(
         &mut self,
         source_id: &str,
         key: [u8; 32],
     ) -> Result<(), SframeError> {
+        if !valid_source_id(source_id) {
+            return Err(SframeError::InvalidInput);
+        }
         let verifying =
             VerifyingKey::from_bytes(&key).map_err(|_| SframeError::AuthorshipFailed)?;
         if verifying.is_weak() {
             return Err(SframeError::AuthorshipFailed);
+        }
+        if let Some(existing) = self.authorship_verifiers.get(source_id) {
+            // First pin wins: a conflicting re-pin is how a
+            // member would substitute their key for the real
+            // author's. The same key again is a harmless
+            // re-announcement.
+            return if existing.to_bytes() == key {
+                Ok(())
+            } else {
+                Err(SframeError::AuthorshipFailed)
+            };
         }
         self.authorship_verifiers
             .insert(source_id.to_string(), verifying);
@@ -410,6 +531,31 @@ impl SframeContext {
         self.current.epoch
     }
 
+    /// Call this context is armed for.
+    #[must_use]
+    pub fn call_id(&self) -> [u8; 16] {
+        self.call_id
+    }
+
+    /// Whether this context is already armed for exactly
+    /// `(call_id, epoch, secret)`: re-arming with the same
+    /// key must be a no-op (a reset would reuse counters
+    /// under the same sender key), while the same epoch
+    /// under a different call or secret is a different
+    /// context entirely and must never silently keep
+    /// sealing under the old one.
+    #[must_use]
+    pub fn is_current(&self, call_id: [u8; 16], epoch: u32, secret: &[u8; 32]) -> bool {
+        // Constant-time secret compare: the caller is local
+        // and trusted, but there is no reason to leak match
+        // length through timing either.
+        let mut diff = 0_u8;
+        for (held, offered) in self.current.secret.iter().zip(secret.iter()) {
+            diff |= held ^ offered;
+        }
+        self.call_id == call_id && self.current.epoch == epoch && diff == 0
+    }
+
     /// Rotate to a fresh secret at `epoch` (must be newer
     /// than the current epoch; older/equal is refused so a
     /// replayed key-distribution frame cannot roll the call
@@ -420,10 +566,14 @@ impl SframeContext {
     /// # Errors
     ///
     /// [`SframeError::UnknownEpoch`] when `epoch` does not
-    /// advance.
+    /// advance; [`SframeError::InvalidInput`] for an
+    /// all-zero secret.
     pub fn rotate(&mut self, epoch: u32, secret: Zeroizing<[u8; 32]>) -> Result<(), SframeError> {
         if epoch <= self.current.epoch {
             return Err(SframeError::UnknownEpoch);
+        }
+        if *secret == [0_u8; 32] {
+            return Err(SframeError::InvalidInput);
         }
         let old = std::mem::replace(&mut self.current, EpochSecret { epoch, secret });
         // Dropping the replaced previous zeroizes it: media
@@ -441,6 +591,14 @@ impl SframeContext {
         let previous = self.previous.as_ref().map(|previous| previous.epoch);
         self.replay
             .retain(|(_, seen_epoch), _| *seen_epoch == current || Some(*seen_epoch) == previous);
+        // The retained epoch's grace budget starts now:
+        // packets accepted while it was current were not
+        // in-flight stragglers.
+        for ((_, seen_epoch), state) in &mut self.replay {
+            if Some(*seen_epoch) == previous {
+                state.previous_accepted = 0;
+            }
+        }
         Ok(())
     }
 
@@ -457,7 +615,15 @@ impl SframeContext {
             hasher.update(&self.call_id);
             hasher.update(&epoch_secret.epoch.to_be_bytes());
             hasher.update(sender_id.as_bytes());
-            Zeroizing::new(*hasher.finalize().as_bytes())
+            let mut hash = hasher.finalize();
+            let derived = Zeroizing::new(*hash.as_bytes());
+            // The hasher state absorbed the call secret and
+            // the hash is the derived key: wipe both stack
+            // copies instead of leaving them for the next
+            // frame (or a memory disclosure) to find.
+            hasher.zeroize();
+            hash.zeroize();
+            derived
         };
         let key = derive(KEY_CONTEXT);
         let salt_full = derive(SALT_CONTEXT);
@@ -482,14 +648,27 @@ impl SframeContext {
     /// # Errors
     ///
     /// [`SframeError::RekeyRequired`] past
-    /// [`MAX_FRAMES_PER_EPOCH`]; the caller must drop the
-    /// packet rather than send it plaintext.
+    /// [`MAX_FRAMES_PER_EPOCH`]; [`SframeError::InvalidInput`]
+    /// for an empty/oversized payload, an unusable
+    /// `source_id`, or a context armed with epoch 0, a nil
+    /// call id or an all-zero secret. The caller must drop
+    /// the packet rather than send it plaintext. Refusals
+    /// never burn a counter.
     pub fn seal(
         &mut self,
         source_id: &str,
         kind: u8,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, SframeError> {
+        if !valid_source_id(source_id)
+            || plaintext.is_empty()
+            || plaintext.len() > MAX_SFRAME_PLAINTEXT_BYTES
+            || self.current.epoch == 0
+            || self.call_id == [0_u8; 16]
+            || *self.current.secret == [0_u8; 32]
+        {
+            return Err(SframeError::InvalidInput);
+        }
         if self.send_counter >= MAX_FRAMES_PER_EPOCH {
             return Err(SframeError::RekeyRequired);
         }
@@ -501,8 +680,7 @@ impl SframeContext {
         header.extend_from_slice(&counter.to_be_bytes());
         let (key, salt) = self.sender_key_salt(&self.current, source_id);
         let nonce = nonce_for(&salt, counter);
-        let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-        let ciphertext = cipher
+        let ciphertext = cipher_for(&key)
             .encrypt(
                 &Nonce::from(nonce),
                 Payload {
@@ -523,24 +701,23 @@ impl SframeContext {
     /// Open one sealed payload claimed to be from
     /// `source_id`. Plaintext (legacy) payloads, unknown
     /// epochs, tampering, re-attribution and replays are
-    /// all refused; nothing is marked seen until AEAD
-    /// verification passes.
+    /// all refused; nothing is marked seen until AEAD and
+    /// authorship verification both pass.
     ///
     /// # Errors
     ///
     /// The [`SframeError`] naming the refusal.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if an internal epoch invariant is
-    /// broken (a checked previous epoch disappears).
     pub fn open(
         &mut self,
         source_id: &str,
         kind: u8,
         sealed: &[u8],
     ) -> Result<Vec<u8>, SframeError> {
-        if sealed.len() < SFRAME_HEADER_LEN + SFRAME_TAG_LEN || sealed[..2] != SFRAME_MAGIC {
+        if !valid_source_id(source_id)
+            || sealed.len() <= SFRAME_HEADER_LEN + SFRAME_TAG_LEN
+            || sealed.len() > MAX_SFRAME_SEALED_BYTES
+            || sealed[..2] != SFRAME_MAGIC
+        {
             return Err(SframeError::Malformed);
         }
         let epoch = u32::from_be_bytes(
@@ -553,57 +730,65 @@ impl SframeContext {
                 .try_into()
                 .map_err(|_| SframeError::Malformed)?,
         );
-        let epoch_secret = if epoch == self.current.epoch {
-            &self.current
-        } else if self
+        if counter == 0 || counter > MAX_FRAMES_PER_EPOCH {
+            // `seal` never emits these; a counter past the
+            // epoch bound is a forgery or a window-poisoning
+            // attempt, not a frame to authenticate.
+            return Err(SframeError::Malformed);
+        }
+        let (epoch_secret, is_previous) = if epoch == self.current.epoch {
+            (&self.current, false)
+        } else if let Some(previous) = self
             .previous
             .as_ref()
-            .is_some_and(|previous| previous.epoch == epoch)
+            .filter(|previous| previous.epoch == epoch)
         {
-            self.previous.as_ref().expect("checked above")
+            (previous, true)
         } else {
             return Err(SframeError::UnknownEpoch);
         };
-        // Replay check (read-only) before any expensive
-        // verification: a relay flooding duplicates of a
-        // genuine signed packet must not force an Ed25519
-        // verify per copy. Nothing is marked here, so a
+        if epoch == 0 || self.call_id == [0_u8; 16] || *epoch_secret.secret == [0_u8; 32] {
+            return Err(SframeError::InvalidInput);
+        }
+        // Replay and grace checks (read-only) before any
+        // expensive verification: a relay flooding
+        // duplicates of a genuine signed packet must not
+        // force an Ed25519 verify per copy, and a removed
+        // member's old-epoch stream stops once its grace
+        // budget is spent. Nothing is marked here, so a
         // forged copy still cannot burn the genuine counter.
         let replay_key = (source_id.to_string(), epoch);
         if let Some(state) = self.replay.get(&replay_key) {
             state.check(counter)?;
-        } else if counter == 0 {
-            return Err(SframeError::Malformed);
+            if is_previous && state.previous_accepted >= MAX_PREVIOUS_EPOCH_PACKETS {
+                return Err(SframeError::UnknownEpoch);
+            }
         }
         // Authorship: a pinned author must sign; an unpinned
         // author is refused when authorship is required and
-        // membership-only otherwise. The signature is
-        // verified before AEAD and before the counter is
-        // marked, so a forged copy cannot burn the genuine
-        // counter.
-        let sealed_body = match self.authorship_verifiers.get(source_id) {
+        // membership-only otherwise. AEAD runs before the
+        // Ed25519 verify so garbage from a non-member (who
+        // cannot pass AEAD) never forces the expensive
+        // signature check; the plaintext is still withheld
+        // and the counter unmarked until the signature
+        // passes, so a member's forgery gains nothing.
+        let (sealed_body, signature) = match self.authorship_verifiers.get(source_id) {
             Some(verifying) => {
-                if sealed.len() < SFRAME_OVERHEAD + SFRAME_AUTHORSHIP_SIG_LEN {
+                if sealed.len() <= SFRAME_SIGNED_OVERHEAD {
                     return Err(SframeError::AuthorshipFailed);
                 }
                 let (body, signature) = sealed.split_at(sealed.len() - SFRAME_AUTHORSHIP_SIG_LEN);
-                let signature: [u8; SFRAME_AUTHORSHIP_SIG_LEN] =
-                    signature.try_into().expect("split at signature length");
-                verifying
-                    .verify_strict(
-                        &self.authorship_bytes(source_id, kind, body),
-                        &Signature::from_bytes(&signature),
-                    )
+                let signature: [u8; SFRAME_AUTHORSHIP_SIG_LEN] = signature
+                    .try_into()
                     .map_err(|_| SframeError::AuthorshipFailed)?;
-                body
+                (body, Some((*verifying, signature)))
             }
             None if self.authorship_required => return Err(SframeError::UnknownAuthor),
-            None => sealed,
+            None => (sealed, None),
         };
         let (key, salt) = self.sender_key_salt(epoch_secret, source_id);
         let nonce = nonce_for(&salt, counter);
-        let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-        let plaintext = cipher
+        let mut plaintext = cipher_for(&key)
             .decrypt(
                 &Nonce::from(nonce),
                 Payload {
@@ -612,9 +797,34 @@ impl SframeContext {
                 },
             )
             .map_err(|_| SframeError::AuthenticationFailed)?;
-        self.replay.entry(replay_key).or_default().mark(counter);
+        if let Some((verifying, signature)) = signature
+            && verifying
+                .verify_strict(
+                    &self.authorship_bytes(source_id, kind, sealed_body),
+                    &Signature::from_bytes(&signature),
+                )
+                .is_err()
+        {
+            plaintext.zeroize();
+            return Err(SframeError::AuthorshipFailed);
+        }
+        let state = self.replay.entry(replay_key).or_default();
+        state.mark(counter);
+        if is_previous {
+            state.previous_accepted += 1;
+        }
         Ok(plaintext)
     }
+}
+
+/// Build the AEAD cipher for a derived sender key,
+/// wiping the temporary key copy (the cipher itself is
+/// zeroized on drop via the crate's `zeroize` feature).
+fn cipher_for(key: &[u8; 32]) -> ChaCha20Poly1305 {
+    let mut cipher_key = Key::from(*key);
+    let cipher = ChaCha20Poly1305::new(&cipher_key);
+    cipher_key.as_mut_slice().zeroize();
+    cipher
 }
 
 /// RFC 9605-style nonce: per-sender salt XOR the counter in
@@ -633,7 +843,9 @@ fn nonce_for(salt: &[u8; 12], counter: u64) -> [u8; 12] {
 /// authoritative check is [`SframeContext::open`].
 #[must_use]
 pub fn is_sealed(payload: &[u8]) -> bool {
-    payload.len() >= SFRAME_HEADER_LEN + SFRAME_TAG_LEN && payload[..2] == SFRAME_MAGIC
+    payload.len() > SFRAME_HEADER_LEN + SFRAME_TAG_LEN
+        && payload.len() <= MAX_SFRAME_SEALED_BYTES
+        && payload[..2] == SFRAME_MAGIC
 }
 
 #[cfg(test)]
@@ -792,7 +1004,9 @@ mod tests {
     fn signed_authorship_round_trip_and_member_forgery_rejected() {
         let (alice_secret, alice_public) = author_key(1);
         let mut alice = context(1, 9);
-        alice.set_authorship_signer(Zeroizing::new(alice_secret));
+        alice
+            .set_authorship_signer(Zeroizing::new(alice_secret))
+            .unwrap();
         let mut bob = context(1, 9);
         bob.pin_authorship_key("alice", alice_public).unwrap();
         bob.set_authorship_required(true);
@@ -814,7 +1028,9 @@ mod tests {
         );
         // Forgery signed with mallory's own key:
         let (mallory_secret, _) = author_key(2);
-        mallory.set_authorship_signer(Zeroizing::new(mallory_secret));
+        mallory
+            .set_authorship_signer(Zeroizing::new(mallory_secret))
+            .unwrap();
         let forged_signed = mallory.seal("alice", AUDIO, b"forged").unwrap();
         assert_eq!(
             bob.open("alice", AUDIO, &forged_signed),
@@ -856,7 +1072,9 @@ mod tests {
         // silently downgrade either: the trailing signature
         // is not valid ciphertext.
         let (carol_secret, _) = author_key(3);
-        carol.set_authorship_signer(Zeroizing::new(carol_secret));
+        carol
+            .set_authorship_signer(Zeroizing::new(carol_secret))
+            .unwrap();
         let signed = carol.seal("carol", AUDIO, b"hi").unwrap();
         let mut unpinned = context(1, 9);
         assert_eq!(
@@ -888,5 +1106,149 @@ mod tests {
         assert_eq!(bad.apply(&mut fresh), Err(SframeError::AuthorshipFailed));
         assert!(!fresh.authorship_signing());
         assert!(!fresh.authorship_required());
+    }
+
+    #[test]
+    fn invalid_inputs_refused_without_burning_counter() {
+        let mut alice = context(1, 9);
+        assert_eq!(alice.seal("", AUDIO, b"x"), Err(SframeError::InvalidInput));
+        assert_eq!(
+            alice.seal("al\0ice", AUDIO, b"x"),
+            Err(SframeError::InvalidInput)
+        );
+        assert_eq!(
+            alice.seal(&"a".repeat(MAX_SFRAME_SOURCE_ID_BYTES + 1), AUDIO, b"x"),
+            Err(SframeError::InvalidInput)
+        );
+        assert_eq!(
+            alice.seal("alice", AUDIO, b""),
+            Err(SframeError::InvalidInput)
+        );
+        assert_eq!(
+            alice.seal("alice", AUDIO, &vec![0_u8; MAX_SFRAME_PLAINTEXT_BYTES + 1]),
+            Err(SframeError::InvalidInput)
+        );
+        // None of the refusals consumed a counter.
+        let sealed = alice.seal("alice", AUDIO, b"first").unwrap();
+        assert_eq!(&sealed[6..14], &1_u64.to_be_bytes());
+        // Oversized / empty-plaintext / out-of-range-counter
+        // payloads are refused before any verification work.
+        let mut bob = context(1, 9);
+        assert_eq!(
+            bob.open("alice", AUDIO, &vec![0xA5; MAX_SFRAME_SEALED_BYTES + 1]),
+            Err(SframeError::Malformed)
+        );
+        let mut forged_counter = sealed.clone();
+        forged_counter[6..14].copy_from_slice(&(MAX_FRAMES_PER_EPOCH + 1).to_be_bytes());
+        assert_eq!(
+            bob.open("alice", AUDIO, &forged_counter),
+            Err(SframeError::Malformed)
+        );
+        assert_eq!(bob.open("alice", AUDIO, &sealed).unwrap(), b"first");
+        // All-zero secret / epoch 0 / nil call never seal.
+        let mut zero = SframeContext::new(CALL, 1, Zeroizing::new([0; 32]));
+        assert_eq!(
+            zero.seal("alice", AUDIO, b"x"),
+            Err(SframeError::InvalidInput)
+        );
+        let mut epoch0 = context(0, 9);
+        assert_eq!(
+            epoch0.seal("alice", AUDIO, b"x"),
+            Err(SframeError::InvalidInput)
+        );
+        let mut nil_call = SframeContext::new([0; 16], 1, Zeroizing::new([9; 32]));
+        assert_eq!(
+            nil_call.seal("alice", AUDIO, b"x"),
+            Err(SframeError::InvalidInput)
+        );
+        assert_eq!(
+            alice.rotate(2, Zeroizing::new([0; 32])),
+            Err(SframeError::InvalidInput)
+        );
+        assert_eq!(
+            alice.set_authorship_signer(Zeroizing::new([0; 32])),
+            Err(SframeError::InvalidInput)
+        );
+        assert!(!alice.authorship_signing());
+    }
+
+    #[test]
+    fn replay_window_edges() {
+        let mut alice = context(1, 9);
+        let mut bob = context(1, 9);
+        let packets: Vec<Vec<u8>> = (0..130)
+            .map(|_| alice.seal("alice", AUDIO, b"f").unwrap())
+            .collect();
+        // Jump to counter 130, then the oldest in-window
+        // counter (130 - 127 = 3) still opens, counter 2 is
+        // beyond the window, and repeats are replays.
+        assert!(bob.open("alice", AUDIO, &packets[129]).is_ok());
+        assert!(bob.open("alice", AUDIO, &packets[2]).is_ok());
+        assert_eq!(
+            bob.open("alice", AUDIO, &packets[1]),
+            Err(SframeError::Replay)
+        );
+        assert_eq!(
+            bob.open("alice", AUDIO, &packets[2]),
+            Err(SframeError::Replay)
+        );
+        assert_eq!(
+            bob.open("alice", AUDIO, &packets[129]),
+            Err(SframeError::Replay)
+        );
+    }
+
+    #[test]
+    fn previous_epoch_grace_is_bounded() {
+        let mut alice = context(1, 9);
+        let mut bob = context(1, 9);
+        #[expect(clippy::cast_possible_truncation)]
+        let packets: Vec<Vec<u8>> = (0..=MAX_PREVIOUS_EPOCH_PACKETS)
+            .map(|_| alice.seal("alice", AUDIO, b"old").unwrap())
+            .collect();
+        bob.rotate(2, Zeroizing::new([10; 32])).unwrap();
+        for packet in &packets[..packets.len() - 1] {
+            assert!(bob.open("alice", AUDIO, packet).is_ok());
+        }
+        // Grace spent: a removed member cannot inject
+        // old-epoch media forever.
+        assert_eq!(
+            bob.open("alice", AUDIO, packets.last().unwrap()),
+            Err(SframeError::UnknownEpoch)
+        );
+    }
+
+    #[test]
+    fn conflicting_pin_and_duplicate_config_refused() {
+        let (_, alice_public) = author_key(1);
+        let (_, mallory_public) = author_key(2);
+        let mut bob = context(1, 9);
+        bob.pin_authorship_key("alice", alice_public).unwrap();
+        bob.pin_authorship_key("alice", alice_public).unwrap();
+        assert_eq!(
+            bob.pin_authorship_key("alice", mallory_public),
+            Err(SframeError::AuthorshipFailed)
+        );
+        let duplicate = SframeAuthorshipConfig {
+            signer_secret: None,
+            verifiers: vec![
+                ("alice".to_string(), alice_public),
+                ("alice".to_string(), mallory_public),
+            ],
+            require: true,
+        };
+        let mut fresh = context(1, 9);
+        assert_eq!(duplicate.apply(&mut fresh), Err(SframeError::InvalidInput));
+        assert!(!fresh.authorship_pinned("alice"));
+    }
+
+    #[test]
+    fn is_current_distinguishes_call_epoch_secret() {
+        let alice = context(1, 9);
+        assert!(alice.is_current(CALL, 1, &[9; 32]));
+        assert!(!alice.is_current([8; 16], 1, &[9; 32]));
+        assert!(!alice.is_current(CALL, 2, &[9; 32]));
+        assert!(!alice.is_current(CALL, 1, &[10; 32]));
+        assert_eq!(alice.call_id(), CALL);
     }
 }

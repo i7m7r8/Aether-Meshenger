@@ -20,10 +20,20 @@
 //! encapsulation sketch in the parity patch had none):
 //!
 //! - Every datagram is **AEAD-sealed** (XChaCha20-Poly1305)
-//!   under a per-peer, per-direction key derived from the
-//!   established session secret with that peer — the same
-//!   ratchet-bound secret used for call signalling. Header
-//!   (magic, flags, counter, virtual IPs) is AAD.
+//!   under a per-peer, per-direction, **per-epoch** key
+//!   derived from the established session secret with that
+//!   peer — the same ratchet-bound secret used for call
+//!   signalling. Each fresh session (process restart, peer
+//!   removed and re-added) picks a random 128-bit epoch
+//!   carried in the header, so the counter nonce can never
+//!   repeat under one key even when the same long-lived
+//!   session secret is reused across restarts. Header
+//!   (magic, flags, counter, virtual IPs, epoch) is AAD.
+//!   Epoch switches commit only after AEAD opens, and a
+//!   previously-seen epoch is rejected, so captured
+//!   datagrams cannot be replayed across a sender restart
+//!   (a *receiver* restart still loses that memory — see
+//!   limits below).
 //! - **Anti-spoof**: the inner IP source must equal the
 //!   sending peer's assigned virtual IP; the inner destination
 //!   must be us (or, only with explicit per-peer opt-in, an
@@ -39,10 +49,17 @@
 //! Honest limits (UI copy must say these): mesh = reach
 //! *peers* by virtual IP in 100.64.0.0/10, not an internet-exit
 //! VPN. Exit-node forwarding is opt-in per peer, off by
-//! default, and the exit peer sees destination IPs. IPv4 only
-//! in this core; IPv6 packets are dropped, not leaked. Both-
-//! sides-hard-CGNAT still needs a relay path — VPN does not
-//! fix NAT. Throughput is P2P transport throughput.
+//! default, and the exit peer sees destination IPs and can
+//! inject replies with any global source address (that is
+//! the trust an exit node is). IPv4 only in this core; IPv6
+//! packets are dropped, not leaked. IP fragments and IP
+//! options are dropped with no ICMP Packet-Too-Big generated,
+//! so senders must honour the 1280 TUN MTU. Replay state is
+//! in-memory: after a receiver restart a captured datagram
+//! can be replayed once (inner TCP sequence numbers /
+//! application checks still apply). Both-sides-hard-CGNAT
+//! still needs a relay path — VPN does not fix NAT.
+//! Throughput is P2P transport throughput.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -55,13 +72,21 @@ use crate::{MediaError, Result};
 
 /// Datagram magic.
 pub const VPN_MAGIC: [u8; 4] = *b"AVPN";
-/// Datagram version.
-pub const VPN_VERSION: u8 = 1;
+/// Datagram version. v2 added the per-session epoch:
+/// v1 counter nonces repeated under a reused session
+/// secret after a restart, so v1 datagrams are rejected.
+pub const VPN_VERSION: u8 = 2;
 /// TUN MTU: fits QUIC datagrams without fragmentation.
 pub const VPN_MTU: usize = 1280;
 /// Header: magic(4) version(1) flags(1) counter(8)
-/// `src_vip`(4) `dst_vip`(4).
-pub const VPN_HEADER_LEN: usize = 22;
+/// `src_vip`(4) `dst_vip`(4) epoch(16).
+pub const VPN_HEADER_LEN: usize = 38;
+/// Random per-session epoch length (see module docs).
+const EPOCH_LEN: usize = 16;
+/// Previously-seen receive epochs remembered per peer so
+/// captured datagrams cannot be replayed by flipping back
+/// to an old epoch. Bounded: 64 * 16 bytes per peer.
+const MAX_SEEN_EPOCHS: usize = 64;
 /// Poly1305 tag length.
 const TAG_LEN: usize = 16;
 /// Flag: packet is being forwarded to / returned from an
@@ -241,8 +266,24 @@ struct PeerSession {
     peer_id: String,
     vip: Ipv4Addr,
     policy: VpnPeerPolicy,
+    /// Direction base keys derived from the session secret
+    /// alone; kept (zeroized) only to recognise a same-secret
+    /// re-add whose counters/epochs must be preserved.
+    base_send_key: Zeroizing<[u8; 32]>,
+    base_recv_key: Zeroizing<[u8; 32]>,
+    /// Random epoch for our sending direction in this
+    /// session instance; regenerated whenever the session is
+    /// recreated, so `send_key` is never reused with a
+    /// reset counter.
+    send_epoch: [u8; EPOCH_LEN],
     send_key: Zeroizing<[u8; 32]>,
-    recv_key: Zeroizing<[u8; 32]>,
+    /// Peer's current sending epoch and its derived key,
+    /// committed only after a datagram under it opens.
+    recv_epoch: Option<[u8; EPOCH_LEN]>,
+    recv_key: Option<Zeroizing<[u8; 32]>>,
+    /// Epochs already superseded; datagrams naming one are
+    /// replays, however valid their AEAD tag.
+    seen_recv_epochs: std::collections::VecDeque<[u8; EPOCH_LEN]>,
     send_counter: u64,
     highest_recv: u64,
     recv_window: [u64; 4],
@@ -250,8 +291,12 @@ struct PeerSession {
 
 impl Drop for PeerSession {
     fn drop(&mut self) {
+        self.base_send_key.zeroize();
+        self.base_recv_key.zeroize();
         self.send_key.zeroize();
-        self.recv_key.zeroize();
+        if let Some(recv_key) = &mut self.recv_key {
+            recv_key.zeroize();
+        }
     }
 }
 
@@ -270,6 +315,10 @@ pub struct MeshVpn {
     own_id: String,
     own_vip: Ipv4Addr,
     peers_by_vip: BTreeMap<Ipv4Addr, PeerSession>,
+    /// peer_id -> vip index so the per-packet receive path
+    /// is O(log n), not a linear scan with string compares
+    /// over up to `MAX_VPN_PEERS` peers per datagram.
+    vip_by_peer: BTreeMap<String, Ipv4Addr>,
     exit_peer: Option<String>,
     stats: VpnStats,
 }
@@ -291,6 +340,7 @@ impl MeshVpn {
             own_vip: virtual_ip_for_peer(own_id),
             own_id: own_id.to_string(),
             peers_by_vip: BTreeMap::new(),
+            vip_by_peer: BTreeMap::new(),
             exit_peer: None,
             stats: VpnStats::default(),
         })
@@ -350,7 +400,7 @@ impl MeshVpn {
                 "VPN session secret must be 32..=4096 bytes".into(),
             ));
         }
-        let is_existing_peer = self.peers_by_vip.values().any(|p| p.peer_id == peer_id);
+        let is_existing_peer = self.vip_by_peer.contains_key(peer_id);
         if !is_existing_peer && self.peers_by_vip.len() >= MAX_VPN_PEERS {
             return Err(MediaError::Invalid("too many VPN peers".into()));
         }
@@ -366,40 +416,65 @@ impl MeshVpn {
                 "virtual IP {vip} already assigned to another peer; negotiate an override"
             )));
         }
-        let send_key = derive_key(session_secret, &self.own_id, peer_id);
-        let recv_key = derive_key(session_secret, peer_id, &self.own_id);
+        let base_send_key = derive_key(session_secret, &self.own_id, peer_id);
+        let base_recv_key = derive_key(session_secret, peer_id, &self.own_id);
         // Re-adding a peer with the SAME secret (reconnect,
-        // policy change, vip move) must preserve the counters:
-        // resetting them under unchanged keys would reuse
-        // XChaCha20-Poly1305 counter nonces for new plaintext
-        // and reopen the replay window. Only a genuinely new
-        // secret (a rekey) may reset them.
-        let preserved = self
-            .peers_by_vip
-            .values()
-            .find(|p| p.peer_id == peer_id && *p.send_key == *send_key && *p.recv_key == *recv_key)
-            .map(|p| (p.send_counter, p.highest_recv, p.recv_window));
+        // policy change, vip move) must preserve the whole
+        // session — epochs, counters and replay state:
+        // resetting counters under an unchanged epoch key
+        // would reuse XChaCha20-Poly1305 counter nonces for
+        // new plaintext and reopen the replay window. A
+        // session recreated any other way (new secret, peer
+        // removed and re-added, process restart) instead gets
+        // a fresh random send epoch, so its reset counter
+        // runs under a key that has never sealed before even
+        // when the long-lived session secret is unchanged.
+        if let Some(old_vip) = self.vip_by_peer.get(peer_id).copied()
+            && let Some(existing) = self.peers_by_vip.get(&old_vip)
+            && *existing.base_send_key == *base_send_key
+            && *existing.base_recv_key == *base_recv_key
+        {
+            // Same session: move/update in place, keep state.
+            if let Some(mut session) = self.peers_by_vip.remove(&old_vip) {
+                session.vip = vip;
+                session.policy = policy;
+                self.peers_by_vip.insert(vip, session);
+                self.vip_by_peer.insert(peer_id.to_string(), vip);
+                return Ok(vip);
+            }
+        }
         // A peer moving to a new vip leaves no stale route.
-        self.peers_by_vip.retain(|_, p| p.peer_id != peer_id);
-        let (send_counter, highest_recv, recv_window) = preserved.unwrap_or((0, 0, [0; 4]));
+        if let Some(old_vip) = self.vip_by_peer.remove(peer_id) {
+            self.peers_by_vip.remove(&old_vip);
+        }
+        let send_epoch = random_epoch();
+        let send_key = derive_epoch_key(&base_send_key, &send_epoch);
         let session = PeerSession {
             peer_id: peer_id.to_string(),
             vip,
             policy,
+            base_send_key,
+            base_recv_key,
+            send_epoch,
             send_key,
-            recv_key,
-            send_counter,
-            highest_recv,
-            recv_window,
+            recv_epoch: None,
+            recv_key: None,
+            seen_recv_epochs: std::collections::VecDeque::new(),
+            send_counter: 0,
+            highest_recv: 0,
+            recv_window: [0; 4],
         };
         self.peers_by_vip.insert(vip, session);
+        self.vip_by_peer.insert(peer_id.to_string(), vip);
         Ok(vip)
     }
 
     /// Remove a peer (keys zeroized). Clears the exit
     /// selection if it pointed at this peer.
     pub fn remove_peer(&mut self, peer_id: &str) {
-        self.peers_by_vip.retain(|_, p| p.peer_id != peer_id);
+        if let Some(vip) = self.vip_by_peer.remove(peer_id) {
+            self.peers_by_vip.remove(&vip);
+        }
         if self.exit_peer.as_deref() == Some(peer_id) {
             self.exit_peer = None;
         }
@@ -408,10 +483,7 @@ impl MeshVpn {
     /// Virtual IP assigned to a peer, if present.
     #[must_use]
     pub fn peer_vip(&self, peer_id: &str) -> Option<Ipv4Addr> {
-        self.peers_by_vip
-            .values()
-            .find(|p| p.peer_id == peer_id)
-            .map(|p| p.vip)
+        self.vip_by_peer.get(peer_id).copied()
     }
 
     /// Select (or clear) the exit peer for non-mesh traffic.
@@ -430,9 +502,9 @@ impl MeshVpn {
             }
             Some(peer_id) => {
                 let authorised = self
-                    .peers_by_vip
-                    .values()
-                    .any(|p| p.peer_id == peer_id && p.policy.may_be_our_exit);
+                    .peer_vip(peer_id)
+                    .and_then(|vip| self.peers_by_vip.get(&vip))
+                    .is_some_and(|p| p.policy.may_be_our_exit);
                 if !authorised {
                     return Err(MediaError::Invalid(
                         "exit peer unknown or not authorised as exit".into(),
@@ -517,7 +589,9 @@ impl MeshVpn {
             Err(drop) => return Err(self.count_drop(drop)),
         };
         let flags = datagram[5];
-        let policy = self.peers_by_vip[&peer_vip].policy;
+        let Some(policy) = self.peers_by_vip.get(&peer_vip).map(|p| p.policy) else {
+            return Err(self.count_drop(VpnDrop::MalformedDatagram));
+        };
         if flags & FLAG_EXIT != 0 {
             if info.src == peer_vip && is_global_ipv4(info.dst) {
                 // Peer -> internet via us. Global destinations
@@ -566,7 +640,11 @@ impl MeshVpn {
         let Some(peer_vip) = self.peer_vip(peer_id) else {
             return Err(self.count_drop(VpnDrop::MalformedDatagram));
         };
-        if !self.peers_by_vip[&peer_vip].policy.may_use_our_exit {
+        let authorised = self
+            .peers_by_vip
+            .get(&peer_vip)
+            .is_some_and(|p| p.policy.may_use_our_exit);
+        if !authorised {
             return Err(self.count_drop(VpnDrop::ExitNotAuthorised));
         }
         let info = match parse_ipv4(packet) {
@@ -596,6 +674,9 @@ impl MeshVpn {
         flags: u8,
         packet: &[u8],
     ) -> std::result::Result<(String, Vec<u8>), VpnDrop> {
+        if packet.len() > VPN_MTU {
+            return Err(VpnDrop::Oversized);
+        }
         let own_vip = self.own_vip;
         let session = self
             .peers_by_vip
@@ -613,6 +694,7 @@ impl MeshVpn {
         header.extend_from_slice(&counter.to_be_bytes());
         header.extend_from_slice(&own_vip.octets());
         header.extend_from_slice(&peer_vip.octets());
+        header.extend_from_slice(&session.send_epoch);
         let cipher = XChaCha20Poly1305::new(&Key::from(*session.send_key));
         let nonce = nonce_for(counter);
         let ciphertext = cipher
@@ -664,11 +746,34 @@ impl MeshVpn {
         if header_src != peer_vip || header_dst != self.own_vip {
             return Err(VpnDrop::SpoofedSource);
         }
+        let epoch: [u8; EPOCH_LEN] = datagram[22..VPN_HEADER_LEN]
+            .try_into()
+            .map_err(|_| VpnDrop::MalformedDatagram)?;
         let session = self
             .peers_by_vip
             .get_mut(&peer_vip)
             .ok_or(VpnDrop::MalformedDatagram)?;
-        let cipher = XChaCha20Poly1305::new(&Key::from(*session.recv_key));
+        // A superseded epoch is a replay even with a valid
+        // tag; rejecting it before AEAD changes no state.
+        if session.seen_recv_epochs.contains(&epoch) {
+            return Err(VpnDrop::Replay);
+        }
+        let is_current_epoch = session.recv_epoch == Some(epoch);
+        // Candidate key for a new epoch is derived but NOT
+        // committed until AEAD opens: otherwise an
+        // unauthenticated sender could flip our epoch state
+        // with garbage and lock out the real peer.
+        let candidate_key;
+        let recv_key: &[u8; 32] = if is_current_epoch {
+            match &session.recv_key {
+                Some(key) => key,
+                None => return Err(VpnDrop::MalformedDatagram),
+            }
+        } else {
+            candidate_key = derive_epoch_key(&session.base_recv_key, &epoch);
+            &candidate_key
+        };
+        let cipher = XChaCha20Poly1305::new(&Key::from(*recv_key));
         let nonce = nonce_for(counter);
         let packet = cipher
             .decrypt(
@@ -679,6 +784,21 @@ impl MeshVpn {
                 },
             )
             .map_err(|_| VpnDrop::AuthenticationFailed)?;
+        if !is_current_epoch {
+            // Authenticated epoch switch (peer restarted /
+            // recreated its session): retire the old epoch so
+            // its captured datagrams can never replay, and
+            // start a fresh replay window under the new key.
+            if let Some(old_epoch) = session.recv_epoch.replace(epoch) {
+                session.seen_recv_epochs.push_back(old_epoch);
+                while session.seen_recv_epochs.len() > MAX_SEEN_EPOCHS {
+                    session.seen_recv_epochs.pop_front();
+                }
+            }
+            session.recv_key = Some(derive_epoch_key(&session.base_recv_key, &epoch));
+            session.highest_recv = 0;
+            session.recv_window = [0; 4];
+        }
         // Replay window marked only after authentication.
         check_and_mark(&mut session.highest_recv, &mut session.recv_window, counter)?;
         Ok(packet)
@@ -712,9 +832,27 @@ fn derive_key(session_secret: &[u8], sender: &str, recipient: &str) -> Zeroizing
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
-/// Counter nonce: unique per (direction key, counter) pair.
-/// Direction keys differ, peer keys differ, counters never
-/// repeat under one key (rekey bound enforced on send).
+/// Per-epoch direction key from the direction base key.
+/// Domain-separated from [`derive_key`] by context string;
+/// a fresh random epoch therefore means a fresh AEAD key,
+/// which is what makes counter-nonce reset safe.
+fn derive_epoch_key(base_key: &[u8; 32], epoch: &[u8; EPOCH_LEN]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_derive_key("aether mesh vpn epoch key v2");
+    hasher.update(base_key);
+    hasher.update(epoch);
+    Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
+/// Random 128-bit session epoch (OS randomness via the
+/// `uuid` v4 generator already in this crate's tree).
+fn random_epoch() -> [u8; EPOCH_LEN] {
+    *uuid::Uuid::new_v4().as_bytes()
+}
+
+/// Counter nonce: unique per (epoch key, counter) pair.
+/// Direction keys differ, peer keys differ, epoch keys
+/// differ per session instance, and counters never repeat
+/// under one epoch key (rekey bound enforced on send).
 fn nonce_for(counter: u64) -> [u8; 24] {
     let mut nonce = [0u8; 24];
     nonce[16..].copy_from_slice(&counter.to_be_bytes());
@@ -791,15 +929,24 @@ pub fn parse_ipv4(packet: &[u8]) -> std::result::Result<Ipv4Info, VpnDrop> {
         return Err(VpnDrop::MalformedPacket);
     }
     let ihl = usize::from(packet[0] & 0x0f) * 4;
-    if ihl < 20 || ihl > packet.len() {
+    if ihl != 20 {
+        // No IP options: source-route / record-route options
+        // have no place in a mesh packet and must never be
+        // handed to the TUN or an exit forwarder to honour.
         return Err(VpnDrop::MalformedPacket);
     }
     let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
     if total_len != packet.len() {
         return Err(VpnDrop::MalformedPacket);
     }
+    if packet[8] == 0 {
+        // TTL 0 is already expired; forwarding/delivering it
+        // only feeds routing loops.
+        return Err(VpnDrop::MalformedPacket);
+    }
     let frag = u16::from_be_bytes([packet[6], packet[7]]);
-    if frag & 0x2000 != 0 || frag & 0x1fff != 0 {
+    if frag & 0xa000 != 0 || frag & 0x1fff != 0 {
+        // MF, fragment offset, or the reserved flag.
         return Err(VpnDrop::Fragment);
     }
     if !header_checksum_valid(&packet[..ihl]) {
@@ -1203,5 +1350,103 @@ mod tests {
         }
         assert!(is_global_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
         assert!(!is_global_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+    }
+
+    #[test]
+    fn restart_with_same_secret_never_reuses_key_or_counter() {
+        let (mut alice, mut bob) = pair();
+        let packet = build_ipv4_packet(alice.own_vip(), bob.own_vip(), 17, b"before restart");
+        let VpnOutbound::Sealed { datagram, .. } = alice.route_outbound(&packet).unwrap() else {
+            panic!("expected sealed");
+        };
+        bob.receive("alice", &datagram).unwrap();
+
+        // Process restart: brand-new core, SAME long-lived
+        // session secret, counter resets to 1. The epoch (and
+        // therefore the AEAD key) must differ, or the counter
+        // nonce repeats for different plaintext.
+        let mut alice2 = MeshVpn::new("alice").unwrap();
+        alice2
+            .add_peer("bob", SECRET, VpnPeerPolicy::default())
+            .unwrap();
+        let packet2 = build_ipv4_packet(alice2.own_vip(), bob.own_vip(), 17, b"after restart!");
+        let VpnOutbound::Sealed {
+            datagram: datagram2,
+            ..
+        } = alice2.route_outbound(&packet2).unwrap()
+        else {
+            panic!("expected sealed");
+        };
+        assert_eq!(datagram[6..14], datagram2[6..14]); // both counter 1
+        assert_ne!(datagram[22..38], datagram2[22..38]); // new epoch
+        assert_eq!(bob.receive("alice", &datagram2).unwrap(), packet2);
+        // Captured pre-restart datagram cannot replay now
+        // that its epoch is retired.
+        assert_eq!(bob.receive("alice", &datagram), Err(VpnDrop::Replay));
+
+        // Remove + re-add with the same secret is likewise a
+        // fresh epoch, not a counter reset under the old key.
+        alice2.remove_peer("bob");
+        alice2
+            .add_peer("bob", SECRET, VpnPeerPolicy::default())
+            .unwrap();
+        let VpnOutbound::Sealed {
+            datagram: datagram3,
+            ..
+        } = alice2.route_outbound(&packet2).unwrap()
+        else {
+            panic!("expected sealed");
+        };
+        assert_ne!(datagram2[22..38], datagram3[22..38]);
+        assert_eq!(bob.receive("alice", &datagram3).unwrap(), packet2);
+        assert_eq!(bob.receive("alice", &datagram2), Err(VpnDrop::Replay));
+    }
+
+    #[test]
+    fn unauthenticated_epoch_flip_cannot_lock_out_peer() {
+        let (mut alice, mut bob) = pair();
+        let packet = build_ipv4_packet(alice.own_vip(), bob.own_vip(), 17, b"one");
+        let VpnOutbound::Sealed { datagram, .. } = alice.route_outbound(&packet).unwrap() else {
+            panic!("expected sealed");
+        };
+        bob.receive("alice", &datagram).unwrap();
+        // Garbage datagram naming a fresh epoch: AEAD fails
+        // and must commit no epoch/replay state.
+        let mut garbage = datagram.clone();
+        garbage[22] ^= 0xff;
+        assert_eq!(
+            bob.receive("alice", &garbage),
+            Err(VpnDrop::AuthenticationFailed)
+        );
+        // The real peer's next datagram still opens.
+        let packet2 = build_ipv4_packet(alice.own_vip(), bob.own_vip(), 17, b"two");
+        let VpnOutbound::Sealed {
+            datagram: datagram2,
+            ..
+        } = alice.route_outbound(&packet2).unwrap()
+        else {
+            panic!("expected sealed");
+        };
+        assert_eq!(bob.receive("alice", &datagram2).unwrap(), packet2);
+    }
+
+    #[test]
+    fn ip_options_ttl_zero_and_reserved_flag_dropped() {
+        let (mut alice, _bob) = pair();
+        let bob_vip = virtual_ip_for_peer("bob");
+        // IHL 6 (options present), otherwise well-formed
+        // length: dropped before checksum/routing.
+        let mut options = build_ipv4_packet(alice.own_vip(), bob_vip, 17, b"1234");
+        options[0] = 0x46;
+        assert_eq!(
+            alice.route_outbound(&options),
+            Err(VpnDrop::MalformedPacket)
+        );
+        let mut ttl0 = build_ipv4_packet(alice.own_vip(), bob_vip, 17, b"x");
+        ttl0[8] = 0;
+        assert_eq!(alice.route_outbound(&ttl0), Err(VpnDrop::MalformedPacket));
+        let mut reserved = build_ipv4_packet(alice.own_vip(), bob_vip, 17, b"x");
+        reserved[6] |= 0x80;
+        assert_eq!(alice.route_outbound(&reserved), Err(VpnDrop::Fragment));
     }
 }

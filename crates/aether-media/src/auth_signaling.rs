@@ -38,9 +38,14 @@
 //!   fingerprint) from another call into this one. Offer/answer
 //!   SDP without a DTLS fingerprint is rejected outright.
 //!
-//! Renegotiation is deliberately not supported on one call id:
-//! a second offer (new sequence or not) is rejected. Start a new
-//! call id instead — that also re-derives the signalling key.
+//! Renegotiation (ICE restart) stays on one call id but is
+//! transcript-chained: every offer after the first carries the
+//! binding hash of the previous offer, so a restart offer can
+//! only splice onto the exact call transcript both sides have
+//! already authenticated — never onto another call, and never
+//! as a fresh unauthenticated ring. Simultaneous restart
+//! offers (glare) chain onto the same previous binding; the
+//! call layer's tie-break decides which one is answered.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -55,11 +60,13 @@ pub const SIGNALING_VERSION: u8 = 2;
 /// Largest SDP we will seal or accept. Anti-DoS memory bound
 /// only: real offers are ~2-5 KiB, and even a many-m-line
 /// group/relay-tree offer with every codec and candidate
-/// inline stays far below 1 MiB.
-pub const MAX_SDP_BYTES: usize = 1024 * 1024;
+/// inline stays far below this. Matches the WebRTC layer's
+/// remote-SDP cap, so a verified offer is never then refused
+/// by the stack for size.
+pub const MAX_SDP_BYTES: usize = 256 * 1024;
 /// Largest ICE candidate JSON we will seal or accept
 /// (anti-DoS bound; real candidates are well under 1 KiB).
-pub const MAX_ICE_BYTES: usize = 64 * 1024;
+pub const MAX_ICE_BYTES: usize = 8 * 1024;
 /// Largest peer id (fingerprint hex is 64 chars; anti-DoS
 /// bound only).
 pub const MAX_PEER_ID_BYTES: usize = 1024;
@@ -197,6 +204,7 @@ pub struct AuthenticatedSignaling {
 pub struct VerifiedSignaling {
     payload: CallSignaling,
     seq: u64,
+    call_id: Uuid,
     sender: String,
     offer_binding: Option<[u8; 32]>,
 }
@@ -218,6 +226,12 @@ impl VerifiedSignaling {
     #[must_use]
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// Verified call id.
+    #[must_use]
+    pub fn call_id(&self) -> Uuid {
+        self.call_id
     }
 
     /// Verified sender peer id.
@@ -243,7 +257,6 @@ pub struct SignalingSender {
     recipient: String,
     next_seq: u64,
     offer_binding: Option<[u8; 32]>,
-    sent_offer: bool,
     terminated: bool,
 }
 
@@ -268,7 +281,6 @@ impl SignalingSender {
             recipient: recipient.to_string(),
             next_seq: 1,
             offer_binding: None,
-            sent_offer: false,
             terminated: false,
         })
     }
@@ -288,25 +300,23 @@ impl SignalingSender {
                 "note_remote_offer requires a verified offer".into(),
             ));
         };
-        if verified.sender() != self.recipient {
+        if verified.sender() != self.recipient || verified.call_id() != self.call_id {
             return Err(MediaError::Invalid(
-                "verified offer is from a different peer".into(),
+                "verified offer is not for this call".into(),
             ));
         }
-        let binding = offer_binding_hash(self.call_id, &self.recipient, &self.sender, offer);
-        // One binding per call direction: re-noting the same
-        // offer is idempotent, but silently rebinding to a
-        // different offer (glare, or an offer from another
-        // call with the same peer) would splice our answer /
-        // ICE onto an offer this call never agreed.
-        if let Some(existing) = self.offer_binding
-            && existing != binding
-        {
-            return Err(MediaError::Invalid(
-                "signalling already bound to a different offer".into(),
-            ));
-        }
-        self.offer_binding = Some(binding);
+        // The offer was verified by this call's receiver, so
+        // noting it advances the transcript: our answer / ICE
+        // now bind to it. This covers the initial offer, a
+        // glare yield, and each renegotiation offer. The
+        // call-id check above stops a verified offer from a
+        // different call with the same peer rebinding us.
+        self.offer_binding = Some(offer_binding_hash(
+            self.call_id,
+            &self.recipient,
+            &self.sender,
+            offer,
+        ));
         Ok(())
     }
 
@@ -315,7 +325,7 @@ impl SignalingSender {
     ///
     /// # Errors
     ///
-    /// Returns an error on a second offer, on any non-offer
+    /// Returns an error on any non-offer
     /// message before the offer binding is known (send the
     /// offer first, or call
     /// [`SignalingSender::note_remote_offer`]), after hangup,
@@ -363,32 +373,31 @@ impl SignalingSender {
         let next_seq = seq
             .checked_add(1)
             .ok_or_else(|| MediaError::Invalid("signalling sequence exhausted".into()))?;
-        let binding = match &payload {
-            CallSignaling::Offer(offer) => {
-                if self.sent_offer || self.offer_binding.is_some() {
-                    return Err(MediaError::Invalid(
-                        "second offer on one call id; start a new call".into(),
-                    ));
-                }
-                self.sent_offer = true;
-                self.offer_binding = Some(offer_binding_hash(
+        // An offer chains onto the previous transcript
+        // binding (`None` only for the very first offer of
+        // the call); every other message binds to the latest
+        // known offer. State is committed only after the
+        // envelope is built and signed below, so a panicking
+        // signer cannot leave the sender half-advanced.
+        let (binding, new_binding) = match &payload {
+            CallSignaling::Offer(offer) => (
+                self.offer_binding,
+                Some(offer_binding_hash(
                     self.call_id,
                     &self.sender,
                     &self.recipient,
                     offer,
-                ));
-                None
-            }
-            _ => Some(self.offer_binding.ok_or_else(|| {
-                MediaError::Invalid(
-                    "cannot seal non-offer signalling before the offer is known".into(),
-                )
-            })?),
+                )),
+            ),
+            _ => (
+                Some(self.offer_binding.ok_or_else(|| {
+                    MediaError::Invalid(
+                        "cannot seal non-offer signalling before the offer is known".into(),
+                    )
+                })?),
+                None,
+            ),
         };
-        if matches!(payload, CallSignaling::Hangup) {
-            self.terminated = true;
-        }
-        self.next_seq = next_seq;
         let mut envelope = AuthenticatedSignaling {
             version: SIGNALING_VERSION,
             call_id: self.call_id,
@@ -405,6 +414,14 @@ impl SignalingSender {
         let canonical = canonical_bytes(&envelope);
         envelope.tag = hex_encode(&self.key.mac(&canonical));
         envelope.signature = signer.map(|s| hex_encode(&s.sign(&canonical)));
+        // Commit.
+        if matches!(envelope.payload, CallSignaling::Offer(_)) {
+            self.offer_binding = new_binding;
+        }
+        if matches!(envelope.payload, CallSignaling::Hangup) {
+            self.terminated = true;
+        }
+        self.next_seq = next_seq;
         Ok(envelope)
     }
 
@@ -436,6 +453,10 @@ pub struct SignalingReceiver {
     window: [u64; 64],
     remote_offer_binding: Option<[u8; 32]>,
     local_offer_binding: Option<[u8; 32]>,
+    /// Binding of the offer before the latest one: a glare
+    /// renegotiation offer chains onto it (both sides
+    /// restarted from the same transcript).
+    previous_offer_binding: Option<[u8; 32]>,
     seen_answer: bool,
     terminated: bool,
 }
@@ -464,6 +485,7 @@ impl SignalingReceiver {
             window: [0; 64],
             remote_offer_binding: None,
             local_offer_binding: None,
+            previous_offer_binding: None,
             seen_answer: false,
             terminated: false,
         })
@@ -472,14 +494,18 @@ impl SignalingReceiver {
     /// Record the offer *we* sent, so the peer's answer / ICE
     /// can be checked against it. Without this, an answer is
     /// rejected (we never offered) and ICE is only accepted
-    /// bound to the peer's own offer.
+    /// bound to the peer's own offer. Call it again for every
+    /// renegotiation (ICE-restart) offer we seal: the answer
+    /// to it binds to the new offer, and a fresh answer is
+    /// expected for it.
     pub fn note_local_offer(&mut self, offer: &SdpOffer) {
-        self.local_offer_binding = Some(offer_binding_hash(
-            self.call_id,
-            &self.local_id,
-            &self.expected_sender,
-            offer,
-        ));
+        let binding =
+            offer_binding_hash(self.call_id, &self.local_id, &self.expected_sender, offer);
+        if self.local_offer_binding != Some(binding) {
+            self.previous_offer_binding = self.remote_offer_binding.or(self.local_offer_binding);
+            self.local_offer_binding = Some(binding);
+            self.seen_answer = false;
+        }
     }
 
     /// Verify one envelope at `now_millis` (MAC only).
@@ -603,12 +629,16 @@ impl SignalingReceiver {
         // Commit state.
         match &envelope.payload {
             CallSignaling::Offer(offer) => {
+                self.previous_offer_binding =
+                    self.remote_offer_binding.or(self.local_offer_binding);
                 self.remote_offer_binding = Some(offer_binding_hash(
                     self.call_id,
                     &self.expected_sender,
                     &self.local_id,
                     offer,
                 ));
+                // A renegotiation offer expects a fresh answer.
+                self.seen_answer = false;
             }
             CallSignaling::Answer(_) => self.seen_answer = true,
             CallSignaling::Hangup => self.terminated = true,
@@ -617,6 +647,7 @@ impl SignalingReceiver {
         Ok(VerifiedSignaling {
             payload: envelope.payload.clone(),
             seq: envelope.seq,
+            call_id: envelope.call_id,
             sender: envelope.sender.clone(),
             offer_binding: binding,
         })
@@ -638,15 +669,30 @@ impl SignalingReceiver {
         if self.terminated {
             return Err(invalid("signalling after hangup"));
         }
+        // Latest known offer either direction; ICE / screen
+        // share / hangup bind to it (hangup also to the
+        // previous one, so a hangup sealed just before a
+        // renegotiation offer crossed it still ends the call).
+        let latest = self.remote_offer_binding.or(self.local_offer_binding);
         match &envelope.payload {
-            CallSignaling::Offer(_) => {
-                if binding.is_some() {
-                    return Err(invalid("offer must not carry an offer binding"));
+            CallSignaling::Offer(_) => match binding {
+                // First offer of the call (initial ring or
+                // initial glare): no transcript to chain onto,
+                // and we must not have seen a remote offer yet.
+                None => {
+                    if self.remote_offer_binding.is_some() {
+                        return Err(invalid("unchained offer after the first offer"));
+                    }
                 }
-                if self.remote_offer_binding.is_some() {
-                    return Err(invalid("duplicate offer on one call id"));
+                // Renegotiation: must chain onto the latest
+                // transcript, or onto the previous one when
+                // both sides restarted simultaneously (glare).
+                Some(b) => {
+                    if Some(b) != latest && Some(b) != self.previous_offer_binding {
+                        return Err(invalid("renegotiation offer not chained to the call"));
+                    }
                 }
-            }
+            },
             CallSignaling::Answer(_) => {
                 if self.seen_answer {
                     return Err(invalid("duplicate answer on one call id"));
@@ -657,18 +703,22 @@ impl SignalingReceiver {
                 }
             }
             CallSignaling::IceCandidate(_) | CallSignaling::ScreenShare(_) => {
-                let known = self.remote_offer_binding.or(self.local_offer_binding);
-                match (binding, known) {
-                    (Some(b), Some(k)) if b == k => {}
+                // Bound to the latest offer, or to either
+                // side's latest offer during glare (each side
+                // trickles bound to its own offer until the
+                // yield is noted).
+                let known = [self.remote_offer_binding, self.local_offer_binding];
+                match binding {
+                    Some(b) if known.contains(&Some(b)) => {}
                     _ => return Err(invalid("signalling not bound to the call offer")),
                 }
             }
             CallSignaling::Hangup => {
-                // Hangup may reject a ringing offer (bound to
-                // the remote offer) or end an established call
-                // (bound to either side's offer). It must still
-                // be bound to *some* offer of this call.
-                let known = [self.remote_offer_binding, self.local_offer_binding];
+                let known = [
+                    self.remote_offer_binding,
+                    self.local_offer_binding,
+                    self.previous_offer_binding,
+                ];
                 match binding {
                     Some(b) if known.contains(&Some(b)) => {}
                     _ => return Err(invalid("hangup not bound to the call offer")),
@@ -706,16 +756,19 @@ impl SignalingReceiver {
 
 fn shift_window(window: &mut [u64; 64], shift: u64) {
     // Bit `behind` lives at window[behind/64] bit behind%64,
-    // so ageing by `shift` moves bit b to b+shift.
+    // so ageing by `shift` moves bit b to b+shift: a word
+    // shift plus a bit shift, O(words) not O(window).
+    let word_shift = usize::try_from(shift / 64).unwrap_or(usize::MAX);
+    let bit_shift = u32::try_from(shift % 64).unwrap_or(0);
     let mut aged = [0u64; 64];
-    for behind in 0..REPLAY_WINDOW {
-        let word = usize::try_from(behind / 64).unwrap_or(usize::MAX);
-        if (window[word] & (1u64 << (behind % 64))) != 0 {
-            let moved = behind + shift;
-            if moved < REPLAY_WINDOW {
-                let mword = usize::try_from(moved / 64).unwrap_or(usize::MAX);
-                aged[mword] |= 1u64 << (moved % 64);
-            }
+    for (index, word) in window.iter().enumerate() {
+        let target = index + word_shift;
+        if target >= aged.len() {
+            break;
+        }
+        aged[target] |= word << bit_shift;
+        if bit_shift != 0 && target + 1 < aged.len() {
+            aged[target + 1] |= word >> (64 - bit_shift);
         }
     }
     *window = aged;
@@ -796,19 +849,46 @@ fn validate_payload(payload: &CallSignaling) -> Result<()> {
             if json.is_empty() || json.len() > MAX_ICE_BYTES {
                 return Err(invalid("ICE candidate size out of range"));
             }
-            // A parseable candidate aimed at a disallowed
-            // address (loopback, metadata, multicast, a
-            // hostname) is refused here, before any signature
-            // work; `handle_ice_candidate` drops it again at
-            // the ICE agent as the second layer. Unparseable
-            // JSON is left for the stack to reject — it can
-            // never become a probe.
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(json)
-                && let Some(candidate) = value.get("candidate").and_then(|c| c.as_str())
-                && !candidate.is_empty()
-                && !crate::webrtc::remote_ice_candidate_allowed(candidate)
-            {
-                return Err(invalid("ICE candidate address not allowed"));
+            // Strict shape: a JSON object carrying only the
+            // known ICE-init fields. A candidate aimed at a
+            // disallowed address (loopback, metadata,
+            // multicast, a hostname) is refused here;
+            // `handle_ice_candidate` drops it again at the
+            // ICE agent as the second layer. A missing/empty
+            // candidate is the end-of-candidates marker.
+            let value: serde_json::Value =
+                serde_json::from_str(json).map_err(|_| invalid("malformed ICE candidate JSON"))?;
+            let object = value
+                .as_object()
+                .ok_or_else(|| invalid("ICE candidate JSON is not an object"))?;
+            for (key, field) in object {
+                match key.as_str() {
+                    "candidate" => {
+                        let candidate = field
+                            .as_str()
+                            .ok_or_else(|| invalid("ICE candidate is not a string"))?;
+                        if !candidate.is_empty()
+                            && !crate::webrtc::remote_ice_candidate_allowed(candidate)
+                        {
+                            return Err(invalid("ICE candidate address not allowed"));
+                        }
+                    }
+                    "sdpMid" | "usernameFragment" => {
+                        if !field.is_null() && field.as_str().is_none_or(|text| text.len() > 256) {
+                            return Err(invalid("ICE candidate field out of range"));
+                        }
+                    }
+                    "sdpMLineIndex" => {
+                        if !field.is_null()
+                            && field
+                                .as_u64()
+                                .is_none_or(|index| index > u64::from(u16::MAX))
+                        {
+                            return Err(invalid("ICE candidate m-line index out of range"));
+                        }
+                    }
+                    _ => return Err(invalid("unknown ICE candidate field")),
+                }
             }
             Ok(())
         }
@@ -834,7 +914,13 @@ fn validate_sdp(offer: &SdpOffer, expected_type: &str) -> Result<()> {
     // be DTLS-SRTP, and inline candidates obey the same
     // address policy as trickled ones.
     let mut media_sections = 0usize;
+    let mut candidates = 0usize;
+    let mut lines = 0usize;
     for line in offer.sdp.lines() {
+        lines += 1;
+        if lines > 4096 {
+            return Err(invalid("SDP has too many lines"));
+        }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("a=fingerprint:") {
             let Some((algorithm, value)) = rest.split_once(char::is_whitespace) else {
@@ -852,16 +938,50 @@ fn validate_sdp(offer: &SdpOffer, expected_type: &str) -> Result<()> {
         } else if line.starts_with("a=crypto:") {
             return Err(invalid("SDP with SDES crypto is not accepted"));
         } else if line.starts_with("a=candidate:") {
+            candidates += 1;
+            if candidates > 256 {
+                return Err(invalid("SDP has too many candidates"));
+            }
             if !crate::webrtc::remote_ice_candidate_allowed(line) {
                 return Err(invalid("SDP candidate address not allowed"));
             }
+        } else if let Some(rest) = line.strip_prefix("c=") {
+            // Connection address: unspecified or a probeable
+            // address only — never loopback/metadata, which
+            // some stacks synthesise into a default candidate.
+            let address = rest.split_whitespace().nth(2).unwrap_or_default();
+            let unspecified = address == "0.0.0.0" || address == "::";
+            if !unspecified
+                && !crate::webrtc::remote_ice_candidate_allowed(&format!(
+                    "candidate:1 1 udp 1 {address} 9 typ host"
+                ))
+            {
+                return Err(invalid("SDP connection address not allowed"));
+            }
+        } else if let Some(rest) = line.strip_prefix("a=rtcp:") {
+            // a=rtcp:<port> IN IP4 <addr> — same probe policy.
+            if let Some(address) = rest.split_whitespace().nth(3)
+                && address != "0.0.0.0"
+                && address != "::"
+                && !crate::webrtc::remote_ice_candidate_allowed(&format!(
+                    "candidate:1 1 udp 1 {address} 9 typ host"
+                ))
+            {
+                return Err(invalid("SDP rtcp address not allowed"));
+            }
         } else if let Some(rest) = line.strip_prefix("m=") {
             media_sections += 1;
-            // m=<media> <port> <proto> <fmt>...
+            if media_sections > 16 {
+                return Err(invalid("SDP has too many media sections"));
+            }
+            // m=<media> <port> <proto> <fmt>... — proto is a
+            // slash-token list; match whole tokens, not
+            // substrings an attacker can embed in a bogus proto.
             let proto = rest.split_whitespace().nth(2).unwrap_or_default();
-            let dtls_srtp =
-                proto.contains("SAVP") && (proto.contains("DTLS") || proto.contains("TLS"));
-            let sctp_over_dtls = proto.contains("DTLS") && proto.contains("SCTP");
+            let tokens: Vec<&str> = proto.split('/').collect();
+            let dtls_srtp = tokens.iter().any(|t| *t == "SAVP" || *t == "SAVPF")
+                && tokens.iter().any(|t| *t == "DTLS" || *t == "TLS");
+            let sctp_over_dtls = tokens.contains(&"DTLS") && tokens.contains(&"SCTP");
             if !dtls_srtp && !sctp_over_dtls {
                 return Err(invalid("SDP media section is not DTLS-SRTP"));
             }
@@ -1088,14 +1208,18 @@ mod tests {
         bob_rx.verify(&env, NOW).unwrap();
         // Exact replay.
         assert!(bob_rx.verify(&env, NOW).is_err());
-        // Second offer with a fresh sequence (renegotiation /
-        // ring-again attack) is rejected by state, and the
-        // sender refuses to even seal one.
-        assert!(
-            alice_tx
-                .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
-                .is_err()
-        );
+        // A renegotiation offer chains onto the first and
+        // verifies; an unchained second offer (ring-again /
+        // splice) is rejected by state.
+        let restart = alice_tx
+            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+            .unwrap();
+        assert!(restart.offer_binding.is_some());
+        bob_rx.verify(&restart, NOW).unwrap();
+        let mut unchained = restart.clone();
+        unchained.offer_binding = None;
+        unchained.seq += 100;
+        assert!(bob_rx.verify(&unchained, NOW).is_err());
         // Expired frame.
         let ice = alice_tx
             .seal(CallSignaling::IceCandidate("{}".into()), NOW)
@@ -1126,7 +1250,7 @@ mod tests {
         for i in 0..10 {
             ices.push(
                 alice_tx
-                    .seal(CallSignaling::IceCandidate(format!("{{\"i\":{i}}}")), NOW)
+                    .seal(CallSignaling::IceCandidate("{}".into()), NOW)
                     .unwrap(),
             );
         }
@@ -1313,8 +1437,9 @@ mod tests {
         huge_binding.offer_binding = Some("aa".repeat(100_000));
         assert!(bob_rx.verify(&huge_binding, NOW).is_err());
 
-        // Noting a second, different offer must not rebind
-        // this direction (glare / cross-call splice).
+        // Noting a verified offer from a different call must
+        // not rebind this direction (cross-call splice);
+        // re-noting this call's offer is idempotent.
         let verified = bob_rx.verify(&env, NOW).unwrap();
         let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
         bob_tx.note_remote_offer(&verified).unwrap();
@@ -1325,6 +1450,45 @@ mod tests {
             .unwrap();
         let verified2 = bob_rx2.verify(&env2, NOW).unwrap();
         assert!(bob_tx.note_remote_offer(&verified2).is_err());
+    }
+
+    #[test]
+    fn ice_restart_renegotiation_round_trip() {
+        // Offer/answer, then Alice restarts ICE: her second
+        // offer chains onto the first, Bob answers it bound
+        // to the restart offer, and trickle ICE binds to the
+        // new transcript. A restart offer chained onto a
+        // foreign binding is rejected.
+        let (call_id, mut alice_tx, mut bob_rx) = pair();
+        let offer = sdp("offer", "AA");
+        let env = alice_tx
+            .seal(CallSignaling::Offer(offer.clone()), NOW)
+            .unwrap();
+        let verified = bob_rx.verify(&env, NOW).unwrap();
+        let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
+        bob_tx.note_remote_offer(&verified).unwrap();
+        let mut alice_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+        alice_rx.note_local_offer(&offer);
+        let answer = bob_tx
+            .seal(CallSignaling::Answer(sdp("answer", "BB")), NOW)
+            .unwrap();
+        alice_rx.verify(&answer, NOW).unwrap();
+
+        let restart_offer = sdp("offer", "AC");
+        let restart = alice_tx
+            .seal(CallSignaling::Offer(restart_offer.clone()), NOW)
+            .unwrap();
+        alice_rx.note_local_offer(&restart_offer);
+        let verified_restart = bob_rx.verify(&restart, NOW).unwrap();
+        bob_tx.note_remote_offer(&verified_restart).unwrap();
+        let answer2 = bob_tx
+            .seal(CallSignaling::Answer(sdp("answer", "BB")), NOW)
+            .unwrap();
+        alice_rx.verify(&answer2, NOW).unwrap();
+        let ice = alice_tx
+            .seal(CallSignaling::IceCandidate("{}".into()), NOW)
+            .unwrap();
+        bob_rx.verify(&ice, NOW).unwrap();
     }
 
     #[test]

@@ -17,8 +17,12 @@ serde_json = { workspace = true }
 # keyed MAC + key derivation) and mesh VPN sealed datagrams
 # (`vpn.rs`: XChaCha20-Poly1305, BLAKE3 key derivation).
 # Versions are the workspace pins shared with aether-crypto.
-blake3 = { workspace = true }
-chacha20poly1305 = { workspace = true }
+# `zeroize`: SFrame wipes BLAKE3 hasher state that absorbed
+# the call secret and the derived-key hash after each use.
+blake3 = { workspace = true, features = ["zeroize"] }
+# `zeroize`: the AEAD cipher (holding the derived sender
+# key) is wiped on drop after every seal/open.
+chacha20poly1305 = { workspace = true, features = ["zeroize"] }
 zeroize = { workspace = true }
 # Per-frame Ed25519 authorship signatures (`sframe.rs`): the
 # classical half of the identity scheme; ML-DSA-65 per packet

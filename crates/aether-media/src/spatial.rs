@@ -138,6 +138,14 @@ impl SpatialVoice {
             .previous_pan
             .filter(|pan| pan.is_finite())
             .unwrap_or(seat.pan);
+        // Interleaved stereo is even-length by definition;
+        // an odd trailing sample has no pair and is silenced
+        // rather than left as a stale full-scale click.
+        if frame.len() % 2 == 1
+            && let Some(last) = frame.last_mut()
+        {
+            *last = 0;
+        }
         let pairs = frame.len() / 2;
         for pair in 0..pairs {
             let left = f32::from(frame[pair * 2]);
@@ -264,6 +272,14 @@ mod tests {
         voice.render(&mut frame, seat_for(0, 1));
         assert!((i32::from(frame[0]) - 8_000).abs() < 50, "{}", frame[0]);
         assert_eq!(equal_power_gains(f32::NAN), equal_power_gains(0.0));
+    }
+
+    #[test]
+    fn odd_trailing_sample_is_silenced_not_left_stale() {
+        let mut voice = SpatialVoice::new();
+        let mut frame = vec![10_000i16; 1921];
+        voice.render(&mut frame, seat_for(0, 1));
+        assert_eq!(*frame.last().unwrap(), 0);
     }
 
     #[test]

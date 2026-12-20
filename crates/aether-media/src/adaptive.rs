@@ -352,6 +352,10 @@ impl NetworkChangeDetector {
         local_addr: Option<&str>,
         now_ms: u64,
     ) -> NetworkChangeAction {
+        // An address/interface identity is short; anything
+        // longer is a caller bug and is treated as unknown
+        // rather than retained and compared forever.
+        let local_addr = local_addr.filter(|addr| addr.len() <= 255);
         let first = self.kind.is_none();
         let kind_changed = self.kind.is_some_and(|previous| previous != kind);
         let addr_changed = match (self.local_addr.as_deref(), local_addr) {
@@ -856,6 +860,16 @@ impl AdaptiveController {
     /// sample reverses.
     fn smooth(&mut self, sample: &StatsSample) -> StatsSample {
         let mut effective = *sample;
+        // A reported 0 is the transport saying "unknown"
+        // (`availableOutgoingBitrate` is 0/absent without
+        // TWCC/REMB feedback), not a measured collapse to
+        // zero: believing it pins the call audio-only and
+        // recovery then takes one rung per dwell period.
+        // Treat it as no estimate, like `None`.
+        if sample.available_outgoing_bps == Some(0) {
+            effective.available_outgoing_bps = self.smoothed_available_bps;
+            return effective;
+        }
         if let Some(measured) = sample.available_outgoing_bps {
             let smoothed = match self.smoothed_available_bps {
                 None => measured,
@@ -1293,6 +1307,33 @@ mod tests {
         assert_eq!(decision.rung_index, 4);
         assert_eq!(decision.reason, AdaptationReason::Initial);
     }
+    #[test]
+    fn zero_available_bitrate_is_unknown_not_collapse() {
+        let mut controller = AdaptiveController::new(AdaptivePolicy::default());
+        assert_eq!(
+            controller
+                .update(&sample(0, 60_000_000), &wifi())
+                .rung_index,
+            7
+        );
+        // Stats reporting 0 (no congestion feedback) must
+        // not crash the ladder to audio-only.
+        let decision = controller.update(&sample(100, 0), &wifi());
+        assert_eq!(decision.rung_index, 7);
+        // Oversized local-address strings are ignored by
+        // the change detector, never retained/compared.
+        let mut detector = NetworkChangeDetector::default();
+        let long = "x".repeat(10_000);
+        assert_eq!(
+            detector.observe(NetworkKind::Wifi, Some(&long), 0),
+            NetworkChangeAction::None
+        );
+        assert_eq!(
+            detector.observe(NetworkKind::Wifi, Some("192.168.0.5"), 1_000),
+            NetworkChangeAction::None
+        );
+    }
+
     #[test]
     fn video_bitrate_fills_budget_between_rungs() {
         let mut controller = AdaptiveController::new(AdaptivePolicy::default());

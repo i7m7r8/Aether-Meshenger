@@ -32,8 +32,17 @@
 //! 20 ms tick alignment. Honest limits: plain sum mixing,
 //! no echo cancellation between legs (the mic-path
 //! residual suppressor covers the local speaker→mic path).
-//! Caps stay the group core's (video 4 / audio 8 total);
-//! mixing more legs than that is not claimed.
+//!
+//! The call itself has no participant cap, but per-source
+//! state on this phone is a device resource: the mixer
+//! and tile store bound how many distinct sources they
+//! hold ([`MAX_MIXER_PEERS`] / [`MAX_TILE_PEERS`], evicting
+//! the quietest / least-recently-updated source) and
+//! reject oversized ids/frames, so a peer minting source
+//! tags — or a roster far beyond what one phone can
+//! decode — cannot grow these maps until OOM. Sources
+//! beyond the bound are not mixed/shown on this device;
+//! the call and everyone else's audio continue.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -48,6 +57,34 @@ use crate::video::VideoFrame;
 /// that is consistently later than that is a bad leg, and
 /// dropping keeps it from dragging everyone else late.
 pub const MIXER_QUEUE_FRAMES: usize = 5;
+
+/// Distinct sources the mixer holds at once (queue +
+/// spatial state each). Past this, the quietest source
+/// is evicted for a new one: 256 queues × 5 frames ×
+/// 1920 samples is ~5 MiB, and mixing more simultaneous
+/// voices than this is not intelligible anyway. This
+/// bounds per-source allocation on this device; it is
+/// not a call participant cap.
+pub const MAX_MIXER_PEERS: usize = 256;
+/// Distinct tiles the store holds at once. Decoded tiles
+/// are the largest per-source allocation in the call
+/// (megabytes each at 4K); past this the
+/// least-recently-updated tile is evicted. The UI only
+/// ever displays `video_subscriptions`' bounded tile
+/// set, so retaining every source ever decoded is waste
+/// and, under churn, a leak.
+pub const MAX_TILE_PEERS: usize = 64;
+/// Largest decoded tile frame retained: 3840×2160 RGBA.
+/// A larger frame is not a rung this pipeline produces;
+/// storing it would let one source pin unbounded memory.
+pub const MAX_TILE_FRAME_BYTES: usize = 3840 * 2160 * 4;
+
+/// Whether `peer_id` may key per-source state: non-empty
+/// and taggable as a relay source (see
+/// `relay_tree::valid_relay_peer_id`).
+fn valid_source_id(peer_id: &str) -> bool {
+    crate::relay_tree::valid_relay_peer_id(peer_id)
+}
 
 /// RMS level of interleaved PCM, normalised to 0.0..=1.0
 /// against full-scale i16. Empty input is silence (0.0),
@@ -144,9 +181,22 @@ impl AudioMixer {
     /// path, so a misbehaving decoder cannot desync the mix.
     /// When the peer's queue is full the oldest frame drops
     /// (counted in [`Self::dropped_frames`]).
-    pub fn push(&mut self, peer_id: &str, mut pcm: Vec<i16>) {
-        pcm.resize(OPUS_FRAME_SAMPLES_STEREO, 0);
+    pub fn push(&mut self, peer_id: &str, pcm: Vec<i16>) {
+        if !valid_source_id(peer_id) {
+            return;
+        }
+        // Normalise into an exact-size frame: resizing the
+        // caller's Vec in place would retain its capacity,
+        // so one oversized buffer per queued frame could
+        // pin far more than a frame's worth of memory.
+        let mut frame = vec![0_i16; OPUS_FRAME_SAMPLES_STEREO];
+        let take = pcm.len().min(OPUS_FRAME_SAMPLES_STEREO);
+        frame[..take].copy_from_slice(&pcm[..take]);
+        let pcm = frame;
         let level = rms_level(&pcm);
+        if !self.peers.contains_key(peer_id) && self.peers.len() >= MAX_MIXER_PEERS {
+            self.evict_quietest();
+        }
         let queue = self.peers.entry(peer_id.to_string()).or_default();
         queue.level = level;
         if queue.frames.len() >= MIXER_QUEUE_FRAMES {
@@ -154,6 +204,31 @@ impl AudioMixer {
             queue.dropped = queue.dropped.saturating_add(1);
         }
         queue.frames.push_back(pcm);
+    }
+
+    /// Evict the quietest source (empty queue first, then
+    /// lowest level, peer id breaks ties) to make room at
+    /// [`MAX_MIXER_PEERS`]. Deterministic for a given
+    /// mixer state.
+    fn evict_quietest(&mut self) {
+        let victim = self
+            .peers
+            .iter()
+            .min_by(|(a_id, a), (b_id, b)| {
+                b.frames
+                    .is_empty()
+                    .cmp(&a.frames.is_empty())
+                    .then_with(|| {
+                        a.level
+                            .partial_cmp(&b.level)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| a_id.cmp(b_id))
+            })
+            .map(|(peer_id, _)| peer_id.clone());
+        if let Some(victim) = victim {
+            self.peers.remove(&victim);
+        }
     }
 
     /// Mix one 20 ms frame from every peer that has one
@@ -171,7 +246,15 @@ impl AudioMixer {
             .values_mut()
             .enumerate()
             .filter_map(|(index, queue)| {
-                let mut frame = queue.frames.pop_front()?;
+                let Some(mut frame) = queue.frames.pop_front() else {
+                    // No frame this tick: decay the reported
+                    // level toward silence. A peer who stops
+                    // sending must not keep reporting their
+                    // last loud level to active-speaker
+                    // tracking forever.
+                    queue.level *= 0.75;
+                    return None;
+                };
                 // Per-peer volume, ramped from the last
                 // frame's ending gain: no clicks, and a
                 // muted peer (gain 0) contributes silence
@@ -199,7 +282,7 @@ impl AudioMixer {
         // Headroom: scale by 1/sqrt(n) so uncorrelated voices
         // keep roughly constant loudness, then soft-clip the
         // peaks the scaling cannot prevent.
-        #[expect(clippy::cast_precision_loss)] // n <= 7 remote legs
+        #[expect(clippy::cast_precision_loss)] // n <= MAX_MIXER_PEERS
         let gain = 1.0 / (active.len() as f64).sqrt();
         let mut mixed = vec![0i16; OPUS_FRAME_SAMPLES_STEREO];
         for (index, out) in mixed.iter_mut().enumerate() {
@@ -219,6 +302,24 @@ impl AudioMixer {
     /// peer's first frame arrives — the queue is created
     /// so the setting is not lost.
     pub fn set_peer_volume(&mut self, peer_id: &str, gain: f32) {
+        if !valid_source_id(peer_id) {
+            return;
+        }
+        if !self.peers.contains_key(peer_id) && self.peers.len() >= MAX_MIXER_PEERS {
+            // A volume preset must not evict an actively
+            // talking source; only an idle queue may go.
+            let idle = self
+                .peers
+                .iter()
+                .find(|(_, queue)| queue.frames.is_empty())
+                .map(|(peer_id, _)| peer_id.clone());
+            match idle {
+                Some(victim) => {
+                    self.peers.remove(&victim);
+                }
+                None => return,
+            }
+        }
         let queue = self.peers.entry(peer_id.to_string()).or_default();
         queue.gain = clamp_gain(gain);
         if !queue.started {
@@ -289,7 +390,9 @@ impl AudioMixer {
 /// repaints a tile only when its generation moved.
 #[derive(Default)]
 pub struct TileStore {
-    tiles: BTreeMap<String, (VideoFrame, u64)>,
+    /// peer id -> (frame, generation, last-set tick).
+    tiles: BTreeMap<String, (VideoFrame, u64, u64)>,
+    tick: u64,
 }
 
 impl TileStore {
@@ -300,16 +403,45 @@ impl TileStore {
     }
 
     /// Store `peer_id`'s newest decoded frame; returns the
-    /// tile's new generation.
+    /// tile's new generation. Invalid source ids, empty
+    /// dimensions, oversized frames
+    /// ([`MAX_TILE_FRAME_BYTES`]) and absurd format labels
+    /// are refused — the existing tile (if any) is kept
+    /// and its generation returned, `0` when there is
+    /// none — so one source cannot pin unbounded decoded
+    /// memory. Past [`MAX_TILE_PEERS`] distinct tiles the
+    /// least-recently-updated tile is evicted.
     pub fn set(&mut self, peer_id: &str, frame: VideoFrame) -> u64 {
+        if !valid_source_id(peer_id)
+            || frame.width == 0
+            || frame.height == 0
+            || frame.data.is_empty()
+            || frame.data.len() > MAX_TILE_FRAME_BYTES
+            || frame.format.len() > 32
+        {
+            return self.tiles.get(peer_id).map_or(0, |entry| entry.1);
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
         // No clone of the incoming frame on first insert:
         // a decoded tile can be megabytes at 4K.
         if let Some(entry) = self.tiles.get_mut(peer_id) {
             entry.0 = frame;
             entry.1 = entry.1.saturating_add(1);
+            entry.2 = tick;
             entry.1
         } else {
-            self.tiles.insert(peer_id.to_string(), (frame, 1));
+            if self.tiles.len() >= MAX_TILE_PEERS {
+                let victim = self
+                    .tiles
+                    .iter()
+                    .min_by(|(a_id, a), (b_id, b)| a.2.cmp(&b.2).then_with(|| a_id.cmp(b_id)))
+                    .map(|(peer_id, _)| peer_id.clone());
+                if let Some(victim) = victim {
+                    self.tiles.remove(&victim);
+                }
+            }
+            self.tiles.insert(peer_id.to_string(), (frame, 1, tick));
             1
         }
     }
@@ -317,7 +449,7 @@ impl TileStore {
     /// One peer's latest frame + generation, if any decoded.
     #[must_use]
     pub fn get(&self, peer_id: &str) -> Option<(&VideoFrame, u64)> {
-        self.tiles.get(peer_id).map(|(frame, seq)| (frame, *seq))
+        self.tiles.get(peer_id).map(|(frame, seq, _)| (frame, *seq))
     }
 
     /// Peers with a decoded tile, sorted.
@@ -454,6 +586,69 @@ mod tests {
         assert!(soft_clip(i64::from(i32::MAX) * 4) > 30_000);
         assert!(soft_clip(i64::from(i32::MIN) * 4) < -30_000);
         assert_eq!(soft_clip(0), 0);
+    }
+
+    #[test]
+    fn mixer_bounds_sources_and_decays_stale_levels() {
+        let mut mixer = AudioMixer::new();
+        // Invalid source ids never allocate a queue.
+        mixer.push("", frame(10_000));
+        mixer.push(&"x".repeat(256), frame(10_000));
+        mixer.set_peer_volume(&"x".repeat(256), 0.0);
+        assert_eq!(mixer.peer_count(), 0);
+        // Distinct sources are bounded; the quietest is
+        // evicted for a new talker.
+        for i in 0..MAX_MIXER_PEERS {
+            mixer.push(&format!("peer{i:04}"), frame(0));
+        }
+        assert_eq!(mixer.peer_count(), MAX_MIXER_PEERS);
+        mixer.push("new-talker", frame(20_000));
+        assert_eq!(mixer.peer_count(), MAX_MIXER_PEERS);
+        assert!(mixer.levels().iter().any(|(peer, _)| peer == "new-talker"));
+        // A source that stops sending decays to silence
+        // instead of reporting its last loud level forever.
+        let mut mixer = AudioMixer::new();
+        mixer.push("loud", frame(30_000));
+        let _ = mixer.mix_frame();
+        let before = mixer.levels()[0].1;
+        assert!(before > 0.8);
+        for _ in 0..20 {
+            assert!(mixer.mix_frame().is_none());
+        }
+        assert!(mixer.levels()[0].1 < 0.01);
+    }
+
+    #[test]
+    fn tile_store_bounds_sources_and_frame_size() {
+        let small = VideoFrame {
+            width: 2,
+            height: 2,
+            format: "RGBA".to_string(),
+            data: vec![0; 16],
+        };
+        let mut tiles = TileStore::new();
+        for i in 0..MAX_TILE_PEERS {
+            assert_eq!(tiles.set(&format!("peer{i:03}"), small.clone()), 1);
+        }
+        assert_eq!(tiles.peers().len(), MAX_TILE_PEERS);
+        // Refresh peer001, then a new tile evicts the
+        // least-recently-updated (peer000), not peer001.
+        assert_eq!(tiles.set("peer001", small.clone()), 2);
+        assert_eq!(tiles.set("new-peer", small.clone()), 1);
+        assert_eq!(tiles.peers().len(), MAX_TILE_PEERS);
+        assert!(tiles.get("peer000").is_none());
+        assert!(tiles.get("peer001").is_some());
+        // Oversized / malformed frames are refused and the
+        // existing tile survives.
+        let huge = VideoFrame {
+            width: 3840,
+            height: 2160,
+            format: "RGBA".to_string(),
+            data: vec![0; MAX_TILE_FRAME_BYTES + 1],
+        };
+        assert_eq!(tiles.set("peer001", huge), 2);
+        assert_eq!(tiles.get("peer001").unwrap().0.data.len(), 16);
+        assert_eq!(tiles.set("", small), 0);
     }
 
     #[test]

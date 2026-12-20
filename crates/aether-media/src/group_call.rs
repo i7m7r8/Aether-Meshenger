@@ -5,11 +5,14 @@
 //! deterministic relay tree ([`crate::relay_tree`]) rooted at
 //! the host, each phone holds WebRTC legs only to its tree
 //! neighbours, and streams are forwarded along tree edges
-//! (packet copy, no re-encode). Per-phone upload is bounded
-//! by its own fan-out, depth grows logarithmically, and
-//! there is **no participant cap** - quality adapts to each
-//! device and network (see `mesh_budget`) instead of anyone
-//! being turned away, Jami-style. Signalling stays pairwise
+//! (packet copy, no re-encode). Per-phone *leg count* is
+//! bounded by its own fan-out and depth grows
+//! logarithmically; upload bytes still grow with the
+//! joined-source count for internal relays (each forwards
+//! every source), which `mesh_budget` accounts per stream
+//! copy. There is **no participant cap** - quality adapts
+//! to each device and network instead of anyone being
+//! turned away, Jami-style. Signalling stays pairwise
 //! over the authenticated 1:1 channel
 //! ([`crate::auth_signaling`]) after a group-fan-out invite.
 //!
@@ -44,9 +47,23 @@ pub const SPEAKING_LEVEL_THRESHOLD: f32 = 0.08;
 /// slightly louder challenger (avoids tile flicker).
 pub const SPEAKER_HOLD_MILLIS: u64 = 1_500;
 /// Largest peer id accepted into the roster (fingerprint
-/// hex is 64 chars; anti-DoS bound only, matching
-/// `auth_signaling::MAX_PEER_ID_BYTES`).
-pub const MAX_GROUP_PEER_ID_BYTES: usize = 1024;
+/// hex is 64 chars). Bounded by the relay source tag,
+/// which length-prefixes the id with one byte
+/// (`relay_tree::MAX_RELAY_PEER_ID_BYTES`): a longer id
+/// could join the roster but its media could never be
+/// tagged or forwarded, so it is refused up front
+/// instead of silently dropped per packet.
+pub const MAX_GROUP_PEER_ID_BYTES: usize = crate::relay_tree::MAX_RELAY_PEER_ID_BYTES;
+/// Departed-participant tombstones retained. A `Left`
+/// entry is what makes a bare re-`Join` (without a fresh
+/// invite) refuse, but retaining every leaver for the
+/// life of a long, churny call is unbounded state: past
+/// this many, the oldest tombstones are pruned. A pruned
+/// leaver is still refused a bare Join (unknown sender)
+/// and still needs a fresh invite to return, so pruning
+/// changes no gate — only `participant()` lookup of a
+/// long-departed peer.
+pub const MAX_LEFT_TOMBSTONES: usize = 1024;
 
 /// Audio-only or audio+video group call. Neither kind has a
 /// participant cap; video adapts its encode rung to each
@@ -297,6 +314,40 @@ impl GroupCallSession {
         self.participants.get(peer_id)
     }
 
+    /// Whether `peer_id` has actually joined (connecting
+    /// or connected) — as opposed to merely invited,
+    /// failed, or left. This is the roster/authorship
+    /// gate for media: only joined peers may be accepted
+    /// as a relay media source or have an authorship key
+    /// pinned. An invitee who never joined holds the
+    /// invite (and possibly the epoch secret) but has not
+    /// been admitted to the live call; a failed/left peer
+    /// must not keep injecting or forwarding media under
+    /// its source tag. `remote_peers` deliberately
+    /// includes invited/failed peers for signalling and
+    /// Leave fan-out and must not be used as that gate.
+    #[must_use]
+    pub fn is_joined(&self, peer_id: &str) -> bool {
+        self.participants
+            .get(peer_id)
+            .is_some_and(|p| matches!(p.leg, LegState::Connecting | LegState::Connected))
+    }
+
+    /// Remote peer ids that have actually joined — the
+    /// allowed media-source / authorship-pin set for the
+    /// pipeline (see [`Self::is_joined`]).
+    #[must_use]
+    pub fn joined_peer_ids(&self) -> Vec<String> {
+        self.participants
+            .values()
+            .filter(|p| {
+                p.peer_id != self.local_id
+                    && matches!(p.leg, LegState::Connecting | LegState::Connected)
+            })
+            .map(|p| p.peer_id.clone())
+            .collect()
+    }
+
     /// Capacity copy the UI shows: no fixed limit, quality
     /// adapts. Never a people cap.
     #[must_use]
@@ -319,6 +370,19 @@ impl GroupCallSession {
     /// using default capacities unless the app supplies
     /// measured ones. Neighbours in this tree are the only
     /// legs a participant needs, however large the call.
+    ///
+    /// Supplied capacities are intersected with the live
+    /// roster: an entry naming a non-participant (or a
+    /// left/failed one) is ignored, and a roster member
+    /// with no supplied entry gets the default capacity.
+    /// Capacities may arrive from peer gossip, so trusting
+    /// the slice as the roster would let a peer inject
+    /// strangers into the tree (legs and forwarded media
+    /// to non-members) or drop members from it. If the
+    /// host has left/failed, the tree re-roots at the
+    /// smallest live roster id (see
+    /// `relay_tree::RelayTree::build_seeded`) instead of
+    /// routing through the departed host.
     #[must_use]
     pub fn relay_tree(
         &self,
@@ -328,18 +392,25 @@ impl GroupCallSession {
             GroupCallKind::Video => VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS,
             GroupCallKind::Audio => AUDIO_STREAM_BITRATE_BPS,
         };
-        let owned: Vec<crate::relay_tree::RelayCapacity>;
-        let capacities = if capacities.is_empty() {
-            owned = self
-                .participants
-                .values()
-                .filter(|p| p.leg != LegState::Left && p.leg != LegState::Failed)
-                .map(|p| crate::relay_tree::RelayCapacity::new(&p.peer_id))
-                .collect();
-            &owned
-        } else {
-            capacities
-        };
+        let live: std::collections::BTreeSet<&str> = self
+            .participants
+            .values()
+            .filter(|p| p.leg != LegState::Left && p.leg != LegState::Failed)
+            .map(|p| p.peer_id.as_str())
+            .collect();
+        let mut owned: Vec<crate::relay_tree::RelayCapacity> = capacities
+            .iter()
+            .filter(|capacity| live.contains(capacity.peer_id.as_str()))
+            .cloned()
+            .collect();
+        let supplied: std::collections::BTreeSet<&str> =
+            owned.iter().map(|c| c.peer_id.as_str()).collect();
+        for peer_id in &live {
+            if !supplied.contains(peer_id) {
+                owned.push(crate::relay_tree::RelayCapacity::new(peer_id));
+            }
+        }
+        let capacities = &owned;
         // Seed with the call id: rank/slot/pick re-roll
         // every call, so a ground peer id cannot keep a
         // shallow relay seat across calls (see
@@ -411,6 +482,9 @@ impl GroupCallSession {
     ///
     /// Returns an error for an unknown peer or the local leg.
     pub fn set_leg(&mut self, peer_id: &str, leg: LegState) -> Result<()> {
+        if self.ended {
+            return Err(MediaError::Invalid("group call has ended".into()));
+        }
         if peer_id == self.local_id {
             return Err(MediaError::Invalid("local leg state is fixed".into()));
         }
@@ -430,13 +504,41 @@ impl GroupCallSession {
         participant.leg = leg;
         if leg == LegState::Left || leg == LegState::Failed {
             self.clear_sharer_if(peer_id);
+            if self.active_speaker.as_deref() == Some(peer_id) {
+                self.active_speaker = None;
+            }
+        }
+        if leg == LegState::Left {
+            self.prune_left_tombstones();
         }
         Ok(())
+    }
+
+    /// Bound retained `Left` tombstones (see
+    /// [`MAX_LEFT_TOMBSTONES`]): evict oldest-joined first.
+    fn prune_left_tombstones(&mut self) {
+        let mut left: Vec<(u64, String)> = self
+            .participants
+            .values()
+            .filter(|p| p.leg == LegState::Left)
+            .map(|p| (p.joined_millis, p.peer_id.clone()))
+            .collect();
+        if left.len() <= MAX_LEFT_TOMBSTONES {
+            return;
+        }
+        left.sort();
+        let excess = left.len() - MAX_LEFT_TOMBSTONES;
+        for (_, peer_id) in left.into_iter().take(excess) {
+            self.participants.remove(&peer_id);
+        }
     }
 
     /// A participant leaves (or declines). Returns the event
     /// for the app, or `None` if they were not in the call.
     pub fn leave(&mut self, peer_id: &str) -> Option<GroupCallEvent> {
+        if self.ended {
+            return None;
+        }
         let participant = self.participants.get_mut(peer_id)?;
         if participant.leg == LegState::Left {
             return None;
@@ -447,6 +549,7 @@ impl GroupCallSession {
         if self.active_speaker.as_deref() == Some(peer_id) {
             self.active_speaker = None;
         }
+        self.prune_left_tombstones();
         Some(GroupCallEvent::PeerLeft {
             peer_id: peer_id.to_string(),
         })
@@ -466,10 +569,16 @@ impl GroupCallSession {
     ///
     /// Returns an error for an unknown peer.
     pub fn set_media_flags(&mut self, peer_id: &str, muted: bool, video_on: bool) -> Result<()> {
+        if self.ended {
+            return Err(MediaError::Invalid("group call has ended".into()));
+        }
         let participant = self
             .participants
             .get_mut(peer_id)
             .ok_or_else(|| MediaError::Invalid("unknown group call peer".into()))?;
+        if participant.leg == LegState::Left {
+            return Err(MediaError::Invalid("group call peer has left".into()));
+        }
         participant.muted = muted;
         participant.video_on = video_on && self.kind == GroupCallKind::Video;
         if muted {
@@ -482,10 +591,17 @@ impl GroupCallSession {
     /// participant, local included. Levels are EMA-smoothed;
     /// muted participants never count as speaking.
     pub fn observe_audio_level(&mut self, peer_id: &str, level: f32, now_millis: u64) {
+        if self.ended {
+            return;
+        }
         let Some(participant) = self.participants.get_mut(peer_id) else {
             return;
         };
-        if participant.leg == LegState::Left {
+        // Only joined participants can be speaking: an
+        // invited/failed/left peer's level (stale mixer
+        // state, or a crafted announcement) must not move
+        // the active-speaker floor or tile order.
+        if !matches!(participant.leg, LegState::Connecting | LegState::Connected) {
             return;
         }
         // A non-finite sample must not poison the EMA:
@@ -507,6 +623,14 @@ impl GroupCallSession {
     /// incumbent must have been silent past the hold time.
     /// Returns `None` when nobody is above threshold.
     pub fn active_speaker(&mut self, now_millis: u64) -> Option<String> {
+        // A level sample is only evidence while fresh: if
+        // the feed stops (leg died without a state change,
+        // mixer entry went stale), the last EMA value must
+        // not keep its owner on the floor forever.
+        let fresh = |p: &Participant| {
+            p.last_spoke_millis
+                .is_some_and(|spoke| now_millis.saturating_sub(spoke) <= SPEAKER_HOLD_MILLIS)
+        };
         let challenger = self
             .participants
             .values()
@@ -514,6 +638,7 @@ impl GroupCallSession {
                 p.leg == LegState::Connected
                     && !p.muted
                     && p.audio_level >= SPEAKING_LEVEL_THRESHOLD
+                    && fresh(p)
             })
             .max_by(|a, b| {
                 a.audio_level
@@ -524,7 +649,7 @@ impl GroupCallSession {
         let incumbent = self.active_speaker.clone().and_then(|id| {
             self.participants
                 .get(&id)
-                .filter(|p| p.leg == LegState::Connected && !p.muted)
+                .filter(|p| p.leg == LegState::Connected && !p.muted && fresh(p))
                 .map(|p| (id, p.audio_level, p.last_spoke_millis))
         });
         let next = match (incumbent, challenger) {
@@ -602,17 +727,29 @@ impl GroupCallSession {
             .collect()
     }
 
-    /// Estimated local uplink under the relay tree: one
-    /// stream copy per tree neighbour (parent + children),
-    /// bounded by fan-out - independent of roster size.
+    /// Estimated local uplink under the relay tree at the
+    /// assumed per-stream bitrate: stream copies actually
+    /// uploaded (our own stream to every neighbour, plus
+    /// every joined source forwarded to the neighbours
+    /// outside its component) × per-stream bitrate. Leg
+    /// count is fan-out-bounded; copy count grows with
+    /// joined sources for internal relays, and this
+    /// estimate says so instead of hiding it.
     #[must_use]
     pub fn estimated_uplink_bps(&self) -> u64 {
+        if self.ended {
+            return 0;
+        }
         let per_stream = match self.kind {
             GroupCallKind::Video => VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS,
             GroupCallKind::Audio => AUDIO_STREAM_BITRATE_BPS,
         };
-        self.relay_tree(&[])
-            .estimated_upload_bps(&self.local_id, per_stream)
+        let copies: usize = self.leg_demands().iter().fold(0_usize, |total, leg| {
+            total.saturating_add(leg.stream_copies.max(1))
+        });
+        u64::try_from(copies)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(per_stream)
     }
 
     /// Fan-out uplink budget for the live legs: audio
@@ -634,6 +771,9 @@ impl GroupCallSession {
     /// instead of dragging everyone's encode rung.
     #[must_use]
     pub fn leg_demands(&self) -> Vec<crate::mesh_budget::LegDemand> {
+        if self.ended {
+            return Vec::new();
+        }
         // We send video when *our* camera is on; a remote
         // participant's camera flag describes their stream.
         let sending_video = self.kind == GroupCallKind::Video
@@ -641,29 +781,60 @@ impl GroupCallSession {
                 .participants
                 .get(&self.local_id)
                 .is_some_and(|p| p.video_on);
-        // Only tree neighbours cost upload copies; everyone
-        // else is reached by forwarding, so the budget copy
-        // count stays bounded at any roster size.
-        let neighbors: std::collections::BTreeSet<String> = self
-            .relay_tree(&[])
-            .neighbors(&self.local_id)
-            .into_iter()
-            .collect();
-        self.participants
+        // Only tree neighbours are legs, but each leg
+        // carries every joined source outside that
+        // neighbour's component (our own stream plus
+        // forwarded streams). `stream_copies` states that
+        // count per leg so the budget divides the uplink
+        // by copies actually uploaded — dividing by leg
+        // count alone oversubscribes an internal relay by
+        // roughly the joined-source count. Invited peers
+        // are not sources yet and do not inflate copies;
+        // the leg itself still reserves its own copy.
+        let tree = self.relay_tree(&[]);
+        let neighbors = tree.neighbors(&self.local_id);
+        let joined: std::collections::BTreeSet<&str> = self
+            .participants
             .values()
-            .filter(|p| {
-                neighbors.contains(&p.peer_id)
-                    && matches!(
-                        p.leg,
-                        LegState::Invited | LegState::Connecting | LegState::Connected
-                    )
-            })
-            .map(|p| crate::mesh_budget::LegDemand {
-                peer_id: p.peer_id.clone(),
-                connected: p.leg == LegState::Connected,
-                wants_video: sending_video,
-                packet_loss_permille: None,
-                round_trip_ms: None,
+            .filter(|p| matches!(p.leg, LegState::Connecting | LegState::Connected))
+            .map(|p| p.peer_id.as_str())
+            .collect();
+        neighbors
+            .into_iter()
+            .filter_map(|neighbor| {
+                let participant = self.participants.get(&neighbor)?;
+                if !matches!(
+                    participant.leg,
+                    LegState::Invited | LegState::Connecting | LegState::Connected
+                ) {
+                    return None;
+                }
+                // Joined sources in the neighbour's
+                // component when the local–neighbour edge
+                // is cut: those streams arrive from that
+                // side and are never sent back to it.
+                let mut component_joined = 0_usize;
+                let mut visited: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::from([self.local_id.clone()]);
+                let mut stack = vec![neighbor.clone()];
+                while let Some(node) = stack.pop() {
+                    if !visited.insert(node.clone()) {
+                        continue;
+                    }
+                    if joined.contains(node.as_str()) {
+                        component_joined += 1;
+                    }
+                    stack.extend(tree.neighbors(&node));
+                }
+                let copies = joined.len().saturating_sub(component_joined).max(1);
+                Some(crate::mesh_budget::LegDemand {
+                    peer_id: neighbor,
+                    connected: participant.leg == LegState::Connected,
+                    wants_video: sending_video,
+                    stream_copies: copies,
+                    packet_loss_permille: None,
+                    round_trip_ms: None,
+                })
             })
             .collect()
     }
@@ -675,15 +846,26 @@ impl GroupCallSession {
         budget_bps == 0 || self.estimated_uplink_bps() <= budget_bps
     }
 
-    /// Claim screen share. One sharer at a time; first claim
-    /// wins and later claims are rejected (not queued) until
-    /// the sharer releases or leaves.
+    /// Claim screen share. One sharer at a time.
+    ///
+    /// Arbitration is deterministic — the lexicographically
+    /// smaller peer id wins — not first-claim-wins: two
+    /// participants claiming simultaneously each win on
+    /// their own phone under first-wins, the crossed claim
+    /// signals are then rejected on both sides, and the
+    /// call split-brains into two sharers with no way to
+    /// converge. Under smaller-id-wins every phone that
+    /// has seen both claims agrees on the same sharer
+    /// regardless of arrival order; the losing claim is
+    /// rejected (not queued) and a winning claim preempts
+    /// the current sharer, who must stop streaming on
+    /// seeing the change event.
     ///
     /// # Errors
     ///
     /// Returns an error on an audio call, for an unknown /
-    /// not-connected participant, or when someone else is
-    /// already sharing.
+    /// not-connected participant, or when a smaller-id
+    /// participant is already sharing.
     pub fn claim_screen_share(&mut self, peer_id: &str) -> Result<GroupCallEvent> {
         if self.ended {
             return Err(MediaError::Invalid("group call has ended".into()));
@@ -703,7 +885,7 @@ impl GroupCallSession {
             ));
         }
         match &self.screen_sharer {
-            Some(current) if current != peer_id => Err(MediaError::Invalid(format!(
+            Some(current) if current.as_str() < peer_id => Err(MediaError::Invalid(format!(
                 "{current} is already sharing their screen"
             ))),
             _ => {
@@ -755,9 +937,20 @@ impl GroupCallSession {
     ) -> Result<Option<GroupCallEvent>> {
         match signal {
             GroupCallSignal::Invite { call_id, kind } => {
-                if *call_id != self.id || *kind != self.kind {
+                // Only the host invites. A matching call id
+                // is not authorship: any roster member (or a
+                // stranger who learned the id) re-sending an
+                // Invite must not be accepted as the host's
+                // invite, and a remote signal can never be
+                // the local participant inviting themselves.
+                if *call_id != self.id
+                    || *kind != self.kind
+                    || sender != self.host_id
+                    || sender == self.local_id
+                    || self.ended
+                {
                     return Err(MediaError::Invalid(
-                        "group call invite does not match this call".into(),
+                        "group call invite does not match this call or its host".into(),
                     ));
                 }
                 Ok(None)
@@ -796,8 +989,12 @@ impl GroupCallSession {
             }
             GroupCallSignal::Leave | GroupCallSignal::Decline => {
                 // A remote signal can never be the local
-                // participant leaving their own call.
-                if sender == self.local_id || !self.participants.contains_key(sender) {
+                // participant leaving their own call, and
+                // no signal mutates an ended call (a late
+                // Leave must not re-trigger epoch rotation
+                // or leg teardown on a dead session).
+                if sender == self.local_id || self.ended || !self.participants.contains_key(sender)
+                {
                     return Err(MediaError::Invalid(
                         "group call signal from non-participant".into(),
                     ));
@@ -805,10 +1002,24 @@ impl GroupCallSession {
                 Ok(self.leave(sender))
             }
             GroupCallSignal::ScreenShare { sharing } => {
+                // A remote signal can never claim/release
+                // the *local* participant's share, and a
+                // release is only honoured from a joined
+                // participant (the claim path already
+                // requires Connected).
+                if sender == self.local_id || self.ended {
+                    return Err(MediaError::Invalid(
+                        "group call screen-share signal from local peer or after end".into(),
+                    ));
+                }
                 if *sharing {
                     Ok(Some(self.claim_screen_share(sender)?))
-                } else {
+                } else if self.is_joined(sender) {
                     Ok(self.release_screen_share(sender))
+                } else {
+                    Err(MediaError::Invalid(
+                        "group call screen-share release from non-joined peer".into(),
+                    ))
                 }
             }
         }
@@ -922,14 +1133,33 @@ mod tests {
         let mut call = video_call();
         call.admit("a", 0).unwrap();
         call.set_leg("a", LegState::Connected).unwrap();
-        call.claim_screen_share("me").unwrap();
-        assert!(call.claim_screen_share("a").is_err());
-        // Sharer leaving frees the floor.
-        call.leave("me").unwrap();
-        assert_eq!(call.screen_sharer(), None);
+        // Smaller id wins deterministically ("a" < "me"):
+        // a later larger-id claim is rejected...
         call.claim_screen_share("a").unwrap();
-        call.release_screen_share("a").unwrap();
+        assert!(call.claim_screen_share("me").is_err());
+        // ...and a smaller-id claim preempts, so two phones
+        // that claimed simultaneously converge on the same
+        // sharer whichever order the claims arrive in.
+        let mut other =
+            GroupCallSession::new(Uuid::now_v7(), GroupCallKind::Video, "a", 0).unwrap();
+        other.admit("me", 0).unwrap();
+        other.set_leg("me", LegState::Connected).unwrap();
+        other.claim_screen_share("me").unwrap();
+        other.claim_screen_share("a").unwrap();
+        assert_eq!(other.screen_sharer(), Some("a"));
+        assert_eq!(call.screen_sharer(), Some("a"));
+        // Sharer leaving frees the floor.
+        call.leave("a").unwrap();
         assert_eq!(call.screen_sharer(), None);
+        call.claim_screen_share("me").unwrap();
+        call.release_screen_share("me").unwrap();
+        assert_eq!(call.screen_sharer(), None);
+        // A remote signal cannot claim/release the local
+        // participant's share.
+        assert!(
+            call.apply_signal("me", &GroupCallSignal::ScreenShare { sharing: true }, 0)
+                .is_err()
+        );
     }
 
     #[test]
@@ -961,6 +1191,104 @@ mod tests {
     }
 
     #[test]
+    fn capacities_cannot_inject_strangers_or_drop_roster() {
+        let mut call = video_call();
+        call.admit("a", 0).unwrap();
+        call.admit("b", 0).unwrap();
+        // Gossiped capacities naming a stranger and omitting
+        // roster members: stranger ignored, members placed
+        // with defaults.
+        let capacities = vec![
+            crate::relay_tree::RelayCapacity::new("stranger"),
+            crate::relay_tree::RelayCapacity::new("a"),
+        ];
+        let tree = call.relay_tree(&capacities);
+        assert_eq!(tree.len(), 3);
+        assert!(tree.depth_of("stranger").is_none());
+        assert!(tree.depth_of("b").is_some());
+        // Host leaves: tree re-roots at the smallest live
+        // roster id, never through the departed host.
+        let mut guest = GroupCallSession::join_existing(
+            Uuid::now_v7(),
+            GroupCallKind::Video,
+            "guest",
+            "host",
+            0,
+        )
+        .unwrap();
+        guest.admit("zed", 0).unwrap();
+        guest.leave("host").unwrap();
+        let tree = guest.relay_tree(&[]);
+        assert!(tree.depth_of("host").is_none());
+        assert_eq!(tree.root(), "guest");
+        assert!(
+            !tree
+                .neighbors("guest")
+                .iter()
+                .any(|neighbor| neighbor == "host")
+        );
+        // Joined gate: invited/failed/left are not media
+        // sources; connecting/connected are.
+        assert!(!guest.is_joined("zed"));
+        guest.set_leg("zed", LegState::Connecting).unwrap();
+        assert!(guest.is_joined("zed"));
+        assert_eq!(guest.joined_peer_ids(), vec!["zed".to_string()]);
+        guest.set_leg("zed", LegState::Failed).unwrap();
+        assert!(!guest.is_joined("zed"));
+        assert!(guest.joined_peer_ids().is_empty());
+    }
+
+    #[test]
+    fn leg_demands_count_forwarded_stream_copies() {
+        let mut call = video_call();
+        for peer in ["a", "b", "c"] {
+            call.admit(peer, 0).unwrap();
+        }
+        // Invitees are not sources yet: one copy per leg.
+        assert!(call.leg_demands().iter().all(|leg| leg.stream_copies == 1));
+        assert_eq!(
+            call.estimated_uplink_bps(),
+            3 * (VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS)
+        );
+        // All joined: host sends every source to every
+        // neighbour (4 joined - 1 in each neighbour's
+        // component = 3 copies per leg, 9 total).
+        for peer in ["a", "b", "c"] {
+            call.set_leg(peer, LegState::Connected).unwrap();
+        }
+        let demands = call.leg_demands();
+        assert_eq!(demands.len(), 3);
+        assert!(demands.iter().all(|leg| leg.stream_copies == 3));
+        assert_eq!(
+            call.estimated_uplink_bps(),
+            9 * (VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS)
+        );
+        let budget = call.fanout_budget(Some(8_000_000));
+        assert_eq!(budget.copies, 3);
+        assert_eq!(budget.stream_copies, 9);
+    }
+
+    #[test]
+    fn left_tombstones_are_bounded_under_churn() {
+        let mut call = video_call();
+        for i in 0..(MAX_LEFT_TOMBSTONES + 50) {
+            let peer = format!("peer{i:05}");
+            call.admit(&peer, i as u64).unwrap();
+            call.leave(&peer).unwrap();
+        }
+        // Oldest tombstones pruned, recent ones retained;
+        // either way a bare Join is refused.
+        assert!(call.participant("peer00000").is_none());
+        let recent = format!("peer{:05}", MAX_LEFT_TOMBSTONES + 49);
+        assert!(call.participant(&recent).is_some());
+        assert!(
+            call.apply_signal("peer00000", &GroupCallSignal::Join, 0)
+                .is_err()
+        );
+        assert_eq!(call.participant_count(), 1);
+    }
+
+    #[test]
     fn signals_enforce_membership() {
         let id = Uuid::now_v7();
         let mut call = GroupCallSession::new(id, GroupCallKind::Audio, "me", 0).unwrap();
@@ -970,6 +1298,21 @@ mod tests {
                 "a",
                 &GroupCallSignal::Invite {
                     call_id: Uuid::now_v7(),
+                    kind: GroupCallKind::Audio
+                },
+                0
+            )
+            .is_err()
+        );
+        // Only the host's Invite is accepted: a stranger
+        // (or roster member) replaying the matching call
+        // id/kind is not the host. Here local "me" is host,
+        // so a remote Invite naming this call is refused.
+        assert!(
+            call.apply_signal(
+                "a",
+                &GroupCallSignal::Invite {
+                    call_id: id,
                     kind: GroupCallKind::Audio
                 },
                 0

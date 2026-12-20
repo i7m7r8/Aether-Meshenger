@@ -8,13 +8,17 @@
 //! the host, each participant keeps peer connections only
 //! to its tree neighbours (parent + children), and every
 //! stream is forwarded along tree edges — each edge carries
-//! a stream once, so a phone's upload cost is bounded by
+//! a stream once, so a phone's *leg count* is bounded by
 //! its own fan-out, independent of how many people join.
-//! Depth grows logarithmically, so the 1,000th participant
-//! costs the same per phone as the 10th; quality (the
-//! encode rung, see `mesh_budget`) adapts to the fan-out a
-//! phone can actually afford instead of anyone being turned
-//! away.
+//! Upload bytes are not: an internal node forwards every
+//! joined source to most neighbours, so its stream-copy
+//! count (see [`RelayTree::stream_copies`]) grows with the
+//! number of joined sources. Depth grows logarithmically,
+//! and quality (the encode rung, see `mesh_budget`, which
+//! budgets per stream copy) adapts down as copies multiply
+//! instead of anyone being turned away — at very large
+//! rosters that honestly means audio-only, then over
+//! budget, never a rung the uplink cannot carry.
 //!
 //! This module is the deterministic topology core: given
 //! the roster and each node's relay capacity it computes
@@ -52,6 +56,21 @@ pub const MIN_RELAY_FANOUT: usize = 2;
 /// This bounds degree, never participants — depth absorbs
 /// growth.
 pub const MAX_RELAY_FANOUT: usize = 8;
+/// Largest peer id placed in the tree. The source tag
+/// ([`tag_payload`]) length-prefixes the id with one byte,
+/// so a longer id could never be tagged or forwarded;
+/// placing it anyway would create a node whose media is
+/// silently dropped (or, worse, sent untagged and
+/// misattributed to the leg peer). Capacities with empty
+/// or longer ids are ignored, never cloned into the tree
+/// maps — an anti-DoS bound on per-source allocation.
+pub const MAX_RELAY_PEER_ID_BYTES: usize = 255;
+
+/// Whether `peer_id` can be a tree node / relay source.
+#[must_use]
+pub fn valid_relay_peer_id(peer_id: &str) -> bool {
+    !peer_id.is_empty() && peer_id.len() <= MAX_RELAY_PEER_ID_BYTES
+}
 
 /// What one participant can contribute as a relay.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,11 +164,14 @@ impl RelayTree {
     /// computes identically from the roster alone, where
     /// one join/leave moves only O(fan-out) edges.
     /// Unwilling nodes claim last and publish no slots, so
-    /// they land as leaves. Every roster member is placed
+    /// they land as leaves. Every roster member with a
+    /// valid id ([`valid_relay_peer_id`]) is placed
     /// — there is no participant limit; if willing
     /// capacity runs out the remaining nodes attach under
     /// the least-loaded node anyway (quality adapts),
-    /// never rejected.
+    /// never rejected. A `root` absent from the roster
+    /// (host left/failed) is never invented as a ghost
+    /// node: the smallest roster id succeeds as root.
     #[must_use]
     pub fn build(root: &str, capacities: &[RelayCapacity], stream_bps: u64) -> Self {
         Self::build_seeded(root, capacities, stream_bps, &[])
@@ -170,13 +192,11 @@ impl RelayTree {
         stream_bps: u64,
         seed: &[u8],
     ) -> Self {
-        if !capacities.iter().any(|c| c.peer_id == root) {
-            let mut owned: Vec<RelayCapacity> = capacities.to_vec();
-            owned.push(RelayCapacity::new(root));
-            return Self::build_seeded(root, &owned, stream_bps, seed);
-        }
         let mut by_id: BTreeMap<&str, &RelayCapacity> = BTreeMap::new();
-        for capacity in capacities {
+        for capacity in capacities
+            .iter()
+            .filter(|capacity| valid_relay_peer_id(&capacity.peer_id))
+        {
             // Duplicate roster entries resolve the same way
             // regardless of input order (willing, then larger
             // fan-out, then larger uplink), so two phones
@@ -197,6 +217,37 @@ impl RelayTree {
                 by_id.insert(capacity.peer_id.as_str(), capacity);
             }
         }
+        // The root must be a roster member. A root missing
+        // from `capacities` is a host who left/failed (or was
+        // never invited): inventing a default-capacity ghost
+        // node for them — the previous behaviour — kept the
+        // departed host in every neighbour set, so legs and
+        // forwarded media kept targeting a dead peer and the
+        // tree stayed rooted through it. Instead the
+        // lexicographically smallest roster member succeeds
+        // as root; every phone holding the same roster picks
+        // the same successor with no negotiation. No valid
+        // capacities at all: a root-only tree when the root
+        // id itself is valid, else an empty tree.
+        let root: &str = if by_id.contains_key(root) {
+            root
+        } else if let Some(successor) = by_id.keys().next() {
+            successor
+        } else if valid_relay_peer_id(root) {
+            return Self {
+                root: root.to_string(),
+                parent: BTreeMap::new(),
+                children: BTreeMap::from([(root.to_string(), Vec::new())]),
+                depth: BTreeMap::from([(root.to_string(), 0)]),
+            };
+        } else {
+            return Self {
+                root: String::new(),
+                parent: BTreeMap::new(),
+                children: BTreeMap::new(),
+                depth: BTreeMap::new(),
+            };
+        };
         // Placement order: root first, then willing nodes by
         // fan-out descending, then unwilling leaves; peer id
         // breaks every tie so all phones agree.
@@ -434,10 +485,53 @@ impl RelayTree {
     }
 
     /// Degree (neighbour count) of `peer_id` — the bound on
-    /// its upload copies and leg count.
+    /// its leg count. (Upload *bytes* scale with
+    /// [`Self::stream_copies`], not degree alone.)
     #[must_use]
     pub fn degree(&self, peer_id: &str) -> usize {
-        self.neighbors(peer_id).len()
+        usize::from(self.parent.contains_key(peer_id)) + self.children_of(peer_id).len()
+    }
+
+    /// Stream copies `peer_id` uploads when every tree
+    /// member is a joined source: to each neighbour it
+    /// sends every source outside that neighbour's
+    /// component (its own stream to all neighbours, each
+    /// forwarded stream to all but the side it came from).
+    /// A leaf uploads 1 copy however large the call; an
+    /// internal node uploads roughly
+    /// `(degree - 1) * len` copies — this, not degree, is
+    /// what the uplink budget must divide by. `0` for an
+    /// unknown peer.
+    #[must_use]
+    pub fn stream_copies(&self, peer_id: &str) -> usize {
+        if !self.depth.contains_key(peer_id) {
+            return 0;
+        }
+        // Subtree sizes by descending depth (children are
+        // always deeper than their parent in a tree).
+        let mut by_depth: Vec<(&String, &usize)> = self.depth.iter().collect();
+        by_depth.sort_by(|a, b| b.1.cmp(a.1));
+        let mut subtree: BTreeMap<&str, usize> =
+            self.depth.keys().map(|id| (id.as_str(), 1)).collect();
+        for (id, _) in by_depth {
+            if let Some(parent) = self.parent.get(id.as_str()) {
+                let size = subtree.get(id.as_str()).copied().unwrap_or(1);
+                *subtree.entry(parent.as_str()).or_insert(1) += size;
+            }
+        }
+        let total = self.len();
+        let own_subtree = subtree.get(peer_id).copied().unwrap_or(1);
+        let mut copies = 0_usize;
+        if self.parent.contains_key(peer_id) {
+            // To the parent: every source in our subtree.
+            copies = copies.saturating_add(own_subtree);
+        }
+        for child in self.children_of(peer_id) {
+            // To a child: every source outside its subtree.
+            let child_subtree = subtree.get(child.as_str()).copied().unwrap_or(1);
+            copies = copies.saturating_add(total.saturating_sub(child_subtree));
+        }
+        copies
     }
 
     /// Largest degree in the tree.
@@ -462,9 +556,23 @@ impl RelayTree {
     /// is `local` itself): every other neighbour. Flooding
     /// along the tree this way delivers the stream to every
     /// participant exactly once per edge.
+    ///
+    /// Forwarding gate: a packet arriving from a peer who
+    /// is not a tree neighbour of `local` (and is not
+    /// `local` originating its own stream) is forwarded
+    /// nowhere. Without this, any leg peer — or a caller
+    /// bug naming a stranger — could have its packets
+    /// amplified to the whole neighbourhood; membership
+    /// of the *source* in the signed roster and authorship
+    /// verification are the caller's additional gates
+    /// before this topology gate.
     #[must_use]
     pub fn forwarding_targets(&self, local: &str, from: &str) -> Vec<String> {
-        self.neighbors(local)
+        let neighbors = self.neighbors(local);
+        if from != local && !neighbors.iter().any(|neighbor| neighbor == from) {
+            return Vec::new();
+        }
+        neighbors
             .into_iter()
             .filter(|neighbor| neighbor != from)
             .collect()
@@ -490,12 +598,16 @@ impl RelayTree {
         )
     }
 
-    /// Estimated upload for `peer_id` forwarding one stream
-    /// to its children plus its own stream to its parent:
-    /// bounded by degree, independent of roster size.
+    /// Estimated upload for `peer_id` when every tree
+    /// member sends one stream at `stream_bps`:
+    /// [`Self::stream_copies`] × `stream_bps`. Leg count
+    /// is degree-bounded, but forwarded copies grow with
+    /// the joined-source count for internal nodes, so
+    /// this estimate does too — the budget controller
+    /// adapts the rung down to fit, honestly.
     #[must_use]
     pub fn estimated_upload_bps(&self, peer_id: &str, stream_bps: u64) -> u64 {
-        let copies = u64::try_from(self.degree(peer_id)).unwrap_or(0);
+        let copies = u64::try_from(self.stream_copies(peer_id)).unwrap_or(u64::MAX);
         copies.saturating_mul(stream_bps)
     }
 }
@@ -515,13 +627,16 @@ pub const RELAY_TAG_MAGIC: &[u8; 4] = b"AER1";
 
 /// Prefix `payload` with its originating participant.
 /// `None` when the source id cannot be tagged (empty or
-/// longer than 255 bytes) — the caller must not send the
-/// packet untagged in relay mode, or the receiver would
-/// attribute it to the leg peer.
+/// longer than 255 bytes) or the codec payload is empty
+/// (an empty Opus/VP8 payload is never valid media;
+/// forwarding it would only amplify junk around the
+/// tree) — the caller must not send the packet untagged
+/// in relay mode, or the receiver would attribute it to
+/// the leg peer.
 #[must_use]
 pub fn tag_payload(source: &str, payload: &[u8]) -> Option<Vec<u8>> {
     let source = source.as_bytes();
-    if source.is_empty() || source.len() > u8::MAX as usize {
+    if source.is_empty() || source.len() > MAX_RELAY_PEER_ID_BYTES || payload.is_empty() {
         return None;
     }
     let mut out = Vec::with_capacity(5 + source.len() + payload.len());
@@ -543,7 +658,9 @@ pub fn untag_payload(payload: &[u8]) -> Option<(&str, &[u8])> {
         return None;
     }
     let source_len = payload[4] as usize;
-    if source_len == 0 || payload.len() < 5 + source_len {
+    // Strictly greater: a tag with no codec bytes after
+    // the source is malformed, not a silent stream.
+    if source_len == 0 || payload.len() <= 5 + source_len {
         return None;
     }
     let source = std::str::from_utf8(&payload[5..5 + source_len]).ok()?;
@@ -841,15 +958,89 @@ mod tests {
         // Untaggable sources refuse instead of sending bare.
         assert!(tag_payload("", &[1]).is_none());
         assert!(tag_payload(&"x".repeat(256), &[1]).is_none());
+        // Empty codec payload is not media: never tagged,
+        // never accepted as a tagged stream.
+        assert!(tag_payload("peer0042", &[]).is_none());
+        assert!(untag_payload(b"AER1\x02ab").is_none());
     }
 
     #[test]
-    fn upload_estimate_independent_of_roster_size() {
+    fn upload_copies_grow_with_sources_for_relays_not_leaves() {
+        // Leg count is degree-bounded at any roster size,
+        // but an internal relay forwards every joined
+        // source: its stream-copy count (and therefore
+        // upload at a fixed rung) grows with the roster.
+        // The budget must see that, not a degree-only
+        // estimate. A leaf only ever uploads its own
+        // stream: one copy at any size.
         let small = RelayTree::build("peer0000", &roster(10), 1_200_000);
         let huge = RelayTree::build("peer0000", &roster(5_000), 1_200_000);
+        assert_eq!(small.degree("peer0000"), huge.degree("peer0000"));
+        assert!(
+            huge.stream_copies("peer0000") > small.stream_copies("peer0000") * 10,
+            "root copies {} -> {}",
+            small.stream_copies("peer0000"),
+            huge.stream_copies("peer0000")
+        );
         assert_eq!(
-            small.estimated_upload_bps("peer0000", 1_200_000),
-            huge.estimated_upload_bps("peer0000", 1_200_000)
+            huge.estimated_upload_bps("peer0000", 40_000),
+            u64::try_from(huge.stream_copies("peer0000")).unwrap() * 40_000
+        );
+        let leaf = (0..5_000)
+            .map(|i| format!("peer{i:04}"))
+            .find(|id| huge.children_of(id).is_empty() && id != "peer0000")
+            .unwrap();
+        assert_eq!(huge.stream_copies(&leaf), 1);
+        assert_eq!(huge.stream_copies("stranger"), 0);
+    }
+
+    #[test]
+    fn departed_root_is_never_invented_as_ghost() {
+        // Host left: roster no longer contains the root.
+        // The smallest roster member succeeds; the departed
+        // host appears nowhere (no leg, no forwarding).
+        let capacities: Vec<RelayCapacity> = ["bob", "carol", "dave"]
+            .iter()
+            .map(|id| RelayCapacity::new(id))
+            .collect();
+        let tree = RelayTree::build_seeded("alice-host", &capacities, 40_000, b"call");
+        assert_eq!(tree.root(), "bob");
+        assert_eq!(tree.len(), 3);
+        assert!(tree.depth_of("alice-host").is_none());
+        for id in ["bob", "carol", "dave"] {
+            assert!(!tree.neighbors(id).iter().any(|n| n == "alice-host"));
+        }
+        // Invalid ids are never placed or cloned in.
+        let mut capacities = roster(5);
+        capacities.push(RelayCapacity::new(""));
+        capacities.push(RelayCapacity::new(&"x".repeat(256)));
+        let tree = RelayTree::build("peer0000", &capacities, 40_000);
+        assert_eq!(tree.len(), 5);
+        // No valid capacities: root-only / empty, no panic.
+        assert_eq!(RelayTree::build("solo", &[], 40_000).len(), 1);
+        assert!(RelayTree::build("", &[], 40_000).is_empty());
+    }
+
+    #[test]
+    fn forwarding_from_non_neighbour_is_refused() {
+        let tree = RelayTree::build("peer0000", &roster(50), 40_000);
+        let local = "peer0000";
+        // A stranger's packet amplifies nowhere.
+        assert!(tree.forwarding_targets(local, "stranger").is_empty());
+        // A non-neighbour roster member likewise.
+        let non_neighbour = (0..50)
+            .map(|i| format!("peer{i:04}"))
+            .find(|id| id != local && !tree.neighbors(local).contains(id))
+            .unwrap();
+        assert!(tree.forwarding_targets(local, &non_neighbour).is_empty());
+        // Originating locally and arriving from a neighbour
+        // still flood to the other neighbours.
+        assert_eq!(tree.forwarding_targets(local, local), tree.neighbors(local));
+        let neighbour = tree.neighbors(local)[0].clone();
+        assert!(
+            !tree
+                .forwarding_targets(local, &neighbour)
+                .contains(&neighbour)
         );
     }
 }

@@ -200,9 +200,10 @@ pub use rotation::{
     apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
 };
 pub use sframe::{
-    MAX_FRAMES_PER_EPOCH, SFRAME_AUTHORSHIP_SIG_LEN, SFRAME_HEADER_LEN, SFRAME_MAGIC,
-    SFRAME_OVERHEAD, SFRAME_REPLAY_WINDOW, SFRAME_SIGNED_OVERHEAD, SFRAME_TAG_LEN,
-    SframeAuthorshipConfig, SframeContext, SframeError, is_sealed,
+    MAX_FRAMES_PER_EPOCH, MAX_PREVIOUS_EPOCH_PACKETS, MAX_SFRAME_PLAINTEXT_BYTES,
+    MAX_SFRAME_SEALED_BYTES, MAX_SFRAME_SOURCE_ID_BYTES, SFRAME_AUTHORSHIP_SIG_LEN,
+    SFRAME_HEADER_LEN, SFRAME_MAGIC, SFRAME_OVERHEAD, SFRAME_REPLAY_WINDOW, SFRAME_SIGNED_OVERHEAD,
+    SFRAME_TAG_LEN, SframeAuthorshipConfig, SframeContext, SframeError, is_sealed,
 };
 pub use spatial::{
     MAX_ITD_SAMPLES, MAX_SEAT_ANGLE_DEG, Seat, SpatialVoice, equal_power_gains, seat_for,

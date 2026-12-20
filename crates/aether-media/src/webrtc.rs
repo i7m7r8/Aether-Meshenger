@@ -122,8 +122,64 @@ impl IceConfig {
         }
     }
 
+    /// Validate user-configured ICE servers. A malformed TURN
+    /// URL must fail the call setup loudly: silently dropping
+    /// it would fall back to direct candidates and leak the
+    /// address the user configured a relay to hide. Bounds
+    /// also cap what a corrupt settings store can make the
+    /// ICE agent resolve / contact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an overlong / wrong-scheme /
+    /// whitespace-bearing server URL or credential, or too
+    /// many STUN servers.
+    pub fn validate(&self) -> Result<()> {
+        const MAX_STUN_SERVERS: usize = 4;
+        const MAX_ICE_URL_BYTES: usize = 512;
+        const MAX_TURN_CREDENTIAL_BYTES: usize = 512;
+        let url_ok = |url: &str, schemes: &[&str]| {
+            url.len() <= MAX_ICE_URL_BYTES
+                && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                && schemes.iter().any(|scheme| {
+                    url.get(..scheme.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+                        && url.len() > scheme.len()
+                })
+        };
+        if self.stun_urls.len() > MAX_STUN_SERVERS
+            || self
+                .stun_urls
+                .iter()
+                .filter(|url| !url.trim().is_empty())
+                .any(|url| !url_ok(url.trim(), &["stun:", "stuns:"]))
+        {
+            return Err(MediaError::Invalid(
+                "invalid STUN server configuration".into(),
+            ));
+        }
+        if self.turn.is_configured()
+            && (!url_ok(self.turn.url.trim(), &["turn:", "turns:"])
+                || self.turn.username.len() > MAX_TURN_CREDENTIAL_BYTES
+                || self.turn.credential.expose_secret().len() > MAX_TURN_CREDENTIAL_BYTES)
+        {
+            return Err(MediaError::Invalid(
+                "invalid TURN server configuration".into(),
+            ));
+        }
+        if self.relay_only && !self.turn.is_configured() {
+            // Not an error: fail-closed by design (see
+            // `use_relay_only`) — the call simply cannot
+            // connect rather than leaking direct.
+        }
+        Ok(())
+    }
+
     /// The `RTCIceServer` list for this configuration: the STUN
     /// servers first, then the TURN server when configured.
+    /// Invalid entries are filtered here as defence in depth;
+    /// `create_peer_connection_configured` rejects them first
+    /// via [`IceConfig::validate`].
     #[must_use]
     pub fn ice_servers(&self) -> Vec<RTCIceServer> {
         // Always-relay: no STUN either — a STUN query would hand
@@ -137,14 +193,15 @@ impl IceConfig {
         let mut servers: Vec<RTCIceServer> = stun_urls
             .iter()
             .filter(|url| !url.trim().is_empty())
+            .take(4)
             .map(|url| RTCIceServer {
-                urls: vec![url.clone()],
+                urls: vec![url.trim().to_string()],
                 ..Default::default()
             })
             .collect();
-        if self.turn.is_configured() {
+        if self.turn.is_configured() && self.validate().is_ok() {
             servers.push(RTCIceServer {
-                urls: vec![self.turn.url.clone()],
+                urls: vec![self.turn.url.trim().to_string()],
                 username: self.turn.username.clone(),
                 credential: self.turn.credential.expose_secret().to_string(),
             });
@@ -179,16 +236,17 @@ impl IceConfig {
 /// The `typ` value of an ICE candidate string
 /// (`candidate:… typ <type> …`), parsed by field position.
 fn candidate_type(candidate: &str) -> Option<&str> {
-    let candidate = candidate
-        .trim()
-        .strip_prefix("a=")
-        .unwrap_or(candidate.trim());
-    let rest = candidate.strip_prefix("candidate:")?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    if fields.len() < 8 || fields[6] != "typ" {
+    if candidate.len() > 1024 {
         return None;
     }
-    Some(fields[7])
+    let candidate = candidate.trim();
+    let candidate = candidate.strip_prefix("a=").unwrap_or(candidate);
+    let rest = candidate.strip_prefix("candidate:")?;
+    let mut fields = rest.split_whitespace();
+    if fields.nth(6)? != "typ" {
+        return None;
+    }
+    fields.next()
 }
 
 /// Strip the `raddr` / `rport` extension pair from a locally
@@ -226,20 +284,116 @@ fn strip_related_address(candidate: &str) -> String {
 /// inline; trickled candidates get the same treatment in
 /// `on_ice_candidate`.
 fn strip_sdp_related_addresses(sdp: &str) -> String {
+    strip_local_sdp(sdp, false)
+}
+
+/// Sanitise locally generated SDP before it is signalled:
+/// strip candidate `raddr`/`rport`, drop candidates the
+/// peer's policy would refuse, rewrite the `o=`/`c=`
+/// connection addresses to the unspecified address (they can
+/// carry our LAN/public IP even when every candidate is a
+/// relay candidate), and drop `a=rtcp:` (same leak; RTCP is
+/// multiplexed onto the RTP candidate). In always-relay mode
+/// only `typ relay` candidates survive — an offer/answer
+/// created after gathering started (ICE restart above all)
+/// carries candidates inline, and signalling a host/srflx
+/// candidate there would defeat the relay policy the
+/// trickle path enforces.
+fn strip_local_sdp(sdp: &str, relay_only: bool) -> String {
     let mut out = String::with_capacity(sdp.len());
     for line in sdp.lines() {
-        if line.trim_start().starts_with("a=candidate:") {
-            let candidate = strip_related_address(line.trim());
-            if !remote_ice_candidate_allowed(&candidate) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("a=candidate:") {
+            let candidate = strip_related_address(trimmed);
+            if !remote_ice_candidate_allowed(&candidate)
+                || (relay_only && candidate_type(&candidate) != Some("relay"))
+            {
                 continue;
             }
             out.push_str(&candidate);
+        } else if trimmed.starts_with("a=rtcp:") {
+            continue;
+        } else if let Some(rest) = trimmed.strip_prefix("c=") {
+            // c=IN IP4 <addr> / c=IN IP6 <addr>
+            let mut fields = rest.split_whitespace();
+            match (fields.next(), fields.next()) {
+                (Some(net), Some(kind)) => {
+                    out.push_str(&format!(
+                        "c={net} {kind} {}",
+                        if kind.eq_ignore_ascii_case("IP6") {
+                            "::"
+                        } else {
+                            "0.0.0.0"
+                        }
+                    ));
+                }
+                _ => continue,
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("o=") {
+            // o=<user> <sess-id> <sess-version> IN IP4 <addr>
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if fields.len() >= 6 {
+                out.push_str(&format!(
+                    "o={} {} {} {} {} {}",
+                    fields[0],
+                    fields[1],
+                    fields[2],
+                    fields[3],
+                    fields[4],
+                    if fields[4].eq_ignore_ascii_case("IP6") {
+                        "::"
+                    } else {
+                        "0.0.0.0"
+                    }
+                ));
+            } else {
+                out.push_str(line);
+            }
         } else {
             out.push_str(line);
         }
         out.push_str("\r\n");
     }
     out
+}
+
+/// Relay-only flag per live peer connection, so
+/// `create_offer` / `create_answer` / ICE-restart offers —
+/// which receive only the connection, not the `IceConfig` —
+/// can strip non-relay candidates from inline SDP. Weak
+/// references: entries for dropped connections are pruned on
+/// the next insert/lookup, so the registry cannot leak.
+type RelayRegistry = Vec<(usize, std::sync::Weak<dyn PeerConnection>, bool)>;
+static RELAY_REGISTRY: std::sync::OnceLock<std::sync::Mutex<RelayRegistry>> =
+    std::sync::OnceLock::new();
+
+fn register_relay_only(pc: &Arc<dyn PeerConnection>, relay_only: bool) {
+    let registry = RELAY_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut guard) = registry.lock() {
+        guard.retain(|(_, weak, _)| weak.upgrade().is_some());
+        let key = Arc::as_ptr(pc) as *const () as usize;
+        guard.retain(|(existing, _, _)| *existing != key);
+        guard.push((key, Arc::downgrade(pc), relay_only));
+    }
+}
+
+fn pc_relay_only(pc: &Arc<dyn PeerConnection>) -> bool {
+    let Some(registry) = RELAY_REGISTRY.get() else {
+        return false;
+    };
+    let Ok(mut guard) = registry.lock() else {
+        // A poisoned registry must not silently downgrade
+        // always-relay to direct: fail closed.
+        return true;
+    };
+    guard.retain(|(_, weak, _)| weak.upgrade().is_some());
+    let key = Arc::as_ptr(pc) as *const () as usize;
+    guard
+        .iter()
+        .find(|(existing, weak, _)| {
+            *existing == key && weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, pc))
+        })
+        .is_some_and(|(_, _, relay_only)| *relay_only)
 }
 
 /// An SDP offer / answer, as carried over P2P messaging.
@@ -260,7 +414,9 @@ impl SdpOffer {
     /// section the caller never offered.
     #[must_use]
     pub fn has_video(&self) -> bool {
-        self.sdp.contains("m=video")
+        self.sdp
+            .lines()
+            .any(|line| line.trim_start().starts_with("m=video "))
     }
 }
 
@@ -400,23 +556,30 @@ impl RemoteTrackSink {
         self.sender.clone()
     }
 
-    /// Send one remote-track payload. Silently drops the payload
-    /// when no receiver is listening any more.
+    /// Send one remote-track payload. Drops (never blocks)
+    /// when the queue is full, the payload is oversized, or
+    /// the kind is not audio/video: this is live media, and a
+    /// producer blocked on a full sink leaks its task once
+    /// the pipeline stops consuming.
     pub async fn send(&self, kind: &str, payload: Vec<u8>) {
-        let _ = self
-            .sender
-            .send(RemoteTrackPayload::new(kind, payload))
-            .await;
+        self.try_send_payload(RemoteTrackPayload::new(kind, payload));
+    }
+
+    fn try_send_payload(&self, payload: RemoteTrackPayload) {
+        const MAX_RTP_PAYLOAD_BYTES: usize = 16 * 1024;
+        if payload.payload.len() > MAX_RTP_PAYLOAD_BYTES
+            || (payload.kind != "audio" && payload.kind != "video")
+        {
+            return;
+        }
+        let _ = self.sender.try_send(payload);
     }
 
     /// Send one payload with its RTP header facts.
     pub async fn send_rtp(&self, kind: &str, payload: Vec<u8>, sequence: u16, timestamp: u32) {
-        let _ = self
-            .sender
-            .send(RemoteTrackPayload::with_rtp(
-                kind, payload, sequence, timestamp,
-            ))
-            .await;
+        self.try_send_payload(RemoteTrackPayload::with_rtp(
+            kind, payload, sequence, timestamp,
+        ));
     }
 
     /// Send one payload with sequence, timestamp, marker.
@@ -428,12 +591,9 @@ impl RemoteTrackSink {
         timestamp: u32,
         marker: bool,
     ) {
-        let _ = self
-            .sender
-            .send(RemoteTrackPayload::with_rtp_marker(
-                kind, payload, sequence, timestamp, marker,
-            ))
-            .await;
+        self.try_send_payload(RemoteTrackPayload::with_rtp_marker(
+            kind, payload, sequence, timestamp, marker,
+        ));
     }
 
     /// Receive the next remote-track payload, or `None` when the
@@ -585,7 +745,11 @@ impl PeerConnectionEventHandler for CallEventHandler {
         let Ok(json) = serde_json::to_string(&init) else {
             return;
         };
-        let _ = signalling.send(CallSignaling::IceCandidate(json)).await;
+        // Drop, never block the ICE driver task on a full
+        // signalling channel: later candidates (and the
+        // end-of-candidates marker) still get through once
+        // the app drains it.
+        let _ = signalling.try_send(CallSignaling::IceCandidate(json));
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
@@ -616,7 +780,15 @@ impl PeerConnectionEventHandler for CallEventHandler {
             self.active_track_pumps.fetch_sub(1, Ordering::AcqRel);
             return;
         }
-        let active_track_pumps = Arc::clone(&self.active_track_pumps);
+        // Decrement on drop, not only on clean exit: a
+        // panicking pump must not leak its slot forever.
+        struct PumpSlot(Arc<AtomicUsize>);
+        impl Drop for PumpSlot {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let slot = PumpSlot(Arc::clone(&self.active_track_pumps));
         // Spawn the pump on the captured runtime handle when
         // there is one; only fall back to the ambient `tokio::
         // spawn` for handlers built outside a runtime (which
@@ -655,14 +827,20 @@ impl PeerConnectionEventHandler for CallEventHandler {
                     ));
                 }
             }
-            active_track_pumps.fetch_sub(1, Ordering::AcqRel);
+            drop(slot);
         };
         match &self.spawn_handle {
             Some(handle) => {
                 handle.spawn(pump);
             }
             None => {
-                tokio::spawn(pump);
+                // Never `tokio::spawn` blindly: on a driver
+                // thread without a tokio context it panics
+                // and kills the driver. Drop the track
+                // instead (the slot guard frees the count).
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(pump);
+                }
             }
         }
     }
@@ -755,6 +933,7 @@ pub async fn create_peer_connection_configured(
     connected: Option<Arc<AtomicBool>>,
     ice: &IceConfig,
 ) -> Result<Arc<dyn PeerConnection>> {
+    ice.validate()?;
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_default_codecs()
@@ -805,7 +984,9 @@ pub async fn create_peer_connection_configured(
         .build()
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
-    Ok(Arc::new(pc))
+    let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+    register_relay_only(&pc, ice.use_relay_only());
+    Ok(pc)
 }
 
 /// Add an Opus audio track to a peer connection and return it so
@@ -860,7 +1041,7 @@ pub async fn create_offer(pc: &Arc<dyn PeerConnection>) -> Result<SdpOffer> {
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = strip_sdp_related_addresses(&offer.sdp);
+    let sdp = strip_local_sdp(&offer.sdp, pc_relay_only(pc));
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -887,7 +1068,7 @@ pub async fn create_ice_restart_offer(pc: &Arc<dyn PeerConnection>) -> Result<Sd
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = strip_sdp_related_addresses(&offer.sdp);
+    let sdp = strip_local_sdp(&offer.sdp, pc_relay_only(pc));
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -1080,14 +1261,78 @@ fn sanitize_remote_sdp(sdp: &str) -> Result<String> {
     if sdp.is_empty() || sdp.len() > MAX_REMOTE_SDP_BYTES {
         return Err(MediaError::WebRtc("remote SDP size out of range".into()));
     }
+    // Structural caps, not just bytes: 256 KiB of tiny
+    // m-lines would otherwise make the stack allocate
+    // thousands of transceivers / remote tracks. A real
+    // audio+video(+data) offer has a handful of each.
+    const MAX_SDP_LINES: usize = 4096;
+    const MAX_MEDIA_SECTIONS: usize = 16;
+    const MAX_SDP_CANDIDATES: usize = 256;
+    let mut lines = 0usize;
+    let mut media_sections = 0usize;
+    let mut candidates = 0usize;
     let mut out = String::with_capacity(sdp.len());
     for line in sdp.lines() {
+        lines += 1;
+        if lines > MAX_SDP_LINES {
+            return Err(MediaError::WebRtc("remote SDP has too many lines".into()));
+        }
         let trimmed = line.trim();
-        if trimmed.starts_with("a=candidate:") && !remote_ice_candidate_allowed(trimmed) {
+        if trimmed.starts_with("m=") {
+            media_sections += 1;
+            if media_sections > MAX_MEDIA_SECTIONS {
+                return Err(MediaError::WebRtc(
+                    "remote SDP has too many media sections".into(),
+                ));
+            }
+        }
+        if trimmed.starts_with("a=candidate:") {
+            candidates += 1;
+            if candidates > MAX_SDP_CANDIDATES {
+                return Err(MediaError::WebRtc(
+                    "remote SDP has too many candidates".into(),
+                ));
+            }
+            if !remote_ice_candidate_allowed(trimmed) {
+                continue;
+            }
+        }
+        if trimmed.starts_with("a=rtcp:") {
+            // An rtcp address is probed like a candidate;
+            // RTCP is multiplexed, so drop the line rather
+            // than letting it aim probes at loopback /
+            // metadata addresses the candidate check refused.
             continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("c=") {
+            // The connection address can be synthesised into
+            // a default candidate by some stacks: rewrite it
+            // to unspecified, ICE candidates carry the real
+            // addresses (already policy-checked above).
+            let mut fields = rest.split_whitespace();
+            match (fields.next(), fields.next()) {
+                (Some(net), Some(kind)) => {
+                    out.push_str(&format!(
+                        "c={net} {kind} {}",
+                        if kind.eq_ignore_ascii_case("IP6") {
+                            "::"
+                        } else {
+                            "0.0.0.0"
+                        }
+                    ));
+                    out.push_str("\r\n");
+                    continue;
+                }
+                _ => continue,
+            }
         }
         out.push_str(line);
         out.push_str("\r\n");
+    }
+    if media_sections == 0 {
+        return Err(MediaError::WebRtc(
+            "remote SDP without a media section".into(),
+        ));
     }
     Ok(out)
 }
@@ -1099,6 +1344,9 @@ fn sanitize_remote_sdp(sdp: &str) -> Result<String> {
 /// Returns an error if the offer does not parse or cannot be
 /// applied.
 pub async fn set_remote_offer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Result<()> {
+    if offer.sdp_type != "offer" {
+        return Err(MediaError::WebRtc("SDP type is not offer".into()));
+    }
     let desc = RTCSessionDescription::offer(sanitize_remote_sdp(&offer.sdp)?)
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     pc.set_remote_description(desc)
@@ -1120,7 +1368,7 @@ pub async fn create_answer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Re
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = answer.sdp_type.to_string();
-    let sdp = strip_sdp_related_addresses(&answer.sdp);
+    let sdp = strip_local_sdp(&answer.sdp, pc_relay_only(pc));
     pc.set_local_description(answer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -1153,6 +1401,9 @@ pub async fn rollback_local_offer(pc: &Arc<dyn PeerConnection>) -> Result<()> {
 /// Returns an error if the answer does not parse or cannot be
 /// applied.
 pub async fn handle_answer(pc: &Arc<dyn PeerConnection>, answer: &SdpOffer) -> Result<()> {
+    if answer.sdp_type != "answer" {
+        return Err(MediaError::WebRtc("SDP type is not answer".into()));
+    }
     let desc = RTCSessionDescription::answer(sanitize_remote_sdp(&answer.sdp)?)
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     pc.set_remote_description(desc)
@@ -1282,6 +1533,12 @@ fn ip_may_be_probed(address: std::net::IpAddr) -> bool {
             !(ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
+                // Deprecated site-local fec0::/10.
+                || (segments[0] & 0xffc0) == 0xfec0
+                // 2001:0000::/23 special-purpose (Teredo,
+                // benchmarking, AMT, AS112, ORCHID): none is
+                // a reachable peer address.
+                || (segments[0] == 0x2001 && segments[1] < 0x0200)
                 || segments[..2] == [0x2001, 0x0db8]
                 // Teredo 2001:0000::/32 tunnels to an
                 // embedded, obfuscated IPv4 endpoint, and
@@ -1314,7 +1571,20 @@ pub async fn handle_ice_candidate(
     }
     let init: RTCIceCandidateInit =
         serde_json::from_str(candidate_json).map_err(|e| MediaError::WebRtc(e.to_string()))?;
-    if !remote_ice_candidate_allowed(&init.candidate) {
+    if init.sdp_mid.as_ref().is_some_and(|mid| mid.len() > 256)
+        || init
+            .username_fragment
+            .as_ref()
+            .is_some_and(|ufrag| ufrag.len() > 256)
+    {
+        return Err(MediaError::WebRtc(
+            "ICE candidate field size out of range".into(),
+        ));
+    }
+    // An empty candidate is the end-of-candidates marker:
+    // apply it so ICE can finish gathering checks instead
+    // of waiting for a timeout.
+    if !init.candidate.is_empty() && !remote_ice_candidate_allowed(&init.candidate) {
         return Ok(());
     }
     pc.add_ice_candidate(init)
@@ -2852,6 +3122,19 @@ mod tests {
         assert!(!config.candidate_may_be_signalled(
             "candidate:1 1 udp 1 192.168.0.5 5000 typ host generation 0 note typ relay"
         ));
+        // Inline SDP in always-relay mode: host/srflx
+        // candidates and the o=/c= addresses must not leak.
+        let inline = "v=0\r\no=- 1 1 IN IP4 192.168.0.5\r\nc=IN IP4 192.168.0.5\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 1 192.168.0.5 5000 typ host\r\na=candidate:2 1 udp 1 45.67.89.11 3478 typ relay raddr 192.168.0.5 rport 5000\r\na=rtcp:5001 IN IP4 192.168.0.5\r\n";
+        let stripped = strip_local_sdp(inline, true);
+        assert!(!stripped.contains("192.168.0.5"), "{stripped}");
+        assert!(stripped.contains("typ relay"), "{stripped}");
+        assert!(stripped.contains("c=IN IP4 0.0.0.0"), "{stripped}");
+        // Remote SDP: c=/a=rtcp cannot smuggle a probe target.
+        let remote = sanitize_remote_sdp(
+            "v=0\r\nc=IN IP4 169.254.169.254\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp:80 IN IP4 169.254.169.254\r\n",
+        )
+        .unwrap();
+        assert!(!remote.contains("169.254.169.254"), "{remote}");
     }
 
     #[test]
