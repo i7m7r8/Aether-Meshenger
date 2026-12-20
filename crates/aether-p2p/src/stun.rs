@@ -162,7 +162,7 @@ fn parse_address_attr(value: &[u8], xor: bool, txid: &[u8; 12]) -> Option<Socket
 }
 
 /// NAT mapping behaviour inferred from STUN answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NatMapping {
     /// Same reflexive address seen by two servers: hole-punching
     /// with the published reflexive address can work.
@@ -173,6 +173,7 @@ pub enum NatMapping {
     /// or same-LAN. Reported honestly, never hidden.
     Symmetric,
     /// Only one server answered; cannot classify.
+    #[default]
     Unknown,
 }
 
@@ -183,7 +184,7 @@ pub enum NatMapping {
 /// dials us) is a small step from the published samples, so a
 /// dialer can spray the predicted window and land the
 /// simultaneous-open hole-punch even behind symmetric NAT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PortAllocation {
     /// Same external port for every destination (cone).
     Preserved,
@@ -194,6 +195,7 @@ pub enum PortAllocation {
     /// or peer-relay can connect.
     Random,
     /// Fewer than two samples; cannot infer.
+    #[default]
     Unknown,
 }
 

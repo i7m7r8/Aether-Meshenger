@@ -273,6 +273,18 @@ struct DialSlot {
     last_failure: Option<(std::time::Instant, String)>,
 }
 
+/// Published STUN reflexive state (see `Node::reflexive`).
+#[derive(Debug, Default)]
+struct ReflexiveState {
+    addr: Option<SocketAddr>,
+    /// Every sample currently published via
+    /// `add_external_addr`, so a refresh can remove exactly
+    /// the stale set.
+    published: Vec<SocketAddr>,
+    nat_kind: crate::stun::NatMapping,
+    port_allocation: crate::stun::PortAllocation,
+}
+
 pub struct Node {
     endpoint: Endpoint,
     router: Router,
@@ -286,16 +298,13 @@ pub struct Node {
     /// fallback when 42420 was taken). Advertised addresses carry
     /// this port — never an assumed one.
     bound_port: u16,
-    /// STUN reflexive address for the canonical socket, when
-    /// discovered and published as an external address.
-    reflexive_addr: Option<SocketAddr>,
-    /// NAT mapping behaviour from STUN classification; symmetric
-    /// (CGNAT) means the reflexive port likely will not
-    /// hole-punch and peer-relay/LAN is the honest fallback.
-    nat_kind: crate::stun::NatMapping,
-    /// External-port allocation behaviour (sequential step
-    /// etc.) from STUN samples; diagnostics + prediction.
-    port_allocation: crate::stun::PortAllocation,
+    /// STUN reflexive state for the canonical socket, shared
+    /// with the network-change refresh task: a WiFi<->mobile
+    /// handover invalidates the bind-time mapping, so the
+    /// watchdog re-probes and swaps the published external
+    /// addresses instead of leaving a stale reflexive address
+    /// in the DHT record for the whole session.
+    reflexive: std::sync::Arc<std::sync::Mutex<ReflexiveState>>,
     /// Why DHT discovery is unavailable in `WithDht` mode when
     /// `dht` is `None`: the DHT node itself failed to start (e.g.
     /// no UDP socket could be bound). `None` in any other mode.
@@ -433,6 +442,7 @@ impl Node {
         // Publish the reflexive address only when the endpoint
         // actually holds the canonical socket the STUN probe
         // mapped; on ephemeral fallback it would be a wrong guess.
+        let mut published_reflexive: Vec<SocketAddr> = Vec::new();
         let reflexive_addr = if bound_port == crate::endpoints::CANONICAL_PORT {
             // Publish every reflexive sample, not just the
             // first: a dialer infers our allocator step from
@@ -440,11 +450,13 @@ impl Node {
             // get when we dial it (simultaneous-open punch).
             for addr in reflexive_samples.iter().take(4) {
                 endpoint.add_external_addr(*addr).await;
+                published_reflexive.push(*addr);
             }
             if reflexive_samples.is_empty()
                 && let Some(addr) = reflexive
             {
                 endpoint.add_external_addr(addr).await;
+                published_reflexive.push(addr);
             }
             reflexive
         } else {
@@ -500,9 +512,12 @@ impl Node {
             mode,
             dht,
             bound_port,
-            reflexive_addr,
-            nat_kind,
-            port_allocation,
+            reflexive: std::sync::Arc::new(std::sync::Mutex::new(ReflexiveState {
+                addr: reflexive_addr,
+                published: published_reflexive,
+                nat_kind,
+                port_allocation,
+            })),
             dht_error,
             dial_gate: Arc::new(DialGate::new(DEFAULT_MAX_CONCURRENT_DIALS)),
             connections: Mutex::new(HashMap::new()),
@@ -1300,7 +1315,79 @@ impl Node {
     /// mode, when STUN did not answer, or on ephemeral fallback.
     #[must_use]
     pub fn reflexive_addr(&self) -> Option<SocketAddr> {
-        self.reflexive_addr
+        self.reflexive.lock().ok().and_then(|state| state.addr)
+    }
+
+    /// Network-change watchdog hook: the interface set changed
+    /// (WiFi<->mobile handover, VPN up/down), so every pooled
+    /// QUIC connection is bound to a dead path and the
+    /// bind-time STUN mapping is stale. Drop the pool at once
+    /// (next send redials on the new path instead of waiting
+    /// out a stream-open timeout on a silently dead
+    /// connection) and re-probe STUN in the background,
+    /// swapping the published external addresses so the DHT
+    /// record stops advertising the old network's reflexive
+    /// address. No-op re-probe outside DHT mode / on the
+    /// ephemeral fallback port, where no reflexive address
+    /// was ever published.
+    pub fn on_network_change(&self) {
+        if let Ok(mut pool) = self.connections.lock() {
+            for (_, conn) in pool.drain() {
+                conn.close(0u32.into(), b"network change");
+            }
+        }
+        if self.mode != NodeMode::WithDht || self.bound_port != crate::endpoints::CANONICAL_PORT {
+            return;
+        }
+        let endpoint = self.endpoint.clone();
+        let reflexive = self.reflexive.clone();
+        tokio::spawn(async move {
+            let probed =
+                crate::stun::discover_reflexive_canonical_classified(Duration::from_millis(1500))
+                    .await;
+            let Some(probed) = probed else {
+                // New network gives no STUN answer (offline /
+                // blocked): withdraw the stale samples rather
+                // than keep advertising a dead address.
+                let stale = reflexive
+                    .lock()
+                    .map(|mut state| {
+                        state.addr = None;
+                        std::mem::take(&mut state.published)
+                    })
+                    .unwrap_or_default();
+                for addr in stale {
+                    endpoint.remove_external_addr(&addr).await;
+                }
+                warn!("network change: STUN re-probe unanswered, stale reflexive withdrawn");
+                return;
+            };
+            let mut fresh: Vec<SocketAddr> = probed.samples.iter().take(4).copied().collect();
+            if fresh.is_empty() {
+                fresh.push(probed.addr);
+            }
+            for addr in &fresh {
+                endpoint.add_external_addr(*addr).await;
+            }
+            let stale = reflexive
+                .lock()
+                .map(|mut state| {
+                    state.addr = Some(probed.addr);
+                    state.nat_kind = probed.nat;
+                    state.port_allocation = probed.allocation;
+                    std::mem::replace(&mut state.published, fresh.clone())
+                })
+                .unwrap_or_default();
+            for addr in stale {
+                if !fresh.contains(&addr) {
+                    endpoint.remove_external_addr(&addr).await;
+                }
+            }
+            info!(
+                "network change: reflexive refreshed to {} (NAT {:?})",
+                probed.addr, probed.nat
+            );
+        });
     }
 
     /// NAT mapping behaviour (STUN-classified). Symmetric means
@@ -1308,14 +1395,20 @@ impl Node {
     /// diagnostics instead of silent queue-forever.
     #[must_use]
     pub fn nat_kind(&self) -> crate::stun::NatMapping {
-        self.nat_kind
+        self.reflexive
+            .lock()
+            .map_or(crate::stun::NatMapping::Unknown, |state| state.nat_kind)
     }
 
     /// External-port allocation behaviour inferred from STUN
     /// samples (sequential step / random / preserved).
     #[must_use]
     pub fn port_allocation(&self) -> crate::stun::PortAllocation {
-        self.port_allocation
+        self.reflexive
+            .lock()
+            .map_or(crate::stun::PortAllocation::Unknown, |state| {
+                state.port_allocation
+            })
     }
 
     /// Remote addresses observed on incoming connections from
