@@ -3021,8 +3021,8 @@ async fn create_leg(
         GroupCallKind::Audio => MediaKind::Audio,
     };
     let pc = if first_leg {
-        let pc = match setup_call_media(state, signalling_tx, media_kind).await {
-            Ok(pc) => pc,
+        let pc = match setup_call_media(state, signalling_tx, media_kind, None).await {
+            Ok((pc, _, _)) => pc,
             Err(e) => {
                 let error = e.to_string();
                 diag_fail_leg(state, peer_id, setup_stage, Some(error.clone()));
