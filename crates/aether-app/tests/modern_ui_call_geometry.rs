@@ -15,10 +15,10 @@
 //! rewrite (Jami layout + Signal look) removed the teal duration
 //! pill and the "Tap to swap" hint: the duration is now bold
 //! white text in the header, the `PiP` floats bottom-right above
-//! the control bar, the muted button is dark red #7f1d1d
-//! (distinct from the End call red #dc2626), and the sharing
-//! button is accent-deep blue (distinct from the idle dark-grey
-//! button).
+//! the control bar, and an active toggle (muted / sharing) is a
+//! solid white circle with a dark icon (Signal style, see
+//! `CallButton` kind "active"), distinct from the idle
+//! translucent-white circles and the red End call circle.
 
 use aether::AppWindow;
 use slint::{ComponentHandle, SharedString};
@@ -143,37 +143,40 @@ fn call_refinements_paint_without_shrinking_the_call_screen() {
         "refined call screen should still paint, got {whole} painted pixels"
     );
 
-    // Active teal #00D09C (r 0, g 208, b 156): only an active
-    // toggle circle paints it in the bottom strip (y 620..800).
-    // The End call circle is red and the idle circles are
-    // translucent white, so neither matches.
-    let active_teal = |p: slint::Rgba8Pixel| p.r < 80 && p.g > 150 && p.b > 90 && p.b < 210;
-    let unmuted = count_in_band(&app, 620, 800, active_teal);
+    // Active toggle: a solid white #FFFFFF circle (52px at
+    // 360px wide, ~2,100px of disc) in the bottom strip
+    // (y 620..800). Idle circles are translucent white over the
+    // dark scrim and labels are #E8E8E8, so near-pure-white
+    // pixels there are only the idle icons' strokes; assert the
+    // differential so icon/label paint cannot mask a missing
+    // active disc.
+    let active_white = |p: slint::Rgba8Pixel| p.r > 240 && p.g > 240 && p.b > 240;
+    let unmuted = count_in_band(&app, 620, 800, active_white);
     assert!(
-        unmuted < 500,
-        "unmuted call should not paint the active tint, got {unmuted} teal pixels"
+        unmuted < 1_000,
+        "unmuted call should not paint an active disc, got {unmuted} white pixels"
     );
     app.set_call_muted(true);
     tick(200);
-    let muted = count_in_band(&app, 620, 800, active_teal);
+    let muted = count_in_band(&app, 620, 800, active_white);
     assert!(
-        muted > 1_000,
-        "muted call should tint the Mute button teal, got {muted} teal pixels"
+        muted > unmuted + 1_000,
+        "muted call should paint the white active Mute disc, got {muted} white pixels (unmuted {unmuted})"
     );
     app.set_call_muted(false);
     tick(200);
 
-    // Sharing: the same active teal on the Share circle.
-    let idle = count_in_band(&app, 620, 800, active_teal);
+    // Sharing: the same white active disc on the Share circle.
+    let idle = count_in_band(&app, 620, 800, active_white);
     assert!(
-        idle < 500,
-        "idle call should not paint the sharing tint, got {idle} teal pixels"
+        idle < 1_000,
+        "idle call should not paint an active disc, got {idle} white pixels"
     );
     app.set_call_sharing_screen(true);
     tick(200);
-    let sharing = count_in_band(&app, 620, 800, active_teal);
+    let sharing = count_in_band(&app, 620, 800, active_white);
     assert!(
-        sharing > 1_000,
-        "sharing call should tint the Share button teal, got {sharing} teal pixels"
+        sharing > idle + 1_000,
+        "sharing call should paint the white active Share disc, got {sharing} white pixels (idle {idle})"
     );
 }
