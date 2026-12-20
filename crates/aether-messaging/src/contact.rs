@@ -254,6 +254,41 @@ impl ContactBook {
         pending
     }
 
+    /// Peers whose request we sent and still await accept for.
+    /// The app retransmits these frames until accepted: the
+    /// first send often races session establishment (no
+    /// ratchet yet, frame dropped) or a dead address, and a
+    /// single best-effort send meant the request never arrived
+    /// and no notification ever showed on the other phone.
+    #[must_use]
+    pub fn pending_outgoing(&self) -> Vec<&ContactEntry> {
+        let mut pending: Vec<_> = self
+            .entries
+            .values()
+            .filter(|e| e.state == ContactState::PendingOutgoing)
+            .collect();
+        pending.sort_by_key(|e| e.updated_millis);
+        pending
+    }
+
+    /// Rebuild the accept frame for an already-accepted peer,
+    /// to re-send when their request arrives again (their copy
+    /// of our accept was lost; without this they stay pending
+    /// forever while we show accepted).
+    #[must_use]
+    pub fn accept_frame_for(&self, local_peer_id: &str, peer_id: &str) -> Option<ContactFrame> {
+        let entry = self.entries.get(peer_id)?;
+        (entry.state == ContactState::Accepted).then(|| ContactFrame {
+            action: ContactAction::Accept,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: now_millis(),
+        })
+    }
+
     /// Whether messaging this peer is unlocked. Accept is
     /// enough: no safety-number verification is required here.
     #[must_use]
@@ -947,6 +982,33 @@ mod tests {
             ContactOutcome::Ignored { .. }
         ));
         assert_eq!(bob.state("alice"), Some(ContactState::Declined));
+    }
+
+    #[test]
+    fn pending_outgoing_lists_retransmit_targets_and_accept_rebuilds() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req = alice.request("alice", "bob", Some("Alice"), None).unwrap();
+        // Retransmission round sees the pending request and
+        // rebuilding it keeps the same ids.
+        assert_eq!(alice.pending_outgoing().len(), 1);
+        let again = alice.request("alice", "bob", Some("Alice"), None).unwrap();
+        assert_eq!(again.request_id, req.request_id);
+        assert_eq!(again.conversation_id, req.conversation_id);
+        assert!(bob.accept_frame_for("bob", "alice").is_none());
+        bob.apply_remote_frame("alice", &req);
+        let accept = bob.accept("bob", "alice").unwrap();
+        assert!(bob.pending_outgoing().is_empty());
+        // Lost accept: rebuilt frame echoes the same ids and
+        // unlocks the requester.
+        let rebuilt = bob.accept_frame_for("bob", "alice").unwrap();
+        assert_eq!(rebuilt.request_id, accept.request_id);
+        assert_eq!(rebuilt.conversation_id, accept.conversation_id);
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &rebuilt),
+            ContactOutcome::Accepted { .. }
+        ));
+        assert!(alice.pending_outgoing().is_empty());
     }
 
     #[test]
