@@ -3911,7 +3911,8 @@ pub fn promote_waiting_group_invite(state: &Arc<AppState>) -> bool {
 fn spawn_group_ringing_ack(state: &Arc<AppState>, host_id: &str, call_id: Uuid) {
     let state = state.clone();
     let host_id = host_id.to_string();
-    state.runtime.spawn(async move {
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
         for delay_secs in [0_u64, 2, 4, 8, 15] {
             if delay_secs > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;

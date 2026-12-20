@@ -509,6 +509,7 @@ impl SignedGroupSignal {
                 );
             }
             GroupCallSignal::Join => write_field(&mut out, b"join"),
+            GroupCallSignal::Ringing => write_field(&mut out, b"ringing"),
             GroupCallSignal::Leave => write_field(&mut out, b"leave"),
             GroupCallSignal::Decline => write_field(&mut out, b"decline"),
             GroupCallSignal::ScreenShare { sharing } => {
@@ -885,6 +886,12 @@ mod tests {
         let mut joined = signal.clone();
         joined.signal = GroupCallSignal::Join;
         assert!(joined.verify(&public, "alice", "host", NOW).is_err());
+        // Ringing ack is its own signed payload, not a Join.
+        let mut ringing = SignedGroupSignal::unsigned(call_id, GroupCallSignal::Ringing);
+        ringing.sign_for(&alice, "alice", "host", NOW).unwrap();
+        ringing.verify(&public, "alice", "host", NOW).unwrap();
+        ringing.signal = GroupCallSignal::Join;
+        assert!(ringing.verify(&public, "alice", "host", NOW).is_err());
         assert!(signal.verify(&public, "alice", "bob", NOW).is_err());
         assert!(signal.verify(&public, "bob", "host", NOW).is_err());
         // Screen-share payload is inside the signature too.
