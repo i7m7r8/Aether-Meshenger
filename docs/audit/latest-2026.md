@@ -131,3 +131,18 @@ subtle 2.6.1 (2024) — no newer release exists; not backdated pins.
   workspace test + CI is the verdict, desktop target especially.
   No solo push; push include: crates/aether-app/Cargo.toml,
   Cargo.lock, this doc — crate chunk together with manifests+lock.
+
+## CI265 bindgen/prettyplease syn mismatch (2026-12-20)
+- Android chain: skia-bindings 0.157 -> bindgen 0.73.2 (latest;
+  `cargo update -p bindgen` moves 0). bindgen allows
+  prettyplease `>=0.2.7, <0.4` but its code uses syn 2
+  `ParseQuote`; prettyplease 0.3.0 switched to syn 3, so the
+  pair does not compile (CI265 Android).
+- Fix: `cargo update -p prettyplease@0.3.0 --precise 0.2.37`
+  (latest syn-2-compatible prettyplease). Lock now has one
+  prettyplease 0.2.37 shared by bindgen 0.65.1 + 0.73.2.
+  syn 3.0.10 remains elsewhere (async-trait/zbus 5) — separate
+  proc-macro graph, harmless.
+- WARNING: plain `cargo update` will re-select prettyplease
+  0.3.0 and re-break Android until bindgen moves to syn 3.
+  Re-apply the precise pin after any blanket update.
