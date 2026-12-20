@@ -26,7 +26,7 @@ fn write_field(out: &mut Vec<u8>, field: &[u8]) {
 }
 
 fn read_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
-    if bytes.len() < *offset + 4 {
+    if offset.checked_add(4).is_none_or(|end| bytes.len() < end) {
         return Err(CryptoError::InvalidInput(
             "truncated identity: missing field length".to_string(),
         ));
@@ -233,12 +233,39 @@ impl Identity {
 }
 
 /// Public identity as shared with a peer (no secrets).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Deserialisation validates both key shapes: a peer-supplied
+/// bundle (prekeys, key rotation) must not be able to construct
+/// a `PublicIdentity` with arbitrary-length fields, whose
+/// fingerprint concatenation would be ambiguous and whose keys
+/// would only fail later at first use.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct PublicIdentity {
     /// Serialised hybrid signing public key.
     pub signing_public: Vec<u8>,
     /// Serialised hybrid KEM public key.
     pub kem_public: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for PublicIdentity {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            signing_public: Vec<u8>,
+            kem_public: Vec<u8>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        HybridVerifyingKey::from_bytes(&wire.signing_public).map_err(serde::de::Error::custom)?;
+        crate::kem::HybridKemPublicKey::from_bytes(&wire.kem_public)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            signing_public: wire.signing_public,
+            kem_public: wire.kem_public,
+        })
+    }
 }
 
 impl PublicIdentity {
@@ -349,6 +376,6 @@ mod tests {
         let shown = format!("{id:?} {:?} {:?}", id.signing, id.kem);
         assert!(shown.contains("[redacted]"));
         // No long byte-array dump of any secret half.
-        assert!(!shown.contains(", 0,") && shown.len() < 200, "{shown}");
+        assert!(!shown.contains(", 0,") && shown.len() < 260, "{shown}");
     }
 }

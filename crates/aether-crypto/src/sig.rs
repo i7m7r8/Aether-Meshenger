@@ -197,23 +197,24 @@ impl HybridSigningKeypair {
     }
 
     /// Sign `message` with both schemes (domain-separated, see the
-    /// module docs). ML-DSA uses the FIPS 204 deterministic variant
-    /// with our context string; the hedged randomized variant needs a
-    /// `rand_core` 0.10 RNG, which this workspace does not otherwise
-    /// carry.
+    /// module docs). ML-DSA uses the FIPS 204 hedged randomized
+    /// variant with our context string and OS randomness, so a
+    /// fault or repeated-message observation does not reuse the
+    /// deterministic signing nonce derivation.
     ///
     /// # Panics
     ///
-    /// Panics only if ML-DSA signing fails internally, which cannot
-    /// happen with our fixed in-limit context string.
+    /// Panics only if ML-DSA signing fails internally (OS random
+    /// source unavailable, or rejection sampling exhausts), which
+    /// the fixed in-limit context string cannot cause.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> HybridSignature {
         let ed_sig = self.ed25519.sign(&ed25519_signed_bytes(message));
         let ml_sig = self
             .mldsa
             .expanded_key()
-            .sign_deterministic(message, SIGNATURE_CONTEXT)
-            .expect("context is within the FIPS 204 limit");
+            .sign_randomized(message, SIGNATURE_CONTEXT, &mut UnwrapErr(SysRng))
+            .expect("hedged ML-DSA signing with OS randomness");
         HybridSignature {
             ed25519: ed_sig.to_bytes(),
             mldsa: ml_sig.encode().to_vec(),

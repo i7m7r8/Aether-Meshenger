@@ -29,6 +29,10 @@ pub fn derive_key(ikm: &[u8], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
 ///
 /// Output is `nonce (12 bytes) || ciphertext || tag (16 bytes)`.
 /// The nonce is fresh random per call; never reuse a nonce with a key.
+/// Random 96-bit nonces bound safe use to roughly 2^32 messages
+/// per key (birthday bound); ratchet message keys are unique per
+/// message and header keys rekey at 100, but a direct caller with
+/// a long-lived key must rotate well before that count.
 ///
 /// # Errors
 ///

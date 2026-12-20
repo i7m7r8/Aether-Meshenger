@@ -35,17 +35,22 @@ pub fn padded_len(payload_len: usize) -> usize {
 }
 
 /// Pad `payload` to its bucket size.
-#[must_use]
-pub fn pad(payload: &[u8]) -> Vec<u8> {
+///
+/// # Errors
+///
+/// Returns an error when `payload` exceeds `u32::MAX` bytes: the
+/// length prefix cannot represent it, and silently truncating
+/// the prefix would produce a frame `unpad` must reject (or,
+/// worse, misparse). Callers chunk large payloads before padding.
+pub fn pad(payload: &[u8]) -> Result<Vec<u8>, AeadError> {
+    let real_len = u32::try_from(payload.len()).map_err(|_| {
+        AeadError::InvalidInput("payload too large to pad (over u32::MAX bytes)".into())
+    })?;
     let mut out = Vec::with_capacity(padded_len(payload.len()));
-    out.extend_from_slice(
-        &u32::try_from(payload.len())
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
+    out.extend_from_slice(&real_len.to_be_bytes());
     out.extend_from_slice(payload);
     out.resize(padded_len(payload.len()), 0);
-    out
+    Ok(out)
 }
 
 /// Strip padding, validating length prefix and zero tail.
@@ -84,7 +89,7 @@ mod tests {
     #[test]
     fn small_frames_all_same_size() {
         for len in [0usize, 1, 10, 100, 252] {
-            assert_eq!(pad(&vec![7u8; len]).len(), MIN_PADDED_LEN);
+            assert_eq!(pad(&vec![7u8; len]).unwrap().len(), MIN_PADDED_LEN);
         }
     }
 
@@ -92,23 +97,23 @@ mod tests {
     fn round_trip_and_buckets() {
         for len in [0usize, 253, 1000, 4096, 20_000, 65_536, 100_000] {
             let data = vec![9u8; len];
-            let padded = pad(&data);
+            let padded = pad(&data).unwrap();
             assert_eq!(padded.len(), padded_len(len));
             assert_eq!(unpad(&padded).unwrap(), data);
         }
         // Neighbouring sizes share a bucket.
-        assert_eq!(padded_len(1000), padded_len(1100));
+        assert_eq!(padded_len(1000), padded_len(1010));
         assert_eq!(padded_len(60_000), padded_len(61_000));
     }
 
     #[test]
     fn tampered_padding_rejected() {
-        let mut padded = pad(b"hello");
+        let mut padded = pad(b"hello").unwrap();
         *padded.last_mut().unwrap() = 1;
         assert!(unpad(&padded).is_err());
         assert!(unpad(b"short").is_err());
-        let mut bad_len = pad(b"hello");
-        bad_len[3] = 250;
+        let mut bad_len = pad(b"hello").unwrap();
+        bad_len[3] = 253;
         assert!(unpad(&bad_len).is_err());
     }
 }

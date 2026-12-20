@@ -88,6 +88,11 @@ impl HybridKemPublicKey {
 /// A hybrid KEM keypair. The secret half must be stored encrypted at rest
 /// (see `aether-store`); it is never sent over the network.
 pub struct HybridKemKeypair {
+    /// Stored seed form of `mlkem_secret`, kept explicitly so
+    /// serialising the secret never depends on `to_seed()`
+    /// returning `Some` (a silent all-zero default there would
+    /// change the identity on restore).
+    mlkem_seed: Zeroizing<[u8; MLKEM_SEED_LEN]>,
     mlkem_secret: DecapsulationKey,
     x25519_secret: StaticSecret,
     x25519_public: X25519PublicKey,
@@ -107,9 +112,17 @@ impl HybridKemKeypair {
     #[must_use]
     pub fn generate() -> Self {
         let (mlkem_secret, _encapsulation_key) = MlKem768::generate_keypair();
+        // Generated keypairs are seed-backed; capture the seed
+        // now, at the one point it is guaranteed present.
+        let seed = mlkem_secret
+            .to_seed()
+            .expect("freshly generated ML-KEM keypair is seed-backed");
+        let mut mlkem_seed = Zeroizing::new([0u8; MLKEM_SEED_LEN]);
+        mlkem_seed.copy_from_slice(&seed);
         let x25519_secret = StaticSecret::random();
         let x25519_public = X25519PublicKey::from(&x25519_secret);
         Self {
+            mlkem_seed,
             mlkem_secret,
             x25519_secret,
             x25519_public,
@@ -130,9 +143,7 @@ impl HybridKemKeypair {
     /// restore, so it is not stored separately.
     #[must_use]
     pub fn mlkem_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
-        // Keypairs are always generated/restored from a seed, so
-        // `to_seed` is always `Some`; default is unreachable.
-        Zeroizing::new(self.mlkem_secret.to_seed().unwrap_or_default().to_vec())
+        Zeroizing::new(self.mlkem_seed.to_vec())
     }
 
     /// `X25519` secret key bytes (store encrypted, never transmit).
@@ -192,9 +203,12 @@ impl HybridKemKeypair {
             ))
         })?;
         let mlkem_secret = DecapsulationKey::from_seed(seed);
+        let mut stored_seed = Zeroizing::new([0u8; MLKEM_SEED_LEN]);
+        stored_seed.copy_from_slice(&seed);
         let x25519_secret = StaticSecret::from(*x25519_secret);
         let x25519_public = X25519PublicKey::from(&x25519_secret);
         Ok(Self {
+            mlkem_seed: stored_seed,
             mlkem_secret,
             x25519_secret,
             x25519_public,

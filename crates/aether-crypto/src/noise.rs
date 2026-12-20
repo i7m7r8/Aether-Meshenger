@@ -54,7 +54,7 @@
 //! `snow` implementation and it has not been audited. Do not present this
 //! as a formally verified Noise implementation.
 
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead::{decrypt, derive_key, encrypt};
@@ -104,6 +104,19 @@ fn initial_chaining_key(prologue: &[u8], hybrid_secret: &[u8; 32]) -> Zeroizing<
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(digest.as_bytes());
     out
+}
+
+/// Reject a low-order peer DH public key: its DH output is
+/// all-zero and known to anyone, so mixing it would add no
+/// secrecy while looking like a completed DH step.
+fn check_contributory(shared: &SharedSecret) -> Result<()> {
+    if shared.was_contributory() {
+        Ok(())
+    } else {
+        Err(CryptoError::VerificationFailed(
+            "non-contributory X25519 DH in handshake (low-order public key)".into(),
+        ))
+    }
 }
 
 fn mix(ck: &[u8; 32], dh: &[u8]) -> Zeroizing<[u8; 32]> {
@@ -464,12 +477,14 @@ pub fn initiator_start_with_kem(
 
     // es
     let es = ephemeral_secret.diffie_hellman(&responder_pk);
+    check_contributory(&es)?;
     ck = mix(&ck, es.as_bytes());
     let key = step_key(&ck, b"aether noise ik msg1 v1");
     let encrypted_static = encrypt(&key, &static_public, &transcript)
         .map_err(|e| CryptoError::Other(format!("handshake message 1 encryption failed: {e}")))?;
     // ss (mixed after encrypting s, per IK order)
     let ss = static_secret.diffie_hellman(&responder_pk);
+    check_contributory(&ss)?;
     ck = mix(&ck, ss.as_bytes());
 
     let state = InitiatorHandshake {
@@ -486,26 +501,6 @@ pub fn initiator_start_with_kem(
         },
         state,
     ))
-}
-
-/// Start an IK handshake as initiator.
-/// `responder_static_public` must be known in advance (IK).
-///
-/// This is a convenience wrapper around
-/// [`initiator_start_with_kem`] with a zero hybrid secret; callers
-/// that have run the hybrid KEM handshake should use
-/// [`initiator_start_with_kem`] instead, so the KEM shared secret is
-/// mixed into the chaining key.
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn initiator_start(
-    static_secret: StaticSecret,
-    responder_static_public: [u8; 32],
-    prologue: &[u8],
-) -> Result<(HandshakeMessage1, InitiatorHandshake)> {
-    initiator_start_with_kem(static_secret, responder_static_public, prologue, &[0u8; 32])
 }
 
 impl InitiatorHandshake {
@@ -528,8 +523,10 @@ impl InitiatorHandshake {
         let responder_ephemeral = PublicKey::from(msg2.ephemeral_public);
         // ee, then se
         let ee = ephemeral_secret.diffie_hellman(&responder_ephemeral);
+        check_contributory(&ee)?;
         chaining_key = mix(&chaining_key, ee.as_bytes());
         let se = static_secret.diffie_hellman(&responder_ephemeral);
+        check_contributory(&se)?;
         chaining_key = mix(&chaining_key, se.as_bytes());
 
         let mut transcript = transcript;
@@ -581,7 +578,7 @@ impl InitiatorHandshake {
         let (session_keys, peer_static_public, ephemeral_secret, responder_ephemeral) =
             self.finish_inner(msg2)?;
         let root_key = derive_ratchet_root_key(&handshake_hash, kem_secret);
-        let ratchet = Ratchet::new_initiator(&root_key, ephemeral_secret, responder_ephemeral);
+        let ratchet = Ratchet::new_initiator(&root_key, ephemeral_secret, responder_ephemeral)?;
         Ok(EstablishedSession {
             ratchet,
             session_keys,
@@ -610,7 +607,7 @@ impl InitiatorHandshake {
             self.finish_inner(msg2)?;
         let root_key =
             derive_ratchet_root_key_with_prekey(&handshake_hash, kem_secret, prekey_secret);
-        let ratchet = Ratchet::new_initiator(&root_key, ephemeral_secret, responder_ephemeral);
+        let ratchet = Ratchet::new_initiator(&root_key, ephemeral_secret, responder_ephemeral)?;
         Ok(EstablishedSession {
             ratchet,
             session_keys,
@@ -759,6 +756,7 @@ fn responder_respond_inner(
 
     // es
     let es = static_secret.diffie_hellman(&initiator_ephemeral);
+    check_contributory(&es)?;
     ck = mix(&ck, es.as_bytes());
     let key = step_key(&ck, b"aether noise ik msg1 v1");
     let initiator_static = decrypt(&key, &msg1.encrypted_static, &transcript)
@@ -773,14 +771,17 @@ fn responder_respond_inner(
     // ss
     let initiator_pk = PublicKey::from(initiator_public);
     let ss = static_secret.diffie_hellman(&initiator_pk);
+    check_contributory(&ss)?;
     ck = mix(&ck, ss.as_bytes());
 
     // e, ee, se, then encrypt s
     let ephemeral_secret = StaticSecret::random();
     let ephemeral_public = *PublicKey::from(&ephemeral_secret).as_bytes();
     let ee = ephemeral_secret.diffie_hellman(&initiator_ephemeral);
+    check_contributory(&ee)?;
     ck = mix(&ck, ee.as_bytes());
     let se = ephemeral_secret.diffie_hellman(&initiator_pk);
+    check_contributory(&se)?;
     ck = mix(&ck, se.as_bytes());
 
     transcript.extend_from_slice(&ephemeral_public);
@@ -819,26 +820,6 @@ pub fn responder_respond_with_kem(
     let (msg2, keys, initiator_public, _) =
         responder_respond_inner(static_secret, msg1, prologue, hybrid_secret)?;
     Ok((msg2, keys, initiator_public))
-}
-
-/// Responder-side: process message 1, return
-/// `(message_2, session_keys, initiator_static_public)`.
-///
-/// This is a convenience wrapper around
-/// [`responder_respond_with_kem`] with a zero hybrid secret; callers
-/// that have run the hybrid KEM handshake should use
-/// [`responder_respond_with_kem`] instead, so the KEM shared secret is
-/// mixed into the chaining key.
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn responder_respond(
-    static_secret: &StaticSecret,
-    msg1: &HandshakeMessage1,
-    prologue: &[u8],
-) -> Result<(HandshakeMessage2, SessionKeys, [u8; 32])> {
-    responder_respond_with_kem(static_secret, msg1, prologue, &[0u8; 32])
 }
 
 /// Accept a full session handshake as responder.
@@ -916,7 +897,7 @@ pub fn responder_accept_session_with_prekey(
     };
     let hash = handshake_hash(prologue, &msg1.to_bytes(), &msg2.to_bytes(), &kem_secret);
     let root_key = derive_ratchet_root_key_with_prekey(&hash, &kem_secret, prekey_secret);
-    let ratchet = Ratchet::new_responder(&root_key, ephemeral_secret, msg1.noise.ephemeral_public);
+    let ratchet = Ratchet::new_responder(&root_key, ephemeral_secret, msg1.noise.ephemeral_public)?;
     Ok((
         msg2,
         EstablishedSession {
@@ -986,9 +967,11 @@ mod tests {
         let responder_pub = *PublicKey::from(&responder_secret).as_bytes();
         let prologue = b"aether noise ik v1";
 
-        let (msg1, state) = initiator_start(initiator_secret, responder_pub, prologue).unwrap();
+        let (msg1, state) =
+            initiator_start_with_kem(initiator_secret, responder_pub, prologue, &[0u8; 32])
+                .unwrap();
         let (msg2, keys_r, initiator_seen) =
-            responder_respond(&responder_secret, &msg1, prologue).unwrap();
+            responder_respond_with_kem(&responder_secret, &msg1, prologue, &[0u8; 32]).unwrap();
         assert_eq!(initiator_seen, initiator_pub);
         let (keys_i, responder_seen) = state.finish(&msg2).unwrap();
         assert_eq!(responder_seen, responder_pub);
@@ -1001,8 +984,11 @@ mod tests {
         let responder_secret = StaticSecret::random();
         let responder_pub = *PublicKey::from(&responder_secret).as_bytes();
         let prologue = b"aether noise ik v1";
-        let (msg1, state) = initiator_start(initiator_secret, responder_pub, prologue).unwrap();
-        let (mut msg2, _, _) = responder_respond(&responder_secret, &msg1, prologue).unwrap();
+        let (msg1, state) =
+            initiator_start_with_kem(initiator_secret, responder_pub, prologue, &[0u8; 32])
+                .unwrap();
+        let (mut msg2, _, _) =
+            responder_respond_with_kem(&responder_secret, &msg1, prologue, &[0u8; 32]).unwrap();
         // Flip a byte in the encrypted payload: AEAD must fail.
         let last = msg2.encrypted_static.len() - 1;
         msg2.encrypted_static[last] ^= 1;

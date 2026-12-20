@@ -39,6 +39,7 @@
 //! entry from an earlier run can leak in.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -99,7 +100,7 @@ impl<'a> KeychainScope<'a> {
 /// What the OS keychain reported about the identity file key.
 enum Keychain {
     /// A 32-byte file key was read from the OS keychain.
-    Key([u8; 32]),
+    Key(Zeroizing<[u8; 32]>),
     /// The keychain works but holds no entry yet.
     Empty,
     /// No usable keychain (no store, locked, or any other failure).
@@ -120,7 +121,7 @@ fn keychain_status(scope: KeychainScope<'_>) -> Keychain {
         Ok(hex) => match hex_decode(&Zeroizing::new(hex)) {
             Some(key) if key.len() == 32 => {
                 let key = Zeroizing::new(key);
-                let mut out = [0u8; 32];
+                let mut out = Zeroizing::new([0u8; 32]);
                 out.copy_from_slice(&key);
                 Keychain::Key(out)
             }
@@ -151,13 +152,13 @@ fn keychain_store_key(key: &[u8; 32], scope: KeychainScope<'_>) -> bool {
 /// # Errors
 ///
 /// Returns an error if the Argon2 parameters or derivation fail.
-fn derive_file_key(passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<[u8; 32]> {
+fn derive_file_key(passphrase: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; 32]>> {
     let params = Params::new(19_456, 2, 1, Some(32))
         .map_err(|e| CryptoError::Other(format!("argon2 parameters rejected: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut *key)
         .map_err(|e| CryptoError::Other(format!("argon2 key derivation failed: {e}")))?;
     Ok(key)
 }
@@ -209,24 +210,79 @@ fn parse_file(bytes: &[u8]) -> Result<([u8; SALT_LEN], Vec<u8>)> {
     Ok((salt, bytes[FILE_MAGIC.len() + SALT_LEN..].to_vec()))
 }
 
-/// Write an encrypted identity file, restricting it to owner-only
-/// access on Unix.
+/// Write an encrypted identity file atomically and without
+/// clobbering an existing one.
+///
+/// The contents go to a fresh temporary file in the same
+/// directory, created owner-only (`0600` on Unix) *before* any
+/// bytes are written, fsynced, then hard-linked into place:
+/// `link` fails if the destination already exists, so two
+/// processes racing to create the first identity cannot
+/// overwrite each other's file — the loser gets
+/// `AlreadyExists` and must load the winner's identity instead
+/// of returning a different one that was never stored. A crash
+/// mid-write leaves only the temporary file, never a truncated
+/// `identity.enc`.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be written.
-fn write_file(path: &Path, salt: &[u8; SALT_LEN], ciphertext: &[u8]) -> Result<()> {
+/// Returns an error if the temporary file cannot be written or
+/// linked into place for a reason other than the destination
+/// already existing (reported as [`WriteOutcome::AlreadyExists`]).
+enum WriteOutcome {
+    /// The file is in place.
+    Written,
+    /// Another process created the file first; load that one.
+    AlreadyExists,
+}
+
+fn write_file(path: &Path, salt: &[u8; SALT_LEN], ciphertext: &[u8]) -> Result<WriteOutcome> {
     let mut contents = FILE_MAGIC.to_vec();
     contents.extend_from_slice(salt);
     contents.extend_from_slice(ciphertext);
-    fs::write(path, contents)
-        .map_err(|e| CryptoError::Other(format!("could not write identity file: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut suffix = [0u8; 8];
+    SysRng
+        .try_fill_bytes(&mut suffix)
+        .map_err(|e| CryptoError::Other(format!("OS random source unavailable: {e}")))?;
+    let tmp = dir.join(format!(".identity.enc.tmp-{}", hex_encode(&suffix)));
+    let write_tmp = || -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&contents)?;
+        file.sync_all()
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp);
+        return Err(CryptoError::Other(format!(
+            "could not write identity file: {e}"
+        )));
     }
-    Ok(())
+    let outcome = match fs::hard_link(&tmp, path) {
+        Ok(()) => WriteOutcome::Written,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => WriteOutcome::AlreadyExists,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(CryptoError::Other(format!(
+                "could not write identity file: {e}"
+            )));
+        }
+    };
+    let _ = fs::remove_file(&tmp);
+    #[cfg(unix)]
+    if matches!(outcome, WriteOutcome::Written) {
+        // Persist the directory entry itself, not just the file.
+        if let Ok(dir_file) = fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(outcome)
 }
 
 /// Encrypted at-rest storage for an [`Identity`] in one directory.
@@ -308,16 +364,21 @@ impl IdentityStore {
         // a keychain became available), fall back to the passphrase.
         if let Keychain::Key(key) = keychain_status(scope)
             && let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD).map(Zeroizing::new)
+            && let Ok(identity) = Identity::from_bytes(&plain)
         {
-            return Identity::from_bytes(&plain);
+            return Ok(identity);
         }
+        // Keychain decrypt/parse failure falls through to the
+        // passphrase: a stale keychain key that happens to
+        // decrypt (or a corrupt parse) must not brick an identity
+        // the passphrase can still open.
         let passphrase = passphrase.filter(|p| !p.is_empty()).ok_or_else(|| {
             CryptoError::Other(
                 "cannot open the stored identity with the OS keychain key, and no passphrase was given; pass a passphrase"
                     .to_string(),
             )
         })?;
-        let key = Zeroizing::new(derive_file_key(passphrase, &salt)?);
+        let key = derive_file_key(passphrase, &salt)?;
         let plain = decrypt(&key, &ciphertext, FILE_KEY_AAD)
             .map(Zeroizing::new)
             .map_err(|_| {
@@ -338,11 +399,11 @@ impl IdentityStore {
         SysRng
             .try_fill_bytes(&mut salt)
             .map_err(|e| CryptoError::Other(format!("OS random source unavailable: {e}")))?;
-        let key = Zeroizing::new(match keychain_status(scope) {
+        let key = match keychain_status(scope) {
             Keychain::Key(key) => key,
             Keychain::Empty => {
-                let mut key = [0u8; 32];
-                SysRng.try_fill_bytes(&mut key).map_err(|e| {
+                let mut key = Zeroizing::new([0u8; 32]);
+                SysRng.try_fill_bytes(&mut *key).map_err(|e| {
                     CryptoError::Other(format!("OS random source unavailable: {e}"))
                 })?;
                 if keychain_store_key(&key, scope) {
@@ -352,14 +413,27 @@ impl IdentityStore {
                 }
             }
             Keychain::Unavailable => Self::passphrase_key(passphrase, &salt)?,
-        });
+        };
         let identity = Identity::generate();
         let ciphertext = encrypt(&key, &identity.to_bytes(), FILE_KEY_AAD)?;
-        write_file(path, &salt, &ciphertext)?;
-        Ok(identity)
+        match write_file(path, &salt, &ciphertext)? {
+            WriteOutcome::Written => Ok(identity),
+            // Lost a create race: another process stored its
+            // identity first. Load and return that one, so every
+            // opener of this directory agrees on the identity.
+            WriteOutcome::AlreadyExists => {
+                let bytes = fs::read(path).map_err(|e| {
+                    CryptoError::Other(format!("could not read identity file: {e}"))
+                })?;
+                Self::load_existing(&bytes, passphrase, scope)
+            }
+        }
     }
 
-    fn passphrase_key(passphrase: Option<&str>, salt: &[u8; SALT_LEN]) -> Result<[u8; 32]> {
+    fn passphrase_key(
+        passphrase: Option<&str>,
+        salt: &[u8; SALT_LEN],
+    ) -> Result<Zeroizing<[u8; 32]>> {
         let passphrase = passphrase.filter(|p| !p.is_empty()).ok_or_else(|| {
             CryptoError::Other(
                 "cannot create an identity: no OS keychain is available and no passphrase was given; pass a passphrase"
