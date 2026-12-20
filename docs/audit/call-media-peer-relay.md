@@ -49,3 +49,31 @@ though messaging already had a volunteer peer-relay path
 - Device proof owed: two phones on separate CGNAT networks plus
   a third volunteer contact online; audio/video both ways, and
   always-relay with no TURN configured.
+
+## Signalling delivery fallback (2026-12-20 device report: call Failed)
+- Root gap: offer/answer/ICE/hangup signalling was direct-dial
+  only (`node.send_to` + identical-byte retransmit with DHT
+  address refresh). Peer backgrounded, stale address, or hard
+  CGNAT both sides meant the offer never arrived and the call
+  rang to the 45 s timeout as bare "Failed" — the volunteer
+  relay carried media for a call that could never be answered.
+- Now every unconfirmed signalling send falls back:
+  `send_signaling_via_relay` rides a messaging-purpose volunteer
+  session (bound: immediate; bind in flight: queued deduped;
+  none: parallel binds, first Bound wins), and the receiver
+  routes sealed (`AESS01`) relay datagrams through the full
+  incoming handler instead of the ratchet-envelope path, where
+  a relayed offer previously would have died in envelope
+  parsing. ICE candidates relay after direct retries fail.
+- Offer/answer additionally deposit the identical sealed frame
+  on the recipient's DHT mailbox (`CallSignalFrame` kind,
+  60 s TTL) and wake-ping their UnifiedPush endpoint, on the
+  first failed send and every retransmit attempt (deduped /
+  throttled inside). Fetch ingest decrypts + hybrid-verifies +
+  rings through the exact live gates.
+- Honest limits: no volunteer online and no push endpoint and
+  peer app killed still cannot ring until the peer returns
+  inside the ring window; mailbox slots (4/peer) full skips the
+  deposit; group-call legs unchanged. Device proof owed: peer
+  backgrounded and peer on separate CGNAT networks, audio +
+  video, both directions.
