@@ -157,16 +157,46 @@ impl RegistrationFailureReason {
 /// timestamp ever transits the distributor.
 pub struct WakePing;
 
-impl WakePing {
-    /// Prefix of every wake ping.
-    pub const PREFIX: &'static str = "aether-wake-v1:";
+/// Why a peer is being woken. A call wake is distinct on the
+/// wire so the receiver's Java layer can raise the app (launch
+/// the activity + hold a foreground service) before any Rust
+/// code runs — a frozen/killed callee otherwise only queues
+/// the ping and the 45 s ring window expires — and so the
+/// sender never lets the 90 s message-wake throttle swallow
+/// a call wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeKind {
+    /// Queued message / DHT mailbox deposit to fetch.
+    Message,
+    /// Live call offer/answer deposited; fetch urgently.
+    Call,
+}
 
-    /// Encode a wake ping for `sender_endpoint_id_hex`. Returns
-    /// `None` when the id is not 64 hex characters — a ping for a
-    /// malformed id would be undeliverable anyway, and must never
-    /// be sent.
+impl WakePing {
+    /// Prefix of a message wake ping.
+    pub const PREFIX: &'static str = "aether-wake-v1:";
+    /// Prefix of a call wake ping. Kept in sync with the
+    /// prefix check in `PushReceiver.java`, which must
+    /// recognise it without loading the native library.
+    pub const CALL_PREFIX: &'static str = "aether-call-wake-v1:";
+
+    /// Encode a message wake ping for `sender_endpoint_id_hex`.
     #[must_use]
     pub fn encode(sender_endpoint_id_hex: &str) -> Option<Vec<u8>> {
+        Self::encode_kind(sender_endpoint_id_hex, WakeKind::Message)
+    }
+
+    /// Encode a call wake ping for `sender_endpoint_id_hex`.
+    #[must_use]
+    pub fn encode_call(sender_endpoint_id_hex: &str) -> Option<Vec<u8>> {
+        Self::encode_kind(sender_endpoint_id_hex, WakeKind::Call)
+    }
+
+    /// Encode a wake ping. Returns `None` when the id is not
+    /// 64 hex characters — a ping for a malformed id would be
+    /// undeliverable anyway, and must never be sent.
+    #[must_use]
+    pub fn encode_kind(sender_endpoint_id_hex: &str, kind: WakeKind) -> Option<Vec<u8>> {
         if sender_endpoint_id_hex.len() != 64
             || !sender_endpoint_id_hex
                 .chars()
@@ -174,25 +204,40 @@ impl WakePing {
         {
             return None;
         }
-        Some(format!("{}{sender_endpoint_id_hex}", Self::PREFIX).into_bytes())
+        let prefix = match kind {
+            WakeKind::Message => Self::PREFIX,
+            WakeKind::Call => Self::CALL_PREFIX,
+        };
+        Some(format!("{prefix}{sender_endpoint_id_hex}").into_bytes())
     }
 
     /// Decode a received push message: returns the sender's
-    /// endpoint id hex when the bytes are a well-formed wake ping,
-    /// `None` otherwise (wrong prefix, wrong length, non-hex —
-    /// including random / spam POSTs to the endpoint, which the
-    /// distributor delivers verbatim and must be ignored).
+    /// endpoint id hex when the bytes are a well-formed wake
+    /// ping (either kind), `None` otherwise (wrong prefix,
+    /// wrong length, non-hex — including random / spam POSTs
+    /// to the endpoint, which the distributor delivers
+    /// verbatim and must be ignored).
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<String> {
+        Self::decode_kind(bytes).map(|(id, _)| id)
+    }
+
+    /// Decode a received push message with its kind.
+    #[must_use]
+    pub fn decode_kind(bytes: &[u8]) -> Option<(String, WakeKind)> {
         if bytes.len() > PUSH_MESSAGE_MAX_BYTES || bytes.is_empty() {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;
-        let id = text.strip_prefix(Self::PREFIX)?;
+        let (id, kind) = if let Some(id) = text.strip_prefix(Self::CALL_PREFIX) {
+            (id, WakeKind::Call)
+        } else {
+            (text.strip_prefix(Self::PREFIX)?, WakeKind::Message)
+        };
         if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        Some(id.to_ascii_lowercase())
+        Some((id.to_ascii_lowercase(), kind))
     }
 }
 
@@ -295,6 +340,23 @@ mod tests {
         assert_eq!(WakePing::encode("not-hex"), None);
         assert_eq!(WakePing::encode(&"a".repeat(63)), None);
         assert_eq!(WakePing::encode(&"a".repeat(65)), None);
+    }
+
+    #[test]
+    fn call_wake_ping_round_trip_and_kind() {
+        let ping = WakePing::encode_call(SENDER_ID).unwrap();
+        assert_eq!(
+            WakePing::decode_kind(&ping).unwrap(),
+            (SENDER_ID.to_string(), WakeKind::Call)
+        );
+        // Plain decode still yields the id (old callers).
+        assert_eq!(WakePing::decode(&ping).unwrap(), SENDER_ID);
+        let message = WakePing::encode(SENDER_ID).unwrap();
+        assert_eq!(
+            WakePing::decode_kind(&message).unwrap(),
+            (SENDER_ID.to_string(), WakeKind::Message)
+        );
+        assert_eq!(WakePing::encode_call("not-hex"), None);
     }
 
     #[test]

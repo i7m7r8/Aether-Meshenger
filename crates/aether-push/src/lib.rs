@@ -75,14 +75,14 @@ pub use notifier::{
 };
 pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
 pub use sender::{
-    NotificationContext, NotificationDecision, PushManager, PushStatePersister,
-    WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL, WakeOutcome, decide_notification,
-    should_notify,
+    CALL_WAKE_PING_MIN_INTERVAL, CALL_WAKE_PING_RETRY_INTERVAL, NotificationContext,
+    NotificationDecision, PushManager, PushStatePersister, WAKE_PING_MIN_INTERVAL,
+    WAKE_PING_RETRY_INTERVAL, WakeOutcome, decide_notification, should_notify,
 };
 pub use state::{PUSH_STATE_FILE_NAME, PushState, load_push_state, save_push_state};
 pub use unifiedpush::{
     PUSH_MESSAGE_MAX_BYTES, RegistrationFailureReason, UnifiedPushSender, WAKE_PING_TTL_SECS,
-    WAKE_PING_URGENCY, WakePing,
+    WAKE_PING_URGENCY, WakeKind, WakePing,
 };
 pub use unifiedpush::{
     UP_ACTION_MESSAGE, UP_ACTION_MESSAGE_ACK, UP_ACTION_NEW_ENDPOINT,

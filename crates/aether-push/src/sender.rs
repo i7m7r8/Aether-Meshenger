@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::notifier::{IncomingCallRequest, LocalNotifier, MissedCallRequest, NotificationRequest};
 use crate::ringtone::{RingtoneController, RingtonePlayer};
 use crate::state::{PushState, load_push_state, save_push_state};
-use crate::unifiedpush::{UnifiedPushSender, WakePing};
+use crate::unifiedpush::{UnifiedPushSender, WakeKind, WakePing};
 use crate::{PushEndpoint, PushError};
 
 /// Minimum time between two wake pings to the same peer. A ping
@@ -45,6 +45,17 @@ pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(90);
 /// not woken at all, so the next queued-message flush should
 /// retry soon — but not in a tight loop against a dead endpoint.
 pub const WAKE_PING_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Minimum time between two *call* wake pings to the same peer.
+/// Separate from (and much shorter than) the message throttle:
+/// a call offer deposited seconds after a message ping must
+/// still wake a frozen/killed callee inside the 45 s ring
+/// window, and offer retransmits re-ping so a first ping lost
+/// to a distributor hiccup is not the only chance to ring.
+pub const CALL_WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Minimum time before re-trying a failed call wake ping.
+pub const CALL_WAKE_PING_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The four facts a notification decision needs, grouped so the
 /// decision functions take one argument instead of four bools.
@@ -140,7 +151,10 @@ pub type PushStatePersister = Arc<dyn Fn(&PushState) -> Result<(), PushError> + 
 enum NotifyOp {
     Request(NotificationRequest),
     MissedCall(MissedCallRequest),
-    IncomingCall(IncomingCallRequest),
+    /// Ringing-call post with a result ack: the caller must
+    /// know whether the post actually landed, or a failed
+    /// post is gated as shown for the whole ring window.
+    IncomingCall(IncomingCallRequest, mpsc::Sender<bool>),
     CancelIncomingCall,
     CancelConversation(String),
     CancelMissedCall(String),
@@ -234,8 +248,9 @@ impl PushManager {
                     NotifyOp::MissedCall(request) => {
                         let _ = notifier.notify_missed_call(&request);
                     }
-                    NotifyOp::IncomingCall(request) => {
-                        let _ = notifier.notify_incoming_call(&request);
+                    NotifyOp::IncomingCall(request, ack) => {
+                        let posted = notifier.notify_incoming_call(&request);
+                        let _ = ack.send(posted);
                     }
                     NotifyOp::CancelIncomingCall => {
                         let _ = notifier.cancel_incoming_call();
@@ -480,13 +495,29 @@ impl PushManager {
     }
 
     /// Show the ringing incoming-call notification
-    /// (Android `CallStyle` + full-screen intent). Same
-    /// threading rule as [`Self::notify_message`], and the
+    /// (Android `CallStyle` + full-screen intent). The
     /// serial worker keeps post/cancel order exact against
     /// the missed-call notification that follows an
-    /// unanswered ring.
-    pub fn notify_incoming_call(&self, request: IncomingCallRequest) {
-        let _ = self.notify_tx.send(NotifyOp::IncomingCall(request));
+    /// unanswered ring, and the ack reports whether the
+    /// platform post actually landed: `false` (worker gone,
+    /// post refused, or no ack within a second) means the
+    /// caller must retry while the call still rings instead
+    /// of gating the ring as notified. A late post after a
+    /// timeout is harmless — the retry replaces the same
+    /// notification id in place.
+    #[must_use]
+    pub fn notify_incoming_call(&self, request: IncomingCallRequest) -> bool {
+        let (ack_tx, ack_rx) = mpsc::channel::<bool>();
+        if self
+            .notify_tx
+            .send(NotifyOp::IncomingCall(request, ack_tx))
+            .is_err()
+        {
+            return false;
+        }
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap_or(false)
     }
 
     /// Cancel the ringing incoming-call notification (the
@@ -525,6 +556,30 @@ impl PushManager {
     /// `local_endpoint_id_hex` is our own endpoint id, which the
     /// ping carries so the recipient knows who to fetch from.
     pub async fn wake_peer(&self, peer_id: &str, local_endpoint_id_hex: &str) -> WakeOutcome {
+        self.wake_peer_kind(peer_id, local_endpoint_id_hex, WakeKind::Message)
+            .await
+    }
+
+    /// Wake a peer for a live call: same POST, but the call
+    /// ping kind (the callee's Java layer raises the app on
+    /// it before Rust runs) and its own short throttle, so a
+    /// message ping moments earlier can never swallow the
+    /// only wake that would have rung a frozen/killed phone.
+    pub async fn wake_peer_for_call(
+        &self,
+        peer_id: &str,
+        local_endpoint_id_hex: &str,
+    ) -> WakeOutcome {
+        self.wake_peer_kind(peer_id, local_endpoint_id_hex, WakeKind::Call)
+            .await
+    }
+
+    async fn wake_peer_kind(
+        &self,
+        peer_id: &str,
+        local_endpoint_id_hex: &str,
+        kind: WakeKind,
+    ) -> WakeOutcome {
         let Some(endpoint) = self.peer_endpoint(peer_id) else {
             return WakeOutcome::NoEndpoint;
         };
@@ -535,19 +590,29 @@ impl PushManager {
             // the first ping must go out immediately.
             PushEndpoint::Fcm { .. } => return WakeOutcome::FcmNeedsCredentials,
         };
+        // Throttle state is per kind: message and call wakes
+        // must not throttle each other.
+        let throttle_key = match kind {
+            WakeKind::Message => peer_id.to_string(),
+            WakeKind::Call => format!("{peer_id}#call"),
+        };
+        let (min_interval, retry_interval) = match kind {
+            WakeKind::Message => (WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL),
+            WakeKind::Call => (CALL_WAKE_PING_MIN_INTERVAL, CALL_WAKE_PING_RETRY_INTERVAL),
+        };
         if let Ok(guard) = self.last_ping.lock()
-            && let Some((last, succeeded)) = guard.get(peer_id)
+            && let Some((last, succeeded)) = guard.get(&throttle_key)
         {
             let interval = if *succeeded {
-                WAKE_PING_MIN_INTERVAL
+                min_interval
             } else {
-                WAKE_PING_RETRY_INTERVAL
+                retry_interval
             };
             if last.elapsed() < interval {
                 return WakeOutcome::Throttled;
             }
         }
-        let outcome = match WakePing::encode(local_endpoint_id_hex) {
+        let outcome = match WakePing::encode_kind(local_endpoint_id_hex, kind) {
             Some(ping) => {
                 let sender = UnifiedPushSender::new(self.http.clone());
                 match sender.send_wake_ping(&url, &ping).await {
@@ -559,7 +624,7 @@ impl PushManager {
         };
         if let Ok(mut guard) = self.last_ping.lock() {
             guard.insert(
-                peer_id.to_string(),
+                throttle_key,
                 (Instant::now(), outcome == WakeOutcome::Pinged),
             );
         }
@@ -575,6 +640,13 @@ impl PushManager {
     #[must_use]
     pub fn on_wake_ping(&self, bytes: &[u8]) -> Option<String> {
         WakePing::decode(bytes)
+    }
+
+    /// Like [`Self::on_wake_ping`], with the wake kind so a
+    /// call wake can be logged / prioritised as such.
+    #[must_use]
+    pub fn on_wake_ping_kind(&self, bytes: &[u8]) -> Option<(String, WakeKind)> {
+        WakePing::decode_kind(bytes)
     }
 }
 
@@ -832,6 +904,46 @@ mod tests {
             manager.wake_peer("peer-up", "not-hex").await,
             WakeOutcome::Failed(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn call_wake_is_not_throttled_by_a_message_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        manager.set_peer_endpoint(
+            "peer-up",
+            PushEndpoint::UnifiedPush {
+                url: "https://ntfy.example.com/topic".into(),
+            },
+        );
+        // A message ping succeeded just now: the message
+        // throttle is active, but a call wake must still go
+        // out (proved via the malformed-id failure path, no
+        // network needed) instead of returning Throttled.
+        manager
+            .last_ping
+            .lock()
+            .unwrap()
+            .insert("peer-up".to_string(), (Instant::now(), true));
+        assert_eq!(
+            manager.wake_peer("peer-up", local).await,
+            WakeOutcome::Throttled
+        );
+        assert!(matches!(
+            manager.wake_peer_for_call("peer-up", "not-hex").await,
+            WakeOutcome::Failed(_)
+        ));
+        // And a successful call ping throttles only call wakes.
+        manager
+            .last_ping
+            .lock()
+            .unwrap()
+            .insert("peer-up#call".to_string(), (Instant::now(), true));
+        assert_eq!(
+            manager.wake_peer_for_call("peer-up", local).await,
+            WakeOutcome::Throttled
+        );
     }
 
     #[test]
