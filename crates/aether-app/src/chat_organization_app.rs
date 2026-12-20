@@ -45,6 +45,45 @@ use crate::{AppState, now_millis};
 
 const APP_STATE_BOOK: &str = "chat_organization_sync";
 const APP_STATE_UNRESOLVED: &str = "chat_organization_unresolved";
+const APP_STATE_PINNED: &str = "pinned_chats";
+
+/// Canonical keys of chats the user pinned to the top of
+/// the chat list (Signal "Pinned" section), in the
+/// encrypted store. Device-local for now: unlike
+/// folder/mute/archive it does not yet ride the linked-
+/// device organisation sync book.
+pub(crate) fn pinned_keys(state: &AppState) -> std::collections::HashSet<String> {
+    state
+        .store
+        .get_app_state::<Vec<String>>(APP_STATE_PINNED)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Pin/unpin one conversation; returns the new state.
+pub(crate) fn toggle_pinned(state: &AppState, record: &ConversationRecord) -> bool {
+    let key = key_for(state, record);
+    let mut keys: Vec<String> = state
+        .store
+        .get_app_state::<Vec<String>>(APP_STATE_PINNED)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let now_pinned = if let Some(pos) = keys.iter().position(|held| held == &key) {
+        keys.remove(pos);
+        false
+    } else {
+        keys.push(key);
+        true
+    };
+    if let Err(e) = state.store.put_app_state(APP_STATE_PINNED, &keys) {
+        warn!("pinned chats: could not persist: {e}");
+    }
+    now_pinned
+}
 
 /// A change the capture diff cannot see on its own (the
 /// entry is absent from current state precisely because

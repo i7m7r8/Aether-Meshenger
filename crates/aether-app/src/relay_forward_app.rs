@@ -32,8 +32,8 @@ use aether_messaging::route_hops::HopOutcome;
 use aether_p2p::relay_router::{RelayClient, RelayRouter, is_relay_frame};
 use aether_p2p::{
     IncomingFrame, Node, RelayAudience, RelayCandidate, RelayCapability, RelayConsent,
-    RelayControl, RelayFeatures, RelayFrame, RelayPolicy, RelaySessionId, SealedDatagram,
-    rank_relay_candidates,
+    RelayControl, RelayFeatures, RelayFrame, RelayPayloadKind, RelayPeerSession, RelayPolicy,
+    RelayRole, RelaySessionId, RelaySessionKeys, SealedDatagram, rank_relay_candidates,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -112,6 +112,17 @@ impl RelayEncounterFrame {
     }
 }
 
+/// What one live relay session carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RelayPurpose {
+    /// Ratchet-sealed messaging frames.
+    #[default]
+    Messaging,
+    /// Sealed call-media packets (volunteer TURN-like path
+    /// when ICE cannot connect, e.g. hard CGNAT both sides).
+    CallMedia,
+}
+
 /// A live relay bind in flight / bound, keyed by session id.
 struct RelaySession {
     relay: iroh::EndpointId,
@@ -124,6 +135,12 @@ struct RelaySession {
     created_millis: u64,
     message_id: Option<String>,
     outcome_recorded: bool,
+    purpose: RelayPurpose,
+    /// E2E sealing for call-media sessions (keys derived
+    /// from the peer session secret; the volunteer forwards
+    /// ciphertext only). `None` for messaging, whose payload
+    /// is already a ratchet-sealed frame.
+    peer_session: Option<RelayPeerSession>,
 }
 
 /// Online relay state held in one `AppState` field. No
@@ -600,15 +617,10 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
             }) {
                 continue;
             }
-            let client = guard.clients.entry(relay.to_string()).or_insert_with(|| {
-                RelayClient::new(
-                    relay,
-                    RelayFeatures {
-                        messaging: true,
-                        calls: false,
-                    },
-                )
-            });
+            let client = guard
+                .clients
+                .entry(relay.to_string())
+                .or_insert_with(|| RelayClient::new(relay, RelayFeatures::all()));
             let presence = client
                 .presence_refresh_due(Instant::now())
                 .then(|| client.register_presence_frame());
@@ -625,6 +637,8 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
                     created_millis: now_millis(),
                     message_id: Some(message.id.to_string()),
                     outcome_recorded: false,
+                    purpose: RelayPurpose::Messaging,
+                    peer_session: None,
                 },
             );
             (presence, bind)
@@ -641,6 +655,285 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
         started = true;
     }
     started
+}
+
+/// Inner call-media frame inside the sealed relay datagram:
+/// `AECM1` + kind(1: 1=audio, 2=video) + seq(2 BE) +
+/// timestamp(4 BE) + marker(1) + encoded payload. The
+/// volunteer sees only the outer sealed datagram.
+const CALL_MEDIA_MAGIC: &[u8; 5] = b"AECM1";
+
+fn encode_call_media(packet: &aether_media::RelayMediaPacket) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + packet.payload.len());
+    out.extend_from_slice(CALL_MEDIA_MAGIC);
+    out.push(if packet.kind == "video" { 2 } else { 1 });
+    out.extend_from_slice(&packet.sequence.to_be_bytes());
+    out.extend_from_slice(&packet.timestamp.to_be_bytes());
+    out.push(u8::from(packet.marker));
+    out.extend_from_slice(&packet.payload);
+    out
+}
+
+fn decode_call_media(bytes: &[u8]) -> Option<(&'static str, u16, u32, bool, Vec<u8>)> {
+    if bytes.len() < 13 || &bytes[..5] != CALL_MEDIA_MAGIC {
+        return None;
+    }
+    let kind = match bytes[5] {
+        1 => "audio",
+        2 => "video",
+        _ => return None,
+    };
+    let sequence = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let timestamp = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let marker = match bytes[12] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    Some((kind, sequence, timestamp, marker, bytes[13..].to_vec()))
+}
+
+/// Derive the E2E sealing session for one call-media relay
+/// session. Keys come from the peer session secret bound to
+/// this random session id; the volunteer never sees them.
+fn call_peer_session(
+    state: &AppState,
+    remote: iroh::EndpointId,
+    we_initiated: bool,
+    session_id: RelaySessionId,
+    granted_session_bytes: u64,
+    ttl_secs: u32,
+) -> Option<RelayPeerSession> {
+    let secret = state
+        .session
+        .session_handshake_hash(&remote.to_string())
+        .ok()?;
+    let local: iroh::EndpointId = state.local_peer_id.parse().ok()?;
+    let (initiator, responder, role) = if we_initiated {
+        (local, remote, RelayRole::Initiator)
+    } else {
+        (remote, local, RelayRole::Responder)
+    };
+    let keys = RelaySessionKeys::derive_for_session(&secret, &initiator, &responder, session_id);
+    Some(RelayPeerSession::new(
+        keys,
+        role,
+        granted_session_bytes,
+        std::time::Duration::from_secs(u64::from(ttl_secs.max(60))),
+        Instant::now(),
+    ))
+}
+
+/// Whether a bound call-media relay session to `peer_id`
+/// exists right now.
+#[must_use]
+pub fn call_relay_bound(state: &AppState, peer_id: &str) -> bool {
+    state.relay_forward.lock().is_ok_and(|guard| {
+        guard.sessions.values().any(|session| {
+            session.purpose == RelayPurpose::CallMedia
+                && session.bound
+                && session.remote.to_string() == peer_id
+        })
+    })
+}
+
+/// Bind a call-media relay session to `peer_id` through the
+/// best known volunteer contacts (parallel top-3, first
+/// `Bound` wins — same failover as messaging). This is the
+/// TURN-like path for hard CGNAT: both endpoints dial out
+/// to the volunteer over iroh, so neither needs a reachable
+/// address. Returns `true` when a bind was started or a
+/// session already exists. No candidate yet is not fatal:
+/// the relay tick re-dials while the call is live as
+/// candidate discovery learns volunteers.
+pub fn dial_relay_for_call(state: &AppState, peer_id: &str) -> bool {
+    let consent = consent(state);
+    if !consent.use_help {
+        return false;
+    }
+    let Ok(target) = peer_id.parse::<iroh::EndpointId>() else {
+        return false;
+    };
+    // Already bound or binding to this peer: one media
+    // session is enough, duplicates only burn volunteer
+    // bandwidth.
+    if state.relay_forward.lock().is_ok_and(|guard| {
+        guard
+            .sessions
+            .values()
+            .any(|session| session.purpose == RelayPurpose::CallMedia && session.remote == target)
+    }) {
+        return true;
+    }
+    let ranked = {
+        let Ok(guard) = state.relay_forward.lock() else {
+            return false;
+        };
+        let ranked = rank_relay_candidates(
+            guard.candidates.values().cloned(),
+            now_millis() / 1000,
+            RelayFeatures {
+                messaging: false,
+                calls: true,
+            },
+            64 * 1024,
+            Some(target),
+            RELAY_PARALLEL_BINDS,
+        );
+        let now = now_millis();
+        let warm: Vec<_> = ranked
+            .iter()
+            .filter(|candidate| {
+                guard
+                    .relay_cooldown_until
+                    .get(&candidate.capability.relay.to_string())
+                    .is_none_or(|until| *until <= now)
+            })
+            .cloned()
+            .collect();
+        if warm.is_empty() { ranked } else { warm }
+    };
+    let mut started = false;
+    for candidate in ranked {
+        let relay = candidate.capability.relay;
+        let mut session_bytes = [0u8; 16];
+        {
+            use rand::TryRng;
+            if rand::rngs::SysRng
+                .try_fill_bytes(&mut session_bytes)
+                .is_err()
+            {
+                continue;
+            }
+        }
+        let session_id = RelaySessionId(session_bytes);
+        let (presence_frame, bind_frame) = {
+            let Ok(mut guard) = state.relay_forward.lock() else {
+                return started;
+            };
+            let client = guard
+                .clients
+                .entry(relay.to_string())
+                .or_insert_with(|| RelayClient::new(relay, RelayFeatures::all()));
+            client.set_features(RelayFeatures::all());
+            let presence = client.register_presence_frame();
+            let bind = client.bind_frame_with_features(
+                session_id,
+                target,
+                0,
+                0,
+                RelayFeatures {
+                    messaging: false,
+                    calls: true,
+                },
+            );
+            guard.sessions.insert(
+                hex_encode(&session_bytes),
+                RelaySession {
+                    relay,
+                    remote: target,
+                    we_initiated: true,
+                    bound: false,
+                    next_seq: 0,
+                    queued_payloads: Vec::new(),
+                    created_millis: now_millis(),
+                    message_id: None,
+                    outcome_recorded: true,
+                    purpose: RelayPurpose::CallMedia,
+                    peer_session: None,
+                },
+            );
+            (presence, bind)
+        };
+        send_raw(state, candidate.addr.clone(), presence_frame);
+        send_raw(state, candidate.addr, bind_frame);
+        info!("call-media relay bind started via {relay} for {peer_id}");
+        started = true;
+    }
+    started
+}
+
+/// Seal and send one encoded call-media packet over the
+/// bound volunteer session to `peer_id`. Dropped (live
+/// media, never queued) when no session is bound yet.
+fn send_call_media(state: &AppState, peer_id: &str, packet: &aether_media::RelayMediaPacket) {
+    let frame = {
+        let Ok(mut guard) = state.relay_forward.lock() else {
+            return;
+        };
+        let Some(session) = guard.sessions.values_mut().find(|session| {
+            session.purpose == RelayPurpose::CallMedia
+                && session.bound
+                && session.remote.to_string() == peer_id
+                && session.peer_session.is_some()
+        }) else {
+            return;
+        };
+        let relay = session.relay;
+        let Some(peer_session) = session.peer_session.as_mut() else {
+            return;
+        };
+        match peer_session.seal(
+            RelayPayloadKind::Data,
+            &encode_call_media(packet),
+            Instant::now(),
+        ) {
+            Ok(datagram) => {
+                guard.relay_datagrams_sent += 1;
+                (relay, RelayFrame::Datagram(datagram).to_bytes())
+            }
+            Err(error) => {
+                warn!("call-media relay seal failed: {error}");
+                return;
+            }
+        }
+    };
+    send_raw(state, addr_for(state, frame.0), frame.1);
+}
+
+/// Arm the volunteer call-relay path for one 1:1 call:
+/// start the bind and tap the pipeline's encoded packets.
+/// The tap stays silent while ICE connects (3 s grace,
+/// direct is always preferred and volunteers are not
+/// loaded for calls that never needed them), then carries
+/// media until ICE connects. Always-relay calls use it
+/// from the first packet — that is the privacy promise,
+/// and a volunteer contact replaces the TURN server.
+pub fn arm_call_relay(state: &std::sync::Arc<AppState>, peer_id: &str) {
+    dial_relay_for_call(state, peer_id);
+    let relay_only = crate::ice_config_from_settings(state).relay_only;
+    let weak = std::sync::Arc::downgrade(state);
+    let peer = peer_id.to_string();
+    let armed_at = Instant::now();
+    let tap: aether_media::MediaTap = std::sync::Arc::new(move |packet| {
+        let Some(state) = weak.upgrade() else { return };
+        if state
+            .call_ice_connected
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if !relay_only && armed_at.elapsed() < std::time::Duration::from_secs(3) {
+            return;
+        }
+        // Never relay mic/camera before the call is answered:
+        // WebRTC media cannot reach the peer pre-answer, and
+        // the relay path must not become the one that does.
+        let answered = state.call.lock().is_ok_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|call| call.peer_id == peer && call.answered)
+        });
+        if !answered {
+            return;
+        }
+        send_call_media(&state, &peer, &packet);
+    });
+    if let Ok(guard) = state.media_pipeline.lock()
+        && let Some(pipeline) = guard.as_ref()
+    {
+        pipeline.set_media_tap(Some(tap));
+    }
 }
 
 /// Frame-loop dispatch for relay frames. Returns `Some(changed)`
@@ -670,7 +963,7 @@ pub async fn handle_relay_frame(
         // inner ratchet frame. Otherwise it is volunteer traffic.
         Some(RelayFrame::Datagram(datagram)) => {
             let session_hex = hex_encode(&datagram.session_id.0);
-            let remote = {
+            let endpoint = {
                 let Ok(guard) = state.relay_forward.lock() else {
                     return Some(false);
                 };
@@ -686,10 +979,16 @@ pub async fn handle_relay_frame(
                             // the remote party's frame.
                             && datagram.from_responder == session.we_initiated
                     })
-                    .map(|session| session.remote)
+                    .map(|session| (session.remote, session.purpose))
             };
-            match remote {
-                Some(remote) => Some(
+            match endpoint {
+                Some((remote, RelayPurpose::CallMedia)) => Some(handle_call_media_datagram(
+                    state,
+                    &session_hex,
+                    remote,
+                    &datagram,
+                )),
+                Some((remote, RelayPurpose::Messaging)) => Some(
                     crate::handle_ratchet_frame(
                         state,
                         node,
@@ -710,6 +1009,66 @@ pub async fn handle_relay_frame(
         // consent forwards nothing.
         _ => Some(dispatch_volunteer(state, node, frame).await),
     }
+}
+
+/// Open one sealed call-media datagram and inject it into
+/// the live call's pipeline. Gated on a live call with
+/// exactly this peer: a bound session alone never plays
+/// audio into a call that ended or never started.
+fn handle_call_media_datagram(
+    state: &std::sync::Arc<AppState>,
+    session_hex: &str,
+    remote: iroh::EndpointId,
+    datagram: &SealedDatagram,
+) -> bool {
+    let opened = {
+        let Ok(mut guard) = state.relay_forward.lock() else {
+            return false;
+        };
+        let Some(session) = guard.sessions.get_mut(session_hex) else {
+            return false;
+        };
+        let Some(peer_session) = session.peer_session.as_mut() else {
+            return false;
+        };
+        match peer_session.open(datagram, Instant::now()) {
+            Ok((RelayPayloadKind::Data, plain)) => plain,
+            _ => return false,
+        }
+    };
+    let Some((kind, sequence, timestamp, marker, payload)) = decode_call_media(&opened) else {
+        return false;
+    };
+    let live = state.call.lock().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|call| {
+            call.peer_id == remote.to_string()
+                && call.answered
+                && matches!(
+                    call.state,
+                    crate::CallState::Ringing
+                        | crate::CallState::Connecting
+                        | crate::CallState::Connected
+                )
+        })
+    });
+    if !live {
+        return false;
+    }
+    if let Ok(guard) = state.media_pipeline.lock()
+        && let Some(pipeline) = guard.as_ref()
+    {
+        pipeline.inject_remote_media(kind, payload, sequence, timestamp, marker);
+    }
+    // First relayed media proves the path both ways are
+    // being carried: mark the call connected (the poll
+    // loop consumes this event flag exactly like ICE).
+    state
+        .call_relay_media_live
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    state
+        .call_connected
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 async fn dispatch_volunteer(
@@ -756,6 +1115,7 @@ async fn handle_client_control(
             initiator,
             granted_bytes_per_sec,
             granted_session_bytes,
+            features,
         } => {
             // Accept only with use-help consent and an
             // *accepted-contact* initiator: a relay session is
@@ -819,6 +1179,12 @@ async fn handle_client_control(
                                 created_millis: now_millis(),
                                 message_id: None,
                                 outcome_recorded: false,
+                                purpose: if features.calls {
+                                    RelayPurpose::CallMedia
+                                } else {
+                                    RelayPurpose::Messaging
+                                },
+                                peer_session: None,
                             },
                         );
                     }
@@ -867,7 +1233,7 @@ async fn handle_client_control(
                 if let Some(client) = guard.clients.get_mut(&relay.to_string()) {
                     client.on_control(&control, Instant::now());
                 }
-                let (queued, bound_outcome, winner_message) =
+                let (queued, bound_outcome, winner_message, call_winner) =
                     match guard.sessions.get_mut(&hex_encode(&session_id.0)) {
                         Some(session) => {
                             // First Bound on a bind we initiated is the
@@ -885,9 +1251,11 @@ async fn handle_client_control(
                             session.bound = true;
                             let queued = std::mem::take(&mut session.queued_payloads);
                             let winner_message = session.message_id.clone();
-                            (queued, outcome, winner_message)
+                            let call_winner = (session.purpose == RelayPurpose::CallMedia)
+                                .then_some(session.remote);
+                            (queued, outcome, winner_message, call_winner)
                         }
-                        None => (Vec::new(), None, None),
+                        None => (Vec::new(), None, None, None),
                     };
                 // First Bound wins: cancel the parallel loser binds
                 // for this message so their queued copies never
@@ -901,8 +1269,52 @@ async fn handle_client_control(
                                 && other.message_id.as_deref() == Some(message_id.as_str()))
                     });
                 }
+                // Same first-Bound-wins for call media: cancel
+                // parallel loser binds to this peer so media
+                // never duplicates across volunteers.
+                if let Some(remote) = call_winner {
+                    let winner = hex_encode(&session_id.0);
+                    guard.sessions.retain(|hex, other| {
+                        hex == &winner
+                            || !(other.purpose == RelayPurpose::CallMedia
+                                && other.we_initiated
+                                && !other.bound
+                                && other.remote == remote)
+                    });
+                }
                 (queued, bound_outcome)
             };
+            // Call-media session: derive E2E sealing keys now
+            // that granted caps/TTL are known (outside the
+            // relay lock — derivation reads the session store).
+            {
+                let call_session = state.relay_forward.lock().ok().and_then(|guard| {
+                    guard
+                        .sessions
+                        .get(&hex_encode(&session_id.0))
+                        .filter(|session| {
+                            session.purpose == RelayPurpose::CallMedia
+                                && session.bound
+                                && session.peer_session.is_none()
+                        })
+                        .map(|session| (session.remote, session.we_initiated))
+                });
+                if let Some((remote, we_initiated)) = call_session
+                    && let Some(peer_session) = call_peer_session(
+                        state,
+                        remote,
+                        we_initiated,
+                        session_id,
+                        granted_session_bytes,
+                        ttl_secs,
+                    )
+                    && let Ok(mut guard) = state.relay_forward.lock()
+                    && let Some(session) = guard.sessions.get_mut(&hex_encode(&session_id.0))
+                {
+                    session.peer_session = Some(peer_session);
+                    info!("call-media relay session bound via {relay} for {remote}");
+                }
+            }
             if let Some((remote, created_millis, message_id)) = bound_outcome {
                 delivery_planner_app::record_route_outcome(
                     state,
@@ -1027,9 +1439,17 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             })
             .map(|(_, session)| session)
             .collect();
-        guard
-            .sessions
-            .retain(|_, session| now.saturating_sub(session.created_millis) < 30 * 60 * 1000);
+        guard.sessions.retain(|_, session| {
+            // Bound call-media sessions live as long as the
+            // call (volunteer TTL is the real bound); other
+            // sessions keep the 30-minute idle drop.
+            let limit = if session.bound && session.purpose == RelayPurpose::CallMedia {
+                12 * 60 * 60 * 1000
+            } else {
+                30 * 60 * 1000
+            };
+            now.saturating_sub(session.created_millis) < limit
+        });
         let publish_due = guard.applied_volunteer != volunteer_active
             || now.saturating_sub(guard.last_publish_millis) >= TICK_INTERVAL_MILLIS * 10;
         if publish_due {
@@ -1100,7 +1520,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             .filter(|contact| !contact.blocked)
             .filter(|contact| contact.peer_id != state.local_peer_id)
             .filter(|contact| crate::peer_is_accepted_contact(state, &contact.peer_id))
-            .map(|contact| contact.peer_id)
+            .map(|contact| contact.peer_id.clone())
             .collect();
         let next_lookup = state.relay_forward.lock().ok().and_then(|guard| {
             accepted
@@ -1165,15 +1585,10 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                     break;
                 };
                 let relay = candidate.capability.relay;
-                let client = guard.clients.entry(relay.to_string()).or_insert_with(|| {
-                    RelayClient::new(
-                        relay,
-                        RelayFeatures {
-                            messaging: true,
-                            calls: false,
-                        },
-                    )
-                });
+                let client = guard
+                    .clients
+                    .entry(relay.to_string())
+                    .or_insert_with(|| RelayClient::new(relay, RelayFeatures::all()));
                 client
                     .presence_refresh_due(Instant::now())
                     .then(|| client.register_presence_frame())
@@ -1188,6 +1603,27 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             .map_or_default(|guard| guard.keys().cloned().collect());
         for lan_peer in lan_peers {
             on_encounter(state, &lan_peer);
+        }
+        // Live call with no relay session yet (no candidate
+        // was known at dial time, or every bind was refused):
+        // re-dial as discovery learns volunteers, while ICE
+        // has not connected. This is what makes the relay
+        // path arrive mid-ring instead of never.
+        let live_call_peer = state.call.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|call| {
+                matches!(
+                    call.state,
+                    crate::CallState::Ringing | crate::CallState::Connecting
+                )
+                .then(|| call.peer_id.clone())
+            })
+        });
+        if let Some(peer_id) = live_call_peer
+            && !state
+                .call_ice_connected
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            dial_relay_for_call(state, &peer_id);
         }
     }
 }
@@ -1257,6 +1693,28 @@ mod tests {
             .is_none()
         );
         assert!(RelayEncounterFrame::from_bytes(b"not json").is_none());
+    }
+
+    #[test]
+    fn call_media_frame_round_trips_and_rejects_garbage() {
+        let packet = aether_media::RelayMediaPacket {
+            kind: "video",
+            sequence: 513,
+            timestamp: 90_000,
+            marker: true,
+            payload: vec![1, 2, 3, 4],
+        };
+        let (kind, sequence, timestamp, marker, payload) =
+            decode_call_media(&encode_call_media(&packet)).unwrap();
+        assert_eq!(
+            (kind, sequence, timestamp, marker, payload),
+            ("video", 513, 90_000, true, vec![1, 2, 3, 4])
+        );
+        assert!(decode_call_media(b"AECM1").is_none());
+        assert!(decode_call_media(b"XXXXX\x01\0\0\0\0\0\0\0").is_none());
+        let mut bad_marker = encode_call_media(&packet);
+        bad_marker[12] = 7;
+        assert!(decode_call_media(&bad_marker).is_none());
     }
 
     #[test]
