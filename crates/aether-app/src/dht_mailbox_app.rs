@@ -1081,7 +1081,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             if manifest.kind == MailboxPayloadKind::SosFrame || peer_may_use_mailbox(state, &peer) {
                 let _ = ack_manifest_slot(
                     dht,
-                    &*secret,
+                    &secret,
                     &peer,
                     &state.local_peer_id,
                     check_epoch,
@@ -1097,7 +1097,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             // Media streams into a spool file; ack
             // only after successful finalize.
             let outcome =
-                fetch_media_deposit(state, dht, &*secret, &peer, check_epoch, &manifest).await;
+                fetch_media_deposit(state, dht, &secret, &peer, check_epoch, &manifest).await;
             if outcome == IngestOutcome::Landed {
                 landed += 1;
                 messages_changed = true;
@@ -1105,7 +1105,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                 inbox_changed = true;
                 let _ = ack_manifest_slot(
                     dht,
-                    &*secret,
+                    &secret,
                     &peer,
                     &state.local_peer_id,
                     check_epoch,
@@ -1122,7 +1122,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
         }
         match fetch_payload(
             dht,
-            &*secret,
+            &secret,
             &peer,
             &state.local_peer_id,
             check_epoch,
@@ -1147,7 +1147,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                     // refused deposit confirms nothing.
                     let _ = ack_manifest_slot(
                         dht,
-                        &*secret,
+                        &secret,
                         &peer,
                         &state.local_peer_id,
                         check_epoch,
