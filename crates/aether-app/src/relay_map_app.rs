@@ -1,11 +1,7 @@
-//! Online relay map + nearby relay discovery.
-//!
-//! Aether is online-only P2P: this map shows peers seen
-//! recently who volunteered as a *live* relay, plus nearby
-//! peers whose relay status is unknown. It is not an offline
-//! mailbox: nobody carries sealed mail for later delivery, and
-//! a relay helps only while both endpoints are online.
-//! Sightings are short-lived presence facts, pruned after
+//! Peer-relay sightings for the network status page: peers
+//! seen recently who volunteered as a *live* relay. A relay
+//! helps only while both endpoints are online. Sightings are
+//! short-lived presence facts, pruned after
 //! [`RETENTION_MILLIS`]; legacy carry flags are ignored.
 
 use serde::{Deserialize, Serialize};
@@ -138,8 +134,6 @@ pub(crate) struct RelayMapFacts {
     pub candidates: usize,
     /// Live relay sessions currently bound.
     pub bound_sessions: usize,
-    pub consent_volunteer: bool,
-    pub consent_use_help: bool,
 }
 
 /// One rendered helper row.
@@ -251,48 +245,26 @@ pub(crate) fn build_rows(
     rows
 }
 
-/// Honest online-relay summary. States plainly that there
-/// is no offline mailbox and relay help needs both peers
-/// online at the same time.
+/// Short peer-relay count for the network page: live
+/// volunteers online now + sessions bound. Counts only —
+/// no explanatory dump text.
 pub(crate) fn summary(bn: bool, facts: &RelayMapFacts, fresh_helpers: usize) -> String {
     if bn {
-        let mut parts = vec![
-            "অনলাইন P2P: অফলাইন মেইলবক্স নেই".to_string(),
-            format!("কাছে এখন {fresh_helpers}জন লাইভ রিলে স্বেচ্ছাসেবী দেখা গেছে"),
-            format!("{}জন রিলে স্বেচ্ছাসেবী জানা", facts.candidates),
-            format!("{}টি লাইভ রিলে সেশন যুক্ত", facts.bound_sessions),
-        ];
-        if !facts.consent_use_help {
-            parts.push("“আমার বার্তায় পিয়ার রিলে ব্যবহার করুন” বন্ধ".to_string());
-        }
-        if !facts.consent_volunteer {
-            parts.push("আপনি লাইভ রিলে হিসেবে সাহায্য করছেন না (সেটিংসে চালু করা যায়)".to_string());
-        }
-        parts.join(" · ")
+        format!(
+            "{fresh_helpers}জন অনলাইন · {}জন জানা · {}টি যুক্ত",
+            facts.candidates, facts.bound_sessions
+        )
     } else {
-        let mut parts = vec![
-            "Online P2P only: no offline mailbox".to_string(),
-            format!("{fresh_helpers} live relay volunteer(s) seen nearby recently"),
-            format!("{} relay volunteer(s) known", facts.candidates),
-            format!("{} live relay session(s) bound", facts.bound_sessions),
-        ];
-        if !facts.consent_use_help {
-            parts.push("\"Use peer relay for my messages\" is off".to_string());
-        }
-        if !facts.consent_volunteer {
-            parts.push(
-                "you are not volunteering as a live relay (Settings can turn it on)".to_string(),
-            );
-        }
-        parts.join(" · ")
+        format!(
+            "{fresh_helpers} online · {} known · {} connected",
+            facts.candidates, facts.bound_sessions
+        )
     }
 }
 
-/// Repaint the online relay section of the constellation
-/// overlay from live relay state + recorded sightings + LAN
-/// peers. Called from the node-pill refresh, so it stays as
-/// current as the star map itself; opening the overlay never
-/// dials anything.
+/// Repaint the peer-relay rows of the network page from live
+/// relay state + recorded sightings. Called from the node-pill
+/// refresh; opening the page never dials anything.
 pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let bn = is_bn(state);
     let now = now_millis();
@@ -376,20 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn summary_is_honest_about_online_only_relay() {
+    fn summary_is_short_counts_only() {
         let facts = RelayMapFacts {
             candidates: 2,
             bound_sessions: 1,
-            consent_use_help: false,
-            ..RelayMapFacts::default()
         };
         let text = summary(false, &facts, 0);
-        assert!(text.contains("no offline mailbox"));
-        assert!(text.contains("live relay session"));
-        assert!(!text.contains("carrier"));
+        assert_eq!(text, "0 online · 2 known · 1 connected");
         let bn = summary(true, &facts, 1);
-        assert!(bn.contains("অফলাইন মেইলবক্স নেই"));
-        assert!(bn.contains("1জন লাইভ রিলে"));
+        assert_eq!(bn, "1জন অনলাইন · 2জন জানা · 1টি যুক্ত");
     }
 
     #[test]

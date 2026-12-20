@@ -33,7 +33,8 @@ use aether_messaging::prekey_dht::{
     announce_rendezvous, lookup_rendezvous, rendezvous_reannounce_delay_millis,
 };
 use aether_messaging::prekeys::{
-    PrekeyBundle, PrekeyEncapsulation, PrekeyStore, RendezvousPurpose, encapsulate_to_bundle,
+    PrekeyBundle, PrekeyEncapsulation, PrekeyStore, RENDEZVOUS_EPOCH_MILLIS, RendezvousPurpose,
+    encapsulate_to_bundle,
 };
 use aether_messaging::username::{Username, UsernamePrivacy};
 use aether_messaging::username_dht::{
@@ -45,10 +46,48 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+use crate::battery_node::{MAX_ANNOUNCE_INTERVAL, NodeMode, NodeSchedule, jittered_interval};
 use crate::{AppState, hex_decode, hex_encode, now_millis};
 
 /// Encrypted-store key for the own prekey-store snapshot (hex).
 const APP_STATE_PREKEY_STORE: &str = "prekey_store";
+/// Encrypted-store key for cached public-DHT routing nodes
+/// (previous session's routing table, `Vec<String>` of
+/// `IPv4:port`). Bootstrap must not depend solely on the
+/// well-known router hostnames resolving at launch.
+const APP_STATE_DHT_BOOTSTRAP_CACHE: &str = "dht_bootstrap_cache_v1";
+
+/// Build the rendezvous DHT client through the rotating
+/// router window plus cached routing nodes from the last
+/// session. `Err` when nothing resolves (DNS/network not
+/// ready): callers leave the slot empty and retry next tick
+/// instead of caching a permanently isolated client.
+fn build_rendezvous_dht(state: &AppState) -> Result<RendezvousDht, String> {
+    let cached = state
+        .store
+        .get_app_state::<Vec<String>>(APP_STATE_DHT_BOOTSTRAP_CACHE)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    RendezvousDht::new_with_cached(&cached).map_err(|e| e.to_string())
+}
+
+/// Persist the live routing table for the next launch's
+/// bootstrap. Only a non-empty table overwrites the cache:
+/// an unbootstrapped client must never erase the last good
+/// join path.
+async fn persist_bootstrap_cache(state: &AppState, dht: &RendezvousDht) {
+    let nodes = dht.to_bootstrap().await;
+    if nodes.is_empty() {
+        return;
+    }
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_DHT_BOOTSTRAP_CACHE, &nodes)
+    {
+        warn!("could not persist DHT bootstrap cache: {e}");
+    }
+}
 /// Bundle-request frame kind (pre-session, like identity exchange).
 pub const BUNDLE_REQUEST_KIND: &str = "aether-prekey-bundle-request-v1";
 /// Bundle-response frame kind.
@@ -58,33 +97,51 @@ pub const BUNDLE_RESPONSE_KIND: &str = "aether-prekey-bundle-response-v1";
 /// the pool.
 const BUNDLE_ONE_TIME_COUNT: usize = 3;
 /// Minimum spacing between bundle requests to the same peer.
-const BUNDLE_REQUEST_SPACING_MILLIS: u64 = 60_000;
-/// DHT lookup timeout for rendezvous queries.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+const BUNDLE_REQUEST_SPACING_MILLIS: u64 = 5_000;
+/// DHT lookup timeout for rendezvous queries. With the
+/// 900 ms per-request timeout and the 400 ms early-exit
+/// grace, a warm-table query answers in the first response
+/// wave; 4 s only bounds the no-answer case, where the old
+/// 10 s parked the whole refresh cycle (and the presence
+/// heartbeat behind it) on peers who are simply offline.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+/// Bound for one routing-table warm query per refresh cycle
+/// (see `RendezvousDht::warm_routing`).
+const WARM_ROUTING_TIMEOUT: Duration = Duration::from_secs(2);
 /// Retry spacing after a failed announce cycle. The node tick
 /// runs about once a second; a failed announce must retry soon
 /// (presence goes stale otherwise) but never spin against a
 /// dead DHT.
-const ANNOUNCE_RETRY_MILLIS: u64 = 60_000;
+const ANNOUNCE_RETRY_MILLIS: u64 = 5_000;
 /// Most unauthenticated rendezvous candidates merged per peer.
 /// Enough for IP/port churn fallbacks; a poisoned infohash
 /// cannot flood the persisted dial set or push the genuine
 /// known addresses out of it.
 const MAX_CANDIDATES_PER_PEER: usize = 8;
 /// Concurrent peer candidate lookups per refresh cycle, so a
-/// large contact list cannot serialise 10 s timeouts across
-/// the node tick.
-const REFRESH_CONCURRENCY: usize = 8;
-/// Peer candidate refresh cadence, decoupled from the announce
-/// cadence: announce runs on the battery schedule (15-30 min),
-/// and candidate refresh used to ride along with it — a peer
-/// whose IP/port churned (WiFi -> mobile data, CGNAT remap)
-/// left every queued message dialling its stale invite address
-/// for up to half an hour ("Online retry" forever) even though
-/// the peer was online and announcing fresh candidates. One
-/// bounded-concurrency lookup round a minute keeps dial
-/// addresses current; lookups are read-only `get_peers`.
-const CANDIDATE_REFRESH_MILLIS: u64 = 60_000;
+/// large contact list cannot serialise lookup timeouts
+/// across the node tick. Each lookup is a handful of small
+/// UDP queries and answers early-exit, so 16 in flight is
+/// still trivial traffic — and halves the time until the
+/// last contact's presence is known.
+const REFRESH_CONCURRENCY: usize = 16;
+/// Peer candidate refresh cadence comes from the battery
+/// schedule (`NodeSchedule::candidate_refresh_interval`),
+/// decoupled from the announce cadence: announce runs on
+/// the battery schedule (5-30 min), and candidate refresh
+/// used to ride along with it — a peer whose IP/port
+/// churned (WiFi -> mobile data, CGNAT remap) left every
+/// queued message dialling its stale invite address for up
+/// to half an hour ("Online retry" forever) even though the
+/// peer was online and announcing fresh candidates. The
+/// fast round is 30 s (foreground / call / pending mail /
+/// unconstrained), which bounds how long a peer who just
+/// came online stays undiscovered; background saver /
+/// critical / metered stretch the round to minutes instead
+/// of paying three DHT lookups per contact every 30 s on a
+/// dying battery. Lookups are read-only `get_peers`, and
+/// repeat resolutions inside the window are served by the
+/// p2p lookup cache.
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BundleRequestFrame {
@@ -124,8 +181,8 @@ pub struct RendezvousState {
     /// publish the new claim or a tombstone for the old one.
     published_username: Option<String>,
     last_username_publish_millis: u64,
-    /// Last peer-candidate refresh round (see
-    /// [`CANDIDATE_REFRESH_MILLIS`]); independent of announce.
+    /// Last peer-candidate refresh round (battery schedule's
+    /// candidate-refresh cadence); independent of announce.
     last_candidate_refresh_millis: u64,
     /// An announce/refresh cycle is running on a background
     /// task. The cycle is never awaited on the node tick:
@@ -343,7 +400,7 @@ pub fn persist_prekey_snapshot(store: &aether_store::Store, snapshot: &[u8]) {
 /// Endpoint secret seed, derived exactly as `bind_node` derives
 /// the node secret, so BEP 44 records are signed by the endpoint
 /// id contacts already know.
-fn endpoint_secret(store_key: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
+pub(crate) fn endpoint_secret(store_key: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
     derive_key(store_key, b"aether node", b"aether node secret v1")
 }
 
@@ -356,12 +413,37 @@ fn announce_due(last_millis: u64, now: u64, battery_announce: Duration) -> bool 
     if last_millis == 0 {
         return true;
     }
+    // Epoch continuity outranks battery stretching: crossing
+    // into the 10-minute early-announce window (or the epoch
+    // boundary itself) since the last announce is due now,
+    // even at saver/critical cadence. Otherwise a 30-minute
+    // cadence can announce just before the window, skip the
+    // next epoch's infohash entirely, and leave contacts
+    // resolving the new epoch to nobody for up to half an
+    // hour. One extra announce per 6 h epoch is noise.
+    let epoch_start = last_millis - (last_millis % RENDEZVOUS_EPOCH_MILLIS);
+    let early_wake = epoch_start + RENDEZVOUS_EPOCH_MILLIS - 10 * 60 * 1000;
+    let boundary = epoch_start + RENDEZVOUS_EPOCH_MILLIS;
+    if (early_wake > last_millis && now >= early_wake)
+        || (boundary > last_millis && now >= boundary)
+    {
+        return true;
+    }
     let rendezvous_delay = rendezvous_reannounce_delay_millis(last_millis);
     let battery_delay = u64::try_from(battery_announce.as_millis()).unwrap_or(u64::MAX);
     // The slower of the two cadences wins, but never past the
     // 30-minute DHT TTL invariant the battery policy guarantees.
     let delay = rendezvous_delay.max(battery_delay.min(30 * 60 * 1000));
     now.saturating_sub(last_millis) >= delay
+}
+
+/// Deterministic per-device jitter seed from our fingerprint,
+/// so a fleet that came online together does not announce /
+/// refresh in lockstep forever (the battery policy's
+/// `jittered_interval` existed but nothing called it).
+fn jitter_seed(state: &AppState) -> u64 {
+    u64::from_str_radix(state.fingerprint.get(..16).unwrap_or_default(), 16)
+        .unwrap_or(state.fingerprint.len() as u64)
 }
 
 /// Whether a due announce cycle may run now: a username change
@@ -403,7 +485,7 @@ pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
     }
     let mut guard = state.rendezvous.lock().ok()?;
     if guard.dht.is_none() {
-        guard.dht = RendezvousDht::new().ok();
+        guard.dht = build_rendezvous_dht(state).ok();
     }
     guard.dht.clone()
 }
@@ -447,7 +529,27 @@ fn announce_ports(node: &Node) -> Vec<u16> {
 /// for known peers we have no live address for. No prekey
 /// advertisement is published: bundles move only over the
 /// live direct connection.
-pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration) {
+pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
+    // Jittered per device, capped at the announce invariant:
+    // +10% jitter must never stretch past 30 minutes.
+    let seed = jitter_seed(state);
+    let battery_announce =
+        jittered_interval(schedule.announce_interval, seed).min(MAX_ANNOUNCE_INTERVAL);
+    let candidate_refresh_millis = u64::try_from(
+        jittered_interval(schedule.candidate_refresh_interval, seed ^ 0xA37E_5EED).as_millis(),
+    )
+    .unwrap_or(30_000)
+    .max(1_000);
+    if schedule.mode == NodeMode::Offline {
+        // No network: announce/lookup queries can only fail
+        // and wake the radio. The connection watchdog forces
+        // a re-announce the tick the network returns, so
+        // presence recovery is not delayed by pausing here.
+        if let Ok(mut guard) = state.rendezvous.lock() {
+            guard.status = "offline (announce paused)".to_string();
+        }
+        return;
+    }
     let now = now_millis();
     // Prekey upkeep is local and cheap; run it on the announce
     // cadence so rotation/replenishment never lags a session.
@@ -479,11 +581,12 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
             // 15-30 min cadence with no retry.
             guard.last_announce_attempt_millis = now;
         }
-        // Candidate refresh has its own, faster clock (see
-        // CANDIDATE_REFRESH_MILLIS): peer endpoint churn must
-        // not wait out the announce cadence.
+        // Candidate refresh has its own clock (battery
+        // schedule): peer endpoint churn must not wait out
+        // the announce cadence, and a saver/critical battery
+        // must not pay a 30 s lookup round per contact.
         let refresh_due = guard.last_candidate_refresh_millis == 0
-            || now.saturating_sub(guard.last_candidate_refresh_millis) >= CANDIDATE_REFRESH_MILLIS;
+            || now.saturating_sub(guard.last_candidate_refresh_millis) >= candidate_refresh_millis;
         if refresh_due {
             guard.last_candidate_refresh_millis = now;
         }
@@ -513,7 +616,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
             return;
         };
         if guard.dht.is_none() {
-            match RendezvousDht::new() {
+            match build_rendezvous_dht(state) {
                 Ok(dht) => guard.dht = Some(dht),
                 Err(e) => {
                     guard.status = format!("rendezvous DHT failed to start: {e}");
@@ -538,6 +641,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
     // task) keeps rounds from overlapping.
     let ports = announce_ports(node);
     let pkarr = node.dht_discovery().cloned();
+    let schedule = schedule.clone();
     let state = Arc::clone(state);
     tokio::spawn(async move {
         if due {
@@ -599,7 +703,30 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
                 guard.status = status;
             }
         }
-        refresh_peer_candidates(&state, &dht, pkarr.as_ref(), now).await;
+        if refresh_due {
+            // Warm the routing table concurrently with the
+            // candidate refresh: a client that only queries
+            // when a message/call needs a peer pays the
+            // cold-table cost on that first lookup. Two
+            // bounded find_node queries per refresh cycle
+            // keep the closest buckets live and the DHT
+            // socket's NAT mapping fresh. An announce-only
+            // cycle does not also pay a full candidate round:
+            // the refresh clock above is the battery policy's.
+            let ((), warm_nodes) = tokio::join!(
+                refresh_peer_candidates(&state, &dht, pkarr.as_ref(), now, &schedule),
+                dht.warm_routing(WARM_ROUTING_TIMEOUT),
+            );
+            if warm_nodes == 0 {
+                warn!("rendezvous routing warm found no answering DHT nodes");
+            }
+        }
+        if due {
+            // Persist the routing table on the announce
+            // cadence, not every refresh round: it was an
+            // encrypted-store write every 30 s.
+            persist_bootstrap_cache(&state, &dht).await;
+        }
         clear_cycle(&state);
     });
 }
@@ -689,6 +816,9 @@ async fn username_lifecycle(
 pub struct ResolvedUsername {
     pub claim: UsernameClaim,
     pub candidates: Vec<std::net::SocketAddrV4>,
+    /// IPv6 dial candidates from the dual-stack BEP 32 walk
+    /// (peers6), same unauthenticated-claim contract.
+    pub candidates6: Vec<std::net::SocketAddrV6>,
 }
 
 /// Resolve a bare username in Everyone mode. Errors are honest
@@ -712,7 +842,7 @@ pub async fn resolve_username(
             anyhow::bail!("username lookup unavailable");
         };
         if guard.dht.is_none() {
-            guard.dht = RendezvousDht::new().ok();
+            guard.dht = build_rendezvous_dht(state).ok();
         }
         guard.dht.clone()
     };
@@ -720,14 +850,26 @@ pub async fn resolve_username(
         anyhow::bail!("username lookup unavailable — the DHT could not start");
     };
     let now = now_millis();
-    match lookup_username(&dht, username, now, LOOKUP_TIMEOUT).await {
-        UsernameLookup::Found(claim) => {
-            let candidates = lookup_username_candidates(&dht, username, LOOKUP_TIMEOUT).await;
-            Ok(ResolvedUsername {
-                claim: *claim,
-                candidates: candidates.peers,
-            })
-        }
+    // Claim slot and announce candidates are independent
+    // DHT queries; serially they cost the sum of two
+    // iterative lookups (up to 2× LOOKUP_TIMEOUT) before
+    // the user sees anything. Concurrently the resolve
+    // costs the slower one — and with a cached claim the
+    // candidates query (itself get_peers-cached in p2p)
+    // is usually the only network wait left. The price is
+    // one wasted get_peers when the name does not resolve:
+    // a handful of small UDP queries on a user-initiated
+    // action, worth the latency.
+    let (lookup, candidates) = tokio::join!(
+        lookup_username(&dht, username, now, LOOKUP_TIMEOUT),
+        lookup_username_candidates(&dht, username, LOOKUP_TIMEOUT),
+    );
+    match lookup {
+        UsernameLookup::Found(claim) => Ok(ResolvedUsername {
+            claim: *claim,
+            candidates: candidates.peers,
+            candidates6: candidates.peers6,
+        }),
         UsernameLookup::NotFound => anyhow::bail!(
             "Username {username} was not found — they may not publish it to everyone, may have changed it, or their claim expired. Ask for their username link or QR code."
         ),
@@ -811,7 +953,18 @@ async fn refresh_peer_candidates(
     dht: &RendezvousDht,
     pkarr: Option<&aether_p2p::DhtDiscovery>,
     now: u64,
+    schedule: &NodeSchedule,
 ) {
+    // Thrifty rounds (saver/critical/metered) skip peers
+    // already proven reachable — fresh authenticated
+    // heartbeat plus a live session means the dial address
+    // works; re-resolving it on the DHT is pure radio cost.
+    // Fast rounds still refresh everyone: address churn is
+    // caught within one round while the user is active.
+    let thrifty = matches!(
+        schedule.mode,
+        NodeMode::Saver | NodeMode::Critical | NodeMode::Offline
+    ) || schedule.defer_bulk_transfers;
     let peers: Vec<(String, String)> = {
         let Ok(fingerprints) = state.expected_fingerprints.lock() else {
             return;
@@ -821,9 +974,20 @@ async fn refresh_peer_candidates(
             .map(|(peer_id, fingerprint)| (peer_id.clone(), fingerprint.clone()))
             .collect()
     };
+    let peers: Vec<(String, String)> = if thrifty {
+        peers
+            .into_iter()
+            .filter(|(peer_id, _)| {
+                !(state.session.has_session(peer_id)
+                    && crate::contact_presence::peer_freshly_present(state, peer_id))
+            })
+            .collect()
+    } else {
+        peers
+    };
     let local_ipv4 = aether_p2p::discovery::local_ipv4_addrs();
-    let mut any_peer_online = false;
     for chunk in peers.chunks(REFRESH_CONCURRENCY) {
+        let mut online_peers: Vec<String> = Vec::new();
         let mut lookups = tokio::task::JoinSet::new();
         for (peer_id, fingerprint) in chunk {
             let Ok(endpoint_id) = peer_id.parse::<iroh::EndpointId>() else {
@@ -887,6 +1051,16 @@ async fn refresh_peer_candidates(
                                     candidates.push(addr);
                                 }
                             }
+                            // Dual-stack peers6 candidates join
+                            // the same dial set; identity is
+                            // verified in the handshake either
+                            // way.
+                            for peer in lookup.peers6 {
+                                let addr = SocketAddr::V6(peer);
+                                if !candidates.contains(&addr) {
+                                    candidates.push(addr);
+                                }
+                            }
                         }
                         Err(e) => lookup_error = Some(e),
                     }
@@ -904,7 +1078,7 @@ async fn refresh_peer_candidates(
                 }
                 continue;
             }
-            any_peer_online = true;
+            online_peers.push(peer_id.clone());
             {
                 let existing = state.peer_addr(&peer_id);
                 if let Some(addr) =
@@ -956,18 +1130,24 @@ async fn refresh_peer_candidates(
                 }
             }
         }
-    }
-    if any_peer_online {
-        // A peer is announcing online now and its dial
-        // addresses are fresh: heartbeat at once (per-peer
-        // throttle inside) so presence shows online and the
-        // outbound dial punches our NAT mapping open for the
-        // peer's simultaneous dial, instead of waiting for
-        // the next 45 s heartbeat to a possibly stale address.
-        crate::contact_presence::send_presence_heartbeats(
-            state,
-            aether_messaging::presence::PresenceState::Online,
-        );
+        if !online_peers.is_empty() {
+            // Peers in this chunk are announcing online now
+            // and their dial addresses are fresh: heartbeat
+            // them at once so presence shows online and the
+            // outbound dial punches our NAT mapping open for
+            // their simultaneous dial. Targeted to those
+            // peers: beating every contact here bypassed the
+            // battery heartbeat cadence entirely (a 30 s
+            // refresh round meant 30 s heartbeats at saver).
+            // Per chunk, not after every chunk: with many
+            // contacts the last chunk's offline timeouts used
+            // to delay the first chunk's presence by seconds.
+            crate::contact_presence::send_presence_heartbeats_to(
+                state,
+                &online_peers,
+                crate::contact_presence::current_presence_state(),
+            );
+        }
     }
 }
 
@@ -1251,11 +1431,29 @@ mod tests {
     }
 
     #[test]
+    fn announce_due_at_epoch_window_even_on_critical_battery() {
+        let epoch = RENDEZVOUS_EPOCH_MILLIS;
+        let epoch_start = 1_800_000_000_000 - (1_800_000_000_000 % epoch);
+        let critical = Duration::from_mins(30);
+        // Announced 20 min before the boundary (before the
+        // early window, so only the old epoch was announced);
+        // 11 min later the early window opens: due now, not
+        // after the remaining 19 min of critical cadence.
+        let last = epoch_start + epoch - 20 * 60_000;
+        assert!(!announce_due(last, last + 9 * 60_000, critical));
+        assert!(announce_due(last, last + 11 * 60_000, critical));
+        // Announced inside the early window; crossing the
+        // boundary itself is due again for the new epoch.
+        let last = epoch_start + epoch - 5 * 60_000;
+        assert!(announce_due(last, epoch_start + epoch + 1_000, critical));
+    }
+
+    #[test]
     fn announce_failure_retries_soon_without_spinning() {
         // First attempt and username change: immediate.
         assert!(announce_attempt_due(0, 1_000, false));
         assert!(announce_attempt_due(1_000, 2_000, true));
-        // Failed cycle: no spin on the 1 s tick, retry at 60 s
+        // Failed cycle: no spin on the 1 s tick, retry at 5 s
         // instead of waiting out the 15-30 min cadence stale.
         assert!(!announce_attempt_due(1_000, 2_000, false));
         assert!(!announce_attempt_due(

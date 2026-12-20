@@ -24,6 +24,7 @@
 //! cannot deliver to an offline peer.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use aether_messaging::delivery_planner::RouteKind;
@@ -31,9 +32,10 @@ use aether_messaging::envelope::Envelope;
 use aether_messaging::route_hops::HopOutcome;
 use aether_p2p::relay_router::{RelayClient, RelayRouter, is_relay_frame};
 use aether_p2p::{
-    IncomingFrame, Node, RelayAudience, RelayCandidate, RelayCapability, RelayConsent,
-    RelayControl, RelayFeatures, RelayFrame, RelayPayloadKind, RelayPeerSession, RelayPolicy,
-    RelayRole, RelaySessionId, RelaySessionKeys, SealedDatagram, rank_relay_candidates,
+    IncomingFrame, Node, RelayAdvert, RelayAudience, RelayCandidate, RelayCapability, RelayConsent,
+    RelayControl, RelayDiscoveryResponder, RelayFeatures, RelayFrame, RelayPayloadKind,
+    RelayPeerSession, RelayPolicy, RelayRole, RelaySessionId, RelaySessionKeys, SealedDatagram,
+    announce_volunteer, discover_volunteers, rank_relay_candidates,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -161,6 +163,12 @@ pub struct RelayForwardState {
     last_tick_millis: u64,
     applied_volunteer: bool,
     last_publish_millis: u64,
+    /// Public-swarm discovery responder (started lazily while
+    /// volunteering; advert cleared when consent pauses).
+    discovery: Option<Arc<RelayDiscoveryResponder>>,
+    last_swarm_announce_millis: u64,
+    last_swarm_lookup_millis: u64,
+    swarm_lookup_in_flight: bool,
     pub relay_datagrams_sent: u64,
 }
 
@@ -192,6 +200,10 @@ impl RelayForwardState {
             last_tick_millis: 0,
             applied_volunteer: false,
             last_publish_millis: 0,
+            discovery: None,
+            last_swarm_announce_millis: 0,
+            last_swarm_lookup_millis: 0,
+            swarm_lookup_in_flight: false,
             relay_datagrams_sent: 0,
         }
     }
@@ -248,25 +260,26 @@ fn volunteer_active(state: &AppState, consent: RelayForwardConsent) -> bool {
 
 /// Apply volunteer consent to the router. Returns close frames
 /// that must still be delivered when consent is revoked.
-/// Audience is contacts-only: only known contacts may initiate
-/// through us (the target must still accept every invite).
+/// Audience is public: volunteering announces on the public
+/// DHT relay swarm, so any peer may initiate through us
+/// (blocked contacts excluded; the target must still accept
+/// every invite, and policy caps bound the cost).
 pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
     let consent = consent(state);
     let volunteer_active = volunteer_active(state, consent);
     let relay_consent = if volunteer_active {
-        let contacts: std::collections::HashSet<iroh::EndpointId> = state
+        let blocked: std::collections::HashSet<iroh::EndpointId> = state
             .store
             .list_contacts()
             .unwrap_or_default()
             .iter()
-            .filter(|contact| !contact.blocked)
+            .filter(|contact| contact.blocked)
             .filter_map(|contact| contact.peer_id.parse().ok())
             .collect();
-        RelayConsent::opt_in(
-            RelayPolicy::default(),
-            RelayAudience::ContactsOnly(contacts),
-        )
-        .unwrap_or_default()
+        let mut consent =
+            RelayConsent::opt_in(RelayPolicy::default(), RelayAudience::Anyone).unwrap_or_default();
+        consent.blocked = blocked;
+        consent
     } else {
         RelayConsent::default()
     };
@@ -1507,6 +1520,146 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
         };
         node.publish_dht_user_data(state.push.our_endpoint().as_ref(), capability.as_ref());
     }
+    // Public relay swarm (mainline DHT BEP 5): volunteers
+    // announce under the rotating swarm infohash and answer
+    // signed discovery probes; peers who use help look the
+    // swarm up and probe candidates, so volunteers are found
+    // worldwide without already knowing one. Announce/lookup
+    // queries run on background tasks — the node loop never
+    // waits on DHT round-trips.
+    if state.dht_enabled() {
+        if volunteer_active {
+            let responder = {
+                let existing = state
+                    .relay_forward
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.discovery.clone());
+                match existing {
+                    Some(responder) => Some(responder),
+                    None => {
+                        let secret = crate::rendezvous_app::endpoint_secret(&state.store_key);
+                        match RelayDiscoveryResponder::start(&secret).await {
+                            Ok(responder) => {
+                                if let Ok(mut guard) = state.relay_forward.lock() {
+                                    guard.discovery = Some(Arc::clone(&responder));
+                                }
+                                Some(responder)
+                            }
+                            Err(e) => {
+                                warn!("relay discovery responder failed to start: {e}");
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(responder) = responder {
+                let mut dial_addrs: Vec<std::net::SocketAddr> = node.reflexive_addrs();
+                for addr in node.addr().ip_addrs() {
+                    if !dial_addrs.contains(addr) {
+                        dial_addrs.push(*addr);
+                    }
+                }
+                if let Some(capability) = state
+                    .local_peer_id
+                    .parse::<iroh::EndpointId>()
+                    .ok()
+                    .and_then(|id| {
+                        RelayCapability::new(
+                            id,
+                            RelayFeatures::all(),
+                            RelayPolicy::default().bytes_per_sec_per_session,
+                            RelayPolicy::default().max_session_bytes,
+                            0,
+                            now / 1000 + CAPABILITY_TTL_SECS,
+                        )
+                        .ok()
+                    })
+                {
+                    responder.set_advert(Some(RelayAdvert {
+                        capability,
+                        dial_addrs,
+                    }));
+                }
+                let announce_due = state.relay_forward.lock().is_ok_and(|guard| {
+                    guard.last_swarm_announce_millis == 0
+                        || now.saturating_sub(guard.last_swarm_announce_millis)
+                            >= TICK_INTERVAL_MILLIS * 10
+                });
+                if announce_due && let Some(dht) = crate::rendezvous_app::dht_client(state) {
+                    if let Ok(mut guard) = state.relay_forward.lock() {
+                        guard.last_swarm_announce_millis = now;
+                    }
+                    let port = responder.announce_port();
+                    tokio::spawn(async move {
+                        match announce_volunteer(&dht, port, now).await {
+                            Ok(()) => {
+                                info!("announced on public DHT relay swarm (port {port})");
+                            }
+                            Err(e) => warn!("relay swarm announce failed: {e}"),
+                        }
+                    });
+                }
+            }
+        } else if let Ok(guard) = state.relay_forward.lock()
+            && let Some(responder) = &guard.discovery
+        {
+            responder.set_advert(None);
+        }
+        if consent.use_help {
+            let lookup_due = state.relay_forward.lock().is_ok_and(|mut guard| {
+                let due = !guard.swarm_lookup_in_flight
+                    && (guard.last_swarm_lookup_millis == 0
+                        || now.saturating_sub(guard.last_swarm_lookup_millis) >= 15_000);
+                if due {
+                    guard.swarm_lookup_in_flight = true;
+                    guard.last_swarm_lookup_millis = now;
+                }
+                due
+            });
+            if lookup_due {
+                if let Some(dht) = crate::rendezvous_app::dht_client(state) {
+                    let state = Arc::clone(state);
+                    tokio::spawn(async move {
+                        let found =
+                            discover_volunteers(&dht, now, std::time::Duration::from_secs(3)).await;
+                        if !found.is_empty() {
+                            info!(
+                                "public DHT relay swarm: {} verified volunteer(s)",
+                                found.len()
+                            );
+                        }
+                        for mut candidate in found {
+                            let peer_id = candidate.capability.relay.to_string();
+                            candidate.trusted_contact =
+                                crate::peer_is_accepted_contact(&state, &peer_id);
+                            if let Ok(mut guard) = state.relay_forward.lock() {
+                                guard.helpers.record(
+                                    HelperSighting {
+                                        peer_id: peer_id.clone(),
+                                        carry: false,
+                                        relay: true,
+                                        flags_known: true,
+                                        is_contact: candidate.trusted_contact,
+                                        last_seen_millis: now_millis(),
+                                    },
+                                    now_millis(),
+                                );
+                                guard.persist(&state.store);
+                            }
+                            note_candidate(&state, candidate);
+                        }
+                        if let Ok(mut guard) = state.relay_forward.lock() {
+                            guard.swarm_lookup_in_flight = false;
+                        }
+                    });
+                } else if let Ok(mut guard) = state.relay_forward.lock() {
+                    guard.swarm_lookup_in_flight = false;
+                }
+            }
+        }
+    }
     // Candidate discovery: one accepted contact per tick is
     // DHT-looked-up for a relay capability when we have no
     // fresh candidate for them. Without this, volunteers were
@@ -1583,7 +1736,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             },
             1,
             None,
-            3,
+            16,
         );
         for candidate in ranked {
             let frame = {
@@ -1628,19 +1781,16 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     }
 }
 
-/// Online relay-map snapshot: live relay facts plus recorded
+/// Peer-relay snapshot: live relay facts plus recorded
 /// relay-volunteer sightings. Read-only.
 #[must_use]
 pub fn relay_snapshot(state: &AppState) -> (RelayMapFacts, HelperBook) {
-    let consent = consent(state);
     state.relay_forward.lock().map_or_default(|guard| {
         let (candidates, bound) = guard.status_counts();
         (
             RelayMapFacts {
                 candidates,
                 bound_sessions: bound,
-                consent_volunteer: consent.volunteer,
-                consent_use_help: consent.use_help,
             },
             guard.helpers.clone(),
         )
@@ -1656,11 +1806,9 @@ pub fn status_text(state: &AppState) -> (String, String) {
         .map_or_default(|guard| guard.status_counts());
     (
         format!(
-            "Online P2P only · {candidates} relay volunteer(s) known · {bound} live relay session(s) bound · no offline mailbox"
+            "Public DHT relay swarm · {candidates} volunteer(s) known · {bound} live relay session(s) bound"
         ),
-        format!(
-            "শুধু অনলাইন P2P · {candidates}জন রিলে স্বেচ্ছাসেবী জানা · {bound}টি লাইভ রিলে সেশন যুক্ত · অফলাইন মেইলবক্স নেই"
-        ),
+        format!("পাবলিক DHT রিলে swarm · {candidates}জন স্বেচ্ছাসেবী জানা · {bound}টি লাইভ রিলে সেশন যুক্ত"),
     )
 }
 
