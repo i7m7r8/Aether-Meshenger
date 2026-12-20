@@ -76,10 +76,21 @@ fn build_rendezvous_dht(state: &AppState) -> Result<RendezvousDht, String> {
 /// bootstrap. Only a non-empty table overwrites the cache:
 /// an unbootstrapped client must never erase the last good
 /// join path.
-async fn persist_bootstrap_cache(state: &AppState, dht: &RendezvousDht) {
+async fn persist_bootstrap_cache(
+    state: &AppState,
+    dht: &RendezvousDht,
+    pkarr: Option<&aether_p2p::DhtDiscovery>,
+) {
     let nodes = dht.to_bootstrap().await;
     if nodes.is_empty() {
         return;
+    }
+    // The rendezvous table just proved these nodes answer on
+    // this network; hand them to the pkarr supervisor so its
+    // next rebuild joins through proven nodes instead of
+    // only re-resolving router hostnames.
+    if let Some(pkarr) = pkarr {
+        pkarr.update_cached_bootstrap(&nodes);
     }
     if let Err(e) = state
         .store
@@ -275,6 +286,13 @@ pub struct RendezvousState {
     consecutive_failed_cycles: u32,
     /// Last pkarr self-probe (see [`self_probe_interval_millis`]).
     last_self_probe_millis: u64,
+    /// Last cycle where the public DHT demonstrably answered
+    /// this client (announce stored or routing warm found
+    /// nodes). Combined-health input for the node pill: the
+    /// rendezvous client and the pkarr client are separate
+    /// sockets/tables, so either one's recent success proves
+    /// public-DHT connectivity.
+    last_success_millis: u64,
     /// Last honest status line for diagnostics/UI.
     status: String,
 }
@@ -303,6 +321,7 @@ impl RendezvousState {
             cycle_generation: 0,
             consecutive_failed_cycles: 0,
             last_self_probe_millis: 0,
+            last_success_millis: 0,
             status: "rendezvous not started".to_string(),
         }
     }
@@ -555,6 +574,7 @@ pub(crate) fn force_reannounce(state: &AppState) {
     if let Ok(mut guard) = state.rendezvous.lock() {
         guard.last_announce_millis = 0;
         guard.last_announce_attempt_millis = 0;
+        guard.last_success_millis = 0;
         // Our network changed, so same-/24 judgements about
         // peer candidates changed too: refresh them next tick.
         guard.last_candidate_refresh_millis = 0;
@@ -575,6 +595,19 @@ pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
         guard.dht = build_rendezvous_dht(state).ok();
     }
     guard.dht.clone()
+}
+
+/// Combined-health input: the rendezvous client proved
+/// public-DHT connectivity recently (announce stored or
+/// routing warm answered). Window covers the slowest
+/// announce cadence (30 min invariant) plus slack, so a
+/// saver-mode device does not flap offline between cycles;
+/// network change / rebuild clears it immediately.
+pub(crate) fn rendezvous_recently_ok(state: &AppState, now: u64) -> bool {
+    state.rendezvous.lock().is_ok_and(|guard| {
+        guard.last_success_millis != 0
+            && now.saturating_sub(guard.last_success_millis) <= 35 * 60 * 1000
+    })
 }
 
 /// Clear the background-cycle flag (every early return after
@@ -865,6 +898,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                     cycle_ok = true;
                     if let Ok(mut guard) = state.rendezvous.lock() {
                         guard.last_announce_millis = now;
+                        guard.last_success_millis = now_millis();
                     }
                 } else {
                     cycle_failed = true;
@@ -905,13 +939,16 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                     warn!("rendezvous routing warm found no answering DHT nodes");
                 } else {
                     cycle_ok = true;
+                    if let Ok(mut guard) = state.rendezvous.lock() {
+                        guard.last_success_millis = now_millis();
+                    }
                 }
             }
             if due {
                 // Persist the routing table on the announce
                 // cadence, not every refresh round: it was an
                 // encrypted-store write every 30 s.
-                persist_bootstrap_cache(&state, &dht).await;
+                persist_bootstrap_cache(&state, &dht, pkarr.as_ref()).await;
             }
             (cycle_ok, cycle_failed)
         };
@@ -946,6 +983,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                      dropping client for rebuild"
                 );
                 guard.dht = None;
+                guard.last_success_millis = 0;
                 guard.last_announce_millis = 0;
                 guard.last_announce_attempt_millis = 0;
                 guard.last_candidate_refresh_millis = 0;
