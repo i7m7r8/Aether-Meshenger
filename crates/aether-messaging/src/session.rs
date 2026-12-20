@@ -3987,8 +3987,8 @@ mod tests {
     async fn e2e_encrypted_text_and_receipt_over_two_nodes() {
         let (store_a, path_a) = temp_store("e2e-a");
         let (store_b, path_b) = temp_store("e2e-b");
-        let mut node_a = Node::bind_local().await.unwrap();
-        let mut node_b = Node::bind_local().await.unwrap();
+        let node_a = Node::bind_local().await.unwrap();
+        let node_b = Node::bind_local().await.unwrap();
         let a_id = node_a.id().to_string();
         let b_id = node_b.id().to_string();
         let identity_a = Identity::generate();

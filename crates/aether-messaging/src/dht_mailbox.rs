@@ -70,6 +70,7 @@ use std::time::Duration;
 use aether_crypto::aead::{decrypt, encrypt};
 use aether_p2p::{MAX_RECORD_VALUE_BYTES, RecordLookup, RecordReceipt, RendezvousDht};
 use ed25519_dalek::SigningKey;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -125,7 +126,21 @@ const STATE_MANIFEST: u8 = 1;
 const STATE_TOMBSTONE: u8 = 2;
 const STATE_SEGMENT: u8 = 3;
 const SLOT_PLAINTEXT_BYTES: usize = 128;
-const PUBLISH_BATCH: usize = 8;
+/// Concurrent BEP 44 record operations (publish, fetch,
+/// link probe) in flight at once. A sliding window, not
+/// batch barriers: each completed operation immediately
+/// admits the next, so one slow/dead storing node cannot
+/// stall the other slots behind a `join_all` batch. 16
+/// iterative DHT queries is a bounded UDP burst a phone
+/// NAT table absorbs; the old serial-batch-of-8 made
+/// deposit/fetch latency rounds x slowest-node.
+const DHT_WINDOW: usize = 16;
+/// Segment links retained from the parallel preflight so
+/// the fetch loop needs no per-segment link lookup. Past
+/// this many segments (~64 MiB payload) links re-fetch
+/// per segment instead: RAM never scales with a claimed
+/// segment count.
+const RETAINED_SEGMENT_LINKS: u32 = 512;
 /// Largest payload [`fetch_payload`] will hold in RAM.
 /// The deposit itself stays uncapped: larger payloads
 /// must stream through [`fetch_payload_to_writer`] into
@@ -487,6 +502,29 @@ impl ReceiptBuilder {
         let retain = !matches!(record.role, MailboxRecordRole::Chunk(_)) || record.stored_at < 3;
         if retain && self.records.len() < RETAINED_RECORD_RECEIPTS {
             self.records.push(record);
+        }
+    }
+    /// Fold a parallel phase's builder into this one
+    /// (chunks and segment manifests publish concurrently
+    /// into separate builders, then merge). Aggregate
+    /// items/min/weakest stay exact; retained records
+    /// stay capped.
+    fn absorb(&mut self, other: ReceiptBuilder) {
+        self.items += other.items;
+        if other.items > 0 {
+            self.min_stored_at = self.min_stored_at.min(other.min_stored_at);
+        }
+        if let Some(weakest) = other.weakest
+            && self
+                .weakest
+                .is_none_or(|current| weakest.stored_at < current.stored_at)
+        {
+            self.weakest = Some(weakest);
+        }
+        for record in other.records {
+            if self.records.len() < RETAINED_RECORD_RECEIPTS {
+                self.records.push(record);
+            }
         }
     }
     fn finish(mut self) -> MailboxPublishReceipt {
@@ -1461,7 +1499,7 @@ async fn probe_slot(
     last_seq: i64,
     now_millis: u64,
     timeout: Duration,
-) -> (i64, Option<ManifestSlotState>) {
+) -> (i64, Option<i64>, Option<ManifestSlotState>) {
     let slot_seed = manifest_signing_seed(secret, sender, recipient, epoch, slot);
     let slot_public = SigningKey::from_bytes(&slot_seed)
         .verifying_key()
@@ -1482,7 +1520,11 @@ async fn probe_slot(
         RecordLookup::NotFound => (None, Some(ManifestSlotState::Empty)),
         RecordLookup::TimedOut => (None, None),
     };
-    (next_seq(now_millis, last_seq, existing_seq), state)
+    (
+        next_seq(now_millis, last_seq, existing_seq),
+        existing_seq,
+        state,
+    )
 }
 
 /// Whether publishing `message_id` into the probed slot
@@ -1527,8 +1569,9 @@ fn slot_allows_ack(state: Option<&ManifestSlotState>, message_id: Uuid) -> bool 
     }
 }
 
-/// Publish chunk records `start_index..` in bounded
-/// batches, folding outcomes into `builder`. Returns
+/// Publish chunk records `start_index..` through a
+/// sliding [`DHT_WINDOW`], folding outcomes into
+/// `builder` as they land. Returns
 /// whether every chunk stored somewhere.
 ///
 /// # Errors
@@ -1546,32 +1589,40 @@ async fn publish_chunks(
     builder: &mut ReceiptBuilder,
 ) -> Result<bool> {
     let mut all_stored = true;
-    let mut offset = 0usize;
-    while offset < chunks.len() {
-        let batch_end = (offset + PUBLISH_BATCH).min(chunks.len());
-        // Indexes are checked by callers against the u32
-        // wire bound; saturate rather than wrap/panic if a
-        // future caller forgets.
-        let publishes = (offset..batch_end).map(|i| {
+    let mut next = 0usize;
+    let mut in_flight = FuturesUnordered::new();
+    loop {
+        while next < chunks.len() && in_flight.len() < DHT_WINDOW {
+            let i = next;
+            next += 1;
+            // Indexes are checked by callers against the
+            // u32 wire bound; saturate rather than
+            // wrap/panic if a future caller forgets.
             let chunk_index = start_index.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
             let chunk_seed = chunk_signing_seed(secret, sender, recipient, message_id, chunk_index);
             let chunk = &chunks[i];
-            async move {
+            in_flight.push(async move {
                 let receipt = dht.publish_record(&chunk_seed, None, chunk, seq).await?;
                 Ok::<_, MailboxError>(receipt_of(MailboxRecordRole::Chunk(chunk_index), receipt))
-            }
-        });
-        for outcome in futures::future::join_all(publishes).await {
-            let record = outcome?;
-            all_stored &= record.stored_at >= 1;
-            builder.add(record);
+            });
         }
-        offset = batch_end;
+        let Some(outcome) = in_flight.next().await else {
+            break;
+        };
+        // First transport error fails the deposit and
+        // drops the remaining in-flight puts (orphan
+        // ciphertext, no manifest ever points at it):
+        // waiting out every window slot only delays the
+        // caller's retry.
+        let record = outcome?;
+        all_stored &= record.stored_at >= 1;
+        builder.add(record);
     }
     Ok(all_stored)
 }
 
-/// Publish segment manifest records in bounded batches.
+/// Publish segment manifest records through the same
+/// sliding window.
 ///
 /// # Errors
 /// DHT transport failure.
@@ -1586,35 +1637,37 @@ async fn publish_segments(
     builder: &mut ReceiptBuilder,
 ) -> Result<bool> {
     let mut all_stored = true;
-    let mut offset = 0usize;
-    while offset < segments.len() {
-        let batch_end = (offset + PUBLISH_BATCH).min(segments.len());
-        let publishes = (offset..batch_end).map(|i| {
-            let segment = &segments[i];
+    let mut next = 0usize;
+    let mut in_flight = FuturesUnordered::new();
+    loop {
+        while next < segments.len() && in_flight.len() < DHT_WINDOW {
+            let segment = &segments[next];
+            next += 1;
             let seed = segment_signing_seed(secret, sender, recipient, message_id, segment.index);
-            async move {
+            in_flight.push(async move {
                 let receipt = dht.publish_record(&seed, None, &segment.value, seq).await?;
                 Ok::<_, MailboxError>(receipt_of(
                     MailboxRecordRole::Segment(segment.index),
                     receipt,
                 ))
-            }
-        });
-        for outcome in futures::future::join_all(publishes).await {
-            let record = outcome?;
-            all_stored &= record.stored_at >= 1;
-            builder.add(record);
+            });
         }
-        offset = batch_end;
+        let Some(outcome) = in_flight.next().await else {
+            break;
+        };
+        let record = outcome?;
+        all_stored &= record.stored_at >= 1;
+        builder.add(record);
     }
     Ok(all_stored)
 }
 
-/// Publish a sealed deposit: chunks first (batched), then
-/// segment manifests, root manifest last and only when
-/// everything before it stored somewhere — a visible root
-/// never dangles over records that reached nobody. Seq =
-/// max(now, last+1, existing slot seq+1) via a brief probe.
+/// Publish a sealed deposit: slot probe, chunks and
+/// segment manifests concurrently, root manifest last
+/// and only when everything before it stored somewhere
+/// and the probe allows it — a visible root never
+/// dangles over records that reached nobody. Seq =
+/// max(now, last+1, existing slot seq+1) via the probe.
 /// Published under the epoch of `now_millis`.
 /// `min_stored_at == 0` means retry, not deposited.
 ///
@@ -1664,54 +1717,108 @@ pub async fn publish_payload(
     }
     let epoch = mailbox_epoch(now_millis);
     let slot_seed = manifest_signing_seed(secret, sender, recipient, epoch, sealed.manifest.slot);
-    let (seq, occupant) = probe_slot(
-        dht,
-        secret,
-        sender,
-        recipient,
-        epoch,
-        sealed.manifest.slot,
-        last_seq,
-        now_millis,
-        SEQ_PROBE_TIMEOUT,
-    )
-    .await;
-    if slot_blocks_publish(occupant.as_ref(), sealed.manifest.message_id, now_millis) {
-        // Acked, occupied by a different live deposit, or
-        // probe timed out: stored nowhere on purpose,
-        // `min_stored_at == 0` is the retry/stop signal
-        // callers already honour.
-        return Ok((ReceiptBuilder::new().finish(), seq));
-    }
-    let mut builder = ReceiptBuilder::new();
-    let mut all_stored = publish_chunks(
-        dht,
-        secret,
-        sender,
-        recipient,
-        sealed.manifest.message_id,
-        0,
-        &sealed.chunks,
-        seq,
-        &mut builder,
-    )
-    .await?;
-    if all_stored && !sealed.segments.is_empty() {
-        all_stored = publish_segments(
+    // Latency: the slot probe, the chunk puts and the
+    // segment-manifest puts are independent DHT rounds —
+    // run all three concurrently instead of probe ->
+    // chunks -> segments serially (that chain was most of
+    // deposit latency). Chunks/segments go out at the
+    // provisional seq (wall clock vs last publish); only
+    // the root manifest needs the probe's occupant/CAS
+    // verdict, and it still publishes last. If the probe
+    // finds an occupant seq above provisional (skewed
+    // clock), records republish at the final seq below so
+    // no higher-seq stale copy can shadow them. If the
+    // slot blocks publishing, the speculative records are
+    // orphan ciphertext no manifest points at, and the
+    // empty receipt keeps the retry/stop signal exact.
+    let provisional_seq = next_seq(now_millis, last_seq, None);
+    let mut chunk_builder = ReceiptBuilder::new();
+    let mut segment_builder = ReceiptBuilder::new();
+    let ((seq, existing_seq, occupant), chunks_stored, segments_stored) = futures::join!(
+        probe_slot(
+            dht,
+            secret,
+            sender,
+            recipient,
+            epoch,
+            sealed.manifest.slot,
+            last_seq,
+            now_millis,
+            SEQ_PROBE_TIMEOUT,
+        ),
+        publish_chunks(
+            dht,
+            secret,
+            sender,
+            recipient,
+            sealed.manifest.message_id,
+            0,
+            &sealed.chunks,
+            provisional_seq,
+            &mut chunk_builder,
+        ),
+        publish_segments(
             dht,
             secret,
             sender,
             recipient,
             sealed.manifest.message_id,
             &sealed.segments,
-            seq,
-            &mut builder,
-        )
-        .await?;
+            provisional_seq,
+            &mut segment_builder,
+        ),
+    );
+    let mut all_stored = chunks_stored? && segments_stored?;
+    if slot_blocks_publish(occupant.as_ref(), sealed.manifest.message_id, now_millis) {
+        // Acked, occupied by a different live deposit, or
+        // probe timed out: no root published on purpose,
+        // `min_stored_at == 0` is the retry/stop signal
+        // callers already honour.
+        return Ok((ReceiptBuilder::new().finish(), seq));
+    }
+    let mut builder = ReceiptBuilder::new();
+    if seq > provisional_seq {
+        // Skewed occupant: re-put every record at the
+        // final seq so the visible deposit is the newest
+        // copy of each target, exactly as the old serial
+        // probe-first order guaranteed.
+        let mut chunk_builder = ReceiptBuilder::new();
+        let mut segment_builder = ReceiptBuilder::new();
+        let (chunks_stored, segments_stored) = futures::join!(
+            publish_chunks(
+                dht,
+                secret,
+                sender,
+                recipient,
+                sealed.manifest.message_id,
+                0,
+                &sealed.chunks,
+                seq,
+                &mut chunk_builder,
+            ),
+            publish_segments(
+                dht,
+                secret,
+                sender,
+                recipient,
+                sealed.manifest.message_id,
+                &sealed.segments,
+                seq,
+                &mut segment_builder,
+            ),
+        );
+        all_stored = chunks_stored? && segments_stored?;
+        builder.absorb(chunk_builder);
+        builder.absorb(segment_builder);
+    } else {
+        builder.absorb(chunk_builder);
+        builder.absorb(segment_builder);
     }
     if all_stored {
         let value = manifest_slot_value(secret, sender, recipient, epoch, &sealed.manifest)?;
-        let receipt = dht.publish_record(&slot_seed, None, &value, seq).await?;
+        let receipt = dht
+            .publish_record_cas(&slot_seed, None, &value, seq, existing_seq)
+            .await?;
         builder.add(receipt_of(MailboxRecordRole::Manifest, receipt));
     }
     Ok((builder.finish(), seq))
@@ -1823,7 +1930,18 @@ pub async fn publish_payload_streaming(
         epoch,
         deposit.slot,
     );
-    let (seq, occupant) = probe_slot(
+    // Latency: the slot probe runs concurrently with the
+    // first record puts (legacy chunks, or chained
+    // segment 0) at the provisional seq instead of
+    // serially before them — deposit was probe -> chunks
+    // -> root, three DHT rounds; now max(probe, chunks)
+    // -> root. Only the root needs the probe verdict and
+    // it still publishes last; a blocked slot wastes at
+    // most one segment of orphan ciphertext, and a
+    // skewed occupant seq triggers a re-put at the final
+    // seq before continuing (see `publish_payload`).
+    let provisional_seq = next_seq(deposit.now_millis, deposit.last_seq, None);
+    let mut probe = std::pin::pin!(probe_slot(
         dht,
         deposit.secret,
         deposit.from_peer,
@@ -1833,14 +1951,7 @@ pub async fn publish_payload_streaming(
         deposit.last_seq,
         deposit.now_millis,
         SEQ_PROBE_TIMEOUT,
-    )
-    .await;
-    if slot_blocks_publish(occupant.as_ref(), deposit.message_id, deposit.now_millis) {
-        // Acked, occupied, or probe timed out: do not even
-        // read the stream, let alone re-upload it over an
-        // occupant we cannot identify.
-        return Ok((ReceiptBuilder::new().finish(), seq, None));
-    }
+    ));
     let expires_millis = deposit.now_millis.saturating_add(deposit.ttl_millis);
     let mut builder = ReceiptBuilder::new();
     // Legacy probe: read up to the legacy bound + 1 byte.
@@ -1861,18 +1972,39 @@ pub async fn publish_payload_streaming(
             deposit.ttl_millis,
         )?;
         let manifest = sealed.manifest.clone();
-        let all_stored = publish_chunks(
-            dht,
-            deposit.secret,
-            deposit.from_peer,
-            deposit.to_peer,
-            deposit.message_id,
-            0,
-            &sealed.chunks,
-            seq,
-            &mut builder,
-        )
-        .await?;
+        let ((seq, existing_seq, occupant), chunks_stored) = futures::join!(
+            probe.as_mut(),
+            publish_chunks(
+                dht,
+                deposit.secret,
+                deposit.from_peer,
+                deposit.to_peer,
+                deposit.message_id,
+                0,
+                &sealed.chunks,
+                provisional_seq,
+                &mut builder,
+            )
+        );
+        let mut all_stored = chunks_stored?;
+        if slot_blocks_publish(occupant.as_ref(), deposit.message_id, deposit.now_millis) {
+            return Ok((ReceiptBuilder::new().finish(), seq, None));
+        }
+        if seq > provisional_seq {
+            builder = ReceiptBuilder::new();
+            all_stored = publish_chunks(
+                dht,
+                deposit.secret,
+                deposit.from_peer,
+                deposit.to_peer,
+                deposit.message_id,
+                0,
+                &sealed.chunks,
+                seq,
+                &mut builder,
+            )
+            .await?;
+        }
         if !all_stored {
             return Ok((builder.finish(), seq, None));
         }
@@ -1883,7 +2015,9 @@ pub async fn publish_payload_streaming(
             epoch,
             &manifest,
         )?;
-        let receipt = dht.publish_record(&slot_seed, None, &value, seq).await?;
+        let receipt = dht
+            .publish_record_cas(&slot_seed, None, &value, seq, existing_seq)
+            .await?;
         builder.add(receipt_of(MailboxRecordRole::Manifest, receipt));
         // A root that stored nowhere committed nothing:
         // report no manifest, exactly like an aborted
@@ -1905,6 +2039,10 @@ pub async fn publish_payload_streaming(
     let mut sealed_len: u64 = 0;
     let mut sealed_hasher = blake3::Hasher::new();
     let mut segment_index: u32 = 0;
+    // Final seq/CAS from the probe, resolved alongside
+    // segment 0's puts; later segments publish at `seq`.
+    let mut seq = provisional_seq;
+    let mut existing_seq: Option<i64> = None;
     loop {
         let next = read_up_to(reader, SEGMENT_PLAINTEXT_BYTES)?;
         let is_last = next.is_none();
@@ -1941,33 +2079,108 @@ pub async fn publish_payload_streaming(
         payload_len += current.len() as u64;
         sealed_len += sealed_segment.len() as u64;
         sealed_hasher.update(&sealed_segment);
-        if !publish_chunks(
-            dht,
-            deposit.secret,
-            deposit.from_peer,
-            deposit.to_peer,
-            deposit.message_id,
-            start_chunk,
-            &segment_chunks,
-            seq,
-            &mut builder,
-        )
-        .await?
-        {
-            return Ok((builder.finish(), seq, None));
+        // Segment chunks and its manifest record are
+        // independent puts: concurrent, not serial.
+        // Segment 0 also carries the slot probe.
+        let mut chunk_builder = ReceiptBuilder::new();
+        let mut segment_builder = ReceiptBuilder::new();
+        let mut slot_blocked = false;
+        let (chunks_stored, segments_stored) = if segment_index == 0 {
+            let (probe_outcome, chunks_stored, segments_stored) = futures::join!(
+                probe.as_mut(),
+                publish_chunks(
+                    dht,
+                    deposit.secret,
+                    deposit.from_peer,
+                    deposit.to_peer,
+                    deposit.message_id,
+                    start_chunk,
+                    &segment_chunks,
+                    provisional_seq,
+                    &mut chunk_builder,
+                ),
+                publish_segments(
+                    dht,
+                    deposit.secret,
+                    deposit.from_peer,
+                    deposit.to_peer,
+                    deposit.message_id,
+                    std::slice::from_ref(&segment),
+                    provisional_seq,
+                    &mut segment_builder,
+                ),
+            );
+            let (final_seq, cas, occupant) = probe_outcome;
+            seq = final_seq;
+            existing_seq = cas;
+            slot_blocked =
+                slot_blocks_publish(occupant.as_ref(), deposit.message_id, deposit.now_millis);
+            (chunks_stored, segments_stored)
+        } else {
+            futures::join!(
+                publish_chunks(
+                    dht,
+                    deposit.secret,
+                    deposit.from_peer,
+                    deposit.to_peer,
+                    deposit.message_id,
+                    start_chunk,
+                    &segment_chunks,
+                    seq,
+                    &mut chunk_builder,
+                ),
+                publish_segments(
+                    dht,
+                    deposit.secret,
+                    deposit.from_peer,
+                    deposit.to_peer,
+                    deposit.message_id,
+                    std::slice::from_ref(&segment),
+                    seq,
+                    &mut segment_builder,
+                ),
+            )
+        };
+        let mut all_stored = chunks_stored? && segments_stored?;
+        if slot_blocked {
+            // Acked/occupied/probe timed out: stop after
+            // the one speculative segment, no root, empty
+            // receipt (retry/stop signal).
+            return Ok((ReceiptBuilder::new().finish(), seq, None));
         }
-        if !publish_segments(
-            dht,
-            deposit.secret,
-            deposit.from_peer,
-            deposit.to_peer,
-            deposit.message_id,
-            std::slice::from_ref(&segment),
-            seq,
-            &mut builder,
-        )
-        .await?
-        {
+        if segment_index == 0 && seq > provisional_seq {
+            // Skewed occupant: re-put segment 0 at the
+            // final seq before any later segment.
+            chunk_builder = ReceiptBuilder::new();
+            segment_builder = ReceiptBuilder::new();
+            let (chunks_stored, segments_stored) = futures::join!(
+                publish_chunks(
+                    dht,
+                    deposit.secret,
+                    deposit.from_peer,
+                    deposit.to_peer,
+                    deposit.message_id,
+                    start_chunk,
+                    &segment_chunks,
+                    seq,
+                    &mut chunk_builder,
+                ),
+                publish_segments(
+                    dht,
+                    deposit.secret,
+                    deposit.from_peer,
+                    deposit.to_peer,
+                    deposit.message_id,
+                    std::slice::from_ref(&segment),
+                    seq,
+                    &mut segment_builder,
+                ),
+            );
+            all_stored = chunks_stored? && segments_stored?;
+        }
+        builder.absorb(chunk_builder);
+        builder.absorb(segment_builder);
+        if !all_stored {
             return Ok((builder.finish(), seq, None));
         }
         if is_last {
@@ -1997,7 +2210,9 @@ pub async fn publish_payload_streaming(
         epoch,
         &manifest,
     )?;
-    let receipt = dht.publish_record(&slot_seed, None, &value, seq).await?;
+    let receipt = dht
+        .publish_record_cas(&slot_seed, None, &value, seq, existing_seq)
+        .await?;
     builder.add(receipt_of(MailboxRecordRole::Manifest, receipt));
     let committed = (receipt.stored_at >= 1).then_some(manifest);
     Ok((builder.finish(), seq, committed))
@@ -2117,18 +2332,30 @@ pub(crate) async fn deposit_links_present(
     let mut offset = 0u32;
     while offset < segment_total {
         let batch_end = offset
-            .saturating_add(u32::try_from(PUBLISH_BATCH).unwrap_or(u32::MAX))
+            .saturating_add(u32::try_from(DHT_WINDOW).unwrap_or(u32::MAX))
             .min(segment_total);
         if root.is_chained() {
-            let lookups = futures::future::join_all((offset..batch_end).map(|index| {
-                fetch_segment_manifest(dht, secret, sender, recipient, root, index, timeout)
-            }))
-            .await;
-            if lookups.into_iter().any(|link| !matches!(link, Ok(Some(_)))) {
-                return false;
+            // Sliding window with early exit: first missing
+            // link answers `false` without waiting out the
+            // rest of the batch's slowest lookup.
+            let mut in_flight = FuturesUnordered::new();
+            let mut next = offset;
+            loop {
+                while next < batch_end && in_flight.len() < DHT_WINDOW {
+                    in_flight.push(fetch_segment_manifest(
+                        dht, secret, sender, recipient, root, next, timeout,
+                    ));
+                    next += 1;
+                }
+                let Some(link) = in_flight.next().await else {
+                    break;
+                };
+                if !matches!(link, Ok(Some(_))) {
+                    return false;
+                }
             }
         }
-        let mut sample_chunks: Vec<u32> = Vec::with_capacity(PUBLISH_BATCH * 2);
+        let mut sample_chunks: Vec<u32> = Vec::with_capacity(DHT_WINDOW * 2);
         for index in offset..batch_end {
             let (start_chunk, chunk_count) = if root.is_chained() {
                 let Some(segment) = MailboxSegmentManifest::expected(root, index) else {
@@ -2143,13 +2370,19 @@ pub(crate) async fn deposit_links_present(
                 sample_chunks.push(start_chunk + chunk_count - 1);
             }
         }
-        let lookups = futures::future::join_all(sample_chunks.into_iter().map(|index| {
-            let seed = chunk_signing_seed(secret, sender, recipient, root.message_id, index);
-            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-            async move { (index, dht.lookup_record(&public, None, timeout).await) }
-        }))
-        .await;
-        for (index, found) in lookups {
+        let mut in_flight = FuturesUnordered::new();
+        let mut samples = sample_chunks.into_iter();
+        loop {
+            while in_flight.len() < DHT_WINDOW {
+                let Some(index) = samples.next() else { break };
+                let seed = chunk_signing_seed(secret, sender, recipient, root.message_id, index);
+                let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                in_flight
+                    .push(async move { (index, dht.lookup_record(&public, None, timeout).await) });
+            }
+            let Some((index, found)) = in_flight.next().await else {
+                break;
+            };
             let expected = if index.checked_add(1) == Some(root.chunk_count) {
                 usize::try_from(
                     root.sealed_len
@@ -2173,8 +2406,8 @@ pub(crate) async fn deposit_links_present(
 
 /// Fetch a deposit segment-by-segment into `writer` (spool
 /// file for large payloads, `std::io::sink()` to verify
-/// storage). Each segment's chunks fetch in bounded
-/// batches, the segment sealed hash verifies, the segment
+/// storage). Each segment's chunks fetch through a
+/// sliding window, the segment sealed hash verifies, the segment
 /// unseals, and only then its plaintext writes; the root
 /// sealed hash verifies at the end. RAM holds at most one
 /// segment whatever the payload size. `Ok(None)` = not yet
@@ -2213,23 +2446,43 @@ pub async fn fetch_payload_to_writer(
     // chunk: a deposit whose segment manifest churned out
     // must cost a few small lookups per poll, not a full
     // re-download of every present segment until the gap.
-    // Links are re-fetched in the main loop (bounded RAM,
-    // ~1 extra lookup per 128 chunk records).
+    // Links fetch through the sliding window (serially
+    // they were one DHT round per segment before the
+    // first chunk) and are retained up to
+    // RETAINED_SEGMENT_LINKS so the main loop needs no
+    // per-segment link round; past that they re-fetch
+    // per segment (bounded RAM).
+    let mut retained_links: Vec<Option<MailboxSegmentManifest>> = Vec::new();
     if manifest.is_chained() {
-        for segment_index in 0..segment_total {
-            if fetch_segment_manifest(
-                dht,
-                secret,
-                sender,
-                recipient,
-                manifest,
-                segment_index,
-                timeout,
-            )
-            .await?
-            .is_none()
-            {
+        let retain = segment_total <= RETAINED_SEGMENT_LINKS;
+        if retain {
+            retained_links.resize_with(segment_total as usize, || None);
+        }
+        let mut in_flight = FuturesUnordered::new();
+        let mut next = 0u32;
+        loop {
+            while next < segment_total && in_flight.len() < DHT_WINDOW {
+                let index = next;
+                next += 1;
+                in_flight.push(async move {
+                    let link = fetch_segment_manifest(
+                        dht, secret, sender, recipient, manifest, index, timeout,
+                    )
+                    .await;
+                    (index, link)
+                });
+            }
+            let Some((index, link)) = in_flight.next().await else {
+                break;
+            };
+            let Some(link) = link? else {
+                // First missing link ends the poll attempt;
+                // remaining lookups drop instead of each
+                // burning a full timeout serially.
                 return Ok(None);
+            };
+            if retain {
+                retained_links[index as usize] = Some(link);
             }
         }
     }
@@ -2237,20 +2490,24 @@ pub async fn fetch_payload_to_writer(
     let mut written: u64 = 0;
     for segment_index in 0..segment_total {
         let segment = if manifest.is_chained() {
-            let Some(segment) = fetch_segment_manifest(
-                dht,
-                secret,
-                sender,
-                recipient,
-                manifest,
-                segment_index,
-                timeout,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            segment
+            if let Some(Some(link)) = retained_links.get(segment_index as usize) {
+                link.clone()
+            } else {
+                let Some(segment) = fetch_segment_manifest(
+                    dht,
+                    secret,
+                    sender,
+                    recipient,
+                    manifest,
+                    segment_index,
+                    timeout,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                segment
+            }
         } else {
             MailboxSegmentManifest {
                 message_id: manifest.message_id,
@@ -2264,59 +2521,61 @@ pub async fn fetch_payload_to_writer(
                 expires_millis: manifest.expires_millis,
             }
         };
-        // Fetch this segment's chunks in bounded batches.
-        // Capacity is capped at one segment whatever the
-        // manifest claims; geometry already bounds it, the
-        // cap keeps that true if validation ever loosens.
+        // Fetch this segment's chunks through the sliding
+        // window: a finished lookup immediately admits the
+        // next chunk, and the first missing/wrong-length
+        // chunk ends the attempt (retry next poll) instead
+        // of waiting out a whole batch barrier. Capacity
+        // is capped at one segment whatever the manifest
+        // claims; geometry already bounds it, the cap
+        // keeps that true if validation ever loosens.
         let mut sealed = Vec::with_capacity(
             usize::try_from(segment.sealed_len)
                 .unwrap_or(SEGMENT_SEALED_BYTES)
                 .min(SEGMENT_SEALED_BYTES),
         );
-        let mut offset = 0u32;
-        while offset < segment.chunk_count {
-            let batch_end = offset
-                .saturating_add(u32::try_from(PUBLISH_BATCH).unwrap_or(u32::MAX))
-                .min(segment.chunk_count);
-            let lookups = futures::future::join_all((offset..batch_end).map(|within| {
+        let mut chunks: Vec<Option<Vec<u8>>> = (0..segment.chunk_count).map(|_| None).collect();
+        let mut in_flight = FuturesUnordered::new();
+        let mut next = 0u32;
+        loop {
+            while next < segment.chunk_count && in_flight.len() < DHT_WINDOW {
+                let within = next;
+                next += 1;
                 let index = segment.start_chunk.saturating_add(within);
                 let seed =
                     chunk_signing_seed(secret, sender, recipient, manifest.message_id, index);
                 let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-                async move {
+                in_flight.push(async move {
                     let found = dht.lookup_record(&public, None, timeout).await;
                     (within, found)
-                }
-            }))
-            .await;
-            let mut batch: Vec<Option<Vec<u8>>> = (0..batch_end - offset).map(|_| None).collect();
-            for (within, found) in lookups {
-                if let RecordLookup::Found(record) = found {
-                    batch[usize::try_from(within - offset).unwrap_or(usize::MAX)] =
-                        Some(record.value);
-                }
+                });
             }
-            for (position, value) in batch.into_iter().enumerate() {
-                let within = offset.saturating_add(u32::try_from(position).unwrap_or(u32::MAX));
-                let Some(value) = value else {
-                    return Ok(None);
-                };
-                let expected = if within.checked_add(1) == Some(segment.chunk_count) {
-                    usize::try_from(
-                        segment
-                            .sealed_len
-                            .saturating_sub(u64::from(within) * MAX_RECORD_VALUE_BYTES as u64),
-                    )
-                    .unwrap_or(0)
-                } else {
-                    MAX_RECORD_VALUE_BYTES
-                };
-                if value.len() != expected {
-                    return Ok(None);
-                }
-                sealed.extend_from_slice(&value);
+            let Some((within, found)) = in_flight.next().await else {
+                break;
+            };
+            let RecordLookup::Found(record) = found else {
+                return Ok(None);
+            };
+            let expected = if within.checked_add(1) == Some(segment.chunk_count) {
+                usize::try_from(
+                    segment
+                        .sealed_len
+                        .saturating_sub(u64::from(within) * MAX_RECORD_VALUE_BYTES as u64),
+                )
+                .unwrap_or(0)
+            } else {
+                MAX_RECORD_VALUE_BYTES
+            };
+            if record.value.len() != expected {
+                return Ok(None);
             }
-            offset = batch_end;
+            chunks[within as usize] = Some(record.value);
+        }
+        for value in chunks {
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            sealed.extend_from_slice(&value);
         }
         if sealed.len() as u64 != segment.sealed_len
             || blake3::hash(&sealed).as_bytes() != &segment.sealed_hash
@@ -2434,7 +2693,7 @@ pub async fn ack_manifest_slot(
         return Err(invalid("mailbox message id is nil"));
     }
     let seed = manifest_signing_seed(secret, sender, recipient, epoch, slot);
-    let (seq, occupant) = probe_slot(
+    let (seq, existing_seq, occupant) = probe_slot(
         dht,
         secret,
         sender,
@@ -2451,7 +2710,9 @@ pub async fn ack_manifest_slot(
         return Ok(ReceiptBuilder::new().finish());
     }
     let value = tombstone_slot_value(secret, sender, recipient, epoch, slot, message_id)?;
-    let receipt = dht.publish_record(&seed, None, &value, seq).await?;
+    let receipt = dht
+        .publish_record_cas(&seed, None, &value, seq, existing_seq)
+        .await?;
     let record = receipt_of(MailboxRecordRole::Tombstone, receipt);
     Ok(MailboxPublishReceipt {
         items: 1,
@@ -2742,6 +3003,35 @@ mod tests {
             receipt.records.iter().map(|r| r.stored_at).min(),
             Some(receipt.min_stored_at)
         );
+    }
+
+    #[test]
+    fn receipt_builder_absorb_keeps_aggregate_exact() {
+        // Parallel chunk/segment phases merge builders;
+        // items/min/weakest must match a serial build.
+        let mut chunks = ReceiptBuilder::new();
+        chunks.add(MailboxRecordReceipt {
+            role: MailboxRecordRole::Chunk(0),
+            target: [1u8; 20],
+            stored_at: 8,
+        });
+        chunks.add(MailboxRecordReceipt {
+            role: MailboxRecordRole::Chunk(1),
+            target: [2u8; 20],
+            stored_at: 2,
+        });
+        let mut segments = ReceiptBuilder::new();
+        segments.add(MailboxRecordReceipt {
+            role: MailboxRecordRole::Segment(0),
+            target: [3u8; 20],
+            stored_at: 5,
+        });
+        chunks.absorb(segments);
+        chunks.absorb(ReceiptBuilder::new());
+        let receipt = chunks.finish();
+        assert_eq!(receipt.items, 3);
+        assert_eq!(receipt.min_stored_at, 2);
+        assert_eq!(receipt.records.iter().map(|r| r.stored_at).min(), Some(2));
     }
 
     #[test]

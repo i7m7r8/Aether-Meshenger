@@ -33,12 +33,48 @@ use crate::{MessagingError, Result};
 /// `CustomFrame.kind` for presence frames.
 pub const PRESENCE_KIND: &str = "presence";
 /// Heartbeat cadence while foregrounded (sender side).
-pub const PRESENCE_HEARTBEAT_MILLIS: u64 = 45_000;
-/// A heartbeat stays "online" this long without a refresh
-/// (three missed beats); after that it is last-seen, honestly.
+/// 15 s: presence should read near-instant when a peer comes
+/// online, and a heartbeat is one small sealed frame; the
+/// battery policy stretches this in the background.
+pub const PRESENCE_HEARTBEAT_MILLIS: u64 = 15_000;
+/// A heartbeat stays "online" this long without a refresh;
+/// after that it is last-seen, honestly.
 pub const PRESENCE_TTL_MILLIS: u64 = 180_000;
 /// Frames stamped further than this ahead of our clock drop.
 pub const PRESENCE_MAX_FUTURE_SKEW_MILLIS: u64 = 60_000;
+/// Longest a heartbeat may keep a peer shown online/away,
+/// however long the sender claims its next beat is. Battery
+/// saver stretches heartbeats to minutes; the sender says
+/// when the next beat is due (`next_heartbeat_millis`) so the
+/// receiver does not flap online/last-seen between beats —
+/// but a lying or wedged sender cannot claim online forever.
+/// Sized for the battery policy's slowest real cadence
+/// (critical + metered background: 10 min): two beats plus
+/// the 30 s slack, so one lost beat at that cadence still
+/// reads away instead of flapping to last-seen for minutes.
+/// The app-side policy test pins its heartbeat ceiling to
+/// this bound.
+pub const PRESENCE_MAX_FRESH_MILLIS: u64 = 2 * 10 * 60_000 + 30_000;
+
+/// How long a heartbeat stays fresh given the sender's
+/// announced next-beat interval: two beats plus slack (one
+/// lost beat still reads online), floored at
+/// [`PRESENCE_TTL_MILLIS`] for senders that announce nothing
+/// (older builds) and capped at [`PRESENCE_MAX_FRESH_MILLIS`].
+#[must_use]
+pub fn presence_fresh_window_millis(next_heartbeat_millis: u64) -> u64 {
+    if next_heartbeat_millis == 0 {
+        return PRESENCE_TTL_MILLIS;
+    }
+    next_heartbeat_millis
+        .saturating_mul(2)
+        .saturating_add(30_000)
+        .clamp(PRESENCE_TTL_MILLIS, PRESENCE_MAX_FRESH_MILLIS)
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 /// What a peer says about itself right now.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,6 +133,13 @@ pub struct PresenceFrame {
     pub state: PresenceState,
     /// Unix millis when sent (sender clock).
     pub sent_millis: u64,
+    /// Sender's current heartbeat cadence (battery policy):
+    /// the next beat is due about this long after this one.
+    /// `0`/absent = unannounced (older builds); receivers
+    /// then use [`PRESENCE_TTL_MILLIS`]. See
+    /// [`presence_fresh_window_millis`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_heartbeat_millis: u64,
 }
 
 impl PresenceFrame {
@@ -107,7 +150,18 @@ impl PresenceFrame {
             peer_id,
             state,
             sent_millis: now_millis,
+            next_heartbeat_millis: 0,
         }
+    }
+
+    /// Announce the sender's current heartbeat cadence so
+    /// receivers keep this state fresh until the next beat
+    /// is due (battery-saver beats are minutes apart; without
+    /// this the peer flaps to last-seen between every beat).
+    #[must_use]
+    pub fn with_next_heartbeat_millis(mut self, interval_millis: u64) -> Self {
+        self.next_heartbeat_millis = interval_millis;
+        self
     }
 
     /// Wrap as a [`CustomFrame`] for the session passthrough.
@@ -175,6 +229,11 @@ struct PresenceEntry {
     /// older builds still load.
     #[serde(default)]
     sent_millis: u64,
+    /// Sender-announced heartbeat cadence of the last accepted
+    /// heartbeat; sizes the freshness window. Defaulted for
+    /// older persisted trackers.
+    #[serde(default)]
+    next_heartbeat_millis: u64,
 }
 
 /// Receiver-side presence table, keyed by peer id.
@@ -213,7 +272,7 @@ impl PresenceTracker {
         // online for a full TTL.
         if frame.sent_millis
             < now_millis
-                .saturating_sub(PRESENCE_TTL_MILLIS)
+                .saturating_sub(presence_fresh_window_millis(frame.next_heartbeat_millis))
                 .saturating_sub(PRESENCE_MAX_FUTURE_SKEW_MILLIS)
         {
             return false;
@@ -235,6 +294,7 @@ impl PresenceTracker {
                 state: frame.state,
                 received_millis: now_millis,
                 sent_millis: frame.sent_millis,
+                next_heartbeat_millis: frame.next_heartbeat_millis,
             },
         );
         true
@@ -248,7 +308,13 @@ impl PresenceTracker {
         let Some(entry) = self.entries.get(peer_id) else {
             return PresenceStatus::Unknown;
         };
-        let fresh = now_millis.saturating_sub(entry.received_millis) <= PRESENCE_TTL_MILLIS;
+        // `received_millis <= now_millis`: after a receiver
+        // clock rewind the entry is in our future, and a
+        // saturating age of 0 would read online until the
+        // clock caught up — last-seen is the honest answer.
+        let fresh = entry.received_millis <= now_millis
+            && now_millis - entry.received_millis
+                <= presence_fresh_window_millis(entry.next_heartbeat_millis);
         match (entry.state, fresh) {
             (PresenceState::Online, true) => PresenceStatus::Online,
             (PresenceState::Away, true) => PresenceStatus::Away,
@@ -286,6 +352,12 @@ impl PresenceTracker {
 pub struct PresenceHeartbeat {
     last_sent_millis: Option<u64>,
     last_state: Option<PresenceState>,
+    /// A beat that could not be queued (no known address,
+    /// node queue full) retries at this time instead of
+    /// waiting out the whole cadence — at saver cadence that
+    /// was up to 10 minutes of false last-seen for one
+    /// transient failure. See [`Self::note_failed`].
+    retry_after_millis: Option<u64>,
 }
 
 impl PresenceHeartbeat {
@@ -314,9 +386,10 @@ impl PresenceHeartbeat {
 
     /// [`Self::should_send`] at a caller-chosen cadence (the
     /// battery policy stretches this on low battery / saver).
-    /// A cadence longer than [`PRESENCE_TTL_MILLIS`] means peers
-    /// honestly fall back to last-seen between beats — that is
-    /// the visible price of saving battery, never fake online.
+    /// The sender announces the cadence in the frame
+    /// (`next_heartbeat_millis`) so receivers stay fresh
+    /// between saver beats; past the announced window they
+    /// honestly fall back to last-seen, never fake online.
     /// State changes always send immediately, whatever the
     /// cadence, so going offline/hidden is never delayed.
     pub fn should_send_with_interval(
@@ -330,16 +403,62 @@ impl PresenceHeartbeat {
         if !privacy.may_share(peer_is_contact) {
             return false;
         }
+        // A fast cadence (foreground/call) outranks the retry
+        // gate: the user is looking at the app now.
+        if interval_millis > PRESENCE_HEARTBEAT_MILLIS
+            && self.last_sent_millis.is_none_or(|last| last <= now_millis)
+            && self.last_state == Some(state)
+            && self
+                .retry_after_millis
+                .is_some_and(|retry_after| now_millis < retry_after)
+        {
+            return false;
+        }
         let due = match (self.last_sent_millis, self.last_state) {
             (None, _) => true,
+            // Clock rewound past the last beat: due now, or
+            // presence sleeps until the clock catches up.
+            (Some(last), _) if now_millis < last => true,
             (Some(_), Some(prev)) if prev != state => true,
+            // A failed beat's retry time arrived: due whatever
+            // the cadence clock says.
+            _ if self
+                .retry_after_millis
+                .is_some_and(|retry_after| now_millis >= retry_after) =>
+            {
+                true
+            }
             (Some(last), _) => now_millis.saturating_sub(last) >= interval_millis.max(1),
         };
         if due {
             self.last_sent_millis = Some(now_millis);
             self.last_state = Some(state);
+            self.retry_after_millis = None;
         }
         due
+    }
+
+    /// Record a beat sent outside the throttle (forced:
+    /// contact just accepted, peer sighted online on the
+    /// DHT, network changed). The cadence clock restarts
+    /// from the forced beat — receivers were told to expect
+    /// the next beat one announced interval after it — so
+    /// the next regular tick does not immediately duplicate
+    /// it, and a failure can still [`Self::note_failed`].
+    pub fn note_sent(&mut self, state: PresenceState, now_millis: u64) {
+        self.last_sent_millis = Some(now_millis);
+        self.last_state = Some(state);
+        self.retry_after_millis = None;
+    }
+
+    /// The beat [`Self::should_send_with_interval`] approved
+    /// could not actually be queued. Schedule a retry soon
+    /// (a quarter of the cadence, 5-60 s) instead of treating
+    /// the peer as beaten for the whole interval; a state
+    /// change still sends immediately, retry or not.
+    pub fn note_failed(&mut self, now_millis: u64, interval_millis: u64) {
+        let retry_delay = (interval_millis / 4).clamp(5_000, 60_000);
+        self.retry_after_millis = Some(now_millis.saturating_add(retry_delay));
     }
 }
 
@@ -454,6 +573,125 @@ mod tests {
             payload_json: "{}".into(),
         };
         assert_eq!(PresenceFrame::from_custom_frame(&other).unwrap(), None);
+    }
+
+    #[test]
+    fn saver_cadence_beat_stays_fresh_until_next_beat() {
+        // 5-minute saver beats: fresh through one lost beat,
+        // last-seen after the capped window, never forever.
+        assert_eq!(presence_fresh_window_millis(0), PRESENCE_TTL_MILLIS);
+        assert_eq!(presence_fresh_window_millis(300_000), 630_000);
+        assert_eq!(
+            presence_fresh_window_millis(u64::MAX),
+            PRESENCE_MAX_FRESH_MILLIS
+        );
+        let mut tracker = PresenceTracker::new();
+        let frame = PresenceFrame::new("bob".into(), PresenceState::Online, 1_000)
+            .with_next_heartbeat_millis(300_000);
+        assert!(tracker.record("bob", &frame, 1_000));
+        // Past the old fixed TTL, before the next saver beat:
+        // still honestly online, no flap to last-seen.
+        assert_eq!(
+            tracker.status("bob", 1_000 + PRESENCE_TTL_MILLIS + 60_000),
+            PresenceStatus::Online
+        );
+        assert_eq!(
+            tracker.status("bob", 1_000 + 630_001),
+            PresenceStatus::LastSeen(1_000)
+        );
+        // Wire: announced cadence round-trips; unannounced
+        // frames from older builds still parse.
+        let custom = frame.to_custom_frame().unwrap();
+        assert_eq!(
+            PresenceFrame::from_custom_frame(&custom).unwrap(),
+            Some(frame)
+        );
+        let legacy = CustomFrame {
+            kind: PRESENCE_KIND.to_string(),
+            payload_json: r#"{"peer_id":"bob","state":"online","sent_millis":7}"#.to_string(),
+        };
+        assert_eq!(
+            PresenceFrame::from_custom_frame(&legacy)
+                .unwrap()
+                .unwrap()
+                .next_heartbeat_millis,
+            0
+        );
+    }
+
+    #[test]
+    fn failed_beat_retries_soon_not_next_cadence() {
+        let mut beat = PresenceHeartbeat::new();
+        let send = |beat: &mut PresenceHeartbeat, state, now| {
+            beat.should_send_with_interval(state, now, PresencePrivacy::Everyone, true, 300_000)
+        };
+        assert!(send(&mut beat, PresenceState::Online, 0));
+        beat.note_failed(0, 300_000);
+        // Not spinning on the 1 s tick, but retrying at 60 s,
+        // not after the full 5-minute saver cadence.
+        assert!(!send(&mut beat, PresenceState::Online, 1_000));
+        assert!(send(&mut beat, PresenceState::Online, 60_000));
+        // A state change ignores the retry gate.
+        beat.note_failed(60_000, 300_000);
+        assert!(send(&mut beat, PresenceState::Offline, 61_000));
+    }
+
+    #[test]
+    fn slowest_battery_cadence_and_clock_rewind() {
+        // Critical + metered background beats every 10 min:
+        // the fresh window must cover two beats + slack, or
+        // one lost beat flaps the peer to last-seen.
+        assert_eq!(presence_fresh_window_millis(600_000), 1_230_000);
+        assert_eq!(PRESENCE_MAX_FRESH_MILLIS, 1_230_000);
+        let mut tracker = PresenceTracker::new();
+        let frame = PresenceFrame::new("bob".into(), PresenceState::Away, 1_000_000)
+            .with_next_heartbeat_millis(600_000);
+        assert!(tracker.record("bob", &frame, 1_000_000));
+        assert_eq!(
+            tracker.status("bob", 1_000_000 + 1_200_000),
+            PresenceStatus::Away,
+            "one lost 10-minute beat still reads away"
+        );
+        // Receiver clock rewound before the heartbeat: never
+        // online from a future-dated entry.
+        assert_eq!(
+            tracker.status("bob", 999_999),
+            PresenceStatus::LastSeen(1_000_000)
+        );
+        // Sender throttle under a rewound clock: due at once
+        // instead of sleeping until the clock catches up,
+        // and a forced beat restarts the cadence clock.
+        let mut beat = PresenceHeartbeat::new();
+        assert!(beat.should_send_with_interval(
+            PresenceState::Away,
+            1_000_000,
+            PresencePrivacy::Everyone,
+            true,
+            600_000
+        ));
+        beat.note_failed(1_000_000, 600_000);
+        assert!(beat.should_send_with_interval(
+            PresenceState::Away,
+            500_000,
+            PresencePrivacy::Everyone,
+            true,
+            600_000
+        ));
+        beat.note_sent(PresenceState::Away, 500_000);
+        assert!(!beat.should_send_with_interval(
+            PresenceState::Away,
+            500_001,
+            PresencePrivacy::Everyone,
+            true,
+            600_000
+        ));
+        assert!(beat.should_send_with_interval(
+            PresenceState::Away,
+            1_100_000,
+            PresencePrivacy::Everyone,
+            true,
+            600_000
+        ));
     }
 
     #[test]

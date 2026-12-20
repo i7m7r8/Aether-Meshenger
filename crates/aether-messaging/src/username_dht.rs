@@ -27,6 +27,8 @@
 //!   tombstone so the slot stops resolving to us. DHT nodes may
 //!   still serve a stale copy until it churns out.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use aether_p2p::{RecordLookup, RecordReceipt, RendezvousDht, RendezvousLookup};
@@ -40,6 +42,101 @@ pub const USERNAME_CLAIM_VERSION: u8 = 1;
 pub const USERNAME_CLAIM_TTL_MILLIS: u64 = 24 * 60 * 60 * 1000;
 /// Future-issued claims beyond this skew are rejected.
 pub const USERNAME_CLAIM_MAX_SKEW_MILLIS: u64 = 5 * 60 * 1000;
+
+/// How long a verified live claim is served from the
+/// in-memory resolve cache instead of a fresh BEP 44 query.
+/// Resolving a username is user-initiated (add contact), and
+/// retries/re-adds of the same name are common; without a
+/// cache every one paid a full iterative DHT query
+/// (hundreds of ms warm, seconds cold) for a claim that
+/// changes at most on the owner's announce cadence. Two
+/// minutes bounds staleness after a rename/tombstone/
+/// squat-overwrite to a window where the contact is still
+/// unverified and the safety-number check is owed anyway;
+/// expiry is re-checked on every cache hit, and
+/// `NotFound` / `Invalid` / `TimedOut` are never cached —
+/// a peer who just enabled Everyone must resolve on the
+/// next try, not after a negative-cache penalty.
+pub const USERNAME_CLAIM_CACHE_TTL_MILLIS: u64 = 2 * 60 * 1000;
+
+/// Most usernames held in the resolve cache. User-initiated
+/// resolves are few; the cap (with expiry pruning on
+/// insert) only bounds a pathological caller.
+const USERNAME_CLAIM_CACHE_MAX_ENTRIES: usize = 256;
+
+/// One cached verified claim (see
+/// [`USERNAME_CLAIM_CACHE_TTL_MILLIS`]).
+#[derive(Clone, Debug)]
+struct CachedClaim {
+    claim: UsernameClaim,
+    cached_at_millis: u64,
+}
+
+/// Process-wide username resolve cache, keyed by the exact
+/// username string. Process-wide (not per-DHT-client)
+/// because the app rebuilds its rendezvous client across
+/// network changes and a per-client cache would cold-start
+/// exactly when latency matters most. Claims are
+/// self-consistent and verified before caching, so sharing
+/// across clients/identities cannot inject a forged claim.
+static CLAIM_CACHE: Mutex<Option<HashMap<String, CachedClaim>>> = Mutex::new(None);
+
+/// Whether a claim cached at `cached_at_millis` may still
+/// be served at `now_millis`: within the cache TTL (a
+/// backwards clock jump is stale, never fresh) and still
+/// live. Pure, for tests.
+fn cached_claim_fresh(claim: &UsernameClaim, cached_at_millis: u64, now_millis: u64) -> bool {
+    now_millis >= cached_at_millis
+        && now_millis - cached_at_millis < USERNAME_CLAIM_CACHE_TTL_MILLIS
+        && claim.is_live(now_millis)
+}
+
+fn cached_claim(username: &Username, now_millis: u64) -> Option<UsernameClaim> {
+    let cache = CLAIM_CACHE.lock().ok()?;
+    let entry = cache.as_ref()?.get(&username.to_string())?;
+    cached_claim_fresh(&entry.claim, entry.cached_at_millis, now_millis)
+        .then(|| entry.claim.clone())
+}
+
+/// Cache a verified live claim, or evict the name when
+/// `claim` is a tombstone/expired (our own withdrawal must
+/// stop resolving instantly, not after the TTL).
+fn cache_claim(claim: &UsernameClaim, now_millis: u64) {
+    let Ok(mut guard) = CLAIM_CACHE.lock() else {
+        return;
+    };
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let key = claim.username.to_string();
+    if !claim.is_live(now_millis) {
+        cache.remove(&key);
+        return;
+    }
+    cache.retain(|_, entry| cached_claim_fresh(&entry.claim, entry.cached_at_millis, now_millis));
+    if cache.len() >= USERNAME_CLAIM_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.cached_at_millis)
+            .map(|(name, _)| name.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    // Never let an older claim overwrite a newer cached
+    // one (a slow query racing a fresh publish).
+    if cache
+        .get(&key)
+        .is_some_and(|entry| entry.claim.issued_at_millis > claim.issued_at_millis)
+    {
+        return;
+    }
+    cache.insert(
+        key,
+        CachedClaim {
+            claim: claim.clone(),
+            cached_at_millis: now_millis,
+        },
+    );
+}
 
 const CLAIM_MAGIC: &[u8; 6] = b"AEUN01";
 const SLOT_CONTEXT: &str = "aether username slot v1";
@@ -285,21 +382,35 @@ pub async fn publish_username_claim(
     port: u16,
 ) -> Result<RecordReceipt> {
     let value = claim.encode_signed(endpoint_secret)?;
-    let slot = slot_signing_key(&claim.username);
+    let slot = slot_signing_key(&claim.username).to_bytes();
     let seq = i64::try_from(claim.issued_at_millis).unwrap_or(i64::MAX);
-    let receipt = dht
-        .publish_record(&slot.to_bytes(), None, &value, seq)
-        .await?;
-    if claim.is_live(claim.issued_at_millis) {
-        // Announce only for live claims; a tombstone must not
-        // keep advertising a dialable endpoint for the name.
-        match dht
-            .announce(username_infohash(&claim.username), Some(port))
-            .await
-        {
-            Err(e) if receipt.stored_at == 0 => return Err(e.into()),
-            Ok(()) | Err(_) => {}
-        }
+    // Record PUT and announce are independent queries to
+    // different DHT neighbourhoods; running them serially
+    // taxed every publish/refresh the sum of both iterative
+    // queries. Concurrently, publish latency is the slower
+    // of the two. Announce only for live claims; a
+    // tombstone must not keep advertising a dialable
+    // endpoint for the name.
+    let (receipt, announce) = if claim.is_live(claim.issued_at_millis) {
+        let (receipt, announce) = tokio::join!(
+            dht.publish_record(&slot, None, &value, seq),
+            dht.announce(username_infohash(&claim.username), Some(port)),
+        );
+        (receipt?, Some(announce))
+    } else {
+        (dht.publish_record(&slot, None, &value, seq).await?, None)
+    };
+    if let Some(Err(e)) = announce
+        && receipt.stored_at == 0
+    {
+        return Err(e.into());
+    }
+    // Seed/evict the resolve cache only when the record
+    // actually landed: caching a claim stored nowhere
+    // would make our own name resolve locally while nobody
+    // else can find it — a lie the retry loop must see.
+    if receipt.stored_at > 0 {
+        cache_claim(claim, claim.issued_at_millis);
     }
     Ok(receipt)
 }
@@ -320,19 +431,34 @@ pub enum UsernameLookup {
     TimedOut,
 }
 
-/// Resolve a bare username through its DHT slot.
+/// Resolve a bare username through its DHT slot. A fresh
+/// verified claim in the resolve cache (see
+/// [`USERNAME_CLAIM_CACHE_TTL_MILLIS`]) answers instantly
+/// with no DHT query; anything else asks the DHT and
+/// caches only a live verified `Found`.
 pub async fn lookup_username(
     dht: &RendezvousDht,
     username: &Username,
     now_millis: u64,
     timeout: Duration,
 ) -> UsernameLookup {
+    if let Some(claim) = cached_claim(username, now_millis) {
+        return UsernameLookup::Found(Box::new(claim));
+    }
     let slot_public = slot_signing_key(username).verifying_key().to_bytes();
     match dht.lookup_record(&slot_public, None, timeout).await {
         RecordLookup::Found(record) => {
             match UsernameClaim::decode_verified(&record.value, username) {
-                Ok(claim) if claim.is_live(now_millis) => UsernameLookup::Found(Box::new(claim)),
-                Ok(_) => UsernameLookup::NotFound,
+                Ok(claim) if claim.is_live(now_millis) => {
+                    cache_claim(&claim, now_millis);
+                    UsernameLookup::Found(Box::new(claim))
+                }
+                Ok(claim) => {
+                    // Tombstone/expired: evict any cached
+                    // copy so the name stops resolving now.
+                    cache_claim(&claim, now_millis);
+                    UsernameLookup::NotFound
+                }
                 Err(_) => UsernameLookup::Invalid,
             }
         }
@@ -417,6 +543,41 @@ mod tests {
             UsernameClaim::decode_verified(&bytes, &Username::parse("imran.42").unwrap()).unwrap();
         assert!(!decoded.is_live(now));
         assert!(!decoded.is_live(now + 60_000));
+    }
+
+    #[test]
+    fn claim_cache_freshness_and_tombstone_eviction() {
+        let secret = [7u8; 32];
+        let now = 1_800_000_000_000;
+        let name = Username::parse("cachetest.99").unwrap();
+        let live = UsernameClaim::new(name.clone(), "ab".repeat(32), &secret, now);
+        // Fresh within the TTL, stale at/after it, stale on
+        // a backwards clock, and never fresh once expired.
+        assert!(cached_claim_fresh(&live, now, now));
+        assert!(cached_claim_fresh(
+            &live,
+            now,
+            now + USERNAME_CLAIM_CACHE_TTL_MILLIS - 1
+        ));
+        assert!(!cached_claim_fresh(
+            &live,
+            now,
+            now + USERNAME_CLAIM_CACHE_TTL_MILLIS
+        ));
+        assert!(!cached_claim_fresh(&live, now, now - 1));
+        assert!(!cached_claim_fresh(
+            &live,
+            now,
+            now + USERNAME_CLAIM_TTL_MILLIS
+        ));
+        // Round-trip through the real cache, then a
+        // tombstone evicts instantly instead of at TTL.
+        cache_claim(&live, now);
+        assert_eq!(cached_claim(&name, now), Some(live));
+        let tombstone =
+            UsernameClaim::tombstone(name.clone(), "ab".repeat(32), &secret, now + 1000);
+        cache_claim(&tombstone, now + 1000);
+        assert_eq!(cached_claim(&name, now + 1000), None);
     }
 
     #[test]

@@ -235,9 +235,9 @@ pub use username::{
     UsernameLink, UsernamePrivacy, is_username_link, parse_username_link, username_link,
 };
 pub use username_dht::{
-    USERNAME_CLAIM_TTL_MILLIS, USERNAME_CLAIM_VERSION, UsernameClaim, UsernameDhtError,
-    UsernameLookup, lookup_username, lookup_username_candidates, publish_username_claim,
-    username_infohash,
+    USERNAME_CLAIM_CACHE_TTL_MILLIS, USERNAME_CLAIM_TTL_MILLIS, USERNAME_CLAIM_VERSION,
+    UsernameClaim, UsernameDhtError, UsernameLookup, lookup_username, lookup_username_candidates,
+    publish_username_claim, username_infohash,
 };
 pub use view_once::{
     MAX_VIEW_ONCE_ENTRIES, VIEW_ONCE_FRAME_KIND, ViewOnceBook, ViewOnceEntry, ViewOnceOpenedFrame,

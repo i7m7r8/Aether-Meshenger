@@ -52,9 +52,16 @@ use crate::prekeys::{
 /// How often a rendezvous announcement should be
 /// refreshed while online, at most: DHT nodes churn and stored
 /// announcements expire, and the epoch infohash rotates every 6 h
-/// ([`RENDEZVOUS_EPOCH_MILLIS`]). See
+/// ([`RENDEZVOUS_EPOCH_MILLIS`]). Five minutes, not fifteen:
+/// the announcement *is* presence for a contact resolving us
+/// cold, and a NAT remap / storing-node churn inside a
+/// 15-minute window left that contact dialling a dead
+/// candidate (or finding nobody) while we were online the
+/// whole time. An announce is a handful of small UDP
+/// queries; the battery policy may still stretch it (Saver/
+/// Critical keep the 30-minute invariant). See
 /// [`rendezvous_reannounce_delay_millis`].
-pub const RENDEZVOUS_REANNOUNCE_MILLIS: u64 = 15 * 60 * 1000;
+pub const RENDEZVOUS_REANNOUNCE_MILLIS: u64 = 5 * 60 * 1000;
 
 /// Errors from DHT rendezvous operations.
 #[derive(Debug, thiserror::Error)]
