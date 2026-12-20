@@ -192,6 +192,9 @@ const _: () = assert!(MIN_RELAY_DATAGRAM_BYTES == 64);
 /// wholesale, which would reset every tombstone/cooldown/
 /// rate limit at once for an attacker who flooded the table.
 const MAX_AUX_TABLE_ENTRIES: usize = 65_536;
+/// Per-directional-key sealed-message cap (random-nonce AEAD
+/// birthday bound; see `RelayPeerSession::seal`).
+const MAX_SEALED_MESSAGES_PER_KEY: u64 = 1 << 25;
 
 /// Errors returned by relay operations.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -572,7 +575,9 @@ pub struct RelayCandidate {
 }
 
 /// Filter and rank relay candidates for one session need.
-/// Drops: ourselves, stale advertisements, full relays
+/// Drops: the `exclude` endpoint (the caller excludes itself
+/// or the target — this function cannot know both), stale
+/// advertisements, full relays
 /// (load 100), relays not offering the needed feature, and
 /// relays advertising less than `min_bytes_per_sec`. Ranks:
 /// trusted contacts first, then lower load, then higher rate,
@@ -962,8 +967,8 @@ pub struct FallbackPlanner {
 impl FallbackPlanner {
     /// Build the plan. Timeouts: direct 5 s, hole-punch 8 s
     /// (2 s against known symmetric/CGNAT), relay 10 s each;
-    /// attempts that would exceed `total_budget` are dropped
-    /// from the end, keeping the order intact.
+    /// attempts whose cumulative timeout would exceed
+    /// `total_budget` are dropped, keeping the order intact.
     #[must_use]
     pub fn new(input: &RoutePlanInput) -> Self {
         let mut attempts = Vec::new();
@@ -1004,10 +1009,18 @@ impl FallbackPlanner {
                 });
             }
         }
+        // Keep attempts in order while their cumulative timeout
+        // fits the budget. A dropped attempt must not consume
+        // budget: with a 4 s budget the 5 s direct attempt is
+        // dropped, but the 2 s symmetric-NAT hole-punch that
+        // follows it still fits and must be tried.
         let mut spent = Duration::ZERO;
-        attempts.retain(|attempt| {
-            spent += attempt.timeout;
-            spent <= input.total_budget
+        attempts.retain(|attempt| match spent.checked_add(attempt.timeout) {
+            Some(total) if total <= input.total_budget => {
+                spent = total;
+                true
+            }
+            _ => false,
         });
         Self {
             attempts,
@@ -1351,7 +1364,11 @@ pub struct RelayPeerSession {
 
 impl RelayPeerSession {
     /// Start the local end. `granted_session_bytes` and
-    /// `ttl` come from the relay's `Bound` frame.
+    /// `ttl` come from the relay's `Bound` frame; both are
+    /// clamped to the hard policy ceilings here as well as in
+    /// the client, so a forged or buggy `Bound` cannot inflate
+    /// the local byte cap or session lifetime past what any
+    /// real relay may grant.
     #[must_use]
     pub fn new(
         keys: RelaySessionKeys,
@@ -1367,8 +1384,8 @@ impl RelayPeerSession {
             replay: ReplayWindow::default(),
             bytes_sent: 0,
             bytes_received: 0,
-            max_session_bytes: granted_session_bytes,
-            expires_at: instant_after(now, ttl),
+            max_session_bytes: granted_session_bytes.min(MAX_POLICY_SESSION_BYTES),
+            expires_at: instant_after(now, ttl.min(MAX_POLICY_SESSION_DURATION)),
         }
     }
 
@@ -1423,13 +1440,19 @@ impl RelayPeerSession {
             ));
         }
         let seq = self.next_seq;
-        if seq == u64::MAX {
-            // Reserved as the exhaustion sentinel: reusing a seq
-            // would be replay-dropped by the peer and wedge the
-            // session silently. Fail loudly instead; the caller
-            // must rekey with a fresh session secret.
+        // Two ceilings, both fail loudly rather than wedge or
+        // weaken the session: the u64::MAX sentinel (reusing a
+        // seq would be replay-dropped by the peer), and a
+        // per-key message cap. Sealing uses a fresh random
+        // 96-bit AEAD nonce under a long-lived directional key,
+        // so message count per key must stay far below the
+        // nonce birthday bound (~2^32) — 2^25 messages is
+        // ~186 hours at 50 datagrams/sec, beyond any session
+        // lifetime cap a sane policy grants. Either way the
+        // caller must rekey with a fresh session secret.
+        if seq >= MAX_SEALED_MESSAGES_PER_KEY {
             return Err(RelayError::Sealed(
-                "relay session sequence exhausted".to_string(),
+                "relay session sequence exhausted; rekey required".to_string(),
             ));
         }
         let mut datagram = SealedDatagram {
@@ -2265,6 +2288,10 @@ impl RelayService {
     /// closed with [`RelayCloseReason::ConsentRevoked`] and
     /// presence is dropped — immediately, not at next expiry.
     /// Returns the close notifications to send.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "consent transition tears down sessions, presence and buckets atomically"
+    )]
     pub fn set_consent(&mut self, mut consent: RelayConsent, now: Instant) -> Vec<RelayAction> {
         if consent.policy.validate().is_err() {
             consent.enabled = false;
@@ -4210,6 +4237,11 @@ mod tests {
             alice.seal(RelayPayloadKind::Data, b"x", now).is_err(),
             "seq must never repeat at u64::MAX"
         );
+        // Random-nonce per-key message cap: the last allowed
+        // message seals, the next refuses and demands a rekey.
+        alice.next_seq = MAX_SEALED_MESSAGES_PER_KEY - 1;
+        assert!(alice.seal(RelayPayloadKind::Data, b"x", now).is_ok());
+        assert!(alice.seal(RelayPayloadKind::Data, b"x", now).is_err());
     }
 
     #[test]
@@ -4509,11 +4541,15 @@ mod tests {
         ));
         assert_eq!(service.session_count(), 0);
         // Policy floors: sub-datagram caps are invalid policy.
-        let mut policy = RelayPolicy::default();
-        policy.max_datagram_bytes = MIN_RELAY_DATAGRAM_BYTES - 1;
+        let policy = RelayPolicy {
+            max_datagram_bytes: MIN_RELAY_DATAGRAM_BYTES - 1,
+            ..RelayPolicy::default()
+        };
         assert!(policy.validate().is_err());
-        policy = RelayPolicy::default();
-        policy.max_session_bytes = MIN_RELAY_SESSION_BYTES - 1;
+        let policy = RelayPolicy {
+            max_session_bytes: MIN_RELAY_SESSION_BYTES - 1,
+            ..RelayPolicy::default()
+        };
         assert!(policy.validate().is_err());
     }
 
@@ -4649,5 +4685,17 @@ mod tests {
             total_budget: Duration::from_mins(5),
         });
         assert_eq!(planner.attempts().len(), 1);
+        // A budget too small for the direct attempt still
+        // admits the shorter symmetric-NAT hole-punch after it.
+        let planner = FallbackPlanner::new(&RoutePlanInput {
+            has_direct_addr: true,
+            has_reflexive_addr: true,
+            nat: NatKind::SymmetricOrCgnat,
+            relay_use_consented: false,
+            relay_candidates: Vec::new(),
+            total_budget: Duration::from_secs(4),
+        });
+        assert_eq!(planner.attempts().len(), 1);
+        assert_eq!(planner.attempts()[0].kind, RouteKind::HolePunch);
     }
 }

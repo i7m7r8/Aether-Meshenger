@@ -1219,7 +1219,7 @@ mod tests {
 
         let secret = SecretKey::generate();
         let addr =
-            EndpointAddr::new(secret.public()).with_ip_addr("192.0.2.10:12345".parse().unwrap());
+            EndpointAddr::new(secret.public()).with_ip_addr("93.184.216.10:12345".parse().unwrap());
         let push = PushEndpoint::UnifiedPush {
             url: "https://ntfy.example.com/aether-abc123".into(),
         };
@@ -1597,9 +1597,9 @@ mod tests {
         let secret = SecretKey::generate();
         let mut addr = EndpointAddr::new(secret.public());
         for i in 0..40u8 {
-            addr = addr.with_ip_addr(format!("203.0.113.{}:42420", i % 250).parse().unwrap());
+            addr = addr.with_ip_addr(format!("93.184.216.{}:42420", i % 250).parse().unwrap());
             addr = addr.with_ip_addr(
-                format!("[2001:db8::{:x}]:42420", u16::from(i) + 1)
+                format!("[2606:4700::{:x}]:42420", u16::from(i) + 1)
                     .parse()
                     .unwrap(),
             );
@@ -1649,7 +1649,7 @@ mod tests {
         // packet must still build by dropping relays, not
         // fail every publish.
         let addr =
-            EndpointAddr::new(secret.public()).with_ip_addr("203.0.113.7:42420".parse().unwrap());
+            EndpointAddr::new(secret.public()).with_ip_addr("93.184.216.7:42420".parse().unwrap());
         let mut data = endpoint_data_for(&addr);
         for i in 0..30 {
             data.add_relay_url(

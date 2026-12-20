@@ -238,6 +238,9 @@ impl<K: Eq + std::hash::Hash + Clone> std::fmt::Debug for ReassemblyPool<K> {
             .field("in_flight", &self.partials.len())
             .field("buffered_bytes", &self.buffered_bytes)
             .field("completed", &self.completed.len())
+            .field("peer_buffered", &self.peer_buffered.len())
+            .field("peer_partials", &self.peer_partials.len())
+            .field("completed_set", &self.completed_set.len())
             .finish()
     }
 }

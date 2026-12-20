@@ -1138,7 +1138,7 @@ mod tests {
     #[test]
     fn note_seen_never_erases_name_or_fingerprint() {
         let mut cache = KnownPeerCache::new();
-        let id: EndpointId = "44".repeat(32).parse().unwrap();
+        let id = iroh::SecretKey::from_bytes(&[44u8; 32]).public();
         cache.note_seen(PeerInfo {
             id,
             direct_addresses: vec!["192.168.1.9:42420".parse().unwrap()],
@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn conflicting_fingerprint_clears_instead_of_poisoning() {
         let mut cache = KnownPeerCache::new();
-        let id: EndpointId = "44".repeat(32).parse().unwrap();
+        let id = iroh::SecretKey::from_bytes(&[44u8; 32]).public();
         let peer = |fingerprint: Option<String>, seen: u64| PeerInfo {
             id,
             direct_addresses: Vec::new(),

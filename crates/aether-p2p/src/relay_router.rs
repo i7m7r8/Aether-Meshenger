@@ -682,6 +682,7 @@ mod tests {
         assert_eq!(router.session_count(), 0);
         assert_eq!(router.presence_count(), 0);
     }
+
     #[test]
     fn router_drops_unknown_session_datagram_from_header() {
         let now = Instant::now();
@@ -698,7 +699,7 @@ mod tests {
             dispatch.dropped,
             Some(crate::relay::RelayDropReason::UnknownOrPendingSession)
         );
-        assert!(dispatch.outbound.is_empty());
+        assert_eq!(dispatch.outbound.len(), 0);
         // Header length field lying about the payload is
         // malformed, never decoded.
         let mut lying = frame.clone();

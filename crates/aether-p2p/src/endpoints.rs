@@ -129,8 +129,12 @@ fn scope(addr: &SocketAddr) -> Scope {
                 // trustworthy; it is never a global peer address.
                 return Scope::Unusable;
             }
+            // ::ffff:0:0/96 is segments [0,0,0,0,0xffff,0];
+            // the old check put 0xffff in segment 5, which is
+            // the mapped form handled above, so translated
+            // addresses classified as global v6.
             let embedded = (seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
-                || seg[..6] == [0, 0, 0, 0, 0, 0xffff])
+                || seg[..6] == [0, 0, 0, 0, 0xffff, 0])
             .then(|| {
                 std::net::Ipv4Addr::new(
                     u8::try_from(seg[6] >> 8).unwrap_or(0),
@@ -152,13 +156,11 @@ fn scope(addr: &SocketAddr) -> Scope {
                 // 2002::/16 6to4: embeds an IPv4 in seg[1..3].
                 || (seg[0] == 0x2001 && seg[1] == 0x0002)
                 // 2001:2::/48 benchmarking.
-                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
+                || (seg[0] == 0x2001 && matches!(seg[1] & 0xfff0, 0x0010 | 0x0020))
                 // 2001:10::/28 + 2001:20::/28 ORCHID.
                 || seg[0] == 0x5f00
-            // 5f00::/16 SRv6 SIDs, not peer addresses.
-            {
-                Scope::Unusable
-            } else if v6.is_unspecified()
+                // 5f00::/16 SRv6 SIDs, not peer addresses.
+                || v6.is_unspecified()
                 || v6.is_multicast()
                 // 2001:db8::/32 documentation, 100::/64 discard.
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8)

@@ -199,7 +199,7 @@ mod tests {
 
         use iroh::{address_lookup::EndpointData, endpoint_info::UserData};
         let addr =
-            EndpointAddr::new(secret.public()).with_ip_addr("192.0.2.10:12345".parse().unwrap());
+            EndpointAddr::new(secret.public()).with_ip_addr("93.184.216.10:12345".parse().unwrap());
         let mut data = EndpointData::from_iter(
             addr.ip_addrs()
                 .map(|socket| iroh::TransportAddr::Ip(*socket)),

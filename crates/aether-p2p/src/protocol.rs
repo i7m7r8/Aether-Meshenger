@@ -416,6 +416,10 @@ async fn acquire_budget(
 }
 
 impl ProtocolHandler for AetherProtocol {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear accept loop: admission, stream spawn, reassembly, delivery"
+    )]
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
         let peer = connection.remote_id();
         // Admission before any per-connection state: over the
@@ -645,7 +649,8 @@ async fn read_frame_inner(
         let elapsed = started.elapsed();
         if elapsed > FRAME_READ_TIMEOUT {
             let required = usize::try_from(
-                (elapsed - FRAME_READ_TIMEOUT)
+                elapsed
+                    .saturating_sub(FRAME_READ_TIMEOUT)
                     .as_secs()
                     .saturating_mul(1024),
             )
@@ -713,7 +718,8 @@ pub async fn write_frame(send: &mut iroh::endpoint::SendStream, payload: &[u8]) 
         let elapsed = started.elapsed();
         if elapsed > FRAME_WRITE_TIMEOUT {
             let required = usize::try_from(
-                (elapsed - FRAME_WRITE_TIMEOUT)
+                elapsed
+                    .saturating_sub(FRAME_WRITE_TIMEOUT)
                     .as_secs()
                     .saturating_mul(1024),
             )
@@ -791,10 +797,9 @@ mod tests {
         }
         assert_eq!(permits.len(), MAX_INBOUND_CONNECTIONS_PER_PEER);
         assert!(admission.try_admit(peer).is_none(), "per-peer cap holds");
-        assert!(
-            admission.try_admit(peer_id(2)).is_some(),
-            "other peer admitted"
-        );
+        let _other = admission
+            .try_admit(peer_id(2))
+            .expect("other peer admitted");
         assert_eq!(admission.in_use(), MAX_INBOUND_CONNECTIONS_PER_PEER + 1);
         permits.pop();
         assert!(admission.try_admit(peer).is_some(), "dropped slot readmits");

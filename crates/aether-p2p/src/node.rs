@@ -1236,11 +1236,9 @@ impl Node {
         // a reused pid, and the receiver's completed-id cache
         // then silently dropped the new message's fragments
         // while the sender reported success.
-        let id = u64::from_be_bytes(
-            iroh::SecretKey::generate().to_bytes()[..8]
-                .try_into()
-                .expect("8-byte slice"),
-        );
+        let id = iroh::SecretKey::generate().to_bytes()[..8]
+            .iter()
+            .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
         match crate::fragment::split(payload, id)? {
             None => Box::pin(self.send_to(addr, payload)).await,
             Some(fragments) => {

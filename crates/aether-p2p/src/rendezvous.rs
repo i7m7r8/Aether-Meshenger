@@ -442,13 +442,13 @@ impl RendezvousDht {
         // Dedupe (a repeated epoch is one query, not several)
         // and cap fan-out; excess infohashes are not queried.
         let mut seen = HashSet::new();
-        let unique: Vec<[u8; 20]> = infohashes
+        let mut unique: Vec<[u8; 20]> = infohashes
             .iter()
             .copied()
             .filter(|infohash| seen.insert(*infohash))
-            .take(MAX_LOOKUP_INFOHASHES)
             .collect();
-        let truncated = unique.len() < seen.len();
+        let truncated = unique.len() > MAX_LOOKUP_INFOHASHES;
+        unique.truncate(MAX_LOOKUP_INFOHASHES);
         let lookups = futures::future::join_all(
             unique
                 .iter()
@@ -950,7 +950,7 @@ mod tests {
         // Endless duplicates / undialable poison: the examined
         // bound terminates the pass instead of looping forever.
         let filtered = filter_candidates(std::iter::repeat(addr("127.0.0.1:42420")));
-        assert!(filtered.is_empty());
+        assert_eq!(filtered.len(), 0);
         let filtered = filter_candidates(std::iter::repeat(addr("93.184.216.34:42420")));
         assert_eq!(filtered, vec![addr("93.184.216.34:42420")]);
     }
