@@ -342,7 +342,7 @@ jobs:
           grep -q "package: name='$APP_ID' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" /tmp/badging.txt || { echo "FATAL: badging does not match $APP_ID / $VERSION_CODE / $VERSION_NAME"; exit 1; }
           grep -q "application-debuggable" /tmp/badging.txt && { echo "FATAL: release APK is debuggable"; exit 1; }
           grep -q "targetSdkVersion:'37'" /tmp/badging.txt || { echo "FATAL: targetSdkVersion is not 37"; exit 1; }
-          grep -q "sdkVersion:'26'" /tmp/badging.txt || { echo "FATAL: minSdkVersion is not 26"; exit 1; }
+          grep -q "minSdkVersion:'26'" /tmp/badging.txt || { echo "FATAL: minSdkVersion is not 26"; exit 1; }
           grep -q "native-code: 'arm64-v8a'" /tmp/badging.txt
           APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
