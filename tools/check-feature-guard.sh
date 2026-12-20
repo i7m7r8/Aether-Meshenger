@@ -219,11 +219,17 @@ if ! cmp -s .github/workflows/rust-ci.yml docs/rust-ci-workflow.yml; then
     note_fail "workflow mirror drift: docs/rust-ci-workflow.yml != .github/workflows/rust-ci.yml"
 fi
 for needle in 'feature-guard:' 'check-feature-guard.sh' \
-    'needs: [feature-guard]' 'needs: [feature-guard, fmt, clippy, test, android-check]'; do
+    'android-apk:' 'AetherMesh-rust-arm64-apk' 'needs: android-apk'; do
     if ! grep -qF "$needle" .github/workflows/rust-ci.yml; then
         note_fail "workflow guard wiring missing: $needle"
     fi
 done
+# Owner directive 2026-12-20: the APK job must never wait on
+# quality jobs again (clippy/test/android-check are manual +
+# nightly only). Fail if a needs line re-gates it.
+if grep -qE '^[[:space:]]*needs:.*(clippy|test|android-check)' .github/workflows/rust-ci.yml; then
+    note_fail "workflow re-gates APK on quality jobs (needs clippy/test/android-check)"
+fi
 
 # 9. Version/release consistency (tools/bump_version.py is
 # the single source of truth; read-only under --check).
