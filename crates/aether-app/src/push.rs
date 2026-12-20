@@ -513,17 +513,31 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
             }
         }
         PushEvent::Message { bytes, .. } => {
-            match state.push.on_wake_ping(&bytes) {
-                Some(sender_id) => {
+            match state.push.on_wake_ping_kind(&bytes) {
+                Some((sender_id, kind)) => {
                     // The ping is unauthenticated (anyone who
                     // learned the endpoint can POST one naming
                     // any peer): only an accepted contact may
-                    // make this device wake and dial out.
+                    // make this device wake and dial out. (The
+                    // Java layer already raised the app on a
+                    // call ping before Rust could check this;
+                    // it is rate-limited there, and nothing
+                    // rings until a verified offer is fetched.)
                     if !crate::peer_is_accepted_contact(state, &sender_id) {
                         warn!("push: wake ping from non-accepted {sender_id} ignored");
                         return;
                     }
-                    info!("push: wake ping from {sender_id}; fetching over P2P");
+                    // WakeFetch polls the DHT mailbox at once
+                    // (a deposited call offer rings from there)
+                    // and dials the caller, whose retransmit /
+                    // queue flush then lands live.
+                    info!(
+                        "push: {} wake ping from {sender_id}; fetching over P2P",
+                        match kind {
+                            aether_push::WakeKind::Call => "call",
+                            aether_push::WakeKind::Message => "message",
+                        }
+                    );
                     let _ = state
                         .node_tx
                         .send(NodeRequest::WakeFetch { peer_id: sender_id })
@@ -831,11 +845,40 @@ pub fn incoming_call_action_matches(
     ringing_peer_id == action_peer_id && ringing_group_id == action_group_id
 }
 
-/// Gate key of the incoming-call notification currently
-/// posted (ringing identity + every fact that changes what
-/// posts), so the poll-driven sync below reposts only when
-/// something actually changed — never a heads-up per tick.
-static INCOMING_CALL_POSTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Gate of the incoming-call notification currently posted:
+/// `(key, posted, attempt_millis)` — ringing identity plus
+/// every fact that changes what posts, whether the platform
+/// post actually landed, and when it was attempted. The
+/// poll-driven sync below reposts only when something
+/// actually changed (never a heads-up per tick), except a
+/// *failed* post, which retries after
+/// [`INCOMING_CALL_POST_RETRY_MILLIS`]: gating a refused
+/// post as shown left a ringing call with no surface for
+/// the gate's whole minute bucket, longer than the 45 s
+/// ring itself.
+static INCOMING_CALL_POSTED: std::sync::Mutex<Option<(String, bool, u64)>> =
+    std::sync::Mutex::new(None);
+
+/// Backoff before retrying a refused incoming-call
+/// notification post (see [`INCOMING_CALL_POSTED`]).
+const INCOMING_CALL_POST_RETRY_MILLIS: u64 = 2_000;
+
+/// Whether the recorded post attempt blocks reposting under
+/// `gate` at `now_millis`: a landed post blocks until the
+/// gate changes; a failed one blocks only for the retry
+/// backoff. Pure, so it is unit-tested.
+#[must_use]
+pub fn incoming_call_post_blocks(
+    posted: Option<&(String, bool, u64)>,
+    gate: &str,
+    now_millis: u64,
+) -> bool {
+    posted.is_some_and(|(key, landed, attempted_millis)| {
+        key == gate
+            && (*landed
+                || now_millis.saturating_sub(*attempted_millis) < INCOMING_CALL_POST_RETRY_MILLIS)
+    })
+}
 
 /// One ringing incoming-call episode, persisted in the
 /// encrypted store the moment the ring starts. If the
@@ -970,7 +1013,7 @@ pub fn recovered_ring_received(
 /// foreground service right now, so the ringing sync must not
 /// stop it on settle.
 fn active_call_owns_service(state: &AppState) -> bool {
-    state.call.lock().is_ok_and(|guard| guard.is_some())
+    crate::has_live_call(state)
         || state
             .group_call
             .lock()
@@ -1239,10 +1282,13 @@ pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
         let Ok(mut posted) = INCOMING_CALL_POSTED.lock() else {
             return;
         };
-        if posted.as_deref() == Some(gate.as_str()) {
+        if incoming_call_post_blocks(posted.as_ref(), &gate, crate::now_millis()) {
             return;
         }
-        *posted = Some(gate);
+        // Recorded as landed up front so concurrent syncs do
+        // not double-post; a refused post below flips it to
+        // failed, which re-arms the retry backoff.
+        *posted = Some((gate.clone(), true, crate::now_millis()));
     }
     let group = group_id.parse::<Uuid>().ok();
     let profile_suppressed = if group_id.is_empty() {
@@ -1277,7 +1323,7 @@ pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
     } else {
         crate::tr(state, "Incoming audio call", "ইনকামিং অডিও কল").to_string()
     };
-    state.push.notify_incoming_call(IncomingCallRequest {
+    let landed = state.push.notify_incoming_call(IncomingCallRequest {
         title,
         body,
         peer_id,
@@ -1289,6 +1335,14 @@ pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
             decline: crate::tr(state, "Decline", "প্রত্যাখ্যান").to_string(),
         },
     });
+    if !landed {
+        warn!("push: incoming-call notification post failed; will retry while ringing");
+        if let Ok(mut posted) = INCOMING_CALL_POSTED.lock()
+            && posted.as_ref().is_some_and(|(key, _, _)| key == &gate)
+        {
+            *posted = Some((gate, false, crate::now_millis()));
+        }
+    }
 }
 
 /// Force the next sync to repost (a shade Answer / Decline
@@ -2996,6 +3050,23 @@ mod tests {
         assert!(!incoming_call_action_matches("peer-b", "", "peer-a", ""));
         assert!(!incoming_call_action_matches("host", "g2", "host", "g1"));
         assert!(!incoming_call_action_matches("peer-a", "", "peer-a", "g1"));
+    }
+
+    #[test]
+    fn failed_incoming_call_post_retries_inside_the_ring() {
+        let gate = "peer-a";
+        // Nothing posted yet: never blocks.
+        assert!(!incoming_call_post_blocks(None, gate, 1_000));
+        // A landed post blocks until the gate changes.
+        let landed = (gate.to_string(), true, 1_000);
+        assert!(incoming_call_post_blocks(Some(&landed), gate, 60_000));
+        assert!(!incoming_call_post_blocks(Some(&landed), "peer-b", 60_000));
+        // A refused post blocks only for the retry backoff,
+        // then reposts — well inside the 45 s ring, not after
+        // the gate's minute bucket.
+        let failed = (gate.to_string(), false, 1_000);
+        assert!(incoming_call_post_blocks(Some(&failed), gate, 2_999));
+        assert!(!incoming_call_post_blocks(Some(&failed), gate, 3_000));
     }
 
     #[test]

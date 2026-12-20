@@ -41,7 +41,7 @@ use aether_messaging::username_dht::{
     UsernameClaim, UsernameLookup, lookup_username, lookup_username_candidates,
     publish_username_claim,
 };
-use aether_p2p::{Node, RendezvousDht};
+use aether_p2p::{DhtStatus, Node, RendezvousDht};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
@@ -113,6 +113,77 @@ const WARM_ROUTING_TIMEOUT: Duration = Duration::from_secs(2);
 /// (presence goes stale otherwise) but never spin against a
 /// dead DHT.
 const ANNOUNCE_RETRY_MILLIS: u64 = 5_000;
+/// Hard bound for one background announce/refresh cycle.
+/// Every DHT operation inside is individually bounded, but
+/// they compose (announce epochs × put timeout, username
+/// lifecycle, per-contact lookup chunks), and a cycle that
+/// never ends held `cycle_in_flight` forever: every later
+/// tick returned early, so announce/refresh silently died
+/// until app restart — "DHT goes offline after a while".
+/// On timeout the cycle counts as failed (see the rebuild
+/// watchdog below) and the flag clears.
+const CYCLE_TIMEOUT: Duration = Duration::from_secs(150);
+/// A cycle still flagged in flight this long after it
+/// started is presumed dead (panic in the spawned task —
+/// the timeout above cannot clear the flag then) and the
+/// next tick takes over instead of returning early forever.
+const CYCLE_STALE_MILLIS: u64 = 240_000;
+/// Consecutive failed cycles (announce failed and/or routing
+/// warm found no answering node, with no success signal)
+/// after which the rendezvous DHT client is dropped and
+/// rebuilt from scratch on the next tick: fresh socket,
+/// fresh bootstrap-window rotation, cached routing nodes.
+/// A client whose routing table collapsed or whose NAT
+/// mapping died otherwise retries the same dead table
+/// forever — it never comes back online by itself.
+const REBUILD_AFTER_FAILED_CYCLES: u32 = 3;
+/// Self-probe lookup timeout (own signed record, network
+/// only): long enough for a cold-table query to answer,
+/// short enough that a dead DHT is re-probed on cadence.
+const SELF_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether a flagged-in-flight cycle is old enough to be
+/// presumed dead and taken over.
+fn cycle_is_stale(started_millis: u64, now: u64) -> bool {
+    started_millis != 0 && now.saturating_sub(started_millis) >= CYCLE_STALE_MILLIS
+}
+
+/// Failure accounting for the rebuild watchdog: returns
+/// `(consecutive failures to store, drop-and-rebuild now)`.
+/// Any success signal resets the count; only an unbroken
+/// run of failed cycles rebuilds, so one transient outage
+/// never churns the client.
+fn note_cycle_outcome(consecutive_failed: u32, success: bool) -> (u32, bool) {
+    if success {
+        return (0, false);
+    }
+    let failures = consecutive_failed.saturating_add(1);
+    if failures >= REBUILD_AFTER_FAILED_CYCLES {
+        (0, true)
+    } else {
+        (failures, false)
+    }
+}
+
+/// Self-probe cadence. While the pkarr DHT status is not
+/// Ready (starting / unavailable), probe often so recovery
+/// is noticed within a minute instead of latching
+/// "offline" until some unrelated lookup happens to run.
+/// While Ready, probe rarely: the query traverses the
+/// pkarr client's routing table and refreshes its socket's
+/// NAT mapping, which is the keepalive that client
+/// otherwise lacks (no bucket sweep — its table goes stale
+/// after ~15 min idle and the next real lookup pays, or
+/// times out on, the cold table).
+fn self_probe_interval_millis(ready: bool, mode: NodeMode) -> u64 {
+    let thrifty = matches!(mode, NodeMode::Saver | NodeMode::Critical);
+    match (ready, thrifty) {
+        (false, false) => 45_000,
+        (false, true) => 120_000,
+        (true, false) => 10 * 60_000,
+        (true, true) => 20 * 60_000,
+    }
+}
 /// Most unauthenticated rendezvous candidates merged per peer.
 /// Enough for IP/port churn fallbacks; a poisoned infohash
 /// cannot flood the persisted dial set or push the genuine
@@ -192,6 +263,18 @@ pub struct RendezvousState {
     /// every minute, once candidate refresh got its own
     /// fast clock.
     cycle_in_flight: bool,
+    /// When the in-flight cycle started (watchdog takeover
+    /// clock; see [`CYCLE_STALE_MILLIS`]).
+    cycle_started_millis: u64,
+    /// Monotonic cycle generation: a taken-over (presumed
+    /// dead) cycle finishing late must not clear the new
+    /// cycle's flag or drop its freshly rebuilt client.
+    cycle_generation: u64,
+    /// Unbroken run of failed cycles (rebuild watchdog; see
+    /// [`REBUILD_AFTER_FAILED_CYCLES`]).
+    consecutive_failed_cycles: u32,
+    /// Last pkarr self-probe (see [`self_probe_interval_millis`]).
+    last_self_probe_millis: u64,
     /// Last honest status line for diagnostics/UI.
     status: String,
 }
@@ -216,6 +299,10 @@ impl RendezvousState {
             last_username_publish_millis: 0,
             last_candidate_refresh_millis: 0,
             cycle_in_flight: false,
+            cycle_started_millis: 0,
+            cycle_generation: 0,
+            consecutive_failed_cycles: 0,
+            last_self_probe_millis: 0,
             status: "rendezvous not started".to_string(),
         }
     }
@@ -491,11 +578,64 @@ pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
 }
 
 /// Clear the background-cycle flag (every early return after
-/// the flag is set, and the end of the spawned cycle).
-fn clear_cycle(state: &AppState) {
-    if let Ok(mut guard) = state.rendezvous.lock() {
+/// the flag is set, and the end of the spawned cycle) — but
+/// only for the cycle that still owns it: after a watchdog
+/// takeover the generation has moved on, and the presumed
+/// -dead cycle finishing late must not clear the new
+/// cycle's flag.
+fn clear_cycle(state: &AppState, generation: u64) {
+    if let Ok(mut guard) = state.rendezvous.lock()
+        && guard.cycle_generation == generation
+    {
         guard.cycle_in_flight = false;
     }
+}
+
+/// Keepalive / recovery probe for the pkarr DHT client:
+/// resolve our own signed record over the network (cache
+/// bypassed, so a hit proves the DHT actually answered).
+/// The outcome drives the DHT status through the normal
+/// lookup path — a recovered DHT flips the pill back to
+/// Connected by itself, and the query warms the pkarr
+/// routing table + NAT mapping before they go stale.
+/// Runs on its own task; the tick only checks the clock.
+fn maybe_self_probe(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule, now: u64) {
+    if !state.dht_enabled() {
+        return;
+    }
+    let Some(pkarr) = node.dht_discovery().cloned() else {
+        return;
+    };
+    let ready = matches!(pkarr.status(), DhtStatus::Ready);
+    let interval = self_probe_interval_millis(ready, schedule.mode);
+    {
+        let Ok(mut guard) = state.rendezvous.lock() else {
+            return;
+        };
+        if guard.last_self_probe_millis != 0
+            && now.saturating_sub(guard.last_self_probe_millis) < interval
+        {
+            return;
+        }
+        guard.last_self_probe_millis = now;
+    }
+    let Ok(own_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let found = pkarr
+            .lookup_info_fresh_with_timeout(own_id, SELF_PROBE_TIMEOUT)
+            .await;
+        if found.is_some() {
+            info!("DHT self-probe: own record resolved, DHT answering");
+        } else {
+            // NotFound also proves the DHT answered (status
+            // flips Ready in the lookup path); Unavailable
+            // keeps the honest offline state and the next
+            // probe retries on cadence.
+            info!("DHT self-probe: own record not resolved (see DHT status)");
+        }
+    });
 }
 
 /// Ports to announce under the rendezvous infohashes: the
@@ -551,21 +691,41 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
         return;
     }
     let now = now_millis();
+    // pkarr keepalive/recovery probe, independent of the
+    // announce/refresh clocks below: a DHT that went
+    // unavailable must be re-proven (and flip back online)
+    // on its own, not wait for an unrelated lookup.
+    maybe_self_probe(state, node, schedule, now);
     // Prekey upkeep is local and cheap; run it on the announce
     // cadence so rotation/replenishment never lags a session.
     let (username_setting, username_privacy) = username_setting(state);
     let desired_published = (username_privacy.may_publish_dht()
         && Username::parse(&username_setting).is_ok())
     .then(|| username_setting.clone());
-    let (due, refresh_due) = {
+    let (due, refresh_due, generation) = {
         let Ok(mut guard) = state.rendezvous.lock() else {
             return;
         };
-        if guard.cycle_in_flight {
+        // Watchdog: a cycle flagged in flight far past its
+        // hard timeout is dead (panic in the spawned task);
+        // take over instead of returning early forever,
+        // which silently killed announce/refresh until app
+        // restart. The generation bump stops the dead cycle
+        // from clearing this cycle's flag if it ever returns.
+        let stale_takeover =
+            guard.cycle_in_flight && cycle_is_stale(guard.cycle_started_millis, now);
+        if guard.cycle_in_flight && !stale_takeover {
             // A background cycle is already running; do not
             // record attempt clocks for a cycle that will not
             // run, or its retry/refresh would be skipped.
             return;
+        }
+        if stale_takeover {
+            warn!(
+                "rendezvous cycle in flight for {}s; presumed dead, taking over",
+                now.saturating_sub(guard.cycle_started_millis) / 1000
+            );
+            guard.cycle_in_flight = false;
         }
         // A username/privacy change must not wait for the
         // announce cadence: the old claim keeps resolving to us
@@ -585,15 +745,24 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
         // schedule): peer endpoint churn must not wait out
         // the announce cadence, and a saver/critical battery
         // must not pay a 30 s lookup round per contact.
-        let refresh_due = guard.last_candidate_refresh_millis == 0
+        // A watchdog takeover refreshes at once: the dead
+        // cycle recorded the refresh clock but never
+        // delivered the round.
+        let refresh_due = stale_takeover
+            || guard.last_candidate_refresh_millis == 0
             || now.saturating_sub(guard.last_candidate_refresh_millis) >= candidate_refresh_millis;
         if refresh_due {
             guard.last_candidate_refresh_millis = now;
         }
-        if due || refresh_due {
+        let generation = if due || refresh_due {
+            guard.cycle_generation = guard.cycle_generation.saturating_add(1);
             guard.cycle_in_flight = true;
-        }
-        (due, refresh_due)
+            guard.cycle_started_millis = now;
+            guard.cycle_generation
+        } else {
+            guard.cycle_generation
+        };
+        (due, refresh_due, generation)
     };
     if !due && !refresh_due {
         return;
@@ -607,12 +776,12 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
             guard.last_announce_attempt_millis = 0;
             guard.status = "rendezvous off (DHT discovery disabled)".to_string();
         }
-        clear_cycle(state);
+        clear_cycle(state, generation);
         return;
     }
     let dht = {
         let Ok(mut guard) = state.rendezvous.lock() else {
-            clear_cycle(state);
+            clear_cycle(state, generation);
             return;
         };
         if guard.dht.is_none() {
@@ -629,7 +798,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
         guard.dht.clone()
     };
     let Some(dht) = dht else {
-        clear_cycle(state);
+        clear_cycle(state, generation);
         return;
     };
     // The cycle itself (announce queries + per-peer lookups,
@@ -644,90 +813,157 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     let schedule = schedule.clone();
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        if due {
-            // Announce every reflexive sample port under both
-            // purposes, concurrently: storing nodes keep one
-            // candidate per (IP, port), so contacts get the
-            // dialable mapping(s), not `publicIP:42420`.
-            let mut announces = tokio::task::JoinSet::new();
-            for purpose in [RendezvousPurpose::Presence, RendezvousPurpose::PrekeyBundle] {
-                for port in &ports {
-                    let dht = dht.clone();
-                    let fingerprint = state.fingerprint.clone();
-                    let port = *port;
-                    announces.spawn(async move {
-                        (
-                            purpose,
-                            port,
-                            announce_rendezvous(&dht, &fingerprint, purpose, port, now).await,
-                        )
-                    });
-                }
-            }
-            let mut notes = Vec::new();
-            let mut all_announced = true;
-            while let Some(joined) = announces.join_next().await {
-                match joined {
-                    Ok((purpose, port, Ok(epochs))) => {
-                        notes.push(format!(
-                            "announced {purpose:?} port {port} epochs {epochs:?}"
-                        ));
-                    }
-                    Ok((purpose, port, Err(e))) => {
-                        all_announced = false;
-                        notes.push(format!("announce {purpose:?} port {port} failed: {e}"));
-                    }
-                    Err(e) => {
-                        all_announced = false;
-                        notes.push(format!("announce task failed: {e}"));
+        // Hard-bounded (see `CYCLE_TIMEOUT`): a cycle that
+        // never ends must count as failed and clear the
+        // in-flight flag, never wedge announce/refresh
+        // until restart. `cycle_ok` is any proof the DHT
+        // answered (announce stored, routing warm found
+        // nodes); `cycle_failed` is any hard failure signal.
+        let cycle = async {
+            let mut cycle_ok = false;
+            let mut cycle_failed = false;
+            if due {
+                // Announce every reflexive sample port under both
+                // purposes, concurrently: storing nodes keep one
+                // candidate per (IP, port), so contacts get the
+                // dialable mapping(s), not `publicIP:42420`.
+                let mut announces = tokio::task::JoinSet::new();
+                for purpose in [RendezvousPurpose::Presence, RendezvousPurpose::PrekeyBundle] {
+                    for port in &ports {
+                        let dht = dht.clone();
+                        let fingerprint = state.fingerprint.clone();
+                        let port = *port;
+                        announces.spawn(async move {
+                            (
+                                purpose,
+                                port,
+                                announce_rendezvous(&dht, &fingerprint, purpose, port, now).await,
+                            )
+                        });
                     }
                 }
+                let mut notes = Vec::new();
+                let mut all_announced = true;
+                while let Some(joined) = announces.join_next().await {
+                    match joined {
+                        Ok((purpose, port, Ok(epochs))) => {
+                            notes.push(format!(
+                                "announced {purpose:?} port {port} epochs {epochs:?}"
+                            ));
+                        }
+                        Ok((purpose, port, Err(e))) => {
+                            all_announced = false;
+                            notes.push(format!("announce {purpose:?} port {port} failed: {e}"));
+                        }
+                        Err(e) => {
+                            all_announced = false;
+                            notes.push(format!("announce task failed: {e}"));
+                        }
+                    }
+                }
+                if all_announced {
+                    cycle_ok = true;
+                    if let Ok(mut guard) = state.rendezvous.lock() {
+                        guard.last_announce_millis = now;
+                    }
+                } else {
+                    cycle_failed = true;
+                }
+                notes.push(
+                    username_lifecycle(
+                        &state,
+                        &dht,
+                        ports[0],
+                        now,
+                        &username_setting,
+                        username_privacy,
+                    )
+                    .await,
+                );
+                let status = notes.join("; ");
+                info!("rendezvous tick: {status}");
+                if let Ok(mut guard) = state.rendezvous.lock() {
+                    guard.status = status;
+                }
             }
-            if all_announced && let Ok(mut guard) = state.rendezvous.lock() {
-                guard.last_announce_millis = now;
+            if refresh_due {
+                // Warm the routing table concurrently with the
+                // candidate refresh: a client that only queries
+                // when a message/call needs a peer pays the
+                // cold-table cost on that first lookup. Two
+                // bounded find_node queries per refresh cycle
+                // keep the closest buckets live and the DHT
+                // socket's NAT mapping fresh. An announce-only
+                // cycle does not also pay a full candidate round:
+                // the refresh clock above is the battery policy's.
+                let ((), warm_nodes) = tokio::join!(
+                    refresh_peer_candidates(&state, &dht, pkarr.as_ref(), now, &schedule),
+                    dht.warm_routing(WARM_ROUTING_TIMEOUT),
+                );
+                if warm_nodes == 0 {
+                    cycle_failed = true;
+                    warn!("rendezvous routing warm found no answering DHT nodes");
+                } else {
+                    cycle_ok = true;
+                }
             }
-            notes.push(
-                username_lifecycle(
-                    &state,
-                    &dht,
-                    ports[0],
-                    now,
-                    &username_setting,
-                    username_privacy,
-                )
-                .await,
-            );
-            let status = notes.join("; ");
-            info!("rendezvous tick: {status}");
-            if let Ok(mut guard) = state.rendezvous.lock() {
-                guard.status = status;
+            if due {
+                // Persist the routing table on the announce
+                // cadence, not every refresh round: it was an
+                // encrypted-store write every 30 s.
+                persist_bootstrap_cache(&state, &dht).await;
+            }
+            (cycle_ok, cycle_failed)
+        };
+        let success = match tokio::time::timeout(CYCLE_TIMEOUT, cycle).await {
+            Ok((ok, _failed)) => ok,
+            Err(_) => {
+                warn!(
+                    "rendezvous cycle timed out after {}s; counting as failed",
+                    CYCLE_TIMEOUT.as_secs()
+                );
+                false
+            }
+        };
+        // Rebuild watchdog: an unbroken run of failed cycles
+        // drops the client so the next tick rebuilds it
+        // (fresh socket, rotated bootstrap window, cached
+        // routing nodes) and re-announces at once, instead
+        // of retrying a dead routing table forever. A single
+        // failure only shortens the refresh retry — the
+        // full candidate cadence (up to 10 min saver/metered)
+        // must not delay recovery once the DHT answers again.
+        // Generation-gated: a taken-over cycle must not drop
+        // the new cycle's client.
+        if let Ok(mut guard) = state.rendezvous.lock()
+            && guard.cycle_generation == generation
+        {
+            let (failures, rebuild) = note_cycle_outcome(guard.consecutive_failed_cycles, success);
+            guard.consecutive_failed_cycles = failures;
+            if rebuild {
+                warn!(
+                    "rendezvous DHT failed {REBUILD_AFTER_FAILED_CYCLES} cycles in a row; \
+                     dropping client for rebuild"
+                );
+                guard.dht = None;
+                guard.last_announce_millis = 0;
+                guard.last_announce_attempt_millis = 0;
+                guard.last_candidate_refresh_millis = 0;
+                guard.status = "rendezvous DHT rebuilding after repeated failures".to_string();
+            } else if !success {
+                let retry_millis = if matches!(schedule.mode, NodeMode::Saver | NodeMode::Critical)
+                {
+                    120_000
+                } else {
+                    30_000
+                };
+                if candidate_refresh_millis > retry_millis {
+                    guard.last_candidate_refresh_millis =
+                        now_millis().saturating_sub(candidate_refresh_millis - retry_millis);
+                }
             }
         }
-        if refresh_due {
-            // Warm the routing table concurrently with the
-            // candidate refresh: a client that only queries
-            // when a message/call needs a peer pays the
-            // cold-table cost on that first lookup. Two
-            // bounded find_node queries per refresh cycle
-            // keep the closest buckets live and the DHT
-            // socket's NAT mapping fresh. An announce-only
-            // cycle does not also pay a full candidate round:
-            // the refresh clock above is the battery policy's.
-            let ((), warm_nodes) = tokio::join!(
-                refresh_peer_candidates(&state, &dht, pkarr.as_ref(), now, &schedule),
-                dht.warm_routing(WARM_ROUTING_TIMEOUT),
-            );
-            if warm_nodes == 0 {
-                warn!("rendezvous routing warm found no answering DHT nodes");
-            }
-        }
-        if due {
-            // Persist the routing table on the announce
-            // cadence, not every refresh round: it was an
-            // encrypted-store write every 30 s.
-            persist_bootstrap_cache(&state, &dht).await;
-        }
-        clear_cycle(&state);
+        clear_cycle(&state, generation);
     });
 }
 
@@ -1536,6 +1772,42 @@ mod tests {
         assert!(en.contains("no prekey advertisement is stored"));
         assert!(bn.contains("কোনো প্রিকি বিজ্ঞাপন জমা থাকে না"));
         assert!(!en.contains("no one-time"));
+    }
+
+    #[test]
+    fn cycle_watchdog_stale_and_rebuild_accounting() {
+        // A running cycle is not stale; a wedged one is.
+        assert!(!cycle_is_stale(0, 10_000_000));
+        assert!(!cycle_is_stale(
+            1_000_000,
+            1_000_000 + CYCLE_STALE_MILLIS - 1
+        ));
+        assert!(cycle_is_stale(1_000_000, 1_000_000 + CYCLE_STALE_MILLIS));
+        // Success resets; only an unbroken failure run rebuilds.
+        assert_eq!(note_cycle_outcome(2, true), (0, false));
+        assert_eq!(note_cycle_outcome(0, false), (1, false));
+        assert_eq!(note_cycle_outcome(1, false), (2, false));
+        assert_eq!(
+            note_cycle_outcome(REBUILD_AFTER_FAILED_CYCLES - 1, false),
+            (0, true)
+        );
+    }
+
+    #[test]
+    fn self_probe_cadence_recovers_fast_and_keeps_alive_slow() {
+        // Not Ready: re-probe within a minute (saver: two).
+        assert_eq!(self_probe_interval_millis(false, NodeMode::Full), 45_000);
+        assert_eq!(self_probe_interval_millis(false, NodeMode::Saver), 120_000);
+        // Ready: keepalive only, well inside the ~15 min
+        // routing-table staleness horizon.
+        assert_eq!(
+            self_probe_interval_millis(true, NodeMode::Balanced),
+            10 * 60_000
+        );
+        assert_eq!(
+            self_probe_interval_millis(true, NodeMode::Critical),
+            20 * 60_000
+        );
     }
 
     #[test]

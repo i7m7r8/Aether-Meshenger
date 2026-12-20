@@ -676,6 +676,175 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
     started
 }
 
+/// Relay one sealed call-signalling frame (offer / answer /
+/// ICE / hangup, `AESS01` ratchet bytes) to `peer_id` through
+/// a consenting volunteer when the direct dial failed — the
+/// hard-CGNAT / stale-address case where signalling never
+/// arrived and the call rang to timeout. Rides a messaging-
+/// purpose live session (the payload is already ratchet-
+/// sealed; the volunteer sees ciphertext only): a bound
+/// session carries it at once, an in-flight bind queues it
+/// (deduped by identical bytes, so offer retransmits never
+/// stack copies), otherwise parallel binds start with the
+/// frame queued for `Bound`. Returns `true` when the frame
+/// was sent or queued on a bind — not delivery; the direct
+/// retransmit loop keeps running either way and duplicates
+/// are dropped by the ratchet/signalling replay checks.
+pub fn send_signaling_via_relay(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
+    let consent = consent(state);
+    if !consent.use_help || payload.len() > aether_p2p::MAX_RELAY_PLAINTEXT_BYTES {
+        return false;
+    }
+    let Ok(target) = peer_id.parse::<iroh::EndpointId>() else {
+        return false;
+    };
+    let tag = format!("call-signaling:{peer_id}");
+    // Bound session: send now. In-flight bind(s): queue on
+    // every one (first Bound wins and cancels the losers, so
+    // the winner must hold a copy), deduped by bytes.
+    let queued_or_sent: Option<Option<(iroh::EndpointId, Vec<u8>)>> = {
+        let Ok(mut guard) = state.relay_forward.lock() else {
+            return false;
+        };
+        let mut bound_frame = None;
+        let mut queued = false;
+        for (session_hex, session) in &mut guard.sessions {
+            if session.remote != target || session.purpose != RelayPurpose::Messaging {
+                continue;
+            }
+            if session.bound {
+                if bound_frame.is_none() {
+                    let session_id = RelaySessionId(
+                        <[u8; 16]>::try_from(
+                            hex_decode(session_hex).unwrap_or_default().as_slice(),
+                        )
+                        .unwrap_or([0u8; 16]),
+                    );
+                    let datagram = SealedDatagram {
+                        session_id,
+                        seq: session.next_seq,
+                        from_responder: !session.we_initiated,
+                        ciphertext: payload.to_vec(),
+                    };
+                    session.next_seq += 1;
+                    bound_frame = Some((session.relay, RelayFrame::Datagram(datagram).to_bytes()));
+                }
+            } else if session.we_initiated
+                && !session.queued_payloads.iter().any(|held| held == payload)
+            {
+                session.queued_payloads.push(payload.to_vec());
+                queued = true;
+            } else if session.we_initiated {
+                queued = true;
+            }
+        }
+        if bound_frame.is_some() {
+            guard.relay_datagrams_sent += 1;
+            Some(bound_frame)
+        } else if queued {
+            Some(None)
+        } else {
+            None
+        }
+    };
+    match queued_or_sent {
+        Some(Some((relay, frame))) => {
+            send_raw(state, addr_for(state, relay), frame);
+            info!("call signalling relayed via bound session to {peer_id}");
+            return true;
+        }
+        Some(None) => {
+            info!("call signalling queued on in-flight relay bind to {peer_id}");
+            return true;
+        }
+        None => {}
+    }
+    // No session at all: parallel binds, frame queued.
+    let ranked = {
+        let Ok(guard) = state.relay_forward.lock() else {
+            return false;
+        };
+        let ranked = rank_relay_candidates(
+            guard.candidates.values().cloned(),
+            now_millis() / 1000,
+            RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+            1,
+            Some(target),
+            RELAY_PARALLEL_BINDS,
+        );
+        let now = now_millis();
+        let warm: Vec<_> = ranked
+            .iter()
+            .filter(|candidate| {
+                guard
+                    .relay_cooldown_until
+                    .get(&candidate.capability.relay.to_string())
+                    .is_none_or(|until| *until <= now)
+            })
+            .cloned()
+            .collect();
+        if warm.is_empty() { ranked } else { warm }
+    };
+    let mut started = false;
+    for candidate in ranked {
+        let relay = candidate.capability.relay;
+        let mut session_bytes = [0u8; 16];
+        {
+            use rand::TryRng;
+            if rand::rngs::SysRng
+                .try_fill_bytes(&mut session_bytes)
+                .is_err()
+            {
+                continue;
+            }
+        }
+        let session_id = RelaySessionId(session_bytes);
+        let (presence_frame, bind_frame) = {
+            let Ok(mut guard) = state.relay_forward.lock() else {
+                return started;
+            };
+            let client = guard
+                .clients
+                .entry(relay.to_string())
+                .or_insert_with(|| RelayClient::new(relay, RelayFeatures::all()));
+            let presence = client
+                .presence_refresh_due(Instant::now())
+                .then(|| client.register_presence_frame());
+            let bind = client.bind_frame(session_id, target, 0, 0);
+            guard.sessions.insert(
+                hex_encode(&session_bytes),
+                RelaySession {
+                    relay,
+                    remote: target,
+                    we_initiated: true,
+                    bound: false,
+                    next_seq: 0,
+                    queued_payloads: vec![payload.to_vec()],
+                    created_millis: now_millis(),
+                    // Shared tag: first Bound cancels the
+                    // parallel loser binds (see
+                    // `handle_client_control`).
+                    message_id: Some(tag.clone()),
+                    outcome_recorded: true,
+                    purpose: RelayPurpose::Messaging,
+                    peer_session: None,
+                },
+            );
+            (presence, bind)
+        };
+        if let Some(frame) = presence_frame {
+            send_raw(state, candidate.addr.clone(), frame);
+        }
+        send_raw(state, candidate.addr, bind_frame);
+        info!("call-signalling relay bind started via {relay} for {peer_id}");
+        started = true;
+    }
+    started
+}
+
 /// Inner call-media frame inside the sealed relay datagram:
 /// `AECM1` + kind(1: 1=audio, 2=video) + seq(2 BE) +
 /// timestamp(4 BE) + marker(1) + encoded payload. The
@@ -1007,19 +1176,48 @@ pub async fn handle_relay_frame(
                     remote,
                     &datagram,
                 )),
-                Some((remote, RelayPurpose::Messaging)) => Some(
-                    crate::handle_ratchet_frame(
-                        state,
-                        node,
-                        weak,
-                        IncomingFrame {
-                            peer: remote,
-                            payload: datagram.ciphertext,
-                        },
-                    )
-                    .await
-                    .is_handled(),
-                ),
+                Some((remote, RelayPurpose::Messaging)) => {
+                    // A sealed (`AESS01`) payload is call
+                    // signalling / media, not a ratchet
+                    // envelope: route it through the full
+                    // incoming handler exactly like a direct
+                    // frame, or a relayed offer/answer/ICE
+                    // would die in envelope parsing and the
+                    // call would ring to timeout despite the
+                    // relay delivering it.
+                    if datagram
+                        .ciphertext
+                        .starts_with(crate::SEALED_MEDIA_MAGIC.as_slice())
+                    {
+                        Some(
+                            Box::pin(crate::handle_incoming_frame(
+                                state,
+                                node,
+                                IncomingFrame {
+                                    peer: remote,
+                                    payload: datagram.ciphertext,
+                                },
+                                weak,
+                            ))
+                            .await
+                            .is_handled(),
+                        )
+                    } else {
+                        Some(
+                            crate::handle_ratchet_frame(
+                                state,
+                                node,
+                                weak,
+                                IncomingFrame {
+                                    peer: remote,
+                                    payload: datagram.ciphertext,
+                                },
+                            )
+                            .await
+                            .is_handled(),
+                        )
+                    }
+                }
                 None => Some(dispatch_volunteer(state, node, frame).await),
             }
         }
