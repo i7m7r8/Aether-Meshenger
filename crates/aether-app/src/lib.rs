@@ -425,6 +425,11 @@ mod voice_chapters_app;
 /// Collaborative canvas / shared whiteboard
 /// (`src/whiteboard_app.rs`): per-conversation CRDT board,
 /// strokes fanned out over member ratchets, snapshot sync.
+/// Warm session/connection pool (`src/warm_pool_app.rs`):
+/// pre-establish ratchet sessions and pooled QUIC
+/// connections for every contact ahead of the first
+/// message/call, rotating in bounded rounds.
+mod warm_pool_app;
 mod whiteboard_app;
 /// Whiteboard image export (`src/whiteboard_export_app.rs`):
 /// on-device PNG/SVG rendering of the shared board for
@@ -3928,6 +3933,13 @@ enum NodeRequest {
     /// recipient dedupes by message id if the periodic
     /// live flush later wins. Fire-and-forget.
     DepositQueued { conversation_id: Uuid },
+    /// Pre-warm the pooled QUIC connection to a contact
+    /// ahead of need (see `warm_pool_app`): dial now so
+    /// the first message/call frame does not pay the
+    /// handshake + NAT punch at tap time. Fire-and-forget;
+    /// an already-warm peer is one pool lookup, an offline
+    /// peer fails bounded and retries next warm round.
+    WarmConnection { addr: iroh::EndpointAddr },
 }
 
 /// What one P2P send attempt established, from
@@ -8512,12 +8524,12 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
     let (node_state, label) = if dht_ready {
         (
             "ready",
-            tr(state, "Node ready · no server", "নোড প্রস্তুত · সার্ভার নেই").to_string(),
+            tr(state, "Connected · Public DHT", "সংযুক্ত · পাবলিক DHT").to_string(),
         )
     } else if dht.is_empty() || dht.contains("starting") {
         (
             "searching",
-            tr(state, "Finding peers…", "পিয়ার খুঁজছে…").to_string(),
+            tr(state, "Connecting…", "সংযোগ হচ্ছে…").to_string(),
         )
     } else {
         ("off", tr(state, "Offline", "অফলাইন").to_string())
@@ -8528,6 +8540,7 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
         UI_BN.load(Ordering::Relaxed),
         node_state,
     )));
+    constellation_app::refresh(app, state);
     relay_map_app::refresh(app, state);
     quic_diagnostics_app::refresh(app, state);
     app.set_story_dht_health(SharedString::from(story_dht_app::health_summary(
@@ -14533,6 +14546,7 @@ pub fn network_endpoint_inventory(
 /// so the user is never silently moved onto a server they did not
 /// choose. The n0 relay is used only when the user turned the
 /// relay on and set no custom URL.
+#[cfg(test)]
 fn bind_node(
     runtime: &tokio::runtime::Handle,
     settings: &SettingsRecord,
@@ -14540,10 +14554,27 @@ fn bind_node(
     use_dht: bool,
     store_key: &[u8; 32],
 ) -> (Option<Node>, String) {
+    bind_node_cached(runtime, settings, relay_url, use_dht, store_key, &[])
+}
+
+/// Bind with cached public-DHT routing nodes from
+/// the previous session, so the pkarr publish/resolve client
+/// joins even when router hostnames do not resolve at launch
+/// (same cache the rendezvous client persists).
+fn bind_node_cached(
+    runtime: &tokio::runtime::Handle,
+    settings: &SettingsRecord,
+    relay_url: &str,
+    use_dht: bool,
+    store_key: &[u8; 32],
+    cached_bootstrap: &[String],
+) -> (Option<Node>, String) {
     let node_secret = derive_key(store_key, b"aether node", b"aether node secret v1");
     let secret = iroh::SecretKey::from_bytes(&node_secret);
     if use_dht {
-        match runtime.block_on(async { Node::bind_with_dht_and_key(secret).await }) {
+        match runtime
+            .block_on(async { Node::bind_with_dht_and_key_cached(secret, cached_bootstrap).await })
+        {
             Ok(node) => {
                 // Read the DHT status before moving the node into
                 // the result: a failed DHT start still binds
@@ -14787,7 +14818,21 @@ fn startup_with_store(
         let relay_url = extra.relay_url.clone();
         let use_dht = extra.use_dht;
         let store_key = store_key.clone();
-        std::thread::spawn(move || bind_node(&handle, &settings, &relay_url, use_dht, &store_key))
+        let cached_bootstrap = store
+            .get_app_state::<Vec<String>>("dht_bootstrap_cache_v1")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        std::thread::spawn(move || {
+            bind_node_cached(
+                &handle,
+                &settings,
+                &relay_url,
+                use_dht,
+                &store_key,
+                &cached_bootstrap,
+            )
+        })
     };
     let known_peers_text = load_known_peers(&store, &data_dir);
     let mut known_peers = HashMap::new();
@@ -15120,6 +15165,398 @@ fn screen_capture_factory(video: &VideoConfig) -> Option<aether_media::ScreenCap
     }))
 }
 
+/// How long a pre-gathered call stays usable. ICE
+/// candidates carry NAT bindings the STUN requests
+/// created; those mappings idle-expire (commonly ~30 s
+/// on CGNAT, longer on home NAT), so a warm offer older
+/// than this is dropped and the call gathers fresh
+/// instead of signalling dead candidates.
+const WARM_CALL_TTL: Duration = Duration::from_secs(90);
+
+/// One pre-gathered outgoing call: peer connection with
+/// tracks added and the offer already created, so ICE
+/// gathering (host + STUN srflx + TURN relay) ran while
+/// the user was still looking at the chat. Candidates
+/// trickle into `signalling_rx`'s buffer meanwhile and
+/// flush the moment the offer is sent. No mic/camera is
+/// opened here — the pipeline (capture) only starts at
+/// call time in `setup_call_media`, so warming never
+/// lights the capture indicator.
+struct WarmCallPc {
+    peer_id: String,
+    kind: MediaKind,
+    created: std::time::Instant,
+    pc: Arc<dyn PeerConnection>,
+    audio_track: Arc<aether_media::TrackLocalStaticRTP>,
+    video_track: Option<Arc<aether_media::TrackLocalStaticRTP>>,
+    sink: RemoteTrackSink,
+    offer: aether_media::SdpOffer,
+    signalling_tx: tokio::sync::mpsc::Sender<CallSignaling>,
+    signalling_rx: tokio::sync::mpsc::Receiver<CallSignaling>,
+}
+
+/// The single warm slot: at most one peer's two kinds
+/// (audio + video buttons both instant), replaced when
+/// another chat opens, dropped on network change, call
+/// start/end, or TTL expiry. One slot bounds the extra
+/// sockets/STUN traffic to the chat on screen.
+static WARM_CALL: std::sync::Mutex<Vec<WarmCallPc>> = std::sync::Mutex::new(Vec::new());
+
+/// Warm-slot generation: every new warm intent and every
+/// clear bumps it, so a slow warm thread for a chat the
+/// user already left can never overwrite (or refresh) the
+/// slot a newer intent owns. Without this, opening chat A
+/// then chat B quickly could leave A's offers installed
+/// last and B's call tap cold.
+static WARM_CALL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Last peer a warm intent named (chat open / Calls tab).
+/// A network change clears the slot; the watchdog re-warms
+/// this peer on the new network instead of leaving the
+/// still-open chat cold until it is re-opened.
+static WARM_CALL_PEER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// How often the warm thread re-gathers while the intent
+/// persists. Must stay well inside `WARM_CALL_TTL` and
+/// inside typical CGNAT UDP mapping lifetimes (~30 s):
+/// a chat left open for minutes otherwise held offers
+/// whose srflx candidates described dead mappings, and
+/// the tap silently fell back to a cold gather.
+const WARM_CALL_REFRESH: Duration = Duration::from_secs(40);
+
+/// Refresh rounds per warm intent (~13 min at the refresh
+/// cadence): bounds battery/radio if the chat is left open
+/// in the background; re-opening the chat re-arms it.
+const WARM_CALL_MAX_REFRESHES: u32 = 20;
+
+/// Whether a warm entry may serve a call to `peer_id`
+/// of `kind` at `now`: same peer, same kind (an audio
+/// offer has no video m-line and a video offer would
+/// open the callee's camera for a voice call), and
+/// inside the NAT-binding TTL.
+fn warm_call_usable(
+    entry_peer: &str,
+    entry_kind: MediaKind,
+    created: std::time::Instant,
+    peer_id: &str,
+    kind: MediaKind,
+    now: std::time::Instant,
+) -> bool {
+    entry_peer == peer_id
+        && entry_kind == kind
+        && now.saturating_duration_since(created) < WARM_CALL_TTL
+}
+
+/// Drop every warm entry (network changed, a call
+/// started/ended, another chat opened): their
+/// candidates describe a network/peer that is gone.
+fn clear_warm_call() {
+    // Bump first: an in-flight warm/refresh thread checks
+    // the generation before installing, so it cannot
+    // resurrect entries this clear just dropped.
+    WARM_CALL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut guard) = WARM_CALL.lock() {
+        guard.clear();
+    }
+}
+
+/// Take the warm entry for this exact peer+kind, if
+/// still fresh. Stale or other-peer entries are dropped
+/// either way: after a call starts they can only
+/// confuse the next one.
+fn take_warm_call(peer_id: &str, kind: MediaKind) -> Option<WarmCallPc> {
+    let mut guard = WARM_CALL.lock().ok()?;
+    let now = std::time::Instant::now();
+    let position = guard.iter().position(|entry| {
+        warm_call_usable(
+            &entry.peer_id,
+            entry.kind,
+            entry.created,
+            peer_id,
+            kind,
+            now,
+        )
+    });
+    let taken = position.map(|index| guard.remove(index));
+    guard.clear();
+    if taken.is_some() {
+        info!("call: using pre-gathered ICE offer for {peer_id} ({kind:?})");
+    }
+    taken
+}
+
+/// Warm everything an outgoing call to `peer_id` would
+/// otherwise pay serially after the tap, in the
+/// background while their chat is open:
+///
+/// 1. Secure session: handshake now, so the tap never
+///    waits on `ensure_session_for_call`.
+/// 2. Route: DHT candidate refresh when no address is
+///    known, then a pooled QUIC dial (`WarmConnection`) so
+///    the offer frame pays no dial handshake and our
+///    NAT mapping is punched for their answer dial.
+/// 3. Relay prebind: volunteer call-media bind starts
+///    now (deduplicated by `dial_relay_for_call`), so
+///    hard-CGNAT media has a bound session at answer
+///    time instead of binding after it.
+/// 4. ICE pre-gather: peer connections + offers for
+///    both kinds, candidates buffering.
+///
+/// Accepted contacts only — warming dials the peer and
+/// invites a relay session, which a pending/blocked
+/// peer must never trigger. Best-effort throughout:
+/// every step's failure just means the call path does
+/// it at tap time as before.
+pub(crate) fn warm_call_for_peer(state: &Arc<AppState>, peer_id: &str) {
+    if peer_id == state.local_peer_id
+        || is_blocked(state, peer_id)
+        || !peer_is_accepted_contact(state, peer_id)
+    {
+        return;
+    }
+    let live_call = state.call.lock().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|call| {
+            matches!(
+                call.state,
+                CallState::Ringing | CallState::Connecting | CallState::Connected
+            )
+        })
+    });
+    if live_call {
+        return;
+    }
+    // Already warm and fresh for this peer: chat
+    // re-selection must not re-gather every tap. A partial
+    // warm (one kind failed last round) only re-gathers
+    // the missing kind — the fresh kind stays installed.
+    let kinds_to_gather: Vec<MediaKind> = {
+        let now = std::time::Instant::now();
+        let guard = WARM_CALL.lock().ok();
+        [MediaKind::Audio, MediaKind::Video]
+            .into_iter()
+            .filter(|kind| {
+                !guard.as_ref().is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        warm_call_usable(
+                            &entry.peer_id,
+                            entry.kind,
+                            entry.created,
+                            peer_id,
+                            *kind,
+                            now,
+                        )
+                    })
+                })
+            })
+            .collect()
+    };
+    if kinds_to_gather.is_empty() {
+        return;
+    }
+    if let Ok(mut last) = WARM_CALL_PEER.lock() {
+        *last = Some(peer_id.to_string());
+    }
+    // Claim the slot: any older warm/refresh thread now
+    // holds a stale generation and will neither install
+    // nor keep refreshing.
+    let generation = WARM_CALL_GENERATION
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
+    let state = state.clone();
+    let peer_id = peer_id.to_string();
+    std::thread::Builder::new()
+        .name("aether-call-warm".into())
+        .spawn(move || {
+            // Session + route + relay bind on a side thread:
+            // establishment can block on a DHT lookup /
+            // handshake for seconds, and ICE gathering does
+            // not need it — serialising them delayed the
+            // pre-gathered offers past a fast tap. Relay
+            // invite acceptance needs the session, so those
+            // two stay ordered with each other.
+            {
+                let state = state.clone();
+                let peer_id = peer_id.clone();
+                std::thread::Builder::new()
+                    .name("aether-call-warm-session".into())
+                    .spawn(move || {
+                        if !state.session.has_session(&peer_id)
+                            && let Err(e) = establish_peer_session(&state, &peer_id)
+                        {
+                            warn!("call warm: session with {peer_id} not established yet: {e}");
+                        }
+                        if let Some(addr) = call_peer_addr(&state, &peer_id) {
+                            let _ = state.node_tx.try_send(NodeRequest::WarmConnection { addr });
+                        }
+                        relay_forward_app::dial_relay_for_call(&state, &peer_id);
+                    })
+                    .ok();
+            }
+            // Gather, install, then keep the offers fresh
+            // while this intent still owns the slot: NAT
+            // mappings behind the srflx candidates expire
+            // in tens of seconds, so a chat open for
+            // minutes needs re-gathering, not a stale slot
+            // the tap must discard. Each refresh also
+            // re-dials the pooled connection and re-binds
+            // the relay session (both deduplicated), so
+            // route + relay stay as warm as the ICE.
+            let mut kinds = kinds_to_gather;
+            for round in 0..=WARM_CALL_MAX_REFRESHES {
+                if round > 0 {
+                    std::thread::sleep(WARM_CALL_REFRESH);
+                    if WARM_CALL_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation
+                        || is_blocked(&state, &peer_id)
+                        || !peer_is_accepted_contact(&state, &peer_id)
+                        || state.call.lock().is_ok_and(|guard| {
+                            guard.as_ref().is_some_and(|call| {
+                                matches!(
+                                    call.state,
+                                    CallState::Ringing
+                                        | CallState::Connecting
+                                        | CallState::Connected
+                                )
+                            })
+                        })
+                    {
+                        return;
+                    }
+                    if let Some(addr) = call_peer_addr(&state, &peer_id) {
+                        let _ = state.node_tx.try_send(NodeRequest::WarmConnection { addr });
+                    }
+                    relay_forward_app::dial_relay_for_call(&state, &peer_id);
+                    kinds = vec![MediaKind::Audio, MediaKind::Video];
+                }
+                let ice = ice_config_from_settings(&state);
+                // Both kinds gather concurrently: STUN/TURN
+                // round trips overlap instead of the video
+                // offer waiting on the audio gather.
+                let build = |kind: MediaKind| {
+                    let state = state.clone();
+                    let ice = ice.clone();
+                    async move {
+                        let (signalling_tx, signalling_rx) =
+                            tokio::sync::mpsc::channel::<CallSignaling>(32);
+                        let sink = RemoteTrackSink::new();
+                        let pc = create_peer_connection_configured(
+                            Some(signalling_tx.clone()),
+                            Some(sink.clone()),
+                            Some(state.call_ice_connected.clone()),
+                            &ice,
+                        )
+                        .await?;
+                        let audio_track = add_audio_track(&pc).await?;
+                        let video_track = if kind == MediaKind::Video {
+                            match add_video_track(&pc).await {
+                                Ok(track) => Some(track),
+                                Err(e) => {
+                                    warn!("call warm: video track failed: {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        // A video warm without its video track
+                        // would ring as a voice call: skip it,
+                        // the tap path builds it properly.
+                        if kind == MediaKind::Video && video_track.is_none() {
+                            return Err(aether_media::MediaError::WebRtc(
+                                "video track unavailable".to_string(),
+                            ));
+                        }
+                        let offer = create_offer(&pc).await?;
+                        Ok::<_, aether_media::MediaError>((
+                            kind,
+                            pc,
+                            audio_track,
+                            video_track,
+                            sink,
+                            offer,
+                            signalling_tx,
+                            signalling_rx,
+                        ))
+                    }
+                };
+                let built = state.runtime.block_on(Box::pin(async {
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for kind in kinds.iter().copied() {
+                        join_set.spawn(build(kind));
+                    }
+                    let mut results = Vec::new();
+                    while let Some(joined) = join_set.join_next().await {
+                        if let Ok(result) = joined {
+                            results.push(result);
+                        }
+                    }
+                    results
+                }));
+                let mut warmed = Vec::new();
+                for result in built {
+                    match result {
+                        Ok((
+                            kind,
+                            pc,
+                            audio_track,
+                            video_track,
+                            sink,
+                            offer,
+                            signalling_tx,
+                            signalling_rx,
+                        )) => warmed.push(WarmCallPc {
+                            peer_id: peer_id.clone(),
+                            kind,
+                            created: std::time::Instant::now(),
+                            pc,
+                            audio_track,
+                            video_track,
+                            sink,
+                            offer,
+                            signalling_tx,
+                            signalling_rx,
+                        }),
+                        Err(e) => {
+                            warn!("call warm: pre-gather for {peer_id} failed: {e}");
+                        }
+                    }
+                }
+                if warmed.is_empty() {
+                    // Nothing gathered (offline / no STUN):
+                    // the refresh loop retries while the
+                    // intent persists; the tap path gathers
+                    // fresh either way.
+                    continue;
+                }
+                if WARM_CALL_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                    return;
+                }
+                info!(
+                    "call warm: {} pre-gathered offer(s) ready for {peer_id} (round {round})",
+                    warmed.len()
+                );
+                if let Ok(mut guard) = WARM_CALL.lock() {
+                    // Merge, not replace: a still-fresh kind
+                    // from a partial warm survives; entries
+                    // for other peers / stale entries go.
+                    let now = std::time::Instant::now();
+                    guard.retain(|entry| {
+                        entry.peer_id == peer_id
+                            && warm_call_usable(
+                                &entry.peer_id,
+                                entry.kind,
+                                entry.created,
+                                &peer_id,
+                                entry.kind,
+                                now,
+                            )
+                            && !warmed.iter().any(|fresh| fresh.kind == entry.kind)
+                    });
+                    guard.extend(warmed);
+                }
+            }
+        })
+        .ok();
+}
 /// Create the peer connection and media pipeline for one call:
 /// configured ICE (default public STUN, optional user TURN), a remote-track sink,
 /// the shared connected flag, audio (+video) tracks, and the
@@ -15132,7 +15569,15 @@ async fn setup_call_media(
     state: &Arc<AppState>,
     signalling_tx: tokio::sync::mpsc::Sender<CallSignaling>,
     kind: MediaKind,
-) -> Result<Arc<dyn PeerConnection>, aether_media::MediaError> {
+    prewarmed: Option<WarmCallPc>,
+) -> Result<
+    (
+        Arc<dyn PeerConnection>,
+        Option<aether_media::SdpOffer>,
+        Option<tokio::sync::mpsc::Receiver<CallSignaling>>,
+    ),
+    aether_media::MediaError,
+> {
     // Android call routing, first: put the audio stack in call
     // mode before the mic/speaker streams open, so the streams
     // are created under the call routing (voice-call input with
@@ -15166,29 +15611,48 @@ async fn setup_call_media(
         *guard = Some(video_info);
     }
     state.remote_sharing_screen.store(false, Ordering::SeqCst);
-    let sink = RemoteTrackSink::new();
     state.call_connected.store(false, Ordering::SeqCst);
     state.call_ice_connected.store(false, Ordering::SeqCst);
     state.call_relay_media_live.store(false, Ordering::SeqCst);
     let adaptive_signalling_tx = signalling_tx.clone();
-    let pc = Box::pin(create_peer_connection_configured(
-        Some(signalling_tx),
-        Some(sink.clone()),
-        Some(state.call_ice_connected.clone()),
-        &ice,
-    ))
-    .await?;
-    let audio_track = add_audio_track(&pc).await?;
-    let video_track = if kind == MediaKind::Video {
-        match add_video_track(&pc).await {
-            Ok(track) => Some(track),
-            Err(e) => {
-                warn!("video track setup failed: {e}; call continues audio-only");
+    // Pre-gathered path: reuse the warm peer connection,
+    // its tracks/sink and its already-created offer —
+    // ICE candidates gathered since chat-open are
+    // buffered in the warm signalling receiver and flush
+    // when the forwarder starts. Only the pipeline
+    // (mic/camera capture) starts now.
+    let (pc, audio_track, video_track, sink, warm_offer, warm_rx) = match prewarmed {
+        Some(warm) => (
+            warm.pc,
+            warm.audio_track,
+            warm.video_track,
+            warm.sink,
+            Some(warm.offer),
+            Some(warm.signalling_rx),
+        ),
+        None => {
+            let sink = RemoteTrackSink::new();
+            let pc = Box::pin(create_peer_connection_configured(
+                Some(signalling_tx),
+                Some(sink.clone()),
+                Some(state.call_ice_connected.clone()),
+                &ice,
+            ))
+            .await?;
+            let audio_track = add_audio_track(&pc).await?;
+            let video_track = if kind == MediaKind::Video {
+                match add_video_track(&pc).await {
+                    Ok(track) => Some(track),
+                    Err(e) => {
+                        warn!("video track setup failed: {e}; call continues audio-only");
+                        None
+                    }
+                }
+            } else {
                 None
-            }
+            };
+            (pc, audio_track, video_track, sink, None, None)
         }
-    } else {
-        None
     };
     let config = PipelineConfig {
         video,
@@ -15307,7 +15771,7 @@ async fn setup_call_media(
     if let Ok(mut guard) = state.media_pipeline.lock() {
         *guard = Some(pipeline);
     }
-    Ok(pc)
+    Ok((pc, warm_offer, warm_rx))
 }
 
 /// Stop the call's media: pipeline, peer connection, connected
@@ -15315,6 +15779,9 @@ async fn setup_call_media(
 /// screen capture. The `CallSession` itself is ended by the
 /// caller (hangup paths differ); this only tears down the media.
 fn end_call_cleanup(state: &AppState) {
+    // A warm pre-gather belongs to the pre-call moment;
+    // after any call ends its candidates are stale.
+    clear_warm_call();
     // The fork belongs to this call only: hangup paths
     // capture their targets before cleanup, so clearing
     // here can never strand a ringing device.
@@ -16151,7 +16618,7 @@ async fn answer_call_offer(
     }
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
     let setup = Box::pin(async {
-        let pc = setup_call_media(state, signalling_tx, kind).await?;
+        let (pc, _, _) = setup_call_media(state, signalling_tx, kind, None).await?;
         let answer = create_answer(&pc, offer).await?;
         Ok::<_, aether_media::MediaError>((pc, answer))
     })
@@ -19947,15 +20414,35 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
         .lock()
         .ok()
         .map_or(0, |guard| *guard);
-    if last != 0 && now.saturating_sub(last) < 60_000 {
+    // The 60 s evaluation cache must not delay adaptation
+    // the user can feel: a foreground flip, a call starting,
+    // or mail queueing re-evaluates at once, so heartbeat /
+    // candidate-refresh cadences tighten on this tick instead
+    // of up to a minute later. Platform facts themselves are
+    // still read at most once a minute in steady state.
+    static LAST_FOREGROUND: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(true);
+    let foreground_now = crate::android::app_in_foreground();
+    let foreground_flipped =
+        LAST_FOREGROUND.swap(foreground_now, std::sync::atomic::Ordering::SeqCst) != foreground_now;
+    let urgent_now =
+        state.session.queued_count() > 0 || state.call.lock().is_ok_and(|guard| guard.is_some());
+    if last != 0 && now.saturating_sub(last) < 60_000 && !foreground_flipped {
         let schedule = state
             .node_schedule
             .lock()
             .map_or_else(|_| battery_node::NodeSchedule::default(), |g| g.clone());
-        // Keep the dial gate in step even on the cached path
-        // (the node may be newer than the last evaluation).
-        node.set_max_concurrent_dials(usize::from(schedule.max_concurrent_dials));
-        return schedule;
+        if urgent_now && schedule.heartbeat_interval > std::time::Duration::from_secs(15) {
+            // Urgency appeared under a stretched cadence:
+            // fall through and re-evaluate now. (Once the
+            // urgent schedule is in force this stops firing.)
+        } else {
+            // Keep the dial gate in step even on the cached
+            // path (the node may be newer than the last
+            // evaluation).
+            node.set_max_concurrent_dials(usize::from(schedule.max_concurrent_dials));
+            return schedule;
+        }
     }
     if let Ok(mut guard) = state.last_battery_check_millis.lock() {
         *guard = now;
@@ -19985,16 +20472,21 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
     // dial funnels through the node's gate.
     node.set_max_concurrent_dials(usize::from(schedule.max_concurrent_dials));
     let changed = state.node_schedule.lock().is_ok_and(|mut guard| {
-        let changed = guard.mode != schedule.mode;
+        // Any schedule change, not only mode: metered
+        // toggling inside Balanced flips may_help_peers and
+        // the cadences without changing the mode, and the
+        // relay consent gate must follow at once.
+        let changed = *guard != schedule;
         *guard = schedule.clone();
         changed
     });
     if changed {
         info!(
-            "battery node mode {} (announce {:?}, heartbeat {:?}, may_help {})",
+            "battery node mode {} (announce {:?}, heartbeat {:?}, candidate refresh {:?}, may_help {})",
             schedule.mode.label(),
             schedule.announce_interval,
             schedule.heartbeat_interval,
+            schedule.candidate_refresh_interval,
             schedule.may_help_peers
         );
         // Peer-helping gate follows the mode at once, not at
@@ -20195,6 +20687,17 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     let network_changed = connection_watchdog_changed();
     if network_changed {
         info!("connection watchdog: network changed, reconnecting instantly");
+        // Warm ICE candidates describe the old network.
+        clear_warm_call();
+        // Re-warm the last intent peer on the new network:
+        // the chat is likely still open, and without this
+        // its call tap pays a cold gather until re-opened.
+        // Warm itself re-checks accepted/not-blocked/no
+        // live call, and the refresh loop is bounded.
+        let last_peer = WARM_CALL_PEER.lock().ok().and_then(|last| last.clone());
+        if let Some(peer_id) = last_peer.as_deref() {
+            warm_call_for_peer(state, peer_id);
+        }
         node.on_network_change();
         rendezvous_app::force_reannounce(state);
         if let Ok(mut guard) = state.last_battery_check_millis.lock() {
@@ -20204,21 +20707,33 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     }
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
-    rendezvous_app::tick(state, node, schedule.announce_interval).await;
-    contact_presence::send_presence_heartbeats_with_interval(
-        state,
-        aether_messaging::presence::PresenceState::Online,
-        if network_changed {
-            0
-        } else {
-            u64::try_from(schedule.heartbeat_interval.as_millis()).unwrap_or(45_000)
-        },
-    );
+    rendezvous_app::tick(state, node, &schedule).await;
+    // Online in the foreground, away in the background: the
+    // state change itself heartbeats immediately, so peers
+    // see the transition at once, not at the next cadence.
+    // Offline, beats can only fail: skip them; the network
+    // -change tick beats at once when the path returns.
+    if schedule.mode != battery_node::NodeMode::Offline {
+        contact_presence::send_presence_heartbeats_with_interval(
+            state,
+            contact_presence::current_presence_state(),
+            if network_changed {
+                0
+            } else {
+                u64::try_from(schedule.heartbeat_interval.as_millis()).unwrap_or(45_000)
+            },
+        );
+    }
     // Contact requests are retransmitted until accepted
     // (throttled inside): the first best-effort send races
     // session establishment / stale addresses and was lost
     // silently, so no request notification ever arrived.
     contact_presence::resend_pending_requests(state);
+    // Warm pool: pre-establish sessions + pooled
+    // connections for all contacts ahead of need
+    // (throttled/rotating inside; a network change forces
+    // an immediate re-warm of every dead path).
+    warm_pool_app::tick(state, network_changed);
     // Opt-in cover traffic: one decoy when a silence gap is due.
     cover_traffic_app::tick(state);
     // Auto-delete old media (Signal style, off by default):
@@ -20267,10 +20782,14 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
 #[expect(clippy::too_many_lines)]
 async fn node_task(
     state: Arc<AppState>,
-    mut node: Node,
+    node: Node,
     mut rx: tokio::sync::mpsc::Receiver<NodeRequest>,
     weak: Weak<AppWindow>,
 ) {
+    // Shared so every outbound request runs in its own task:
+    // one dead dial (seconds) must never queue the next
+    // message, call offer, or incoming frame behind it.
+    let node = Arc::new(node);
     // Last voice-timer text pushed to the UI, so the timer updates
     // once a second instead of every loop tick.
     let mut voice_timer_shown = String::new();
@@ -20308,382 +20827,442 @@ async fn node_task(
     // an immediately-ready `None`.
     let mut rx_open = true;
     loop {
-        // Drain pending send requests first.
+        // Drain pending send requests first, each in its own
+        // task: sends/handshakes/lookups/deposits run in
+        // parallel (dial gate + warm pool bound the radio),
+        // never serially behind the slowest peer.
         while let Some(request) = pending_request.take().or_else(|| rx.try_recv().ok()) {
-            match request {
-                NodeRequest::Send {
-                    addr,
-                    payload,
-                    done,
-                } => {
-                    let ok = node.send_to(addr, &payload).await.is_ok();
-                    let _ = done.send(ok);
-                }
-                NodeRequest::SendText {
-                    addr,
-                    conversation_id,
-                    text,
-                    expires_at_millis,
-                    done,
-                } => {
-                    cover_traffic_app::note_real_traffic();
-                    let outcome = state
-                        .session
-                        .send_via_node_with_expiry(
-                            &node,
-                            addr,
-                            conversation_id,
-                            &text,
-                            expires_at_millis,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
-                        .err();
-                    let _ = done.send(outcome);
-                }
-                NodeRequest::SendHandshake { addr, frame } => {
-                    // The handshake frame goes out over the node
-                    // with an 8-second dial timeout. On a timeout
-                    // or transport error the pending handshake
-                    // stays in the session, the in-flight marker
-                    // is cleared, and the next send retries with
-                    // a fresh Initiate instead of hanging the UI.
-                    let peer_id = addr.id.to_string();
-                    let sent = tokio::time::timeout(
-                        std::time::Duration::from_secs(8),
-                        state.session.send_handshake_via_node(&node, addr, &frame),
-                    )
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-                    if sent {
-                        info!("handshake frame sent to {peer_id}");
-                    } else {
-                        warn!(
-                            "handshake frame to {peer_id} timed out or failed; retry on next send"
-                        );
-                        state.clear_handshake_inflight(&peer_id);
+            let state = state.clone();
+            let node = node.clone();
+            let weak = weak.clone();
+            tokio::spawn(async move {
+                match request {
+                    NodeRequest::Send {
+                        addr,
+                        payload,
+                        done,
+                    } => {
+                        let ok = node.send_to(addr, &payload).await.is_ok();
+                        let _ = done.send(ok);
                     }
-                }
-                NodeRequest::SendReaction {
-                    addrs,
-                    conversation_id,
-                    message_id,
-                    emoji,
-                    added,
-                } => {
-                    // One frame per recipient (1:1 peer or every
-                    // other group member), each with its own
-                    // pending row queued by `toggle_reaction`
-                    // before this request was sent: success
-                    // clears that member's row, failure
-                    // reschedules it with backoff (see
-                    // `note_reaction_send_failed`) instead of
-                    // leaving the reaction local-only. A short
-                    // per-member timeout keeps one offline
-                    // member's dial from stalling the node loop
-                    // — or the members after them; their row
-                    // retries later either way.
-                    for addr in addrs {
-                        let peer_id = addr.id.to_string();
-                        let reaction_started = std::time::Instant::now();
-                        let sent = tokio::time::timeout(
-                            Duration::from_secs(8),
-                            state.session.send_reaction_via_node(
+                    NodeRequest::SendText {
+                        addr,
+                        conversation_id,
+                        text,
+                        expires_at_millis,
+                        done,
+                    } => {
+                        cover_traffic_app::note_real_traffic();
+                        let outcome = state
+                            .session
+                            .send_via_node_with_expiry(
                                 &node,
                                 addr,
                                 conversation_id,
-                                message_id,
-                                &emoji,
-                                added,
-                            ),
-                        )
-                        .await;
-                        let latency = Some(
-                            u64::try_from(reaction_started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                        );
-                        match sent {
-                            Ok(Ok(())) => {
-                                // Only clear the row if it still
-                                // carries the state just sent: a
-                                // toggle during the dial flips it,
-                                // and the flipped row must stay
-                                // queued for its own delivery.
-                                let _ = state.store.remove_pending_reaction_if_matches(
-                                    &message_id.to_string(),
-                                    &peer_id,
-                                    &emoji,
-                                    added,
-                                );
-                                record_reaction_hop(
-                                    &state,
-                                    message_id,
-                                    &peer_id,
-                                    aether_messaging::route_hops::HopOutcome::Sent,
-                                    latency,
-                                );
-                            }
-                            Ok(Err(e)) => {
-                                warn!(
-                                    "reaction to {message_id} could not be sent to {peer_id}: {e}"
-                                );
-                                let _first_failure = note_reaction_send_failed(
-                                    &state,
-                                    conversation_id,
-                                    message_id,
-                                    &peer_id,
-                                    &emoji,
-                                    added,
-                                    &e.to_string(),
-                                );
-                                record_reaction_hop(
-                                    &state,
-                                    message_id,
-                                    &peer_id,
-                                    aether_messaging::route_hops::HopOutcome::Failed,
-                                    latency,
-                                );
-                            }
-                            Err(_elapsed) => {
-                                warn!("reaction to {message_id} timed out sending to {peer_id}");
-                                let _first_failure = note_reaction_send_failed(
-                                    &state,
-                                    conversation_id,
-                                    message_id,
-                                    &peer_id,
-                                    &emoji,
-                                    added,
-                                    "reaction send timed out",
-                                );
-                                record_reaction_hop(
-                                    &state,
-                                    message_id,
-                                    &peer_id,
-                                    aether_messaging::route_hops::HopOutcome::Failed,
-                                    latency,
-                                );
-                            }
-                        }
-                    }
-                }
-                NodeRequest::SendTyping {
-                    addrs,
-                    conversation_id,
-                    action,
-                    typing,
-                } => {
-                    // One frame per recipient (1:1 peer or every
-                    // other group member), each with a short
-                    // timeout: typing is ephemeral, and one
-                    // offline member's dial must not stall the
-                    // node loop - or the members after them.
-                    // Plain text typing uses the legacy boolean
-                    // envelope (older peers see it); rich
-                    // actions use the ratchet-encrypted
-                    // `typing_action` custom frame, the only
-                    // shape that carries the action.
-                    for addr in addrs {
-                        let sent = if rich_typing_app::uses_legacy_wire(action) {
-                            let indicator = TypingIndicator {
-                                conversation_id,
-                                peer_id: state.local_peer_id.clone(),
-                                typing,
-                            };
-                            tokio::time::timeout(
-                                Duration::from_secs(2),
-                                state.session.send_typing_via_node(&node, addr, indicator),
+                                &text,
+                                expires_at_millis,
                             )
                             .await
+                            .map_err(|e| e.to_string())
+                            .err();
+                        let _ = done.send(outcome);
+                    }
+                    NodeRequest::SendHandshake { addr, frame } => {
+                        // The handshake frame goes out over the node
+                        // with an 8-second dial timeout. On a timeout
+                        // or transport error the pending handshake
+                        // stays in the session, the in-flight marker
+                        // is cleared, and the next send retries with
+                        // a fresh Initiate instead of hanging the UI.
+                        let peer_id = addr.id.to_string();
+                        let sent = tokio::time::timeout(
+                            std::time::Duration::from_secs(8),
+                            state.session.send_handshake_via_node(&node, addr, &frame),
+                        )
+                        .await
+                        .is_ok_and(|result| result.is_ok());
+                        if sent {
+                            info!("handshake frame sent to {peer_id}");
                         } else {
-                            let frame = if typing {
-                                TypingFrame::active(
-                                    conversation_id,
-                                    state.local_peer_id.clone(),
-                                    action,
-                                    now_millis(),
-                                )
-                            } else {
-                                TypingFrame::stopped(
-                                    conversation_id,
-                                    state.local_peer_id.clone(),
-                                    action,
-                                    now_millis(),
-                                )
-                            };
-                            let Ok(custom) = frame.to_custom_frame() else {
-                                warn!("typing action frame could not be serialised");
-                                continue;
-                            };
-                            tokio::time::timeout(
-                                Duration::from_secs(2),
-                                state.session.send_custom_frame_via_node(
+                            warn!(
+                                "handshake frame to {peer_id} timed out or failed; retry on next send"
+                            );
+                            state.clear_handshake_inflight(&peer_id);
+                        }
+                    }
+                    NodeRequest::SendReaction {
+                        addrs,
+                        conversation_id,
+                        message_id,
+                        emoji,
+                        added,
+                    } => {
+                        // One frame per recipient (1:1 peer or every
+                        // other group member), each with its own
+                        // pending row queued by `toggle_reaction`
+                        // before this request was sent: success
+                        // clears that member's row, failure
+                        // reschedules it with backoff (see
+                        // `note_reaction_send_failed`) instead of
+                        // leaving the reaction local-only. A short
+                        // per-member timeout keeps one offline
+                        // member's dial from stalling the node loop
+                        // — or the members after them; their row
+                        // retries later either way. All members
+                        // dial in parallel: serially, one offline
+                        // member cost every later member up to 8 s.
+                        let mut sends = tokio::task::JoinSet::new();
+                        for addr in addrs {
+                            let state = state.clone();
+                            let node = node.clone();
+                            let emoji = emoji.clone();
+                            sends.spawn(async move {
+                            let peer_id = addr.id.to_string();
+                            let reaction_started = std::time::Instant::now();
+                            let sent = tokio::time::timeout(
+                                Duration::from_secs(8),
+                                state.session.send_reaction_via_node(
                                     &node,
                                     addr,
                                     conversation_id,
-                                    custom,
+                                    message_id,
+                                    &emoji,
+                                    added,
                                 ),
                             )
-                            .await
-                        };
-                        match sent {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                warn!("typing indicator could not be sent: {e}");
-                            }
-                            Err(_) => {
-                                warn!("typing indicator send timed out");
-                            }
-                        }
-                    }
-                }
-                NodeRequest::SendCustom {
-                    addr,
-                    conversation_id,
-                    frame,
-                } => {
-                    if let Err(e) = state
-                        .session
-                        .send_custom_frame_via_node(&node, addr, conversation_id, frame)
-                        .await
-                    {
-                        warn!("custom frame could not be sent: {e}");
-                    }
-                }
-                NodeRequest::LookupPeer { peer_id, done } => {
-                    // A DHT lookup can take seconds on a cold
-                    // start; it runs here, in the node task, so
-                    // the caller only waits on the oneshot. Other
-                    // sends queue behind it — this is a rare,
-                    // user-initiated lookup (add / dial / call by
-                    // ID), not a per-message path. The answer is
-                    // `None` when DHT is off for this node, when
-                    // the DHT cannot be reached, or when the id
-                    // has no record — never a fake address.
-                    // One lookup also reads the push + relay
-                    // capability segments of the signed record:
-                    // a volunteering peer becomes a relay
-                    // candidate for later outbox failures.
-                    let info_found = node
-                        .find_peer_relay_info_with_timeout(peer_id, DHT_APP_LOOKUP_TIMEOUT)
-                        .await;
-                    let found = info_found.as_ref().map(|(addr, _, _)| addr.clone());
-                    if let Some((addr, push_endpoint, capability)) = info_found {
-                        if let Some(endpoint) = push_endpoint {
-                            crate::push::note_peer_push_endpoint(
-                                &state,
-                                &peer_id.to_string(),
-                                &endpoint,
+                            .await;
+                            let latency = Some(
+                                u64::try_from(reaction_started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
                             );
-                        }
-                        if let Some(capability) = capability {
-                            relay_forward_app::note_candidate(
-                                &state,
-                                aether_p2p::RelayCandidate {
-                                    capability,
-                                    addr,
-                                    trusted_contact: state
-                                        .store
-                                        .get_contact(&peer_id.to_string())
-                                        .ok()
-                                        .flatten()
-                                        .is_some(),
-                                    rtt_ms: None,
-                                },
-                            );
-                        }
-                    }
-                    if found.is_some() {
-                        info!("DHT lookup found {peer_id}");
-                    }
-                    let _ = done.send(found);
-                }
-                NodeRequest::WakeFetch { peer_id } => {
-                    // The sender may have deposited to the DHT
-                    // mailbox and gone offline: poll it now
-                    // (and burst), in parallel with the live
-                    // dial below — the dial alone finds
-                    // nobody in that case.
-                    dht_mailbox_app::wake_poll(&state);
-                    // A distributor woke us: the peer has queued
-                    // mail for us. Resolve them — learning their
-                    // push endpoint from the DHT record when
-                    // present — send our public identity (the
-                    // peer handles that frame by flushing its
-                    // queue to us), then flush our own queued
-                    // mail to them. A failed resolve falls back
-                    // to the known address (LAN / invite), if
-                    // any; an unresolvable peer is logged and
-                    // the ping dropped.
-                    let found = match peer_id.parse::<iroh::EndpointId>() {
-                        Ok(id) => {
-                            node.find_peer_info_with_timeout(id, DHT_APP_LOOKUP_TIMEOUT)
-                                .await
-                        }
-                        Err(_) => None,
-                    };
-                    let addr = match found {
-                        Some((addr, push_endpoint)) => {
-                            if let Some(endpoint) = push_endpoint {
-                                crate::push::note_peer_push_endpoint(&state, &peer_id, &endpoint);
-                            }
-                            Some(addr)
-                        }
-                        None => state.peer_addr(&peer_id),
-                    };
-                    match addr {
-                        Some(addr) => match identity_exchange_bytes(&state) {
-                            Ok(bytes) => {
-                                if node.send_to(addr, &bytes).await.is_err() {
-                                    warn!("wake fetch to {peer_id}: identity send failed");
-                                } else {
-                                    let sent = flush_queued_messages(&state, &node).await;
-                                    if sent > 0 {
-                                        info!(
-                                            "wake fetch to {peer_id}: flushed {sent} queued message(s)"
-                                        );
-                                    }
+                            match sent {
+                                Ok(Ok(())) => {
+                                    // Only clear the row if it still
+                                    // carries the state just sent: a
+                                    // toggle during the dial flips it,
+                                    // and the flipped row must stay
+                                    // queued for its own delivery.
+                                    let _ = state.store.remove_pending_reaction_if_matches(
+                                        &message_id.to_string(),
+                                        &peer_id,
+                                        &emoji,
+                                        added,
+                                    );
+                                    record_reaction_hop(
+                                        &state,
+                                        message_id,
+                                        &peer_id,
+                                        aether_messaging::route_hops::HopOutcome::Sent,
+                                        latency,
+                                    );
+                                }
+                                Ok(Err(e)) => {
+                                    warn!(
+                                        "reaction to {message_id} could not be sent to {peer_id}: {e}"
+                                    );
+                                    let _first_failure = note_reaction_send_failed(
+                                        &state,
+                                        conversation_id,
+                                        message_id,
+                                        &peer_id,
+                                        &emoji,
+                                        added,
+                                        &e.to_string(),
+                                    );
+                                    record_reaction_hop(
+                                        &state,
+                                        message_id,
+                                        &peer_id,
+                                        aether_messaging::route_hops::HopOutcome::Failed,
+                                        latency,
+                                    );
+                                }
+                                Err(_elapsed) => {
+                                    warn!(
+                                        "reaction to {message_id} timed out sending to {peer_id}"
+                                    );
+                                    let _first_failure = note_reaction_send_failed(
+                                        &state,
+                                        conversation_id,
+                                        message_id,
+                                        &peer_id,
+                                        &emoji,
+                                        added,
+                                        "reaction send timed out",
+                                    );
+                                    record_reaction_hop(
+                                        &state,
+                                        message_id,
+                                        &peer_id,
+                                        aether_messaging::route_hops::HopOutcome::Failed,
+                                        latency,
+                                    );
                                 }
                             }
-                            Err(e) => {
-                                warn!("wake fetch to {peer_id}: no identity bytes: {e}");
-                            }
-                        },
-                        None => {
-                            warn!("wake fetch: peer {peer_id} not resolvable; ignoring the ping");
+                            });
+                        }
+                        while sends.join_next().await.is_some() {}
+                    }
+                    NodeRequest::SendTyping {
+                        addrs,
+                        conversation_id,
+                        action,
+                        typing,
+                    } => {
+                        // One frame per recipient (1:1 peer or every
+                        // other group member), each with a short
+                        // timeout: typing is ephemeral, and one
+                        // offline member's dial must not stall the
+                        // node loop - or the members after them.
+                        // Plain text typing uses the legacy boolean
+                        // envelope (older peers see it); rich
+                        // actions use the ratchet-encrypted
+                        // `typing_action` custom frame, the only
+                        // shape that carries the action. Parallel
+                        // per member, like reactions above.
+                        let mut sends = tokio::task::JoinSet::new();
+                        for addr in addrs {
+                            let state = state.clone();
+                            let node = node.clone();
+                            sends.spawn(async move {
+                                let sent = if rich_typing_app::uses_legacy_wire(action) {
+                                    let indicator = TypingIndicator {
+                                        conversation_id,
+                                        peer_id: state.local_peer_id.clone(),
+                                        typing,
+                                    };
+                                    tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        state.session.send_typing_via_node(&node, addr, indicator),
+                                    )
+                                    .await
+                                } else {
+                                    let frame = if typing {
+                                        TypingFrame::active(
+                                            conversation_id,
+                                            state.local_peer_id.clone(),
+                                            action,
+                                            now_millis(),
+                                        )
+                                    } else {
+                                        TypingFrame::stopped(
+                                            conversation_id,
+                                            state.local_peer_id.clone(),
+                                            action,
+                                            now_millis(),
+                                        )
+                                    };
+                                    let Ok(custom) = frame.to_custom_frame() else {
+                                        warn!("typing action frame could not be serialised");
+                                        return;
+                                    };
+                                    tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        state.session.send_custom_frame_via_node(
+                                            &node,
+                                            addr,
+                                            conversation_id,
+                                            custom,
+                                        ),
+                                    )
+                                    .await
+                                };
+                                match sent {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        warn!("typing indicator could not be sent: {e}");
+                                    }
+                                    Err(_) => {
+                                        warn!("typing indicator send timed out");
+                                    }
+                                }
+                            });
+                        }
+                        while sends.join_next().await.is_some() {}
+                    }
+                    NodeRequest::SendCustom {
+                        addr,
+                        conversation_id,
+                        frame,
+                    } => {
+                        if let Err(e) = state
+                            .session
+                            .send_custom_frame_via_node(&node, addr, conversation_id, frame)
+                            .await
+                        {
+                            warn!("custom frame could not be sent: {e}");
                         }
                     }
+                    NodeRequest::LookupPeer { peer_id, done } => {
+                        // A DHT lookup can take seconds on a cold
+                        // start; it runs here, in the node task, so
+                        // the caller only waits on the oneshot. Other
+                        // sends queue behind it — this is a rare,
+                        // user-initiated lookup (add / dial / call by
+                        // ID), not a per-message path. The answer is
+                        // `None` when DHT is off for this node, when
+                        // the DHT cannot be reached, or when the id
+                        // has no record — never a fake address.
+                        // One lookup also reads the push + relay
+                        // capability segments of the signed record:
+                        // a volunteering peer becomes a relay
+                        // candidate for later outbox failures.
+                        let info_found = node
+                            .find_peer_relay_info_with_timeout(peer_id, DHT_APP_LOOKUP_TIMEOUT)
+                            .await;
+                        let found = info_found.as_ref().map(|(addr, _, _)| addr.clone());
+                        if let Some((addr, push_endpoint, capability)) = info_found {
+                            if let Some(endpoint) = push_endpoint {
+                                crate::push::note_peer_push_endpoint(
+                                    &state,
+                                    &peer_id.to_string(),
+                                    &endpoint,
+                                );
+                            }
+                            if let Some(capability) = capability {
+                                relay_forward_app::note_candidate(
+                                    &state,
+                                    aether_p2p::RelayCandidate {
+                                        capability,
+                                        addr,
+                                        trusted_contact: state
+                                            .store
+                                            .get_contact(&peer_id.to_string())
+                                            .ok()
+                                            .flatten()
+                                            .is_some(),
+                                        rtt_ms: None,
+                                    },
+                                );
+                            }
+                        }
+                        if found.is_some() {
+                            info!("DHT lookup found {peer_id}");
+                        }
+                        let _ = done.send(found);
+                    }
+                    NodeRequest::WakeFetch { peer_id } => {
+                        // The sender may have deposited to the DHT
+                        // mailbox and gone offline: poll it now
+                        // (and burst), in parallel with the live
+                        // dial below — the dial alone finds
+                        // nobody in that case.
+                        dht_mailbox_app::wake_poll(&state);
+                        // A distributor woke us: the peer has queued
+                        // mail for us. Resolve them — learning their
+                        // push endpoint from the DHT record when
+                        // present — send our public identity (the
+                        // peer handles that frame by flushing its
+                        // queue to us), then flush our own queued
+                        // mail to them. A failed resolve falls back
+                        // to the known address (LAN / invite), if
+                        // any; an unresolvable peer is logged and
+                        // the ping dropped.
+                        let found = match peer_id.parse::<iroh::EndpointId>() {
+                            Ok(id) => {
+                                node.find_peer_info_with_timeout(id, DHT_APP_LOOKUP_TIMEOUT)
+                                    .await
+                            }
+                            Err(_) => None,
+                        };
+                        let addr = match found {
+                            Some((addr, push_endpoint)) => {
+                                if let Some(endpoint) = push_endpoint {
+                                    crate::push::note_peer_push_endpoint(
+                                        &state, &peer_id, &endpoint,
+                                    );
+                                }
+                                Some(addr)
+                            }
+                            None => state.peer_addr(&peer_id),
+                        };
+                        match addr {
+                            Some(addr) => match identity_exchange_bytes(&state) {
+                                Ok(bytes) => {
+                                    if node.send_to(addr, &bytes).await.is_err() {
+                                        warn!("wake fetch to {peer_id}: identity send failed");
+                                    } else {
+                                        let sent = flush_queued_messages(&state, &node).await;
+                                        if sent > 0 {
+                                            info!(
+                                                "wake fetch to {peer_id}: flushed {sent} queued message(s)"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("wake fetch to {peer_id}: no identity bytes: {e}");
+                                }
+                            },
+                            None => {
+                                warn!(
+                                    "wake fetch: peer {peer_id} not resolvable; ignoring the ping"
+                                );
+                            }
+                        }
+                    }
+                    NodeRequest::DepositQueued { conversation_id } => {
+                        // A send just queued: sealed DHT mailbox
+                        // copies at once, no live re-dial (the
+                        // first attempt already failed). Repaint
+                        // so the retry chip can show the deposit.
+                        let deposited =
+                            deposit_queued_for_conversation(&state, conversation_id).await;
+                        info!(
+                            "immediate DHT deposit for {conversation_id}: {deposited} message(s) deposited"
+                        );
+                        refresh_messages_from_event_loop(&state, &weak);
+                    }
+                    NodeRequest::ForceRetryQueued { conversation_id } => {
+                        // Send now: flush at once, gate/deferral
+                        // bypassed for this conversation. Repaint
+                        // either way — sent rows lose the chip, a
+                        // failed attempt shows its fresh countdown.
+                        let sent =
+                            flush_queued_messages_forced(&state, &node, Some(conversation_id))
+                                .await;
+                        retry_chip_app::finish_force_retry(conversation_id);
+                        info!(
+                            "send-now force retry for {conversation_id}: flushed {sent} queued message(s)"
+                        );
+                        refresh_messages_from_event_loop(&state, &weak);
+                    }
+                    NodeRequest::WarmConnection { addr } => {
+                        // Bounded well under the connect
+                        // timeout: warming is speculative, so
+                        // an offline peer must not stall the
+                        // node loop (real sends queued behind
+                        // it) for a full dead dial. A peer
+                        // that answers inside the bound is
+                        // pooled warm; the NAT punch from a
+                        // timed-out attempt still helps the
+                        // peer's simultaneous dial.
+                        let peer_id = addr.id.to_string();
+                        match tokio::time::timeout(
+                            Duration::from_secs(4),
+                            node.warm_connection(addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                info!("warm connection to {peer_id}: pooled");
+                            }
+                            Ok(Err(e)) => {
+                                info!("warm connection to {peer_id} deferred: {e}");
+                            }
+                            Err(_elapsed) => {
+                                info!("warm connection to {peer_id} timed out; next round retries");
+                            }
+                        }
+                    }
+                    NodeRequest::PublishPush { endpoint } => {
+                        // Publish (or clear) our push endpoint in
+                        // the signed DHT record; see
+                        // [`Node::publish_push_endpoint`].
+                        node.publish_push_endpoint(endpoint.as_ref());
+                    }
                 }
-                NodeRequest::DepositQueued { conversation_id } => {
-                    // A send just queued: sealed DHT mailbox
-                    // copies at once, no live re-dial (the
-                    // first attempt already failed). Repaint
-                    // so the retry chip can show the deposit.
-                    let deposited = deposit_queued_for_conversation(&state, conversation_id).await;
-                    info!(
-                        "immediate DHT deposit for {conversation_id}: {deposited} message(s) deposited"
-                    );
-                    refresh_messages_from_event_loop(&state, &weak);
-                }
-                NodeRequest::ForceRetryQueued { conversation_id } => {
-                    // Send now: flush at once, gate/deferral
-                    // bypassed for this conversation. Repaint
-                    // either way — sent rows lose the chip, a
-                    // failed attempt shows its fresh countdown.
-                    let sent =
-                        flush_queued_messages_forced(&state, &node, Some(conversation_id)).await;
-                    retry_chip_app::finish_force_retry(conversation_id);
-                    info!(
-                        "send-now force retry for {conversation_id}: flushed {sent} queued message(s)"
-                    );
-                    refresh_messages_from_event_loop(&state, &weak);
-                }
-                NodeRequest::PublishPush { endpoint } => {
-                    // Publish (or clear) our push endpoint in
-                    // the signed DHT record; see
-                    // [`Node::publish_push_endpoint`].
-                    node.publish_push_endpoint(endpoint.as_ref());
-                }
-            }
+            });
         }
         // Poll the call state (cheap checks, throttled
         // inside): ICE-connected -> mark the call connected,
@@ -20914,8 +21493,16 @@ async fn node_task(
                 if !matches!(outcome, FrameOutcome::Ignored) {
                     // A frame from a peer means the peer is
                     // reachable now: flush the online retry queue to
-                    // it (throttled to once per 5 s).
-                    let _ = flush_if_due(&state, &node, 5_000).await;
+                    // it (throttled to once per 5 s), in its own
+                    // task so a dead-peer dial in the flush cannot
+                    // stall the next incoming frame / call signal.
+                    {
+                        let state = state.clone();
+                        let node = node.clone();
+                        tokio::spawn(async move {
+                            let _ = flush_if_due(&state, &node, 5_000).await;
+                        });
+                    }
                     // Repaint only what the handler said
                     // changed; Handled handlers already
                     // patched their own surface.
@@ -21127,7 +21714,7 @@ fn select_chat_by_name(app: &AppWindow, state: &Arc<AppState>, name: &str) {
         clear_unread(state, id);
         state.push.cancel_notification(id);
     }
-    app.set_current_chat(SharedString::from(name));
+    app.set_current_chat(SharedString::from(name.clone()));
     let weak = app.as_weak();
     clear_error(&weak);
     refresh_chats(app, state);
@@ -21142,6 +21729,31 @@ fn select_chat_by_name(app: &AppWindow, state: &Arc<AppState>, name: &str) {
             .unwrap_or_default();
         app.set_composer_sendable(!draft.trim().is_empty());
         app.set_message_input(SharedString::from(draft));
+    }
+    // Instant call: opening a direct chat is the intent
+    // signal — warm session, route, relay bind and ICE
+    // gathering in the background so the call tap only
+    // sends the offer. Direct chats only: chat_peer maps
+    // a group title to its first member, and warming
+    // them for a group open would dial/invite for a call
+    // nobody asked for. Warm itself also gates on
+    // accepted-contact + not-blocked.
+    let direct = id.is_some_and(|id| {
+        state
+            .store
+            .get_conversation(&id.to_string())
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.kind == "direct")
+    });
+    if direct
+        && let Some(peer_id) = state
+            .chat_peer
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&name).cloned())
+    {
+        warm_call_for_peer(state, &peer_id);
     }
 }
 
@@ -25638,6 +26250,12 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
         for candidate in candidates.into_iter().take(8) {
             addr = addr.with_ip_addr(std::net::SocketAddr::V4(candidate));
         }
+        // IPv6 candidates (dual-stack peers6) ride along:
+        // on an IPv6-preferred network they may be the only
+        // route that answers.
+        for candidate in resolved.candidates6.into_iter().take(8) {
+            addr = addr.with_ip_addr(std::net::SocketAddr::V6(candidate));
+        }
         warn!(
             "contact added from bare username {username}: claim is self-consistent but squattable; contact stays unverified, safety number check owed"
         );
@@ -28486,7 +29104,7 @@ const CALL_PREKEY_GRACE: Duration = Duration::from_millis(2_500);
 /// waiting: identity arrival does not itself trigger an
 /// initiation, so the retry is what starts the handshake
 /// once the peer's keys land.
-const CALL_SESSION_RETRY: Duration = Duration::from_secs(2);
+const CALL_SESSION_RETRY: Duration = Duration::from_millis(250);
 /// A handshake still in flight after this long with no
 /// session installed means the Initiate or Respond frame
 /// was lost (the node task only clears the marker on send
@@ -28540,7 +29158,7 @@ fn ensure_session_for_call(state: &AppState, peer_id: &str) -> bool {
                 info!("call: prekey bundle fetched from {peer_id}; initiating PQXDH handshake");
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     let mut last_attempt: Option<std::time::Instant> = None;
@@ -28574,7 +29192,7 @@ fn ensure_session_for_call(state: &AppState, peer_id: &str) -> bool {
                 warn!("call: auto-handshake with {peer_id} could not start: {e}");
             }
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(25));
     }
     let established = state.session.has_session(peer_id);
     if !established {
@@ -28763,14 +29381,34 @@ fn start_call_with_kind(
         );
         return Err(message);
     }
-    let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
-    let setup = state.runtime.block_on(Box::pin(async {
-        let pc = setup_call_media(state, signalling_tx, kind).await?;
-        let offer = create_offer(&pc).await?;
-        Ok::<_, aether_media::MediaError>((pc, offer))
+    // Pre-gathered ICE: a warm entry for this peer+kind
+    // (chat was open, gathering already ran, candidates
+    // buffered) skips peer-connection creation, track
+    // setup and offer creation entirely — the tap goes
+    // straight to pipeline start + offer send. Relay
+    // prebind and the pooled QUIC dial were warmed with
+    // it. No warm entry: gather now as before.
+    let warm = take_warm_call(&peer_id, kind);
+    let (signalling_tx, fresh_rx) = match &warm {
+        Some(warm) => (warm.signalling_tx.clone(), None),
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
+            (tx, Some(rx))
+        }
+    };
+    let setup = state.runtime.block_on(Box::pin(async move {
+        let (pc, warm_offer, warm_rx) = setup_call_media(state, signalling_tx, kind, warm).await?;
+        let offer = match warm_offer {
+            Some(offer) => offer,
+            None => create_offer(&pc).await?,
+        };
+        let signalling_rx = warm_rx
+            .or(fresh_rx)
+            .expect("warm or fresh signalling receiver");
+        Ok::<_, aether_media::MediaError>((pc, offer, signalling_rx))
     }));
     match setup {
-        Ok((pc, offer)) => {
+        Ok((pc, offer, signalling_rx)) => {
             info!("WebRTC offer created ({} SDP bytes)", offer.sdp.len());
             if let Ok(mut stored) = state.peer_connection.lock() {
                 *stored = Some(pc);
@@ -28802,6 +29440,12 @@ fn start_call_with_kind(
                 if targets.len() > 1 {
                     info!("call forking to {} devices of {peer_name}", targets.len());
                 }
+                // Volunteer relay bind in parallel with the
+                // offer dial (prebound at chat-open when
+                // possible; this is then a no-op re-arm of
+                // the media tap): media can flow the moment
+                // ICE proves it cannot connect (hard CGNAT).
+                relay_forward_app::arm_call_relay(state, &peer_id);
                 if let Err(message) =
                     send_call_offer(state, &mut call, peer_name, &targets, &offer, signalling_rx)
                 {
@@ -28811,10 +29455,6 @@ fn start_call_with_kind(
                     end_call_cleanup(state);
                     return Err(message);
                 }
-                // Volunteer TURN-like relay path in parallel:
-                // bind now so media can flow the moment ICE
-                // proves it cannot connect (hard CGNAT).
-                relay_forward_app::arm_call_relay(state, &peer_id);
             }
             #[cfg(target_os = "android")]
             {
@@ -30383,6 +31023,17 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                 tr(&state_clone, &en, &bn).to_string(),
             ));
         }
+    });
+    // Opening the constellation fetches a fresh live DHT
+    // routing snapshot (real find_node query) and repaints
+    // bootstrap health + online contacts.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_refresh_constellation(move || {
+        if let Some(app) = weak.upgrade() {
+            constellation_app::refresh(&app, &state_clone);
+        }
+        constellation_app::refresh_routing(weak.clone(), &state_clone);
     });
     app.on_back_to_chats(|| {
         info!("back to chats");
@@ -32694,6 +33345,49 @@ fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
 mod tests {
     use super::*;
     use aether_store::records::{ConversationRecord, MessageRecord};
+
+    #[test]
+    fn warm_call_entry_matches_peer_kind_and_ttl() {
+        let created = std::time::Instant::now();
+        let fresh = created + Duration::from_secs(30);
+        assert!(warm_call_usable(
+            "peer-a",
+            MediaKind::Audio,
+            created,
+            "peer-a",
+            MediaKind::Audio,
+            fresh
+        ));
+        // Wrong peer / wrong kind never reuse: a video
+        // offer would open the callee camera on a voice
+        // call, an audio offer cannot carry video.
+        assert!(!warm_call_usable(
+            "peer-a",
+            MediaKind::Audio,
+            created,
+            "peer-b",
+            MediaKind::Audio,
+            fresh
+        ));
+        assert!(!warm_call_usable(
+            "peer-a",
+            MediaKind::Video,
+            created,
+            "peer-a",
+            MediaKind::Audio,
+            fresh
+        ));
+        // Past the NAT-binding TTL the candidates are
+        // presumed dead and gathering runs fresh.
+        assert!(!warm_call_usable(
+            "peer-a",
+            MediaKind::Audio,
+            created,
+            "peer-a",
+            MediaKind::Audio,
+            created + WARM_CALL_TTL + Duration::from_secs(1)
+        ));
+    }
 
     #[test]
     fn connection_watchdog_reconnects_on_change_not_flap() {
