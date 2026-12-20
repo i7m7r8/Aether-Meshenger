@@ -29,6 +29,13 @@
 # baseline-update 2026-12-20: remove no-nearby-peers reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
 # baseline-update 2026-12-20: remove refresh reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
 # baseline-update 2026-12-20: remove refresh-nearby reason: Owner 2026-12-20: LAN totally removed, full online DHT P2P; Signal-clean dummy row/footer/diagnostics panel removed
+# baseline-update 2026-12-20: remove constellation-open reason: Signal-clean network status: dummy constellation/relay-map text removed
+# baseline-update 2026-12-20: remove constellation-you reason: Signal-clean network status: dummy constellation/relay-map text removed
+# baseline-update 2026-12-20: remove quic-diagnostics reason: Signal-clean network status: dummy constellation/relay-map text removed
+# baseline-update 2026-12-20: remove quic-diagnostics-note reason: Signal-clean network status: dummy constellation/relay-map text removed
+# baseline-update 2026-12-20: remove relay-map reason: Signal-clean network status: dummy constellation/relay-map text removed
+# baseline-update 2026-12-20: remove relay-map-empty reason: Signal-clean network status: dummy constellation/relay-map text removed
+# baseline-update 2026-12-20: remove relay-map-note reason: Signal-clean network status: dummy constellation/relay-map text removed
 a11y-attach
 a11y-avatar
 a11y-camera
@@ -224,8 +231,6 @@ confirm-delete
 confirm-restore
 constellation
 constellation-note
-constellation-open
-constellation-you
 contact-blocked-note
 contact-requests
 contacts
@@ -562,6 +567,7 @@ passphrase-forgot-warning
 passphrase-label
 pause-video
 peer-help-heading
+peer-relay
 peer-relay-volunteer
 peer-relay-volunteer-note
 peer-sharing-screen
@@ -587,14 +593,13 @@ profile
 profile-identity-heading
 profile-menu
 promote
+public-dht
 push-endpoint-label
 qr-copy-warning-desktop
 qr-copy-warning-off
 qr-copy-warning-on
 question
 queued
-quic-diagnostics
-quic-diagnostics-note
 react
 reaction-emoji-sets-heading
 reaction-sets-note
@@ -621,9 +626,6 @@ reg-lock-restore-note
 reg-lock-restore-pin
 reg-lock-set-pin
 register-push
-relay-map
-relay-map-empty
-relay-map-note
 relay-url-label
 remind-15m
 remind-1d

@@ -148,3 +148,46 @@ group-media DHT app wiring (core backup at
 remains). Compile not locally proven (build-lock
 contention); integrated fmt/clippy/test + manual CI is
 the verdict.
+
+## Deposit/fetch/ack latency: parallel slots (2026-12-20)
+
+Serial DHT rounds removed from the mailbox hot paths
+(`crates/aether-messaging/src/dht_mailbox.rs`,
+`crates/aether-app/src/dht_mailbox_app.rs`):
+
+- Deposit: slot probe, chunk puts and segment-manifest
+  puts run concurrently (`publish_payload`,
+  `publish_payload_streaming` legacy + chained segment
+  0; later segments publish chunks ∥ segment manifest).
+  Records go out at the provisional seq; only the root
+  manifest waits for the probe verdict and still
+  publishes last (CAS). A skewed occupant seq above
+  provisional re-puts records at the final seq first. A
+  blocked slot (acked / occupied / probe timeout)
+  publishes no root and returns the empty receipt as
+  before; speculative records are orphan ciphertext
+  (chained waste bounded to one segment).
+- Record puts/gets use a sliding window of 16
+  (`DHT_WINDOW`, `FuturesUnordered`) instead of
+  batch-of-8 `join_all` barriers: a slow node no longer
+  stalls the other slots. Fetch chunk/link lookups
+  early-exit on the first missing record.
+- Fetch: chained segment-link preflight is windowed
+  (was one serial round per segment) and links are
+  retained up to 512 segments so the main loop needs no
+  per-segment link round. App poll fetches payloads
+  across slots/peers in parallel (16 concurrent, 8 MiB
+  in-flight byte budget), ingests serially in slot
+  order, and fires ack tombstones concurrently (16,
+  detached with an in-flight claim per slot so rounds
+  never stack duplicate probe+publish pairs) instead of
+  awaiting probe+publish per message in the fetch loop.
+- Poll order: `fetch_incoming` runs before housekeeping
+  so a wake/foreground return is not stuck behind
+  drain/maintain/keeper serial rounds; maintain-outbox
+  ack slot reads are parallel (16) with serial retire.
+- Ack itself stays probe-then-CAS-publish serial per
+  slot (occupant guard); parallelism is across slots.
+  Keeper rounds and multi-message deposit flush remain
+  serial per deposit (whole-book load/persist), now off
+  the fetch path.
