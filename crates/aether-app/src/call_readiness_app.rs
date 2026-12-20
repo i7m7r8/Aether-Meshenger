@@ -66,7 +66,7 @@ pub struct ReadinessInput {
     pub always_relay: bool,
     /// A user TURN relay is configured.
     pub turn_configured: bool,
-    /// Opt-in STUN is on (public-address discovery).
+    /// Public STUN is on (public-address discovery).
     pub use_stun: bool,
     /// Battery/metered schedule is deferring bulk traffic:
     /// video will compete with a constrained link.
@@ -259,7 +259,7 @@ pub fn assess(input: &ReadinessInput) -> ReadinessReport {
     // NAT discovery: direct attempt with neither STUN nor
     // TURN only gathers host candidates — same-LAN works,
     // across the internet it often cannot. Relay-only and
-    // STUN-opt-in both answer this check.
+    // STUN-on both answer this check.
     checks.push(result(
         Check::NatDiscovery,
         if input.always_relay || input.turn_configured || input.use_stun {
@@ -371,7 +371,7 @@ pub struct GroupReadinessInput<'a> {
     pub always_relay: bool,
     /// A user TURN relay is configured.
     pub turn_configured: bool,
-    /// Opt-in STUN is on (public-address discovery).
+    /// Public STUN is on (public-address discovery).
     pub use_stun: bool,
     /// Battery/metered schedule constrains the link.
     pub constrained_link: bool,

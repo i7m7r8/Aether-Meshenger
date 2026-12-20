@@ -39,7 +39,7 @@ use aether_media::ChannelScreenCapture;
 #[cfg(test)]
 use aether_media::webrtc::create_peer_connection;
 use aether_media::webrtc::{
-    OPT_IN_STUN_URL, add_audio_track, add_video_track, create_answer, create_offer,
+    DEFAULT_STUN_URLS, add_audio_track, add_video_track, create_answer, create_offer,
     create_peer_connection_configured, handle_answer, handle_ice_candidate, rollback_local_offer,
     run_adaptive_loop,
 };
@@ -1384,8 +1384,8 @@ pub fn set_store_passphrase(
 
 /// Settings kept in the encrypted store (app-state blob;
 /// legacy `app-settings.json` is migrated and deleted):
-/// notifications, the custom relay URL, the opt-in STUN toggle,
-/// and the DHT discovery toggle (on by default). The other
+/// notifications, the custom relay URL, the STUN toggle (on by
+/// default), and the DHT discovery toggle (on by default). The other
 /// settings live in the store `SettingsRecord`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 /// A settings struct is a bundle of independent toggles by
@@ -1397,13 +1397,23 @@ pub struct ExtraSettings {
     pub notifications: bool,
     /// Custom user-run relay URL (empty means none configured).
     pub relay_url: String,
-    /// Whether the user opted into the public Google STUN server
-    /// (`stun:stun.l.google.com:19302`) for calls. Off by default:
-    /// with it off, calls gather host candidates only and contact
-    /// no STUN server. `#[serde(default)]` so settings files
-    /// saved before this toggle existed still parse (as off).
-    #[serde(default)]
+    /// Whether calls use the default public STUN servers
+    /// ([`DEFAULT_STUN_URLS`], Google + Cloudflare) to gather
+    /// srflx candidates and cross NAT. On by default — with it
+    /// off, calls gather host candidates only and usually cannot
+    /// connect across different networks. The serde default
+    /// makes a missing key parse as on; settings saved before
+    /// STUN was default-on are migrated by
+    /// [`load_extra_settings`] (see `stun_default_migrated`).
+    #[serde(default = "default_use_stun")]
     pub use_stun: bool,
+    /// Whether the STUN-default-on migration has run for this
+    /// settings file. Files saved before STUN was default-on
+    /// have no such key (parses as `false`) and are migrated to
+    /// `use_stun: true` once by [`load_extra_settings`]; after
+    /// that, an explicit user opt-out is respected exactly.
+    #[serde(default)]
+    pub stun_default_migrated: bool,
     /// Whether mainline DHT discovery is on
     /// (`NodeMode::WithDht`). On by default: with it on, the
     /// node publishes our direct IP addresses in a public signed
@@ -1446,14 +1456,22 @@ pub struct ExtraSettings {
     #[serde(default = "default_story_view_receipts")]
     pub story_view_receipts: bool,
     /// Volunteer as a peer relay for contacts stuck behind hard
-    /// CGNAT (see `relay_forward_app`). Off by default; capped,
-    /// contacts-only, revocable instantly.
-    #[serde(default)]
+    /// CGNAT (see `relay_forward_app`). On by default so the
+    /// TURN-less mesh exists at all; effective only while the
+    /// battery policy allows helping (unmetered, not power-saver,
+    /// Full or Balanced+charging), capped, contacts-only,
+    /// revocable instantly in Settings.
+    #[serde(default = "default_peer_relay")]
     pub peer_relay_volunteer: bool,
-    /// Use a live peer relay for our own online delivery
-    /// when direct delivery fails. Off by default.
-    #[serde(default)]
+    /// Use a live peer relay for our own online delivery when
+    /// direct delivery fails. On by default: with it off a
+    /// hard-CGNAT peer is simply unreachable without TURN.
+    #[serde(default = "default_peer_relay")]
     pub use_peer_help: bool,
+    /// One-time peer-relay-defaults migration marker (see
+    /// [`load_extra_settings`]); once set, explicit opt-outs stick.
+    #[serde(default)]
+    pub peer_relay_defaults_migrated: bool,
     /// When the last encrypted backup was exported (millis),
     /// 0 = never. Shown Signal-style under Backup & security.
     #[serde(default)]
@@ -2929,6 +2947,20 @@ fn default_use_dht() -> bool {
     true
 }
 
+/// Serde default for peer-relay help/volunteer: on, so the
+/// TURN-less CGNAT path works out of the box.
+fn default_peer_relay() -> bool {
+    true
+}
+
+/// The default for [`ExtraSettings::use_stun`]: public STUN is
+/// on by default so calls gather srflx candidates and cross
+/// NAT with no setup (Jami/Signal-style). Used as the serde
+/// default so a fresh install gets it on.
+fn default_use_stun() -> bool {
+    true
+}
+
 /// The first-run DHT notice: shown once to users whose settings
 /// predate DHT-by-default, until they dismiss it. It states the
 /// public-record trade-off in plain language and names the way
@@ -2940,15 +2972,17 @@ impl Default for ExtraSettings {
         Self {
             notifications: true,
             relay_url: String::new(),
-            use_stun: false,
+            use_stun: true,
+            stun_default_migrated: true,
             use_dht: true,
             dht_notice_pending: false,
             language: default_language(),
             presence_privacy: default_presence_privacy(),
             story_privacy: default_story_privacy(),
             story_view_receipts: default_story_view_receipts(),
-            peer_relay_volunteer: false,
-            use_peer_help: false,
+            peer_relay_volunteer: true,
+            use_peer_help: true,
+            peer_relay_defaults_migrated: true,
             last_backup_at_millis: 0,
             last_backup_bytes: 0,
             last_drill_at_millis: 0,
@@ -3014,8 +3048,10 @@ fn remove_legacy_side_file(data_dir: &Path, name: &str) {
 
 /// Load extra settings, or the defaults when none were saved.
 ///
-/// Migration: a settings file saved before the DHT toggle
-/// existed has no `use_dht` key. Such a file belonged to a user
+/// Migrations: a settings file saved before STUN was
+/// default-on has no `stun_default_migrated` key and is flipped
+/// to `use_stun: true` once (later opt-outs stick). A settings
+/// file saved before the DHT toggle existed has no `use_dht` key. Such a file belonged to a user
 /// who never chose — DHT was off for them only because off was
 /// the old default — so the migration turns DHT on and marks
 /// the first-run notice pending ([`DHT_NOTICE_TEXT`]), and
@@ -3049,7 +3085,29 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
         settings.use_dht = true;
         settings.dht_notice_pending = true;
     }
-    if pre_dht_file || legacy {
+    // STUN-default-on migration: settings saved before public
+    // STUN was the call default carry `use_stun: false` only
+    // because off was the old default (the toggle was never
+    // presented as a choice the call needed), so calls could
+    // not cross NAT. Flip it on once; the marker makes every
+    // later explicit opt-out stick.
+    let pre_stun_default_file = !settings.stun_default_migrated;
+    if pre_stun_default_file {
+        settings.use_stun = true;
+        settings.stun_default_migrated = true;
+    }
+    // Peer-relay-defaults migration: same reasoning as STUN —
+    // off was the old default, so no volunteer mesh ever formed
+    // and CGNAT peers stayed unreachable TURN-less. Flip both
+    // on once (volunteering stays battery/metered-gated and
+    // contacts-only); the marker keeps later opt-outs.
+    let pre_peer_relay_file = !settings.peer_relay_defaults_migrated;
+    if pre_peer_relay_file {
+        settings.peer_relay_volunteer = true;
+        settings.use_peer_help = true;
+        settings.peer_relay_defaults_migrated = true;
+    }
+    if pre_dht_file || pre_stun_default_file || pre_peer_relay_file || legacy {
         // Persist into the encrypted store (migrated settings
         // and/or the legacy file's contents), then delete any
         // plaintext copy. Best-effort: the in-memory settings
@@ -6823,13 +6881,35 @@ fn merge_lan_peer(state: &AppState, peer: PeerInfo) -> bool {
             }
         }
     }
-    let mut addr = iroh::EndpointAddr::new(peer.id);
-    for socket in &peer.direct_addresses {
-        addr = addr.with_ip_addr(*socket);
-    }
+    // Merge, never overwrite: an mDNS sighting carries only
+    // direct addresses, so replacing the known address used
+    // to drop the peer's relay URL (and any invite/DHT
+    // addresses) — the peer showed "Online · LAN" while every
+    // dial went to a bare direct address that might be stale.
+    // Fresh LAN addresses go first, existing ones stay as
+    // fallback, relay URLs are preserved.
     if let Ok(mut known) = state.known_peers.lock() {
+        let mut addr = iroh::EndpointAddr::new(peer.id);
+        for socket in &peer.direct_addresses {
+            addr = addr.with_ip_addr(*socket);
+        }
+        if let Some(existing) = known.get(&peer_id) {
+            for relay in existing.relay_urls() {
+                addr = addr.with_relay_url(relay.clone());
+            }
+            for socket in existing.ip_addrs() {
+                if !peer.direct_addresses.contains(socket) {
+                    addr = addr.with_ip_addr(*socket);
+                }
+            }
+        }
         known.insert(peer_id.clone(), addr);
     }
+    // A fresh LAN sighting proves reachability now: drop any
+    // learned delivery retry gate so queued / unreceipted
+    // mail flushes on the next cycle instead of waiting out
+    // a delay learned while the peer was away.
+    delivery_planner_app::clear_gate(state, &peer_id);
     match state.lan_peers.lock() {
         Ok(mut guard) => {
             let is_new = !guard.contains_key(&peer_id);
@@ -14433,16 +14513,18 @@ fn mdns_status_from_snapshot(status: &MdnsStatus, lock_held: bool) -> String {
 ///   hold no aether data, no accounts, no messages. They are
 ///   ordinary DHT peer nodes, not a aether server, and no lookup
 ///   or publish goes *through* them. Nothing else: relay off,
-///   STUN off, no TURN — only loopback / LAN addresses and direct
+///   no TURN — only loopback / LAN addresses and direct
 ///   peer addresses the user supplied (invite / QR / LAN) besides
-///   the DHT. No central server of any kind.
+///   the DHT and the default public STUN servers calls use for
+///   srflx NAT discovery (named in the default row). No central
+///   server of any kind.
 /// - `opt-in n0 relay`: iroh's public n0 relay, only when the
 ///   user turned the relay on and set no custom URL.
 /// - `opt-in custom relay`: exactly the user's relay URL, only
 ///   when one is configured (omitted otherwise).
-/// - `opt-in STUN`: exactly `OPT_IN_STUN_URL`
-///   (`stun:stun.l.google.com:19302`), only when the user turned
-///   STUN on. It never sees call content or media.
+/// - `default STUN`: exactly [`DEFAULT_STUN_URLS`] (Google +
+///   Cloudflare), used by calls unless the user turned STUN
+///   off. It never sees call content or media.
 /// - `user-configured TURN`: exactly the user's TURN URL, only
 ///   when one is configured (omitted otherwise).
 ///
@@ -14469,6 +14551,7 @@ pub fn network_endpoint_inventory(
                     "stun.l.google.com:19302 (STUN reflexive probe, DHT mode)".to_string(),
                     "stun.cloudflare.com:3478 (STUN reflexive probe, DHT mode)".to_string(),
                     "stun1.l.google.com:19302 (STUN reflexive probe, DHT mode)".to_string(),
+                    "default public STUN servers for calls (srflx NAT discovery)".to_string(),
                     "api.github.com (automatic update check at launch)".to_string(),
                     "LAN mDNS broadcast (endpoint id + identity fingerprint)".to_string(),
                     "installed UnifiedPush distributor, if any (wake pings)".to_string(),
@@ -14476,7 +14559,10 @@ pub fn network_endpoint_inventory(
                 .collect(),
         ),
         ("opt-in n0 relay", vec!["iroh public n0 relay".to_string()]),
-        ("opt-in STUN", vec![OPT_IN_STUN_URL.to_string()]),
+        (
+            "default STUN",
+            DEFAULT_STUN_URLS.iter().map(ToString::to_string).collect(),
+        ),
     ];
     if !custom_relay_url.trim().is_empty() {
         inventory.push((
@@ -14966,13 +15052,14 @@ fn ensure_conversation(state: &AppState, conversation_id: &str, peer_id: &str) {
     });
 }
 
-/// ICE configuration from the settings: no STUN by default —
-/// STUN is added only when the user explicitly opted in
-/// (`ExtraSettings::use_stun`, off by default), plus the user's
-/// TURN relay when one is configured. STUN is discovery-only
-/// (it tells a peer our public address); no media is relayed
-/// through it. TURN credentials live in the encrypted store,
-/// never in the plaintext `app-settings.json`.
+/// ICE configuration from the settings: the default public
+/// STUN servers ([`DEFAULT_STUN_URLS`]) unless the user turned
+/// STUN off (`ExtraSettings::use_stun`, on by default) or
+/// always-relay suppresses it, plus the user's TURN relay when
+/// one is configured. STUN is discovery-only (it tells a peer
+/// our public address); no media is relayed through it. TURN
+/// credentials live in the encrypted store, never in the
+/// plaintext `app-settings.json`.
 fn ice_config_from_settings(state: &AppState) -> IceConfig {
     let Ok(settings) = state.store.settings() else {
         return IceConfig::default();
@@ -14986,7 +15073,7 @@ fn ice_config_from_settings(state: &AppState) -> IceConfig {
         .settings()
         .is_ok_and(|settings| settings.turn_relay_only);
     let stun_urls = if use_stun && !always_relay {
-        vec![OPT_IN_STUN_URL.to_string()]
+        DEFAULT_STUN_URLS.iter().map(ToString::to_string).collect()
     } else {
         Vec::new()
     };
@@ -15062,7 +15149,7 @@ fn screen_capture_factory(video: &VideoConfig) -> Option<aether_media::ScreenCap
 }
 
 /// Create the peer connection and media pipeline for one call:
-/// configured ICE (no STUN by default, optional user TURN), a remote-track sink,
+/// configured ICE (default public STUN, optional user TURN), a remote-track sink,
 /// the shared connected flag, audio (+video) tracks, and the
 /// pipeline (mic -> Opus -> audio track, remote audio -> speaker,
 /// camera/screen -> local preview). The pipeline is stored in app
@@ -15479,12 +15566,34 @@ async fn flush_queued_messages_forced(
     };
     let mut sent = 0;
     for record in records {
-        if record.status != "queued" || record.sender_id != state.local_peer_id {
+        // `sent` is only transport success (frame written to a
+        // dialled connection), not delivery: if the peer
+        // dropped it (no session yet, not accepted, decrypt
+        // failure) or our delivered receipt was lost, the row
+        // sat on a single tick forever because the flush only
+        // retried `queued`. A direct text still unreceipted
+        // after a grace period, with the peer present now
+        // (fresh LAN sighting / online presence), is re-sent
+        // with the same id — the receiver dedupes and
+        // re-receipts a duplicate. Bounded to a week so an
+        // ancient unreceipted row does not dial forever.
+        let age_millis = now_millis().saturating_sub(record.sent_millis);
+        let unreceipted_sent = record.status == "sent"
+            && record.kind == "text"
+            && (15_000..=7 * 24 * 60 * 60 * 1_000).contains(&age_millis)
+            && state.seen_book.lock().is_ok_and(|book| {
+                book.get(&record.id)
+                    .is_none_or(|seen| seen.delivered_count() == 0)
+            });
+        if record.sender_id != state.local_peer_id
+            || (record.status != "queued" && !unreceipted_sent)
+        {
             continue;
         }
         let forced_early =
             force_conversation.is_some_and(|id| id.to_string() == record.conversation_id);
-        if !forced_early
+        if record.status == "queued"
+            && !forced_early
             && now_millis().saturating_sub(record.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS
             && !Uuid::parse_str(&record.id).is_ok_and(|id| {
                 group_media_app::has_deposits(state, id) || dht_mailbox_app::is_published(state, id)
@@ -15519,6 +15628,13 @@ async fn flush_queued_messages_forced(
         let Ok(peer_id) = state.session.peer_of_conversation(message.conversation_id) else {
             continue;
         };
+        if unreceipted_sent && !forced_early && !presence_for(state, &peer_id).1 {
+            // Peer not present now: do not dial into the void
+            // (or deposit to the DHT) for a message that may
+            // already be delivered with only its receipt lost.
+            // The next LAN sighting / online presence retries.
+            continue;
+        }
         let Some(addr) = state.peer_addr(&peer_id) else {
             // No live address: publish to the public DHT
             // mailbox (instant send, seen on next online;
@@ -15693,7 +15809,9 @@ async fn flush_queued_messages_forced(
             Ok(Ok(())) => {
                 let _ = state.session.drop_queued(message.id);
                 sent += 1;
-                flush_device_copies(state, &record, &peer_id);
+                if record.status == "queued" {
+                    flush_device_copies(state, &record, &peer_id);
+                }
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
@@ -15983,14 +16101,20 @@ async fn answer_call_offer(
     // the ring timeout. A timeout is unconfirmed, not failed —
     // the node task may still deliver the answer — so the call
     // stays Connecting and the timeout bounds it.
-    if send_signaling_async_outcome(state, addr, &CallSignaling::Answer(answer)).await
-        == SendOutcome::Failed
-    {
-        warn!("could not deliver call answer to {peer_id}: peer unreachable");
+    // Seal once, send, and retransmit the identical bytes
+    // while Connecting: one lost answer frame must not
+    // strand the caller ringing to timeout while this side
+    // shows Connecting. The copy is replay-safe if the
+    // first send landed. Only a seal failure (no session)
+    // is definite; a dial failure retries with address
+    // refresh and the connect timeout bounds it.
+    let Some(answer_bytes) = seal_signaling_bytes(state, addr, &CallSignaling::Answer(answer))
+    else {
+        warn!("could not seal call answer to {peer_id}: no session");
         diag_fail(
             state,
             call_diagnostics_app::FailureStage::AnswerUndeliverable,
-            Some("answer could not be delivered".to_string()),
+            Some("answer could not be sealed".to_string()),
         );
         clear_early_ice(state, peer_id);
         if let Ok(mut guard) = state.call.lock()
@@ -16003,7 +16127,11 @@ async fn answer_call_offer(
             "Couldn't reach the caller to answer — they may have gone offline. Ask them to call again."
                 .to_string(),
         );
+    };
+    if state.send_envelope_async_outcome(addr, &answer_bytes).await == SendOutcome::Failed {
+        warn!("call answer to {peer_id} not delivered yet; retransmitting while connecting");
     }
+    spawn_signaling_retransmit(state, addr.clone(), answer_bytes, false);
     diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
     spawn_ice_forwarder(state, signalling_rx, vec![addr.clone()]);
     Ok(())
@@ -17725,6 +17853,41 @@ async fn handle_ratchet_frame(
                 // by kind; unknown kinds are ignored, never an
                 // error.
                 return handle_custom_frame(state, weak, &peer_id, &custom);
+            }
+            if let Some(duplicate) = handled.duplicate_message {
+                // Re-delivery of a message we already hold: the
+                // sender is retrying because our delivered
+                // receipt never landed (single tick on their
+                // side). Re-send the receipt only — no unread
+                // bump, no notification, no duplicate row.
+                let read_now = read_receipts_app::enabled(state)
+                    && crate::android::app_in_foreground()
+                    && state
+                        .current_conversation
+                        .lock()
+                        .ok()
+                        .and_then(|guard| *guard)
+                        == Some(duplicate.conversation_id);
+                if let Some(addr) = state.peer_addr(&peer_id) {
+                    let receipt = Receipt {
+                        message_id: duplicate.id,
+                        peer_id: state.local_peer_id.clone(),
+                        status: if read_now {
+                            DeliveryStatus::Read
+                        } else {
+                            DeliveryStatus::Delivered
+                        },
+                        created_millis: now_millis(),
+                    };
+                    if let Err(e) = state
+                        .session
+                        .send_receipt_via_node(node, addr, duplicate.conversation_id, receipt)
+                        .await
+                    {
+                        warn!("could not re-send receipt for duplicate: {e}");
+                    }
+                }
+                return FrameOutcome::Handled;
             }
             let Some(message) = handled.message else {
                 // A reaction: applied to the store by
@@ -20553,6 +20716,12 @@ async fn node_task(
                 }
             }
             if !changed_peers.is_empty() {
+                // Peer reachable on LAN now: flush queued /
+                // unreceipted mail immediately instead of
+                // waiting for the 15 s housekeeping cycle.
+                if flush_if_due(state, node, 5_000).await {
+                    messages_changed = true;
+                }
                 let weak = weak.clone();
                 let state_clone = state.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -20636,6 +20805,7 @@ async fn node_task(
                 Some(peer) => {
                     let peer_id = peer.id.to_string();
                     if merge_lan_peer(&state, peer) {
+                        let _ = flush_if_due(&state, &node, 5_000).await;
                         let weak = weak.clone();
                         let state_clone = state.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -28289,18 +28459,32 @@ fn send_call_offer(
     }
     let mut any_reachable = false;
     for (device_id, addr) in targets {
-        if send_signaling_outcome(state, addr, &CallSignaling::Offer(offer.clone()))
-            == SendOutcome::Failed
-        {
-            warn!("call offer to {peer_name} device {device_id} could not be delivered");
-            if let Ok(mut fork) = state.call_fork.lock()
-                && let Some(fork) = fork.as_mut()
-            {
-                fork.on_leg_failed(device_id);
-            }
+        // Seal once and retransmit the identical bytes: a
+        // re-sealed offer would mint a new call id and break
+        // the leg, while the identical frame is replay-safe
+        // (ratchet + signalling replay checks drop the copy
+        // if the first send actually landed).
+        let Some(bytes) = seal_signaling_bytes(state, addr, &CallSignaling::Offer(offer.clone()))
+        else {
+            warn!("call offer to {peer_name} device {device_id} could not be sealed");
+            continue;
+        };
+        let outcome = state
+            .runtime
+            .block_on(state.send_envelope_async_outcome(addr, &bytes));
+        if outcome == SendOutcome::Failed {
+            warn!(
+                "call offer to {peer_name} device {device_id} not delivered yet; retransmitting while ringing"
+            );
         } else {
             any_reachable = true;
         }
+        // A single dial failure is not proof the peer is
+        // gone (stale LAN address, NAT rebind, app waking):
+        // keep retransmitting with address refresh until
+        // the call is answered, ends, or ring-times-out.
+        spawn_signaling_retransmit(state, addr.clone(), bytes, true);
+        any_reachable = true;
     }
     if !any_reachable {
         warn!("call offer to {peer_name} could not be delivered to any device");
@@ -28566,6 +28750,105 @@ async fn send_signaling_async_outcome(
     }
 }
 
+/// Seal one signalling message into the exact frame bytes
+/// to send (hybrid-signed envelope inside the ratchet-sealed
+/// frame). Offer/answer senders keep these bytes so a
+/// retransmit is byte-identical and replay-safe.
+fn seal_signaling_bytes(
+    state: &AppState,
+    addr: &iroh::EndpointAddr,
+    signal: &CallSignaling,
+) -> Option<Vec<u8>> {
+    seal_signaling_envelope(state, &addr.id.to_string(), signal)
+        .and_then(|plain| seal_frame(state, &addr.id.to_string(), &plain))
+}
+
+/// Whether retransmitting an offer (`offer == true`, stop
+/// once answered) or an answer (stop once media connects)
+/// to `peer_id` still makes sense: the same call is live
+/// and in the phase that needs the frame. A fork winner
+/// settles every leg, so retransmits stop then too.
+fn signaling_retransmit_wanted(state: &AppState, peer_id: &str, offer: bool) -> bool {
+    if call_fork_snapshot(state).is_some_and(|fork| fork.winner().is_some()) && offer {
+        return false;
+    }
+    let Ok(guard) = state.call.lock() else {
+        return false;
+    };
+    let Some(call) = guard.as_ref() else {
+        // The outgoing session is stored just after the
+        // first offer send; treat the brief absence as
+        // still ringing rather than killing the retry.
+        return offer;
+    };
+    let fork_leg = call_fork_snapshot(state)
+        .is_some_and(|fork| fork.hangup_targets().iter().any(|id| id == peer_id));
+    if call.peer_id != peer_id && !fork_leg {
+        return false;
+    }
+    if offer {
+        !call.answered && matches!(call.state, CallState::Ringing | CallState::Connecting)
+    } else {
+        matches!(call.state, CallState::Ringing | CallState::Connecting)
+    }
+}
+
+/// Retransmit one sealed offer/answer frame every few
+/// seconds until the call leaves the phase that needs it
+/// (bounded by the ring/connect timeout). Each attempt
+/// re-reads the freshest known address for the peer (mDNS
+/// / presence / observed routes update it while ringing)
+/// and periodically refreshes it from the DHT, so a peer
+/// whose LAN address or NAT port moved mid-ring is still
+/// reached. Identical bytes: duplicates are dropped by
+/// the ratchet/signalling replay checks.
+fn spawn_signaling_retransmit(
+    state: &Arc<AppState>,
+    addr: iroh::EndpointAddr,
+    bytes: Vec<u8>,
+    offer: bool,
+) {
+    let state = state.clone();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        let peer_id = addr.id.to_string();
+        let mut addr = addr;
+        for attempt in 1..=10u32 {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            if !signaling_retransmit_wanted(&state, &peer_id, offer) {
+                return;
+            }
+            if let Some(fresh) = state.peer_addr(&peer_id) {
+                addr = fresh;
+            }
+            if attempt % 3 == 1 {
+                // DHT refresh off the runtime threads: the
+                // lookup block_ons internally.
+                let lookup_state = state.clone();
+                let lookup_peer = peer_id.clone();
+                if let Ok(Some(fresh)) = tokio::task::spawn_blocking(move || {
+                    lookup_state.lookup_peer_via_dht(&lookup_peer)
+                })
+                .await
+                {
+                    addr = fresh;
+                }
+                if !signaling_retransmit_wanted(&state, &peer_id, offer) {
+                    return;
+                }
+            }
+            let outcome = state.send_envelope_async_outcome(&addr, &bytes).await;
+            info!(
+                "call {} retransmit {attempt} to {peer_id}: {outcome:?}",
+                if offer { "offer" } else { "answer" }
+            );
+            if outcome == SendOutcome::NodeGone {
+                return;
+            }
+        }
+    });
+}
+
 /// Forward gathered ICE candidates until the channel
 /// closes (call end drops the sender). One address is the
 /// ordinary 1:1 path; several addresses are a call fork:
@@ -28612,7 +28895,23 @@ fn spawn_ice_forwarder(
                     diag_with(&state, |diag| diag.local_send_failed += 1);
                     continue;
                 };
-                state.send_envelope_async(addr, &bytes).await;
+                // Retry a failed candidate send with the
+                // identical bytes (replay-safe): a lost
+                // host/srflx candidate is never re-trickled
+                // by WebRTC, so one dial failure here used
+                // to mean ICE never completes.
+                for attempt in 0..3u32 {
+                    if state.send_envelope_async(addr, &bytes).await {
+                        break;
+                    }
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt) + 1))
+                            .await;
+                    } else {
+                        warn!("ICE candidate to {} could not be delivered", addr.id);
+                        diag_with(&state, |diag| diag.local_send_failed += 1);
+                    }
+                }
             }
         }
     });
@@ -31269,8 +31568,8 @@ pub struct SettingsForm<'a> {
     pub turn_credential: &'a str,
     /// Whether calls must relay through TURN only (no direct/STUN).
     pub turn_relay_only: bool,
-    /// Whether the user opted into the public Google STUN server
-    /// for calls (off by default; see `ExtraSettings::use_stun`).
+    /// Whether calls use the default public STUN servers
+    /// (on by default; see `ExtraSettings::use_stun`).
     pub use_stun: bool,
     /// Whether mainline DHT discovery is on (on by default;
     /// see `ExtraSettings::use_dht`). Takes effect on the next
@@ -31314,6 +31613,9 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
         notifications: form.notifications,
         relay_url: form.relay_url.to_string(),
         use_stun: form.use_stun,
+        // Saving Settings is an explicit STUN choice; the
+        // default-on migration must never flip it back.
+        stun_default_migrated: true,
         use_dht: form.use_dht,
         // The first-run DHT notice is not a Settings-page toggle:
         // it survives a save until the user dismisses it (see
@@ -32272,6 +32574,7 @@ mod tests {
             notifications: false,
             relay_url: "https://relay.example.invalid".to_string(),
             use_stun: true,
+            stun_default_migrated: true,
             use_dht: true,
             dht_notice_pending: true,
             language: "bn".to_string(),
@@ -32280,6 +32583,7 @@ mod tests {
             story_view_receipts: false,
             peer_relay_volunteer: true,
             use_peer_help: true,
+            peer_relay_defaults_migrated: true,
             last_backup_at_millis: 123,
             last_backup_bytes: 456,
             last_drill_at_millis: 789,
@@ -32322,13 +32626,14 @@ mod tests {
             ExtraSettings::default()
         );
         // Settings saved before the STUN toggle existed have no
-        // `use_stun` field; they must still parse — as STUN off.
+        // `use_stun` field; they must still parse — as STUN on
+        // (the production default).
         let old = serde_json::json!({
             "notifications": true,
             "relay_url": "",
         });
         let parsed: ExtraSettings = serde_json::from_value(old).unwrap();
-        assert!(!parsed.use_stun);
+        assert!(parsed.use_stun);
         // No `screenshot_block` key either: off, like Signal.
         assert!(!parsed.screenshot_block);
         // No `incognito_keyboard` key either: on (privacy
@@ -32424,6 +32729,12 @@ mod tests {
             .unwrap();
         assert_eq!(stored["use_dht"], true);
         assert_eq!(stored["dht_notice_pending"], true);
+        // The same pre-change file carried `use_stun: false`
+        // only because off was the old default: STUN migrates
+        // on once, with the marker persisted.
+        assert!(migrated.use_stun, "pre-change STUN off must migrate on");
+        assert_eq!(stored["use_stun"], true);
+        assert_eq!(stored["stun_default_migrated"], true);
         // Explicit opt-out after the change: respected, no notice.
         let dir = temp_dir();
         std::fs::write(
@@ -32444,6 +32755,27 @@ mod tests {
         assert!(
             !explicit.dht_notice_pending,
             "an explicit opt-out must not show the notice"
+        );
+        // STUN opt-out made after the default-on migration
+        // (marker present) is respected exactly.
+        let dir = temp_dir();
+        std::fs::write(
+            dir.path().join("app-settings.json"),
+            serde_json::to_string(&serde_json::json!({
+                "notifications": true,
+                "relay_url": "",
+                "use_stun": false,
+                "stun_default_migrated": true,
+                "use_dht": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = test_store(dir.path(), "stun-opt-out.redb");
+        let opted_out = load_extra_settings(&store, dir.path()).unwrap();
+        assert!(
+            !opted_out.use_stun,
+            "a post-migration STUN opt-out must be respected"
         );
     }
 
@@ -32596,7 +32928,7 @@ mod tests {
     }
 
     /// No-central-server proof: the default path (DHT discovery
-    /// on, relay off, STUN off, no TURN) contacts no central
+    /// on, relay off, public STUN on, no TURN) contacts no central
     /// server. This test enumerates every network endpoint the
     /// default path can touch — from the actual default configs,
     /// not a hardcoded list — and asserts the only well-known
@@ -32604,8 +32936,7 @@ mod tests {
     /// DHT peer nodes, not a aether server), plus pins the
     /// opt-in inventories from the same constants the wiring
     /// uses. It must fail if anyone re-adds a default central
-    /// server: a default STUN URL breaks the `IceConfig::default`
-    /// assertion, a default relay breaks the `SettingsRecord`
+    /// server: a default relay breaks the `SettingsRecord`
     /// assertion, and a default relay bind breaks the
     /// `bind_node_defaults_bind_local_and_dht_reports_status`
     /// assertions. DHT is on by default by design (see
@@ -32623,22 +32954,24 @@ mod tests {
 
     #[test]
     fn default_path_contacts_no_central_server() {
-        // 1. The default configs carry no central server: STUN
-        // off, relay off, no TURN — and DHT on (the distributed
-        // discovery network, not a server).
+        // 1. The default configs carry no central server: public
+        // STUN on (discovery only), relay off, no TURN — and DHT
+        // on (the distributed discovery network, not a server).
         let ice = IceConfig::default();
         assert_eq!(
-            ice.stun_urls.len(),
-            0,
-            "default ICE config must not name a STUN server, got {:?}",
-            ice.stun_urls
+            ice.stun_urls,
+            DEFAULT_STUN_URLS
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            "default ICE config must name exactly the default public STUN servers"
         );
         assert!(
             !ice.turn.is_configured(),
             "default ICE config must not name a TURN server"
         );
         let extra = ExtraSettings::default();
-        assert!(!extra.use_stun, "STUN must be off by default");
+        assert!(extra.use_stun, "STUN must be on by default");
         assert!(extra.use_dht, "DHT discovery must be on by default");
         assert_eq!(
             extra.relay_url.len(),
@@ -32658,12 +32991,18 @@ mod tests {
             settings.turn_url
         );
         // 2. The ICE config the app actually builds from default
-        // settings adds nothing either.
+        // settings carries the default public STUN servers.
         let dir = temp_dir();
         let state = test_state(dir.path());
         assert!(!state.store.settings().unwrap().use_n0_relay);
         let ice = ice_config_from_settings(&state);
-        assert_eq!(ice.stun_urls, Vec::<String>::new());
+        assert_eq!(
+            ice.stun_urls,
+            DEFAULT_STUN_URLS
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        );
         assert!(!ice.turn.is_configured());
         // 3. The endpoint inventory of the default path names
         // exactly the four DHT bootstrap nodes plus the two
@@ -32678,7 +33017,7 @@ mod tests {
         );
         assert_eq!(
             default_row.len(),
-            12,
+            13,
             "the default inventory is the four bootstrap nodes plus the runtime/STUN/update/mDNS/push entries, got {default_row:?}"
         );
         assert!(
@@ -32694,8 +33033,11 @@ mod tests {
             "the default path must contact no relay, got {default_row:?}"
         );
         assert_eq!(
-            inventory_row(&inventory, "opt-in STUN"),
-            vec![OPT_IN_STUN_URL.to_string()]
+            inventory_row(&inventory, "default STUN"),
+            DEFAULT_STUN_URLS
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         );
         assert!(
             !inventory.iter().any(|(name, _)| *name == "opt-in DHT"),
@@ -36281,15 +36623,15 @@ mod tests {
             info.notice.as_deref(),
             Some("4k60 not supported on this device — using 1080p")
         );
-        // Default ICE: no STUN, no TURN relay — host candidates
-        // only, zero server contact.
+        // Explicit STUN opt-out in Settings: no STUN, no TURN
+        // relay — host candidates only, zero server contact.
         let ice = ice_config_from_settings(&state);
         assert_eq!(ice.stun_urls, Vec::<String>::new());
         assert_eq!(ice.ice_servers(), Vec::new());
         assert!(!ice.turn.is_configured());
         assert!(!ice.use_relay_only());
-        // Opting into STUN in Settings adds the public STUN
-        // server — and only then.
+        // STUN on (the default) adds the default public STUN
+        // servers for srflx NAT discovery.
         let form = SettingsForm {
             display_name: "Test",
             notifications: true,
@@ -36307,7 +36649,13 @@ mod tests {
         };
         assert!(save_settings(&state, &form).is_ok());
         let ice = ice_config_from_settings(&state);
-        assert_eq!(ice.stun_urls, vec![OPT_IN_STUN_URL.to_string()]);
+        assert_eq!(
+            ice.stun_urls,
+            DEFAULT_STUN_URLS
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        );
         // A user-configured TURN server is picked up (and
         // relay-only honoured) from the encrypted settings.
         let mut settings = state.store.settings().unwrap();
@@ -36319,7 +36667,7 @@ mod tests {
         let ice = ice_config_from_settings(&state);
         assert!(ice.turn.is_configured());
         assert_eq!(ice.turn.url, "turn:turn.example.org:3478");
-        // Always-relay suppresses STUN even when opted in.
+        // Always-relay suppresses STUN even when it is on.
         assert_eq!(ice.stun_urls.len(), 0);
         assert_eq!(ice.turn.username, "ada");
         assert!(ice.use_relay_only());
