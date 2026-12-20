@@ -876,10 +876,7 @@ fn consume_media<R: Read>(
         std::fs::File::open(path)
             .ok()
             .and_then(|file| {
-                let size_ok = file
-                    .metadata()
-                    .map(|m| m.len() == header.size_bytes)
-                    .unwrap_or(false);
+                let size_ok = file.metadata().is_ok_and(|m| m.len() == header.size_bytes);
                 size_ok
                     .then(|| aether_crypto::blake3_hex_reader(file).ok())
                     .flatten()
@@ -1084,21 +1081,21 @@ fn scan<R: Read>(
                             anyhow::anyhow!(
                                 "backup decryption failed: wrong passphrase or corrupt file"
                             )
-                        })?
+                        })?;
                     }
                     "conversations" => {
                         conversations = conversations.checked_add(1).ok_or_else(|| {
                             anyhow::anyhow!(
                                 "backup decryption failed: wrong passphrase or corrupt file"
                             )
-                        })?
+                        })?;
                     }
                     "messages" => {
                         messages = messages.checked_add(1).ok_or_else(|| {
                             anyhow::anyhow!(
                                 "backup decryption failed: wrong passphrase or corrupt file"
                             )
-                        })?
+                        })?;
                     }
                     "settings" => saw_settings_row = true,
                     "app_state" if key == registration_lock_app::APP_STATE_REGISTRATION_LOCK => {
