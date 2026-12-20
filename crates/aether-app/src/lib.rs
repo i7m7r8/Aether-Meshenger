@@ -8665,7 +8665,16 @@ fn presence_for(state: &AppState, peer_id: &str) -> (bool, bool, String) {
 /// DHT status text.
 fn refresh_node_pill(app: &AppWindow, state: &AppState) {
     let dht = state.dht_status_text();
-    let dht_ready = dht.contains("working") || dht.contains("ready") || dht.contains("Ready");
+    // Combined health: pkarr status text OR a recent
+    // rendezvous success. The two clients are separate
+    // sockets/routing tables; screenshot proof: rendezvous
+    // showed ~5.1M-node DHT + 20 routing nodes + mailbox on
+    // 18 nodes while the pkarr-only pill said Connecting.
+    let dht_ready = state.dht_enabled()
+        && (dht.contains("working")
+            || dht.contains("ready")
+            || dht.contains("Ready")
+            || rendezvous_app::rendezvous_recently_ok(state, now_millis()));
     let (node_state, label) = if dht_ready {
         (
             "ready",
@@ -21547,9 +21556,14 @@ async fn node_task(
         // when it does, so the page never shows a stale status.
         if let Some(dht_text) = state.refresh_dht_status(&node) {
             let weak = weak.clone();
+            let state_clone = state.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     app.set_dht_status(SharedString::from(localise_ui(dht_text)));
+                    // The pill latched Connecting before: status
+                    // changes repainted Settings only, never the
+                    // pill, until an unrelated chat refresh.
+                    refresh_node_pill(&app, &state_clone);
                 }
             });
         }
@@ -21572,6 +21586,7 @@ async fn node_task(
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     patch_all_chat_presence(&app, &state_clone);
+                    refresh_node_pill(&app, &state_clone);
                 }
             });
         }
