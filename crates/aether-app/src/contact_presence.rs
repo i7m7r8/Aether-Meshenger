@@ -24,9 +24,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    AppState, AppWindow, NodeRequest, PendingContactItem, display_name_for, ensure_conversation,
-    format_time, now_millis, patch_chat_presence, refresh_chat_list_only, refresh_contacts,
-    refresh_folder_tabs, tr,
+    AppState, AppWindow, NodeRequest, PendingContactItem, avatar_index, avatar_initial,
+    display_name_for, ensure_conversation, format_time, now_millis, patch_chat_presence,
+    refresh_chat_list_only, refresh_contacts, refresh_folder_tabs, tr,
 };
 
 /// App-state keys in the encrypted store; the legacy file
@@ -549,15 +549,18 @@ pub fn refresh_pending_contacts(app: &AppWindow, state: &AppState) {
     let items: Vec<PendingContactItem> = state.contact_book.lock().map_or_default(|book| {
         book.pending_incoming()
             .into_iter()
-            .map(|entry| PendingContactItem {
-                name: SharedString::from(
-                    entry
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| display_name_for(state, &entry.peer_id)),
-                ),
-                peer_id: SharedString::from(entry.peer_id.clone()),
-                greeting: SharedString::from(entry.greeting.clone().unwrap_or_default()),
+            .map(|entry| {
+                let name = entry
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| display_name_for(state, &entry.peer_id));
+                PendingContactItem {
+                    initial: SharedString::from(avatar_initial(&name)),
+                    avatar_index: avatar_index(&entry.peer_id),
+                    name: SharedString::from(name),
+                    peer_id: SharedString::from(entry.peer_id.clone()),
+                    greeting: SharedString::from(entry.greeting.clone().unwrap_or_default()),
+                }
             })
             .collect()
     });

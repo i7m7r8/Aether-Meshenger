@@ -351,6 +351,17 @@ pub(crate) fn is_published(state: &AppState, message_id: Uuid) -> bool {
     load_outbox(state).contains(message_id)
 }
 
+/// Whether any of `message_ids` already has a live DHT
+/// mailbox deposit (one outbox load for the whole set —
+/// the retry chip asks once per refresh, not per row).
+pub(crate) fn any_published(state: &AppState, message_ids: &[Uuid]) -> bool {
+    if message_ids.is_empty() {
+        return false;
+    }
+    let book = load_outbox(state);
+    message_ids.iter().any(|id| book.contains(*id))
+}
+
 /// Live storage-health aggregate for the constellation
 /// line, from the encrypted seed + health books.
 pub(crate) fn storage_summary(state: &AppState) -> StorageHealthSummary {

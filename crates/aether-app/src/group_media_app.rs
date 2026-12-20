@@ -448,6 +448,7 @@ async fn try_live_delivery(state: &Arc<AppState>, deposit: &GroupMediaDeposit) -
     };
     send_chunks_reader_async(
         state,
+        None,
         &addr,
         &deposit.member_id,
         group_id,
