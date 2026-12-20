@@ -216,6 +216,18 @@ fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) {
 /// After adding a contact by invite/QR: record + send the
 /// contact request (accept from the other side is enough).
 pub fn request_contact(state: &AppState, peer_id: &str, conversation_id: Uuid) {
+    // Already accepted (re-adding an existing contact): do
+    // not send a fresh request — the book would hand back
+    // the old request frame and the peer would re-notify.
+    // A crossed PendingIncoming still goes through: the
+    // book turns our request into the accept.
+    if state
+        .contact_book
+        .lock()
+        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::Accepted))
+    {
+        return;
+    }
     let display_name = state
         .store
         .settings()
@@ -235,6 +247,65 @@ pub fn request_contact(state: &AppState, peer_id: &str, conversation_id: Uuid) {
         save_contact_book(state);
         send_contact_frame(state, peer_id, &frame);
         crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
+    }
+}
+
+/// Retransmit every still-pending outgoing contact request
+/// (throttled to one round per 15 s, called from the node
+/// tick). The first send is best-effort and routinely races
+/// session establishment — no ratchet yet means the frame is
+/// dropped — or a stale address; without retransmission the
+/// request never arrives, the peer gets no notification, and
+/// the sender waits forever. When no session exists yet the
+/// handshake is (re)started on a worker thread first; the
+/// next round sends over the fresh session. Duplicate
+/// requests are harmless receiver-side (adopted ids, no
+/// second notification), and an already-accepted peer
+/// re-sends its accept, which also heals a lost accept.
+pub fn resend_pending_requests(state: &Arc<AppState>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_ROUND_MILLIS: AtomicU64 = AtomicU64::new(0);
+    let now = now_millis();
+    let last = LAST_ROUND_MILLIS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 15_000
+        || LAST_ROUND_MILLIS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
+        book.pending_outgoing()
+            .into_iter()
+            .map(|entry| entry.peer_id.clone())
+            .collect()
+    });
+    for peer_id in pending {
+        if state.session.has_session(&peer_id) {
+            // Rebuild the identical request frame (same
+            // request/conversation ids) and send it again.
+            let display_name = state
+                .store
+                .settings()
+                .map_or_default(|settings| settings.display_name);
+            let frame = state.contact_book.lock().ok().and_then(|mut book| {
+                book.request(&state.local_peer_id, &peer_id, Some(&display_name), None)
+                    .ok()
+            });
+            if let Some(frame) = frame {
+                send_contact_frame(state, &peer_id, &frame);
+            }
+        } else {
+            // No ratchet yet: (re)start identity exchange +
+            // handshake off the tick thread (DHT lookup can
+            // block); a later round sends the request.
+            let state = state.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::establish_peer_session(&state, &peer_id) {
+                    warn!("contact request session setup for {peer_id} deferred: {e}");
+                }
+            });
+        }
     }
 }
 
@@ -406,9 +477,48 @@ fn on_contact_outcome(
             // learned update) converges both sides.
             crate::capabilities_app::send_advertisement(state, conversation_id, &peer_id);
         }
-        ContactOutcome::Declined { .. }
-        | ContactOutcome::Blocked { .. }
-        | ContactOutcome::Ignored { .. } => {}
+        ContactOutcome::Declined { .. } | ContactOutcome::Blocked { .. } => {}
+        ContactOutcome::Ignored { peer_id, .. } => {
+            // A request arriving again from a peer we already
+            // accepted means our accept frame was lost: re-send
+            // it, or they stay pending (and cannot call/message)
+            // while we show accepted. A duplicate still-pending
+            // request re-notifies, so a request whose first
+            // notification was suppressed/missed surfaces again
+            // on the sender's retransmission round.
+            if frame.action == aether_messaging::contact::ContactAction::Request {
+                let accept = state
+                    .contact_book
+                    .lock()
+                    .ok()
+                    .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id));
+                if let Some(accept) = accept {
+                    send_contact_frame(state, &peer_id, &accept);
+                } else if state
+                    .contact_book
+                    .lock()
+                    .is_ok_and(|book| book.state(&peer_id) == Some(ContactState::PendingIncoming))
+                    && state
+                        .extra_settings
+                        .lock()
+                        .map_or(true, |guard| guard.notifications)
+                {
+                    let name = display_name_for(state, &peer_id);
+                    let mut request = aether_push::NotificationRequest::plain_with_kind(
+                        aether_push::NotificationKind::ContactRequest,
+                        &name,
+                        tr(
+                            state,
+                            "Contact request — tap to accept",
+                            "যোগাযোগের অনুরোধ — গ্রহণ করতে ট্যাপ করুন",
+                        ),
+                        &frame.conversation_id.to_string(),
+                    );
+                    request.labels.summary = tr(state, "New messages", "নতুন বার্তা").to_string();
+                    state.push.notify_request(request);
+                }
+            }
+        }
     }
     // Whatever just changed in the book (request received,
     // accepted, declined, blocked) converges on own devices.
