@@ -69,7 +69,6 @@ fn duration_label(millis: i64, bn: bool) -> String {
 
 fn route_name(kind: RouteKind, bn: bool) -> &'static str {
     match kind {
-        RouteKind::Lan => pick(bn, "Same Wi-Fi (LAN)", "একই Wi-Fi (LAN)"),
         RouteKind::Direct => pick(bn, "Direct P2P", "সরাসরি P2P"),
         RouteKind::Relay => pick(bn, "Peer relay", "পিয়ার রিলে"),
         RouteKind::Unknown => pick(
@@ -82,11 +81,6 @@ fn route_name(kind: RouteKind, bn: bool) -> &'static str {
 
 fn route_what(kind: RouteKind, bn: bool) -> &'static str {
     match kind {
-        RouteKind::Lan => pick(
-            bn,
-            "straight over the local network",
-            "লোকাল নেটওয়ার্ক দিয়ে সরাসরি",
-        ),
         RouteKind::Direct => pick(
             bn,
             "straight to their device, no one in between",

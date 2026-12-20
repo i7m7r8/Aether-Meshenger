@@ -60,9 +60,8 @@ use aether_messaging::{
 #[cfg(test)]
 use aether_messaging::{FileTransfer, Reassembler};
 use aether_p2p::{
-    DHT_BOOTSTRAP_NODES, DhtStatus, HandshakeFrame, IncomingFrame, KnownPeerCache, MdnsDiscovery,
-    MdnsStatus, Node, PeerInfo, advertise_port, safety_number_for_invite,
-    safety_number_from_public_identity,
+    DHT_BOOTSTRAP_NODES, DhtStatus, HandshakeFrame, IncomingFrame, KnownPeerCache, Node, PeerInfo,
+    safety_number_for_invite, safety_number_from_public_identity,
 };
 use aether_push::{PushEndpoint, PushManager};
 use aether_store::Store;
@@ -1438,17 +1437,6 @@ pub struct ExtraSettings {
     /// silently left off.
     #[serde(default = "default_use_dht")]
     pub use_dht: bool,
-    /// Whether LAN mDNS discovery/advertisement runs.
-    /// **Off by default** (owner directive 2026-12-20: focus
-    /// online DHT call/messaging; LAN temporarily disabled).
-    /// The feature is kept whole behind this toggle: turning
-    /// it on in Settings restores mDNS browse + advertisement
-    /// on the next launch. A missing key (every install saved
-    /// before this toggle existed) parses as off, which is
-    /// exactly the temporary-disable intent; an explicit
-    /// opt-in afterwards sticks.
-    #[serde(default)]
-    pub use_lan_discovery: bool,
     /// Whether the first-run DHT notice still needs showing (see
     /// [`DHT_NOTICE_TEXT`]). Set by the migration in
     /// [`load_extra_settings`] for settings saved before DHT
@@ -1770,7 +1758,7 @@ fn is_bn(state: &AppState) -> bool {
 
 /// Process-wide mirror of the UI language for status/error
 /// strings generated without an `AppState` handle (anyhow
-/// messages, DHT/mDNS status text, busy lines). Kept in sync
+/// messages, DHT status text, busy lines). Kept in sync
 /// by [`is_bn`], which every refresh path calls; the language
 /// callback repaints after flipping it.
 static UI_BN: AtomicBool = AtomicBool::new(false);
@@ -1859,6 +1847,25 @@ pub(crate) fn open_calls_from_notification(state: &Arc<AppState>) {
         if let Some(app) = weak.upgrade() {
             app.set_current_page(SharedString::from("calls"));
             calls_app::refresh_calls(&app, &state);
+        }
+    });
+}
+
+/// Open Contacts from a contact-request notification tap:
+/// the pending request (accept/decline) lives there, so the
+/// tap must land on it — before this it only brought the app
+/// forward wherever it happened to be, and the request was
+/// nowhere to be seen.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>) {
+    let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
+    let Some(weak) = weak else { return };
+    let state = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_current_page(SharedString::from("contacts"));
+            refresh_contacts(&app, &state);
+            contact_presence::refresh_pending_contacts(&app, &state);
         }
     });
 }
@@ -2296,24 +2303,6 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "DHT: off" => Some("DHT: বন্ধ"),
         "DHT: starting" => Some("DHT: শুরু হচ্ছে"),
         "DHT: working" => Some("DHT: চলছে"),
-        "LAN discovery is starting…" => Some("LAN আবিষ্কার শুরু হচ্ছে…"),
-        "LAN discovery will start after a restart." => Some("LAN আবিষ্কার পুনরায় চালুর পর শুরু হবে।"),
-        "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi." => {
-            Some(
-                "LAN আবিষ্কার বন্ধ — বদলে অনলাইন DHT আবিষ্কার ব্যবহৃত হচ্ছে। Wi-Fi-তে কাছের পিয়ার খুঁজতে Settings-এ LAN আবিষ্কার চালু করুন।",
-            )
-        }
-        "LAN discovery is unavailable on this device — add peers with an invite instead." => {
-            Some("এই ডিভাইসে LAN আবিষ্কার পাওয়া যাচ্ছে না — বদলে invite দিয়ে পিয়ার যোগ করুন।")
-        }
-        "Searching the LAN… the Wi-Fi multicast lock is not held, so nearby peers may not appear — add peers with an invite instead." => {
-            Some(
-                "LAN-এ খোঁজা হচ্ছে… Wi-Fi multicast lock ধরা নেই, কাছের পিয়ার নাও দেখাতে পারে — বদলে invite দিয়ে পিয়ার যোগ করুন।",
-            )
-        }
-        "LAN discovery is down — the mDNS daemon stopped; add peers with an invite instead." => {
-            Some("LAN আবিষ্কার বন্ধ — mDNS daemon থেমেছে; বদলে invite দিয়ে পিয়ার যোগ করুন।")
-        }
         "No safety number — peer did not share a fingerprint" => {
             Some("সেফটি নম্বর নেই — পিয়ার fingerprint শেয়ার করেনি")
         }
@@ -2530,14 +2519,9 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         ("DHT: starting", "DHT: শুরু হচ্ছে"),
         ("DHT: off", "DHT: বন্ধ"),
         (
-            "LAN discovery is up but joined no Wi-Fi network, so nearby peers cannot be found",
-            "LAN আবিষ্কার চালু, কিন্তু কোনো Wi-Fi নেটওয়ার্কে যোগ হয়নি, তাই কাছের পিয়ার পাওয়া যাবে না",
-        ),
-        (
             " — check Wi-Fi, or add peers with an invite instead.",
             " — Wi-Fi যাচাই করুন, অথবা invite দিয়ে পিয়ার যোগ করুন।",
         ),
-        ("the mDNS socket could not bind", "mDNS socket bind করা যায়নি"),
         (" fix ±", " অবস্থান ±"),
         (
             " — tap a duration below to share it, or edit the coordinates to share them as manual instead.",
@@ -2561,30 +2545,6 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         }
     }
     for (en_prefix, bn_prefix, en_suffix, bn_suffix) in [
-        (
-            "LAN discovery could not start: ",
-            "LAN আবিষ্কার শুরু করা যায়নি: ",
-            " — add peers with an invite instead.",
-            " — বদলে invite দিয়ে পিয়ার যোগ করুন।",
-        ),
-        (
-            "LAN discovery cannot work — ",
-            "LAN আবিষ্কার কাজ করবে না — ",
-            "; add peers with an invite instead.",
-            "; বদলে invite দিয়ে পিয়ার যোগ করুন।",
-        ),
-        (
-            "LAN discovery is working on ",
-            "LAN আবিষ্কার চলছে: ",
-            ".",
-            "।",
-        ),
-        (
-            "LAN discovery is up on ",
-            "LAN আবিষ্কার চালু: ",
-            ", but the Wi-Fi multicast lock is not held, so nearby peers may not appear — add peers with an invite instead.",
-            ", কিন্তু Wi-Fi multicast lock ধরা নেই, কাছের পিয়ার নাও দেখাতে পারে — বদলে invite দিয়ে পিয়ার যোগ করুন।",
-        ),
         (
             "Online — direct P2P, no server · ",
             "অনলাইন — সরাসরি P2P, সার্ভার নেই · ",
@@ -2627,7 +2587,6 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
             " · যাচাই করা",
         ),
         ("Safety number: ", "সেফটি নম্বর: ", "", ""),
-        ("LAN peer ", "LAN পিয়ার ", "", ""),
         ("Group ", "গ্রুপ ", "", ""),
         ("Forwarded from ", "ফরোয়ার্ড করেছেন ", "", ""),
         ("disappears in ", "মুছে যাবে ", "", ""),
@@ -2718,12 +2677,6 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         ("invalid peer id ", "অবৈধ পিয়ার আইডি ", "", ""),
         ("unknown group ", "অজানা গ্রুপ ", "", ""),
         ("no dialable address for ", "ডায়াল করার ঠিকানা নেই: ", "", ""),
-        (
-            "LAN peer ",
-            "LAN পিয়ার ",
-            " is no longer nearby",
-            " আর কাছে নেই",
-        ),
         (
             "sticker pack ",
             "স্টিকার প্যাক ",
@@ -2999,7 +2952,7 @@ fn default_use_stun() -> bool {
 /// predate DHT-by-default, until they dismiss it. It states the
 /// public-record trade-off in plain language and names the way
 /// out (turn DHT off in Settings).
-pub const DHT_NOTICE_TEXT: &str = "DHT discovery is now on by default: this device publishes its direct IP addresses (including LAN addresses) and its push wake endpoint in a public signed record on the BitTorrent mainline DHT, refreshed about every 15 minutes, so anyone who knows your endpoint ID can find you — and you can find others worldwide with no server. In DHT mode the app also asks public STUN servers (Google and Cloudflare) for this device's public address at launch; they learn that address and nothing else. No message or call content is ever stored on the DHT. Turn DHT off below if you would rather stay findable only by invite or on your LAN.";
+pub const DHT_NOTICE_TEXT: &str = "DHT discovery is now on by default: this device publishes its direct IP addresses and its push wake endpoint in a public signed record on the BitTorrent mainline DHT, refreshed about every 15 minutes, so anyone who knows your endpoint ID can find you — and you can find others worldwide with no server. In DHT mode the app also asks public STUN servers (Google and Cloudflare) for this device's public address at launch; they learn that address and nothing else. No message or call content is ever stored on the DHT. Turn DHT off below if you would rather stay findable only by invite.";
 
 impl Default for ExtraSettings {
     fn default() -> Self {
@@ -3009,7 +2962,6 @@ impl Default for ExtraSettings {
             use_stun: true,
             stun_default_migrated: true,
             use_dht: true,
-            use_lan_discovery: false,
             dht_notice_pending: false,
             language: default_language(),
             presence_privacy: default_presence_privacy(),
@@ -3967,6 +3919,14 @@ enum NodeRequest {
     /// conversation only, and the flush runs at once instead
     /// of waiting for the periodic cycle. Fire-and-forget.
     ForceRetryQueued { conversation_id: Uuid },
+    /// Deposit every queued direct message of one
+    /// conversation to the public DHT mailbox right now
+    /// (a send just queued: no address, dial failure, or
+    /// no session yet). Deposit-first, no live re-dial:
+    /// the initial attempt already failed, and the
+    /// recipient dedupes by message id if the periodic
+    /// live flush later wins. Fire-and-forget.
+    DepositQueued { conversation_id: Uuid },
 }
 
 /// What one P2P send attempt established, from
@@ -4189,31 +4149,9 @@ pub struct AppState {
     /// needs these keys; an invite carries only the fingerprint,
     /// never the keys themselves.
     peer_identities: Mutex<HashMap<String, PublicIdentity>>,
-    /// Identity fingerprints expected for peers, from v2 invites
-    /// and mDNS TXT records. An exchanged identity whose
+    /// Identity fingerprints expected for peers, from v2 invites. An exchanged identity whose
     /// fingerprint does not match the expected one is rejected.
     expected_fingerprints: Mutex<HashMap<String, String>>,
-    /// LAN peers discovered by the mDNS browser, keyed by
-    /// endpoint id hex. Empty when nothing is on the LAN (or when
-    /// mDNS is unavailable); never faked.
-    lan_peers: Mutex<HashMap<String, PeerInfo>>,
-    /// Whether the mDNS browser started successfully.
-    mdns_available: Mutex<bool>,
-    /// Why mDNS is unavailable, when it is: the exact error from
-    /// `start_mdns` (daemon failed to start / advertisement failed
-    /// / browse failed). `None` when mDNS is running.
-    mdns_error: Mutex<Option<String>>,
-    /// Whether the Android Wi-Fi multicast lock is held (Android
-    /// only in effect; always `true` elsewhere). A running daemon
-    /// without the lock discovers nothing on Android.
-    mdns_lock_held: Mutex<bool>,
-    /// Current mDNS (LAN discovery) status text for the Settings
-    /// page: the three-state snapshot ("down" / "up but joined
-    /// no LAN interface" / "working on <iface>") plus the
-    /// multicast-lock state (see `mdns_status_from_snapshot`).
-    /// Set after `start_mdns` and refreshed by the node task
-    /// from the daemon snapshot (see `refresh_mdns_status`).
-    mdns_status: Mutex<String>,
     /// Handshake frames that arrived before the sender's public
     /// identity did, keyed by peer id: processed as soon as the
     /// identity exchange lands.
@@ -4397,7 +4335,7 @@ pub struct AppState {
     /// relay session (the TURN-like CGNAT path).
     call_relay_media_live: Arc<AtomicBool>,
     /// When the current call connected (ICE reached Connected,
-    /// see `poll_call_and_mdns`): the call-duration clock starts
+    /// see `poll_call`): the call-duration clock starts
     /// here, never when dialing starts. `None` before connect and
     /// after the call ends, so a stale timestamp can never time
     /// the next call.
@@ -4421,25 +4359,11 @@ pub struct AppState {
     /// Speaker button; only the Android button reads it (the
     /// button is hidden on desktop, which has no `AudioManager`).
     call_speakerphone: AtomicBool,
-    /// mDNS discovery handle, kept alive in app state: dropping it
-    /// unregisters the advertisement and stops browsing. The node
-    /// task re-registers through it when the node's direct
-    /// addresses arrive or change.
-    mdns_discovery: Mutex<Option<MdnsDiscovery>>,
-    /// Full name of the current mDNS registration, for
-    /// re-registration (see `reregister_mdns_if_needed`).
-    mdns_fullname: Mutex<Option<String>>,
-    /// Port the current mDNS registration advertises.
-    mdns_port: Mutex<u16>,
     /// Last time the online retry queue was flushed (millis).
     last_queue_flush_millis: Mutex<u64>,
     /// Last time pending reaction deliveries and pending
     /// per-member group deliveries were retried (millis).
     last_retry_flush_millis: Mutex<u64>,
-    /// Last time mDNS registration was checked (millis).
-    last_mdns_check_millis: Mutex<u64>,
-    /// Last time the mDNS status snapshot was taken (millis).
-    last_mdns_status_check_millis: Mutex<u64>,
     /// Live-location shares in progress (ours and peers'), in
     /// memory only: a share ends on restart by design, and
     /// coordinates are never persisted or logged (see
@@ -4782,55 +4706,6 @@ impl AppState {
         Some((en, bn))
     }
 
-    /// Current mDNS status text for the Settings page (see the
-    /// `mdns_status` field); `"LAN discovery is starting…"`
-    /// before `start_mdns` has run.
-    fn mdns_status_text(&self) -> String {
-        self.mdns_status
-            .lock()
-            .map_or_else(|_| String::new(), |guard| guard.clone())
-    }
-
-    /// Refresh the stored mDNS status from a fresh daemon
-    /// snapshot; returns the new text when it changed, so the
-    /// node task can push it to the UI. Throttled to one snapshot
-    /// every 30 s: the snapshot blocks up to 2 s on the daemon's
-    /// reply, and the daemon state only changes when interfaces
-    /// come and go. Returns `None` when no discovery handle
-    /// exists yet (mDNS never started) or when the text is
-    /// unchanged.
-    fn refresh_mdns_status(&self) -> Option<String> {
-        const MDNS_STATUS_REFRESH_INTERVAL_MILLIS: u64 = 30_000;
-        let now = now_millis();
-        let last = self
-            .last_mdns_status_check_millis
-            .lock()
-            .ok()
-            .map_or(0, |guard| *guard);
-        if now.saturating_sub(last) < MDNS_STATUS_REFRESH_INTERVAL_MILLIS {
-            return None;
-        }
-        if let Ok(mut guard) = self.last_mdns_status_check_millis.lock() {
-            *guard = now;
-        }
-        let lock_held = self.mdns_lock_held.lock().is_ok_and(|guard| *guard);
-        let current = match local_network_denied_text(self) {
-            Some(text) => text,
-            None => self.mdns_discovery.lock().ok().and_then(|guard| {
-                guard
-                    .as_ref()
-                    .and_then(MdnsDiscovery::daemon_status)
-                    .map(|status| mdns_status_from_snapshot(&status, lock_held))
-            })?,
-        };
-        let mut guard = self.mdns_status.lock().ok()?;
-        if *guard == current {
-            return None;
-        }
-        guard.clone_from(&current);
-        Some(current)
-    }
-
     /// Remember a peer's dialable address (from an invite, LAN
     /// discovery, or a DHT lookup) and persist it, so the next
     /// launch and the next send already know it. The persisted
@@ -5028,7 +4903,7 @@ impl AppState {
 // endpoint id and, in v2, the identity fingerprint. The keys are
 // exchanged in the clear over P2P first — public keys are public —
 // in a small JSON frame (`IdentityExchangeFrame`); the fingerprint
-// from the v2 invite or the mDNS TXT record is then checked against
+// from the v2 invite is then checked against
 // the exchanged identity, so a key that does not match the
 // fingerprint the user was given is rejected outright. When no
 // fingerprint was ever exchanged (v1 invite), the first exchange is
@@ -5290,7 +5165,7 @@ fn save_expected_fingerprints(
 }
 
 /// Record the identity fingerprint expected for a peer (from a v2
-/// invite or an mDNS TXT record) and persist it.
+/// invite) and persist it.
 fn record_expected_fingerprint(state: &AppState, peer_id: &str, fingerprint: &str) {
     let fingerprint = fingerprint.to_ascii_lowercase();
     let changed = match state.expected_fingerprints.lock() {
@@ -5316,7 +5191,7 @@ impl AppState {
     }
 
     /// The identity fingerprint expected for a peer, if a v2 invite
-    /// or mDNS advertisement supplied one.
+    /// supplied one.
     fn expected_fingerprint(&self, peer_id: &str) -> Option<String> {
         self.expected_fingerprints
             .lock()
@@ -5657,16 +5532,83 @@ fn send_public_identity(state: &AppState, addr: &iroh::EndpointAddr) -> bool {
     }
 }
 
-/// Send our public identity to a peer from an async context (the
-/// node task). Returns `true` on success.
-async fn send_public_identity_async(state: &AppState, addr: &iroh::EndpointAddr) -> bool {
+/// Send our public identity to a peer from the node task itself.
+/// Returns `true` on success.
+///
+/// This must dial through `node` directly, never through
+/// `send_envelope_async`: that queues a `NodeRequest::Send` for
+/// this very task and awaits its completion, so the reply could
+/// never be sent — the task stalled for the full 10 s timeout
+/// and the identity exchange (hence session, contact request
+/// and every queued message) deadlocked on first contact.
+async fn send_public_identity_async(
+    state: &AppState,
+    node: &Node,
+    addr: &iroh::EndpointAddr,
+) -> bool {
     match identity_exchange_bytes(state) {
-        Ok(bytes) => state.send_envelope_async(addr, &bytes).await,
+        Ok(bytes) => tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            node.send_to(addr.clone(), &bytes),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok()),
         Err(e) => {
             warn!("could not build public identity frame: {e}");
             false
         }
     }
+}
+
+/// Dialable address for replying to a peer that just contacted
+/// us: the known address when we have one, otherwise an
+/// id-only address. The dial path merges the route observed on
+/// the peer's incoming connection and resolves the id through
+/// the public DHT, so a first-contact peer we never added (no
+/// known address) can still be answered —
+/// requiring a known address here made identity exchange,
+/// session establishment and the contact request impossible
+/// until the receiver also added the sender by invite.
+fn reply_addr(state: &AppState, peer: &iroh::EndpointId) -> iroh::EndpointAddr {
+    state
+        .peer_addr(&peer.to_string())
+        .unwrap_or_else(|| iroh::EndpointAddr::new(*peer))
+}
+
+/// Whether an identity reply to `peer_id` may go out now.
+/// A new identity always gets a reply; a repeat identity from
+/// a peer we still have no session with also does (they are
+/// re-sending because our earlier reply never landed — the
+/// stuck-clock first-contact case), throttled per peer so two
+/// session-less peers cannot identity ping-pong in a tight
+/// loop. With a session established no reply is needed.
+fn identity_reply_due(state: &AppState, peer_id: &str, is_new: bool) -> bool {
+    if is_new {
+        return true;
+    }
+    if state.session.has_session(peer_id) {
+        return false;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_REPLY: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    static LAST_PRUNE_MILLIS: AtomicU64 = AtomicU64::new(0);
+    let now = now_millis();
+    let Ok(mut guard) = LAST_REPLY.lock() else {
+        return true;
+    };
+    let map = guard.get_or_insert_with(HashMap::new);
+    if now.saturating_sub(LAST_PRUNE_MILLIS.load(Ordering::Relaxed)) >= 60_000 {
+        LAST_PRUNE_MILLIS.store(now, Ordering::Relaxed);
+        map.retain(|_, at| now.saturating_sub(*at) < 60_000);
+    }
+    if map
+        .get(peer_id)
+        .is_some_and(|at| now.saturating_sub(*at) < 10_000)
+    {
+        return false;
+    }
+    map.insert(peer_id.to_string(), now);
+    true
 }
 
 /// Establish the Double Ratchet session for a peer if none exists,
@@ -5685,6 +5627,51 @@ async fn send_public_identity_async(state: &AppState, addr: &iroh::EndpointAddr)
 ///
 /// Returns an error only when the handshake itself cannot be
 /// started (bad peer keys) or the node task is gone.
+/// Whether an address set holds a globally routable IP (not
+/// private / CGNAT / link-local / loopback): an invite or
+/// username add that captured only LAN addresses has no route
+/// to the peer once either side leaves that LAN, so dialling
+/// it as-is strands handshake/message/call in retry while the
+/// peer is online elsewhere.
+fn addr_has_global_ip(addr: &iroh::EndpointAddr) -> bool {
+    addr.ip_addrs().any(|socket| match socket.ip() {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !(v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        std::net::IpAddr::V6(v6) => !v6.is_loopback() && (v6.segments()[0] & 0xfe00) != 0xfc00,
+    })
+}
+
+/// Throttle for the stale-global-address DHT refresh in
+/// [`establish_peer_session`]: one lookup per peer per 30 s,
+/// so the 2 s call-session retry loop cannot queue a 10 s
+/// DHT lookup on the serial node task every round.
+fn dht_addr_refresh_due(peer_id: &str) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    static LAST_PRUNE_MILLIS: AtomicU64 = AtomicU64::new(0);
+    let now = now_millis();
+    let Ok(mut guard) = LAST.lock() else {
+        return true;
+    };
+    let map = guard.get_or_insert_with(HashMap::new);
+    if now.saturating_sub(LAST_PRUNE_MILLIS.load(Ordering::Relaxed)) >= 60_000 {
+        LAST_PRUNE_MILLIS.store(now, Ordering::Relaxed);
+        map.retain(|_, at| now.saturating_sub(*at) < 60_000);
+    }
+    if map
+        .get(peer_id)
+        .is_some_and(|at| now.saturating_sub(*at) < 30_000)
+    {
+        return false;
+    }
+    map.insert(peer_id.to_string(), now);
+    true
+}
+
 pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyhow::Result<()> {
     if state.session.has_session(peer_endpoint_id) && !state.session.pq_rekey_due(peer_endpoint_id)
     {
@@ -5706,8 +5693,41 @@ pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyho
         return Ok(());
     }
     let addr = match state.peer_addr(peer_endpoint_id) {
-        // A known direct address: dial it, as today.
-        Some(addr) if addr.ip_addrs().next().is_some() => addr,
+        // A known global address can still be stale (invite
+        // captured the peer's reflexive IP:port on another
+        // network; they are online elsewhere now). Dialling
+        // only that dead candidate burned the whole call
+        // session-setup window in serial 10 s dials while
+        // the peer's fresh DHT record sat unread. Refresh
+        // through the public DHT at most once per peer per
+        // 30 s and merge fresh candidates ahead of the
+        // known set; between refreshes dial known as-is.
+        Some(addr) if addr_has_global_ip(&addr) && !dht_addr_refresh_due(peer_endpoint_id) => addr,
+        // Known but LAN/CGNAT-only (invite captured on one
+        // WiFi, username candidate from that LAN): resolve the
+        // peer's current endpoint through the public DHT and
+        // merge, keeping the LAN address as same-network
+        // fallback. Dialling the stale private address alone
+        // was the "peer online, message never leaves" wedge.
+        // A failed lookup is negative-cached, so this does not
+        // stall every send; the merged global address also
+        // stops later calls from looking up again.
+        Some(addr) if addr.ip_addrs().next().is_some() => {
+            match state.lookup_peer_via_dht(peer_endpoint_id) {
+                Some(found) => {
+                    let mut merged = iroh::EndpointAddr::new(found.id);
+                    for relay in found.relay_urls().chain(addr.relay_urls()).take(16) {
+                        merged = merged.with_relay_url(relay.clone());
+                    }
+                    for socket in found.ip_addrs().chain(addr.ip_addrs()).take(128) {
+                        merged = merged.with_ip_addr(*socket);
+                    }
+                    state.remember_peer_addr(peer_endpoint_id, &merged);
+                    merged
+                }
+                None => addr,
+            }
+        }
         // No address at all, or an id-only address (a bare
         // endpoint id from a v1 invite, or a peer added by ID):
         // try the DHT lookup. When DHT is off this returns
@@ -5763,6 +5783,94 @@ pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyho
     Ok(())
 }
 
+/// Self-heal a peer route/session that queued mail is waiting
+/// on, on a worker thread (DHT lookup and establishment block
+/// on the node task, and the queue flush runs on that task).
+/// Throttled to one attempt per peer per 15 s.
+///
+/// The queued flush used to assume both a ratchet session and
+/// a fresh dial address already existed: with no session the
+/// flush encrypt failed every cycle, with a stale invite
+/// address the dial failed every cycle, and neither path ever
+/// re-ran the DHT lookup or the handshake — the message sat
+/// on the clock with "online retry" forever even while the
+/// peer was online on the public DHT. This drives, in order:
+/// fresh DHT candidates, identity exchange + handshake, a
+/// short wait for the session, then the pending contact
+/// request re-send over the fresh session (the request frame
+/// is ratchet-encrypted, so it cannot precede the session;
+/// without it the receiver's accepted-contact gate drops the
+/// message and no request notification ever shows).
+pub(crate) fn heal_peer_route_and_session(state: &Arc<AppState>, peer_id: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_HEAL: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    static LAST_PRUNE_MILLIS: AtomicU64 = AtomicU64::new(0);
+    let now = now_millis();
+    {
+        let Ok(mut guard) = LAST_HEAL.lock() else {
+            return;
+        };
+        let map = guard.get_or_insert_with(HashMap::new);
+        if now.saturating_sub(LAST_PRUNE_MILLIS.load(Ordering::Relaxed)) >= 60_000 {
+            LAST_PRUNE_MILLIS.store(now, Ordering::Relaxed);
+            map.retain(|_, at| now.saturating_sub(*at) < 60_000);
+        }
+        if map
+            .get(peer_id)
+            .is_some_and(|at| now.saturating_sub(*at) < 15_000)
+        {
+            return;
+        }
+        map.insert(peer_id.to_string(), now);
+    }
+    let state = Arc::clone(state);
+    let peer_id = peer_id.to_string();
+    std::thread::spawn(move || {
+        // Fresh candidates first: a stale invite/LAN address
+        // must not shadow the peer's current DHT record.
+        let _ = state.lookup_peer_via_dht(&peer_id);
+        if let Err(e) = establish_peer_session(&state, &peer_id) {
+            warn!("queued-mail session heal for {peer_id} deferred: {e}");
+            return;
+        }
+        // The Respond completes asynchronously on the node
+        // task; wait briefly so the contact request below can
+        // ride the fresh session in the same heal round.
+        for _ in 0..50 {
+            if state.session.has_session(&peer_id) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if !state.session.has_session(&peer_id) {
+            return;
+        }
+        let pending = state.contact_book.lock().is_ok_and(|book| {
+            matches!(
+                book.state(&peer_id),
+                Some(
+                    aether_messaging::contact::ContactState::PendingOutgoing
+                        | aether_messaging::contact::ContactState::PendingIncoming
+                )
+            )
+        });
+        if pending
+            && let Some(conversation) = state
+                .store
+                .list_conversations()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|record| {
+                    record.kind == "direct"
+                        && record.members.iter().any(|member| member == &peer_id)
+                })
+            && let Ok(conversation_id) = Uuid::parse_str(&conversation.id)
+        {
+            contact_presence::request_contact(&state, &peer_id, conversation_id);
+        }
+    });
+}
+
 /// Handle one incoming handshake frame from a peer (the node task
 /// owns the node, so replies go out over it directly). An Initiate
 /// is accepted and its Respond frame sent back with
@@ -5781,9 +5889,8 @@ async fn handle_incoming_handshake(
         if let Ok(mut pending) = state.pending_handshake_frames.lock() {
             pending.insert(peer_id.clone(), frame.payload.clone());
         }
-        if let Some(addr) = state.peer_addr(&peer_id) {
-            send_public_identity_async(state, &addr).await;
-        }
+        let addr = reply_addr(state, &frame.peer);
+        send_public_identity_async(state, node, &addr).await;
         warn!("handshake frame from {peer_id} held until their public identity arrives");
         return false;
     }
@@ -5884,21 +5991,26 @@ async fn handle_identity_exchange(
         // safety-change alert the header banner must show.
         return true;
     }
-    if is_new {
-        if let Some(addr) = state.peer_addr(&peer_id) {
-            send_public_identity_async(state, &addr).await;
-        }
-        if let Some(payload) = take_pending_handshake_frame(state, &peer_id) {
-            return handle_incoming_handshake(
-                state,
-                node,
-                IncomingFrame {
-                    peer: *peer,
-                    payload,
-                },
-            )
-            .await;
-        }
+    // Reply with our identity even when theirs is not new but
+    // no session exists yet: they re-sent because our reply
+    // never landed, and without it they cannot initiate, the
+    // contact request cannot be encrypted, and their queued
+    // messages sit on the clock forever. The reply goes to
+    // the observed/id-only route when we never added them.
+    if identity_reply_due(state, &peer_id, is_new) {
+        let addr = reply_addr(state, peer);
+        send_public_identity_async(state, node, &addr).await;
+    }
+    if let Some(payload) = take_pending_handshake_frame(state, &peer_id) {
+        return handle_incoming_handshake(
+            state,
+            node,
+            IncomingFrame {
+                peer: *peer,
+                payload,
+            },
+        )
+        .await;
     }
     // Identity arrival is the moment a session *can* start,
     // but nothing used to start it: both sides exchanged
@@ -6778,278 +6890,7 @@ fn handle_group_message_frame(
 }
 
 // ---------------------------------------------------------------------------
-// mDNS LAN discovery
 // ---------------------------------------------------------------------------
-
-/// Start the mDNS browser and advertise this node on the LAN with
-/// its identity fingerprint, so nearby peers can discover it and
-/// compute a real safety number. `endpoint_addr` is the node's
-/// address from [`Node::addr`]: the advertised port comes from its
-/// first IPv4 direct address, so LAN peers learn a dialable
-/// `LAN_IP:port` (see [`advertise_port`]). Returns the discovery
-/// handle (kept alive by the caller for the life of the app) and the
-/// browse receiver the node task polls. Either is `None` when mDNS
-/// is unavailable — discovery is best-effort and the app works
-/// without it.
-/// Start mDNS discovery and advertisement. The discovery handle,
-/// registration name and advertised port are kept in app state:
-/// dropping the handle would unregister the advertisement and stop
-/// browsing, and the node task re-registers through it when the
-/// node's direct addresses arrive or change. Returns the browse
-/// receiver for the node task, or `None` when mDNS is unavailable.
-/// Record why mDNS is unavailable, so the UI can show the reason
-/// instead of a bare "unavailable".
-fn set_mdns_error(state: &AppState, reason: &str) {
-    if let Ok(mut guard) = state.mdns_error.lock() {
-        *guard = Some(reason.to_string());
-    }
-    // The Settings status paints the same reason: a failed start
-    // must not leave "starting…" on the page forever.
-    if let Ok(mut guard) = state.mdns_status.lock() {
-        *guard =
-            format!("LAN discovery could not start: {reason} — add peers with an invite instead.");
-    }
-}
-
-/// Set the mDNS status text (Settings page + LAN list source of
-/// truth) from a fresh daemon snapshot.
-/// EN/BN status when Android 17 local-network permission is
-/// denied: LAN/mDNS traffic is blocked by the OS, so say so
-/// honestly instead of "working". `None` when LAN is allowed
-/// (desktop, API < 37, or permission granted).
-fn local_network_denied_text(state: &AppState) -> Option<String> {
-    if crate::android::local_network_access_granted() {
-        return None;
-    }
-    Some(
-        tr(
-            state,
-            "LAN discovery is off — local network permission was not granted. Enable it in Settings → Apps → AetherMesh → Permissions → Nearby devices, or add peers with an invite instead.",
-            "LAN আবিষ্কার বন্ধ — স্থানীয় নেটওয়ার্ক অনুমতি দেওয়া হয়নি। সেটিংস → অ্যাপ → AetherMesh → অনুমতি → কাছের ডিভাইস থেকে চালু করুন, অথবা invite দিয়ে পিয়ার যোগ করুন।",
-        )
-        .to_string(),
-    )
-}
-
-fn set_mdns_status_from_snapshot(state: &AppState, status: &MdnsStatus) {
-    let lock_held = state.mdns_lock_held.lock().is_ok_and(|guard| *guard);
-    let text = local_network_denied_text(state)
-        .unwrap_or_else(|| mdns_status_from_snapshot(status, lock_held));
-    if let Ok(mut guard) = state.mdns_status.lock() {
-        *guard = text;
-    }
-}
-
-fn start_mdns(
-    state: &Arc<AppState>,
-    endpoint_addr: &iroh::EndpointAddr,
-) -> Option<tokio::sync::mpsc::Receiver<PeerInfo>> {
-    // mDNS multicast packets are dropped by Android's Wi-Fi stack
-    // without a multicast lock, so acquire it BEFORE the daemon
-    // starts advertising or browsing. (Previously the lock was
-    // acquired after register+browse, so the first announcement
-    // went out unprotected and the first browse saw nothing.)
-    #[cfg(target_os = "android")]
-    let lock_held = crate::android::acquire_multicast_lock();
-    #[cfg(not(target_os = "android"))]
-    let lock_held = true;
-    if let Ok(mut guard) = state.mdns_lock_held.lock() {
-        *guard = lock_held;
-    }
-    if !lock_held {
-        warn!("Wi-Fi multicast lock not acquired; LAN discovery may find nothing");
-    }
-    let Ok(endpoint_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
-        let reason = "no node endpoint id".to_string();
-        warn!("mDNS discovery skipped: {reason}");
-        set_mdns_error(state, &reason);
-        return None;
-    };
-    let discovery = match MdnsDiscovery::new() {
-        Ok(discovery) => discovery,
-        Err(e) => {
-            let reason = format!("mDNS daemon failed to start: {e}");
-            warn!("mDNS discovery unavailable: {e}");
-            set_mdns_error(state, &reason);
-            return None;
-        }
-    };
-    let port = advertise_port(endpoint_addr);
-    if port == 0 {
-        warn!(
-            "mDNS advertising port 0: the endpoint has no IPv4 direct address yet — LAN peers will learn an undiallable address until the endpoint reports one"
-        );
-    }
-    let fullname =
-        match discovery.register_with_fingerprint(endpoint_id, port, Some(&state.fingerprint)) {
-            Ok(fullname) => fullname,
-            Err(e) => {
-                let reason = format!("mDNS advertisement failed: {e}");
-                warn!("mDNS advertisement failed: {e}");
-                set_mdns_error(state, &reason);
-                return None;
-            }
-        };
-    if let Ok(mut guard) = state.mdns_discovery.lock() {
-        *guard = Some(discovery);
-    }
-    if let Ok(mut guard) = state.mdns_fullname.lock() {
-        *guard = Some(fullname);
-    }
-    if let Ok(mut guard) = state.mdns_port.lock() {
-        *guard = port;
-    }
-    // The discovery handle is in state now; borrow it back for the
-    // browse channel.
-    let guard = state.mdns_discovery.lock().ok()?;
-    let discovery = guard.as_ref()?;
-    let receiver = match discovery.browse() {
-        Ok(receiver) => receiver,
-        Err(e) => {
-            let reason = format!("mDNS browse failed: {e}");
-            warn!("mDNS browse failed: {e}");
-            set_mdns_error(state, &reason);
-            return None;
-        }
-    };
-    drop(guard);
-    if let Ok(mut available) = state.mdns_available.lock() {
-        *available = true;
-    }
-    if let Ok(mut error) = state.mdns_error.lock() {
-        *error = None;
-    }
-    // Log the daemon's real state (bound sockets, joined LAN
-    // interfaces, join errors) so logcat shows whether discovery
-    // can actually see the LAN, not just that it started — and
-    // paint the same three-state snapshot on the Settings page.
-    if let Ok(guard) = state.mdns_discovery.lock()
-        && let Some(discovery) = guard.as_ref()
-        && let Some(status) = discovery.daemon_status()
-    {
-        info!(
-            "mDNS daemon status: ipv4_bound={} ipv6_bound={} joined_lan={:?} join_errors={:?} shutdown={}",
-            status.ipv4_bound,
-            status.ipv6_bound,
-            status.joined_lan_ipv4_interfaces,
-            status.ipv4_join_errors,
-            status.daemon_shutdown
-        );
-        set_mdns_status_from_snapshot(state, &status);
-    }
-    info!("mDNS browser started; advertising this node on the LAN");
-    Some(receiver)
-}
-
-/// Merge one discovered LAN peer into state: remember its dialable
-/// address and expected fingerprint, and fill in the safety number
-/// of an existing contact when the fingerprint is new. Returns
-/// `true` when the peer is newly discovered (the UI list changed).
-fn merge_lan_peer(state: &AppState, peer: PeerInfo) -> bool {
-    let peer_id = peer.id.to_string();
-    if peer_id == state.local_peer_id {
-        return false;
-    }
-    if let Some(fingerprint) = &peer.identity_fingerprint {
-        // mDNS is unauthenticated: anyone on the LAN can
-        // advertise another peer's id with their own
-        // fingerprint. It may seed an expectation where none
-        // exists, but must never overwrite one pinned from an
-        // invite / exchanged identity.
-        if state.expected_fingerprint(&peer_id).is_none()
-            && state.peer_public_identity(&peer_id).is_none()
-        {
-            record_expected_fingerprint(state, &peer_id, fingerprint);
-        }
-        // Only fill a safety number from an advertisement
-        // that agrees with what we already pinned/exchanged.
-        let fingerprint_trusted = state
-            .expected_fingerprint(&peer_id)
-            .is_none_or(|expected| expected.eq_ignore_ascii_case(fingerprint))
-            && state
-                .peer_public_identity(&peer_id)
-                .is_none_or(|identity| identity.fingerprint().eq_ignore_ascii_case(fingerprint));
-        if fingerprint_trusted && let Ok(contacts) = state.store.list_contacts() {
-            for mut contact in contacts {
-                if contact.peer_id == peer_id
-                    && contact.safety_number.is_none()
-                    && let Some(number) =
-                        safety_number_for_invite(&state.fingerprint, Some(fingerprint))
-                {
-                    contact.safety_number = Some(number);
-                    if let Err(e) = state.store.put_contact(&contact) {
-                        warn!("could not store safety number: {e}");
-                    }
-                }
-            }
-        }
-    }
-    // Merge, never overwrite: an mDNS sighting carries only
-    // direct addresses, so replacing the known address used
-    // to drop the peer's relay URL (and any invite/DHT
-    // addresses) — the peer showed "Online · LAN" while every
-    // dial went to a bare direct address that might be stale.
-    // Fresh LAN addresses go first, existing ones stay as
-    // fallback, relay URLs are preserved.
-    if let Ok(mut known) = state.known_peers.lock() {
-        let mut addr = iroh::EndpointAddr::new(peer.id);
-        for socket in &peer.direct_addresses {
-            addr = addr.with_ip_addr(*socket);
-        }
-        if let Some(existing) = known.get(&peer_id) {
-            for relay in existing.relay_urls() {
-                addr = addr.with_relay_url(relay.clone());
-            }
-            for socket in existing.ip_addrs() {
-                if !peer.direct_addresses.contains(socket) {
-                    addr = addr.with_ip_addr(*socket);
-                }
-            }
-        }
-        known.insert(peer_id.clone(), addr);
-    }
-    // A fresh LAN sighting proves reachability now: drop any
-    // learned delivery retry gate so queued / unreceipted
-    // mail flushes on the next cycle instead of waiting out
-    // a delay learned while the peer was away.
-    delivery_planner_app::clear_gate(state, &peer_id);
-    match state.lan_peers.lock() {
-        Ok(mut guard) => {
-            let is_new = !guard.contains_key(&peer_id);
-            guard.insert(peer_id.clone(), peer);
-            drop(guard);
-            if is_new {
-                relay_forward_app::on_encounter(state, &peer_id);
-            }
-            is_new
-        }
-        Err(_) => false,
-    }
-}
-
-/// Add a discovered LAN peer as a contact, through the same path as
-/// a pasted invite: the invite is built from the discovered
-/// address, with the fingerprint when the peer advertised one, so
-/// a v2 invite (and its safety number) is what gets stored.
-///
-/// # Errors
-///
-/// Returns an error when the peer is no longer nearby or the
-/// contact cannot be added.
-fn add_lan_peer(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
-    let peer = state
-        .lan_peers
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(peer_id).cloned())
-        .ok_or_else(|| anyhow::anyhow!("LAN peer {peer_id} is no longer nearby"))?;
-    let mut addr = iroh::EndpointAddr::new(peer.id);
-    for socket in &peer.direct_addresses {
-        addr = addr.with_ip_addr(*socket);
-    }
-    let invite = KnownPeerCache::format_invite(&addr, peer.identity_fingerprint.as_deref());
-    add_contact(state, &invite, "")
-}
 
 /// Display name for a peer id: the contact's display name, "Me"
 /// for the local peer, or the first 12 hex chars. One contact
@@ -7064,87 +6905,6 @@ fn display_name_for(state: &AppState, peer_id: &str) -> String {
         || peer_id.chars().take(12).collect(),
         |contact| contact.display_name.clone(),
     )
-}
-
-/// Refresh the "Nearby on LAN" list and its status line from the
-/// discovered peers.
-fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
-    let mut peers: Vec<PeerInfo> = state
-        .lan_peers
-        .lock()
-        .map_or_default(|guard| guard.values().cloned().collect());
-    peers.sort_by_key(|peer| peer.id.to_string());
-    let peer_count = peers.len();
-    let items: Vec<LanPeerItem> = peers
-        .iter()
-        .enumerate()
-        .map(|(index, peer)| {
-            let id = peer.id.to_string();
-            let name = peer
-                .display_name
-                .clone()
-                .unwrap_or_else(|| format!("LAN peer {}", id.chars().take(12).collect::<String>()));
-            let safety = peer
-                .identity_fingerprint
-                .as_deref()
-                .and_then(|fingerprint| {
-                    safety_number_for_invite(&state.fingerprint, Some(fingerprint))
-                })
-                .unwrap_or_else(|| {
-                    "No safety number — peer did not share a fingerprint".to_string()
-                });
-            // Constellation star position: every nearby peer
-            // plots, however many there are (golden-angle
-            // spiral, no slot cap).
-            let (plot_x, plot_y) = constellation_app::plot_position(index, peer_count);
-            LanPeerItem {
-                initial: SharedString::from(peer_initial(&name)),
-                avatar_index: avatar_index(&id),
-                name: SharedString::from(localise_ui(name)),
-                peer_id: SharedString::from(id),
-                safety_number: SharedString::from(localise_ui(safety)),
-                plot_x,
-                plot_y,
-            }
-        })
-        .collect();
-    let count = items.len();
-    app.set_lan_peers(ModelRc::new(VecModel::from(items)));
-    let available = state.mdns_available.lock().is_ok_and(|guard| *guard);
-    let lock_held = state.mdns_lock_held.lock().is_ok_and(|guard| *guard);
-    let reason = state.mdns_error.lock().ok().and_then(|guard| guard.clone());
-    let lan_enabled = state
-        .extra_settings
-        .lock()
-        .is_ok_and(|guard| guard.use_lan_discovery);
-    let status = if !lan_enabled {
-        "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi.".to_string()
-    } else if !available {
-        match reason {
-            Some(reason) => format!(
-                "LAN discovery could not start: {reason} — add peers with an invite instead."
-            ),
-            None => {
-                "LAN discovery is unavailable on this device — add peers with an invite instead."
-                    .to_string()
-            }
-        }
-    } else if count == 0 && !lock_held {
-        "Searching the LAN… the Wi-Fi multicast lock is not held, so nearby peers may not appear — add peers with an invite instead.".to_string()
-    } else if count == 0 {
-        tr(
-            state,
-            "Searching the LAN for nearby aether peers… none found yet.",
-            "LAN-এ কাছের aether পিয়ার খুঁজছে… এখনো পাওয়া যায়নি।",
-        )
-        .to_string()
-    } else if is_bn(state) {
-        format!("LAN-এ {count} জন কাছের পিয়ার।")
-    } else {
-        format!("{count} nearby peer(s) on the LAN.")
-    };
-    app.set_lan_status(SharedString::from(localise_ui(status)));
-    refresh_node_pill(app, state);
 }
 
 /// Refresh the Create Group screen: the member picker (contacts
@@ -7462,7 +7222,6 @@ fn reject_channel_join(state: &AppState, channel_id: Uuid, peer: &str) -> anyhow
 fn wire_groups(app: &AppWindow, state: &Arc<AppState>) {
     wire_group_form(app, state);
     wire_group_edit(app, state);
-    wire_lan_peers(app, state);
 }
 
 /// Wire the Create Group form: create, member picker, edit, and
@@ -7607,43 +7366,6 @@ fn wire_group_edit(app: &AppWindow, state: &Arc<AppState>) {
                 Err(e) => show_error(&weak_for_done, &e.to_string()),
             },
         );
-    });
-}
-
-/// Wire the "Nearby on LAN" list: add a discovered peer, and
-/// refresh the list.
-fn wire_lan_peers(app: &AppWindow, state: &Arc<AppState>) {
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_add_lan_peer(move |peer_id| {
-        // `add_lan_peer` funnels into `add_contact`, which dials
-        // the peer (see `on_add_contact`): run it on a worker
-        // thread so tapping a LAN peer cannot freeze the UI.
-        let peer_id = peer_id.to_string();
-        let weak_for_done = weak.clone();
-        let state_for_done = state_clone.clone();
-        let state_for_work = state_clone.clone();
-        run_in_background(
-            weak.clone(),
-            move || add_lan_peer(&state_for_work, peer_id.as_str()),
-            move |app, result| match result {
-                Ok(()) => {
-                    clear_error(&weak_for_done);
-                    refresh_chats(app, &state_for_done);
-                    refresh_messages(app, &state_for_done);
-                    refresh_lan_peers(app, &state_for_done);
-                }
-                Err(e) => show_error(&weak_for_done, &e.to_string()),
-            },
-        );
-    });
-
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_refresh_lan_peers(move || {
-        if let Some(app) = weak.upgrade() {
-            refresh_lan_peers(&app, &state_clone);
-        }
     });
 }
 
@@ -8774,68 +8496,22 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
     Image::default()
 }
 
-/// How fresh an mDNS sighting must be to count as "online
-/// now". LAN peers are never pruned from the map, so presence
-/// is gated on `last_seen_millis` — a peer seen an hour ago
-/// shows no dot and no "online" label, never a fake one.
-const PRESENCE_FRESH_MILLIS: u64 = 180_000;
-
-/// Real-source presence for one peer: `(known, online, label)`.
-/// Known only from a fresh LAN sighting (online) or an older
-/// LAN sighting (last-seen label, dot grey). No sighting at
-/// all = unknown: no dot, empty label.
+/// Real-source presence for one peer: `(known, online, label)`
+/// from the online presence heartbeat only. No heartbeat =
+/// unknown: no dot, empty label, never a fake one.
 fn presence_for(state: &AppState, peer_id: &str) -> (bool, bool, String) {
-    if let Some(presence) = contact_presence::presence_label(state, peer_id) {
-        return presence;
-    }
-    let seen = state
-        .lan_peers
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(peer_id).map(|peer| peer.last_seen_millis));
-    match seen {
-        Some(millis)
-            if millis > 0 && now_millis().saturating_sub(millis) <= PRESENCE_FRESH_MILLIS =>
-        {
-            (
-                true,
-                true,
-                tr(state, "Online · LAN", "অনলাইন · LAN").to_string(),
-            )
-        }
-        Some(millis) if millis > 0 => (
-            true,
-            false,
-            format!(
-                "{} {}",
-                tr(state, "Last seen on LAN", "LAN-এ শেষ দেখা"),
-                format_time(millis)
-            ),
-        ),
-        _ => (false, false, String::new()),
-    }
+    contact_presence::presence_label(state, peer_id).unwrap_or((false, false, String::new()))
 }
 
 /// Node health pill state + localised label, from the real
-/// DHT status text and LAN peer count. Counts shown are only
-/// ones we actually know (nearby LAN peers).
+/// DHT status text.
 fn refresh_node_pill(app: &AppWindow, state: &AppState) {
-    let lan_count = state.lan_peers.lock().map_or(0, |guard| guard.len());
     let dht = state.dht_status_text();
     let dht_ready = dht.contains("working") || dht.contains("ready") || dht.contains("Ready");
-    let (node_state, label) = if dht_ready || lan_count > 0 {
+    let (node_state, label) = if dht_ready {
         (
             "ready",
-            if lan_count > 0 {
-                format!(
-                    "{} · {} {}",
-                    tr(state, "Node ready", "নোড প্রস্তুত"),
-                    lan_count,
-                    tr(state, "nearby", "কাছে")
-                )
-            } else {
-                tr(state, "Node ready · no server", "নোড প্রস্তুত · সার্ভার নেই").to_string()
-            },
+            tr(state, "Node ready · no server", "নোড প্রস্তুত · সার্ভার নেই").to_string(),
         )
     } else if dht.is_empty() || dht.contains("starting") {
         (
@@ -8843,17 +8519,13 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
             tr(state, "Finding peers…", "পিয়ার খুঁজছে…").to_string(),
         )
     } else {
-        (
-            "off",
-            tr(state, "Offline — local only", "অফলাইন — শুধু লোকাল").to_string(),
-        )
+        ("off", tr(state, "Offline", "অফলাইন").to_string())
     };
     app.set_node_state(SharedString::from(node_state));
     app.set_node_label(SharedString::from(localise_ui(label)));
     app.set_constellation_summary(SharedString::from(constellation_app::summary(
         UI_BN.load(Ordering::Relaxed),
         node_state,
-        lan_count,
     )));
     relay_map_app::refresh(app, state);
     quic_diagnostics_app::refresh(app, state);
@@ -11130,7 +10802,7 @@ fn peer_initial(name: &str) -> String {
 /// Clear the call-duration connect timestamp: the clock belongs
 /// to one call only, so a new call and a ended call both reset it
 /// (the clock itself only starts again at ICE Connected — see
-/// `poll_call_and_mdns`).
+/// `poll_call`).
 fn clear_call_connected_at(state: &AppState) {
     if let Ok(mut guard) = state.call_connected_at.lock() {
         *guard = None;
@@ -12082,6 +11754,23 @@ pub fn split_long_text(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Ask the node task to deposit this conversation's
+/// queued direct messages to the public DHT mailbox
+/// immediately instead of waiting for the periodic
+/// flush (15 s cadence, planner gate, online window).
+/// The send that just queued already tried live delivery
+/// and failed (or had no address / no session), so the
+/// sealed DHT copy is the fastest honest path left: the
+/// recipient fetches it on their next online poll even
+/// if this device goes offline, and dedupes by id if a
+/// later live flush also lands. A full node queue drops
+/// the request — the periodic flush still deposits.
+pub(crate) fn request_immediate_dht_deposit(state: &AppState, conversation_id: Uuid) {
+    let _ = state
+        .node_tx
+        .try_send(NodeRequest::DepositQueued { conversation_id });
+}
+
 pub(crate) fn send_text_to_conversation(
     state: &AppState,
     conversation_id: Uuid,
@@ -12177,13 +11866,18 @@ fn send_text_part_to_conversation(
         .or_else(|| current_peer_id(state))
         .ok_or_else(|| anyhow::anyhow!("no peer for this conversation"))?;
     if !state.session.has_session(&peer_id) {
-        // No ratchet session yet: start the handshake / identity
-        // exchange and keep the message locally as Queued. The
-        // ratchet does not exist, so `send_text` would fail before
-        // persisting anything and the message would be lost.
-        establish_peer_session(state, &peer_id)?;
-        contact_presence::request_contact(state, &peer_id, conversation_id);
+        // No ratchet session yet: keep the message locally as
+        // Queued FIRST, then start the handshake / identity
+        // exchange. The ratchet does not exist, so `send_text`
+        // would fail before persisting anything and the message
+        // would be lost — and an establishment error must not
+        // lose it either: the queued flush heals the session
+        // and sends it once the handshake lands.
         let _ = queue_text_locally(state, conversation_id, text, expires_at, None);
+        contact_presence::request_contact(state, &peer_id, conversation_id);
+        if let Err(e) = establish_peer_session(state, &peer_id) {
+            info!("message queued; session setup for {peer_id} deferred: {e}");
+        }
         // A linked device of the peer may already have a
         // session even when the primary does not; its copy
         // is gated receiver-side on the accepted identity.
@@ -12191,6 +11885,11 @@ fn send_text_part_to_conversation(
             fan_text_copies_to_peer_devices(state, &peer_id, &record);
         }
         touch_conversation(state, conversation_id);
+        // Deposit at once if the session lands before the
+        // node task handles this; without a session secret
+        // the deposit honestly cannot seal yet and the
+        // flush after handshake establishment deposits.
+        request_immediate_dht_deposit(state, conversation_id);
         info!("message queued locally; secure session with {peer_id} is being set up");
         return Ok(());
     }
@@ -12203,6 +11902,11 @@ fn send_text_part_to_conversation(
             info!("message queued, send failed: {error}");
         } else {
             info!("message sent over P2P");
+        }
+        if !sent {
+            // Live dial failed: sealed DHT mailbox copy now,
+            // not after the retry gate / online window.
+            request_immediate_dht_deposit(state, conversation_id);
         }
         if let Some(record) = latest_own_message(state, conversation_id, text) {
             set_message_status(state, &record, if sent { "sent" } else { "queued" });
@@ -12228,6 +11932,10 @@ fn send_text_part_to_conversation(
                 .session
                 .send_text_with_expiry(conversation_id, text, &[0u8; 32], expires_at)?;
         info!("message queued ({} in queue)", state.session.queued_count());
+        // No dialable address: DHT mailbox deposit now —
+        // the recipient sees it on their next online even
+        // if this device goes offline first.
+        request_immediate_dht_deposit(state, conversation_id);
         // Primary unreachable does not mean the identity is:
         // its linked devices may be online now.
         if let Some(record) = latest_own_message(state, conversation_id, text) {
@@ -14116,6 +13824,12 @@ fn send_media_source_to(
         send_composer_action_to(state, conversation_id, action, false);
     }
     set_message_status(state, &record, if sent { "sent" } else { "queued" });
+    if !sent && !is_group {
+        // Direct media queued: deposit the actual bytes to
+        // the DHT mailbox now (bulk policy still honoured
+        // inside the deposit), not on a later flush.
+        request_immediate_dht_deposit(state, conversation_id);
+    }
     info!("media {file_name} ({kind}) stored, {total_chunks} chunks, sent={sent}");
     Ok(())
 }
@@ -14222,6 +13936,7 @@ async fn send_chunks_async(
 ) -> bool {
     send_chunks_reader_async(
         state,
+        None,
         addr,
         peer_id,
         conversation_id,
@@ -14242,9 +13957,18 @@ async fn send_chunks_async(
 /// file chunk-by-chunk instead of loading it whole. Reads are
 /// 64 KiB blocking reads between awaited sends — bounded and
 /// brief, never a whole-file buffer.
+///
+/// `node` is `Some` when the caller runs on the node task
+/// (the offline-queue flush): frames then dial through the
+/// node directly. Queueing them via `send_envelope_async`
+/// from that task awaited a request only that task could
+/// serve, so every chunk timed out after 10 s and queued
+/// media never flushed. Worker-context callers pass `None`
+/// and keep the queued-request path.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn send_chunks_reader_async<R: std::io::Read>(
     state: &AppState,
+    node: Option<&Node>,
     addr: &iroh::EndpointAddr,
     peer_id: &str,
     conversation_id: Uuid,
@@ -14278,7 +14002,16 @@ pub(crate) async fn send_chunks_reader_async<R: std::io::Read>(
         let Some(frame) = frame else {
             return false;
         };
-        if !state.send_envelope_async(addr, &frame).await {
+        let sent = match node {
+            Some(node) => tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                node.send_to(addr.clone(), &frame),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok()),
+            None => state.send_envelope_async(addr, &frame).await,
+        };
+        if !sent {
             return false;
         }
     }
@@ -14689,45 +14422,6 @@ fn dht_status_full(node: &Node) -> String {
     }
 }
 
-/// Three-state mDNS status text from a daemon snapshot (see
-/// [`MdnsStatus`]): daemon down, daemon up but joined to no LAN
-/// interface, or daemon up and joined — plus the Android
-/// multicast-lock state, which decides whether packets actually
-/// flow even when the daemon joined. The snapshot is the only
-/// honest source: `register` / `browse` return `Ok` even when no
-/// interface ever joined the group.
-fn mdns_status_from_snapshot(status: &MdnsStatus, lock_held: bool) -> String {
-    if status.daemon_shutdown {
-        return "LAN discovery is down — the mDNS daemon stopped; add peers with an invite instead."
-            .to_string();
-    }
-    if !status.ipv4_bound {
-        let reason = status
-            .ipv4_bind_error
-            .as_deref()
-            .unwrap_or("the mDNS socket could not bind");
-        return format!("LAN discovery cannot work — {reason}; add peers with an invite instead.");
-    }
-    if status.joined_lan_ipv4_interfaces.is_empty() {
-        let mut text =
-            "LAN discovery is up but joined no Wi-Fi network, so nearby peers cannot be found"
-                .to_string();
-        if !status.ipv4_join_errors.is_empty() {
-            use std::fmt::Write as _;
-            let _ = write!(text, " ({})", status.ipv4_join_errors.join("; "));
-        }
-        text.push_str(" — check Wi-Fi, or add peers with an invite instead.");
-        return text;
-    }
-    let ifaces = status.joined_lan_ipv4_interfaces.join(", ");
-    if !lock_held {
-        return format!(
-            "LAN discovery is up on {ifaces}, but the Wi-Fi multicast lock is not held, so nearby peers may not appear — add peers with an invite instead."
-        );
-    }
-    format!("LAN discovery is working on {ifaces}.")
-}
-
 /// Inventory of the network endpoints each connectivity mode may
 /// contact, as `(mode, endpoints)` pairs. This is the no-server
 /// proof in code form (see `default_path_contacts_no_central_server`):
@@ -14784,7 +14478,6 @@ pub fn network_endpoint_inventory(
                     "stun1.l.google.com:19302 (STUN reflexive probe, DHT mode)".to_string(),
                     "default public STUN servers for calls (srflx NAT discovery)".to_string(),
                     "api.github.com (automatic update check at launch)".to_string(),
-                    "LAN mDNS broadcast (endpoint id + identity fingerprint)".to_string(),
                     "installed UnifiedPush distributor, if any (wake pings)".to_string(),
                 ])
                 .collect(),
@@ -15139,11 +14832,6 @@ fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow
         known_peers: Mutex::new(known_peers),
         peer_identities: Mutex::new(peer_identities),
         expected_fingerprints: Mutex::new(expected_fingerprints),
-        lan_peers: Mutex::new(HashMap::new()),
-        mdns_available: Mutex::new(false),
-        mdns_error: Mutex::new(None),
-        mdns_lock_held: Mutex::new(true),
-        mdns_status: Mutex::new("LAN discovery is starting…".to_string()),
         pending_handshake_frames: Mutex::new(HashMap::new()),
         handshake_inflight: Mutex::new(HashMap::new()),
         peer_typing: Mutex::new(HashMap::new()),
@@ -15186,13 +14874,8 @@ fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow
         call_video: Mutex::new(None),
         remote_sharing_screen: AtomicBool::new(false),
         call_speakerphone: AtomicBool::new(true),
-        mdns_discovery: Mutex::new(None),
-        mdns_fullname: Mutex::new(None),
-        mdns_port: Mutex::new(0),
         last_queue_flush_millis: Mutex::new(0),
         last_retry_flush_millis: Mutex::new(0),
-        last_mdns_check_millis: Mutex::new(0),
-        last_mdns_status_check_millis: Mutex::new(0),
         prekey_status: Mutex::new(String::new()),
         last_prekey_status_check_millis: Mutex::new(0),
         location_tracker: Mutex::new(aether_messaging::location::LiveLocationTracker::new()),
@@ -15703,6 +15386,59 @@ pub fn stop_mesh_vpn(state: &AppState) -> bool {
 /// explicit attempt after the window.
 use aether_messaging::ONLINE_RETRY_WINDOW_MILLIS;
 
+/// Refresh a queued peer's dial address through the public
+/// DHT when the known set has no global route (stale LAN-only
+/// invite/username address). Runs on the node task, so it
+/// uses `node.find_peer_*` directly — the blocking
+/// `lookup_peer_via_dht` would deadlock against this task.
+/// Failures share the 60 s negative cache so a flush round
+/// with many queued rows pays at most one lookup per peer.
+async fn refresh_addr_if_no_global(
+    state: &Arc<AppState>,
+    node: &Node,
+    peer_id: &str,
+    addr: iroh::EndpointAddr,
+) -> iroh::EndpointAddr {
+    if addr_has_global_ip(&addr) || !state.dht_enabled() {
+        return addr;
+    }
+    if let Ok(guard) = state.dht_lookup_negative.lock()
+        && let Some(when) = guard.get(peer_id)
+        && when.elapsed() < DHT_LOOKUP_NEGATIVE_TTL
+    {
+        return addr;
+    }
+    let Ok(endpoint_id) = peer_id.parse::<iroh::EndpointId>() else {
+        return addr;
+    };
+    match node
+        .find_peer_info_with_timeout(endpoint_id, DHT_APP_LOOKUP_TIMEOUT)
+        .await
+    {
+        Some((found, push_endpoint)) => {
+            if let Some(endpoint) = push_endpoint {
+                crate::push::note_peer_push_endpoint(state, peer_id, &endpoint);
+            }
+            let mut merged = iroh::EndpointAddr::new(found.id);
+            for relay in found.relay_urls().chain(addr.relay_urls()).take(16) {
+                merged = merged.with_relay_url(relay.clone());
+            }
+            for socket in found.ip_addrs().chain(addr.ip_addrs()).take(128) {
+                merged = merged.with_ip_addr(*socket);
+            }
+            state.remember_peer_addr(peer_id, &merged);
+            info!("queued flush: DHT endpoint refresh merged for {peer_id}");
+            merged
+        }
+        None => {
+            if let Ok(mut guard) = state.dht_lookup_negative.lock() {
+                guard.insert(peer_id.to_string(), std::time::Instant::now());
+            }
+            addr
+        }
+    }
+}
+
 /// Flush online-retry messages to peers reachable now: store
 /// records with status "queued" sent by us inside
 /// [`ONLINE_RETRY_WINDOW_MILLIS`], rebuilt with the same id
@@ -15786,6 +15522,42 @@ fn flush_device_copies(state: &Arc<AppState>, record: &MessageRecord, peer_id: &
     });
 }
 
+/// Deposit every own queued direct message of one
+/// conversation to the public DHT mailbox now. Returns
+/// how many deposits are live on the DHT afterwards.
+/// Group/channel rows are skipped (per-member pending
+/// deliveries and group-media deposits own those), as
+/// are rows that cannot be rebuilt; a deposit that
+/// cannot seal yet (no session secret, DHT off, slots
+/// full, bulk-deferred media) leaves the row queued for
+/// the periodic flush, never dropped.
+async fn deposit_queued_for_conversation(state: &Arc<AppState>, conversation_id: Uuid) -> usize {
+    let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) else {
+        return 0;
+    };
+    let Ok(records) = state.store.list_messages() else {
+        return 0;
+    };
+    let mut deposited = 0;
+    for record in records {
+        if record.sender_id != state.local_peer_id
+            || record.status != "queued"
+            || record.conversation_id != conversation_id.to_string()
+        {
+            continue;
+        }
+        let Some(message) = Message::from_record(&record)
+            .or_else(|| aether_messaging::forward::message_from_record(&state.store, &record))
+        else {
+            continue;
+        };
+        if dht_mailbox_app::publish_queued(state, &message, &peer_id).await {
+            deposited += 1;
+        }
+    }
+    deposited
+}
+
 /// [`flush_queued_messages`], optionally forcing one
 /// conversation past the planner retry gate and the
 /// battery/network bulk deferral — the user explicitly tapped
@@ -15851,6 +15623,17 @@ async fn flush_queued_messages_forced(
             // passed (that silently dropped group copies).
             continue;
         };
+        if !state.session.has_session(&peer_id) {
+            // No ratchet yet: encrypting (live or DHT mailbox)
+            // cannot succeed, so dialling/publishing here only
+            // burned a failure cycle every 15 s while the row
+            // sat on the clock. Heal instead — fresh DHT
+            // candidates, identity exchange, handshake, then
+            // the pending contact request — and let the next
+            // flush send over the established session.
+            heal_peer_route_and_session(state, &peer_id);
+            continue;
+        }
         // No-miss rule: passing the online retry window must
         // never by itself fail a queued message. First make
         // sure a public-DHT mailbox deposit holds a copy
@@ -15878,21 +15661,25 @@ async fn flush_queued_messages_forced(
         if unreceipted_sent && !forced_early && !presence_for(state, &peer_id).1 {
             // Peer not present now: do not dial into the void
             // for a message that may already be delivered
-            // with only its receipt lost. Past the online
-            // window, deposit to the DHT mailbox instead —
-            // the recipient dedupes a duplicate and acks, so
-            // a lost receipt can no longer strand the row on
-            // a single tick if presence never fires again.
-            if age_millis > ONLINE_RETRY_WINDOW_MILLIS {
-                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
-            }
+            // with only its receipt lost. Deposit to the DHT
+            // mailbox immediately instead of waiting out the
+            // online window — the recipient dedupes a
+            // duplicate and acks, so a lost receipt can no
+            // longer strand the row on a single tick if
+            // presence never fires again. Already-published
+            // deposits no-op inside `publish_queued`.
+            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             continue;
         }
         let Some(addr) = state.peer_addr(&peer_id) else {
             // No live address: publish to the public DHT
             // mailbox (instant send, seen on next online;
             // keeper keeps copies seeded until ack/expiry).
-            // Media deposits the actual bytes streamed.
+            // Media deposits the actual bytes streamed. Also
+            // resolve the peer's current address from the DHT
+            // so the next flush can dial them live instead of
+            // depositing forever.
+            heal_peer_route_and_session(state, &peer_id);
             dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             continue;
         };
@@ -15902,8 +15689,19 @@ async fn flush_queued_messages_forced(
         // time; the record stays queued meanwhile. A forced
         // (Send now) conversation dials anyway.
         if !forced && !delivery_planner_app::may_flush_now(state, &peer_id) {
+            // The gate parks the live dial, never the DHT
+            // mailbox: deposit now so a gated peer still
+            // gets the sealed copy on their next online
+            // (and a slot freed by an ack is refilled at
+            // once instead of after the gate expires).
+            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             continue;
         }
+        // Stale LAN-only known address: refresh the peer's
+        // current endpoint from the public DHT before dialling
+        // (merged + persisted), instead of retrying a private
+        // address from another network forever.
+        let addr = refresh_addr_if_no_global(state, node, &peer_id, addr).await;
         // Queued media resends header + chunks before the
         // envelope at every size — small media used to flush
         // envelope-only and be marked sent while the
@@ -15956,6 +15754,7 @@ async fn flush_queued_messages_forced(
                         Ok(file) => {
                             send_chunks_reader_async(
                                 state,
+                                Some(node),
                                 &addr,
                                 &peer_id,
                                 message.conversation_id,
@@ -16102,6 +15901,11 @@ async fn flush_queued_messages_forced(
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
+                // The known address may be stale (network/IP
+                // churn): refresh it from the public DHT so
+                // the next flush dials the peer's current
+                // endpoint, not the dead one forever.
+                heal_peer_route_and_session(state, &peer_id);
                 // Direct path failed: try the live peer-relay
                 // fallback, and deposit the sealed envelope to
                 // the public DHT mailbox (no peer custody) so
@@ -16119,6 +15923,7 @@ async fn flush_queued_messages_forced(
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
+                heal_peer_route_and_session(state, &peer_id);
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     if route == aether_messaging::delivery_planner::RouteKind::Relay {
                         relay_forward_app::dial_relay_for_message(state, &message);
@@ -16135,76 +15940,6 @@ async fn flush_queued_messages_forced(
         info!("flushed {sent} queued message(s)");
     }
     sent
-}
-
-/// Re-register the mDNS advertisement when the node's direct
-/// addresses arrive or change. Checked at most once every 2 s
-/// (the node task calls this every loop). A port-0 node is left
-/// alone: there is still nothing dialable to advertise.
-fn reregister_mdns_if_needed(state: &Arc<AppState>, node: &Node) {
-    let now = now_millis();
-    let last = state
-        .last_mdns_check_millis
-        .lock()
-        .ok()
-        .map_or(0, |guard| *guard);
-    // Battery policy LAN cadence once registered; before the
-    // first registration check fast so the node becomes
-    // LAN-findable as soon as an address exists.
-    let registered = state.mdns_port.lock().is_ok_and(|guard| *guard != 0);
-    let interval_millis = if registered {
-        state.node_schedule.lock().map_or(60_000, |guard| {
-            u64::try_from(guard.lan_discovery_interval.as_millis()).unwrap_or(60_000)
-        })
-    } else {
-        2_000
-    };
-    if now.saturating_sub(last) < interval_millis {
-        return;
-    }
-    if let Ok(mut guard) = state.last_mdns_check_millis.lock() {
-        *guard = now;
-    }
-    let port = advertise_port(&node.addr());
-    if port == 0 {
-        return;
-    }
-    let current = state.mdns_port.lock().ok().map_or(0, |guard| *guard);
-    if current == port {
-        return;
-    }
-    let Ok(endpoint_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
-        return;
-    };
-    // The handle is borrowed, not taken: it must stay in state.
-    // `MdnsDiscovery` is not `Clone`, so re-registration runs
-    // under the lock (the daemon calls are fast).
-    let Ok(mut discovery_guard) = state.mdns_discovery.lock() else {
-        return;
-    };
-    let Some(discovery) = discovery_guard.as_mut() else {
-        return;
-    };
-    if let Some(old) = state
-        .mdns_fullname
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-    {
-        let _ = discovery.unregister(&old);
-    }
-    match discovery.register_with_fingerprint(endpoint_id, port, Some(&state.fingerprint)) {
-        Ok(fullname) => {
-            if let Ok(mut guard) = state.mdns_fullname.lock() {
-                *guard = Some(fullname);
-            }
-            if let Ok(mut guard) = state.mdns_port.lock() {
-                *guard = port;
-            }
-            info!("mDNS re-registered advertising port {port}");
-        }
-        Err(e) => warn!("mDNS re-registration failed: {e}"),
-    }
 }
 
 /// Copy text to the system clipboard: `arboard` on desktop, the
@@ -17115,7 +16850,7 @@ async fn handle_call_signaling(
                 // caller hangs up, or the ring timeout expires
                 // the offer as missed (see
                 // `expire_pending_call_offer`, driven by
-                // `poll_call_and_mdns`): the player stays silent
+                // `poll_call`): the player stays silent
                 // when the phone is on silent / vibrate.
                 // An active notification profile silences the
                 // ring (allowed exceptions / allow-calls still
@@ -17923,7 +17658,7 @@ async fn handle_incoming_frame(
             }
             rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
                 return FrameOutcome::legacy(
-                    rendezvous_app::handle_frame(state, &frame.peer, &kind, value).await,
+                    rendezvous_app::handle_frame(state, node, &frame.peer, &kind, value).await,
                 );
             }
             "aether-group-message-v2" => {
@@ -18029,8 +17764,9 @@ async fn handle_ratchet_frame(
     // frame: it cannot be decrypted yet, and the peer retries.
     let peer_id = frame.peer.to_string();
     if !state.session.has_session(&peer_id) {
-        if let Some(addr) = state.peer_addr(&peer_id) {
-            send_public_identity_async(state, &addr).await;
+        if identity_reply_due(state, &peer_id, false) {
+            let addr = reply_addr(state, &frame.peer);
+            send_public_identity_async(state, node, &addr).await;
         }
         warn!("no session for {peer_id} yet; frame dropped, identity requested");
         return FrameOutcome::Ignored;
@@ -19889,9 +19625,11 @@ async fn send_scheduled_record(
                 // exactly like an immediate send. The deposit
                 // cannot seal without the session secret, so it
                 // lands on a later flush once the session does.
-                if let Err(e) = establish_peer_session(state, &peer_id) {
-                    info!("scheduled text session setup deferred: {e}");
-                }
+                // Heal on a worker thread: this runs on the node
+                // task, and establishment blocks on that task
+                // (identity send / DHT lookup), so inline it
+                // deadlocked until its timeouts and sent nothing.
+                heal_peer_route_and_session(state, &peer_id);
                 contact_presence::request_contact(state, &peer_id, conversation_id);
                 let queued = queue_text_locally(
                     state,
@@ -20251,7 +19989,7 @@ fn connection_watchdog_changed() -> bool {
 /// Poll call and queue state from the node task. Returns
 /// `(call UI changed, messages changed)`.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
-async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
+async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     // Group leg connected / newly failed transitions
     // refresh the call screen (roster + leg panel).
     let mut call_changed = group_call_app::poll_group_legs(state);
@@ -20410,8 +20148,6 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // session establishment / stale addresses and was lost
     // silently, so no request notification ever arrived.
     contact_presence::resend_pending_requests(state);
-    // mDNS re-registration (throttled inside).
-    reregister_mdns_if_needed(state, node);
     // Opt-in cover traffic: one decoy when a silence gap is due.
     cover_traffic_app::tick(state);
     // Auto-delete old media (Signal style, off by default):
@@ -20454,8 +20190,8 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     (call_changed, messages_changed)
 }
 
-// The node task is one event loop: node requests, mDNS browse,
-// incoming frames, and call/mDNS/queue polling. Splitting it
+// The node task is one event loop: node requests,
+// incoming frames, and call/queue polling. Splitting it
 // would scatter the loop's shared state across helpers.
 #[expect(clippy::too_many_lines)]
 async fn node_task(
@@ -20463,7 +20199,6 @@ async fn node_task(
     mut node: Node,
     mut rx: tokio::sync::mpsc::Receiver<NodeRequest>,
     weak: Weak<AppWindow>,
-    mut mdns_rx: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
 ) {
     // Last voice-timer text pushed to the UI, so the timer updates
     // once a second instead of every loop tick.
@@ -20501,7 +20236,6 @@ async fn node_task(
     // `select!` branch is disabled instead of spinning on
     // an immediately-ready `None`.
     let mut rx_open = true;
-    let mut mdns_open = mdns_rx.is_some();
     loop {
         // Drain pending send requests first.
         while let Some(request) = pending_request.take().or_else(|| rx.try_recv().ok()) {
@@ -20848,6 +20582,17 @@ async fn node_task(
                         }
                     }
                 }
+                NodeRequest::DepositQueued { conversation_id } => {
+                    // A send just queued: sealed DHT mailbox
+                    // copies at once, no live re-dial (the
+                    // first attempt already failed). Repaint
+                    // so the retry chip can show the deposit.
+                    let deposited = deposit_queued_for_conversation(&state, conversation_id).await;
+                    info!(
+                        "immediate DHT deposit for {conversation_id}: {deposited} message(s) deposited"
+                    );
+                    refresh_messages_from_event_loop(&state, &weak);
+                }
                 NodeRequest::ForceRetryQueued { conversation_id } => {
                     // Send now: flush at once, gate/deferral
                     // bypassed for this conversation. Repaint
@@ -20869,12 +20614,12 @@ async fn node_task(
                 }
             }
         }
-        // Poll the call and mDNS state (cheap checks, throttled
+        // Poll the call state (cheap checks, throttled
         // inside): ICE-connected -> mark the call connected,
         // ringing past the timeout -> fail it, node addresses
-        // changed -> re-register mDNS, queued messages -> flush.
+        // queued messages -> flush.
         // Any change refreshes the UI.
-        let (call_changed, mut messages_changed) = poll_call_and_mdns(&state, &node).await;
+        let (call_changed, mut messages_changed) = poll_call(&state, &node).await;
         // Retry due pending reaction deliveries and pending
         // per-member group deliveries (throttled to once per
         // `RETRY_FLUSH_INTERVAL_MILLIS`): a delivery or a
@@ -20916,17 +20661,6 @@ async fn node_task(
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     app.set_dht_status(SharedString::from(localise_ui(dht_text)));
-                }
-            });
-        }
-        // Same for the mDNS status: interfaces come and go, and
-        // the daemon snapshot (throttled inside) is the only
-        // honest source — push it when it changes.
-        if let Some(mdns_text) = state.refresh_mdns_status() {
-            let weak = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    app.set_mdns_status(SharedString::from(localise_ui(mdns_text)));
                 }
             });
         }
@@ -21087,40 +20821,9 @@ async fn node_task(
                 }
             });
         }
-        // Poll the mDNS browser (non-blocking): newly discovered
-        // LAN peers refresh the "Nearby on LAN" list.
-        if let Some(receiver) = mdns_rx.as_mut() {
-            let mut changed_peers: Vec<String> = Vec::new();
-            while let Ok(peer) = receiver.try_recv() {
-                let peer_id = peer.id.to_string();
-                if merge_lan_peer(&state, peer) {
-                    changed_peers.push(peer_id);
-                }
-            }
-            if !changed_peers.is_empty() {
-                // Peer reachable on LAN now: flush queued /
-                // unreceipted mail immediately instead of
-                // waiting for the 15 s housekeeping cycle.
-                let _ = flush_if_due(&state, &node, 5_000).await;
-                let weak = weak.clone();
-                let state_clone = state.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(app) = weak.upgrade() {
-                        // A LAN sighting changes the nearby
-                        // list, the node pill count and that
-                        // peer's presence dot — nothing else.
-                        refresh_lan_peers(&app, &state_clone);
-                        refresh_node_pill(&app, &state_clone);
-                        for peer_id in &changed_peers {
-                            patch_chat_presence(&app, &state_clone, peer_id);
-                        }
-                    }
-                });
-            }
-        }
         // Wait for the next event instead of polling every
-        // 50 ms: a UI request, an incoming frame, or an mDNS
-        // discovery wakes the loop at once, and the adaptive
+        // 50 ms: a UI request or an incoming frame wakes the
+        // loop at once, and the adaptive
         // tick only bounds how stale the periodic housekeeping
         // above (timers, throttled flushes, status lines) can
         // get. Idle that is 1 s — twenty times fewer wakeups
@@ -21175,31 +20878,6 @@ async fn node_task(
             } else {
                 info!("P2P node closed; node task ending");
                 return;
-            },
-            peer = async {
-                match mdns_rx.as_mut() {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if mdns_open => match peer {
-                Some(peer) => {
-                    let peer_id = peer.id.to_string();
-                    if merge_lan_peer(&state, peer) {
-                        let _ = flush_if_due(&state, &node, 5_000).await;
-                        let weak = weak.clone();
-                        let state_clone = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = weak.upgrade() {
-                                refresh_lan_peers(&app, &state_clone);
-                                refresh_node_pill(&app, &state_clone);
-                                patch_chat_presence(&app, &state_clone, &peer_id);
-                            }
-                        });
-                    }
-                }
-                // Browser gone: disable this branch so it
-                // stops being selected.
-                None => mdns_open = false,
             },
             () = tokio::time::sleep(tick) => {}
         }
@@ -25876,13 +25554,18 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
         let endpoint_id = iroh::EndpointId::from_bytes(&resolved.claim.endpoint_id)
             .map_err(|e| anyhow::anyhow!("username claim has a bad endpoint id: {e}"))?;
         let mut addr = iroh::EndpointAddr::new(endpoint_id);
-        // LAN candidates first, as in endpoint ranking; with no
-        // candidate the endpoint id alone still dials through
-        // DHT address lookup.
+        // Keep every candidate (bounded), online-first: this
+        // used to keep only the first candidate after sorting
+        // LAN first, so a username contact added while the peer
+        // announced a LAN address kept exactly that one stale
+        // private address and no global route — messages then
+        // sat in online retry whenever the peer was not on
+        // that LAN. With no candidate the endpoint id alone
+        // still dials through DHT address lookup.
         let mut candidates = resolved.candidates;
-        candidates.sort_by_key(|addr| !aether_messaging::prekey_dht::is_lan_candidate(*addr.ip()));
-        if let Some(candidate) = candidates.first() {
-            addr = addr.with_ip_addr(std::net::SocketAddr::V4(*candidate));
+        candidates.sort_by_key(|addr| aether_messaging::prekey_dht::is_lan_candidate(*addr.ip()));
+        for candidate in candidates.into_iter().take(8) {
+            addr = addr.with_ip_addr(std::net::SocketAddr::V4(candidate));
         }
         warn!(
             "contact added from bare username {username}: claim is self-consistent but squattable; contact stays unverified, safety number check owed"
@@ -28766,7 +28449,16 @@ fn ensure_session_for_call(state: &AppState, peer_id: &str) -> bool {
     // Prekey fetch first: a bundle already held needs no
     // grace, and a request that could not be sent (no
     // address / throttled) must not stall the handshake.
-    if !rendezvous_app::has_fetched_bundle(state, peer_id)
+    // Bundle fetch first only when the peer's identity is
+    // already known: without it the request dials a possibly
+    // stale address for up to 10 s on the serial node task,
+    // and identity + Initiate queue behind that dead dial
+    // until the whole setup window expires (device report:
+    // handshake timeout, candidates 0). Identity exchange
+    // below is the route proof; the bundle can ride the
+    // next establishment once keys are known.
+    if state.peer_public_identity(peer_id).is_some()
+        && !rendezvous_app::has_fetched_bundle(state, peer_id)
         && rendezvous_app::request_bundle(state, peer_id)
     {
         while started.elapsed() < CALL_PREKEY_GRACE {
@@ -28837,7 +28529,7 @@ fn start_call_with_kind(
     // A new call resets the duration clock: the previous call's
     // connect time must never time this one (the clock itself
     // only starts again at ICE Connected — see
-    // `poll_call_and_mdns`).
+    // `poll_call`).
     let peer_id = state
         .chat_peer
         .lock()
@@ -28873,7 +28565,7 @@ fn start_call_with_kind(
     // A new call resets the duration clock: the previous call's
     // connect time must never time this one (the clock itself
     // only starts again at ICE Connected — see
-    // `poll_call_and_mdns`).
+    // `poll_call`).
     clear_call_connected_at(state);
     // Fresh outgoing episode: candidates held from an
     // earlier call with this peer must not flush into it.
@@ -29464,8 +29156,7 @@ fn signaling_retransmit_wanted(state: &AppState, peer_id: &str, offer: bool) -> 
 /// Retransmit one sealed offer/answer frame every few
 /// seconds until the call leaves the phase that needs it
 /// (bounded by the ring/connect timeout). Each attempt
-/// re-reads the freshest known address for the peer (mDNS
-/// / presence / observed routes update it while ringing)
+/// re-reads the freshest known address for the peer (/// / presence / observed routes update it while ringing)
 /// and periodically refreshes it from the DHT, so a peer
 /// whose LAN address or NAT port moved mid-ring is still
 /// reached. Identical bytes: duplicates are dropped by
@@ -29755,15 +29446,11 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
             refresh_messages(&app, &state_clone);
             refresh_groups(&app, &state_clone);
             refresh_contacts(&app, &state_clone);
-            refresh_lan_peers(&app, &state_clone);
             sync_typing_ui(&app, &state_clone);
             sync_call_ui(&app, &state_clone);
             calls_app::refresh_calls(&app, &state_clone);
             app.set_dht_status(SharedString::from(localise_ui(
                 state_clone.dht_status_text(),
-            )));
-            app.set_mdns_status(SharedString::from(localise_ui(
-                state_clone.mdns_status_text(),
             )));
             let (en, bn) = rendezvous_app::status_text(&state_clone);
             app.set_prekey_status(SharedString::from(tr(&state_clone, &en, &bn).to_string()));
@@ -30346,41 +30033,6 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     // the node task.
     let weak = app.as_weak();
     let state_clone = state.clone();
-    // LAN discovery toggle: persist immediately; mDNS
-    // browse/advertisement starts on next launch (the node
-    // task owns the browse receiver). Off by default.
-    {
-        let weak = app.as_weak();
-        let state_clone = state.clone();
-        app.on_lan_discovery_changed(move |enabled| {
-            let mut extra = state_clone
-                .extra_settings
-                .lock()
-                .ok()
-                .map_or(ExtraSettings::default(), |guard| guard.clone());
-            extra.use_lan_discovery = enabled;
-            if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra)
-            {
-                warn!("could not persist LAN discovery toggle: {e}");
-                return;
-            }
-            if let Ok(mut guard) = state_clone.extra_settings.lock() {
-                *guard = extra;
-            }
-            if let Some(app) = weak.upgrade() {
-                app.set_use_lan_discovery(enabled);
-                app.set_mdns_status(SharedString::from(localise_ui(
-                    if enabled {
-                        "LAN discovery will start after a restart."
-                    } else {
-                        "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi."
-                    }
-                    .to_string(),
-                )));
-            }
-        });
-    }
-
     app.on_peer_help_changed(move |which, enabled| {
         let mut extra = state_clone
             .extra_settings
@@ -32082,7 +31734,7 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         // A safety number is computed from two identity
-        // fingerprints. A v2 invite (or an mDNS advertisement, or
+        // fingerprints. A v2 invite (or
         // the public-identity exchange) supplies the peer's
         // fingerprint, so the number is stored with the contact;
         // a v1 invite carries only the endpoint id, so the number
@@ -32386,12 +32038,6 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
         // default-on migration must never flip it back.
         stun_default_migrated: true,
         use_dht: form.use_dht,
-        // LAN toggle persists immediately on its own callback;
-        // a Settings save must not reset it.
-        use_lan_discovery: state
-            .extra_settings
-            .lock()
-            .is_ok_and(|guard| guard.use_lan_discovery),
         // The first-run DHT notice is not a Settings-page toggle:
         // it survives a save until the user dismisses it (see
         // `wire_settings` / `dismiss_dht_notice`).
@@ -32781,7 +32427,6 @@ fn init_app(app: &AppWindow, startup: Startup) {
     }
     app.set_use_stun(extra.use_stun);
     app.set_use_dht(extra.use_dht);
-    app.set_use_lan_discovery(extra.use_lan_discovery);
     app.set_dht_notice_pending(extra.dht_notice_pending);
     app.set_dht_notice(DHT_NOTICE_TEXT.into());
     app.set_dht_status(SharedString::from(localise_ui(state.dht_status_text())));
@@ -32790,7 +32435,6 @@ fn init_app(app: &AppWindow, startup: Startup) {
         app.set_prekey_status(SharedString::from(tr(&state, &en, &bn).to_string()));
     }
     linked_devices_app::refresh(app, &state);
-    app.set_mdns_status(SharedString::from(localise_ui(state.mdns_status_text())));
     app.set_relay_url(SharedString::from(extra.relay_url.clone()));
     app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
     app.set_turn_username(SharedString::from(startup.settings.turn_username.clone()));
@@ -32838,29 +32482,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // polls for incoming frames, and serves send requests from
     // the UI. Sessions for already-known peers are established
     // eagerly so the first message needs no setup round-trip.
-    // The mDNS browser starts on the same runtime: it advertises
-    // this node on the LAN and feeds discovered peers to the node
-    // task, which polls the browse channel.
     if let Some(node) = startup.node {
-        // The node's bound UDP port goes into the mDNS record so
-        // LAN peers learn a dialable address; read it before the
-        // node moves into its background task below.
-        let endpoint_addr = node.addr();
-        // LAN mDNS is off by default (online DHT focus):
-        // only start browse/advertisement + multicast lock
-        // when the user explicitly opted in. Feature kept.
-        let lan_enabled = state
-            .extra_settings
-            .lock()
-            .is_ok_and(|guard| guard.use_lan_discovery);
-        let mdns_rx = if lan_enabled {
-            start_mdns(&state, &endpoint_addr)
-        } else {
-            if let Ok(mut guard) = state.mdns_status.lock() {
-                *guard = "LAN discovery is off — online DHT discovery is used instead. Turn LAN discovery on in Settings to find nearby peers on your Wi-Fi.".to_string();
-            }
-            None
-        };
         let known: Vec<String> = state
             .known_peers
             .lock()
@@ -32875,7 +32497,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
         let weak = app.as_weak();
         state
             .runtime
-            .spawn(node_task(state_clone, node, startup.node_rx, weak, mdns_rx));
+            .spawn(node_task(state_clone, node, startup.node_rx, weak));
         // Eager session establishment can block per peer (a
         // DHT lookup waits out its timeout for an offline
         // peer), so it runs on a worker thread: first paint
@@ -32899,13 +32521,6 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // distributor exists on desktop, and the notifier falls back
     // to `notify-send` / nothing).
     crate::push::start_push(&state);
-    // Repaint the LAN list AFTER mDNS has started, so the first
-    // paint reflects the real state. (Previously this ran before
-    // `start_mdns`, painting "unavailable" before the daemon had
-    // a chance to start, and nothing ever repainted it.) The
-    // Settings mDNS status repaints here too, for the same reason.
-    app.set_mdns_status(SharedString::from(localise_ui(state.mdns_status_text())));
-    refresh_lan_peers(app, &state);
 }
 
 /// Show the unlock screen: the store is passphrase-protected and no
@@ -33395,7 +33010,6 @@ mod tests {
             use_stun: true,
             stun_default_migrated: true,
             use_dht: true,
-            use_lan_discovery: true,
             dht_notice_pending: true,
             language: "bn".to_string(),
             presence_privacy: "hidden".to_string(),
@@ -33691,62 +33305,6 @@ mod tests {
         );
     }
 
-    /// The three-state mDNS status text: daemon down, daemon up
-    /// but joined to no LAN interface, daemon up and joined —
-    /// plus the Android multicast-lock state. Each state says
-    /// what is wrong (or working) and what to do instead; none
-    /// claims LAN discovery works when it cannot.
-    #[test]
-    fn mdns_status_snapshot_has_three_states() {
-        let base = MdnsStatus {
-            ipv4_bound: true,
-            ipv6_bound: true,
-            ipv4_bind_error: None,
-            ipv6_bind_error: None,
-            joined_lan_ipv4_interfaces: vec!["wlan0".to_string()],
-            ipv4_join_errors: Vec::new(),
-            daemon_shutdown: false,
-        };
-        // Joined + lock held: working.
-        let text = mdns_status_from_snapshot(&base, true);
-        assert!(text.contains("working on wlan0"), "got {text:?}");
-        // Joined but no multicast lock: up, but peers may not
-        // appear — the lock is the reason, stated plainly.
-        let text = mdns_status_from_snapshot(&base, false);
-        assert!(text.contains("multicast lock is not held"), "got {text:?}");
-        // Up but joined nowhere: the failure class that matters
-        // on Android, named instead of a bare "unavailable".
-        let text = mdns_status_from_snapshot(
-            &MdnsStatus {
-                joined_lan_ipv4_interfaces: Vec::new(),
-                ..base.clone()
-            },
-            true,
-        );
-        assert!(text.contains("joined no Wi-Fi network"), "got {text:?}");
-        // Socket could not bind: the bind error is the reason.
-        let text = mdns_status_from_snapshot(
-            &MdnsStatus {
-                ipv4_bound: false,
-                ipv4_bind_error: Some("address in use".to_string()),
-                joined_lan_ipv4_interfaces: Vec::new(),
-                ..base.clone()
-            },
-            true,
-        );
-        assert!(text.contains("address in use"), "got {text:?}");
-        assert!(text.contains("cannot work"), "got {text:?}");
-        // Daemon down: no discovery is possible.
-        let text = mdns_status_from_snapshot(
-            &MdnsStatus {
-                daemon_shutdown: true,
-                ..base.clone()
-            },
-            true,
-        );
-        assert!(text.contains("is down"), "got {text:?}");
-    }
-
     /// No-central-server proof: the default path (DHT discovery
     /// on, relay off, public STUN on, no TURN) contacts no central
     /// server. This test enumerates every network endpoint the
@@ -33793,10 +33351,6 @@ mod tests {
         let extra = ExtraSettings::default();
         assert!(extra.use_stun, "STUN must be on by default");
         assert!(extra.use_dht, "DHT discovery must be on by default");
-        assert!(
-            !extra.use_lan_discovery,
-            "LAN mDNS discovery must be off by default (online DHT focus)"
-        );
         assert_eq!(
             extra.relay_url.len(),
             0,
@@ -33841,8 +33395,8 @@ mod tests {
         );
         assert_eq!(
             default_row.len(),
-            18,
-            "the default inventory is the nine bootstrap routers plus the runtime/STUN/update/mDNS/push entries, got {default_row:?}"
+            17,
+            "the default inventory is the nine bootstrap routers plus the runtime/STUN/update/push entries, got {default_row:?}"
         );
         assert!(
             default_row
@@ -35368,41 +34922,6 @@ mod tests {
     }
 
     #[test]
-    fn mdns_peer_merge_and_add() {
-        let dir = temp_dir();
-        let state = test_state(dir.path());
-        let peer_identity = Identity::generate();
-        let peer_secret = iroh::SecretKey::generate();
-        let peer_id = peer_secret.public();
-        let peer = PeerInfo {
-            id: peer_id,
-            direct_addresses: vec!["127.0.0.1:12345".parse().unwrap()],
-            display_name: None,
-            identity_fingerprint: Some(peer_identity.fingerprint()),
-            last_seen_millis: 0,
-        };
-        assert!(merge_lan_peer(&state, peer.clone()));
-        assert!(!merge_lan_peer(&state, peer.clone()));
-        assert_eq!(
-            state.expected_fingerprint(&peer_id.to_string()).as_deref(),
-            Some(peer_identity.fingerprint().as_str())
-        );
-        assert!(state.peer_addr(&peer_id.to_string()).is_some());
-        add_lan_peer(&state, &peer_id.to_string()).unwrap();
-        let contact = state
-            .store
-            .list_contacts()
-            .unwrap()
-            .into_iter()
-            .find(|contact| contact.peer_id == peer_id.to_string())
-            .unwrap();
-        assert_eq!(
-            contact.safety_number,
-            safety_number_for_invite(&state.fingerprint, Some(&peer_identity.fingerprint()))
-        );
-    }
-
-    #[test]
     fn file_transfer_round_trip_out_of_order() {
         let data: Vec<u8> = (0..200_000)
             .map(|i| u8::try_from(i % 251).unwrap_or(0))
@@ -35523,11 +35042,6 @@ mod tests {
             known_peers: Mutex::new(HashMap::new()),
             peer_identities: Mutex::new(HashMap::new()),
             expected_fingerprints: Mutex::new(HashMap::new()),
-            lan_peers: Mutex::new(HashMap::new()),
-            mdns_available: Mutex::new(false),
-            mdns_error: Mutex::new(None),
-            mdns_lock_held: Mutex::new(true),
-            mdns_status: Mutex::new("LAN discovery is starting…".to_string()),
             pending_handshake_frames: Mutex::new(HashMap::new()),
             handshake_inflight: Mutex::new(HashMap::new()),
             peer_typing: Mutex::new(HashMap::new()),
@@ -35570,13 +35084,8 @@ mod tests {
             call_video: Mutex::new(None),
             remote_sharing_screen: AtomicBool::new(false),
             call_speakerphone: AtomicBool::new(true),
-            mdns_discovery: Mutex::new(None),
-            mdns_fullname: Mutex::new(None),
-            mdns_port: Mutex::new(0),
             last_queue_flush_millis: Mutex::new(0),
             last_retry_flush_millis: Mutex::new(0),
-            last_mdns_check_millis: Mutex::new(0),
-            last_mdns_status_check_millis: Mutex::new(0),
             prekey_status: Mutex::new(String::new()),
             last_prekey_status_check_millis: Mutex::new(0),
             location_tracker: Mutex::new(aether_messaging::location::LiveLocationTracker::new()),
@@ -38268,10 +37777,7 @@ mod localise_ui_tests {
         assert_eq!(bn("invalid group id"), "অবৈধ গ্রুপ আইডি");
         assert_eq!(bn("Owner"), "মালিক");
         assert_eq!(bn("is typing…"), "লিখছেন…");
-        assert_eq!(
-            bn("LAN discovery could not start: boom — add peers with an invite instead."),
-            "LAN আবিষ্কার শুরু করা যায়নি: boom — বদলে invite দিয়ে পিয়ার যোগ করুন।"
-        );
+        assert_eq!();
         assert_eq!(
             bn("Online — direct P2P, no server · DHT: working"),
             "অনলাইন — সরাসরি P2P, সার্ভার নেই · DHT: চলছে"
