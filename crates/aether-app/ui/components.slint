@@ -51,6 +51,7 @@ export component VerifiedBadge inherits Rectangle {
     accessible-label: S.verified;
     height: 22px; border-radius: 11px;
     background: Theme.cobalt-soft;
+    border-width: 1px; border-color: Theme.hairline;
     HorizontalLayout {
         padding-left: 8px; padding-right: 8px; spacing: 4px;
         Icon { name: "shield"; size: 14px; tint: Theme.cobalt-text; y: (parent.height - self.height) / 2; }
@@ -74,6 +75,7 @@ export component NodePill inherits Rectangle {
     height: 36px; border-radius: 18px;
     background: state == "ready" ? Theme.cobalt-soft
               : state == "searching" ? Theme.amber-bg : Theme.raised;
+    border-width: 1px; border-color: Theme.hairline;
     HorizontalLayout {
         padding-left: 10px; padding-right: 10px; spacing: 6px;
         Rectangle {
@@ -148,7 +150,9 @@ export component ReactionChip inherits Rectangle {
     accessible-label: label;
     height: 24px; border-radius: 12px;
     background: Theme.surface;
-    border-width: 1px; border-color: Theme.muted;
+    border-width: 1px; border-color: Theme.border;
+    drop-shadow-blur: 6px; drop-shadow-offset-y: 1px;
+    drop-shadow-color: Theme.dark ? #00000066 : #00000026;
     HorizontalLayout {
         padding-left: 8px; padding-right: 8px;
         Text { accessible-role: none;
@@ -168,7 +172,9 @@ export component ActionRow inherits Rectangle {
     accessible-role: button;
     accessible-label: label;
     accessible-action-default => { root.clicked(); }
-    height: 52px; background: Theme.surface;
+    property <bool> pressed-state: false;
+    height: 52px;
+    background: pressed-state ? Theme.pressed : Theme.surface;
     HorizontalLayout {
         padding-left: 20px; spacing: 14px;
         cross-axis-alignment: center;
@@ -180,7 +186,12 @@ export component ActionRow inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    TouchArea { clicked => { root.clicked(); } }
+    TouchArea {
+        pointer-event(event) => {
+            root.pressed-state = event.kind == PointerEventKind.down;
+        }
+        clicked => { root.clicked(); }
+    }
 }
 
 // Call control: circle + label under (Signal call row). The
@@ -194,6 +205,7 @@ export component CallButton inherits VerticalLayout {
     in property <string> kind: "normal";
     in property <length> size: 64px;
     callback clicked();
+    property <bool> pressed-state: false;
     accessible-role: button;
     accessible-label: label;
     accessible-action-default => { root.clicked(); }
@@ -203,21 +215,30 @@ export component CallButton inherits VerticalLayout {
         alignment: center;
         Rectangle {
             width: size; height: size; border-radius: size / 2;
-            background: kind == "end" ? #C81E1E
+            background: kind == "end" ? Theme.danger-bg
                       : kind == "accept" ? Theme.teal-deep
-                      : kind == "active" ? #FFFFFF : #FFFFFF2E;
+                      : kind == "active" ? Theme.on-dark : Theme.call-control;
+            border-width: kind == "normal" ? 1px : 0px;
+            border-color: Theme.call-control-border;
+            opacity: root.pressed-state ? 0.75 : 1.0;
+            animate opacity { duration: Theme.motion-fast; }
             Icon {
                 name: icon; size: size * 0.44;
                 tint: kind == "active" ? #1B1B1B : white;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
             }
-            TouchArea { clicked => { root.clicked(); } }
+            TouchArea {
+                pointer-event(event) => {
+                    root.pressed-state = event.kind == PointerEventKind.down;
+                }
+                clicked => { root.clicked(); }
+            }
         }
     }
     Text {
         accessible-role: none;
-        text: label; font-size: 12px * Theme.font-scale; color: #E8E8E8;
+        text: label; font-size: 12px * Theme.font-scale; color: Theme.on-dark-2;
         horizontal-alignment: center; overflow: elide;
     }
 }
@@ -295,16 +316,18 @@ export component NavItem inherits Rectangle {
             alignment: center;
             Rectangle {
                 width: 52px; height: 28px; border-radius: 14px;
-                background: active ? Theme.raised : transparent;
+                background: active ? Theme.cobalt-soft : transparent;
                 Icon {
                     name: icon; size: 22px;
-                    tint: active ? Theme.text : Theme.text2;
+                    tint: active ? Theme.cobalt-text : Theme.text2;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                 }
                 if badge > 0: Rectangle {
-                    width: 18px; height: 18px; border-radius: 9px;
-                    x: parent.width - 14px; y: -4px;
+                    width: badge > 99 ? 30px : badge > 9 ? 24px : 18px;
+                    height: 18px; border-radius: 9px;
+                    x: parent.width - self.width + 4px; y: -4px;
+                    border-width: 2px; border-color: Theme.window;
                     background: Theme.cobalt;
                     Text { accessible-role: none;
                            text: badge; font-size: 10px * Theme.font-scale;
@@ -318,7 +341,7 @@ export component NavItem inherits Rectangle {
             accessible-role: none;
             text: label; font-size: 11px * Theme.font-scale;
             font-weight: active ? 600 : 400;
-            color: active ? Theme.text : Theme.text2;
+            color: active ? Theme.cobalt-text : Theme.text2;
             horizontal-alignment: center;
         }
     }
@@ -450,13 +473,14 @@ export component BottomSheet inherits Rectangle {
     Rectangle {
         x: 0px;
         width: parent.width;
-        height: root.sheet-height + 24px;
+        height: root.sheet-height + 24px + Theme.safe-bottom;
         y: parent.height - root.sheet-height * root.progress + root.drag-y;
         background: Theme.surface;
         border-radius: 20px;
+        border-width: 1px; border-color: Theme.hairline;
         clip: true;
         VerticalLayout {
-            padding-bottom: 24px;
+            padding-bottom: 24px + Theme.safe-bottom;
             Rectangle {
                 accessible-role: button;
                 accessible-label: S.close;

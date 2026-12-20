@@ -24,6 +24,14 @@ export global Theme {
     // 2.0x label is not clipped by a 1.0x fixed-height row.
     out property <float> layout-scale: font-scale > 1.0 ? font-scale : 1.0;
     in-out property <bool> reduced-motion: false;
+    // Android edge-to-edge safe insets (status bar / gesture
+    // nav bar). Slint's Android backend draws under both bars
+    // and exposes no inset API, so fixed logical reserves are
+    // used: 36px clears status icons/clock on tall phones,
+    // 28px clears the gesture pill / 3-button nav. Desktop 0.
+    in-out property <bool> android: false;
+    out property <length> safe-top: android ? 36px : 0px;
+    out property <length> safe-bottom: android ? 28px : 0px;
     out property <duration> motion-fast: reduced-motion ? 0ms : 150ms;
     out property <duration> motion: reduced-motion ? 0ms : 220ms;
     out property <duration> motion-slow: reduced-motion ? 0ms : 300ms;
@@ -65,6 +73,22 @@ export global Theme {
     out property <color> scrim: #000000B8;
     out property <color> call-bg: #000000;
     out property <color> qr: #FFFFFF;
+
+    // Interaction / on-dark tokens (2026-12-20 polish).
+    // pressed: row/control press feedback on every surface.
+    // focus: keyboard/TalkBack focus ring, AA non-text (>=3)
+    // on window/surface/raised in both modes (cobalt-text
+    // values, guard-checked). on-dark*: text/icon on the
+    // always-black call/media surfaces, theme-independent.
+    out property <color> pressed: dark ? #FFFFFF14 : #0000000F;
+    out property <color> focus: dark ? #93B8F7 : #1D4FB8;
+    out property <color> on-dark: #FFFFFF;
+    out property <color> on-dark-2: #C9C9C9;
+    out property <color> call-control: #FFFFFF2E;
+    out property <color> call-control-border: #FFFFFF40;
+    out property <color> incoming-bubble: dark ? #2C2C2C : #F0F0F0;
+    out property <color> selection-bg: dark ? #1E3557 : #C9DCF8;
+    out property <color> selection-fg: dark ? #F2F2F2 : #1B1B1B;
 
     // Shape / spacing / type scale (4pt grid).
     out property <length> r-bubble: 18px;
