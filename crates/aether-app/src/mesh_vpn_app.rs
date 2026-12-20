@@ -63,10 +63,10 @@ const MIN_VPN_DATAGRAM_BYTES: usize = VPN_HEADER_LEN + 16 + 20;
 /// hex string without bound.
 #[must_use]
 pub fn encode_vpn_frame(datagram: &[u8]) -> Vec<u8> {
+    use std::fmt::Write as _;
     if datagram.len() > VPN_MTU + 64 {
         return Vec::new();
     }
-    use std::fmt::Write as _;
     let hex = datagram.iter().fold(
         String::with_capacity(datagram.len() * 2),
         |mut hex, byte| {
@@ -518,7 +518,7 @@ mod tests {
         // and oversized datagrams never encode.
         let huge = vec![b'a'; MAX_VPN_FRAME_BYTES + 1];
         assert_eq!(decode_vpn_frame(&huge), None);
-        assert!(encode_vpn_frame(&vec![0u8; VPN_MTU + 65]).is_empty());
+        assert_eq!(encode_vpn_frame(&vec![0u8; VPN_MTU + 65]).len(), 0);
         // Undersized datagrams cannot be legitimate.
         assert_eq!(decode_vpn_frame(&encode_vpn_frame(&[1, 2, 3, 4])), None);
     }
