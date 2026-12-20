@@ -214,6 +214,25 @@ fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
     crate::peer_is_accepted_contact(state, peer_id)
 }
 
+/// Presence eligibility: accepted, or a request *we* sent is
+/// still pending. The pending-outgoing side initiated contact,
+/// so sharing our heartbeat leaks nothing new; and the peer's
+/// heartbeat only exists if they accepted us locally, so
+/// recording it before their accept frame lands is honest —
+/// without this both phones showed "online: 0" for the whole
+/// pending window (and forever if the accept was lost).
+/// Pending-incoming / declined / blocked / unknown stay gated.
+pub(crate) fn peer_presence_eligible(state: &AppState, peer_id: &str) -> bool {
+    if peer_is_accepted_contact(state, peer_id) {
+        return true;
+    }
+    let canonical = state.session.canonical_identity(peer_id);
+    state.contact_book.lock().is_ok_and(|book| {
+        matches!(book.state(peer_id), Some(ContactState::PendingOutgoing))
+            || matches!(book.state(&canonical), Some(ContactState::PendingOutgoing))
+    })
+}
+
 /// Queue one ratchet custom frame to a peer (best-effort).
 /// Returns whether it was actually queued: presence
 /// heartbeats must not mark a peer beaten when nothing went
@@ -233,11 +252,27 @@ fn send_custom_logged(
     frame: CustomFrame,
     log: bool,
 ) -> bool {
-    let Some(addr) = state.peer_addr(peer_id) else {
-        if log {
-            warn!("contact/presence frame for {peer_id}: no known address yet");
-        }
-        return false;
+    // No known address is not a dead end: an id-only address
+    // still dials — the node merges the route observed on the
+    // peer's incoming connection and resolves the id through
+    // the public DHT while connecting (same fallback as
+    // `reply_addr` for identity exchange). Dropping the frame
+    // here stranded contact requests/accepts forever whenever
+    // the receiver had never added the sender (no invite
+    // address on file) or the known address had been evicted:
+    // the session existed, the request retransmitted every
+    // 15 s, and every copy died at this lookup.
+    let addr = match state.peer_addr(peer_id) {
+        Some(addr) => addr,
+        None => match peer_id.parse::<iroh::EndpointId>() {
+            Ok(id) => iroh::EndpointAddr::new(id),
+            Err(_) => {
+                if log {
+                    warn!("contact/presence frame for {peer_id}: not a valid peer id");
+                }
+                return false;
+            }
+        },
     };
     if state
         .node_tx
@@ -361,9 +396,35 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
             .collect()
     });
     for peer_id in pending {
+        // Wake the peer's distributor endpoint (throttled
+        // inside the push manager): a backgrounded/frozen
+        // receiver cannot answer identity/handshake/request
+        // frames until something raises it, and the request
+        // retransmit alone only dials a sleeping phone.
+        // The ping names only our endpoint id; the receiver
+        // bounds non-accepted wakes (see push.rs).
+        {
+            let state = state.clone();
+            let peer_id = peer_id.clone();
+            let handle = state.runtime.handle().clone();
+            handle.spawn(async move {
+                let _ = state.push.wake_peer(&peer_id, &state.local_peer_id).await;
+            });
+        }
         if state.session.has_session(&peer_id) {
             // Rebuild the identical request frame (same
-            // request/conversation ids) and send it again.
+            // request/conversation ids) and send it again —
+            // but refresh the dial candidates through the
+            // public DHT first, on a worker thread. With a
+            // session but a stale invite address (peer moved
+            // networks since the invite was captured) every
+            // retransmission dialled the same dead candidate
+            // and failed silently in the node task, while the
+            // peer's fresh DHT record sat unread: the request
+            // never arrived however long both phones stayed
+            // online. The lookup merges fresh candidates ahead
+            // of the known set and is negative-cached, so this
+            // does not stall the tick or hammer the DHT.
             let display_name = state
                 .store
                 .settings()
@@ -373,7 +434,11 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                     .ok()
             });
             if let Some(frame) = frame {
-                send_contact_frame(state, &peer_id, &frame);
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    let _ = state.lookup_peer_via_dht(&peer_id);
+                    send_contact_frame(&state, &peer_id, &frame);
+                });
             }
         } else {
             // No ratchet yet: (re)start identity exchange +
@@ -398,6 +463,9 @@ pub fn accept_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
         .accept(&state.local_peer_id, peer_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     save_contact_book(state);
+    state
+        .push
+        .cancel_contact_request_notification(&frame.conversation_id.to_string());
     ensure_conversation(state, &frame.conversation_id.to_string(), peer_id);
     send_contact_frame(state, peer_id, &frame);
     crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
@@ -418,6 +486,9 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     // is not told the exact decline moment, matching Signal.
     // `frame` is the local tombstone only; it is never sent
     // to the requester — but own devices sync the decline.
+    state
+        .push
+        .cancel_contact_request_notification(&frame.conversation_id.to_string());
     let _ = frame;
     crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     Ok(())
@@ -432,12 +503,14 @@ pub fn handle_frame(
     custom: &CustomFrame,
 ) -> bool {
     if let Ok(Some(frame)) = PresenceFrame::from_custom_frame(custom) {
-        // Accepted-contact gate: a pending/declined/unknown
-        // peer's heartbeat is not recorded, does not clear a
-        // delivery retry gate, and does not repaint presence.
-        // (The central envelope gate already drops these; this
-        // keeps the handler safe if called directly.)
-        if !peer_is_accepted_contact(state, peer) {
+        // Presence gate: accepted, or pending-outgoing (see
+        // `peer_presence_eligible`). A pending-incoming /
+        // declined / unknown peer's heartbeat is not
+        // recorded, does not clear a delivery retry gate,
+        // and does not repaint presence. (The central
+        // envelope gate already drops these; this keeps the
+        // handler safe if called directly.)
+        if !peer_presence_eligible(state, peer) {
             return true;
         }
         // Record under the identity, not the device: a
@@ -525,6 +598,34 @@ pub fn handle_frame(
     }
 }
 
+/// Post the contact-request notification: heads-up with
+/// Accept / Decline shade actions (no Reply — replying before
+/// accepting would bypass the accept flow), tap opens
+/// Contacts where the same request sits in the banner/list.
+/// One helper for the first arrival and the duplicate-request
+/// re-notify, so the two can never drift apart.
+pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: Uuid) {
+    if !state
+        .extra_settings
+        .lock()
+        .map_or(true, |guard| guard.notifications)
+    {
+        return;
+    }
+    let name = display_name_for(state, peer_id);
+    let mut request = aether_push::NotificationRequest::plain_with_kind(
+        aether_push::NotificationKind::ContactRequest,
+        &name,
+        tr(state, "Contact request", "যোগাযোগের অনুরোধ"),
+        &conversation_id.to_string(),
+    );
+    request.peer_id = peer_id.to_string();
+    request.labels.summary = tr(state, "New messages", "নতুন বার্তা").to_string();
+    request.labels.accept = tr(state, "Accept", "গ্রহণ করুন").to_string();
+    request.labels.decline = tr(state, "Decline", "প্রত্যাখ্যান").to_string();
+    state.push.notify_request(request);
+}
+
 fn on_contact_outcome(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -552,28 +653,7 @@ fn on_contact_outcome(
                         created_millis: now_millis(),
                     });
             }
-            let name = display_name_for(state, &peer_id);
-            if state
-                .extra_settings
-                .lock()
-                .map_or(true, |guard| guard.notifications)
-            {
-                // No Reply action: replying before accepting
-                // would bypass the accept flow. Tap opens the
-                // conversation; accept lives in Contacts.
-                let mut request = aether_push::NotificationRequest::plain_with_kind(
-                    aether_push::NotificationKind::ContactRequest,
-                    &name,
-                    tr(
-                        state,
-                        "Contact request — tap to accept",
-                        "যোগাযোগের অনুরোধ — গ্রহণ করতে ট্যাপ করুন",
-                    ),
-                    &frame.conversation_id.to_string(),
-                );
-                request.labels.summary = tr(state, "New messages", "নতুন বার্তা").to_string();
-                state.push.notify_request(request);
-            }
+            notify_contact_request(state, &peer_id, frame.conversation_id);
         }
         ContactOutcome::Accepted {
             peer_id,
@@ -607,24 +687,8 @@ fn on_contact_outcome(
                     .contact_book
                     .lock()
                     .is_ok_and(|book| book.state(&peer_id) == Some(ContactState::PendingIncoming))
-                    && state
-                        .extra_settings
-                        .lock()
-                        .map_or(true, |guard| guard.notifications)
                 {
-                    let name = display_name_for(state, &peer_id);
-                    let mut request = aether_push::NotificationRequest::plain_with_kind(
-                        aether_push::NotificationKind::ContactRequest,
-                        &name,
-                        tr(
-                            state,
-                            "Contact request — tap to accept",
-                            "যোগাযোগের অনুরোধ — গ্রহণ করতে ট্যাপ করুন",
-                        ),
-                        &frame.conversation_id.to_string(),
-                    );
-                    request.labels.summary = tr(state, "New messages", "নতুন বার্তা").to_string();
-                    state.push.notify_request(request);
+                    notify_contact_request(state, &peer_id, frame.conversation_id);
                 }
             }
         }
@@ -723,7 +787,7 @@ pub fn presence_label(state: &AppState, peer_id: &str) -> Option<(bool, bool, St
         peer_id,
         now,
         presence_privacy(state),
-        peer_is_accepted_contact(state, peer_id),
+        peer_presence_eligible(state, peer_id),
     );
     match status {
         PresenceStatus::Online => Some((true, true, tr(state, "online", "অনলাইন").to_string())),
@@ -840,14 +904,33 @@ fn send_heartbeats(
     };
     let peers: Vec<String> = match only_peers {
         Some(peer_ids) => peer_ids.to_vec(),
-        None => state
-            .store
-            .list_contacts()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|contact| !contact.blocked)
-            .map(|contact| contact.peer_id.clone())
-            .collect(),
+        None => {
+            // Store contacts ∪ accepted / pending-outgoing
+            // book entries: an accepted peer with no contact
+            // row (accept paths that only ensure a
+            // conversation, linked-device sync) otherwise
+            // never received a regular heartbeat.
+            let mut peers: Vec<String> = state
+                .store
+                .list_contacts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|contact| !contact.blocked)
+                .map(|contact| contact.peer_id.clone())
+                .collect();
+            if let Ok(book) = state.contact_book.lock() {
+                for peer_id in book.accepted_peers().into_iter().chain(
+                    book.pending_outgoing()
+                        .into_iter()
+                        .map(|entry| entry.peer_id.clone()),
+                ) {
+                    if !peers.contains(&peer_id) {
+                        peers.push(peer_id);
+                    }
+                }
+            }
+            peers
+        }
     };
     let now = now_millis();
     // The cadence receivers should expect the next beat at
@@ -872,7 +955,7 @@ fn send_heartbeats(
         }) {
             continue;
         }
-        let is_contact = peer_is_accepted_contact(state, &peer_id);
+        let is_contact = peer_presence_eligible(state, &peer_id);
         if !share_privacy.may_share(is_contact) {
             continue;
         }

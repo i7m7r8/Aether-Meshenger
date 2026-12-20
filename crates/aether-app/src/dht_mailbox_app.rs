@@ -63,6 +63,18 @@
 //!   rotator rotates the key on their next online. Fetch
 //!   goes through the exact live leave gates; only an
 //!   applied (or already-gone) leave earns the ack.
+//! - Contact request/accept deposits ride the same mailbox
+//!   (`Envelope` kind carrying the custom frame): a request
+//!   whose live dial fails is deposited instead of relying
+//!   on the sender app staying alive for retransmits, and a
+//!   small envelope deposit is fetched before acceptance so
+//!   the request itself can land — the ingest gate still
+//!   refuses everything except the contact flow (and its
+//!   fellow exemptions) from a pending peer, unacked. The
+//!   pairwise secret still needs an established session, so
+//!   identity/handshake bootstrap itself remains live/relay
+//!   only; the deposit covers peer-offline *after* session
+//!   establishment.
 //! - Maintenance: ack tombstones retire the deposit
 //!   (delivered); expired unacked entries mark the message
 //!   failed — honestly, never as delivered. Ack/expire
@@ -116,7 +128,7 @@ use uuid::Uuid;
 use crate::battery_node::{NodeMode, NodePolicyReason};
 use crate::{
     AppState, FILE_CHUNK_BYTES, FileHeader, Message, app_weak, bump_unread, dht_storage_health_app,
-    ensure_conversation, ensure_download_placeholder, finalize_partial_inner,
+    ensure_conversation, ensure_download_placeholder, finalize_partial_inner, handle_custom_frame,
     inbound_envelope_allowed, is_blocked, key_rotation_app, leave_app, now_millis,
     peer_may_use_mailbox, refresh_messages_from_event_loop, rendezvous_app, sos_app,
     touch_conversation, unarchive_on_message, view_once_app,
@@ -157,8 +169,11 @@ const FAST_POLL_MILLIS: u64 = 8_000;
 const BURST_WINDOW_MILLIS: u64 = 120_000;
 /// Parallel manifest-slot reads per fetch round. Slot
 /// reads are independent BEP 44 lookups; serial reads made
-/// latency peers x epochs x slots x lookup-time.
-const SLOT_READ_CONCURRENCY: usize = 16;
+/// latency peers x epochs x slots x lookup-time. 32 since
+/// slots widened 4 -> 16, so a full empty scan stays a
+/// few semaphore batches; a found deposit exits early
+/// instead of waiting out the scan either way.
+const SLOT_READ_CONCURRENCY: usize = 32;
 /// Parallel payload fetches per round (different peers /
 /// slots are independent deposits; ingest stays serial
 /// in slot order). Bounded by count AND in-flight bytes
@@ -429,7 +444,14 @@ fn retire_deposit(
 /// mailbox (the flush must not fail it on the short online
 /// retry window while the mailbox copy is live).
 pub(crate) fn is_published(state: &AppState, message_id: Uuid) -> bool {
-    load_outbox(state).contains(message_id)
+    // Expiry-aware: an expired-but-unpruned entry is not
+    // on the DHT any more, and must not keep the row
+    // alive past the online window or read as deposited.
+    let now = now_millis();
+    load_outbox(state)
+        .entries
+        .iter()
+        .any(|entry| entry.message_id == message_id && !entry.is_expired(now))
 }
 
 /// Whether any of `message_ids` already has a live DHT
@@ -439,8 +461,13 @@ pub(crate) fn any_published(state: &AppState, message_ids: &[Uuid]) -> bool {
     if message_ids.is_empty() {
         return false;
     }
+    let now = now_millis();
     let book = load_outbox(state);
-    message_ids.iter().any(|id| book.contains(*id))
+    message_ids.iter().any(|id| {
+        book.entries
+            .iter()
+            .any(|entry| entry.message_id == *id && !entry.is_expired(now))
+    })
 }
 
 /// Live storage-health aggregate for the constellation
@@ -473,6 +500,18 @@ pub(crate) async fn publish_queued(
     peer_id: &str,
 ) -> bool {
     if !state.dht_enabled() || is_blocked(state, peer_id) {
+        // Named, never silent: a queued row whose deposit
+        // cannot start must say why in diagnostics instead
+        // of sitting on the clock with no trace.
+        info!(
+            "dht mailbox deposit {} for {peer_id} not started: {}",
+            message.id,
+            if is_blocked(state, peer_id) {
+                "peer blocked"
+            } else {
+                "DHT discovery off"
+            }
+        );
         return false;
     }
     let direct = state
@@ -487,6 +526,15 @@ pub(crate) async fn publish_queued(
         return false;
     }
     let Ok(secret) = state.session.session_handshake_hash(peer_id) else {
+        // The first-contact wedge: no ratchet session means
+        // no session secret to seal under, so no deposit
+        // exists however long the row queues. The flush's
+        // heal (identity + handshake + contact request) is
+        // the only path out; log the blocker by name.
+        info!(
+            "dht mailbox deposit {} for {peer_id} waiting: no secure session yet",
+            message.id
+        );
         return false;
     };
     let now = now_millis();
@@ -509,7 +557,7 @@ pub(crate) async fn publish_queued(
         .iter()
         .find(|e| e.message_id == message.id)
         .map(|e| e.slot)
-        .or_else(|| book.free_slot(peer_id))
+        .or_else(|| book.free_slot_at(peer_id, now))
     else {
         info!(
             "dht mailbox slots full for {peer_id}; message {} stays queued",
@@ -548,6 +596,10 @@ pub(crate) async fn publish_queued(
         return false;
     }
     let Some(dht) = rendezvous_app::dht_client(state) else {
+        warn!(
+            "dht mailbox deposit {} for {peer_id} not started: rendezvous DHT client unavailable",
+            message.id
+        );
         return false;
     };
     let last_seq = book
@@ -728,6 +780,20 @@ fn session_peers(state: &AppState) -> Vec<String> {
         .map_or_default(|guard| guard.keys().cloned().collect());
     if let Ok(guard) = state.chat_peer.lock() {
         for peer in guard.values() {
+            if !peers.contains(peer) {
+                peers.push(peer.clone());
+            }
+        }
+    }
+    // A first-contact requester we never added is in neither
+    // map above: no invite address was recorded and no
+    // conversation exists until we accept. Their exchanged
+    // public identity is the record that a session (hence a
+    // pairwise mailbox) exists, so poll those peers too —
+    // otherwise their deposited contact request sits in
+    // slots nobody ever reads.
+    if let Ok(guard) = state.peer_identities.lock() {
+        for peer in guard.keys() {
             if !peers.contains(peer) {
                 peers.push(peer.clone());
             }
@@ -1148,8 +1214,35 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
         }
     }
     let mut hits: Vec<SlotHit> = Vec::new();
-    while let Some(joined) = joins.join_next().await {
+    // Early exit once a deposit is in hand: joining every
+    // slot read made a found message wait out all empty
+    // slots of all peers (each up to the 8 s lookup
+    // timeout, batched by the semaphore) before ingest —
+    // with 16 slots that tail is the mailbox latency.
+    // After the first hit, only a short grace remains for
+    // sibling deposits in the same round; abandoned reads
+    // are read-only lookups, and whatever they would have
+    // found lands on the next poll (the burst window a
+    // landed deposit opens keeps that poll seconds away).
+    let mut first_hit_at: Option<tokio::time::Instant> = None;
+    loop {
+        let joined = match first_hit_at {
+            Some(at) => {
+                let grace = Duration::from_secs(2);
+                match tokio::time::timeout(grace.saturating_sub(at.elapsed()), joins.join_next())
+                    .await
+                {
+                    Ok(joined) => joined,
+                    Err(_) => break,
+                }
+            }
+            None => joins.join_next().await,
+        };
+        let Some(joined) = joined else {
+            break;
+        };
         if let Ok(Some(hit)) = joined {
+            first_hit_at.get_or_insert_with(tokio::time::Instant::now);
             hits.push(hit);
         }
     }
@@ -1193,10 +1286,21 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
         // SOS is the deliberate emergency exemption
         // (blocked senders already excluded from
         // `session_peers`; signature verified in the
-        // SOS handler), mirroring the live path.
-        if hit.manifest.kind != MailboxPayloadKind::SosFrame
-            && !peer_may_use_mailbox(state, &hit.peer)
-        {
+        // SOS handler), mirroring the live path. A small
+        // envelope deposit is the other exemption: the
+        // contact request/accept that acceptance depends
+        // on rides it, and refusing to fetch it until
+        // acceptance was a chicken-and-egg that stranded
+        // every offline-first request. Ingest still
+        // refuses (unacked, undeduped) anything but the
+        // contact-flow exemptions from a pending peer,
+        // and the size cap bounds the bandwidth a pending
+        // peer can make us spend finding that out.
+        if !mailbox_fetch_allowed(
+            hit.manifest.kind,
+            hit.manifest.payload_len,
+            peer_may_use_mailbox(state, &hit.peer),
+        ) {
             continue;
         }
         // Media placeholder rows (header live, bytes
@@ -1216,9 +1320,11 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             // deduped locally): ack only deposits we
             // were allowed to fetch, so a refused
             // deposit never confirms we are online.
-            if hit.manifest.kind == MailboxPayloadKind::SosFrame
-                || peer_may_use_mailbox(state, &hit.peer)
-            {
+            if mailbox_fetch_allowed(
+                hit.manifest.kind,
+                hit.manifest.payload_len,
+                peer_may_use_mailbox(state, &hit.peer),
+            ) {
                 spawn_ack(
                     dht.clone(),
                     hit.secret,
@@ -1489,6 +1595,23 @@ fn ingest(
             }
             match state.session.handle_envelope(peer, envelope) {
                 Ok(handled) => {
+                    if let Some(custom) = handled.custom {
+                        // Custom frames (the contact request/
+                        // accept above all) dispatch through the
+                        // exact live handler. Swallowing them
+                        // here acked the deposit as landed while
+                        // the request never reached the contact
+                        // book — deposited, fetched, and lost.
+                        let Some(weak) = app_weak() else {
+                            warn!(
+                                "dht mailbox custom frame from {peer}: no UI handle yet; retry next poll"
+                            );
+                            return IngestOutcome::Retry;
+                        };
+                        let _ = handle_custom_frame(state, &weak, peer, &custom);
+                        info!("dht mailbox custom frame from {peer} ingested");
+                        return IngestOutcome::Landed;
+                    }
                     if let Some(message) = handled.message {
                         let conversation_id = message.conversation_id;
                         ensure_conversation(state, &conversation_id.to_string(), peer);
@@ -1902,7 +2025,7 @@ async fn deposit_sos_one(
             last_seq = last_seq.max(entry.last_seq);
         }
     }
-    let Some(slot) = reused_slot.or_else(|| book.free_slot(recipient)) else {
+    let Some(slot) = reused_slot.or_else(|| book.free_slot_at(recipient, now_millis())) else {
         warn!("dht mailbox SOS slots full for {recipient}; deposit {message_id} not seeded");
         return;
     };
@@ -1973,7 +2096,7 @@ pub(crate) fn deposit_call_signal(state: &Arc<AppState>, peer_id: &str, payload:
         if book.contains(message_id) {
             return;
         }
-        let Some(slot) = book.free_slot(&peer_id) else {
+        let Some(slot) = book.free_slot_at(&peer_id, now_millis()) else {
             info!("dht mailbox slots full for {peer_id}; call signal not deposited");
             wake_recipient(&state, &peer_id);
             return;
@@ -1993,6 +2116,121 @@ pub(crate) fn deposit_call_signal(state: &Arc<AppState>, peer_id: &str, payload:
                 slot,
                 last_seq: 0,
                 ttl_millis: CALL_SIGNAL_DEPOSIT_TTL_MILLIS,
+                superseded_ids: &[],
+            },
+        )
+        .await;
+        if registered {
+            wake_recipient(&state, &peer_id);
+        }
+    });
+}
+
+/// Largest envelope deposit fetched from a peer who is not
+/// (yet) an accepted contact: a contact frame payload is
+/// capped at 64 KiB by the core parser, so twice that covers
+/// the envelope wrapping with room to spare while bounding
+/// pre-acceptance bandwidth.
+const MAX_PRE_ACCEPTANCE_ENVELOPE_BYTES: u64 = 128 * 1_024;
+
+/// Whether a manifest hit may be fetched at all. Accepted
+/// contacts / own devices / fellow group members
+/// (`peer_may_use_mailbox`) fetch everything; SOS always
+/// fetches (emergency exemption); a small envelope fetches
+/// pre-acceptance so the contact request/accept inside it
+/// can land, with the ingest gate refusing the rest.
+fn mailbox_fetch_allowed(
+    kind: MailboxPayloadKind,
+    payload_len: u64,
+    may_use_mailbox: bool,
+) -> bool {
+    may_use_mailbox
+        || kind == MailboxPayloadKind::SosFrame
+        || (kind == MailboxPayloadKind::Envelope
+            && payload_len <= MAX_PRE_ACCEPTANCE_ENVELOPE_BYTES)
+}
+
+/// Deterministic deposit id for a contact frame to one
+/// recipient: retransmit rounds re-depositing the identical
+/// request/accept dedupe against the outbox instead of
+/// burning another manifest slot each round.
+fn contact_deposit_id(frame: &CustomFrame, recipient: &str) -> Uuid {
+    let mut material = b"aether contact dht deposit v1".to_vec();
+    material.extend_from_slice(frame.kind.as_bytes());
+    material.push(0);
+    material.extend_from_slice(frame.payload_json.as_bytes());
+    material.push(0);
+    material.extend_from_slice(recipient.as_bytes());
+    let hex = aether_crypto::blake3_hex(&material);
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    Uuid::from_bytes(bytes)
+}
+
+/// Deposit a contact request/accept frame on the recipient's
+/// pairwise DHT mailbox and wake-ping them: the store-forward
+/// path when the live dial fails (peer offline/backgrounded,
+/// stale address, hard CGNAT). Without it the request only
+/// ever travelled while both apps were simultaneously alive
+/// for a retransmit round. Fire-and-forget; deduped by frame
+/// identity. No-op with DHT off, no session (the pairwise
+/// secret is the session handshake hash, so a pre-session
+/// request cannot deposit — identity/handshake bootstrap is
+/// live/relay only), a blocked peer, or no free manifest
+/// slot; the live/relay retransmits keep running regardless.
+pub(crate) fn deposit_contact_frame(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    conversation_id: Uuid,
+    frame: &CustomFrame,
+) {
+    if !state.dht_enabled()
+        || peer_id == state.local_peer_id
+        || is_blocked(state, peer_id)
+        || !state.session.has_session(peer_id)
+        || !matches!(frame.kind.as_str(), "contact_request" | "contact_accept")
+    {
+        return;
+    }
+    let envelope =
+        Envelope::for_custom(state.local_peer_id.clone(), conversation_id, frame.clone());
+    let Ok(payload) = serde_json::to_vec(&envelope) else {
+        return;
+    };
+    let message_id = contact_deposit_id(frame, peer_id);
+    if load_outbox(state).contains(message_id) {
+        return;
+    }
+    let state = state.clone();
+    let peer_id = peer_id.to_string();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        let book = load_outbox(&state);
+        if book.contains(message_id) {
+            return;
+        }
+        let Some(slot) = book.free_slot_at(&peer_id, now_millis()) else {
+            info!("dht mailbox slots full for {peer_id}; contact frame not deposited");
+            wake_recipient(&state, &peer_id);
+            return;
+        };
+        let Some(dht) = rendezvous_app::dht_client(&state) else {
+            return;
+        };
+        let registered = publish_and_register_deposit(
+            &state,
+            &dht,
+            DepositPublish {
+                message_id,
+                recipient: &peer_id,
+                payload,
+                kind: MailboxPayloadKind::Envelope,
+                label: "contact",
+                slot,
+                last_seq: 0,
+                ttl_millis: DEFAULT_MAILBOX_TTL_MILLIS,
                 superseded_ids: &[],
             },
         )
@@ -2251,7 +2489,7 @@ async fn drain_pending_rotation_deposits(state: &Arc<AppState>, dht: &aether_p2p
             remaining.push(entry);
             continue;
         }
-        let Some(slot) = load_outbox(state).free_slot(&entry.recipient) else {
+        let Some(slot) = load_outbox(state).free_slot_at(&entry.recipient, now) else {
             // Slots full: retry next poll — a delivered
             // deposit acking frees one.
             remaining.push(entry);
@@ -2403,7 +2641,7 @@ async fn drain_pending_leave_deposits(state: &Arc<AppState>, dht: &aether_p2p::R
             remaining.push(entry);
             continue;
         }
-        let Some(slot) = load_outbox(state).free_slot(&entry.recipient) else {
+        let Some(slot) = load_outbox(state).free_slot_at(&entry.recipient, now) else {
             remaining.push(entry);
             continue;
         };
@@ -2501,6 +2739,49 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
         assert_eq!(back.message_id, pending.message_id);
         assert_eq!(back.payload, pending.payload);
+    }
+
+    #[test]
+    fn contact_deposit_id_is_deterministic_per_recipient() {
+        let frame = CustomFrame {
+            kind: "contact_request".into(),
+            payload_json: "{\"action\":\"request\"}".into(),
+        };
+        assert_eq!(
+            contact_deposit_id(&frame, "alice"),
+            contact_deposit_id(&frame, "alice")
+        );
+        assert_ne!(
+            contact_deposit_id(&frame, "alice"),
+            contact_deposit_id(&frame, "bob")
+        );
+        let mut accept = frame.clone();
+        accept.kind = "contact_accept".into();
+        assert_ne!(
+            contact_deposit_id(&frame, "alice"),
+            contact_deposit_id(&accept, "alice")
+        );
+    }
+
+    #[test]
+    fn mailbox_fetch_gate_admits_small_envelope_pre_acceptance_only() {
+        use MailboxPayloadKind::{Envelope, MediaBytes, SosFrame};
+        // Accepted contact: everything fetches, any size.
+        assert!(mailbox_fetch_allowed(MediaBytes, u64::MAX, true));
+        // Pending peer: SOS and a small envelope (the contact
+        // request) fetch; media and a bulk envelope do not.
+        assert!(mailbox_fetch_allowed(SosFrame, u64::MAX, false));
+        assert!(mailbox_fetch_allowed(
+            Envelope,
+            MAX_PRE_ACCEPTANCE_ENVELOPE_BYTES,
+            false
+        ));
+        assert!(!mailbox_fetch_allowed(
+            Envelope,
+            MAX_PRE_ACCEPTANCE_ENVELOPE_BYTES + 1,
+            false
+        ));
+        assert!(!mailbox_fetch_allowed(MediaBytes, 1, false));
     }
 
     #[test]
