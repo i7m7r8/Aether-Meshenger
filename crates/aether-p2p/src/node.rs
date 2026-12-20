@@ -130,9 +130,13 @@ pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// exhausted stream credit and never accepts, or the path
 /// died without the connection noticing — either way the
 /// sending task must fail honestly instead of pinning
-/// forever. Generous, so a legitimate burst queueing behind
-/// `MAX_STREAMS_PER_CONNECTION` active streams is not cut.
-pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+/// forever. Ten seconds, not minutes: the app node loop
+/// processes sends sequentially, so a two-minute stream
+/// open on a silently-dead pooled connection would stall
+/// every queued frame — call offer/answer/ICE included —
+/// behind it. A burst that cannot open a stream in 10 s
+/// fails honestly and the outbox/retransmit retries.
+pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default simultaneous outbound dials before the app's
 /// battery policy sets a tighter limit (see
@@ -1270,7 +1274,12 @@ impl Node {
             )));
         }
         let (mut send, mut recv) = self.open_stream(addr).await?;
-        write_frame(&mut send, payload).await?;
+        // Bound the write too: on a silently-dead pooled
+        // connection an unbounded write pins the sequential
+        // node loop (and all call signalling behind it).
+        tokio::time::timeout(Duration::from_secs(15), write_frame(&mut send, payload))
+            .await
+            .map_err(|_| P2pError::Transport("frame write timed out".to_string()))??;
         send.finish()
             .map_err(|e| P2pError::Transport(e.to_string()))?;
         Self::drain_response(&mut recv).await
