@@ -918,7 +918,7 @@ fn load_recovered_episode(state: &AppState, sync: &mut RingSyncState) {
         .store
         .get_app_state::<Option<RingingEpisode>>(APP_STATE_RINGING_EPISODE)
     {
-        Ok(episode) => sync.recovered = episode,
+        Ok(episode) => sync.recovered = episode.flatten(),
         Err(e) => warn!("push: could not load persisted ringing episode: {e}"),
     }
 }
