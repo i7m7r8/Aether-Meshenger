@@ -933,6 +933,15 @@ mod tests {
     }
 
     #[test]
+    fn ratchet_rejects_low_order_remote_public_key() {
+        // All-zero is a low-order X25519 point: DH output would
+        // be all-zero and known to anyone.
+        let secret = StaticSecret::random();
+        assert!(Ratchet::new_initiator(&[7u8; 32], secret.clone(), [0u8; 32]).is_err());
+        assert!(Ratchet::new_responder(&[7u8; 32], secret, [0u8; 32]).is_err());
+    }
+
+    #[test]
     fn ratchet_round_trip_both_directions() {
         let (mut a, mut b) = pair();
         let m1 = a.encrypt(b"hello from A", b"aad").unwrap();

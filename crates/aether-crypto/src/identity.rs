@@ -371,6 +371,19 @@ mod tests {
         assert!(PublicIdentity::from_bytes(&bytes[..10]).is_err());
     }
     #[test]
+    fn public_identity_deserialize_validates_key_shapes() {
+        // Arbitrary-length fields must not construct a
+        // PublicIdentity through serde (fingerprint ambiguity /
+        // late failure at first use).
+        let bad = r#"{"signing_public":[1,2,3],"kem_public":[4,5]}"#;
+        assert!(serde_json::from_str::<PublicIdentity>(bad).is_err());
+        let id = Identity::generate();
+        let json = serde_json::to_string(&id.to_public_identity()).unwrap();
+        let parsed: PublicIdentity = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, id.to_public_identity());
+    }
+
+    #[test]
     fn debug_never_prints_secret_material() {
         let id = Identity::generate();
         let shown = format!("{id:?} {:?} {:?}", id.signing, id.kem);
