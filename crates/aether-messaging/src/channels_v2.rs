@@ -1081,8 +1081,9 @@ mod tests {
         assert_eq!(s.request_join("alice", &secret), JoinOutcome::Joined);
         assert!(!s.can_post("alice")); // subscriber reads/comments only
         assert!(s.can_comment("alice"));
-        assert!(s.leave("alice"));
+        // Owner cannot strand the channel while alice remains.
         assert!(!s.leave("owner"));
+        assert!(s.leave("alice"));
     }
 
     #[test]

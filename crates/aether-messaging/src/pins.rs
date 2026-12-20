@@ -363,7 +363,7 @@ mod tests {
         put_message(&store, m1, conv, "one");
         put_message(&store, m2, conv, "two");
         pin_message(&store, conv, m1).unwrap();
-        // The peer's list replaces ours, drops the ghost id and
+        // The peer's newer list replaces ours, drops the ghost id and
         // the duplicate, and keeps pin order.
         let applied = apply_remote_pin_state(
             &store,
@@ -374,7 +374,7 @@ mod tests {
                     Uuid::now_v7().to_string(),
                     m2.to_string(),
                 ],
-                updated_millis: 5,
+                updated_millis: now_millis() + 1_000,
             },
         )
         .unwrap();
@@ -386,7 +386,7 @@ mod tests {
             &PinStateFrame {
                 conversation_id: conv,
                 pinned_message_ids: Vec::new(),
-                updated_millis: 6,
+                updated_millis: now_millis() + 2_000,
             },
         )
         .unwrap();
