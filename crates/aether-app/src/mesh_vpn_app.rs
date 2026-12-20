@@ -526,10 +526,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tun_loop_seals_outbound_and_opens_inbound() {
-        use std::os::unix::io::AsRawFd;
-        // A socketpair stands in for the TUN fd: packets we
-        // write to one end are read by the loop on the other.
-        let (tun_side, app_side) = std::os::unix::net::UnixStream::pair().unwrap();
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        // A SOCK_DGRAM socketpair stands in for the TUN fd:
+        // like a real TUN it preserves packet boundaries.
+        // A stream socketpair does not — the loop could read
+        // a partial packet, the core would rightly drop it,
+        // and the test would hang until the CI timeout.
+        let mut fds = [0; 2];
+        // SAFETY: socketpair writes two fresh owned fds into
+        // `fds`; each is wrapped exactly once below.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair: {}", std::io::Error::last_os_error());
+        // SAFETY: both fds are fresh and owned from socketpair.
+        let tun_side = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[0]) };
+        // SAFETY: same, second end.
+        let app_side = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[1]) };
         let (tx, rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(16);
         let secret = [7u8; 32];
         let alice = MeshVpnLoop::start("alice", tun_side.as_raw_fd(), tx).unwrap();
