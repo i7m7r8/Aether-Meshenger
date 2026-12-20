@@ -385,6 +385,7 @@ mod search_filters_app;
 /// while the search box is idle.
 mod search_history_app;
 mod sos_app;
+mod startup_cache_app;
 mod storage_usage_app;
 mod stories_app;
 mod story_dht_app;
@@ -8817,7 +8818,16 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     }
     drop(chat_id);
     drop(chat_peer);
+    // Instant first paint next launch: snapshot the plain
+    // (unsearched, unfiltered) list into the encrypted store.
+    if !searching && folder_filter.is_empty() {
+        startup_cache_app::persist(&state.store, &items, total_unread);
+    }
     app.set_chats(ModelRc::new(VecModel::from(items)));
+    // First refresh landed: the empty state may now show.
+    // Before this the model is empty only because startup
+    // has not finished, and "No chats yet" was a lie.
+    app.set_chats_loaded(true);
     app.set_total_unread(total_unread);
     if cascade {
         refresh_search_history(app, state);
@@ -14524,7 +14534,7 @@ pub fn network_endpoint_inventory(
 /// choose. The n0 relay is used only when the user turned the
 /// relay on and set no custom URL.
 fn bind_node(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Handle,
     settings: &SettingsRecord,
     relay_url: &str,
     use_dht: bool,
@@ -14663,11 +14673,32 @@ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 ///
 /// Returns an error when the data directory, store, identity or
 /// runtime cannot be set up.
-fn startup() -> anyhow::Result<Startup> {
-    let data_dir = resolve_data_dir();
-    std::fs::create_dir_all(&data_dir)?;
-    let store_key = obtain_store_key(&data_dir)?;
-    startup_with_key(data_dir, store_key)
+/// [`startup_with_key`] with instant first paint: open the
+/// store, paint the cached chat list on the already-running
+/// window, then continue the full startup (node bind etc.)
+/// reusing the same store handle — no second open, no waiting
+/// for the bind to see chats. A store that fails to open here
+/// falls through to the normal path, which reports the error.
+fn startup_painting_cached(
+    data_dir: PathBuf,
+    store_key: Zeroizing<[u8; 32]>,
+    weak: &Weak<AppWindow>,
+) -> anyhow::Result<Startup> {
+    let db_path = data_dir.join("aether.redb");
+    match Store::open(&db_path, store_key.clone()) {
+        Ok(store) => {
+            let store = Arc::new(store);
+            let paint_store = store.clone();
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    startup_cache_app::paint_cached(&app, &paint_store);
+                }
+            });
+            startup_with_store(data_dir, store_key, store)
+        }
+        Err(_) => startup_with_key(data_dir, store_key),
+    }
 }
 
 /// Delete plaintext external-handoff copies older than an hour
@@ -14708,7 +14739,7 @@ fn sweep_external_handoff_residue(data_dir: &Path) {
     }
 }
 
-/// [`startup`] with the store key supplied by the caller (the unlock
+/// Startup with the store key supplied by the caller (the unlock
 /// screen, which obtained it from a passphrase the user typed).
 ///
 /// # Errors
@@ -14720,17 +14751,44 @@ fn sweep_external_handoff_residue(data_dir: &Path) {
 // literal, so the count grows with the state. Splitting it
 // would scatter the single construction across helpers.
 fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow::Result<Startup> {
-    sweep_external_handoff_residue(&data_dir);
+    let db_path = data_dir.join("aether.redb");
+    let store = Arc::new(Store::open(&db_path, store_key.clone())?);
+    startup_with_store(data_dir, store_key, store)
+}
+
+fn startup_with_store(
+    data_dir: PathBuf,
+    store_key: Zeroizing<[u8; 32]>,
+    store: Arc<Store>,
+) -> anyhow::Result<Startup> {
+    // Residue sweep is filesystem housekeeping, not startup:
+    // it must not delay first paint / node bind.
+    {
+        let sweep_dir = data_dir.clone();
+        std::thread::spawn(move || sweep_external_handoff_residue(&sweep_dir));
+    }
     if let Some(config_dir) = dirs::config_dir() {
         info!("config dir: {}", config_dir.display());
     }
     info!("data dir: {}", data_dir.display());
-    let db_path = data_dir.join("aether.redb");
-    let store = Arc::new(Store::open(&db_path, store_key.clone())?);
     let settings = store.settings()?;
     let identity = load_or_create_identity(&data_dir, &store_key)?;
     let fingerprint = identity.fingerprint();
     let extra = load_extra_settings(&store, &data_dir)?;
+    // Bind the node on a side thread (STUN probe alone can
+    // take ~1.5 s) while the books below load on this one;
+    // joined before the invite/session need the node. The
+    // bind runs on the app runtime's handle, so endpoint
+    // tasks live on the same runtime as before.
+    let runtime = build_runtime()?;
+    let bind_thread = {
+        let handle = runtime.handle().clone();
+        let settings = settings.clone();
+        let relay_url = extra.relay_url.clone();
+        let use_dht = extra.use_dht;
+        let store_key = store_key.clone();
+        std::thread::spawn(move || bind_node(&handle, &settings, &relay_url, use_dht, &store_key))
+    };
     let known_peers_text = load_known_peers(&store, &data_dir);
     let mut known_peers = HashMap::new();
     for (peer_id, invite) in &known_peers_text {
@@ -14740,14 +14798,12 @@ fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow
     }
     let peer_identities = load_peer_identities(&store, &data_dir);
     let expected_fingerprints = load_expected_fingerprints(&store, &data_dir, &known_peers_text);
-    let runtime = build_runtime()?;
-    let (node, status_text) = bind_node(
-        &runtime,
-        &settings,
-        &extra.relay_url,
-        extra.use_dht,
-        &store_key,
-    );
+    let (node, status_text) = bind_thread.join().unwrap_or_else(|_| {
+        (
+            None,
+            "Offline — P2P bind failed, messages will queue".to_string(),
+        )
+    });
     // Push manager, built before the invite: it loads the
     // persisted UnifiedPush / FCM registration from the
     // encrypted store, so our own invite can already carry our
@@ -16077,6 +16133,21 @@ async fn answer_call_offer(
         } else {
             "Couldn't answer the call — camera and microphone permission are off. Turn them on in Android Settings, then ask them to call again.".to_string()
         });
+    }
+    // Claim the call foreground service NOW, while the app
+    // is still in the foreground from the call tap: the
+    // microphone/camera FGS types are while-in-use, and
+    // starting the service only after media setup + offer
+    // send meant a user who backgrounded during the
+    // session-setup wait got the claim refused — and a
+    // refused promotion used to get the process killed
+    // (call tap dumped the user on the home screen). The
+    // later start after the offer re-claims/upgrades the
+    // same service; every failure path below stops it via
+    // `end_call_cleanup`.
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::start_call_service(kind == MediaKind::Video);
     }
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
     let setup = Box::pin(async {
@@ -28737,6 +28808,7 @@ fn start_call_with_kind(
                     if let Ok(mut guard) = state.call.lock() {
                         *guard = Some(call);
                     }
+                    end_call_cleanup(state);
                     return Err(message);
                 }
                 // Volunteer TURN-like relay path in parallel:
@@ -32249,7 +32321,13 @@ pub fn run_app() -> anyhow::Result<()> {
     let startup_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
     let error_slot = startup_error.clone();
     std::thread::spawn(move || {
-        let result = startup();
+        // Instant first paint: cached chats paint as soon as
+        // the store opens, before the node bind finishes.
+        let paint_weak = weak.clone();
+        let result = (|| {
+            let store_key = obtain_store_key(&data_dir)?;
+            startup_painting_cached(data_dir.clone(), store_key, &paint_weak)
+        })();
         let _ = slint::invoke_from_event_loop(move || match result {
             Ok(startup) => {
                 if let Some(app) = weak.upgrade() {
@@ -32581,8 +32659,9 @@ fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
             app.set_unlock_error(SharedString::from(localise_ui("")));
         }
         std::thread::spawn(move || {
+            let paint_weak = weak.clone();
             let result = obtain_store_key_with(&data_dir, Some(passphrase.as_str()))
-                .and_then(|store_key| startup_with_key(data_dir, store_key));
+                .and_then(|store_key| startup_painting_cached(data_dir, store_key, &paint_weak));
             crate::app_lock::wipe_pin_string(&mut passphrase);
             let _ = slint::invoke_from_event_loop(move || {
                 in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -33471,7 +33550,7 @@ mod tests {
         let runtime = build_runtime().unwrap();
         // Default (DHT on): WithDht, status mentions DHT.
         let (node, status) = bind_node(
-            &runtime,
+            &runtime.handle(),
             &SettingsRecord::default(),
             "",
             ExtraSettings::default().use_dht,
@@ -33509,7 +33588,13 @@ mod tests {
         });
         // DHT explicitly off: Local, Disabled, no relay, status
         // says "no server".
-        let (node, status) = bind_node(&runtime, &SettingsRecord::default(), "", false, &[9u8; 32]);
+        let (node, status) = bind_node(
+            &runtime.handle(),
+            &SettingsRecord::default(),
+            "",
+            false,
+            &[9u8; 32],
+        );
         let node = node.expect("local bind must succeed");
         assert_eq!(node.mode(), &aether_p2p::NodeMode::Local);
         assert_eq!(node.dht_status(), DhtStatus::Disabled);
@@ -33527,7 +33612,13 @@ mod tests {
         runtime.block_on(async {
             node.shutdown().await.unwrap();
         });
-        let (node, status) = bind_node(&runtime, &SettingsRecord::default(), "", true, &[9u8; 32]);
+        let (node, status) = bind_node(
+            &runtime.handle(),
+            &SettingsRecord::default(),
+            "",
+            true,
+            &[9u8; 32],
+        );
         let node = node.expect("DHT bind must succeed");
         assert_eq!(node.mode(), &aether_p2p::NodeMode::WithDht);
         assert!(
@@ -36895,7 +36986,7 @@ mod tests {
         state.store.put_settings(&settings).unwrap();
         let store_key = [7u8; 32];
         let (node, status) = bind_node(
-            &state.runtime,
+            &state.runtime.handle(),
             &settings,
             "ftp://relay.example.com",
             false,
@@ -37777,7 +37868,6 @@ mod localise_ui_tests {
         assert_eq!(bn("invalid group id"), "অবৈধ গ্রুপ আইডি");
         assert_eq!(bn("Owner"), "মালিক");
         assert_eq!(bn("is typing…"), "লিখছেন…");
-        assert_eq!();
         assert_eq!(
             bn("Online — direct P2P, no server · DHT: working"),
             "অনলাইন — সরাসরি P2P, সার্ভার নেই · DHT: চলছে"
