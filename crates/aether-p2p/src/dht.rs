@@ -1467,7 +1467,34 @@ impl DhtDiscovery {
         peer: EndpointId,
         timeout: Duration,
     ) -> Option<EndpointInfo> {
-        let outcome = self.resolve_with_timeout(peer, timeout, false).await;
+        self.lookup_info_inner(peer, timeout, false).await
+    }
+
+    /// Like [`Self::lookup_info_with_timeout`], but bypassing
+    /// the pkarr client's local cache (`NetworkOnly`): the
+    /// cache-first path can serve a record up to
+    /// `DHT_CACHE_MAX_TTL_SECS` old, which is longer than a
+    /// call's ring timeout — a mid-ring address refresh that
+    /// re-reads the same stale record it just failed to dial
+    /// refreshes nothing. Callers that already dialled the
+    /// cached set and failed (call-offer retransmit) use
+    /// this; ordinary lookups keep the instant cache hit.
+    /// The fresh record is verified exactly as strictly.
+    pub async fn lookup_info_fresh_with_timeout(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+    ) -> Option<EndpointInfo> {
+        self.lookup_info_inner(peer, timeout, true).await
+    }
+
+    async fn lookup_info_inner(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+        network_only: bool,
+    ) -> Option<EndpointInfo> {
+        let outcome = self.resolve_with_timeout(peer, timeout, network_only).await;
         let lookup = outcome_to_lookup(outcome.clone());
         self.record_lookup(&lookup);
         self.note_lookup(&lookup);
@@ -1711,12 +1738,31 @@ impl AddressLookup for DhtDiscovery {
                         }
                     };
                     last_attempt = Some(tokio::time::Instant::now());
-                    consecutive_failures = if result.is_ok() {
+                    // Stored on at least one node is the only
+                    // real success: `Ok(0)` stored nowhere and
+                    // must keep the short retry backoff, not
+                    // reset it to the full republish cadence.
+                    let stored = matches!(&result, Ok(nodes) if *nodes > 0);
+                    consecutive_failures = if stored {
                         0
                     } else {
                         consecutive_failures.saturating_add(1)
                     };
                     this.record_publish(&result);
+                    if stored {
+                        // A publish the DHT stored proves the
+                        // path works again. Status used to move
+                        // only on lookups, so one timed-out
+                        // lookup latched "Unavailable" (offline
+                        // pill) forever even while publishes
+                        // succeeded every cadence — the DHT
+                        // never came back online by itself.
+                        // Publish failure deliberately does not
+                        // flip Ready -> Unavailable: lookups
+                        // remain the failure authority, so one
+                        // failed PUT cannot flap the status.
+                        this.set_status(DhtStatus::Ready);
+                    }
                 }
             });
             *task_slot = Some(task.abort_handle());

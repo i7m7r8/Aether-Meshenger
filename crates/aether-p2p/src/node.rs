@@ -126,6 +126,20 @@ fn relay_url_allowed(mode: &NodeMode, relay_url: &RelayUrl) -> bool {
 /// A running aether node: an iroh endpoint + a router for the aether ALPN.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Largest frame whose send is only reported successful once
+/// the peer's handler confirms receipt (clean stream finish
+/// inside [`SEND_DRAIN_TIMEOUT`]). Call signalling, messages
+/// and handshakes are far below this; file chunks (64 KiB of
+/// payload, hex/JSON-expanded on the wire) and media frames
+/// are above it, and for those a drain timeout stays
+/// unconfirmed-but-not-failed (the peer may still be reading
+/// a large frame off a slow link). Without the confirmation,
+/// a small frame written into a silently-dead pooled QUIC
+/// connection buffers locally, `write_all` + `finish` succeed
+/// into the void, and every retransmit reuses the same dead
+/// connection reporting success until the 60 s QUIC idle
+/// timeout — longer than the 45 s call ring timeout.
+pub const DRAIN_CONFIRM_MAX_BYTES: usize = 64 * 1024;
 /// Bound on opening one stream on an established connection.
 /// Normally instant; the bound only bites when the peer has
 /// exhausted stream credit and never accepts, or the path
@@ -270,7 +284,13 @@ impl Drop for DialPermit {
 /// fresh — only queued waiters inherit the result.
 #[derive(Debug, Default)]
 struct DialSlot {
-    last_failure: Option<(std::time::Instant, String)>,
+    /// When the dial failed, why, and the exact address set
+    /// it dialled. A queued waiter only inherits the failure
+    /// when it was going to dial that same set: a waiter
+    /// carrying a fresher address (DHT refresh mid-ring) must
+    /// dial its own candidates, not inherit a stale set's
+    /// failure without ever trying them.
+    last_failure: Option<(std::time::Instant, String, EndpointAddr)>,
 }
 
 /// Published STUN reflexive state (see `Node::reflexive`).
@@ -749,8 +769,44 @@ impl Node {
         Option<aether_push::PushEndpoint>,
         Option<crate::relay::RelayCapability>,
     )> {
+        self.find_peer_relay_info_inner(peer, timeout, false).await
+    }
+
+    /// Like [`Node::find_peer_relay_info_with_timeout`], but
+    /// bypassing the pkarr local cache (see
+    /// `DhtDiscovery::lookup_info_fresh_with_timeout`): for a
+    /// caller that already dialled the cached address set
+    /// and failed, where re-reading that same set for the
+    /// rest of its cache TTL would strand e.g. a ringing
+    /// call on a stale route.
+    pub async fn find_peer_relay_info_fresh_with_timeout(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+    ) -> Option<(
+        EndpointAddr,
+        Option<aether_push::PushEndpoint>,
+        Option<crate::relay::RelayCapability>,
+    )> {
+        self.find_peer_relay_info_inner(peer, timeout, true).await
+    }
+
+    async fn find_peer_relay_info_inner(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+        fresh: bool,
+    ) -> Option<(
+        EndpointAddr,
+        Option<aether_push::PushEndpoint>,
+        Option<crate::relay::RelayCapability>,
+    )> {
         let dht = self.dht.as_ref()?;
-        let info = dht.lookup_info_with_timeout(peer, timeout).await?;
+        let info = if fresh {
+            dht.lookup_info_fresh_with_timeout(peer, timeout).await?
+        } else {
+            dht.lookup_info_with_timeout(peer, timeout).await?
+        };
         let user_data = info.user_data().map(|data| data.as_ref().to_string());
         let (push_segment, _relay_segment) = user_data
             .as_deref()
@@ -1236,14 +1292,17 @@ impl Node {
             // connection for us.
             if let Some(conn) = self.pooled_live(&peer) {
                 Ok(conn)
-            } else if let Some((failed_at, message)) = &slot.last_failure
+            } else if let Some((failed_at, message, failed_addr)) = &slot.last_failure
                 && *failed_at >= arrived
+                && *failed_addr == addr
             {
-                // We queued behind that dial; share its failure
-                // instead of serially redialing a dead peer.
+                // We queued behind that dial of the same
+                // address set; share its failure instead of
+                // serially redialing a dead peer. A different
+                // (fresher) set falls through and dials.
                 Err(P2pError::Transport(message.clone()))
             } else {
-                match self.connect_from(addr, source).await {
+                match self.connect_from(addr.clone(), source).await {
                     Ok(conn) => {
                         if let Ok(mut pool) = self.connections.lock() {
                             pool.retain(|_, held| held.close_reason().is_none());
@@ -1259,7 +1318,7 @@ impl Node {
                         Ok(conn)
                     }
                     Err(e) => {
-                        slot.last_failure = Some((std::time::Instant::now(), e.to_string()));
+                        slot.last_failure = Some((std::time::Instant::now(), e.to_string(), addr));
                         Err(e)
                     }
                 }
@@ -1322,26 +1381,36 @@ impl Node {
     /// restarted, path died silently), evict it and redial
     /// exactly once. Retry is safe here because nothing
     /// has been written yet; failures after writing are
-    /// never retried by this layer.
+    /// never retried by this layer, but the connection is
+    /// returned so the caller can evict it from the pool on
+    /// a write/drain failure — otherwise a silently-dead
+    /// pooled connection (stream-open is local and succeeds
+    /// into the void) is reused by every retry until the
+    /// QUIC idle timeout notices.
     async fn open_stream(
         &self,
         addr: EndpointAddr,
-    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    ) -> Result<(
+        Connection,
+        iroh::endpoint::SendStream,
+        iroh::endpoint::RecvStream,
+    )> {
         let peer = addr.id;
         let conn = self
             .pooled_connection(addr.clone(), crate::endpoints::AddrSource::Invite)
             .await?;
         match Self::open_bi_bounded(&conn).await {
-            Ok(streams) => Ok(streams),
+            Ok((send, recv)) => Ok((conn, send, recv)),
             Err(first) => {
                 self.evict_connection(peer, &conn);
                 let conn = self
                     .pooled_connection(addr, crate::endpoints::AddrSource::Invite)
                     .await
                     .map_err(|_| P2pError::Transport(first.clone()))?;
-                Self::open_bi_bounded(&conn)
+                let (send, recv) = Self::open_bi_bounded(&conn)
                     .await
-                    .map_err(P2pError::Transport)
+                    .map_err(P2pError::Transport)?;
+                Ok((conn, send, recv))
             }
         }
     }
@@ -1495,22 +1564,40 @@ impl Node {
 
     /// Drain the peer's response stream after writing.
     ///
-    /// A clean finish (or a response frame) is success. A
-    /// reset/stop is a definitive refusal — the peer's stream
-    /// limit, a dead application channel, a truncated read —
-    /// and is reported as an error so the caller's outbox
-    /// retries instead of believing a dropped frame was
-    /// delivered. A drain timeout is *not* an error: the peer
-    /// may still be enqueueing behind a full channel, and
-    /// delivery confirmation is the application ack's job,
-    /// not this layer's.
-    async fn drain_response(recv: &mut iroh::endpoint::RecvStream) -> Result<()> {
+    /// A clean finish (or a response frame) is success: the
+    /// peer handler finishes its send side only after reading
+    /// the whole frame, seeing our FIN, and queueing the
+    /// frame to the application. A reset/stop is a definitive
+    /// refusal — the peer's stream limit, a dead application
+    /// channel, a truncated read — and is reported as an
+    /// error so the caller's outbox retries instead of
+    /// believing a dropped frame was delivered.
+    ///
+    /// A drain timeout on a small frame
+    /// ([`DRAIN_CONFIRM_MAX_BYTES`]: call signalling, message,
+    /// handshake) is also an error. It used to be success on
+    /// the theory that the peer might be enqueueing behind a
+    /// full channel, but on a silently-dead pooled connection
+    /// (peer away, NAT mapping gone, `close_reason` still
+    /// `None`) the write buffers locally and the drain
+    /// timeout is the *only* signal the frame went nowhere —
+    /// reporting success made every offer/ICE retransmit
+    /// reuse the dead connection and "succeed" into the void
+    /// for the whole ring. A genuinely queued-behind-a-full-
+    /// channel frame is still delivered by the handler; the
+    /// caller's retransmit is a duplicate the ratchet/replay
+    /// checks drop. Large frames keep the old behaviour: the
+    /// peer may legitimately still be reading one off a slow
+    /// link when the drain window ends.
+    async fn drain_response(
+        recv: &mut iroh::endpoint::RecvStream,
+        payload_len: usize,
+    ) -> Result<()> {
         // Read at most one byte: the peer handler only finishes
         // (clean EOF) or resets this stream, it never sends a
         // response frame. Reading a whole frame here let a
         // peer make every send allocate up to MAX_FRAME_BYTES
-        // of unsolicited response. Any byte, EOF, or timeout is
-        // "not refused"; only a stream error is a refusal.
+        // of unsolicited response.
         let mut byte = [0u8; 1];
         match tokio::time::timeout(
             SEND_DRAIN_TIMEOUT,
@@ -1518,8 +1605,12 @@ impl Node {
         )
         .await
         {
-            Ok(Ok(_)) | Err(_) => Ok(()),
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(P2pError::Transport(format!("peer refused the stream: {e}"))),
+            Err(_) if payload_len <= DRAIN_CONFIRM_MAX_BYTES => Err(P2pError::Transport(
+                "peer did not confirm frame receipt (dead path?)".to_string(),
+            )),
+            Err(_) => Ok(()),
         }
     }
 
@@ -1545,13 +1636,24 @@ impl Node {
         match crate::fragment::split(payload, id)? {
             None => Box::pin(self.send_to(addr, payload)).await,
             Some(fragments) => {
-                let (mut send, mut recv) = self.open_stream(addr).await?;
-                for fragment in &fragments {
-                    write_frame(&mut send, &fragment.to_bytes()).await?;
+                let peer = addr.id;
+                let (conn, mut send, mut recv) = self.open_stream(addr).await?;
+                let sent = async {
+                    for fragment in &fragments {
+                        write_frame(&mut send, &fragment.to_bytes()).await?;
+                    }
+                    send.finish()
+                        .map_err(|e| P2pError::Transport(e.to_string()))?;
+                    Self::drain_response(&mut recv, payload.len()).await
                 }
-                send.finish()
-                    .map_err(|e| P2pError::Transport(e.to_string()))?;
-                Self::drain_response(&mut recv).await
+                .await;
+                if sent.is_err() {
+                    // Never leave a connection that just failed
+                    // a write/drain in the pool for the retry to
+                    // reuse (see `open_stream`).
+                    self.evict_connection(peer, &conn);
+                }
+                sent
             }
         }
     }
@@ -1572,20 +1674,36 @@ impl Node {
                 crate::MAX_FRAME_BYTES
             )));
         }
-        let (mut send, mut recv) = self.open_stream(addr).await?;
+        let peer = addr.id;
+        let (conn, mut send, mut recv) = self.open_stream(addr).await?;
         // Bound the write too: on a silently-dead pooled
-        // connection an unbounded write pins the sequential
-        // node loop (and all call signalling behind it).
-        // Size-scaled: a message/call-signalling frame gets
-        // 3 s (dead path fails fast, retransmit redials),
-        // large media frames keep up to the old 15 s.
+        // connection an unbounded write pins the sending task
+        // (and, before parallel node requests, every queued
+        // frame behind it). Size-scaled: a message/call-
+        // signalling frame gets 3 s (dead path fails fast,
+        // retransmit redials), large media frames keep up to
+        // the old 15 s. Note a small write into a dead
+        // connection usually does not stall at all — it
+        // buffers locally — so the drain confirmation in
+        // `drain_response`, not this budget, is what catches
+        // that case.
         let write_budget = Duration::from_secs((3 + payload.len() / (1024 * 1024)).min(15) as u64);
-        tokio::time::timeout(write_budget, write_frame(&mut send, payload))
-            .await
-            .map_err(|_| P2pError::Transport("frame write timed out".to_string()))??;
-        send.finish()
-            .map_err(|e| P2pError::Transport(e.to_string()))?;
-        Self::drain_response(&mut recv).await
+        let sent = async {
+            tokio::time::timeout(write_budget, write_frame(&mut send, payload))
+                .await
+                .map_err(|_| P2pError::Transport("frame write timed out".to_string()))??;
+            send.finish()
+                .map_err(|e| P2pError::Transport(e.to_string()))?;
+            Self::drain_response(&mut recv, payload.len()).await
+        }
+        .await;
+        if sent.is_err() {
+            // Evict so the retransmit/outbox retry redials
+            // (fresh NAT punch, fresh candidates) instead of
+            // reusing the connection that just failed.
+            self.evict_connection(peer, &conn);
+        }
+        sent
     }
 
     /// Send one handshake frame to a peer over a fresh stream.
