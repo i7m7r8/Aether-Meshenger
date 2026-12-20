@@ -102,6 +102,8 @@ public class PushNotifications {
     public static final String EXTRA_GROUP_ID = "org.aether.GROUP_ID";
     public static final String EXTRA_VIDEO = "org.aether.VIDEO";
     public static final String EXTRA_OPEN_CALLS = "org.aether.OPEN_CALLS";
+    /** Intent extra: tap opens Contacts (pending requests). */
+    public static final String EXTRA_OPEN_CONTACTS = "org.aether.OPEN_CONTACTS";
 
     /** Tag prefix for missed-call notifications. */
     public static final String MISSED_TAG_PREFIX = "missed:";
@@ -482,8 +484,12 @@ public class PushNotifications {
         // A contact request opens the app itself (accept lives in
         // Contacts, and the chat is not accepted yet).
         Intent open = new Intent(context, NotificationOpenActivity.class);
-        open.putExtra(EXTRA_CONVERSATION_ID,
-                kind == KIND_CONTACT_REQUEST ? "" : convId);
+        // Contact request: carry the real conversation id (so
+        // the tap can cancel this exact notification) plus the
+        // open-contacts flag (accept lives in Contacts, the
+        // chat is not accepted yet — never open it directly).
+        open.putExtra(EXTRA_CONVERSATION_ID, convId);
+        open.putExtra(EXTRA_OPEN_CONTACTS, kind == KIND_CONTACT_REQUEST);
         open.setData(Uri.parse("aether://chat/" + kind + "/" + Uri.encode(convId)));
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent contentIntent = PendingIntent.getActivity(
@@ -997,6 +1003,39 @@ public class PushNotifications {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Cancel one contact-request notification (its tap was
+     * taken; the request itself stays pending in Contacts
+     * until accepted or declined there).
+     */
+    public static boolean cancelContactRequestNotification(
+            Context context, String conversationId) {
+        if (context == null || conversationId == null) {
+            return false;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        manager.cancel(tagFor(KIND_CONTACT_REQUEST, conversationId),
+                notificationIdFor(KIND_CONTACT_REQUEST, conversationId));
+        return true;
+    }
+
+    /**
+     * Whether the launch intent asked for Contacts (cold
+     * start from a contact-request tap), consuming the extra.
+     */
+    public static boolean consumeLaunchOpenContacts(android.app.Activity activity) {
+        if (activity == null || activity.getIntent() == null) {
+            return false;
+        }
+        boolean open = activity.getIntent().getBooleanExtra(EXTRA_OPEN_CONTACTS, false);
+        activity.getIntent().removeExtra(EXTRA_OPEN_CONTACTS);
+        return open;
     }
 
     /**

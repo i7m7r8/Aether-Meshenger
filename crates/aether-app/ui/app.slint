@@ -96,7 +96,7 @@ struct ChatItem {
     unread: int,
     unread-text: string,
     initial: string,
-    // Presence is real-source only (fresh mDNS/LAN sighting or
+    // Presence is real-source only (fresh online sighting or
     // a live typing frame): `presence-known` false hides the
     // dot entirely — the UI never fakes "online".
     online: bool,
@@ -479,19 +479,10 @@ struct PendingContactItem {
     name: string,
     peer-id: string,
     greeting: string,
-}
-
-struct LanPeerItem {
-    name: string,
-    peer-id: string,
-    safety-number: string,
     initial: string,
     avatar-index: int,
-    // Constellation star position, fractions of the map
-    // (golden-angle spiral from Rust; every peer plots).
-    plot-x: float,
-    plot-y: float,
 }
+
 
 // Online relay map row: one nearby live relay volunteer
 // sighting, unlimited list.
@@ -1229,7 +1220,7 @@ export component AppWindow inherits Window {
     in-out property <int> current-chat-avatar-index: 0;
     // Node health pill (sidebar): "ready"|"searching"|"off"
     // plus a localised label, both derived in Rust from the
-    // real DHT/mDNS state — never invented counts.
+    // real DHT state — never invented counts.
     in-out property <string> node-state: "off";
     in-out property <string> node-label: "";
     // Connection constellation overlay (innovation): real LAN
@@ -1521,9 +1512,6 @@ export component AppWindow inherits Window {
     // to join the peer network.
     // It never stores messages or accounts anywhere.
     in-out property <bool> use-dht: true;
-    // LAN mDNS discovery (off by default; online DHT focus).
-    // Persisted immediately via lan-discovery-changed.
-    in-out property <bool> use-lan-discovery: false;
     // Peer help consent (live relay volunteer /
     // use peer help), persisted immediately on tap via
     // peer-help-changed — never via Save.
@@ -1615,10 +1603,6 @@ export component AppWindow inherits Window {
     in-out property <bool> dht-notice-pending: false;
     // The first-run DHT notice text, set from Rust.
     in-out property <string> dht-notice: "";
-    // Current mDNS (LAN discovery) status text, set from Rust:
-    // the three-state snapshot (down / up but joined to no LAN
-    // interface / working on <interface>).
-    in-out property <string> mdns-status: "";
     in-out property <string> turn-url: "";
     in-out property <string> turn-username: "";
     in-out property <string> turn-credential: "";
@@ -1734,8 +1718,6 @@ export component AppWindow inherits Window {
     in-out property <int> emoji-sheet-total: 0;
     in-out property <bool> emoji-sheet-empty: false;
     in-out property <string> emoji-sheet-count: "";
-    in-out property <[LanPeerItem]> lan-peers: [];
-    in-out property <string> lan-status: S.lan-discovery-starting;
     in-out property <string> group-name-input: "";
     in-out property <string> group-editing-id: "";
     // Editing-card leave state, filled from Rust: channel vs
@@ -1791,8 +1773,6 @@ export component AppWindow inherits Window {
     callback toggle-block-contact(string);
     callback accept-contact-request(string);
     callback decline-contact-request(string);
-    callback refresh-lan-peers();
-    callback add-lan-peer(string);
     callback toggle-group-member(string);
     callback create-group(string);
     callback select-group-for-edit(string);
@@ -1868,7 +1848,6 @@ export component AppWindow inherits Window {
     callback copy-call-diagnostics();
     callback copy-group-leg-diagnostics();
     callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool, bool, bool);
-    callback lan-discovery-changed(bool);
     callback register-push();
     callback unregister-push();
     callback copy-push-endpoint();
@@ -2417,7 +2396,7 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { chat-overflow-open = !chat-overflow-open; } clicked => { chat-overflow-open = !chat-overflow-open; } }
                         }
                     }
-                    // Node health pill (Jami strip, real DHT/mDNS
+                    // Node health pill (Jami strip, real DHT
                     // state from Rust) + My QR shortcut. The
                     // free-text status line stays under it.
                     HorizontalLayout {
@@ -2735,6 +2714,64 @@ export component AppWindow inherits Window {
                                         accessible-action-default => { root.delete-recent-search(item.id); }
                                         Icon { name: "close"; size: 18px; tint: col-muted; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                                         TouchArea { clicked => { root.delete-recent-search(item.id); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Signal message-request banner: pending
+                    // incoming contact requests surface at the
+                    // top of the chat list itself (not buried in
+                    // Contacts), each with inline Accept/Decline.
+                    // Live-refreshed on every contact outcome.
+                    if pending-contacts.length > 0 && search-text == "": VerticalLayout {
+                        // chat-list-request-banner
+                        padding-left: 16px; padding-right: 16px; spacing: 8px;
+                        Rectangle {
+                            background: col-raised; border-radius: 16px;
+                            border-width: 1px; border-color: col-hairline;
+                            VerticalLayout {
+                                padding: 12px; spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 8px; cross-axis-alignment: center;
+                                    Icon { name: "user"; size: 18px; tint: col-accent-text; }
+                                    Text { text: S.message-requests; font-size: 13px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                    Rectangle {
+                                        width: 24px; height: 24px; border-radius: 12px; background: col-accent;
+                                        Text { text: pending-contacts.length; font-size: 12px * Theme.font-scale; font-weight: 700; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+                                for pending in pending-contacts: VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 12px; cross-axis-alignment: center;
+                                        Avatar { initial: pending.initial; color-index: pending.avatar-index; size: 44px; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 2px;
+                                            Text { text: pending.name; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
+                                            Text { text: pending.greeting != "" ? pending.greeting : S.wants-to-connect; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            height: 40px; horizontal-stretch: 1; background: col-accent; border-radius: 20px;
+                                            Text { text: S.accept; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea {
+                                                accessible-role: button;
+                                                accessible-label: S.accept + " " + pending.name;
+                                                accessible-action-default => { root.accept-contact-request(pending.peer-id); }
+                                                clicked => { root.accept-contact-request(pending.peer-id); } }
+                                        }
+                                        Rectangle {
+                                            height: 40px; horizontal-stretch: 1; background: col-btn; border-radius: 20px;
+                                            Text { text: S.decline-request; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea {
+                                                accessible-role: button;
+                                                accessible-label: S.decline-request + " " + pending.name;
+                                                accessible-action-default => { root.decline-contact-request(pending.peer-id); }
+                                                clicked => { root.decline-contact-request(pending.peer-id); } }
+                                        }
                                     }
                                 }
                             }
@@ -3369,70 +3406,6 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    // Nearby on LAN: compact strip — heading with a
-                    // Refresh action, status line, then a horizontal
-                    // scroll of peer chips (presence dot + name +
-                    // Add). Still wired to refresh-lan-peers and
-                    // add-lan-peer, exactly as before.
-                    Rectangle {
-                        background: col-bg;
-                        VerticalLayout {
-                            spacing: 6px;
-                            padding-left: 16px; padding-right: 16px;
-                            padding-top: 10px; padding-bottom: 10px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                cross-axis-alignment: center;
-                                Text { text: S.nearby-lan; font-size: 12px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
-                                Rectangle {
-                                    height: 28px; background: col-raised; border-radius: 14px;
-                                    HorizontalLayout {
-                                        padding-left: 10px; padding-right: 10px;
-                                        Text { text: S.refresh; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-accent-text; vertical-alignment: center; }
-                                    }
-                                    TouchArea {
-                                        accessible-role: button;
-                                        accessible-label: S.refresh;
-                                        accessible-action-default => { root.refresh-lan-peers(); } clicked => { root.refresh-lan-peers(); } }
-                                }
-                            }
-                            Text { text: lan-status; font-size: 11px * Theme.font-scale; color: col-muted; wrap: word-wrap; }
-                            if lan-peers.length > 0: Flickable {
-                                height: 44px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    for peer in lan-peers: Rectangle {
-                                        height: 44px; background: col-raised; border-radius: 22px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            padding-left: 12px; padding-right: 6px;
-                                            cross-axis-alignment: center;
-                                            Rectangle { width: 8px; height: 8px; background: col-teal; border-radius: 4px; }
-                                            Text {
-                                                text: peer.name;
-                                                font-size: 13px * Theme.font-scale;
-                                                color: col-text;
-                                                max-width: 120px;
-                                                overflow: elide;
-                                                vertical-alignment: center;
-                                            }
-                                            Rectangle {
-                                                height: 28px; background: col-accent; border-radius: 14px;
-                                                HorizontalLayout {
-                                                    padding-left: 10px; padding-right: 10px;
-                                                    Text { text: S.add; font-size: 12px * Theme.font-scale; font-weight: 700; color: col-on-accent; vertical-alignment: center; }
-                                                }
-                                                TouchArea {
-                                                    accessible-role: button;
-                                                    accessible-label: S.add + " " + peer.name;
-                                                    accessible-action-default => { root.add-lan-peer(peer.peer-id); } clicked => { root.add-lan-peer(peer.peer-id); } }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                     if !is-narrow: Rectangle { height: 12px; }
                     if !is-narrow: Rectangle {
                         height: 56px * Theme.layout-scale;
@@ -3827,6 +3800,18 @@ export component AppWindow inherits Window {
                                 accessible-label: S.disappearing;
                                 accessible-action-default => { chat-more-open = false; show-disappearing-picker = !show-disappearing-picker; } clicked => { chat-more-open = false; show-disappearing-picker = !show-disappearing-picker; } }
                         }
+                        Rectangle {
+                            height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            HorizontalLayout {
+                                spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
+                                Icon { name: "archive"; size: 20px; tint: col-text2; }
+                                Text { text: S.archive; font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; }
+                            }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.archive;
+                                accessible-action-default => { chat-more-open = false; root.archive-chat(current-chat); } clicked => { chat-more-open = false; root.archive-chat(current-chat); } }
+                        }
                     }
                     if current-chat-kind == "group" && current-chat-members-text != "": Text {
                         text: current-chat-members-text;
@@ -3839,38 +3824,6 @@ export component AppWindow inherits Window {
                         font-size: 11px * Theme.font-scale;
                         color: col-amber;
                         wrap: word-wrap;
-                    }
-                    // Chat tools: folder + archive + the current
-                    // disappearing-message timer.
-                    if current-chat != "": HorizontalLayout {
-                        spacing: 6px;
-                        Rectangle {
-                            horizontal-stretch: 1; height: 44px; background: folder-name-field.has-focus ? col-surface : col-raised; border-width: 1px; border-color: folder-name-field.has-focus ? col-accent : col-hairline; border-radius: 22px; min-width: 0px; animate background { duration: Theme.motion-fast; } animate border-color { duration: Theme.motion-fast; }
-                            Text { text: S.folder; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: folder-name-input == ""; height: parent.height; vertical-alignment: center; }
-                            folder-name-field := TextInput {
-                                accessible-label: S.folder;
-                                x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
-                                text <=> folder-name-input; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center;
-                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
-                            }
-                        }
-                        Rectangle {
-                            height: 44px; background: col-btn; border-radius: 22px; border-width: 1px; border-color: col-hairline;
-                            HorizontalLayout { padding-left: 14px; padding-right: 14px; Text { text: S.move; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; } }
-                            TouchArea {
-                                accessible-role: button;
-                                accessible-label: S.move;
-                                accessible-action-default => { root.move-chat-to-folder(current-chat, folder-name-input); folder-name-input = ""; } clicked => { root.move-chat-to-folder(current-chat, folder-name-input); folder-name-input = ""; } }
-                        }
-                        Rectangle {
-                            height: 44px; background: col-btn; border-radius: 22px; border-width: 1px; border-color: col-hairline;
-                            HorizontalLayout { padding-left: 12px; padding-right: 14px; spacing: 6px; Icon { name: "archive"; size: 15px; tint: col-text2; y: (parent.height - self.height) / 2; } Text { text: S.archive; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; } }
-                            TouchArea {
-                                accessible-role: button;
-                                accessible-label: S.archive;
-                                accessible-action-default => { root.archive-chat(current-chat); } clicked => { root.archive-chat(current-chat); } }
-                        }
-                        Text { text: S.disappearing-label + disappearing-timer-text; font-size: 11px * Theme.font-scale; color: col-text2; vertical-alignment: center; overflow: elide; min-width: 0px; max-width: 76px; }
                     }
                     if busy-text != "": Text {
                         text: busy-text;
@@ -5838,12 +5791,6 @@ export component AppWindow inherits Window {
                         color: col-danger;
                         wrap: word-wrap;
                     }
-                    Text {
-                        text: S.chat-capabilities-note;
-                        font-size: 10px * Theme.font-scale;
-                        color: col-muted;
-                        wrap: word-wrap;
-                    }
                 }
 
                 // Contacts page
@@ -7010,85 +6957,6 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
                     }
-                    // --- Nearby on LAN ---
-                    VerticalLayout {
-                        spacing: 8px;
-                        Text { text: S.nearby-lan-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
-                        Rectangle { height: 1px; background: col-hairline; }
-                        Text { text: S.local-network-rationale; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        Text { text: lan-status; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        Rectangle {
-                            height: 48px; background: col-btn; border-radius: 8px;
-                            Text { text: S.refresh-nearby; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea {
-                                accessible-role: button;
-                                accessible-label: S.refresh-nearby;
-                                accessible-action-default => { root.refresh-lan-peers(); } clicked => { root.refresh-lan-peers(); } }
-                        }
-                        if lan-peers.length == 0: VerticalLayout {
-                            spacing: 8px;
-                            HorizontalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 56px; height: 56px; background: col-surface; border-radius: 28px;
-                                    Text { text: "æ"; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                            }
-                            Text {
-                                text: S.no-nearby-peers;
-                                font-size: 16px * Theme.font-scale;
-                                font-weight: 700;
-                                color: col-text;
-                                horizontal-alignment: center;
-                            }
-                            Text {
-                                text: S.nearby-peers-hint;
-                                font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap;
-                                horizontal-alignment: center;
-                            }
-                        }
-                        for peer in lan-peers: Rectangle {
-                            height: 72px * Theme.layout-scale;
-                            background: col-raised;
-                            border-radius: 12px;
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 12px;
-                                Rectangle {
-                                    width: 44px; height: 44px; background: col-raised; border-radius: 22px;
-                                    Text { text: "æ"; font-size: 15px * Theme.font-scale; font-weight: 700; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    alignment: center;
-                                    Text {
-                                        text: peer.name;
-                                        font-size: 15px * Theme.font-scale;
-                                        font-weight: 600;
-                                        color: col-text;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: peer.peer-id;
-                                        font-size: 11px * Theme.font-scale;
-                                        color: col-text2;
-                                        overflow: elide;
-                                    }
-                                    Text { text: S.safety-number-label + peer.safety-number; font-size: 11px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
-                                }
-                                Rectangle {
-                                    width: 64px; height: 40px; background: col-accent; border-radius: 20px;
-                                    Text { text: S.add; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                                    TouchArea {
-                                        accessible-role: button;
-                                        accessible-label: S.add + " " + peer.name;
-                                        accessible-action-default => { root.add-lan-peer(peer.peer-id); } clicked => { root.add-lan-peer(peer.peer-id); } }
-                                }
-                            }
-                        }
-                    }
                     Rectangle {
                         height: 48px; background: col-btn; border-radius: 8px;
                         HorizontalLayout { height: parent.height; alignment: center; spacing: 6px; cross-axis-alignment: center; Icon { name: "back"; size: 18px; tint: col-on-chip; } Text { text: S.back; font-size: 14px * Theme.font-scale; color: col-on-chip; vertical-alignment: center; } }
@@ -7814,9 +7682,11 @@ export component AppWindow inherits Window {
                         property <int> grid-cols: grid-count <= 1 ? 1 : 2;
                         property <int> grid-rows: grid-count <= 2 ? 1 : grid-count <= 4 ? 2 : 3;
                         property <length> filmstrip-h: group-mode ? 76px : 0px;
-                        property <length> bottom-h: call-diagnostics-text != "" || group-leg-diagnostics-text != ""
-                            ? (is-narrow ? 356px : 340px)
-                            : call-error != "" ? (is-narrow ? 252px : 248px)
+                        // Signal-clean failed state: controls +
+                        // one short error line only. No
+                        // diagnostics dump panel on the call
+                        // screen.
+                        property <length> bottom-h: call-error != "" ? (is-narrow ? 220px : 216px)
                             : (is-android ? 152px : 128px);
                         // Status-bar-safe header height. Group
                         // calls get Signal's compact title bar
@@ -8506,7 +8376,7 @@ export component AppWindow inherits Window {
                             background: #1B1B21;
                             border-top-left-radius: 20px;
                             border-top-right-radius: 20px;
-                            if call-diagnostics-text == "" && group-leg-diagnostics-text == "": Rectangle {
+                            Rectangle {
                                 x: (parent.width - 36px) / 2; y: 8px;
                                 width: 36px; height: 4px; border-radius: 2px;
                                 background: #FFFFFF59;
@@ -8601,8 +8471,8 @@ export component AppWindow inherits Window {
                                     text: call-error;
                                     accessible-role: text;
                                     accessible-live-region: polite;
-                                    font-size: 12px * Theme.font-scale;
-                                    color: col-danger;
+                                    font-size: 13px * Theme.font-scale;
+                                    color: #FF8A80;
                                     width: parent.width;
                                     wrap: word-wrap;
                                     horizontal-alignment: center;
@@ -8630,122 +8500,6 @@ export component AppWindow inherits Window {
                                         accessible-label: S.open-app-permissions;
                                         accessible-action-default => { root.open-app-permissions(); }
                                         clicked => { root.open-app-permissions(); }
-                                    }
-                                }
-                                // Failure diagnostics: why it did
-                                // not connect, from measured facts
-                                // (stage, candidate types), plus a
-                                // copyable report with no peer id
-                                // or IP. Only after a failure.
-                                if call-diagnostics-text != "": Rectangle {
-                                    width: parent.width;
-                                    background: #FFFFFF14;
-                                    border-width: 1px;
-                                    border-color: #FFFFFF2E;
-                                    border-radius: 16px;
-                                    VerticalLayout {
-                                        padding: 12px;
-                                        spacing: 6px;
-                                        Text {
-                                            text: S.call-diagnostics;
-                                            font-size: 13px * Theme.font-scale;
-                                            font-weight: 700;
-                                            color: white;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            text: call-diagnostics-text;
-                                            accessible-role: text;
-                                            accessible-live-region: polite;
-                                            accessible-label: call-diagnostics-text;
-                                            font-size: 12px * Theme.font-scale;
-                                            color: col-on-dark-2;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            text: S.call-diagnostics-note;
-                                            font-size: 11px * Theme.font-scale;
-                                            color: col-on-dark-2;
-                                            wrap: word-wrap;
-                                        }
-                                        Rectangle {
-                                            height: 44px;
-                                            border-radius: 22px;
-                                            background: col-accent;
-                                            Text {
-                                                text: S.call-diagnostics-copy;
-                                                font-size: 13px * Theme.font-scale;
-                                                font-weight: 700;
-                                                color: col-on-accent;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                                wrap: word-wrap;
-                                            }
-                                            TouchArea {
-                                                accessible-role: button;
-                                                accessible-label: S.call-diagnostics-copy;
-                                                accessible-action-default => { root.copy-call-diagnostics(); }
-                                                clicked => { root.copy-call-diagnostics(); }
-                                            }
-                                        }
-                                    }
-                                }
-                                // Group-leg failure diagnostics:
-                                // which neighbour leg failed and
-                                // at which stage, while the call
-                                // stays up. Copyable anonymised
-                                // report (leg-1, leg-2, …).
-                                if group-leg-diagnostics-text != "": Rectangle {
-                                    width: parent.width;
-                                    background: #FFFFFF14;
-                                    border-width: 1px;
-                                    border-color: #FFFFFF2E;
-                                    border-radius: 16px;
-                                    VerticalLayout {
-                                        padding: 12px;
-                                        spacing: 6px;
-                                        Text {
-                                            text: S.group-leg-diagnostics;
-                                            font-size: 13px * Theme.font-scale;
-                                            font-weight: 700;
-                                            color: white;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            text: group-leg-diagnostics-text;
-                                            accessible-role: text;
-                                            accessible-live-region: polite;
-                                            accessible-label: group-leg-diagnostics-text;
-                                            font-size: 12px * Theme.font-scale;
-                                            color: col-on-dark-2;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            text: S.call-diagnostics-note;
-                                            font-size: 11px * Theme.font-scale;
-                                            color: col-on-dark-2;
-                                            wrap: word-wrap;
-                                        }
-                                        Rectangle {
-                                            height: 44px;
-                                            border-radius: 22px;
-                                            background: col-accent;
-                                            Text {
-                                                text: S.call-diagnostics-copy;
-                                                font-size: 13px * Theme.font-scale;
-                                                font-weight: 700;
-                                                color: col-on-accent;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                                wrap: word-wrap;
-                                            }
-                                            TouchArea {
-                                                accessible-role: button;
-                                                accessible-label: S.call-diagnostics-copy;
-                                                accessible-action-default => { root.copy-group-leg-diagnostics(); }
-                                                clicked => { root.copy-group-leg-diagnostics(); }
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -9402,25 +9156,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.dht-discovery-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        Rectangle {
-                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
-                            HorizontalLayout {
-                                padding-left: 12px; padding-right: 12px; spacing: 12px;
-                                Text { text: S.lan-discovery; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
-                                Rectangle {
-                                    width: 52px; height: 32px; background: use-lan-discovery ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
-                                    accessible-role: switch;
-                                    accessible-label: S.lan-discovery;
-                                    accessible-checked: use-lan-discovery;
-                                    accessible-action-default => { use-lan-discovery = !use-lan-discovery; root.lan-discovery-changed(use-lan-discovery); }
-                                    Rectangle { x: use-lan-discovery ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
-                                    TouchArea { y: -8px; height: 48px; clicked => { use-lan-discovery = !use-lan-discovery; root.lan-discovery-changed(use-lan-discovery); } }
-                                }
-                            }
-                        }
-                        Text { text: S.lan-discovery-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if dht-status != "": Text { text: dht-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if mdns-status != "": Text { text: mdns-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                     }
                     // --- Messages & privacy ---
                     if settings-section == "privacy": VerticalLayout {
@@ -12905,17 +12641,6 @@ export component AppWindow inherits Window {
                     // Orbit rings: DHT reach (outer) + nearby (inner).
                     Rectangle { x: (parent.width - 260px) / 2; y: 20px; width: 260px; height: 260px; border-radius: 130px; background: transparent; border-width: 1px; border-color: node-state == "ready" ? col-accent : col-muted; }
                     Rectangle { x: (parent.width - 160px) / 2; y: 70px; width: 160px; height: 160px; border-radius: 80px; background: transparent; border-width: 1px; border-color: col-muted; }
-                    // Every nearby peer plots as a star, however many
-                    // there are: positions come from the golden-angle
-                    // spiral in Rust (plot-x/plot-y), no slot cap.
-                    for peer in lan-peers: Rectangle {
-                        x: parent.width * peer.plot-x - 22px; y: parent.height * peer.plot-y - 22px;
-                        width: 44px; height: 44px;
-                        accessible-role: image;
-                        accessible-label: peer.name;
-                        Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
-                        Text { x: 0px; y: 18px; width: 44px; text: peer.initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
-                    }
                     // You, centre star.
                     Rectangle {
                         x: parent.width / 2 - 26px; y: parent.height / 2 - 26px;
@@ -12924,9 +12649,7 @@ export component AppWindow inherits Window {
                         Text { text: S.me; font-size: 13px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
-                if lan-peers.length == 0: Text { text: S.constellation-empty; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 Text { text: node-label; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
-                Text { text: lan-status; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 Text { text: S.constellation-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 // ---- Online relay map (no offline mailbox) ----
                 Text { text: S.relay-map; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
@@ -13838,7 +13561,7 @@ export component AppWindow inherits Window {
     // Chat actions (long-press / swipe-left): header + Archive.
     if sheet-chat-name != "": BottomSheet {
         width: root.width; height: root.height;
-        sheet-height: Math.min(root.height * 0.92, (folders.length > 0 ? 620px : 540px) + (root.chat-export-encrypt ? 230px : 60px));
+        sheet-height: Math.min(root.height * 0.92, (folders.length > 0 ? 730px : 650px) + (root.chat-export-encrypt ? 230px : 60px));
         closed => { sheet-chat-name = ""; }
         HorizontalLayout {
             padding-left: 20px; spacing: 12px;
@@ -13962,7 +13685,29 @@ export component AppWindow inherits Window {
                 }
             }
         }
-        if folders.length > 0: Text { text: S.add-to-folder; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; x: 20px; width: root.width - 40px; }
+        Text { text: S.add-to-folder; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; x: 20px; width: root.width - 40px; }
+        HorizontalLayout {
+            x: 16px; width: root.width - 32px; spacing: 6px;
+            Rectangle {
+                horizontal-stretch: 1; height: 44px; background: col-raised; border-width: 1px; border-color: folder-name-field.has-focus ? col-accent : col-hairline; border-radius: 22px; min-width: 0px;
+                Text { text: S.folder; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: folder-name-input == ""; height: parent.height; vertical-alignment: center; }
+                folder-name-field := TextInput {
+                    accessible-label: S.folder;
+                    x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                    text <=> folder-name-input; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                    selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                    accepted => { if folder-name-input != "" { root.move-chat-to-folder(sheet-chat-name, folder-name-input); folder-name-input = ""; sheet-chat-name = ""; } }
+                }
+            }
+            Rectangle {
+                height: 44px; background: col-btn; border-radius: 22px; border-width: 1px; border-color: col-hairline;
+                HorizontalLayout { padding-left: 14px; padding-right: 14px; Text { text: S.move; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; } }
+                TouchArea {
+                    accessible-role: button;
+                    accessible-label: S.move;
+                    accessible-action-default => { if folder-name-input != "" { root.move-chat-to-folder(sheet-chat-name, folder-name-input); folder-name-input = ""; sheet-chat-name = ""; } } clicked => { if folder-name-input != "" { root.move-chat-to-folder(sheet-chat-name, folder-name-input); folder-name-input = ""; sheet-chat-name = ""; } } }
+            }
+        }
         if folders.length > 0: Flickable {
             height: 40px;
             HorizontalLayout {

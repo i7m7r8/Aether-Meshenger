@@ -259,8 +259,7 @@ Declared in `AndroidManifest.xml` and mirrored in
 `[package.metadata.android]` in `Cargo.toml`:
 
 - Install-time: `INTERNET`, `ACCESS_NETWORK_STATE`,
-  `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE` (the Wi-Fi
-  multicast lock mDNS needs), `FOREGROUND_SERVICE` plus the typed
+  `ACCESS_WIFI_STATE`, `FOREGROUND_SERVICE` plus the typed
   `FOREGROUND_SERVICE_MICROPHONE` / `FOREGROUND_SERVICE_CAMERA` /
   `FOREGROUND_SERVICE_MEDIA_PROJECTION` /
   `FOREGROUND_SERVICE_PHONE_CALL` + `MANAGE_OWN_CALLS` (the
@@ -280,9 +279,7 @@ Declared in `AndroidManifest.xml` and mirrored in
   manual/paste path keeps working.
 
 The foreground call service is started from Rust for active calls
-(`start_call_service` / `stop_call_service`); the Wi-Fi multicast
-lock is acquired when mDNS starts and released when the app stops
-(`acquire_multicast_lock` / `release_multicast_lock`). All
+(`start_call_service` / `stop_call_service`). All
 hardware features are `required="false"`: messaging works on
 devices without a camera or microphone, and calls check the
 runtime grants first (`call_permissions_granted`).

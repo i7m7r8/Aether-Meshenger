@@ -30,6 +30,7 @@ public class NotificationOpenActivity extends Activity {
 
     private static native void nativeOnNotificationOpen(String conversationId);
     private static native void nativeOnNotificationOpenCalls();
+    private static native void nativeOnNotificationOpenContacts();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -51,7 +52,26 @@ public class NotificationOpenActivity extends Activity {
                 : intent.getStringExtra(PushNotifications.EXTRA_CONVERSATION_ID);
         boolean openCalls = intent != null
                 && intent.getBooleanExtra(PushNotifications.EXTRA_OPEN_CALLS, false);
+        boolean openContacts = intent != null
+                && intent.getBooleanExtra(PushNotifications.EXTRA_OPEN_CONTACTS, false);
         boolean rustTookIt = false;
+        if (openContacts) {
+            try {
+                nativeOnNotificationOpenContacts();
+                rustTookIt = true;
+            } catch (UnsatisfiedLinkError e) {
+                Log.i(TAG, "contact-request open before Rust init; using launch extra");
+            }
+            // The tap was taken: clear this request's
+            // notification (auto-cancel also fires, but the
+            // exact tag/id cancel keeps it true even if the
+            // builder flag changes). The request stays
+            // pending in Contacts until acted on there.
+            if (conversationId != null) {
+                PushNotifications.cancelContactRequestNotification(
+                        this, conversationId);
+            }
+        }
         if (openCalls) {
             try {
                 nativeOnNotificationOpenCalls();
@@ -63,7 +83,7 @@ public class NotificationOpenActivity extends Activity {
             // the class doc: a locked tap must leave the
             // missed-call notifications in the shade.
         }
-        if (conversationId != null && !conversationId.isEmpty()) {
+        if (!openContacts && conversationId != null && !conversationId.isEmpty()) {
             try {
                 nativeOnNotificationOpen(conversationId);
                 rustTookIt = true;
@@ -85,11 +105,14 @@ public class NotificationOpenActivity extends Activity {
         Intent launch = getPackageManager()
                 .getLaunchIntentForPackage(getPackageName());
         if (launch != null) {
-            if (!rustTookIt && conversationId != null) {
+            if (!rustTookIt && !openContacts && conversationId != null) {
                 launch.putExtra(PushNotifications.EXTRA_CONVERSATION_ID, conversationId);
             }
             if (!rustTookIt && openCalls) {
                 launch.putExtra(PushNotifications.EXTRA_OPEN_CALLS, true);
+            }
+            if (!rustTookIt && openContacts) {
+                launch.putExtra(PushNotifications.EXTRA_OPEN_CONTACTS, true);
             }
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP);

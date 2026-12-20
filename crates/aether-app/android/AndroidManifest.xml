@@ -46,20 +46,6 @@
          from Rust when a call starts (crates/aether-app/src/
          android.rs). Normal permission, granted at install. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <!-- mDNS (LAN discovery) needs a Wi-Fi multicast lock, which
-         needs this permission; the lock is acquired from Rust when
-         mDNS starts (crates/aether-app/src/android.rs). -->
-    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
-    <!-- Android 17 (API 37) local-network protection: apps
-         targeting 37+ are blocked from LAN traffic (mDNS,
-         LAN peer sockets, UDP/TCP to local addresses) until
-         the user grants this runtime permission (NEARBY_DEVICES
-         group). Requested at runtime only on API 37+ from Rust
-         (crates/aether-app/src/android.rs); on older Android
-         LAN access rides on INTERNET and this is never asked.
-         Denial only disables LAN discovery/direct LAN routes —
-         internet P2P (DHT) keeps working. -->
-    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- Foreground service for active calls, started from Rust
          (org.aether.CallService, below). The typed permissions are
          required on API 29+ for the matching foregroundServiceType. -->

@@ -6,7 +6,7 @@
 // follow system locale on first run). Every literal in
 // app.slint (BN sweep done: no user-visible English literals left in app.slint) is
 // replaced by S.<key>. Strings Rust generates (status-text,
-// typing-text, errors, dht/mdns-status) must be localised in
+// typing-text, errors, dht-status) must be localised in
 // Rust with the same keys — list in REPORT.md §5.
 // Bengali needs a Bengali-capable font bundled on desktop;
 // Android system font covers it. Test at 360px: BN labels run
@@ -77,14 +77,12 @@ export global S {
     out property <string> e2e: bn ? "এন্ড-টু-এন্ড এনক্রিপ্টেড" : "End-to-end encrypted";
     out property <string> node-ready: bn ? "নোড প্রস্তুত" : "Node ready";
     out property <string> node-searching: bn ? "পিয়ার খুঁজছে…" : "Finding peers…";
-    out property <string> nearby-lan: bn ? "কাছের LAN পিয়ার" : "Nearby on LAN";
     out property <string> no-server: bn ? "কোনো সার্ভার নেই · P2P" : "No server · peer-to-peer";
     out property <string> constellation: bn ? "সংযোগ নক্ষত্রমণ্ডল" : "Connection constellation";
     out property <string> constellation-you: bn ? "আপনি" : "You";
-    out property <string> constellation-note: bn ? "প্রতিটি তারা কাছের নেটওয়ার্কে সত্যিই দেখা একটি পিয়ার। DHT পিয়ারদের আলাদা করে আঁকা হয় না — তাদের অবস্থান জানা নেই, ভুয়া অবস্থান দেখানো হয় না।" : "Each star is a peer really seen on your nearby network. DHT peers are not plotted individually — their position is unknown, and no fake position is shown.";
-    out property <string> constellation-empty: bn ? "কাছে এখনো কোনো পিয়ার দেখা যায়নি। একই Wi-Fi-তে আরেকটি ফোনে Aether খুলুন।" : "No nearby peer seen yet. Open Aether on another phone on the same Wi-Fi.";
+    out property <string> constellation-note: bn ? "অনলাইন DHT পিয়ারদের আলাদা করে আঁকা হয় না — তাদের অবস্থান জানা নেই, ভুয়া অবস্থান দেখানো হয় না। LAN আবিষ্কার নেই।" : "Online DHT peers are not plotted individually — their position is unknown, and no fake position is shown. There is no LAN discovery.";
     out property <string> relay-map: bn ? "অনলাইন রিলে মানচিত্র" : "Online relay map";
-    out property <string> relay-map-empty: bn ? "কাছে এখনো কোনো লাইভ রিলে স্বেচ্ছাসেবী দেখা যায়নি। অনলাইন পিয়ার রিলে হতে সম্মত হলে এখানে দেখা যাবে — সংখ্যার কোনো সীমা নেই। অফলাইন মেইলবক্স নেই।" : "No live relay volunteer seen nearby yet. Online peers who consented to relay appear here — there is no limit on how many. There is no offline mailbox.";
+    out property <string> relay-map-empty: bn ? "কাছে এখনো কোনো লাইভ রিলে স্বেচ্ছাসেবী দেখা যায়নি। অনলাইন পিয়ার রিলে হতে সম্মত হলে এখানে দেখা যাবে — সংখ্যার কোনো সীমা নেই। অফলাইন মেইলবক্স নেই।" : "No live relay volunteer seen online yet. Online peers who consented to relay appear here — there is no limit on how many. There is no offline mailbox.";
     out property <string> relay-map-note: bn ? "প্রতিটি সারি সাম্প্রতিক লাইভ এনকাউন্টারের ভিত্তিতে। রিলে শুধু দুই পিয়ারই অনলাইন থাকলে সাহায্য করে; অফলাইন বার্তা জমা থাকে না। অবস্থান ভৌগোলিক নয় — কোনো লোকেশন সংগ্রহ করা হয় না।" : "Each row is a recent live encounter. A relay helps only while both peers are online; nothing is stored for later delivery. Positions are not geographic — no location is collected.";
     out property <string> constellation-open: bn ? "সংযোগ নক্ষত্রমণ্ডল খুলুন" : "Open connection constellation";
     out property <string> quic-diagnostics: bn ? "QUIC · BBR3 ডায়াগনস্টিক" : "QUIC · BBR3 diagnostics";
@@ -180,6 +178,7 @@ export global S {
     out property <string> no-messages: bn ? "এখনো কোনো বার্তা নেই" : "No messages yet";
     out property <string> no-chats: bn ? "এখনো কোনো চ্যাট নেই" : "No chats yet";
     out property <string> contact-requests: bn ? "যোগাযোগের অনুরোধ" : "Contact requests";
+    out property <string> message-requests: bn ? "বার্তার অনুরোধ" : "Message requests";
     out property <string> wants-to-connect: bn ? "যোগাযোগ করতে চায়" : "Wants to connect";
     out property <string> decline-request: bn ? "প্রত্যাখ্যান" : "Decline";
     out property <string> add-contact: bn ? "যোগাযোগ যোগ করুন" : "Add Contact";
@@ -341,8 +340,6 @@ export global S {
     out property <string> group: bn ? "গ্রুপ" : "Group";
     out property <string> channel: bn ? "চ্যানেল" : "Channel";
     out property <string> message-verb: bn ? "বার্তা" : "Message";
-    out property <string> refresh: bn ? "রিফ্রেশ" : "Refresh";
-    out property <string> add: bn ? "যোগ করুন" : "Add";
     out property <string> viewed: bn ? "দেখা হয়েছে" : "Viewed";
     out property <string> failed: bn ? "ব্যর্থ" : "Failed";
     out property <string> clear-search: bn ? "খোঁজা মুছুন" : "Clear search";
@@ -433,10 +430,6 @@ export global S {
     out property <string> call-connected: bn ? "সংযুক্ত" : "Connected";
     out property <string> call-ended: bn ? "কল শেষ" : "Ended";
     out property <string> call-failed: bn ? "কল ব্যর্থ" : "Failed";
-    out property <string> call-diagnostics: bn ? "কেন কলটি যুক্ত হলো না" : "Why the call didn't connect";
-    out property <string> call-diagnostics-copy: bn ? "ডায়াগনস্টিক রিপোর্ট কপি করুন" : "Copy diagnostics report";
-    out property <string> call-diagnostics-note: bn ? "রিপোর্টে পিয়ার আইডি বা IP থাকে না।" : "The report contains no peer id or IP.";
-    out property <string> group-leg-diagnostics: bn ? "কেন গ্রুপ সংযোগটি যুক্ত হলো না" : "Why a group leg didn't connect";
     out property <string> incoming-hint: bn ? "উত্তর দিতে গ্রহণ করুন, অথবা কেটে দিতে প্রত্যাখ্যান করুন। আপনি বেছে না নেওয়া পর্যন্ত কল ধরা হবে না।" : "Accept to answer, or decline to hang up. The call is not answered until you choose.";
     out property <string> peer-sharing-screen: bn ? "পিয়ার স্ক্রিন শেয়ার করছেন" : "Peer is sharing their screen";
     out property <string> peer-sharing-waiting: bn ? "পিয়ার স্ক্রিন শেয়ার করছেন — ভিডিওর অপেক্ষায়…" : "Peer is sharing their screen — waiting for video…";
@@ -460,7 +453,6 @@ export global S {
     out property <string> move-folder-right: bn ? "ফোল্ডার ডানে সরান" : "Move folder right";
     out property <string> folder-rule: bn ? "নিয়ম:" : "Rule:";
     out property <string> rule-manual: bn ? "ম্যানুয়াল" : "Manual";
-    out property <string> disappearing-label: bn ? "অদৃশ্য: " : "Disappearing: ";
     out property <string> forwarded-from: bn ? "ফরোয়ার্ড করেছেন " : "Forwarded from ";
     out property <string> no-chat-selected: bn ? "কোনো চ্যাট বেছে নেওয়া হয়নি" : "No chat selected";
     out property <string> select-chat-hint: bn ? "তালিকা থেকে একটি চ্যাট বেছে নিন, অথবা শুরু করতে যোগাযোগ যোগ করুন।" : "Select a chat from the list, or add a contact to start one.";
@@ -559,10 +551,9 @@ export global S {
     out property <string> attach-gallery: bn ? "গ্যালারি" : "Gallery";
     out property <string> attach-contact: bn ? "যোগাযোগ" : "Contact";
     out property <string> attach-location: bn ? "লোকেশন" : "Location";
-    out property <string> chat-capabilities-note: bn ? "টেক্সট • উত্তর • রিঅ্যাকশন • ভয়েস • ফাইল • ছবি • ভিডিও ফাইল • GIF • স্টিকার — সব পিয়ার-টু-পিয়ার, এন্ড-টু-এন্ড এনক্রিপ্টেড। লম্বা টেক্সট ও বড় ফাইল অংশে অংশে পাঠানো হয় — আকার যত বড়, সময় ও ডেটা তত বেশি লাগে।" : "Text • replies • reactions • voice • files • images • video files • GIF • stickers — all peer-to-peer, end-to-end encrypted. Long texts and large files are sent in chunks — the bigger they are, the more time and data they take.";
     out property <string> search-no-match-hint: bn ? "অন্য নাম, অথবা ওই চ্যাটের বার্তার কোনো শব্দ দিয়ে চেষ্টা করুন।" : "Try a different name, or a word from a message in that chat.";
     out property <string> add-contact-hint: bn ? "ব্যক্তিগত, এন্ড-টু-এন্ড এনক্রিপ্টেড কথোপকথন শুরু করতে ইনভাইট দিয়ে যোগাযোগ যোগ করুন।" : "Add a contact with their invite to start a private, end-to-end encrypted conversation.";
-    out property <string> contacts-intro: bn ? "যাদের ব্যক্তিগতভাবে, এন্ড-টু-এন্ড এনক্রিপ্টেড বার্তা পাঠাতে পারেন। ইনভাইট দিয়ে কাউকে যোগ করুন, QR কোড স্ক্যান করুন, অথবা LAN-এ কাছের পিয়ার বেছে নিন।" : "People you can message privately, end-to-end encrypted. Add someone with their invite, scan their QR code, or pick up a peer nearby on your LAN.";
+    out property <string> contacts-intro: bn ? "যাদের ব্যক্তিগতভাবে, এন্ড-টু-এন্ড এনক্রিপ্টেড বার্তা পাঠাতে পারেন। ইনভাইট দিয়ে কাউকে যোগ করুন, QR কোড স্ক্যান করুন, অথবা অনলাইন DHT দিয়ে username যোগ করুন।" : "People you can message privately, end-to-end encrypted. Add someone with their invite, scan their QR code, or add them by username over the online DHT.";
     out property <string> add-contact-heading: bn ? "যোগাযোগ যোগ করুন" : "ADD CONTACT";
     out property <string> add-contact-note: bn ? "যোগ করতে পিয়ারের ইনভাইট পেস্ট করুন (এন্ডপয়েন্ট আইডি, চাইলে সরাসরি ঠিকানাসহ)। DHT আবিষ্কার চালু থাকলে (সেটিংস) ঠিকানা ছাড়াই শুধু এন্ডপয়েন্ট আইডি DHT-তে খোঁজা হয়। যোগাযোগ বেছে নিতে ট্যাপ করুন, তারপর কথোপকথন খুলতে চ্যাটে ট্যাপ করুন।" : "Paste a peer's invite (endpoint id, optionally with direct addresses) to add them. With DHT discovery on (Settings), a bare endpoint ID is looked up on the DHT instead of needing addresses. Tap a contact to select it, then tap Chat to open the conversation.";
     out property <string> invite-label: bn ? "ইনভাইট:" : "Invite:";
@@ -574,7 +565,7 @@ export global S {
     out property <string> hide: bn ? "লুকান" : "Hide";
     out property <string> contacts-heading: bn ? "যোগাযোগ" : "CONTACTS";
     out property <string> no-contacts-yet: bn ? "এখনো কোনো যোগাযোগ নেই" : "No contacts yet";
-    out property <string> no-contacts-hint: bn ? "উপরে ইনভাইট দিয়ে একজনকে যোগ করুন, অথবা নিচের LAN তালিকা থেকে কাছের পিয়ার যোগ করুন।" : "Add one with an invite above, or add a nearby peer from the LAN list below.";
+    out property <string> no-contacts-hint: bn ? "উপরে ইনভাইট দিয়ে একজনকে যোগ করুন, অথবা অনলাইন DHT দিয়ে username যোগ করুন।" : "Add one with an invite above, or by username over the online DHT.";
     out property <string> safety-number-label: bn ? "সেফটি নম্বর: " : "Safety number: ";
     out property <string> blocked-note: bn ? "ব্লক করা — এই পিয়ারের আসা বার্তা বাদ দেওয়া হয়।" : "Blocked — incoming messages from this peer are dropped.";
     out property <string> chat-verb: bn ? "চ্যাট" : "Chat";
@@ -586,10 +577,6 @@ export global S {
     out property <string> block: bn ? "ব্লক" : "Block";
     out property <string> contact-blocked-note: bn ? "এই যোগাযোগ ব্লক করা — তাঁর আসা বার্তা বাদ দেওয়া হয়। আবার পেতে আনব্লকে ট্যাপ করুন।" : "This contact is blocked — incoming messages from them are dropped. Tap Unblock to receive from them again.";
     out property <string> view-profile: bn ? "প্রোফাইল দেখুন" : "View profile";
-    out property <string> nearby-lan-heading: bn ? "LAN-এ কাছের" : "NEARBY ON LAN";
-    out property <string> refresh-nearby: bn ? "কাছের তালিকা রিফ্রেশ করুন" : "Refresh nearby";
-    out property <string> no-nearby-peers: bn ? "এখনো কাছের কোনো পিয়ার নেই" : "No nearby peers yet";
-    out property <string> nearby-peers-hint: bn ? "একই নেটওয়ার্কে aether চালানো পিয়াররা এখানে দেখা যাবে — ব্যক্তিগত কথোপকথন শুরু করতে একজনকে যোগ করুন।" : "Peers on the same network running aether appear here — add one to start a private conversation.";
     out property <string> groups-intro: bn ? "গ্রুপ চ্যাট ও ব্রডকাস্ট চ্যানেল। গ্রুপ বার্তা ভাগ করা গ্রুপ কী দিয়ে এনক্রিপ্ট হয়, যা প্রতিটি সদস্যকে তাঁর ব্যক্তিগত ১:১ সেশনে দেওয়া হয়।" : "Group chats and broadcast channels. Group messages are encrypted under a shared group key, distributed to each member over their private 1:1 session.";
     out property <string> edit-group-heading: bn ? "গ্রুপ সম্পাদনা" : "EDIT GROUP";
     out property <string> create-group-heading: bn ? "গ্রুপ তৈরি করুন" : "CREATE GROUP";
@@ -681,7 +668,7 @@ export global S {
     out property <string> turn-relay-only: bn ? "সবসময় রিলে দিয়ে কল" : "Always relay calls";
     out property <string> turn-relay-only-note: bn ? "Signal-এর মতো: চালু থাকলে কল সবসময় উপরের আপনার TURN রিলে দিয়ে যাবে, যাতে যোগাযোগ আপনার IP ঠিকানা জানতে না পারে। TURN সার্ভার না থাকলে কল সরাসরি যাবে না — সংযোগই হবে না। রিলে আপনার IP ও কলের সময় জানবে, বিষয়বস্তু নয়; মান কিছুটা কমতে পারে। সঙ্গে সঙ্গে কার্যকর হয়।" : "Like Signal: when on, calls always go through your TURN relay above so contacts cannot learn your IP address. With no TURN server set, calls will not connect rather than go direct. The relay learns your IP and call timing, never content; quality may be lower. Takes effect immediately.";
     out property <string> stun-google: bn ? "STUN (Google + Cloudflare)" : "STUN (Google + Cloudflare)";
-    out property <string> stun-note: bn ? "STUN ডিফল্টভাবে চালু, যাতে কল NAT পেরিয়ে অন্য নেটওয়ার্কেও যুক্ত হতে পারে। কল পাবলিক STUN সার্ভারকে (Google ও Cloudflare) এই ফোনের পাবলিক ঠিকানা জিজ্ঞেস করে। এটি কলের বিষয়বস্তু বা মিডিয়া কখনো দেখে না — শুধু আপনার পাবলিক ঠিকানা জানে। বন্ধ করলে কল শুধু সরাসরি ও LAN ঠিকানা ব্যবহার করে, অন্য নেটওয়ার্কে সাধারণত যুক্ত হতে পারে না।" : "Call STUN is on by default so calls can cross NAT and connect across different networks. Calls ask the public STUN servers (Google and Cloudflare) for this phone's public address. It never sees call content or media — it only learns your public address. Turn it off and calls use direct and LAN addresses only, which usually cannot connect across different networks.";
+    out property <string> stun-note: bn ? "STUN ডিফল্টভাবে চালু, যাতে কল NAT পেরিয়ে অন্য নেটওয়ার্কেও যুক্ত হতে পারে। কল পাবলিক STUN সার্ভারকে (Google ও Cloudflare) এই ফোনের পাবলিক ঠিকানা জিজ্ঞেস করে। এটি কলের বিষয়বস্তু বা মিডিয়া কখনো দেখে না — শুধু আপনার পাবলিক ঠিকানা জানে। বন্ধ করলে কল শুধু সরাসরি ঠিকানা ব্যবহার করে, অন্য নেটওয়ার্কে সাধারণত যুক্ত হতে পারে না।" : "Call STUN is on by default so calls can cross NAT and connect across different networks. Calls ask the public STUN servers (Google and Cloudflare) for this phone's public address. It never sees call content or media — it only learns your public address. Turn it off and calls use direct addresses only, which usually cannot connect across different networks.";
     out property <string> dht-notice-heading: bn ? "DHT বিজ্ঞপ্তি — অনুগ্রহ করে পড়ুন:" : "DHT notice — please read:";
     out property <string> equivocation-title: bn ? "কলের তালিকা মিলছে না" : "Call participant lists do not match";
     out property <string> equivocation-dismiss: bn ? "বুঝেছি" : "Got it";
@@ -696,9 +683,7 @@ export global S {
     out property <string> equivocation-import-clear: bn ? "মুছুন" : "Clear";
     out property <string> got-it: bn ? "বুঝেছি" : "Got it";
     out property <string> dht-discovery: bn ? "DHT আবিষ্কার" : "DHT discovery";
-    out property <string> dht-discovery-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু। চালু থাকলে এই ডিভাইস তার সরাসরি IP ঠিকানা পাবলিক স্বাক্ষরিত রেকর্ডে প্রকাশ করে যাতে অন্যরা এন্ডপয়েন্ট আইডি দিয়ে খুঁজে পায়, এবং পিয়ার নেটওয়ার্কে যোগ দিতে নয়টি পাবলিক DHT বুটস্ট্র্যাপ রাউটারের (router.bittorrent.com, router.utorrent.com, router.bittorrent.cloud, dht.transmissionbt.com, dht.aelitis.com, dht.libtorrent.org, relay.pkarr.org, dht.anacrolix.link, router.silotis.us) একটি ঘূর্ণায়মান অংশে যোগাযোগ করে। কোনো কেন্দ্রীয় সার্ভার নেই, অ্যাকাউন্ট নেই, বার্তা কোথাও সংরক্ষিত হয় না — কিন্তু আপনার এন্ডপয়েন্ট আইডি জানা যে কারো কাছে আপনার সরাসরি IP দৃশ্যমান। তখন সার্ভার ছাড়াই সারা বিশ্বে এন্ডপয়েন্ট আইডি দিয়ে ডায়াল করা যায়। শুধু ইনভাইট বা LAN দিয়ে খুঁজে পাওয়া যায় এমন রাখতে বন্ধ করুন। পুনরায় চালুর পর কার্যকর হয়।" : "DHT discovery is on by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts a rotating subset of the nine public DHT bootstrap routers (router.bittorrent.com, router.utorrent.com, router.bittorrent.cloud, dht.transmissionbt.com, dht.aelitis.com, dht.libtorrent.org, relay.pkarr.org, dht.anacrolix.link, router.silotis.us) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Turn it off to stay findable only by invite or on your LAN. Takes effect after a restart.";
-    out property <string> lan-discovery: bn ? "LAN আবিষ্কার (mDNS)" : "LAN discovery (mDNS)";
-    out property <string> lan-discovery-note: bn ? "ডিফল্টভাবে বন্ধ — অনলাইন কল ও বার্তার জন্য DHT আবিষ্কারই ব্যবহৃত হয়। চালু করলে একই Wi-Fi-তে কাছের পিয়ার খুঁজে পাওয়া যাবে এবং এই ডিভাইস LAN-এ নিজেকে ঘোষণা করবে। পুনরায় চালুর পর কার্যকর হয়।" : "Off by default — online DHT discovery is used for calls and messaging. Turn it on to find nearby peers on the same Wi-Fi; this device then also advertises itself on the LAN. Takes effect after a restart.";
+    out property <string> dht-discovery-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু। চালু থাকলে এই ডিভাইস তার সরাসরি IP ঠিকানা পাবলিক স্বাক্ষরিত রেকর্ডে প্রকাশ করে যাতে অন্যরা এন্ডপয়েন্ট আইডি দিয়ে খুঁজে পায়, এবং পিয়ার নেটওয়ার্কে যোগ দিতে নয়টি পাবলিক DHT বুটস্ট্র্যাপ রাউটারের (router.bittorrent.com, router.utorrent.com, router.bittorrent.cloud, dht.transmissionbt.com, dht.aelitis.com, dht.libtorrent.org, relay.pkarr.org, dht.anacrolix.link, router.silotis.us) একটি ঘূর্ণায়মান অংশে যোগাযোগ করে। কোনো কেন্দ্রীয় সার্ভার নেই, অ্যাকাউন্ট নেই, বার্তা কোথাও সংরক্ষিত হয় না — কিন্তু আপনার এন্ডপয়েন্ট আইডি জানা যে কারো কাছে আপনার সরাসরি IP দৃশ্যমান। তখন সার্ভার ছাড়াই সারা বিশ্বে এন্ডপয়েন্ট আইডি দিয়ে ডায়াল করা যায়। শুধু ইনভাইট দিয়ে খুঁজে পাওয়া যায় এমন রাখতে বন্ধ করুন। পুনরায় চালুর পর কার্যকর হয়।" : "DHT discovery is on by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts a rotating subset of the nine public DHT bootstrap routers (router.bittorrent.com, router.utorrent.com, router.bittorrent.cloud, dht.transmissionbt.com, dht.aelitis.com, dht.libtorrent.org, relay.pkarr.org, dht.anacrolix.link, router.silotis.us) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Turn it off to stay findable only by invite. Takes effect after a restart.";
     out property <string> messages-privacy-heading: bn ? "বার্তা ও গোপনীয়তা" : "MESSAGES & PRIVACY";
     out property <string> mute-1h: bn ? "১ ঘণ্টা" : "1 hour";
     out property <string> mute-8h: bn ? "৮ ঘণ্টা" : "8 hours";
@@ -898,7 +883,7 @@ export global S {
     out property <string> change-passphrase: bn ? "পাসফ্রেজ বদলান" : "Change passphrase";
     out property <string> set-passphrase: bn ? "পাসফ্রেজ দিন" : "Set passphrase";
     out property <string> about-heading: bn ? "সম্পর্কে" : "ABOUT";
-    out property <string> about-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু (এন্ডপয়েন্ট আইডি দিয়ে বিশ্বব্যাপী খোঁজা, কোনো কেন্দ্রীয় সার্ভার নেই — পিয়াররা খুঁজে পেতে আপনার সরাসরি IP পাবলিক স্বাক্ষরিত DHT রেকর্ডে প্রকাশিত হয়)। রিলে ডিফল্টভাবে বন্ধ (শুধু সরাসরি); NAT পেরোনো দরকার হলেই কেবল ঐচ্ছিক রিলে চালু করুন। কলের STUN ডিফল্টভাবে চালু (Google ও Cloudflare), যাতে কল NAT পেরোতে পারে; উপরে বন্ধ করা যায়।" : "DHT discovery is on by default (worldwide lookup by endpoint ID, no central server — your direct IP addresses, including LAN addresses, and your push wake endpoint are published in a public signed DHT record so peers can find you, refreshed about every 15 minutes; at launch the app also asks public STUN servers (Google and Cloudflare) for this device's public address). Relay is off by default (direct only). Call STUN is on by default (Google and Cloudflare) so calls can cross NAT; you can turn it off above. The app also checks GitHub Releases for updates at launch (GitHub learns your IP and timing, never message content), broadcasts your endpoint ID and identity fingerprint on your local network for nearby discovery, and — if a UnifiedPush distributor is installed — registers with it for wake pings.";
+    out property <string> about-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু (এন্ডপয়েন্ট আইডি দিয়ে বিশ্বব্যাপী খোঁজা, কোনো কেন্দ্রীয় সার্ভার নেই — পিয়াররা খুঁজে পেতে আপনার সরাসরি IP পাবলিক স্বাক্ষরিত DHT রেকর্ডে প্রকাশিত হয়)। রিলে ডিফল্টভাবে বন্ধ (শুধু সরাসরি); NAT পেরোনো দরকার হলেই কেবল ঐচ্ছিক রিলে চালু করুন। কলের STUN ডিফল্টভাবে চালু (Google ও Cloudflare), যাতে কল NAT পেরোতে পারে; উপরে বন্ধ করা যায়।" : "DHT discovery is on by default (worldwide lookup by endpoint ID, no central server — your direct IP addresses, and your push wake endpoint are published in a public signed DHT record so peers can find you, refreshed about every 15 minutes; at launch the app also asks public STUN servers (Google and Cloudflare) for this device's public address). Relay is off by default (direct only). Call STUN is on by default (Google and Cloudflare) so calls can cross NAT; you can turn it off above. The app also checks GitHub Releases for updates at launch (GitHub learns your IP and timing, never message content) and — if a UnifiedPush distributor is installed — registers with it for wake pings.";
     out property <string> verify-explain: bn ? "নিরাপত্তা নম্বরটি আপনার ও এই যোগাযোগের পরিচয় থেকে তৈরি। অন্য মাধ্যমে (সামনাসামনি, কল বা অন্য অ্যাপে) নম্বরটি মেলান, অথবা তার QR কোড স্ক্যান করুন। মিললেই কেবল যাচাইকৃত করুন।" : "This number is built from your identity and this contact's. Compare it out of band (in person, on a call, or in another app), or scan their QR code. Only mark verified if it matches exactly.";
     out property <string> scan-their-qr: bn ? "তার QR স্ক্যান করুন" : "Scan their QR code";
     out property <string> copy-safety-number: bn ? "নম্বর কপি করুন" : "Copy number";
@@ -910,9 +895,6 @@ export global S {
     out property <string> video-label: bn ? "ভিডিও" : "Video";
     out property <string> edit-in-settings: bn ? "সেটিংসে সম্পাদনা করুন" : "Edit in Settings";
     out property <string> offline-local-only: bn ? "অফলাইন — শুধু স্থানীয়, কোনো সার্ভার নেই" : "Offline — local only, no server";
-    out property <string> lan-discovery-starting: bn ? "LAN আবিষ্কার শুরু হচ্ছে…" : "LAN discovery is starting…";
-    out property <string> local-network-rationale: bn ? "একই Wi-Fi-তে কাছের পিয়ার খুঁজতে ও সরাসরি LAN সংযোগের জন্য স্থানীয় নেটওয়ার্ক অনুমতি লাগবে (Android 17)। না দিলেও ইন্টারনেট P2P চলবে, শুধু LAN আবিষ্কার বন্ধ থাকবে।" : "Local network permission (Android 17) lets Aether find nearby peers on your Wi-Fi and connect directly over LAN. Denying it only turns off LAN discovery — internet P2P keeps working.";
-    out property <string> local-network-denied: bn ? "LAN আবিষ্কার বন্ধ — স্থানীয় নেটওয়ার্ক অনুমতি দেওয়া হয়নি। সেটিংস → অ্যাপ → AetherMesh → অনুমতি → কাছের ডিভাইস থেকে চালু করুন, অথবা invite দিয়ে পিয়ার যোগ করুন।" : "LAN discovery is off — local network permission was not granted. Enable it in Settings → Apps → AetherMesh → Permissions → Nearby devices, or add peers with an invite instead.";
     out property <string> loading-identity: bn ? "পরিচয় লোড হচ্ছে…" : "loading identity…";
     // Data & storage (Settings): measured usage + safe cleanup.
     out property <string> storage-heading: bn ? "ডেটা ও স্টোরেজ" : "DATA & STORAGE";

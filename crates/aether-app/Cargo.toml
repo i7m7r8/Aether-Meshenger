@@ -221,8 +221,6 @@ name = "android.permission.ACCESS_WIFI_STATE"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.MODIFY_AUDIO_SETTINGS"
 [[package.metadata.android.uses_permission]]
-name = "android.permission.CHANGE_WIFI_MULTICAST_STATE"
-[[package.metadata.android.uses_permission]]
 name = "android.permission.FOREGROUND_SERVICE"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.FOREGROUND_SERVICE_MICROPHONE"
@@ -246,8 +244,6 @@ name = "android.permission.ACCESS_FINE_LOCATION"
 name = "android.permission.ACCESS_COARSE_LOCATION"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.REQUEST_INSTALL_PACKAGES"
-[[package.metadata.android.uses_permission]]
-name = "android.permission.ACCESS_LOCAL_NETWORK"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.WAKE_LOCK"
 [[package.metadata.android.uses_permission]]
