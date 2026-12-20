@@ -18,7 +18,7 @@ crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
 crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
 crates/aether-app/android/java/org/aether/IncomingCallActivity.java	137
 crates/aether-app/android/java/org/aether/MeshVpnService.java	57
-crates/aether-app/android/java/org/aether/MultiPickActivity.java	136
+crates/aether-app/android/java/org/aether/MultiPickActivity.java	177
 crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	101
 crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	49
 crates/aether-app/android/java/org/aether/PushConnector.java	108
@@ -102,7 +102,7 @@ crates/aether-app/src/registration_lock.rs	175
 crates/aether-app/src/registration_lock_app.rs	200
 crates/aether-app/src/relay_forward_app.rs	868
 crates/aether-app/src/relay_map_app.rs	211
-crates/aether-app/src/rendezvous_app.rs	437
+crates/aether-app/src/rendezvous_app.rs	583
 crates/aether-app/src/retry_chip_app.rs	176
 crates/aether-app/src/rich_typing_app.rs	123
 crates/aether-app/src/roster_gossip_app.rs	669
