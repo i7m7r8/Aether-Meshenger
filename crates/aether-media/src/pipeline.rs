@@ -181,6 +181,30 @@ impl Default for PipelineConfig {
     }
 }
 
+/// One locally encoded media packet offered to the
+/// volunteer-relay tap (see [`MediaPipeline::set_media_tap`]):
+/// the exact RTP payload the WebRTC track carries, with its
+/// sequence/timestamp/marker, so a relayed copy is
+/// indistinguishable from the direct one at the receiver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayMediaPacket {
+    /// `"audio"` (Opus) or `"video"` (VP8 fragment).
+    pub kind: &'static str,
+    /// RTP sequence number on the tap's own per-kind counter.
+    pub sequence: u16,
+    /// RTP timestamp of the frame this packet belongs to.
+    pub timestamp: u32,
+    /// RTP marker (last fragment of a video frame).
+    pub marker: bool,
+    /// Encoded codec payload (never raw PCM/RGBA).
+    pub payload: Vec<u8>,
+}
+
+/// Callback receiving every locally encoded packet while a
+/// volunteer call-relay session is armed. Must never block:
+/// it runs on the mic/video capture threads.
+pub type MediaTap = Arc<dyn Fn(RelayMediaPacket) + Send + Sync>;
+
 /// Live counters for a pipeline.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
@@ -272,6 +296,11 @@ pub struct PipelineStats {
     /// Remote payloads whose per-frame Ed25519 authorship
     /// signature verified against the pinned author key.
     pub sframe_authorship_verified_packets: u64,
+    /// Encoded packets offered to the volunteer-relay tap.
+    pub relay_tap_packets: u64,
+    /// Remote packets dropped as exact duplicates (the same
+    /// packet arriving direct and via volunteer relay).
+    pub duplicate_remote_packets: u64,
 }
 
 /// The adaptation decision currently applied to this
@@ -413,6 +442,15 @@ pub struct MediaPipeline {
     /// arming can start the mixer task even when no extra
     /// leg was ever attached.
     runtime: Mutex<Option<tokio::runtime::Handle>>,
+    /// Volunteer call-relay tap (1:1 only; `None` normally).
+    media_tap: Mutex<Option<MediaTap>>,
+    tap_audio_sequence: AtomicU64,
+    tap_video_sequence: AtomicU64,
+    relay_tap_packets: AtomicU64,
+    duplicate_remote_packets: AtomicU64,
+    /// Remote sink clone for relay injection
+    /// ([`Self::inject_remote_media`]).
+    remote_sink: Mutex<Option<RemoteTrackSink>>,
 }
 
 /// One extra leg's audio track in the capture fan-out /
@@ -551,6 +589,12 @@ impl MediaPipeline {
             remote_audio_concealed: AtomicU64::new(0),
             jitter_stats: Mutex::new(JitterStats::default()),
             runtime: Mutex::new(None),
+            media_tap: Mutex::new(None),
+            tap_audio_sequence: AtomicU64::new(0),
+            tap_video_sequence: AtomicU64::new(0),
+            relay_tap_packets: AtomicU64::new(0),
+            duplicate_remote_packets: AtomicU64::new(0),
+            remote_sink: Mutex::new(None),
         }
     }
 
@@ -620,6 +664,9 @@ impl MediaPipeline {
             let pipeline = Arc::clone(&pipeline);
             let pipeline_for_task = Arc::clone(&pipeline);
             let speaker = speaker.clone();
+            if let Ok(mut guard) = pipeline.remote_sink.lock() {
+                *guard = Some(sink.clone());
+            }
             let handle = runtime.spawn(async move {
                 remote_media_loop(pipeline_for_task, sink, speaker, video_frame_tx).await;
             });
@@ -696,6 +743,62 @@ impl MediaPipeline {
     #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// Arm/disarm the volunteer call-relay tap: every locally
+    /// encoded Opus/VP8 packet is also offered to `tap`, so
+    /// the app can carry it over a bound volunteer relay
+    /// session when ICE cannot connect (hard CGNAT both
+    /// sides). The WebRTC track write is unchanged; the tap
+    /// is a copy, never a replacement, and the receiver
+    /// drops exact duplicates when both paths deliver.
+    pub fn set_media_tap(&self, tap: Option<MediaTap>) {
+        if let Ok(mut guard) = self.media_tap.lock() {
+            *guard = tap;
+        }
+    }
+
+    /// Offer one encoded packet to the tap, if armed.
+    fn tap_media(&self, kind: &'static str, timestamp: u32, marker: bool, payload: &[u8]) {
+        let tap = self.media_tap.lock().ok().and_then(|guard| guard.clone());
+        let Some(tap) = tap else { return };
+        let counter = if kind == "video" {
+            &self.tap_video_sequence
+        } else {
+            &self.tap_audio_sequence
+        };
+        #[expect(clippy::cast_possible_truncation)]
+        let sequence = counter.fetch_add(1, Ordering::Release) as u16;
+        self.relay_tap_packets.fetch_add(1, Ordering::Release);
+        tap(RelayMediaPacket {
+            kind,
+            sequence,
+            timestamp,
+            marker,
+            payload: payload.to_vec(),
+        });
+    }
+
+    /// Inject one remote encoded packet that arrived over a
+    /// volunteer relay session into the same decode path as
+    /// WebRTC remote-track media. Exact duplicates of a
+    /// packet already received direct are dropped in the
+    /// remote loop, so arming both paths is safe.
+    pub fn inject_remote_media(
+        &self,
+        kind: &str,
+        payload: Vec<u8>,
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
+    ) {
+        if self.is_stopped() || (kind != "audio" && kind != "video") {
+            return;
+        }
+        let sink = self.remote_sink.lock().ok().and_then(|guard| guard.clone());
+        if let Some(sink) = sink {
+            sink.send_rtp_marker(kind, payload, sequence, timestamp, marker);
+        }
     }
 
     /// Mute / unmute the microphone (the mic thread checks this
@@ -1597,6 +1700,8 @@ impl MediaPipeline {
             sframe_authorship_verified_packets: self
                 .sframe_authorship_verified_packets
                 .load(Ordering::Acquire),
+            relay_tap_packets: self.relay_tap_packets.load(Ordering::Acquire),
+            duplicate_remote_packets: self.duplicate_remote_packets.load(Ordering::Acquire),
         }
     }
 
@@ -1876,6 +1981,14 @@ pub(crate) fn mic_loop(
         sequence = sequence.wrapping_add(1);
         timestamp = timestamp.wrapping_add(OPUS_RTP_TIMESTAMP_STEP);
         let payload = rtp.payload.clone();
+        // Volunteer-relay copy of the exact encoded packet
+        // (armed only for a 1:1 call with a relay session).
+        pipeline.tap_media(
+            "audio",
+            timestamp.wrapping_sub(OPUS_RTP_TIMESTAMP_STEP),
+            false,
+            &payload,
+        );
         let sent = block_on_write_rtp(runtime, &audio_track, rtp);
         if sent {
             pipeline.sent_audio_packets.fetch_add(1, Ordering::Release);
@@ -2269,6 +2382,12 @@ pub(crate) async fn remote_media_loop(
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous_gain: Option<f32> = None;
+    // Exact-duplicate window: the same encoded packet can
+    // arrive direct (WebRTC) and via a volunteer relay
+    // session; decoding both would double audio and corrupt
+    // VP8 assembly. Keyed by kind+timestamp+payload hash —
+    // sequence numbers differ between the two paths.
+    let mut seen_remote: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
     while !pipeline.is_stopped() {
         tokio::select! {
             received = sink.recv() => {
@@ -2279,6 +2398,26 @@ pub(crate) async fn remote_media_loop(
                     || received.payload.len() > MAX_PIPELINE_PAYLOAD_BYTES
                 {
                     continue;
+                }
+                {
+                    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    for byte in received.kind.bytes()
+                        .chain(received.timestamp.unwrap_or(0).to_be_bytes())
+                        .chain(received.payload.iter().copied())
+                    {
+                        hash ^= u64::from(byte);
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    if seen_remote.contains(&hash) {
+                        pipeline
+                            .duplicate_remote_packets
+                            .fetch_add(1, Ordering::Release);
+                        continue;
+                    }
+                    seen_remote.push_back(hash);
+                    if seen_remote.len() > 1024 {
+                        seen_remote.pop_front();
+                    }
                 }
                 let primary_peer = pipeline
                     .primary_peer
@@ -2920,6 +3059,7 @@ impl VideoTrackSender {
                     pipeline.sent_video_packets.fetch_add(1, Ordering::Release);
                 }
             }
+            pipeline.tap_media("video", self.timestamp, index + 1 == count, &fragment);
             fanout_video_fragment(
                 pipeline,
                 &fragment,
@@ -3105,6 +3245,7 @@ impl VideoTrackSender {
                         pipeline.sent_video_packets.fetch_add(1, Ordering::Release);
                     }
                 }
+                pipeline.tap_media("video", self.timestamp, index + 1 == count, &fragment);
                 fanout_video_fragment(
                     pipeline,
                     &fragment,

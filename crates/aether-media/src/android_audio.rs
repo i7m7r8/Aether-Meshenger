@@ -455,7 +455,7 @@ impl MicSource for AndroidMic {
             if self.pending.len() >= want {
                 return Ok(self.pending.drain(..want).collect());
             }
-            let channels = usize::from(self.channels.load(Ordering::Acquire));
+            let channels = usize::from(self.channels);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 if reopened {

@@ -188,8 +188,8 @@ pub use metadata_strip_stream::{
     strip_media_metadata_streaming,
 };
 pub use pipeline::{
-    AppliedAdaptation, MediaPipeline, PipelineConfig, PipelineStats, SFRAME_KIND_AUDIO,
-    SFRAME_KIND_VIDEO, ScreenCaptureFactory, should_drop_frame,
+    AppliedAdaptation, MediaPipeline, MediaTap, PipelineConfig, PipelineStats, RelayMediaPacket,
+    SFRAME_KIND_AUDIO, SFRAME_KIND_VIDEO, ScreenCaptureFactory, should_drop_frame,
 };
 pub use player::{CONTROLS_HIDE_AFTER_MILLIS, PlayerState, VideoPlayer};
 pub use relay_tree::{
