@@ -3399,6 +3399,10 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
     let member_identities =
         dedupe_roster_identities(&members, &local_identity, |id| canonical(state, id));
     let invitees = GroupCallManager::plan_invite(&local_identity, &member_identities, kind)?;
+    // Request mic/camera and wait for the dialog decision:
+    // granting starts this same group call (see
+    // `wait_for_call_permissions`).
+    let _ = crate::android::wait_for_call_permissions(video);
     // Group readiness gate (local facts, no probe): a
     // blocked verdict — permission off, always-relay with
     // no TURN, another call live, or zero reachable
@@ -3641,6 +3645,9 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
         })
     });
     if let Some((roster, video)) = peek {
+        // Request mic/camera and wait: granting joins this
+        // same invite instead of refusing it.
+        let _ = crate::android::wait_for_call_permissions(video);
         let readiness = crate::group_call_readiness(state, &roster, video);
         info!(
             "group join readiness: {:?} reachable {}/{} blocker={:?} warning={:?}",
