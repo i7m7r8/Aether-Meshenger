@@ -352,6 +352,20 @@ fn announce_attempt_due(last_attempt_millis: u64, now: u64, username_changed: bo
         || now.saturating_sub(last_attempt_millis) >= ANNOUNCE_RETRY_MILLIS
 }
 
+/// Connection-watchdog hook: the network changed under us,
+/// so the last announce advertised the old network's
+/// addresses. Forget the announce clocks so the very next
+/// tick re-announces rendezvous presence/prekey infohashes
+/// from the new network instead of waiting out the battery
+/// cadence (15-30 min) with a stale record peers dial into
+/// a void.
+pub(crate) fn force_reannounce(state: &AppState) {
+    if let Ok(mut guard) = state.rendezvous.lock() {
+        guard.last_announce_millis = 0;
+        guard.last_announce_attempt_millis = 0;
+    }
+}
+
 /// Shared BEP 44 client for the DHT mailbox modules (generic,
 /// story, group media): the rendezvous state's client, started
 /// lazily exactly as the announce tick starts it. `None` when

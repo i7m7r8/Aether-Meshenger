@@ -38,6 +38,7 @@ use aether_push::{
     NotificationKind, NotificationLabels, NotificationRequest, PushEndpoint, PushManager,
     RingtonePlayer,
 };
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -823,26 +824,363 @@ pub fn incoming_call_action_matches(
 /// something actually changed — never a heads-up per tick.
 static INCOMING_CALL_POSTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// The call ringing right now, as `(peer_id, group_id,
-/// video)`: a pending 1:1 offer, else a pending group
-/// invite. Waiting calls never ring and never post.
-fn ringing_call(state: &AppState) -> Option<(String, String, bool)> {
-    if let Some(offer) = state.pending_call_offer.lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .map(|offer| (offer.peer_id.clone(), offer.offer.has_video()))
+/// One ringing incoming-call episode, persisted in the
+/// encrypted store the moment the ring starts. If the
+/// process is killed mid-ring (OEM killer, Doze, crash), the
+/// episode survives: on the next launch the caller's offer
+/// retransmit re-rings with the original ring clock, and if
+/// no retransmit arrives before the ring timeout the episode
+/// is recorded as a missed call with its notification —
+/// never silently lost.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RingingEpisode {
+    peer_id: String,
+    group_id: String,
+    call_id: String,
+    video: bool,
+    received_millis: u64,
+}
+
+impl RingingEpisode {
+    fn is_expired(&self, now_millis: u64) -> bool {
+        aether_media::ring_timeout_expired(self.received_millis, now_millis)
+    }
+
+    fn matches(&self, peer_id: &str, group_id: &str, call_id: &str) -> bool {
+        self.peer_id == peer_id
+            && self.group_id == group_id
+            && (call_id.is_empty() || self.call_id.is_empty() || self.call_id == call_id)
+    }
+}
+
+const APP_STATE_RINGING_EPISODE: &str = "ringing_episode_v1";
+
+/// Backoff between ringing foreground-service start retries:
+/// a background start refused on Android 12+ usually succeeds
+/// once the full-screen surface or the app comes forward, so
+/// retry fast at first, then widen — never one shot, never a
+/// JNI call per poll tick.
+const RINGING_SERVICE_RETRY_BACKOFF_MILLIS: [u64; 5] = [0, 2_000, 5_000, 10_000, 20_000];
+
+/// Whether a ringing-service start retry is due. Pure, so it
+/// is unit-tested.
+#[must_use]
+pub fn ringing_service_retry_due(attempts: u32, last_attempt_millis: u64, now_millis: u64) -> bool {
+    if attempts == 0 {
+        return true;
+    }
+    let index = usize::try_from(attempts - 1)
+        .unwrap_or(usize::MAX)
+        .min(RINGING_SERVICE_RETRY_BACKOFF_MILLIS.len() - 1);
+    now_millis.saturating_sub(last_attempt_millis) >= RINGING_SERVICE_RETRY_BACKOFF_MILLIS[index]
+}
+
+/// Ring-episode sync state for this process.
+#[derive(Default)]
+struct RingSyncState {
+    /// Persisted episode loaded from the store (once).
+    loaded: bool,
+    /// Episode recovered from a previous process, awaiting a
+    /// retransmit or expiry. `None` once it re-rings here or
+    /// is recorded missed.
+    recovered: Option<RingingEpisode>,
+    /// Episode this process rang and persisted.
+    persisted: Option<RingingEpisode>,
+    /// The ringing foreground service was started by us and
+    /// not yet handed to an active call or stopped.
+    service_started: bool,
+    /// Cached `(episode key, minute bucket, allowed)` for the
+    /// ringing service: a blocked caller, a silencing profile,
+    /// or notifications off must not get a foreground-service
+    /// shade entry either. Rechecked once a minute so a
+    /// profile activating mid-ring still takes it down.
+    service_allowed: Option<(String, u64, bool)>,
+    service_attempts: u32,
+    service_last_attempt_millis: u64,
+}
+
+static RING_SYNC: std::sync::Mutex<RingSyncState> = std::sync::Mutex::new(RingSyncState {
+    loaded: false,
+    recovered: None,
+    persisted: None,
+    service_started: false,
+    service_allowed: None,
+    service_attempts: 0,
+    service_last_attempt_millis: 0,
+});
+
+fn load_recovered_episode(state: &AppState, sync: &mut RingSyncState) {
+    if sync.loaded {
+        return;
+    }
+    sync.loaded = true;
+    match state
+        .store
+        .get_app_state::<Option<RingingEpisode>>(APP_STATE_RINGING_EPISODE)
+    {
+        Ok(episode) => sync.recovered = episode,
+        Err(e) => warn!("push: could not load persisted ringing episode: {e}"),
+    }
+}
+
+fn persist_episode(state: &AppState, episode: Option<&RingingEpisode>) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_RINGING_EPISODE, &episode)
+    {
+        warn!("push: could not persist ringing episode: {e}");
+    }
+}
+
+/// Original ring-clock start for a re-offer / re-invite that
+/// matches the episode recovered from a previous process, so
+/// a process death mid-ring neither extends the ring forever
+/// nor restarts it from zero. `None` for a fresh call.
+#[must_use]
+pub fn recovered_ring_received(
+    state: &AppState,
+    peer_id: &str,
+    group_id: &str,
+    call_id: &str,
+) -> Option<u64> {
+    let mut sync = RING_SYNC.lock().ok()?;
+    load_recovered_episode(state, &mut sync);
+    sync.recovered
+        .as_ref()
+        .filter(|episode| {
+            episode.matches(peer_id, group_id, call_id) && !episode.is_expired(crate::now_millis())
+        })
+        .map(|episode| episode.received_millis)
+}
+
+/// Whether a live (answered / outgoing / group) call owns the
+/// foreground service right now, so the ringing sync must not
+/// stop it on settle.
+fn active_call_owns_service(state: &AppState) -> bool {
+    state.call.lock().is_ok_and(|guard| guard.is_some())
+        || state
+            .group_call
+            .lock()
+            .is_ok_and(|manager| manager.is_active())
+}
+
+/// Whether the ringing foreground service may run for this
+/// episode: the same suppression facts as the ringing
+/// notification, minus foreground (the service holds wake
+/// importance even while the app is forward, in case the
+/// screen turns off mid-ring).
+fn ringing_service_allowed(state: &AppState, episode: &RingingEpisode) -> bool {
+    if !notifications_enabled(state) || crate::is_blocked(state, &episode.peer_id) {
+        return false;
+    }
+    let group = episode.group_id.parse::<Uuid>().ok();
+    if episode.group_id.is_empty() {
+        !crate::notification_profiles_app::call_suppressed_for_peer(state, &episode.peer_id)
+    } else {
+        !crate::notification_profiles_app::group_call_suppressed(state, group, &episode.peer_id)
+    }
+}
+
+fn ringing_service_allowed_cached(
+    state: &AppState,
+    sync: &mut RingSyncState,
+    episode: &RingingEpisode,
+    now_millis: u64,
+) -> bool {
+    let key = format!(
+        "{}\u{1f}{}\u{1f}{}",
+        episode.peer_id, episode.group_id, episode.call_id
+    );
+    let minute = now_millis / 60_000;
+    if let Some((cached_key, cached_minute, allowed)) = &sync.service_allowed
+        && *cached_key == key
+        && *cached_minute == minute
+    {
+        return *allowed;
+    }
+    let allowed = ringing_service_allowed(state, episode);
+    sync.service_allowed = Some((key, minute, allowed));
+    allowed
+}
+
+/// Drive the ringing foreground service + episode persistence
+/// from the current ringing state. Called on every sync (ring
+/// start and every node poll), before the notification gate,
+/// so start retries and recovery expiry converge even when
+/// the notification itself does not change.
+fn sync_ringing_episode(state: &Arc<AppState>, ringing: Option<&RingingEpisode>) {
+    let now = crate::now_millis();
+    let mut missed_recovered: Option<RingingEpisode> = None;
+    let mut start_video: Option<bool> = None;
+    let mut stop_service = false;
+    {
+        let Ok(mut sync) = RING_SYNC.lock() else {
+            return;
+        };
+        load_recovered_episode(state, &mut sync);
+        if let Some(episode) = ringing {
+            if sync.recovered.as_ref().is_some_and(|recovered| {
+                recovered.matches(&episode.peer_id, &episode.group_id, &episode.call_id)
+            }) {
+                // The retransmit arrived: this process owns
+                // the ring now, with the original clock.
+                sync.recovered = None;
+            }
+            if sync.persisted.as_ref() != Some(episode) {
+                persist_episode(state, Some(episode));
+                sync.persisted = Some(episode.clone());
+                // A new ring gets a fresh retry ladder.
+                sync.service_attempts = 0;
+            }
+            let allowed = ringing_service_allowed_cached(state, &mut sync, episode, now);
+            if !allowed && sync.service_started {
+                sync.service_started = false;
+                stop_service = true;
+            }
+            if allowed
+                && !sync.service_started
+                && ringing_service_retry_due(
+                    sync.service_attempts,
+                    sync.service_last_attempt_millis,
+                    now,
+                )
+            {
+                sync.service_attempts = sync.service_attempts.saturating_add(1);
+                sync.service_last_attempt_millis = now;
+                start_video = Some(episode.video);
+            }
+        } else if sync.persisted.is_some() {
+            // A ring this process owned settled (answered,
+            // declined, caller hangup, expiry — expiry already
+            // recorded the missed call). Clear the episode so
+            // the next launch does not resurrect it, and stop
+            // the ringing service unless an active call took
+            // it over.
+            sync.persisted = None;
+            persist_episode(state, None);
+            sync.service_attempts = 0;
+            if sync.service_started && !active_call_owns_service(state) {
+                stop_service = true;
+            }
+            sync.service_started = false;
+        } else if let Some(recovered) = sync.recovered.clone() {
+            if recovered.is_expired(now) {
+                sync.recovered = None;
+                persist_episode(state, None);
+                sync.service_attempts = 0;
+                if sync.service_started && !active_call_owns_service(state) {
+                    stop_service = true;
+                }
+                sync.service_started = false;
+                missed_recovered = Some(recovered);
+            } else if ringing_service_allowed_cached(state, &mut sync, &recovered, now)
+                && !sync.service_started
+                && ringing_service_retry_due(
+                    sync.service_attempts,
+                    sync.service_last_attempt_millis,
+                    now,
+                )
+            {
+                // Hold wake importance while waiting for the
+                // caller's retransmit to re-ring here.
+                sync.service_attempts = sync.service_attempts.saturating_add(1);
+                sync.service_last_attempt_millis = now;
+                start_video = Some(recovered.video);
+            }
+        }
+    }
+    if let Some(video) = start_video {
+        #[cfg(target_os = "android")]
+        {
+            if crate::android::start_ringing_call_service(video) {
+                if let Ok(mut sync) = RING_SYNC.lock() {
+                    sync.service_started = true;
+                }
+            } else {
+                warn!("push: ringing call service start refused; will retry");
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = video;
+    }
+    if stop_service {
+        #[cfg(target_os = "android")]
+        {
+            let _ = crate::android::stop_call_service();
+        }
+    }
+    if let Some(episode) = missed_recovered {
+        // The process died mid-ring and no retransmit came:
+        // record + notify the missed call instead of losing
+        // it silently.
+        info!(
+            "push: recovered ringing episode from {} expired unanswered",
+            episode.peer_id
+        );
+        let media = if episode.video {
+            aether_messaging::call_history::HistoryMedia::Video
+        } else {
+            aether_messaging::call_history::HistoryMedia::Audio
+        };
+        if episode.group_id.is_empty() {
+            crate::calls_app::begin_incoming(state, &episode.peer_id, media);
+            crate::calls_app::finish_peer(
+                state,
+                &episode.peer_id,
+                aether_messaging::call_history::CallEndReason::Timeout,
+            );
+        } else {
+            let group_id = episode.group_id.parse::<Uuid>().ok();
+            let call_id = episode
+                .call_id
+                .parse::<Uuid>()
+                .unwrap_or_else(|_| Uuid::now_v7());
+            let title = match group_id.and_then(|id| crate::conversation_record(state, id)) {
+                Some(record) if !record.title.trim().is_empty() => record.title,
+                _ => crate::display_name_for(state, &episode.peer_id),
+            };
+            crate::calls_app::begin(
+                state,
+                call_id,
+                &episode.peer_id,
+                &title,
+                group_id,
+                aether_messaging::call_history::HistoryDirection::Incoming,
+                media,
+            );
+            crate::calls_app::finish(
+                state,
+                call_id,
+                aether_messaging::call_history::CallEndReason::Timeout,
+            );
+        }
+    }
+}
+
+/// The call ringing right now, as a persistable episode: a
+/// pending 1:1 offer, else a pending group invite. Waiting
+/// calls never ring and never post.
+fn ringing_call(state: &AppState) -> Option<RingingEpisode> {
+    if let Some(episode) = state.pending_call_offer.lock().ok().and_then(|guard| {
+        guard.as_ref().map(|offer| RingingEpisode {
+            peer_id: offer.peer_id.clone(),
+            group_id: String::new(),
+            call_id: String::new(),
+            video: offer.offer.has_video(),
+            received_millis: offer.received_millis,
+        })
     }) {
-        return Some((offer.0, String::new(), offer.1));
+        return Some(episode);
     }
     state.group_call.lock().ok().and_then(|manager| {
-        manager.pending_invite().map(|invite| {
-            (
-                invite.host_id.clone(),
-                invite
-                    .group_id
-                    .map_or_else(String::new, |id| id.to_string()),
-                invite.call_kind == aether_media::GroupCallKind::Video,
-            )
+        manager.pending_invite().map(|invite| RingingEpisode {
+            peer_id: invite.host_id.clone(),
+            group_id: invite
+                .group_id
+                .map_or_else(String::new, |id| id.to_string()),
+            call_id: invite.call_id.to_string(),
+            video: invite.call_kind == aether_media::GroupCallKind::Video,
+            received_millis: invite.received_millis,
         })
     })
 }
@@ -858,7 +1196,12 @@ fn ringing_call(state: &AppState) -> Option<(String, String, bool)> {
 /// backgrounded incoming call only rang and the user had
 /// to find and open the app to answer.
 pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
-    let Some((peer_id, group_id, video)) = ringing_call(state) else {
+    let ringing = ringing_call(state);
+    // Episode persistence, ringing foreground-service retry,
+    // and recovered-episode expiry run on every sync, before
+    // the notification gate below can early-return.
+    sync_ringing_episode(state, ringing.as_ref());
+    let Some(episode) = ringing else {
         if let Ok(mut posted) = INCOMING_CALL_POSTED.lock()
             && posted.take().is_some()
         {
@@ -866,6 +1209,7 @@ pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
         }
         return;
     };
+    let (peer_id, group_id, video) = (episode.peer_id, episode.group_id, episode.video);
     let enabled = notifications_enabled(state);
     let foreground = crate::android::app_in_foreground();
     let allow_actions = !crate::app_lock_app::notification_action_blocked(state);
@@ -2206,10 +2550,10 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // settled and a different call is ringing, the
             // tap answers nothing.
             match ringing_call(state) {
-                Some((ringing_peer, ringing_group, _))
+                Some(episode)
                     if incoming_call_action_matches(
-                        &ringing_peer,
-                        &ringing_group,
+                        &episode.peer_id,
+                        &episode.group_id,
                         &peer_id,
                         &group_id,
                     ) =>
@@ -2228,10 +2572,10 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
         }
         NotificationAction::DeclineCall { peer_id, group_id } => {
             match ringing_call(state) {
-                Some((ringing_peer, ringing_group, _))
+                Some(episode)
                     if incoming_call_action_matches(
-                        &ringing_peer,
-                        &ringing_group,
+                        &episode.peer_id,
+                        &episode.group_id,
                         &peer_id,
                         &group_id,
                     ) =>
@@ -2570,6 +2914,36 @@ mod tests {
         assert!(!incoming_call_action_matches("peer-b", "", "peer-a", ""));
         assert!(!incoming_call_action_matches("host", "g2", "host", "g1"));
         assert!(!incoming_call_action_matches("peer-a", "", "peer-a", "g1"));
+    }
+
+    #[test]
+    fn ringing_service_retry_backs_off_and_never_stops() {
+        // First attempt immediate, then widening backoff, and
+        // retries continue for the whole ring window.
+        assert!(ringing_service_retry_due(0, 0, 0));
+        assert!(!ringing_service_retry_due(1, 1_000, 1_000));
+        assert!(ringing_service_retry_due(1, 1_000, 3_000));
+        assert!(!ringing_service_retry_due(2, 3_000, 7_999));
+        assert!(ringing_service_retry_due(2, 3_000, 8_000));
+        assert!(!ringing_service_retry_due(99, 0, 19_999));
+        assert!(ringing_service_retry_due(99, 0, 20_000));
+    }
+
+    #[test]
+    fn ringing_episode_matches_and_expires() {
+        let episode = RingingEpisode {
+            peer_id: "host".to_string(),
+            group_id: "g1".to_string(),
+            call_id: "c1".to_string(),
+            video: true,
+            received_millis: 1_000,
+        };
+        assert!(episode.matches("host", "g1", "c1"));
+        assert!(episode.matches("host", "g1", ""));
+        assert!(!episode.matches("host", "g1", "c2"));
+        assert!(!episode.matches("other", "g1", "c1"));
+        assert!(!episode.is_expired(1_000 + aether_media::RING_TIMEOUT_MILLIS - 1));
+        assert!(episode.is_expired(1_000 + aether_media::RING_TIMEOUT_MILLIS));
     }
 
     #[test]
