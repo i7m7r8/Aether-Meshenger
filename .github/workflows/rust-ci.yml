@@ -7,6 +7,12 @@
 #   - applicationId com.aethermesh.p2p.qzkxvm (installs over Kotlin)
 #   - signed with the carried-over committed debug.keystore.base64
 #     (same cert as Kotlin releases; NOT the yzchat keystore)
+#   - APK FIRST (owner directive 2026-12-20): android-apk has
+#     no needs and starts immediately on push/PR/tag; guard+fmt
+#     run fast in parallel and never gate it. Clippy/test/
+#     android-check are manual (workflow_dispatch) + nightly
+#     only, so a push produces the signed APK ASAP instead of
+#     waiting ~15 min of quality jobs first.
 #   - zero warnings: RUSTFLAGS=-D warnings + clippy -D warnings +
 #     SLINT_COMPILER_DENY_WARNINGS=1 (Slint diagnostics fail too)
 #   - arm64-v8a only; tag v* publishes a GitHub Release with
@@ -25,12 +31,16 @@ on:
   pull_request:
     branches: [rewrite/pure-rust, main]
   workflow_dispatch:
+  # Nightly quality run (clippy/test/android-check only;
+  # 20:17 UTC = 02:17 Asia/Dhaka). No APK is built on schedule.
+  schedule:
+    - cron: "17 20 * * *"
 
 permissions:
   contents: read # least privilege; only the release job writes
 
 concurrency:
-  group: rust-ci-${{ github.ref }}
+  group: rust-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
@@ -56,10 +66,11 @@ jobs:
   # no prototypes; public-DHT mailbox preserved 2026-12-19).
   # Parallel slices repeatedly replaced feature files with
   # stubs and stripped wiring/capabilities; compile can still
-  # pass if wiring is removed too. Fail fast, before any
-  # compile job (every other job needs this one), if any
-  # guarded file is stubbed/gutted/orphaned or a capability
-  # vanishes. See docs/audit/feature-tombstone-guard.md.
+  # pass if wiring is removed too. Runs fast in parallel and
+  # reports if any guarded file is stubbed/gutted/orphaned or
+  # a capability vanishes; it no longer gates the APK job
+  # (owner directive 2026-12-20, APK ASAP).
+  # See docs/audit/feature-tombstone-guard.md.
   feature-guard:
     name: Feature tombstone guard
     runs-on: ubuntu-latest
@@ -86,9 +97,9 @@ jobs:
 
   fmt:
     name: Format
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -99,9 +110,10 @@ jobs:
 
   clippy:
     name: Clippy (zero warnings)
+    # Quality only: manual + nightly, never gates the APK.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -117,9 +129,10 @@ jobs:
 
   test:
     name: Test (ubuntu)
+    # Quality only: manual + nightly, never gates the APK.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -145,9 +158,10 @@ jobs:
 
   android-check:
     name: Android cross-check (arm64, no Gradle / Kotlin)
+    # Quality only: manual + nightly, never gates the APK.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -181,9 +195,10 @@ jobs:
 
   android-apk:
     name: Android APK (arm64-v8a, release, signed)
+    # No needs on purpose: starts immediately, signed APK ASAP.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    needs: [feature-guard, fmt, clippy, test, android-check]
     outputs:
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
