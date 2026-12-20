@@ -8,6 +8,8 @@
 # New string: run tools/update_string_baseline.py --write
 # (adds rows; never removes without an explicit
 # --allow-remove + --reason, recorded below).
+# baseline-update 2026-12-20: remove gallery-files-tab reason: Signal A2Z gallery: Files tab renamed Docs with Audio tab added; same gallery feature, strings replaced by gallery-docs-tab/gallery-no-docs/gallery-audio-tab/gallery-no-audio
+# baseline-update 2026-12-20: remove gallery-no-files reason: Signal A2Z gallery: Files tab renamed Docs with Audio tab added; same gallery feature, strings replaced by gallery-docs-tab/gallery-no-docs/gallery-audio-tab/gallery-no-audio
 a11y-attach
 a11y-avatar
 a11y-camera
@@ -47,6 +49,7 @@ add-contact-first-hint
 add-contact-heading
 add-contact-hint
 add-contact-note
+add-members
 add-story
 add-to-folder
 album-photos
@@ -184,6 +187,7 @@ channel-visibility
 chat-capabilities-note
 chat-export-encrypt-note
 chat-export-note
+chat-settings
 chat-verb
 chats
 check-for-updates
@@ -357,11 +361,13 @@ forward-selected
 forwarded-from
 forwarding-count-hint
 forwarding-hint
+gallery-audio-tab
 gallery-copy-hint
-gallery-files-tab
+gallery-docs-tab
 gallery-links-tab
 gallery-media-tab
-gallery-no-files
+gallery-no-audio
+gallery-no-docs
 gallery-no-links
 gallery-no-media
 gallery-not-downloaded
@@ -489,9 +495,11 @@ nearby-peers-hint
 network-discovery-heading
 new-chat
 new-group
+new-message
 new-passphrase-label
 new-poll-note
 new-set-label
+next-step
 no-account-note
 no-calls
 no-calls-hint
@@ -707,9 +715,17 @@ selected-contact-heading
 selected-label
 send
 send-now
+set-about
+set-account
+set-backup
+set-calls
+set-invite
 set-name-hint
+set-network
 set-passphrase
 set-passphrase-note
+set-privacy
+set-storage
 settings
 settings-identity
 share

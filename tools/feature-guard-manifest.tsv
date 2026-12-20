@@ -127,7 +127,7 @@ crates/aether-app/src/voice_chapters_app.rs	199
 crates/aether-app/src/whiteboard_app.rs	1228
 crates/aether-app/src/whiteboard_export_app.rs	344
 crates/aether-app/src/whiteboard_import_app.rs	852
-crates/aether-app/ui/app.slint	5671
+crates/aether-app/ui/app.slint	7145
 crates/aether-app/ui/components.slint	245
 crates/aether-app/ui/icons.slint	37
 crates/aether-app/ui/strings.slint	419
