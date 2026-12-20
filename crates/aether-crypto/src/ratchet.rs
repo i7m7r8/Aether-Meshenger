@@ -1,4 +1,5 @@
-//! Double Ratchet (Signal-style, simplified v1).
+//! Triple Ratchet: Signal-style Double Ratchet plus a sparse
+//! post-quantum ratchet (SPQR-style, ML-KEM-768), v3 wire format.
 //!
 //! Construction:
 //! - A DH ratchet over `X25519`: each side rotates its DH keypair with
@@ -19,8 +20,28 @@
 //!   previous receiving chain up to the header's previous-chain length,
 //!   caching its skipped keys.
 //!
+//! Post-quantum ratchet (the third ratchet, Signal SPQR-style):
+//! every DH rotation also performs a sparse ML-KEM-768 step. Each
+//! side holds a rotating ML-KEM keypair; its encapsulation key is
+//! announced inside the encrypted header of the first
+//! [`PQ_MATERIAL_REPEATS`] messages of a chain, and a rotation
+//! encapsulates to the peer's announced key, mixing the ML-KEM
+//! shared secret (bound to the ciphertext) into the root key
+//! before the new sending chain is derived. The ciphertext rides
+//! in the same repeated headers, so losing or reordering the
+//! first messages of a chain does not lose the PQ step; the
+//! receiver decapsulates and mixes the same secret before
+//! deriving its new receiving chain. PQ material is therefore
+//! sparse (about 2.3 KiB on a few messages per rotation, none
+//! otherwise) while post-compromise healing no longer rests on
+//! X25519 alone: after both sides rotate once with fresh ML-KEM
+//! keys, a quantum adversary who recorded everything and later
+//! compromises the classical state still cannot derive the new
+//! root. The initial chain's PQ protection comes from the
+//! PQXDH-style hybrid-KEM handshake (see `noise.rs`/`prekeys`).
+//!
 //! Properties: forward secrecy (old chain/message keys are overwritten)
-//! and post-compromise security after a DH rotation.
+//! and post-compromise security after a DH+PQ rotation.
 //!
 //! Honest limits: this has not been audited and is not a drop-in Signal
 //! implementation. Messages must be processed in causal order across DH
@@ -30,10 +51,20 @@
 //! diverges the root keys. Within one chain, out-of-order delivery is
 //! fully supported. Only the previous chain's header key is kept, so a
 //! message from two chains ago that arrives after two rotations is
-//! rejected.
+//! rejected. This is not Signal's wire format and has not been
+//! audited; the PQ step is epoch-per-rotation rather than
+//! Signal's chunked Braid, so a rotation message is visibly
+//! larger (rotation timing leaks, content does not), and a peer
+//! that never announces an ML-KEM key gets classical-only
+//! rotations, which [`Ratchet::pq_ratchet_steps`] makes visible
+//! instead of silent. v3 headers are variable-length; v2 peers
+//! cannot parse them — both sides must update.
 
 use std::collections::{HashMap, VecDeque};
 
+use ml_kem::kem::{Ciphertext, Decapsulate, Encapsulate, Kem, Key, KeyExport};
+use ml_kem::ml_kem_768::{DecapsulationKey, EncapsulationKey};
+use ml_kem::{MlKem768, Seed};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -41,10 +72,30 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::aead::{decrypt, derive_key, encrypt};
 use crate::{CryptoError, Result};
 
-const HEADER_LEN: usize = 40;
-/// Length of an AEAD-encrypted header on the wire: nonce (12) +
-/// plaintext header (40) + tag (16).
-const HEADER_CIPHERTEXT_LEN: usize = 12 + HEADER_LEN + 16;
+/// Fixed part of a v3 header plaintext: DH public key (32) +
+/// message number (4) + previous chain length (4) + PQ flags (1).
+const HEADER_FIXED_LEN: usize = 41;
+/// ML-KEM-768 encapsulation key length.
+const PQ_EK_LEN: usize = 1184;
+/// ML-KEM-768 ciphertext length.
+const PQ_CT_LEN: usize = 1088;
+/// PQ key identifier length: first bytes of BLAKE3(encapsulation
+/// key), enough to pick the right retained decapsulation key.
+const PQ_KEY_ID_LEN: usize = 8;
+/// Header flag: an ML-KEM encapsulation-key announcement follows
+/// the fixed part (`epoch u64be || key_id || ek`).
+const PQ_FLAG_EK: u8 = 0x01;
+/// Header flag: an ML-KEM ciphertext for the peer's announced
+/// key follows (`epoch u64be || key_id || ct`).
+const PQ_FLAG_CT: u8 = 0x02;
+/// How many leading messages of a chain repeat the PQ
+/// announcement/ciphertext, so loss or reordering of the first
+/// messages of a chain cannot lose the PQ step.
+pub const PQ_MATERIAL_REPEATS: u8 = 8;
+/// Own ML-KEM decapsulation keys retained (newest last), so a
+/// ciphertext encapsulated to a recently rotated-away key still
+/// decapsulates. Bounded memory; older keys are wiped.
+const PQ_OWN_KEYS_RETAINED: usize = 8;
 /// Maximum number of skipped message keys held per ratchet:
 /// `65_536`. This is a memory/work bound, not a usage limit — a
 /// peer who was offline while a busy group sent tens of
@@ -65,7 +116,43 @@ pub const MAX_SKIPPED_KEYS: u32 = 65_536;
 /// the threshold is reached; [`Ratchet::rekey`] performs the rotation.
 pub const REKEY_AFTER_MESSAGES: u32 = 100;
 
-/// Header of a ratchet message: DH public key + counters.
+/// ML-KEM encapsulation-key announcement carried in a header:
+/// the sender's current sparse-PQ-ratchet key, so the peer can
+/// encapsulate to it at its next rotation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqKeyAnnouncement {
+    /// Sender's PQ epoch (increments at every rotation); stale
+    /// announcements arriving late never replace a newer key.
+    pub epoch: u64,
+    /// Identifier of `encapsulation_key` (see [`pq_key_id`]).
+    pub key_id: [u8; PQ_KEY_ID_LEN],
+    /// ML-KEM-768 encapsulation key (1184 bytes).
+    pub encapsulation_key: Vec<u8>,
+}
+
+/// ML-KEM ciphertext carried in a header: the sender's sparse
+/// PQ ratchet step for this chain, encapsulated to the key the
+/// receiver announced under `key_id`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqCiphertext {
+    /// Sender's PQ epoch at the rotation that produced this.
+    pub epoch: u64,
+    /// Identifier of the receiver key this was encapsulated to.
+    pub key_id: [u8; PQ_KEY_ID_LEN],
+    /// ML-KEM-768 ciphertext (1088 bytes).
+    pub ciphertext: Vec<u8>,
+}
+
+/// Identifier for an ML-KEM encapsulation key.
+fn pq_key_id(encapsulation_key: &[u8]) -> [u8; PQ_KEY_ID_LEN] {
+    let hash = blake3::hash(encapsulation_key);
+    let mut id = [0u8; PQ_KEY_ID_LEN];
+    id.copy_from_slice(&hash.as_bytes()[..PQ_KEY_ID_LEN]);
+    id
+}
+
+/// Header of a ratchet message: DH public key + counters + the
+/// sparse post-quantum ratchet material for this chain, if any.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RatchetHeader {
     /// Sender's current DH public key (32 bytes).
@@ -77,21 +164,45 @@ pub struct RatchetHeader {
     /// receiving chain (caching skipped keys) when it sees a new DH
     /// public key.
     pub previous_chain_length: u32,
+    /// Sender's ML-KEM key announcement (first messages of a
+    /// chain only).
+    pub pq_key: Option<PqKeyAnnouncement>,
+    /// ML-KEM ciphertext mixing fresh PQ secret into this
+    /// chain's root (first messages of a rotated chain only).
+    pub pq_ciphertext: Option<PqCiphertext>,
 }
 
 impl RatchetHeader {
-    fn to_bytes(&self) -> [u8; HEADER_LEN] {
-        let mut out = [0u8; HEADER_LEN];
-        out[..32].copy_from_slice(&self.dh_public);
-        out[32..36].copy_from_slice(&self.message_number.to_be_bytes());
-        out[36..40].copy_from_slice(&self.previous_chain_length.to_be_bytes());
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut flags = 0u8;
+        if self.pq_key.is_some() {
+            flags |= PQ_FLAG_EK;
+        }
+        if self.pq_ciphertext.is_some() {
+            flags |= PQ_FLAG_CT;
+        }
+        let mut out = Vec::with_capacity(HEADER_FIXED_LEN);
+        out.extend_from_slice(&self.dh_public);
+        out.extend_from_slice(&self.message_number.to_be_bytes());
+        out.extend_from_slice(&self.previous_chain_length.to_be_bytes());
+        out.push(flags);
+        if let Some(key) = &self.pq_key {
+            out.extend_from_slice(&key.epoch.to_be_bytes());
+            out.extend_from_slice(&key.key_id);
+            out.extend_from_slice(&key.encapsulation_key);
+        }
+        if let Some(ct) = &self.pq_ciphertext {
+            out.extend_from_slice(&ct.epoch.to_be_bytes());
+            out.extend_from_slice(&ct.key_id);
+            out.extend_from_slice(&ct.ciphertext);
+        }
         out
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != HEADER_LEN {
+        if bytes.len() < HEADER_FIXED_LEN {
             return Err(CryptoError::InvalidInput(format!(
-                "ratchet header must be {HEADER_LEN} bytes"
+                "ratchet header must be at least {HEADER_FIXED_LEN} bytes"
             )));
         }
         let mut dh_public = [0u8; 32];
@@ -106,52 +217,145 @@ impl RatchetHeader {
                 .try_into()
                 .map_err(|_| CryptoError::InvalidInput("bad previous chain length".to_string()))?,
         );
+        let flags = bytes[40];
+        if flags & !(PQ_FLAG_EK | PQ_FLAG_CT) != 0 {
+            return Err(CryptoError::InvalidInput(
+                "unknown ratchet header PQ flags".into(),
+            ));
+        }
+        let mut offset = HEADER_FIXED_LEN;
+        let mut take = |len: usize| -> Result<&[u8]> {
+            let end = offset
+                .checked_add(len)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| CryptoError::InvalidInput("truncated PQ header material".into()))?;
+            let slice = &bytes[offset..end];
+            offset = end;
+            Ok(slice)
+        };
+        let pq_key = if flags & PQ_FLAG_EK != 0 {
+            let epoch = u64::from_be_bytes(
+                take(8)?
+                    .try_into()
+                    .map_err(|_| CryptoError::InvalidInput("bad PQ epoch".into()))?,
+            );
+            let key_id: [u8; PQ_KEY_ID_LEN] = take(PQ_KEY_ID_LEN)?
+                .try_into()
+                .map_err(|_| CryptoError::InvalidInput("bad PQ key id".into()))?;
+            let encapsulation_key = take(PQ_EK_LEN)?.to_vec();
+            if pq_key_id(&encapsulation_key) != key_id {
+                return Err(CryptoError::InvalidInput(
+                    "PQ key announcement id does not match key".into(),
+                ));
+            }
+            Some(PqKeyAnnouncement {
+                epoch,
+                key_id,
+                encapsulation_key,
+            })
+        } else {
+            None
+        };
+        let pq_ciphertext = if flags & PQ_FLAG_CT != 0 {
+            let epoch = u64::from_be_bytes(
+                take(8)?
+                    .try_into()
+                    .map_err(|_| CryptoError::InvalidInput("bad PQ epoch".into()))?,
+            );
+            let key_id: [u8; PQ_KEY_ID_LEN] = take(PQ_KEY_ID_LEN)?
+                .try_into()
+                .map_err(|_| CryptoError::InvalidInput("bad PQ key id".into()))?;
+            let ciphertext = take(PQ_CT_LEN)?.to_vec();
+            Some(PqCiphertext {
+                epoch,
+                key_id,
+                ciphertext,
+            })
+        } else {
+            None
+        };
+        if offset != bytes.len() {
+            return Err(CryptoError::InvalidInput(
+                "trailing bytes in ratchet header".into(),
+            ));
+        }
         Ok(Self {
             dh_public,
             message_number,
             previous_chain_length,
+            pq_key,
+            pq_ciphertext,
         })
     }
 }
 
 /// A ratchet-encrypted message: encrypted header + AEAD ciphertext.
 ///
-/// Wire layout (see [`RatchetMessage::to_bytes`]): the 68-byte
-/// encrypted header first (`nonce 12 bytes || AEAD(header) || tag 16
-/// bytes`), then the message ciphertext (`nonce || ciphertext || tag`).
-/// The header itself is encrypted under the sending chain's header key,
-/// so the counters are not visible on the wire.
+/// Wire layout (see [`RatchetMessage::to_bytes`]): a u32be length
+/// prefix, the encrypted header (`nonce 12 bytes || AEAD(header) ||
+/// tag 16 bytes`; variable length since v3 because the header may
+/// carry sparse PQ material), then the message ciphertext
+/// (`nonce || ciphertext || tag`). The header itself is encrypted
+/// under the sending chain's header key, so the counters and PQ
+/// material are not visible on the wire.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RatchetMessage {
-    /// AEAD-encrypted 40-byte header (68 bytes on the wire).
+    /// AEAD-encrypted v3 header (variable length: sparse PQ
+    /// material rides in the first messages of a chain).
     pub encrypted_header: Vec<u8>,
     /// AEAD ciphertext (nonce || ciphertext || tag).
     pub ciphertext: Vec<u8>,
 }
 
 impl RatchetMessage {
-    /// Serialise as `encrypted_header (68 bytes) || ciphertext`.
+    /// Serialise as `u32be header_len || encrypted_header ||
+    /// ciphertext`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self.encrypted_header.clone();
+        let mut out = Vec::with_capacity(4 + self.encrypted_header.len() + self.ciphertext.len());
+        out.extend_from_slice(
+            &u32::try_from(self.encrypted_header.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(&self.encrypted_header);
         out.extend_from_slice(&self.ciphertext);
         out
     }
 
-    /// Parse from [`RatchetMessage::to_bytes`].
+    /// Parse from [`RatchetMessage::to_bytes`]. The header length
+    /// is bounded by the largest legitimate v3 header (fixed part,
+    /// key announcement, ciphertext and AEAD overhead), so a
+    /// hostile length prefix cannot force a huge allocation.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < HEADER_CIPHERTEXT_LEN {
+        const MAX_HEADER_CIPHERTEXT_LEN: usize = 12
+            + HEADER_FIXED_LEN
+            + (8 + PQ_KEY_ID_LEN + PQ_EK_LEN)
+            + (8 + PQ_KEY_ID_LEN + PQ_CT_LEN)
+            + 16;
+        if bytes.len() < 4 {
             return Err(CryptoError::InvalidInput(
-                "ratchet message too short for an encrypted header".into(),
+                "ratchet message too short for a header length".into(),
+            ));
+        }
+        let header_len = usize::try_from(u32::from_be_bytes(
+            bytes[..4]
+                .try_into()
+                .map_err(|_| CryptoError::InvalidInput("bad header length".into()))?,
+        ))
+        .map_err(|_| CryptoError::InvalidInput("bad header length".into()))?;
+        if header_len > MAX_HEADER_CIPHERTEXT_LEN || 4 + header_len > bytes.len() {
+            return Err(CryptoError::InvalidInput(
+                "ratchet message header length out of bounds".into(),
             ));
         }
         Ok(Self {
-            encrypted_header: bytes[..HEADER_CIPHERTEXT_LEN].to_vec(),
-            ciphertext: bytes[HEADER_CIPHERTEXT_LEN..].to_vec(),
+            encrypted_header: bytes[4..4 + header_len].to_vec(),
+            ciphertext: bytes[4 + header_len..].to_vec(),
         })
     }
 }
@@ -225,7 +429,89 @@ fn step_chain_keys(chain_key: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8;
     )
 }
 
-/// Double Ratchet state for one peer session.
+/// One retained own ML-KEM keypair for the sparse PQ ratchet.
+/// The secret is the 64-byte seed (wiped on drop); the
+/// decapsulation key is rebuilt from it on use.
+struct PqOwnKey {
+    epoch: u64,
+    key_id: [u8; PQ_KEY_ID_LEN],
+    seed: Zeroizing<[u8; 64]>,
+    encapsulation_key: Vec<u8>,
+}
+
+impl PqOwnKey {
+    fn generate(epoch: u64) -> Self {
+        let (secret, _ek) = MlKem768::generate_keypair();
+        let seed_bytes = secret
+            .to_seed()
+            .expect("freshly generated ML-KEM keypair is seed-backed");
+        let mut seed = Zeroizing::new([0u8; 64]);
+        seed.copy_from_slice(&seed_bytes);
+        let encapsulation_key = secret.encapsulation_key().to_bytes().to_vec();
+        Self {
+            epoch,
+            key_id: pq_key_id(&encapsulation_key),
+            seed,
+            encapsulation_key,
+        }
+    }
+
+    fn announcement(&self) -> PqKeyAnnouncement {
+        PqKeyAnnouncement {
+            epoch: self.epoch,
+            key_id: self.key_id,
+            encapsulation_key: self.encapsulation_key.clone(),
+        }
+    }
+
+    fn decapsulate(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let seed = Seed::try_from(self.seed.as_slice())
+            .map_err(|_| CryptoError::Other("stored ML-KEM seed has wrong length".into()))?;
+        let secret = DecapsulationKey::from_seed(seed);
+        let ct = Ciphertext::<MlKem768>::try_from(ciphertext)
+            .map_err(|_| CryptoError::InvalidInput("invalid ML-KEM ciphertext".into()))?;
+        Ok(Zeroizing::new(secret.decapsulate(&ct).to_vec()))
+    }
+}
+
+impl Clone for PqOwnKey {
+    /// Only for the private trial copy in [`Ratchet::decrypt`],
+    /// same contract as `Ratchet::clone_state`.
+    fn clone(&self) -> Self {
+        Self {
+            epoch: self.epoch,
+            key_id: self.key_id,
+            seed: self.seed.clone(),
+            encapsulation_key: self.encapsulation_key.clone(),
+        }
+    }
+}
+
+/// Mix a sparse-PQ-ratchet shared secret into the root key,
+/// bound to the ciphertext and the key it was encapsulated to,
+/// so the same secret can never be replayed into another root.
+fn pq_mix_root(
+    root_key: &[u8; 32],
+    shared_secret: &[u8],
+    pq_ciphertext: &PqCiphertext,
+) -> Zeroizing<[u8; 32]> {
+    let ct_hash = blake3::hash(&pq_ciphertext.ciphertext);
+    derive_key(
+        &Zeroizing::new(
+            [
+                root_key.as_slice(),
+                shared_secret,
+                ct_hash.as_bytes().as_slice(),
+                pq_ciphertext.key_id.as_slice(),
+            ]
+            .concat(),
+        ),
+        b"",
+        b"aether triple ratchet pq root v1",
+    )
+}
+
+/// Triple Ratchet state for one peer session.
 ///
 /// Deliberately not `Clone` (audit M4): duplicating live ratchet
 /// state would fork the chains and reuse message keys. The only
@@ -248,6 +534,24 @@ pub struct Ratchet {
     skipped_keys: HashMap<([u8; 32], u32), Zeroizing<[u8; 32]>>,
     skipped_order: VecDeque<([u8; 32], u32)>,
     initiator: bool,
+    /// Retained own ML-KEM keys, newest last.
+    pq_own_keys: VecDeque<PqOwnKey>,
+    /// Peer's latest announced ML-KEM key, if any.
+    pq_peer_key: Option<PqKeyAnnouncement>,
+    /// Own PQ epoch: increments at every rotation.
+    pq_epoch: u64,
+    /// Announcement repeats still to send on this chain.
+    pq_announce_repeats: u8,
+    /// Ciphertext for the peer's key, produced at the last
+    /// rotation, with repeats still to send on this chain.
+    pq_pending_ciphertext: Option<(PqCiphertext, u8)>,
+    /// PQ steps mixed into the root (sent + received). Zero
+    /// means rotations so far were classical-only.
+    pq_steps: u64,
+    /// A rotation happened since the last sent message;
+    /// rotating again before sending would step the root twice
+    /// while the peer steps once, diverging the session.
+    rotated_since_send: bool,
 }
 
 impl Drop for Ratchet {
@@ -272,6 +576,9 @@ impl Drop for Ratchet {
         }
         for key in self.skipped_keys.values_mut() {
             key.zeroize();
+        }
+        for key in &mut self.pq_own_keys {
+            key.seed.zeroize();
         }
     }
 }
@@ -318,6 +625,7 @@ impl Ratchet {
                 HeaderDirection::InitiatorToResponder,
             )
         };
+        let pq_own_keys = VecDeque::from([PqOwnKey::generate(0)]);
         Ok(Self {
             root_key,
             sending_chain_key: Some(sending),
@@ -335,6 +643,13 @@ impl Ratchet {
             skipped_keys: HashMap::new(),
             skipped_order: VecDeque::new(),
             initiator,
+            pq_own_keys,
+            pq_peer_key: None,
+            pq_epoch: 0,
+            pq_announce_repeats: PQ_MATERIAL_REPEATS,
+            pq_pending_ciphertext: None,
+            pq_steps: 0,
+            rotated_since_send: false,
         })
     }
 
@@ -399,6 +714,13 @@ impl Ratchet {
             skipped_keys: self.skipped_keys.clone(),
             skipped_order: self.skipped_order.clone(),
             initiator: self.initiator,
+            pq_own_keys: self.pq_own_keys.clone(),
+            pq_peer_key: self.pq_peer_key.clone(),
+            pq_epoch: self.pq_epoch,
+            pq_announce_repeats: self.pq_announce_repeats,
+            pq_pending_ciphertext: self.pq_pending_ciphertext.clone(),
+            pq_steps: self.pq_steps,
+            rotated_since_send: self.rotated_since_send,
         }
     }
 
@@ -454,6 +776,24 @@ impl Ratchet {
         self.send_number >= REKEY_AFTER_MESSAGES
     }
 
+    /// Number of sparse post-quantum ratchet steps mixed into
+    /// this session's root key so far (sent + received). Zero
+    /// means no rotation has yet carried ML-KEM material — for
+    /// example the peer has not announced a PQ key — so
+    /// post-compromise healing is classical-only so far and the
+    /// UI must not claim otherwise.
+    #[must_use]
+    pub fn pq_ratchet_steps(&self) -> u64 {
+        self.pq_steps
+    }
+
+    /// Whether the peer has announced an ML-KEM key we can
+    /// encapsulate to at the next rotation.
+    #[must_use]
+    pub fn pq_peer_key_known(&self) -> bool {
+        self.pq_peer_key.is_some()
+    }
+
     /// Rekey this session: rotate our DH keypair and ratchet the
     /// sending chain (see [`Ratchet::rotate`]). Messages the peer
     /// already sent in the current chain still decrypt, and messages
@@ -472,6 +812,15 @@ impl Ratchet {
     /// the receiving chain and its counters are left alone, so messages
     /// the peer already sent in the current chain still decrypt.
     pub fn rotate(&mut self) {
+        if self.rotated_since_send {
+            // Rotating twice before sending steps our root
+            // twice while the peer can only step once (it sees
+            // just the latest DH key / PQ ciphertext), which
+            // would diverge the session permanently. The
+            // pending rotation already gives fresh DH+PQ
+            // material; the next rotation happens after a send.
+            return;
+        }
         let Some(remote) = self.remote_public else {
             return;
         };
@@ -496,6 +845,43 @@ impl Ratchet {
             b"",
             b"aether ratchet root v1",
         );
+        // Sparse PQ ratchet step: fresh own ML-KEM keypair for
+        // the peer's next rotation, and — if the peer has
+        // announced a key — an encapsulation to it whose secret
+        // is mixed into the root before the new sending chain
+        // is derived. The ciphertext rides in the first
+        // PQ_MATERIAL_REPEATS headers of the new chain; the
+        // receiver mixes the same secret before deriving its
+        // receiving chain. An unusable announced key (invalid
+        // encoding) skips the PQ step for this rotation rather
+        // than breaking the classical rotation; `pq_steps` then
+        // honestly does not advance.
+        self.pq_epoch = self.pq_epoch.saturating_add(1);
+        self.pq_own_keys
+            .push_back(PqOwnKey::generate(self.pq_epoch));
+        while self.pq_own_keys.len() > PQ_OWN_KEYS_RETAINED {
+            if let Some(mut evicted) = self.pq_own_keys.pop_front() {
+                evicted.seed.zeroize();
+            }
+        }
+        self.pq_announce_repeats = PQ_MATERIAL_REPEATS;
+        self.pq_pending_ciphertext = None;
+        if let Some(peer_key) = self.pq_peer_key.clone()
+            && let Ok(encoded) =
+                Key::<EncapsulationKey>::try_from(peer_key.encapsulation_key.as_slice())
+            && let Ok(encapsulation_key) = EncapsulationKey::new(&encoded)
+        {
+            let (ct, shared_secret) = encapsulation_key.encapsulate();
+            let pq_ciphertext = PqCiphertext {
+                epoch: self.pq_epoch,
+                key_id: peer_key.key_id,
+                ciphertext: ct.to_vec(),
+            };
+            self.root_key = pq_mix_root(&self.root_key, &shared_secret, &pq_ciphertext);
+            self.pq_steps = self.pq_steps.saturating_add(1);
+            self.pq_pending_ciphertext = Some((pq_ciphertext, PQ_MATERIAL_REPEATS));
+        }
+        self.rotated_since_send = true;
         let info = self.sending_info();
         self.sending_chain_key = Some(derive_key(&*self.root_key, b"", info));
         self.sending_header_key = Some(new_header_key);
@@ -505,7 +891,34 @@ impl Ratchet {
         self.send_number = 0;
     }
 
-    fn step_receiving_chain(&mut self, remote_public: [u8; 32]) -> Result<()> {
+    fn step_receiving_chain(
+        &mut self,
+        remote_public: [u8; 32],
+        pq_ciphertext: Option<&PqCiphertext>,
+    ) -> Result<()> {
+        // Resolve the PQ secret before touching state: a
+        // ciphertext naming a key we no longer retain (or never
+        // held) rejects the message instead of silently
+        // deriving a classical-only chain the sender did not
+        // derive. ML-KEM decapsulation itself never fails
+        // (implicit rejection), so a forged ciphertext yields a
+        // wrong secret and the body AEAD then fails on the
+        // trial copy, leaving live state untouched.
+        let pq_secret = match pq_ciphertext {
+            Some(ct) => {
+                let own = self
+                    .pq_own_keys
+                    .iter()
+                    .find(|key| key.key_id == ct.key_id)
+                    .ok_or_else(|| {
+                        CryptoError::VerificationFailed(
+                            "PQ ciphertext names an unknown ML-KEM key".into(),
+                        )
+                    })?;
+                Some(own.decapsulate(&ct.ciphertext)?)
+            }
+            None => None,
+        };
         let remote_pk = PublicKey::from(remote_public);
         let dh_shared = self.dh_secret.diffie_hellman(&remote_pk);
         // Reject a low-order DH public key in the header before
@@ -518,6 +931,10 @@ impl Ratchet {
             b"",
             b"aether ratchet root v1",
         );
+        if let (Some(ct), Some(secret)) = (pq_ciphertext, &pq_secret) {
+            self.root_key = pq_mix_root(&self.root_key, secret, ct);
+            self.pq_steps = self.pq_steps.saturating_add(1);
+        }
         let info = self.receiving_info();
         self.receiving_chain_key = Some(derive_key(&*self.root_key, b"", info));
         self.previous_receiving_header_key = self.receiving_header_key.take();
@@ -713,9 +1130,10 @@ impl Ratchet {
         }
         for key in candidates {
             if let Ok(plain) = decrypt(&key, &message.encrypted_header, associated_data)
-                && plain.len() == HEADER_LEN
+                && plain.len() >= HEADER_FIXED_LEN
+                && let Ok(header) = RatchetHeader::from_bytes(&plain)
             {
-                return RatchetHeader::from_bytes(&plain);
+                return Ok(header);
             }
         }
         Err(CryptoError::VerificationFailed(
@@ -739,6 +1157,15 @@ impl Ratchet {
             dh_public: self.dh_public,
             message_number: self.send_number,
             previous_chain_length: self.previous_chain_length,
+            pq_key: if self.pq_announce_repeats > 0 {
+                self.pq_own_keys.back().map(PqOwnKey::announcement)
+            } else {
+                None
+            },
+            pq_ciphertext: match &self.pq_pending_ciphertext {
+                Some((ct, repeats)) if *repeats > 0 => Some(ct.clone()),
+                _ => None,
+            },
         };
         let next_number = self
             .send_number
@@ -758,6 +1185,14 @@ impl Ratchet {
         let ciphertext = encrypt(&message_key, &crate::padding::pad(plaintext)?, &aad)?;
         self.sending_chain_key = Some(next_chain);
         self.send_number = next_number;
+        self.rotated_since_send = false;
+        self.pq_announce_repeats = self.pq_announce_repeats.saturating_sub(1);
+        if let Some((_, repeats)) = &mut self.pq_pending_ciphertext {
+            *repeats = repeats.saturating_sub(1);
+            if *repeats == 0 {
+                self.pq_pending_ciphertext = None;
+            }
+        }
         Ok(RatchetMessage {
             encrypted_header,
             ciphertext,
@@ -833,6 +1268,24 @@ impl Ratchet {
                 "ratchet header names our own DH public key (reflected message)".into(),
             ));
         }
+        // Record the peer's ML-KEM announcement (trial copy:
+        // committed only if the body AEAD verifies). A stale
+        // announcement from a late previous-chain message never
+        // replaces a newer key. The announced key is validated
+        // now so an unusable key is refused here, not silently
+        // skipped at our next rotation.
+        if let Some(announced) = &header.pq_key
+            && self
+                .pq_peer_key
+                .as_ref()
+                .is_none_or(|held| announced.epoch >= held.epoch)
+        {
+            let encoded = Key::<EncapsulationKey>::try_from(announced.encapsulation_key.as_slice())
+                .map_err(|_| CryptoError::InvalidInput("bad PQ encapsulation key".into()))?;
+            EncapsulationKey::new(&encoded)
+                .map_err(|_| CryptoError::InvalidInput("invalid PQ encapsulation key".into()))?;
+            self.pq_peer_key = Some(announced.clone());
+        }
         let message_key = if Some(header.dh_public) == self.remote_public {
             self.current_chain_message_key(header.message_number)?
         } else if Some(header.dh_public) == self.previous_remote_public {
@@ -841,9 +1294,10 @@ impl Ratchet {
             self.take_skipped_key(header.dh_public, header.message_number)?
         } else {
             // A new DH public key: finalise the old receiving chain,
-            // then start the new one.
+            // then start the new one, mixing the sparse PQ secret
+            // the sender mixed at its rotation.
             self.finalize_receiving_chain(header.previous_chain_length)?;
-            self.step_receiving_chain(header.dh_public)?;
+            self.step_receiving_chain(header.dh_public, header.pq_ciphertext.as_ref())?;
             self.current_chain_message_key(header.message_number)?
         };
         let mut aad = message.encrypted_header.clone();
@@ -991,7 +1445,13 @@ mod tests {
     fn ratchet_header_bytes_round_trip() {
         let (mut a, mut b) = pair();
         let msg = a.encrypt(b"header test", b"aad").unwrap();
-        assert_eq!(msg.encrypted_header.len(), 68);
+        // First message of the chain carries the ML-KEM key
+        // announcement: nonce+tag around fixed part + epoch +
+        // key id + 1184-byte encapsulation key.
+        assert_eq!(
+            msg.encrypted_header.len(),
+            12 + HEADER_FIXED_LEN + 8 + PQ_KEY_ID_LEN + PQ_EK_LEN + 16
+        );
         let wire = msg.to_bytes();
         let parsed = RatchetMessage::from_bytes(&wire).unwrap();
         assert_eq!(parsed.to_bytes(), wire);
@@ -1249,5 +1709,132 @@ mod tests {
         assert_eq!(a.decrypt(&reply, b"").unwrap(), b"bob rotated");
         assert_eq!(b.sending_header_key, a.receiving_header_key);
         assert_ne!(b.sending_header_key, b.receiving_header_key);
+    }
+
+    /// Triple Ratchet: after both sides announce ML-KEM keys, a
+    /// rotation carries a PQ ciphertext and both roots mix the
+    /// same ML-KEM secret; `pq_steps` advances on both sides and
+    /// messages keep flowing in both directions.
+    #[test]
+    fn triple_ratchet_pq_step_on_rotation() {
+        let (mut a, mut b) = pair();
+        assert_eq!(a.pq_ratchet_steps(), 0);
+        assert!(!a.pq_peer_key_known());
+        // First messages announce each side's ML-KEM key.
+        let m1 = a.encrypt(b"a1", b"").unwrap();
+        assert_eq!(b.decrypt(&m1, b"").unwrap(), b"a1");
+        assert!(b.pq_peer_key_known());
+        let m2 = b.encrypt(b"b1", b"").unwrap();
+        assert_eq!(a.decrypt(&m2, b"").unwrap(), b"b1");
+        assert!(a.pq_peer_key_known());
+        // Alice rotates: PQ ciphertext in the new chain's first
+        // headers, secret mixed on both sides.
+        a.rotate();
+        assert_eq!(a.pq_ratchet_steps(), 1);
+        let m3 = a.encrypt(b"a after pq rotation", b"").unwrap();
+        assert_eq!(b.decrypt(&m3, b"").unwrap(), b"a after pq rotation");
+        assert_eq!(b.pq_ratchet_steps(), 1);
+        assert_eq!(a.root_key, b.root_key);
+        // Bob rotates back, encapsulating to Alice's fresh key.
+        b.rotate();
+        let m4 = b.encrypt(b"b after pq rotation", b"").unwrap();
+        assert_eq!(a.decrypt(&m4, b"").unwrap(), b"b after pq rotation");
+        assert_eq!(a.pq_ratchet_steps(), 2);
+        assert_eq!(b.pq_ratchet_steps(), 2);
+        assert_eq!(a.root_key, b.root_key);
+        // Steady-state messages carry no PQ material: header is
+        // back to fixed size once repeats are exhausted.
+        for i in 0..PQ_MATERIAL_REPEATS {
+            let m = a.encrypt(b"steady", b"").unwrap();
+            assert_eq!(b.decrypt(&m, b"").unwrap(), b"steady");
+            if i == PQ_MATERIAL_REPEATS - 1 {
+                assert_eq!(m.encrypted_header.len(), 12 + HEADER_FIXED_LEN + 16);
+            }
+        }
+    }
+
+    /// Losing the first messages of a PQ-rotated chain does not
+    /// lose the PQ step: repeats carry the ciphertext, and the
+    /// skipped early messages still decrypt afterwards.
+    #[test]
+    fn triple_ratchet_pq_step_survives_lost_chain_head() {
+        let (mut a, mut b) = pair();
+        let m1 = a.encrypt(b"a1", b"").unwrap();
+        b.decrypt(&m1, b"").unwrap();
+        let m2 = b.encrypt(b"b1", b"").unwrap();
+        a.decrypt(&m2, b"").unwrap();
+        a.rotate();
+        let mut chain = Vec::new();
+        for i in 0..4 {
+            chain.push(a.encrypt(format!("rotated {i}").as_bytes(), b"").unwrap());
+        }
+        // Deliver message 3 first: PQ step applies from its
+        // repeated ciphertext.
+        assert_eq!(b.decrypt(&chain[3], b"").unwrap(), b"rotated 3");
+        assert_eq!(b.pq_ratchet_steps(), 1);
+        assert_eq!(b.decrypt(&chain[0], b"").unwrap(), b"rotated 0");
+        assert_eq!(b.decrypt(&chain[1], b"").unwrap(), b"rotated 1");
+        assert_eq!(b.decrypt(&chain[2], b"").unwrap(), b"rotated 2");
+        assert_eq!(a.root_key, b.root_key);
+    }
+
+    /// A tampered PQ-rotation message must not advance state:
+    /// the genuine message still decrypts and mixes PQ once.
+    #[test]
+    fn triple_ratchet_tampered_pq_message_keeps_state() {
+        let (mut a, mut b) = pair();
+        let m1 = a.encrypt(b"a1", b"").unwrap();
+        b.decrypt(&m1, b"").unwrap();
+        let m2 = b.encrypt(b"b1", b"").unwrap();
+        a.decrypt(&m2, b"").unwrap();
+        a.rotate();
+        let m3 = a.encrypt(b"pq rotated", b"").unwrap();
+        let mut bad = m3.clone();
+        let last = bad.ciphertext.len() - 1;
+        bad.ciphertext[last] ^= 1;
+        assert!(b.decrypt(&bad, b"").is_err());
+        assert_eq!(b.pq_ratchet_steps(), 0);
+        assert_eq!(b.decrypt(&m3, b"").unwrap(), b"pq rotated");
+        assert_eq!(b.pq_ratchet_steps(), 1);
+    }
+
+    /// Rotating twice before sending is a no-op the second
+    /// time, instead of diverging the roots.
+    #[test]
+    fn ratchet_double_rotate_before_send_does_not_diverge() {
+        let (mut a, mut b) = pair();
+        let m1 = a.encrypt(b"a1", b"").unwrap();
+        b.decrypt(&m1, b"").unwrap();
+        let m2 = b.encrypt(b"b1", b"").unwrap();
+        a.decrypt(&m2, b"").unwrap();
+        a.rotate();
+        a.rotate();
+        a.rekey();
+        let m3 = a.encrypt(b"after double rotate", b"").unwrap();
+        assert_eq!(b.decrypt(&m3, b"").unwrap(), b"after double rotate");
+        assert_eq!(a.root_key, b.root_key);
+        let m4 = b.encrypt(b"reply", b"").unwrap();
+        assert_eq!(a.decrypt(&m4, b"").unwrap(), b"reply");
+    }
+
+    /// Rotation before the peer ever announced a PQ key is
+    /// classical-only and honestly reported as zero PQ steps;
+    /// once the peer announces, the next rotation goes PQ.
+    #[test]
+    fn triple_ratchet_classical_until_peer_announces() {
+        let (mut a, mut b) = pair();
+        a.rotate();
+        let m1 = a.encrypt(b"classical rotation", b"").unwrap();
+        assert_eq!(b.decrypt(&m1, b"").unwrap(), b"classical rotation");
+        assert_eq!(a.pq_ratchet_steps(), 0);
+        assert_eq!(b.pq_ratchet_steps(), 0);
+        // Bob's first message announces his key to Alice.
+        let m2 = b.encrypt(b"b1", b"").unwrap();
+        a.decrypt(&m2, b"").unwrap();
+        a.rotate();
+        let m3 = a.encrypt(b"pq rotation", b"").unwrap();
+        assert_eq!(b.decrypt(&m3, b"").unwrap(), b"pq rotation");
+        assert_eq!(a.pq_ratchet_steps(), 1);
+        assert_eq!(b.pq_ratchet_steps(), 1);
     }
 }

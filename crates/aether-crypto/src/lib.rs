@@ -15,12 +15,16 @@
 //!   ([`Identity::from_bytes`]); [`persist::IdentityStore`] keeps those
 //!   bytes encrypted at rest, preferring the OS keychain and falling back
 //!   to a passphrase-derived key.
-//! - Double Ratchet: a Signal-style `X25519` DH ratchet + symmetric ratchet
-//!   over ChaCha20-Poly1305, with encrypted headers, a bounded
-//!   skipped-message store for out-of-order delivery, and
+//! - Triple Ratchet: a Signal-style `X25519` DH ratchet + symmetric
+//!   ratchet over ChaCha20-Poly1305, plus a sparse post-quantum
+//!   ratchet (SPQR-style): every DH rotation also encapsulates
+//!   ML-KEM-768 to the peer's rotating announced key and mixes the
+//!   secret into the root key, so post-compromise healing is not
+//!   classical-only. Encrypted headers, a bounded skipped-message
+//!   store for out-of-order delivery, and
 //!   [`ratchet::MultiDeviceRatchet`] for one session per peer device.
-//!   This is a real, tested construction, but it is NOT an audited Signal
-//!   implementation.
+//!   This is a real, tested construction, but it is NOT an audited
+//!   Signal implementation and not Signal wire-compatible.
 //! - Noise IK: a 2-message handshake following the IK DH pattern
 //!   (`-> e, es, s, ss` / `<- e, ee, se, s, ss`), with the hybrid KEM
 //!   shared secret mixed into the initial chaining key (see `noise.rs`).
@@ -60,7 +64,10 @@ pub use noise::{
     derive_ratchet_root_key, initiator_begin_session, responder_accept_session,
 };
 pub use persist::IdentityStore;
-pub use ratchet::{MAX_SKIPPED_KEYS, MultiDeviceRatchet, Ratchet, RatchetMessage};
+pub use ratchet::{
+    MAX_SKIPPED_KEYS, MultiDeviceRatchet, PQ_MATERIAL_REPEATS, PqCiphertext, PqKeyAnnouncement,
+    Ratchet, RatchetHeader, RatchetMessage,
+};
 pub use secret_string::SecretString;
 pub use sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 /// Secret buffers handed across this crate's API boundary are
