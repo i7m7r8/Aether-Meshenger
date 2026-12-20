@@ -60,7 +60,7 @@ use aether_messaging::{
 #[cfg(test)]
 use aether_messaging::{FileTransfer, Reassembler};
 use aether_p2p::{
-    DHT_BOOTSTRAP_NODES, DhtStatus, HandshakeFrame, IncomingFrame, KnownPeerCache, Node, PeerInfo,
+    DHT_BOOTSTRAP_NODES, DhtStatus, HandshakeFrame, IncomingFrame, KnownPeerCache, Node,
     safety_number_for_invite, safety_number_from_public_identity,
 };
 use aether_push::{PushEndpoint, PushManager};
