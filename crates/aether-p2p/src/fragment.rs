@@ -650,8 +650,8 @@ mod tests {
         }
         assert_eq!(done.unwrap(), payload(300_000));
         assert_eq!(pool.buffered_bytes, 0);
-        assert!(pool.peer_buffered.is_empty());
-        assert!(pool.peer_partials.is_empty());
+        assert_eq!(pool.peer_buffered.len(), 0);
+        assert_eq!(pool.peer_partials.len(), 0);
     }
 
     #[test]
