@@ -61,12 +61,45 @@ public class MultiPickActivity extends Activity {
     public static final int STATE_CANCELLED = 2;
     public static final int STATE_ERROR = 3;
 
+    /** {@link #request(Activity, boolean)} started a pick. */
+    public static final int START_STARTED = 0;
+    /**
+     * A pick is genuinely in flight (system picker open or
+     * copying): the caller must not stack a second picker.
+     */
+    public static final int START_ALREADY_OPEN = 1;
+
+    // Lifecycle phase of the in-flight pick, distinct from
+    // the result state Rust polls: it is what lets a later
+    // request tell a genuinely open picker (never reclaim)
+    // from a dead one whose Rust poller vanished without
+    // taking the result (reclaim, or ACTIVE stays set and
+    // every later tap fails with "could not open the file
+    // picker" until the process dies — the reported bug).
+    private static final int PHASE_IDLE = 0;
+    private static final int PHASE_WAITING_CREATE = 1;
+    private static final int PHASE_PICKER_OPEN = 2;
+    private static final int PHASE_COPYING = 3;
+    private static final int PHASE_TERMINAL = 4;
+
     private static final int REQUEST_PICK = 0x6d70;
     private static final AtomicBoolean ACTIVE = new AtomicBoolean(false);
     private static volatile int state = STATE_PENDING;
+    private static volatile int phase = PHASE_IDLE;
     private static volatile String pathsJoined = "";
     private static volatile String error = "";
     private static volatile boolean galleryMode;
+    private static volatile long requestStartedMillis;
+    private static volatile long terminalMillis;
+    // Rust polls every 100 ms, so a terminal result nobody
+    // took for this long has no poller left: reclaim it.
+    private static final long TERMINAL_STALE_MILLIS = 3_000;
+    // A picker that answers RESULT_CANCELED this fast never
+    // rendered (broken OEM photo picker / invalid extras);
+    // a human cannot read and dismiss it in this window.
+    // Fall through to the next candidate instead of
+    // reporting a cancel the user never made.
+    private static final long INSTANT_CANCEL_MILLIS = 600;
     // Live instance (recreated on rotation): copy completion
     // must finish the current instance, not a destroyed one,
     // or a transparent blank activity stays on screen.
@@ -82,30 +115,54 @@ public class MultiPickActivity extends Activity {
 
     private boolean launched;
     private long pickGeneration;
+    // Fallback candidates for this instance, in order, and
+    // the one currently launched (see launchPicker).
+    private List<Intent> candidates;
+    private int candidateIndex;
+    private long candidateLaunchedMillis;
 
     /**
      * Open the multi-select picker. Call from any thread.
-     * Returns false when a pick is already in flight (the
-     * caller reports that instead of stacking pickers).
+     * Returns {@link #START_STARTED}, or
+     * {@link #START_ALREADY_OPEN} when a pick is genuinely
+     * in flight (the caller reports that instead of
+     * stacking pickers). A dead pick — terminal result
+     * never taken, or the activity never created — is
+     * reclaimed and replaced instead of refusing every
+     * later tap for the life of the process.
      */
-    public static boolean request(Activity activity, boolean gallery) {
-        if (!ACTIVE.compareAndSet(false, true)) {
-            return false;
+    public static synchronized int request(Activity activity, boolean gallery) {
+        long now = System.currentTimeMillis();
+        if (ACTIVE.get() && !isStale(now)) {
+            return START_ALREADY_OPEN;
         }
+        ACTIVE.set(true);
         state = STATE_PENDING;
+        phase = PHASE_WAITING_CREATE;
         pathsJoined = "";
         error = "";
         galleryMode = gallery;
+        requestStartedMillis = now;
+        terminalMillis = 0;
         long generation = GENERATION.incrementAndGet();
         // Rust calls this from a worker thread; starting an
-        // activity must happen on the UI thread.
+        // activity must happen on the UI thread. The
+        // generation rides the intent so a launch that
+        // lands late (after the create timeout, or after a
+        // reclaim) recognises itself as stale and finishes
+        // instead of opening a picker nobody polls.
         activity.runOnUiThread(() -> {
+            if (generation != GENERATION.get()) {
+                return;
+            }
             if (activity.isFinishing() || activity.isDestroyed()) {
                 fail("could not open the file picker: app is closing", generation);
                 return;
             }
             try {
-                activity.startActivity(new Intent(activity, MultiPickActivity.class));
+                Intent intent = new Intent(activity, MultiPickActivity.class);
+                intent.putExtra("generation", generation);
+                activity.startActivity(intent);
             } catch (RuntimeException e) {
                 fail("could not open the file picker: " + e.getMessage(), generation);
             }
@@ -114,13 +171,40 @@ public class MultiPickActivity extends Activity {
         // drop the launch: never leave Rust polling (and
         // ACTIVE stuck) forever if onCreate never runs.
         new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            if (ACTIVE.get() && state == STATE_PENDING
-                    && generation == GENERATION.get()
-                    && createdGeneration != generation) {
-                fail("could not open the file picker", generation);
+            synchronized (MultiPickActivity.class) {
+                if (ACTIVE.get() && state == STATE_PENDING
+                        && phase == PHASE_WAITING_CREATE
+                        && generation == GENERATION.get()
+                        && createdGeneration != generation) {
+                    // Invalidate the dropped launch first: if
+                    // it still lands, onCreate sees the
+                    // generation mismatch and finishes.
+                    error = "could not open the file picker";
+                    state = STATE_ERROR;
+                    phase = PHASE_TERMINAL;
+                    terminalMillis = System.currentTimeMillis();
+                    GENERATION.incrementAndGet();
+                }
             }
         }, CREATE_TIMEOUT_MILLIS);
-        return true;
+        return START_STARTED;
+    }
+
+    /**
+     * True when the in-flight pick is dead and may be
+     * reclaimed: its result was never taken, or its
+     * activity never created. A picker the user is looking
+     * at, and a copy in flight, are never stale — both may
+     * legitimately take as long as they take.
+     */
+    private static boolean isStale(long now) {
+        if (phase == PHASE_TERMINAL) {
+            return now - terminalMillis > TERMINAL_STALE_MILLIS;
+        }
+        if (phase == PHASE_WAITING_CREATE) {
+            return now - requestStartedMillis > CREATE_TIMEOUT_MILLIS;
+        }
+        return false;
     }
 
     /** Current pick state; terminal states stay until taken. */
@@ -133,49 +217,72 @@ public class MultiPickActivity extends Activity {
      * (display names are sanitised of newlines, so the join
      * is unambiguous), clearing the result for the next pick.
      */
-    public static String takePathsJoined() {
+    public static synchronized String takePathsJoined() {
         String value = pathsJoined;
         pathsJoined = "";
         state = STATE_PENDING;
+        phase = PHASE_IDLE;
         ACTIVE.set(false);
         return value;
     }
 
     /** Error message for {@link #STATE_ERROR}, clearing it. */
-    public static String takeError() {
+    public static synchronized String takeError() {
         String value = error;
         error = "";
         state = STATE_PENDING;
+        phase = PHASE_IDLE;
         ACTIVE.set(false);
         return value;
     }
 
     /** Acknowledge a cancellation, clearing the result. */
-    public static void takeCancelled() {
+    public static synchronized void takeCancelled() {
         state = STATE_PENDING;
+        phase = PHASE_IDLE;
         ACTIVE.set(false);
     }
 
-    private static void fail(String message, long generation) {
+    private static synchronized void fail(String message, long generation) {
         if (generation != GENERATION.get()) {
             return;
         }
         error = message;
         state = STATE_ERROR;
+        phase = PHASE_TERMINAL;
+        terminalMillis = System.currentTimeMillis();
+    }
+
+    /** Publish a terminal state for the current generation. */
+    private static synchronized void publishTerminal(int terminalState, long generation) {
+        if (generation != GENERATION.get()) {
+            return;
+        }
+        state = terminalState;
+        phase = PHASE_TERMINAL;
+        terminalMillis = System.currentTimeMillis();
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         current = new WeakReference<>(this);
-        pickGeneration = GENERATION.get();
-        createdGeneration = pickGeneration;
+        pickGeneration = getIntent().getLongExtra("generation", GENERATION.get());
         if (savedInstanceState != null) {
             launched = savedInstanceState.getBoolean("launched", false);
             galleryMode = savedInstanceState.getBoolean("gallery", galleryMode);
             pickGeneration = savedInstanceState.getLong("generation", pickGeneration);
-            createdGeneration = pickGeneration;
         }
+        if (!ACTIVE.get() || pickGeneration != GENERATION.get()) {
+            // Stale launch: the create timeout already
+            // reported the failure (and Rust fell back), or
+            // a newer request reclaimed this pick. Opening
+            // a picker now would stack it over whatever the
+            // user is doing, with nobody polling its result.
+            finish();
+            return;
+        }
+        createdGeneration = pickGeneration;
         if (launched) {
             // Recreated (rotation / process restore) while the
             // system picker is up: its result is redelivered to
@@ -205,14 +312,20 @@ public class MultiPickActivity extends Activity {
      * to exactly the URIs the user picked.
      */
     private void launchPicker() {
-        List<Intent> candidates = new ArrayList<>();
+        candidates = buildCandidates();
+        launchCandidate(0);
+    }
+
+    /** The fallback chain, best first (see launchPicker). */
+    private List<Intent> buildCandidates() {
+        List<Intent> built = new ArrayList<>();
         if (galleryMode && Build.VERSION.SDK_INT >= 33) {
             int max = MediaStore.getPickImagesMaxLimit();
             if (max > 1) {
                 Intent photoPicker = new Intent(MediaStore.ACTION_PICK_IMAGES);
                 photoPicker.setType("*/*");
                 photoPicker.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, max);
-                candidates.add(photoPicker);
+                built.add(photoPicker);
             }
         }
         Intent document = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -228,7 +341,7 @@ public class MultiPickActivity extends Activity {
         document.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         document.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        candidates.add(document);
+        built.add(document);
 
         Intent getContent = new Intent(Intent.ACTION_GET_CONTENT);
         getContent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -242,12 +355,26 @@ public class MultiPickActivity extends Activity {
         }
         getContent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         getContent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        candidates.add(getContent);
+        built.add(getContent);
+        return built;
+    }
 
+    /**
+     * Launch candidate {@code index}, falling through to
+     * the next on a launch failure. Also re-entered from
+     * {@link #onActivityResult} when a candidate answers
+     * with an instant cancel (it never rendered), so the
+     * chain covers pickers that exist but are broken, not
+     * only pickers that are missing.
+     */
+    private void launchCandidate(int index) {
         RuntimeException lastError = null;
-        for (Intent intent : candidates) {
+        for (int i = index; i < candidates.size(); i++) {
             try {
-                startActivityForResult(intent, REQUEST_PICK);
+                candidateIndex = i;
+                candidateLaunchedMillis = System.currentTimeMillis();
+                phase = PHASE_PICKER_OPEN;
+                startActivityForResult(candidates.get(i), REQUEST_PICK);
                 return;
             } catch (ActivityNotFoundException | SecurityException e) {
                 lastError = e;
@@ -285,8 +412,10 @@ public class MultiPickActivity extends Activity {
             // Invalidate any copy thread still running for
             // this pick: its late DONE must not land in the
             // next pick after Rust took this cancel.
-            GENERATION.incrementAndGet();
             state = STATE_CANCELLED;
+            phase = PHASE_TERMINAL;
+            terminalMillis = System.currentTimeMillis();
+            GENERATION.incrementAndGet();
         }
     }
 
@@ -305,7 +434,19 @@ public class MultiPickActivity extends Activity {
             return;
         }
         if (resultCode != RESULT_OK || data == null) {
-            state = STATE_CANCELLED;
+            // Instant cancel: this candidate never rendered
+            // (broken OEM picker, rejected extras). Try the
+            // next candidate instead of reporting a cancel
+            // the user never made; a cancel after the
+            // picker was actually usable is the user's.
+            if (candidates != null
+                    && candidateIndex + 1 < candidates.size()
+                    && System.currentTimeMillis() - candidateLaunchedMillis
+                            < INSTANT_CANCEL_MILLIS) {
+                launchCandidate(candidateIndex + 1);
+                return;
+            }
+            publishTerminal(STATE_CANCELLED, pickGeneration);
             finish();
             return;
         }
@@ -323,7 +464,7 @@ public class MultiPickActivity extends Activity {
             uris.add(data.getData());
         }
         if (uris.isEmpty()) {
-            state = STATE_CANCELLED;
+            publishTerminal(STATE_CANCELLED, pickGeneration);
             finish();
             return;
         }
@@ -345,6 +486,7 @@ public class MultiPickActivity extends Activity {
             }
         }
         // Copying can be gigabytes; never on the UI thread.
+        phase = PHASE_COPYING;
         long generation = pickGeneration;
         new Thread(() -> copyPicks(pickedUris, generation), "aether-multi-pick-copy").start();
     }
@@ -406,8 +548,21 @@ public class MultiPickActivity extends Activity {
             finishCurrent();
             return;
         }
-        pathsJoined = joined.toString();
-        state = STATE_DONE;
+        synchronized (MultiPickActivity.class) {
+            if (generation != GENERATION.get()) {
+                // Reclaimed while copying (see above).
+                for (File file : copied) {
+                    file.delete();
+                }
+                dir.delete();
+                finishCurrent();
+                return;
+            }
+            pathsJoined = joined.toString();
+            state = STATE_DONE;
+            phase = PHASE_TERMINAL;
+            terminalMillis = System.currentTimeMillis();
+        }
         finishCurrent();
     }
 

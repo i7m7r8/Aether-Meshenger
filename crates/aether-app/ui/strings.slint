@@ -170,6 +170,9 @@ export global S {
     out property <string> queued: bn ? "অপেক্ষমাণ" : "Queued";
     out property <string> editing: bn ? "বার্তা সম্পাদনা — পাঠালে সংরক্ষিত হবে" : "Editing message — tap Send to save";
     out property <string> cancel: bn ? "বাতিল" : "Cancel";
+    out property <string> exit-app-title: bn ? "AetherMesh বন্ধ করবেন?" : "Exit AetherMesh?";
+    out property <string> exit-app-body: bn ? "বন্ধ করলে বার্তা ও কল আসা বন্ধ থাকবে, যতক্ষণ না আবার খুলছেন।" : "Messages and calls will stop arriving until you open the app again.";
+    out property <string> exit-app-confirm: bn ? "বন্ধ করুন" : "Exit";
     out property <string> no-messages: bn ? "এখনো কোনো বার্তা নেই" : "No messages yet";
     out property <string> no-chats: bn ? "এখনো কোনো চ্যাট নেই" : "No chats yet";
     out property <string> loading-chats: bn ? "চ্যাট লোড হচ্ছে…" : "Loading chats…";
@@ -281,6 +284,8 @@ export global S {
     out property <string> set-storage: bn ? "ডেটা ও স্টোরেজ" : "Data & storage";
     out property <string> set-backup: bn ? "ব্যাকআপ" : "Backup";
     out property <string> set-about: bn ? "সম্পর্কে" : "About";
+    out property <string> set-help: bn ? "সাহায্য" : "Help";
+    out property <string> help-intro: bn ? "প্রতিটি সেটিং কী করে, তা এখানে এক জায়গায় বিস্তারিত আছে। সেটিং পৃষ্ঠাগুলোতে শুধু নিয়ন্ত্রণগুলো রাখা হয়েছে।" : "What every setting does, explained in one place. The settings pages themselves keep only the controls.";
     out property <string> light: bn ? "লাইট" : "Light";
     out property <string> dark: bn ? "ডার্ক" : "Dark";
     out property <string> language: bn ? "ভাষা" : "Language";
@@ -836,7 +841,6 @@ export global S {
     out property <string> link-primary-id: bn ? "প্রধান ডিভাইসের আইডি" : "Primary device id";
     out property <string> link-code: bn ? "৮-সংখ্যার কোড" : "8-digit code";
     out property <string> link-join-note: bn ? "প্রধান ডিভাইসে দেখানো কোডটি এখানে দিন, তারপর প্রধান ডিভাইসে অনুমোদন করুন। অনুমোদনের আগে এই ডিভাইস লিংক হবে না।" : "Enter the code shown on the primary device, then approve there. This device is not linked until you approve.";
-    out property <string> save-settings: bn ? "সেটিংস সংরক্ষণ করুন" : "Save settings";
     out property <string> your-invite-heading: bn ? "আপনার ইনভাইট" : "YOUR INVITE";
     out property <string> your-invite-label: bn ? "আপনার ইনভাইট (পিয়ার যাতে আপনাকে যোগ করতে পারে সেজন্য এই লেখা শেয়ার করুন):" : "Your invite (share this text with a peer so they can add you):";
     out property <string> show-safety-number: bn ? "সেফটি নম্বর দেখান" : "Show safety number";
