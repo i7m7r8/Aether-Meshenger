@@ -1876,6 +1876,23 @@ pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>) {
     });
 }
 
+/// A contact request was settled from the notification shade:
+/// repaint the banner, contacts and chat list in place (no
+/// page switch — the user may be mid-conversation).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn refresh_contacts_from_notification(state: &Arc<AppState>) {
+    let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
+    let Some(weak) = weak else { return };
+    let state = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state);
+            refresh_contacts(&app, &state);
+            contact_presence::refresh_pending_contacts(&app, &state);
+        }
+    });
+}
+
 /// "Call back" from a missed-call notification: settle that
 /// caller / group's missed badge + notification, then dial
 /// with the same media kind (group rows restart the group
@@ -4170,9 +4187,18 @@ pub struct AppState {
     /// fingerprint does not match the expected one is rejected.
     expected_fingerprints: Mutex<HashMap<String, String>>,
     /// Handshake frames that arrived before the sender's public
-    /// identity did, keyed by peer id: processed as soon as the
-    /// identity exchange lands.
-    pending_handshake_frames: Mutex<HashMap<String, Vec<u8>>>,
+    /// identity did, keyed by peer id with their arrival time:
+    /// processed as soon as the identity exchange lands, and
+    /// expired instead of replayed when the identity turns up
+    /// long after the initiator moved on.
+    pending_handshake_frames: Mutex<HashMap<String, (u64, Vec<u8>)>>,
+    /// Ratchet envelope frames that arrived before the session
+    /// existed (separate connections reorder identity /
+    /// handshake / contact-request freely), keyed by peer id:
+    /// replayed in arrival order the moment a handshake
+    /// installs the session, instead of dropped on the floor
+    /// for a sender who may already have backgrounded.
+    pending_ratchet_frames: Mutex<HashMap<String, Vec<Vec<u8>>>>,
     /// Peers with a handshake Initiate sent and a Respond
     /// awaited, with when the Initiate was marked in flight.
     /// The timestamp matters: a Respond that never arrives
@@ -4629,6 +4655,62 @@ fn expire_waiting_call_offer(state: &Arc<AppState>) -> Option<PendingCallOffer> 
     Some(offer)
 }
 
+/// Merge a freshly learned address set ahead of the known set
+/// for the same endpoint, never replacing it wholesale.
+///
+/// Every address source is partial: an invite captured on one
+/// WiFi carries only that LAN address, a bare-username resolve
+/// with no announcing candidates carries no address at all, a
+/// DHT answer may carry only the reflexive sample. Replacing
+/// the known set with any of those evicted the global/relay
+/// route that actually worked — the contact stayed in the
+/// list, but identity exchange, the contact request and every
+/// message dialled a dead (or empty) candidate set forever,
+/// however long both phones stayed online. Fresh candidates
+/// rank first, known ones stay behind them as fallbacks,
+/// deduped and capped by the shared ranking.
+fn merge_peer_addr(
+    existing: Option<&iroh::EndpointAddr>,
+    fresh: &iroh::EndpointAddr,
+) -> iroh::EndpointAddr {
+    // Nothing new learned: keep the known set byte-identical
+    // instead of re-ranking it (and rewriting the persisted
+    // map) on every heal/retransmit round.
+    if let Some(existing) = existing
+        && fresh
+            .relay_urls()
+            .all(|relay| existing.relay_urls().any(|known| known == relay))
+        && fresh
+            .ip_addrs()
+            .all(|socket| existing.ip_addrs().any(|known| known == socket))
+    {
+        return existing.clone();
+    }
+    let mut merged = iroh::EndpointAddr::new(fresh.id);
+    let mut seen_relays = std::collections::HashSet::new();
+    for relay in fresh
+        .relay_urls()
+        .chain(existing.into_iter().flat_map(|addr| addr.relay_urls()))
+        .take(16)
+    {
+        if seen_relays.insert(relay.clone()) {
+            merged = merged.with_relay_url(relay.clone());
+        }
+    }
+    let known: Vec<std::net::SocketAddr> = existing
+        .map(|addr| addr.ip_addrs().copied().collect())
+        .unwrap_or_default();
+    for socket in aether_p2p::endpoints::merge_ranked(
+        fresh.ip_addrs().copied(),
+        known,
+        aether_p2p::endpoints::AddrSource::Stored,
+        &aether_p2p::discovery::local_ipv4_addrs(),
+    ) {
+        merged = merged.with_ip_addr(socket);
+    }
+    merged
+}
+
 impl AppState {
     /// Dialable address for a peer, if one was learned from an invite.
     fn peer_addr(&self, peer_id: &str) -> Option<iroh::EndpointAddr> {
@@ -4725,20 +4807,23 @@ impl AppState {
 
     /// Remember a peer's dialable address (from an invite, LAN
     /// discovery, or a DHT lookup) and persist it, so the next
-    /// launch and the next send already know it. The persisted
-    /// The known-peers map is re-encoded whole, as in
-    /// `add_contact`, so a v2 fingerprint is never dropped by
-    /// recording one peer.
+    /// launch and the next send already know it. The new set
+    /// is merged ahead of the known set (see
+    /// [`merge_peer_addr`]), never replacing it: a partial
+    /// source must not evict a working route. The known-peers
+    /// map is re-encoded whole, as in `add_contact`, so a v2
+    /// fingerprint is never dropped by recording one peer.
     fn remember_peer_addr(&self, peer_id: &str, addr: &iroh::EndpointAddr) {
         let fingerprints = self
             .expected_fingerprints
             .lock()
             .map_or_default(|guard| guard.clone());
         if let Ok(mut peers) = self.known_peers.lock() {
-            if peers.get(peer_id) == Some(addr) {
+            let merged = merge_peer_addr(peers.get(peer_id), addr);
+            if peers.get(peer_id) == Some(&merged) {
                 return;
             }
-            peers.insert(peer_id.to_string(), addr.clone());
+            peers.insert(peer_id.to_string(), merged);
             let text: HashMap<String, String> = peers
                 .iter()
                 .map(|(id, addr)| {
@@ -5204,9 +5289,17 @@ fn load_expected_fingerprints(
         };
     for (peer_id, invite) in known_peers {
         if let Ok(parsed) = KnownPeerCache::parse_invite_full(invite)
+            && parsed.addr.id.to_string() == *peer_id
             && let Some(fingerprint) = parsed.identity_fingerprint
         {
-            fingerprints.insert(peer_id.clone(), fingerprint);
+            // The stored pin is authoritative; the known-peers
+            // invite only fills gaps (legacy installs). It used
+            // to overwrite unconditionally, so a stale invite
+            // persisted before a re-add/rotation resurrected
+            // the old fingerprint on every restart and the
+            // peer's current identity was rejected forever —
+            // no session, no contact request, queued forever.
+            fingerprints.entry(peer_id.clone()).or_insert(fingerprint);
         }
     }
     fingerprints
@@ -5394,10 +5487,147 @@ fn handle_handshake_bytes(
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// How long a handshake frame held for a missing public
+/// identity stays replayable. Past this the initiator has
+/// re-initiated or gone; accepting the stale Initiate would
+/// install a ratchet the peer no longer holds.
+const PENDING_HANDSHAKE_TTL_MILLIS: u64 = 10 * 60 * 1_000;
+
 /// Take a handshake frame held for a peer while its public identity
-/// was still missing, if one was stashed.
+/// was still missing, if one was stashed and is still fresh.
 fn take_pending_handshake_frame(state: &AppState, peer_id: &str) -> Option<Vec<u8>> {
-    state.pending_handshake_frames.lock().ok()?.remove(peer_id)
+    let (held_at, payload) = state
+        .pending_handshake_frames
+        .lock()
+        .ok()?
+        .remove(peer_id)?;
+    (now_millis().saturating_sub(held_at) < PENDING_HANDSHAKE_TTL_MILLIS).then_some(payload)
+}
+
+/// Bounds for parked pre-session ratchet frames: a contact
+/// request / accept envelope is a few hundred bytes, so the
+/// size cap keeps bulk media ciphertext out; the per-peer and
+/// peer-count caps keep a stranger flood from growing memory.
+const MAX_PENDING_RATCHET_FRAMES_PER_PEER: usize = 8;
+const MAX_PENDING_RATCHET_PEERS: usize = 128;
+const MAX_PENDING_RATCHET_FRAME_BYTES: usize = 64 * 1_024;
+
+/// Park one ratchet envelope frame that arrived before its
+/// session existed, for replay when the handshake lands.
+/// Returns `true` when parked. Duplicates are parked too:
+/// the ratchet itself rejects a consumed frame on replay.
+fn park_pending_ratchet_frame(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
+    if payload.is_empty() || payload.len() > MAX_PENDING_RATCHET_FRAME_BYTES {
+        return false;
+    }
+    let Ok(mut pending) = state.pending_ratchet_frames.lock() else {
+        return false;
+    };
+    if !pending.contains_key(peer_id) && pending.len() >= MAX_PENDING_RATCHET_PEERS {
+        return false;
+    }
+    let frames = pending.entry(peer_id.to_string()).or_default();
+    if frames.len() >= MAX_PENDING_RATCHET_FRAMES_PER_PEER {
+        return false;
+    }
+    frames.push(payload.to_vec());
+    true
+}
+
+/// Replay parked pre-session ratchet frames for a peer whose
+/// session a handshake just installed, in arrival order.
+/// Each frame re-enters the exact live dispatch (blocked
+/// check, decrypt, accepted-contact gate), so parking can
+/// never smuggle a frame past a gate it would have faced
+/// live; a frame that still does not decrypt (the session
+/// it was sealed under is not the one just installed) is
+/// dropped there and the sender's retransmit covers it.
+async fn replay_pending_ratchet_frames(
+    state: &Arc<AppState>,
+    node: &Node,
+    weak: &Weak<AppWindow>,
+    peer: iroh::EndpointId,
+) {
+    let peer_id = peer.to_string();
+    let frames = state
+        .pending_ratchet_frames
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(&peer_id))
+        .unwrap_or_default();
+    if frames.is_empty() || is_blocked(state, &peer_id) {
+        return;
+    }
+    info!(
+        "replaying {} parked pre-session frame(s) from {peer_id}",
+        frames.len()
+    );
+    for payload in frames {
+        let _ = handle_ratchet_frame(state, node, weak, IncomingFrame { peer, payload }).await;
+    }
+}
+
+/// Handshake glare tie-break: both sides initiated at once
+/// (both added each other, crossed retransmits, a PQ rekey
+/// racing a fresh initiation). Accepting their Initiate while
+/// ours is in flight and then completing ours on their
+/// Respond leaves each side holding the ratchet the *other*
+/// initiated — every frame then fails to decrypt, forever,
+/// because `has_session` blocks any re-handshake. The
+/// lexicographically-first peer id is the designated
+/// initiator (the same rule identity-arrival initiation
+/// uses): the designated initiator drops the peer's Initiate
+/// and completes its own; the other side accepts and yields
+/// its initiation (no Respond to it is ever sent, because
+/// the designated initiator dropped it).
+fn handshake_glare_drop(
+    local_peer_id: &str,
+    peer_id: &str,
+    own_initiate_inflight: bool,
+    incoming_is_initiate: bool,
+) -> bool {
+    own_initiate_inflight && incoming_is_initiate && local_peer_id < peer_id
+}
+
+/// Decrypt-failure bookkeeping for one peer: (window start,
+/// failures in window, last forced re-handshake). A single
+/// failure is routine (a replayed frame the ratchet already
+/// consumed); repeated failures mean the installed ratchet
+/// is not the one the peer seals under (glare residue,
+/// reinstall, restored backup) and no retransmit will ever
+/// land until a fresh handshake replaces it.
+fn decrypt_failure_decision(entry: &mut (u64, u32, u64), now: u64) -> bool {
+    const WINDOW_MILLIS: u64 = 60_000;
+    const FAILURE_THRESHOLD: u32 = 3;
+    const REHANDSHAKE_COOLDOWN_MILLIS: u64 = 60_000;
+    if now.saturating_sub(entry.0) >= WINDOW_MILLIS {
+        *entry = (now, 0, entry.2);
+    }
+    entry.1 = entry.1.saturating_add(1);
+    if entry.1 >= FAILURE_THRESHOLD && now.saturating_sub(entry.2) >= REHANDSHAKE_COOLDOWN_MILLIS {
+        entry.2 = now;
+        entry.1 = 0;
+        entry.0 = now;
+        return true;
+    }
+    false
+}
+
+/// Record one ratchet decrypt failure for `peer_id`; returns
+/// `true` when a forced re-handshake is due (see
+/// [`decrypt_failure_decision`]).
+fn note_decrypt_failure(peer_id: &str) -> bool {
+    static FAILURES: std::sync::Mutex<Option<HashMap<String, (u64, u32, u64)>>> =
+        std::sync::Mutex::new(None);
+    let now = now_millis();
+    let Ok(mut guard) = FAILURES.lock() else {
+        return false;
+    };
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 256 {
+        map.retain(|_, entry| now.saturating_sub(entry.0) < 60_000);
+    }
+    decrypt_failure_decision(map.entry(peer_id.to_string()).or_insert((now, 0, 0)), now)
 }
 
 /// Record a safety-number change alert and, when it is newly
@@ -5586,7 +5816,16 @@ fn identity_exchange_bytes(state: &AppState) -> anyhow::Result<Vec<u8>> {
 /// the node task accepted the send.
 fn send_public_identity(state: &AppState, addr: &iroh::EndpointAddr) -> bool {
     match identity_exchange_bytes(state) {
-        Ok(bytes) => state.send_envelope(addr, &bytes),
+        Ok(bytes) => {
+            // Direct first; on failure the same public frame
+            // rides a volunteer relay. Identity exchange is
+            // step zero of first contact — without a relay
+            // fallback a CGNAT pair never exchanges keys,
+            // never handshakes, and the contact request
+            // (ratchet-encrypted) can never be sent at all.
+            state.send_envelope(addr, &bytes)
+                || relay_forward_app::send_bootstrap_via_relay(state, &addr.id.to_string(), &bytes)
+        }
         Err(e) => {
             warn!("could not build public identity frame: {e}");
             false
@@ -5609,12 +5848,20 @@ async fn send_public_identity_async(
     addr: &iroh::EndpointAddr,
 ) -> bool {
     match identity_exchange_bytes(state) {
-        Ok(bytes) => tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            node.send_to(addr.clone(), &bytes),
-        )
-        .await
-        .is_ok_and(|result| result.is_ok()),
+        Ok(bytes) => {
+            let direct = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                node.send_to(addr.clone(), &bytes),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok());
+            // Relay fallback (see `send_public_identity`):
+            // the reply is the half of the exchange the
+            // requester is waiting on, and its dial back is
+            // exactly the CGNAT direction that fails.
+            direct
+                || relay_forward_app::send_bootstrap_via_relay(state, &addr.id.to_string(), &bytes)
+        }
         Err(e) => {
             warn!("could not build public identity frame: {e}");
             false
@@ -5735,7 +5982,30 @@ fn dht_addr_refresh_due(peer_id: &str) -> bool {
 }
 
 pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyhow::Result<()> {
-    if state.session.has_session(peer_endpoint_id) && !state.session.pq_rekey_due(peer_endpoint_id)
+    establish_peer_session_inner(state, peer_endpoint_id, false)
+}
+
+/// Force a fresh handshake even though a session is
+/// installed: the installed ratchet demonstrably does not
+/// decrypt the peer's frames (repeated failures), so keeping
+/// it only preserves the wedge. The old ratchet stays
+/// installed until the peer answers, exactly like a PQ
+/// rekey, so a failed attempt loses nothing.
+pub(crate) fn reestablish_peer_session(
+    state: &AppState,
+    peer_endpoint_id: &str,
+) -> anyhow::Result<()> {
+    establish_peer_session_inner(state, peer_endpoint_id, true)
+}
+
+fn establish_peer_session_inner(
+    state: &AppState,
+    peer_endpoint_id: &str,
+    force: bool,
+) -> anyhow::Result<()> {
+    if !force
+        && state.session.has_session(peer_endpoint_id)
+        && !state.session.pq_rekey_due(peer_endpoint_id)
     {
         return Ok(());
     }
@@ -5746,7 +6016,7 @@ pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyho
     // `MessagingSession::pq_rekey_due`). The old ratchet
     // stays installed until the peer answers, so sending
     // never blocks on the rekey.
-    let pq_rekey = state.session.has_session(peer_endpoint_id);
+    let pq_rekey = !force && state.session.has_session(peer_endpoint_id);
     if pq_rekey {
         state.session.mark_pq_rekey_attempt(peer_endpoint_id);
         info!("post-quantum rekey due for {peer_endpoint_id}; re-handshaking");
@@ -5808,6 +6078,16 @@ pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyho
         },
         None => match state.lookup_peer_via_dht(peer_endpoint_id) {
             Some(found) => found,
+            // Forced re-handshake after decrypt failures: the
+            // peer just proved it can reach us, and an id-only
+            // address dials through the observed route / DHT
+            // resolution (the `reply_addr` fallback). Waiting
+            // for a known address here stranded a never-added
+            // requester whose frames we cannot decrypt.
+            None if force => match peer_endpoint_id.parse::<iroh::EndpointId>() {
+                Ok(id) => iroh::EndpointAddr::new(id),
+                Err(_) => return Ok(()),
+            },
             None => return Ok(()),
         },
     };
@@ -5888,6 +6168,7 @@ pub(crate) fn heal_peer_route_and_session(state: &Arc<AppState>, peer_id: &str) 
     let state = Arc::clone(state);
     let peer_id = peer_id.to_string();
     std::thread::spawn(move || {
+        let had_session = state.session.has_session(&peer_id);
         // Fresh candidates first: a stale invite/LAN address
         // must not shadow the peer's current DHT record.
         let _ = state.lookup_peer_via_dht(&peer_id);
@@ -5916,19 +6197,30 @@ pub(crate) fn heal_peer_route_and_session(state: &Arc<AppState>, peer_id: &str) 
                 )
             )
         });
-        if pending
-            && let Some(conversation) = state
-                .store
-                .list_conversations()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|record| {
-                    record.kind == "direct"
-                        && record.members.iter().any(|member| member == &peer_id)
-                })
-            && let Ok(conversation_id) = Uuid::parse_str(&conversation.id)
-        {
+        let conversation_id = state
+            .store
+            .list_conversations()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|record| {
+                record.kind == "direct" && record.members.iter().any(|member| member == &peer_id)
+            })
+            .and_then(|record| Uuid::parse_str(&record.id).ok());
+        if pending && let Some(conversation_id) = conversation_id {
             contact_presence::request_contact(&state, &peer_id, conversation_id);
+        }
+        // A session that just landed unblocks queued mail
+        // that could neither dial nor seal a mailbox
+        // deposit before: flush it now instead of leaving
+        // it on the clock until the next 15 s cycle (or
+        // longer, if that cycle's dial gate parks it).
+        // Only on a fresh session — healing a peer who
+        // already had one must not re-trigger the flush
+        // that called heal and loop.
+        if !had_session && let Some(conversation_id) = conversation_id {
+            let _ = state
+                .node_tx
+                .try_send(NodeRequest::ForceRetryQueued { conversation_id });
         }
     });
 }
@@ -5944,12 +6236,40 @@ pub(crate) fn heal_peer_route_and_session(state: &Arc<AppState>, peer_id: &str) 
 async fn handle_incoming_handshake(
     state: &Arc<AppState>,
     node: &Node,
+    weak: &Weak<AppWindow>,
     frame: IncomingFrame,
 ) -> bool {
     let peer_id = frame.peer.to_string();
+    // Glare: our own Initiate is already in flight. The
+    // designated initiator drops theirs; the other side
+    // accepts theirs and yields its own (see
+    // `handshake_glare_drop`). Without this, crossed
+    // initiations install mismatched ratchets and the
+    // contact request decrypt-fails forever.
+    let incoming_is_initiate = matches!(
+        HandshakeFrame::from_bytes(&frame.payload),
+        Ok(HandshakeFrame::Initiate(_))
+    );
+    if handshake_glare_drop(
+        &state.local_peer_id,
+        &peer_id,
+        state.handshake_inflight(&peer_id),
+        incoming_is_initiate,
+    ) {
+        info!("handshake glare with {peer_id}: our initiation wins, theirs dropped");
+        return false;
+    }
+    if incoming_is_initiate && state.handshake_inflight(&peer_id) {
+        info!("handshake glare with {peer_id}: their initiation wins, yielding ours");
+        state.clear_handshake_inflight(&peer_id);
+    }
     if state.peer_public_identity(&peer_id).is_none() {
-        if let Ok(mut pending) = state.pending_handshake_frames.lock() {
-            pending.insert(peer_id.clone(), frame.payload.clone());
+        if let Ok(mut pending) = state.pending_handshake_frames.lock()
+            && (pending.contains_key(&peer_id) || pending.len() < MAX_PENDING_RATCHET_PEERS)
+        {
+            // Newest Initiate wins: a re-initiation supersedes
+            // the held frame instead of queueing behind it.
+            pending.insert(peer_id.clone(), (now_millis(), frame.payload.clone()));
         }
         let addr = reply_addr(state, &frame.peer);
         send_public_identity_async(state, node, &addr).await;
@@ -5961,7 +6281,7 @@ async fn handle_incoming_handshake(
             let addr = state
                 .peer_addr(&peer_id)
                 .unwrap_or_else(|| iroh::EndpointAddr::new(frame.peer));
-            match tokio::time::timeout(
+            let replied = match tokio::time::timeout(
                 std::time::Duration::from_secs(8),
                 state.session.send_handshake_via_node(node, addr, &reply),
             )
@@ -5973,16 +6293,46 @@ async fn handle_incoming_handshake(
                     true
                 }
                 Ok(Err(e)) => {
-                    warn!("could not send handshake reply to {peer_id}: {e}");
-                    false
+                    // Relay fallback: the Respond is KEM-sealed
+                    // handshake bytes; without it a CGNAT
+                    // initiator re-initiates forever and the
+                    // contact request never gets a session.
+                    if relay_forward_app::send_bootstrap_via_relay(
+                        state,
+                        &peer_id,
+                        &reply.to_bytes(),
+                    ) {
+                        info!("handshake reply relayed to {peer_id} after direct failure: {e}");
+                        redistribute_group_keys_to_peer(state, &peer_id);
+                        true
+                    } else {
+                        warn!("could not send handshake reply to {peer_id}: {e}");
+                        false
+                    }
                 }
                 Err(_) => {
-                    warn!(
-                        "handshake reply to {peer_id} timed out (dial took over 8s); the peer retries when it next sends"
-                    );
-                    false
+                    if relay_forward_app::send_bootstrap_via_relay(
+                        state,
+                        &peer_id,
+                        &reply.to_bytes(),
+                    ) {
+                        info!("handshake reply relayed to {peer_id} after direct timeout");
+                        redistribute_group_keys_to_peer(state, &peer_id);
+                        true
+                    } else {
+                        warn!(
+                            "handshake reply to {peer_id} timed out (dial took over 8s); the peer retries when it next sends"
+                        );
+                        false
+                    }
                 }
-            }
+            };
+            // The responder session is installed whether or
+            // not the Respond dial landed: frames that beat
+            // the handshake here (the contact request above
+            // all) decrypt now.
+            replay_pending_ratchet_frames(state, node, weak, frame.peer).await;
+            replied
         }
         Ok(None) => {
             // The peer answered a handshake we initiated: our
@@ -5990,6 +6340,7 @@ async fn handle_incoming_handshake(
             state.clear_handshake_inflight(&peer_id);
             info!("handshake with {peer_id} complete");
             redistribute_group_keys_to_peer(state, &peer_id);
+            replay_pending_ratchet_frames(state, node, weak, frame.peer).await;
             true
         }
         Err(e) => {
@@ -6007,6 +6358,7 @@ async fn handle_incoming_handshake(
 async fn handle_identity_exchange(
     state: &Arc<AppState>,
     node: &Node,
+    weak: &Weak<AppWindow>,
     peer: &iroh::EndpointId,
     exchange: &IdentityExchangeFrame,
 ) -> bool {
@@ -6067,6 +6419,7 @@ async fn handle_identity_exchange(
         return handle_incoming_handshake(
             state,
             node,
+            weak,
             IncomingFrame {
                 peer: *peer,
                 payload,
@@ -7910,7 +8263,11 @@ pub(crate) fn inbound_envelope_allowed(
             | "sos_location_update"
             | "cover_decoy" => true,
             kind if kind.starts_with("channel_") => true,
-            "capabilities" | "presence" | "story" => peer_is_accepted_contact(state, peer_id),
+            "capabilities" | "story" => peer_is_accepted_contact(state, peer_id),
+            // Presence also from a peer we sent a request to
+            // (their heartbeat proves they accepted locally;
+            // see contact_presence::peer_presence_eligible).
+            "presence" => contact_presence::peer_presence_eligible(state, peer_id),
             _ => {
                 // Whiteboard / disappearing timer / live
                 // location / view-once / typing action / seen
@@ -15030,7 +15387,14 @@ fn startup_with_store(
     let known_peers_text = load_known_peers(&store, &data_dir);
     let mut known_peers = HashMap::new();
     for (peer_id, invite) in &known_peers_text {
-        if let Ok(addr) = KnownPeerCache::parse_invite(invite) {
+        // The map key is the peer every dial/session/request
+        // is addressed to; an invite whose endpoint id does
+        // not match its key (stale/corrupt persisted entry)
+        // would dial a different endpoint than the contact
+        // names, and its identity would fail the pin forever.
+        if let Ok(addr) = KnownPeerCache::parse_invite(invite)
+            && addr.id.to_string() == *peer_id
+        {
             known_peers.insert(peer_id.clone(), addr);
         }
     }
@@ -15127,6 +15491,7 @@ fn startup_with_store(
         peer_identities: Mutex::new(peer_identities),
         expected_fingerprints: Mutex::new(expected_fingerprints),
         pending_handshake_frames: Mutex::new(HashMap::new()),
+        pending_ratchet_frames: Mutex::new(HashMap::new()),
         handshake_inflight: Mutex::new(HashMap::new()),
         peer_typing: Mutex::new(HashMap::new()),
         seen_book: Mutex::new(seen_book),
@@ -15206,7 +15571,7 @@ fn startup_with_store(
     if let Ok(contacts) = state.store.list_contacts() {
         for contact in contacts {
             if let Some(encoded) = &contact.push_endpoint
-                && let Some(endpoint) = PushEndpoint::from_user_data_str(encoded)
+                && let Some(endpoint) = PushEndpoint::from_contact_str(encoded)
             {
                 state.push.set_peer_endpoint(&contact.peer_id, endpoint);
             }
@@ -16252,6 +16617,16 @@ async fn deposit_queued_for_conversation(state: &Arc<AppState>, conversation_id:
     let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) else {
         return 0;
     };
+    if !state.session.has_session(&peer_id) {
+        // No session secret exists to seal a deposit
+        // under, so publishing would silently no-op for
+        // every row. Drive the heal that creates the
+        // session (identity + handshake + contact
+        // request); its fresh-session follow-up flushes
+        // and deposits the queued rows at once.
+        heal_peer_route_and_session(state, &peer_id);
+        return 0;
+    }
     let Ok(records) = state.store.list_messages() else {
         return 0;
     };
@@ -16544,6 +16919,12 @@ async fn flush_queued_messages_forced(
                 }],
             );
             if !resent {
+                // Direct chunks failed: deposit the media
+                // bytes to the DHT mailbox instead of
+                // retrying only the dead dial every cycle —
+                // without this, a media row whose one
+                // send-time deposit failed never deposits.
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 continue;
             }
         }
@@ -18393,7 +18774,7 @@ async fn handle_incoming_frame(
     // the peer's public keys, so they go to the handshake handler
     // (which holds the frame when the keys have not arrived yet).
     if HandshakeFrame::is_handshake_frame(&frame.payload) {
-        return FrameOutcome::legacy(handle_incoming_handshake(state, node, frame).await);
+        return FrameOutcome::legacy(handle_incoming_handshake(state, node, weak, frame).await);
     }
     // App-layer JSON frames: public-identity exchange, group-key
     // distribution and group messages. These are tried after the
@@ -18407,20 +18788,30 @@ async fn handle_incoming_frame(
     {
         match kind.as_str() {
             "aether-public-identity-v1" => {
-                if let Ok(exchange) = serde_json::from_value::<IdentityExchangeFrame>(value) {
-                    return FrameOutcome::legacy(
-                        handle_identity_exchange(state, node, &frame.peer, &exchange).await,
-                    );
-                }
+                // A recognised kind that does not parse is
+                // dropped here, never misrouted into the
+                // ratchet path where it would read as a
+                // decrypt failure and poison session healing.
+                return match serde_json::from_value::<IdentityExchangeFrame>(value) {
+                    Ok(exchange) => FrameOutcome::legacy(
+                        handle_identity_exchange(state, node, weak, &frame.peer, &exchange).await,
+                    ),
+                    Err(e) => {
+                        warn!("malformed public-identity frame from {}: {e}", frame.peer);
+                        FrameOutcome::Ignored
+                    }
+                };
             }
             "aether-group-key-v2" => {
-                if let Ok(key_frame) = serde_json::from_value::<GroupKeyFrame>(value) {
-                    return FrameOutcome::legacy(handle_group_key_frame(
-                        state,
-                        &frame.peer,
-                        &key_frame,
-                    ));
-                }
+                return match serde_json::from_value::<GroupKeyFrame>(value) {
+                    Ok(key_frame) => {
+                        FrameOutcome::legacy(handle_group_key_frame(state, &frame.peer, &key_frame))
+                    }
+                    Err(e) => {
+                        warn!("malformed group-key frame from {}: {e}", frame.peer);
+                        FrameOutcome::Ignored
+                    }
+                };
             }
             rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
                 return FrameOutcome::legacy(
@@ -18428,12 +18819,18 @@ async fn handle_incoming_frame(
                 );
             }
             "aether-group-message-v2" => {
-                if let Ok(message_frame) = serde_json::from_value::<GroupMessageFrame>(value) {
-                    return match handle_group_message_frame(state, &frame.peer, &message_frame) {
-                        Some(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
-                        None => FrameOutcome::Ignored,
-                    };
-                }
+                return match serde_json::from_value::<GroupMessageFrame>(value) {
+                    Ok(message_frame) => {
+                        match handle_group_message_frame(state, &frame.peer, &message_frame) {
+                            Some(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
+                            None => FrameOutcome::Ignored,
+                        }
+                    }
+                    Err(e) => {
+                        warn!("malformed group-message frame from {}: {e}", frame.peer);
+                        FrameOutcome::Ignored
+                    }
+                };
             }
             _ => {}
         }
@@ -18514,9 +18911,10 @@ impl FrameOutcome {
 }
 
 /// Handle a ratchet-encrypted envelope frame: without a
-/// session, ask the peer for its public identity and drop
-/// the frame; otherwise decrypt and dispatch (typing / edit
-/// / pin / custom / message / receipt).
+/// session, park the frame for replay when the handshake
+/// lands and ask the peer for its public identity;
+/// otherwise decrypt and dispatch (typing / edit / pin /
+/// custom / message / receipt).
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn handle_ratchet_frame(
     state: &Arc<AppState>,
@@ -18525,16 +18923,29 @@ async fn handle_ratchet_frame(
     frame: IncomingFrame,
 ) -> FrameOutcome {
     // Anything else must be a ratchet-encrypted envelope, which
-    // needs an established session. Without one, ask the peer for
-    // its public identity so a handshake can start, and drop the
-    // frame: it cannot be decrypted yet, and the peer retries.
+    // needs an established session. Without one it cannot be
+    // decrypted yet — but dropping it outright lost the
+    // contact request whenever it beat the handshake here
+    // (separate connections reorder freely) and the sender
+    // then backgrounded before its retransmit round. Park it
+    // (bounded) for replay the moment the session installs,
+    // and ask the peer for its public identity so a handshake
+    // can start.
     let peer_id = frame.peer.to_string();
     if !state.session.has_session(&peer_id) {
+        let parked = park_pending_ratchet_frame(state, &peer_id, &frame.payload);
         if identity_reply_due(state, &peer_id, false) {
             let addr = reply_addr(state, &frame.peer);
             send_public_identity_async(state, node, &addr).await;
         }
-        warn!("no session for {peer_id} yet; frame dropped, identity requested");
+        warn!(
+            "no session for {peer_id} yet; frame {}, identity requested",
+            if parked {
+                "parked for replay"
+            } else {
+                "dropped"
+            }
+        );
         return FrameOutcome::Ignored;
     }
     // Accepted-contact gate, before anything is applied to
@@ -18558,6 +18969,21 @@ async fn handle_ratchet_frame(
         Ok(envelope) => envelope,
         Err(e) => {
             warn!("incoming frame rejected: {e}");
+            // Repeated failures mean the installed ratchet is
+            // not the one the peer seals under: force a fresh
+            // handshake (worker thread — establishment blocks
+            // on this node task) instead of dropping every
+            // retransmitted contact request forever.
+            if note_decrypt_failure(&peer_id) {
+                warn!("repeated decrypt failures from {peer_id}; forcing re-handshake");
+                let state = Arc::clone(state);
+                let peer_id = peer_id.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = reestablish_peer_session(&state, &peer_id) {
+                        warn!("forced re-handshake with {peer_id} deferred: {e}");
+                    }
+                });
+            }
             return FrameOutcome::Ignored;
         }
     };
@@ -21110,6 +21536,17 @@ async fn node_task(
                         .is_ok_and(|result| result.is_ok());
                         if sent {
                             info!("handshake frame sent to {peer_id}");
+                        } else if relay_forward_app::send_bootstrap_via_relay(
+                            &state,
+                            &peer_id,
+                            &frame.to_bytes(),
+                        ) {
+                            // Relay carries the Initiate; the
+                            // in-flight marker stays so the
+                            // retransmit loop does not stack a
+                            // second handshake while the Respond
+                            // is on its way back.
+                            info!("handshake frame relayed to {peer_id} after direct failure");
                         } else {
                             warn!(
                                 "handshake frame to {peer_id} timed out or failed; retry on next send"
@@ -21320,6 +21757,19 @@ async fn node_task(
                         let presence_peer = (frame.kind
                             == aether_messaging::presence::PRESENCE_KIND)
                             .then(|| addr.id.to_string());
+                        // Contact request/accept frames get a
+                        // relay fallback on direct failure: they
+                        // are the bootstrap that makes every
+                        // later frame possible, and direct-only
+                        // delivery stranded them forever behind
+                        // CGNAT. The relay copy is a fresh
+                        // ratchet encryption of the same frame
+                        // (the direct attempt already consumed
+                        // its step); duplicates are dropped by
+                        // the ratchet/contact book receiver-side.
+                        let contact_relay =
+                            matches!(frame.kind.as_str(), "contact_request" | "contact_accept")
+                                .then(|| (addr.id.to_string(), frame.clone()));
                         if let Err(e) = state
                             .session
                             .send_custom_frame_via_node(&node, addr, conversation_id, frame)
@@ -21328,6 +21778,44 @@ async fn node_task(
                             warn!("custom frame could not be sent: {e}");
                             if let Some(peer_id) = presence_peer {
                                 contact_presence::note_heartbeat_send_failed(&state, &peer_id);
+                            }
+                            if let Some((peer_id, frame)) = contact_relay {
+                                // Store-forward copy too: the relay
+                                // volunteer may go offline before the
+                                // peer returns, and this app may be
+                                // killed before the next retransmit
+                                // round. The mailbox deposit (deduped
+                                // by frame identity) is fetched when
+                                // the peer next polls, before
+                                // acceptance — see
+                                // `dht_mailbox_app::deposit_contact_frame`.
+                                dht_mailbox_app::deposit_contact_frame(
+                                    &state,
+                                    &peer_id,
+                                    conversation_id,
+                                    &frame,
+                                );
+                                let envelope = aether_messaging::envelope::Envelope::for_custom(
+                                    state.local_peer_id.clone(),
+                                    conversation_id,
+                                    frame,
+                                );
+                                match state.session.encrypt_envelope_for_peer(&peer_id, &envelope) {
+                                    Ok(bytes) => {
+                                        if relay_forward_app::send_bootstrap_via_relay(
+                                            &state, &peer_id, &bytes,
+                                        ) {
+                                            info!(
+                                                "contact frame relayed to {peer_id} after direct failure"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "contact frame relay copy for {peer_id} could not be encrypted: {e}"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -26436,6 +26924,34 @@ fn wire_telegram_gifs(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// Dialable address for a bare-username add: the claim's
+/// endpoint id plus its unauthenticated announce candidates,
+/// filtered/ranked as DHT candidates (loopback, link-local,
+/// ULA and foreign-private dropped; same-LAN private kept)
+/// and capped only after ranking, so poison cannot spend
+/// the cap ahead of the peer's real global route.
+fn username_candidate_addr(
+    endpoint_id: iroh::EndpointId,
+    candidates: Vec<std::net::SocketAddrV4>,
+    candidates6: Vec<std::net::SocketAddrV6>,
+    local_ipv4: &[std::net::Ipv4Addr],
+) -> iroh::EndpointAddr {
+    let mut addr = iroh::EndpointAddr::new(endpoint_id);
+    let ranked = aether_p2p::endpoints::merge_ranked(
+        candidates
+            .into_iter()
+            .map(std::net::SocketAddr::V4)
+            .chain(candidates6.into_iter().map(std::net::SocketAddr::V6)),
+        [],
+        aether_p2p::endpoints::AddrSource::Dht,
+        local_ipv4,
+    );
+    for socket in ranked.into_iter().take(16) {
+        addr = addr.with_ip_addr(socket);
+    }
+    addr
+}
+
 /// Add a contact from an invite string and open a conversation.
 /// A v2 invite carries the peer's identity fingerprint, so the
 /// safety number is computed from it right away and stored with
@@ -26508,26 +27024,26 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
         link_username = username.to_string();
         let endpoint_id = iroh::EndpointId::from_bytes(&resolved.claim.endpoint_id)
             .map_err(|e| anyhow::anyhow!("username claim has a bad endpoint id: {e}"))?;
-        let mut addr = iroh::EndpointAddr::new(endpoint_id);
-        // Keep every candidate (bounded), online-first: this
-        // used to keep only the first candidate after sorting
-        // LAN first, so a username contact added while the peer
-        // announced a LAN address kept exactly that one stale
-        // private address and no global route — messages then
-        // sat in online retry whenever the peer was not on
-        // that LAN. With no candidate the endpoint id alone
+        // Candidates are unauthenticated DHT announce peers:
+        // rank/filter them through the shared DHT-source
+        // ranking BEFORE capping. The old sort only pushed
+        // private/link-local last and took the first 8 raw
+        // candidates, so loopback/unspecified/multicast or
+        // foreign-private poison (none of which the LAN check
+        // caught) filled every slot ahead of the peer's real
+        // global candidate, which was then dropped — the
+        // contact was created with no dialable address and
+        // the request never left. IPv6 candidates (dual-stack
+        // peers6) ride the same ranking: on an IPv6-preferred
+        // network they may be the only route that answers.
+        // With no surviving candidate the endpoint id alone
         // still dials through DHT address lookup.
-        let mut candidates = resolved.candidates;
-        candidates.sort_by_key(|addr| aether_messaging::prekey_dht::is_lan_candidate(*addr.ip()));
-        for candidate in candidates.into_iter().take(8) {
-            addr = addr.with_ip_addr(std::net::SocketAddr::V4(candidate));
-        }
-        // IPv6 candidates (dual-stack peers6) ride along:
-        // on an IPv6-preferred network they may be the only
-        // route that answers.
-        for candidate in resolved.candidates6.into_iter().take(8) {
-            addr = addr.with_ip_addr(std::net::SocketAddr::V6(candidate));
-        }
+        let addr = username_candidate_addr(
+            endpoint_id,
+            resolved.candidates,
+            resolved.candidates6,
+            &aether_p2p::discovery::local_ipv4_addrs(),
+        );
         warn!(
             "contact added from bare username {username}: claim is self-consistent but squattable; contact stays unverified, safety number check owed"
         );
@@ -26546,6 +27062,13 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     let safety_number = parsed.safety_number_against(&state.fingerprint);
     let addr = parsed.addr;
     let peer_id = addr.id.to_string();
+    // Own invite/username (scanning your own QR, testing your
+    // own username): the node refuses self-dials, so the
+    // contact could only ever sit Queued with a request that
+    // never arrives. Say so instead of creating it.
+    if peer_id == state.local_peer_id {
+        anyhow::bail!("that invite is your own — share it with the other phone instead");
+    }
     // Re-adding an existing contact (the reinstall path: same
     // endpoint, new identity key in a fresh invite) must not
     // silently replace the pinned fingerprint / safety number
@@ -26637,28 +27160,15 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     if let Ok(mut current) = state.current_conversation.lock() {
         *current = Some(conversation_id);
     }
-    // Snapshot the expected fingerprints first (outside the
-    // `known_peers` lock): persisting a peer re-encodes its invite,
-    // and the v2 fingerprint must survive the round trip — a
-    // fingerprint dropped here would only be recoverable from
-    // `peer-fingerprints.json`.
-    let fingerprints = state
-        .expected_fingerprints
-        .lock()
-        .map_or_default(|guard| guard.clone());
-    if let Ok(mut peers) = state.known_peers.lock() {
-        peers.insert(peer_id.clone(), addr);
-        let text: HashMap<String, String> = peers
-            .iter()
-            .map(|(id, addr)| {
-                let fingerprint = fingerprints.get(id).map(String::as_str);
-                (id.clone(), invite_text_for(addr, fingerprint))
-            })
-            .collect();
-        if let Err(e) = save_known_peers(&state.store, &state.data_dir, &text) {
-            warn!("could not persist known peers: {e}");
-        }
-    }
+    // Remember the invite address merged ahead of any known
+    // set, never replacing it: re-adding from a LAN-only
+    // invite, a username resolve with no candidates, or a
+    // bare endpoint id used to evict the global/relay route
+    // already on file, leaving a contact with no dialable
+    // address whose request could never arrive.
+    // `remember_peer_addr` also persists the whole map with
+    // the v2 fingerprints re-encoded, so the pin survives.
+    state.remember_peer_addr(&peer_id, &addr);
     // Record + send the contact request NOW, before the
     // handshake: adding a contact used to only establish a
     // session, so no request frame was ever sent, the other
@@ -35802,6 +36312,95 @@ mod tests {
     }
 
     #[test]
+    fn readding_contact_never_evicts_known_dialable_address() {
+        // Regression: add_contact replaced the known address
+        // wholesale, so re-adding from a bare endpoint id (or a
+        // username resolve with no candidates, or a LAN-only
+        // invite) evicted the global route already on file and
+        // the contact request could never arrive.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer = Identity::generate();
+        let peer_id = iroh::SecretKey::generate().public();
+        let global: std::net::SocketAddr = "203.0.114.9:42420".parse().unwrap();
+        let addr = iroh::EndpointAddr::new(peer_id).with_ip_addr(global);
+        add_contact(
+            &state,
+            &KnownPeerCache::format_invite(&addr, Some(&peer.fingerprint())),
+            "Bob",
+        )
+        .unwrap();
+        assert!(
+            state
+                .peer_addr(&peer_id.to_string())
+                .is_some_and(|known| known.ip_addrs().any(|socket| *socket == global))
+        );
+        // Re-add by bare id: no addresses in the invite at all.
+        add_contact(&state, &peer_id.to_string(), "").unwrap();
+        assert!(
+            state
+                .peer_addr(&peer_id.to_string())
+                .is_some_and(|known| known.ip_addrs().any(|socket| *socket == global)),
+            "bare-id re-add must keep the known global route"
+        );
+        // Remembering a partial (LAN-only) set merges, too.
+        let lan: std::net::SocketAddr = "192.168.0.9:42420".parse().unwrap();
+        state.remember_peer_addr(
+            &peer_id.to_string(),
+            &iroh::EndpointAddr::new(peer_id).with_ip_addr(lan),
+        );
+        let known = state.peer_addr(&peer_id.to_string()).unwrap();
+        assert!(known.ip_addrs().any(|socket| *socket == global));
+        assert!(known.ip_addrs().any(|socket| *socket == lan));
+    }
+
+    #[test]
+    fn username_candidates_are_filtered_before_the_cap() {
+        // Regression: raw DHT announce candidates were capped
+        // at 8 after a LAN-last sort that loopback/unspecified
+        // poison passed as "global", dropping the real route.
+        let peer_id = iroh::SecretKey::generate().public();
+        let mut candidates: Vec<std::net::SocketAddrV4> = (0..12)
+            .map(|i| format!("127.0.0.{}:42420", i + 1).parse().unwrap())
+            .collect();
+        candidates.push("10.9.8.7:42420".parse().unwrap()); // foreign private
+        candidates.push("0.0.0.0:42420".parse().unwrap()); // unspecified
+        let global: std::net::SocketAddrV4 = "203.0.114.9:42420".parse().unwrap();
+        candidates.push(global);
+        let addr = username_candidate_addr(peer_id, candidates, Vec::new(), &[]);
+        let sockets: Vec<std::net::SocketAddr> = addr.ip_addrs().copied().collect();
+        assert_eq!(sockets, vec![std::net::SocketAddr::V4(global)]);
+    }
+
+    #[test]
+    fn stored_fingerprint_pin_wins_over_stale_known_peer_invite() {
+        // Regression: load_expected_fingerprints let the
+        // known-peers invite overwrite the stored pin, so a
+        // stale invite resurrected the old fingerprint on
+        // restart and the peer's identity was rejected forever.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_id = iroh::SecretKey::generate().public();
+        let current = "ab".repeat(32);
+        let stale = "cd".repeat(32);
+        record_expected_fingerprint(&state, &peer_id.to_string(), &current);
+        let known: HashMap<String, String> = HashMap::from([(
+            peer_id.to_string(),
+            KnownPeerCache::format_invite(&iroh::EndpointAddr::new(peer_id), Some(&stale)),
+        )]);
+        let loaded = load_expected_fingerprints(&state.store, dir.path(), &known);
+        assert_eq!(loaded.get(&peer_id.to_string()), Some(&current));
+        // With no stored pin the invite still fills the gap.
+        let other_id = iroh::SecretKey::generate().public();
+        let known: HashMap<String, String> = HashMap::from([(
+            other_id.to_string(),
+            KnownPeerCache::format_invite(&iroh::EndpointAddr::new(other_id), Some(&stale)),
+        )]);
+        let loaded = load_expected_fingerprints(&state.store, dir.path(), &known);
+        assert_eq!(loaded.get(&other_id.to_string()), Some(&stale));
+    }
+
+    #[test]
     fn call_to_unknown_peer_fails_fast_with_no_address() {
         // A peer with no known address must fail immediately with
         // the human message — never sit on "Ringing" and never
@@ -36076,6 +36675,79 @@ mod tests {
     }
 
     #[test]
+    fn handshake_glare_designated_initiator_drops_peer_initiate() {
+        // Crossed initiations: the lexicographically-first id
+        // initiates, the other side yields. Exactly one side
+        // drops, so exactly one ratchet pair survives.
+        assert!(handshake_glare_drop("alice", "bob", true, true));
+        assert!(!handshake_glare_drop("bob", "alice", true, true));
+        // No own initiation in flight: accept theirs.
+        assert!(!handshake_glare_drop("alice", "bob", false, true));
+        // A Respond is never glare-dropped.
+        assert!(!handshake_glare_drop("alice", "bob", true, false));
+    }
+
+    #[test]
+    fn decrypt_failures_force_rehandshake_only_when_repeated() {
+        let mut entry = (0, 0, 0);
+        // One or two failures (replays) never re-handshake.
+        assert!(!decrypt_failure_decision(&mut entry, 1_000));
+        assert!(!decrypt_failure_decision(&mut entry, 2_000));
+        // The third inside the window does.
+        assert!(decrypt_failure_decision(&mut entry, 3_000));
+        // Cooldown: an immediate new burst does not re-force.
+        assert!(!decrypt_failure_decision(&mut entry, 4_000));
+        assert!(!decrypt_failure_decision(&mut entry, 5_000));
+        assert!(!decrypt_failure_decision(&mut entry, 6_000));
+        // After the cooldown, repeated failures force again.
+        assert!(!decrypt_failure_decision(&mut entry, 70_000));
+        assert!(!decrypt_failure_decision(&mut entry, 71_000));
+        assert!(decrypt_failure_decision(&mut entry, 72_000));
+        // Failures spread past the window never accumulate.
+        let mut sparse = (0, 0, 0);
+        assert!(!decrypt_failure_decision(&mut sparse, 1_000));
+        assert!(!decrypt_failure_decision(&mut sparse, 61_000));
+        assert!(!decrypt_failure_decision(&mut sparse, 121_000));
+    }
+
+    #[test]
+    fn parked_ratchet_frames_are_bounded() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        assert!(park_pending_ratchet_frame(&state, "peer-a", b"frame"));
+        // Oversize and empty frames never park.
+        assert!(!park_pending_ratchet_frame(
+            &state,
+            "peer-a",
+            &vec![0u8; MAX_PENDING_RATCHET_FRAME_BYTES + 1]
+        ));
+        assert!(!park_pending_ratchet_frame(&state, "peer-a", b""));
+        // Per-peer cap.
+        for _ in 1..MAX_PENDING_RATCHET_FRAMES_PER_PEER {
+            assert!(park_pending_ratchet_frame(&state, "peer-a", b"frame"));
+        }
+        assert!(!park_pending_ratchet_frame(&state, "peer-a", b"frame"));
+        // A held handshake frame past its TTL is not replayed.
+        state.pending_handshake_frames.lock().unwrap().insert(
+            "peer-a".to_string(),
+            (
+                now_millis().saturating_sub(PENDING_HANDSHAKE_TTL_MILLIS + 1),
+                vec![1, 2, 3],
+            ),
+        );
+        assert_eq!(take_pending_handshake_frame(&state, "peer-a"), None);
+        state
+            .pending_handshake_frames
+            .lock()
+            .unwrap()
+            .insert("peer-a".to_string(), (now_millis(), vec![1, 2, 3]));
+        assert_eq!(
+            take_pending_handshake_frame(&state, "peer-a"),
+            Some(vec![1, 2, 3])
+        );
+    }
+
+    #[test]
     fn file_transfer_round_trip_out_of_order() {
         let data: Vec<u8> = (0..200_000)
             .map(|i| u8::try_from(i % 251).unwrap_or(0))
@@ -36197,6 +36869,7 @@ mod tests {
             peer_identities: Mutex::new(HashMap::new()),
             expected_fingerprints: Mutex::new(HashMap::new()),
             pending_handshake_frames: Mutex::new(HashMap::new()),
+            pending_ratchet_frames: Mutex::new(HashMap::new()),
             handshake_inflight: Mutex::new(HashMap::new()),
             peer_typing: Mutex::new(HashMap::new()),
             seen_book: Mutex::new(SeenBook::new()),

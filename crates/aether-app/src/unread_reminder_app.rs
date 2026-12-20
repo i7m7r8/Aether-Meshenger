@@ -377,6 +377,7 @@ pub(crate) fn tick(state: &Arc<AppState>) -> bool {
             title: record.title.clone(),
             body: tr(state, "Reminder: unread chat", "মনে করিয়ে দিচ্ছি: অপঠিত চ্যাট").to_string(),
             conversation_id: id,
+            peer_id: String::new(),
             sender_name: record.title.clone(),
             is_group,
             unread_count: record.unread_count.max(1),
@@ -387,6 +388,7 @@ pub(crate) fn tick(state: &Arc<AppState>) -> bool {
                 reply_hint: tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
                 mark_read: tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন").to_string(),
                 summary: tr(state, "Reminders", "মনে করানো").to_string(),
+                ..Default::default()
             },
         });
         info!("unread reminder fired for {conversation_id}");
