@@ -871,6 +871,70 @@ pub fn request_call_permissions(video: bool) {
 #[cfg(not(target_os = "android"))]
 pub fn request_call_permissions(_video: bool) {}
 
+/// Lock the activity to portrait while the QR scanner runs, or
+/// release the lock (`SCREEN_ORIENTATION_UNSPECIFIED`, the
+/// app's normal state — the manifest sets no orientation).
+/// The scanner preview is rotated upright for portrait from
+/// the sensor orientation; without the lock, tilting the phone
+/// rotates the UI while the camera frame stays sensor-fixed,
+/// so the preview flips sideways mid-scan. Signal locks its
+/// scanner the same way. Posted to the Java main thread, as
+/// `setRequestedOrientation` is an activity call.
+#[cfg(target_os = "android")]
+pub fn set_portrait_orientation_lock(locked: bool) {
+    let Some(app) = android_app() else {
+        return;
+    };
+    let vm = java_vm(&app);
+    let app_for_lock = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        let Some(vm) = vm else {
+            return;
+        };
+        let activity_raw = app_for_lock.activity_as_ptr() as jni::sys::jobject;
+        let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            // Safety: `activity_raw` is the live activity the
+            // AndroidApp publishes; the local ref wraps it for
+            // this call only.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            // ActivityInfo.SCREEN_ORIENTATION_PORTRAIT = 1,
+            // SCREEN_ORIENTATION_UNSPECIFIED = -1.
+            env.call_method(
+                &activity,
+                jni::jni_str!("setRequestedOrientation"),
+                jni::jni_sig!("(I)V"),
+                &[jni::objects::JValue::Int(if locked { 1 } else { -1 })],
+            )?;
+            Ok(())
+        });
+    }));
+}
+
+/// Desktop: no activity orientation to lock.
+#[cfg(not(target_os = "android"))]
+pub fn set_portrait_orientation_lock(_locked: bool) {}
+
+/// Re-request POST_NOTIFICATIONS when the user turns
+/// notifications on in Settings (API 33+ only). Startup asks
+/// once; a plain denial there meant no dialog ever again and
+/// contact/message/call notifications silently dropped until
+/// the user found the system Settings button. A permanent
+/// denial still shows no dialog — that path stays the
+/// Settings repair button.
+#[cfg(target_os = "android")]
+pub fn request_notification_permission() {
+    let Some(app) = android_app() else {
+        return;
+    };
+    if android_sdk_int(&app) >= POST_NOTIFICATIONS_PERMISSION_SDK {
+        request_permissions_on_demand(&[POST_NOTIFICATIONS_PERMISSION]);
+    }
+}
+
+/// Desktop: no notification runtime permission.
+#[cfg(not(target_os = "android"))]
+pub fn request_notification_permission() {}
+
 /// Whether Android says a rationale should be shown for
 /// `permission`: true only after a plain denial (not before
 /// the first ask, not after a permanent denial).
@@ -1372,7 +1436,7 @@ fn request_gps_fix_via_vm(
         // reference, and the wrapper is a non-owning borrow
         // tied to this JNI frame.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-        let helper_class = env.find_class(jni::jni_str!("org/aether/GpsFixHelper"))?;
+        let helper_class = load_app_class_current(env, "org.aether.GpsFixHelper")?;
         let result = env.call_static_method(
             helper_class,
             jni::jni_str!("getFix"),
@@ -1470,7 +1534,7 @@ fn probe_video_file_via_vm(
     let path_text = path.to_string_lossy().into_owned();
     let outcome = vm.attach_current_thread(
         |env| -> jni::errors::Result<Option<crate::media_quality_app::VideoProbe>> {
-            let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+            let helper_class = load_app_class_current(env, "org.aether.VideoTranscoder")?;
             let path_arg = env.new_string(&path_text)?;
             let result = env.call_static_method(
                 helper_class,
@@ -1621,7 +1685,7 @@ pub fn transcode_video_file_trim(
 #[cfg(target_os = "android")]
 fn video_transcode_progress_percent(vm: &jni::JavaVM, job_id: u64) -> i32 {
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
-        let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+        let helper_class = load_app_class_current(env, "org.aether.VideoTranscoder")?;
         let result = env.call_static_method(
             helper_class,
             jni::jni_str!("progressPermille"),
@@ -1648,7 +1712,7 @@ fn video_transcode_progress_percent(vm: &jni::JavaVM, job_id: u64) -> i32 {
 #[cfg(target_os = "android")]
 fn request_video_transcode_cancel(vm: &jni::JavaVM, job_id: u64) {
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+        let helper_class = load_app_class_current(env, "org.aether.VideoTranscoder")?;
         env.call_static_method(
             helper_class,
             jni::jni_str!("requestCancel"),
@@ -1682,7 +1746,7 @@ fn transcode_video_file_via_vm(
     let input_text = input.to_string_lossy().into_owned();
     let output_text = output.to_string_lossy().into_owned();
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<Option<(u64, u64)>> {
-        let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+        let helper_class = load_app_class_current(env, "org.aether.VideoTranscoder")?;
         let input_arg = env.new_string(&input_text)?;
         let output_arg = env.new_string(&output_text)?;
         let int_arg = |value: u32| jni::objects::JValue::Int(i32::try_from(value).unwrap_or(0));
@@ -2255,7 +2319,7 @@ pub fn set_incognito_keyboard(enabled: bool) -> bool {
         // reference, and the wrapper is a non-owning borrow
         // tied to this JNI frame.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-        let class = env.find_class(jni::jni_str!("org/aether/IncognitoInputView"))?;
+        let class = load_app_class_current(env, "org.aether.IncognitoInputView")?;
         let result = env.call_static_method(
             class,
             jni::jni_str!("setEnabled"),
@@ -3094,7 +3158,7 @@ fn call_service_via_vm(
         // and the wrapper is a non-owning borrow tied to this JNI
         // frame.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-        let service_class = env.find_class(jni::jni_str!("org/aether/CallService"))?;
+        let service_class = load_app_class_current(env, "org.aether.CallService")?;
         let intent = env.new_object(
             jni::jni_str!("android/content/Intent"),
             jni::jni_sig!("(Landroid/content/Context;Ljava/lang/Class;)V"),
@@ -3208,7 +3272,7 @@ pub fn start_mesh_vpn_service(virtual_ip: &str) -> bool {
             .v()?;
             return Ok(false);
         }
-        let service_class = env.find_class(jni::jni_str!("org/aether/MeshVpnService"))?;
+        let service_class = load_app_class_current(env, "org.aether.MeshVpnService")?;
         let intent = env.new_object(
             jni::jni_str!("android/content/Intent"),
             jni::jni_sig!("(Landroid/content/Context;Ljava/lang/Class;)V"),
@@ -3260,7 +3324,7 @@ pub fn mesh_vpn_tun_fd() -> i32 {
         return -1;
     };
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
-        let service_class = env.find_class(jni::jni_str!("org/aether/MeshVpnService"))?;
+        let service_class = load_app_class_current(env, "org.aether.MeshVpnService")?;
         env.call_static_method(
             &service_class,
             jni::jni_str!("tunFd"),
@@ -3616,7 +3680,7 @@ pub fn start_android_screen_capture(
         *guard = Some(tx);
     }
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let class = env.find_class(jni::jni_str!("org/aether/ScreenCaptureActivity"))?;
+        let class = load_app_class_current(env, "org.aether.ScreenCaptureActivity")?;
         // Safety: `screen_frame_native` matches the declared
         // signature `(II[B[B[B)V` exactly (see its docs), and
         // the method is registered on the class it belongs to.
@@ -3630,7 +3694,7 @@ pub fn start_android_screen_capture(
         unsafe {
             env.register_native_methods(class, &methods)?;
         }
-        let class = env.find_class(jni::jni_str!("org/aether/ScreenCaptureActivity"))?;
+        let class = load_app_class_current(env, "org.aether.ScreenCaptureActivity")?;
         // Safety: `activity_raw` is the live activity reference,
         // and the wrapper is a non-owning borrow tied to this JNI
         // frame.
@@ -3675,7 +3739,7 @@ pub fn stop_android_screen_capture() {
         return;
     };
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let class = env.find_class(jni::jni_str!("org/aether/ScreenCaptureActivity"))?;
+        let class = load_app_class_current(env, "org.aether.ScreenCaptureActivity")?;
         env.call_static_method(
             class,
             jni::jni_str!("stopCapture"),
@@ -3772,7 +3836,7 @@ pub fn biometric_available() -> bool {
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
         // Safety: live activity reference, borrowed for this frame.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-        let class = env.find_class(jni::jni_str!("org/aether/BiometricUnlockActivity"))?;
+        let class = load_app_class_current(env, "org.aether.BiometricUnlockActivity")?;
         let result = env.call_static_method(
             class,
             jni::jni_str!("canAuthenticate"),
@@ -3807,7 +3871,7 @@ pub fn request_biometric_unlock(title: &str, subtitle: &str) -> bool {
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
         let title = env.new_string(title)?;
         let subtitle = env.new_string(subtitle)?;
-        let class = env.find_class(jni::jni_str!("org/aether/BiometricUnlockActivity"))?;
+        let class = load_app_class_current(env, "org.aether.BiometricUnlockActivity")?;
         env.call_static_method(
             class,
             jni::jni_str!("request"),
@@ -3847,7 +3911,7 @@ pub fn poll_biometric_result() -> i32 {
         return 0;
     };
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
-        let class = env.find_class(jni::jni_str!("org/aether/BiometricUnlockActivity"))?;
+        let class = load_app_class_current(env, "org.aether.BiometricUnlockActivity")?;
         let result = env.call_static_method(
             class,
             jni::jni_str!("pollResult"),
@@ -3866,10 +3930,83 @@ pub fn poll_biometric_result() -> i32 {
     0
 }
 
+/// Load an app class through the activity's class loader.
+///
+/// `FindClass` from a Rust worker thread uses the system
+/// class loader, which cannot see `org.aether.*` in the
+/// APK — that made every picker request fail before any
+/// UI appeared ("file picker / image does nothing").
+/// Loading through `activity.getClass().getClassLoader()`
+/// is the documented route for native threads.
+///
+/// # Safety
+/// `activity_raw` must be the live activity reference.
+#[cfg(target_os = "android")]
+unsafe fn load_app_class<'local>(
+    env: &mut jni::Env<'local>,
+    activity_raw: jni::sys::jobject,
+    name: &str,
+) -> jni::errors::Result<jni::objects::JClass<'local>> {
+    // Safety: live activity reference, borrowed for this frame.
+    let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+    let activity_class = env
+        .call_method(
+            &activity,
+            jni::jni_str!("getClass"),
+            jni::jni_sig!("()Ljava/lang/Class;"),
+            &[],
+        )?
+        .l()?;
+    let loader = env
+        .call_method(
+            &activity_class,
+            jni::jni_str!("getClassLoader"),
+            jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?
+        .l()?;
+    let name_arg = env.new_string(name)?;
+    let loaded = env
+        .call_method(
+            &loader,
+            jni::jni_str!("loadClass"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[jni::objects::JValue::Object(name_arg.as_ref())],
+        )?
+        .l()?;
+    env.cast_local::<jni::objects::JClass>(loaded)
+}
+
+/// [`load_app_class`] for call sites that do not already hold
+/// the activity reference: resolves it from the published
+/// `AndroidApp`. Every `org.aether.*` lookup must go through
+/// one of these two helpers — a bare `env.find_class` from a
+/// Rust worker thread uses the system class loader and cannot
+/// see the app's own classes, so the feature silently never
+/// starts (picker, screen capture, biometric prompt, call
+/// service, VPN service, GPS helper, transcoder, incognito
+/// keyboard all share this shape).
+#[cfg(target_os = "android")]
+pub(crate) fn load_app_class_current<'local>(
+    env: &mut jni::Env<'local>,
+    name: &str,
+) -> jni::errors::Result<jni::objects::JClass<'local>> {
+    let Some(app) = android_app() else {
+        return Err(jni::errors::Error::ClassNotFound {
+            name: name.to_string(),
+        });
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    // Safety: the published AndroidApp holds the live activity.
+    unsafe { load_app_class(env, activity_raw, name) }
+}
+
 /// Start `org.aether.MultiPickActivity`; false when a pick
 /// is already in flight or the activity cannot start.
+/// `gallery` selects the system photo picker (images and
+/// videos); otherwise the document picker (any file).
 #[cfg(target_os = "android")]
-fn multi_pick_request() -> bool {
+fn multi_pick_request(gallery: bool) -> bool {
     let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
         return false;
     };
@@ -3877,27 +4014,39 @@ fn multi_pick_request() -> bool {
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
         // Safety: live activity reference, borrowed for this frame.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        // Safety: same live activity reference as above.
+        let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
         env.call_static_method(
             class,
             jni::jni_str!("request"),
-            jni::jni_sig!("(Landroid/app/Activity;)Z"),
-            &[jni::objects::JValue::Object(activity.as_ref())],
+            jni::jni_sig!("(Landroid/app/Activity;Z)Z"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Bool(gallery),
+            ],
         )?
         .z()
     });
-    outcome.unwrap_or(false)
+    match outcome {
+        Ok(started) => started,
+        Err(error) => {
+            eprintln!("aether: multi-pick request failed: {error}");
+            false
+        }
+    }
 }
 
 /// Poll `MultiPickActivity` state: 0 pending, 1 done,
 /// 2 cancelled, 3 error; -1 when the VM is unreachable.
 #[cfg(target_os = "android")]
 fn multi_pick_state() -> i32 {
-    let Some(vm) = android_app().and_then(|a| java_vm(&a)) else {
+    let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
         return -1;
     };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
-        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        // Safety: live activity reference.
+        let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
         env.call_static_method(class, jni::jni_str!("pollState"), jni::jni_sig!("()I"), &[])?
             .i()
     });
@@ -3908,9 +4057,12 @@ fn multi_pick_state() -> i32 {
 /// (`takePathsJoined` / `takeError`), clearing it Java-side.
 #[cfg(target_os = "android")]
 fn multi_pick_take_string(method: &'static jni::strings::JNIStr) -> Option<String> {
-    let vm = android_app().and_then(|a| java_vm(&a))?;
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<String> {
-        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        // Safety: live activity reference.
+        let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
         let value = env
             .call_static_method(class, method, jni::jni_sig!("()Ljava/lang/String;"), &[])?
             .l()?;
@@ -3923,11 +4075,13 @@ fn multi_pick_take_string(method: &'static jni::strings::JNIStr) -> Option<Strin
 /// Acknowledge a cancelled multi-pick, clearing it Java-side.
 #[cfg(target_os = "android")]
 fn multi_pick_take_cancelled() {
-    let Some(vm) = android_app().and_then(|a| java_vm(&a)) else {
+    let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
         return;
     };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
     let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        // Safety: live activity reference.
+        let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
         env.call_static_method(
             class,
             jni::jni_str!("takeCancelled"),
@@ -3950,8 +4104,8 @@ fn multi_pick_take_cancelled() {
 /// thread cannot deadlock the dialog (same shape as the
 /// robius single-file bridge).
 #[cfg(target_os = "android")]
-pub fn pick_multiple_files_blocking() -> Result<Option<Vec<PathBuf>>, String> {
-    if !multi_pick_request() {
+pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>>, String> {
+    if !multi_pick_request(gallery) {
         return Err("could not open the file picker".to_string());
     }
     loop {
@@ -3961,8 +4115,13 @@ pub fn pick_multiple_files_blocking() -> Result<Option<Vec<PathBuf>>, String> {
         match multi_pick_state() {
             0 => std::thread::sleep(std::time::Duration::from_millis(100)),
             1 => {
-                let joined = multi_pick_take_string(jni::jni_str!("takePathsJoined"))
-                    .ok_or_else(|| "could not read the picked files".to_string())?;
+                let Some(joined) = multi_pick_take_string(jni::jni_str!("takePathsJoined")) else {
+                    // Reset the Java side even though reading
+                    // the result failed, or ACTIVE stays set
+                    // and every later pick refuses to open.
+                    multi_pick_take_cancelled();
+                    return Err("could not read the picked files".to_string());
+                };
                 let paths: Vec<PathBuf> = joined
                     .lines()
                     .filter(|line| !line.is_empty())
@@ -3980,7 +4139,10 @@ pub fn pick_multiple_files_blocking() -> Result<Option<Vec<PathBuf>>, String> {
                     .unwrap_or_else(|| "file picker failed".to_string());
                 return Err(message);
             }
-            _ => return Err("the file picker closed without answering".to_string()),
+            _ => {
+                multi_pick_take_cancelled();
+                return Err("the file picker closed without answering".to_string());
+            }
         }
     }
 }
@@ -3988,7 +4150,7 @@ pub fn pick_multiple_files_blocking() -> Result<Option<Vec<PathBuf>>, String> {
 /// Desktop: no Android picker; the native multi-select in
 /// `pick_files_to_send` is the path there.
 #[cfg(not(target_os = "android"))]
-pub fn pick_multiple_files_blocking() -> Result<Option<Vec<PathBuf>>, String> {
+pub fn pick_multiple_files_blocking(_gallery: bool) -> Result<Option<Vec<PathBuf>>, String> {
     Err("multi-select picker is Android-only".to_string())
 }
 

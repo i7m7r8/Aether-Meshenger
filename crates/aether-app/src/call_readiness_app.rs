@@ -44,6 +44,19 @@ pub struct ReadinessInput {
     /// A ratchet session exists, so sealed signalling
     /// (offer/ICE) can actually be sent.
     pub has_session: bool,
+    /// No session yet, but one can be set up automatically
+    /// before dialling (a route to the peer is known, so
+    /// the identity exchange + handshake can run and the
+    /// call waits for it). True on the pre-call pill, where
+    /// "no session yet" is a setup warning, not a block —
+    /// telling the user to message first and wait for a
+    /// reply was the old dead end (device report
+    /// 2026-12-20: blocked-preflight, blocker=Session, on a
+    /// reachable peer). False once that automatic setup
+    /// was tried and timed out, or when there is no route
+    /// to run it over: then the missing session really is
+    /// the blocker.
+    pub session_setup_possible: bool,
     /// A dialable address is already known (invite/LAN/
     /// cached DHT). False + DHT on means a lookup will run.
     pub has_known_addr: bool,
@@ -83,6 +96,7 @@ impl Default for ReadinessInput {
             already_in_call: false,
             blocked: false,
             has_session: true,
+            session_setup_possible: false,
             has_known_addr: true,
             dht_enabled: true,
             route_lookup_exhausted: false,
@@ -245,12 +259,19 @@ pub fn assess(input: &ReadinessInput) -> ReadinessReport {
         },
     ));
     // Sealed signalling: without a ratchet session the
-    // offer cannot even be sealed, so dialing would ring
-    // locally and fail at send — catch it here instead.
+    // offer cannot even be sealed. But a missing session
+    // is not automatically a block: when a route is known
+    // the dial path sets the session up itself (identity
+    // exchange + handshake, bounded wait) and only fails
+    // here if that setup timed out — so pre-setup this is
+    // a warning ("session will be set up"), and a hard
+    // fail only when setup is impossible or exhausted.
     checks.push(result(
         Check::Session,
         if input.has_session {
             CheckStatus::Pass
+        } else if input.session_setup_possible {
+            CheckStatus::Warn
         } else {
             CheckStatus::Fail
         },
@@ -544,6 +565,26 @@ mod tests {
         input.already_in_call = false;
         input.permissions_granted = Some(false);
         assert_eq!(assess(&input).blocker, Some(Check::Permissions));
+    }
+
+    #[test]
+    fn missing_session_warns_when_setup_is_possible_blocks_when_exhausted() {
+        // Device report 2026-12-20: reachable peer, no
+        // session yet — the call must set the session up
+        // itself, not dead-end at blocked-preflight.
+        let mut input = ready();
+        input.has_session = false;
+        input.session_setup_possible = true;
+        let report = assess(&input);
+        assert_eq!(report.verdict, Verdict::ReadyWithWarnings);
+        assert_eq!(report.blocker, None);
+        assert_eq!(report.top_warning, Some(Check::Session));
+        // Setup tried and timed out (or no route to run it
+        // over): now the missing session is the blocker.
+        input.session_setup_possible = false;
+        let report = assess(&input);
+        assert_eq!(report.verdict, Verdict::Blocked);
+        assert_eq!(report.blocker, Some(Check::Session));
     }
 
     #[test]

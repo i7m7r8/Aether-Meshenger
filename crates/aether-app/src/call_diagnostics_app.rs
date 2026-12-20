@@ -155,6 +155,20 @@ pub struct CallDiag {
     pub use_stun: bool,
     pub turn_configured: bool,
     pub always_relay: bool,
+    /// Automatic secure-session setup before dialling:
+    /// `not-needed` (session already existed),
+    /// `established` (handshake completed during the
+    /// wait), `timeout` (peer never answered it),
+    /// `error` (setup could not even start), or
+    /// `not-attempted` (no route / blocked / permission —
+    /// another blocker fired first). `None` until the
+    /// dial path decides; incoming episodes leave it
+    /// unset. This is what separates "no session, call
+    /// refused" from "session setup was tried and the
+    /// peer did not answer" in a bug report.
+    pub session_setup_outcome: Option<&'static str>,
+    /// Whole seconds spent waiting for that setup.
+    pub session_setup_waited_secs: Option<u64>,
 }
 
 impl CallDiag {
@@ -181,6 +195,8 @@ impl CallDiag {
             use_stun: false,
             turn_configured: false,
             always_relay: false,
+            session_setup_outcome: None,
+            session_setup_waited_secs: None,
         }
     }
 
@@ -225,18 +241,95 @@ impl CallDiag {
             return ("", "");
         };
         match stage {
-            FailureStage::BlockedPreflight => (
-                pick(
-                    bn,
-                    "The call was stopped before dialling by the pre-call check.",
-                    "কল ডায়ালের আগেই প্রি-কল চেকে থামানো হয়েছে।",
+            FailureStage::BlockedPreflight => match self.readiness_blocker {
+                // The exact blocker is recorded; naming only
+                // "the pre-call check" sent the user (and
+                // the bug report) nowhere.
+                Some("Session") if self.session_setup_outcome == Some("timeout") => (
+                    pick(
+                        bn,
+                        "Secure-session setup was tried automatically, but the other phone did not answer the handshake in time — it may be offline, has not accepted the contact request yet, or runs an older build.",
+                        "নিরাপদ সেশন স্বয়ংক্রিয়ভাবে তৈরি করার চেষ্টা হয়েছে, কিন্তু অন্য ফোন সময়মতো হ্যান্ডশেকের উত্তর দেয়নি — অফলাইন থাকতে পারে, কন্টাক্ট রিকোয়েস্ট এখনো গ্রহণ করেনি, বা পুরনো বিল্ড চলছে।",
+                    ),
+                    pick(
+                        bn,
+                        "Ask them to open AetherMesh and accept the contact request if shown, then call again — no message is needed first.",
+                        "তাকে AetherMesh খুলে কন্টাক্ট রিকোয়েস্ট থাকলে গ্রহণ করতে বলুন, তারপর আবার কল করুন — আগে মেসেজ পাঠানোর দরকার নেই।",
+                    ),
                 ),
-                pick(
-                    bn,
-                    "Fix the item in the message above, then call again.",
-                    "উপরের বার্তার বিষয়টি ঠিক করে আবার কল করুন।",
+                Some("Session") => (
+                    pick(
+                        bn,
+                        "No secure session exists with this peer yet, and automatic setup could not run.",
+                        "এই পিয়ারের সঙ্গে এখনো নিরাপদ সেশন নেই, এবং স্বয়ংক্রিয় সেটআপ চলতে পারেনি।",
+                    ),
+                    pick(
+                        bn,
+                        "Ask them to open AetherMesh, then call again — the session is set up automatically.",
+                        "তাকে AetherMesh খুলতে বলুন, তারপর আবার কল করুন — সেশন স্বয়ংক্রিয়ভাবে তৈরি হবে।",
+                    ),
                 ),
-            ),
+                Some("Route") => (
+                    pick(
+                        bn,
+                        "No reachable address for the other phone was found, so there was nothing to dial.",
+                        "অন্য ফোনের পৌঁছানো যায় এমন ঠিকানা পাওয়া যায়নি, তাই ডায়াল করার কিছু ছিল না।",
+                    ),
+                    pick(
+                        bn,
+                        "Ask them to come online, or re-add them with a fresh invite, then call again.",
+                        "তাকে অনলাইনে আসতে বলুন, বা নতুন ইনভাইট দিয়ে আবার যোগ করে কল করুন।",
+                    ),
+                ),
+                Some("Permissions") => (
+                    pick(
+                        bn,
+                        "Microphone/camera permission is off, so the call could not start.",
+                        "মাইক/ক্যামেরার অনুমতি বন্ধ, তাই কল শুরু করা যায়নি।",
+                    ),
+                    pick(
+                        bn,
+                        "Turn the permission on in Android Settings, then call again.",
+                        "Android Settings-এ অনুমতি চালু করে আবার কল করুন।",
+                    ),
+                ),
+                Some("NotBlocked") => (
+                    pick(
+                        bn,
+                        "This contact is blocked on this device.",
+                        "এই ডিভাইসে এই কন্টাক্ট ব্লক করা।",
+                    ),
+                    pick(
+                        bn,
+                        "Unblock them first if you want to call.",
+                        "কল করতে চাইলে আগে আনব্লক করুন।",
+                    ),
+                ),
+                Some("RelayPolicy") => (
+                    pick(
+                        bn,
+                        "Always-relay is on but no relay is available, so the call was refused instead of leaking a direct connection.",
+                        "অলওয়েজ-রিলে চালু কিন্তু কোনো রিলে নেই, তাই সরাসরি সংযোগ ফাঁস না করে কল আটকানো হয়েছে।",
+                    ),
+                    pick(
+                        bn,
+                        "Add a TURN relay in Settings, wait for a volunteer relay contact, or turn always-relay off.",
+                        "Settings-এ TURN রিলে যোগ করুন, ভলান্টিয়ার রিলে কন্টাক্টের অপেক্ষা করুন, বা অলওয়েজ-রিলে বন্ধ করুন।",
+                    ),
+                ),
+                _ => (
+                    pick(
+                        bn,
+                        "The call was stopped before dialling by the pre-call check.",
+                        "কল ডায়ালের আগেই প্রি-কল চেকে থামানো হয়েছে।",
+                    ),
+                    pick(
+                        bn,
+                        "Fix the item in the message above, then call again.",
+                        "উপরের বার্তার বিষয়টি ঠিক করে আবার কল করুন।",
+                    ),
+                ),
+            },
             FailureStage::SetupFailed | FailureStage::AnswerSetupFailed => (
                 pick(
                     bn,
@@ -436,6 +529,12 @@ impl CallDiag {
             out,
             "stun={} turn_configured={} always_relay={}",
             self.use_stun, self.turn_configured, self.always_relay,
+        );
+        let _ = writeln!(
+            out,
+            "session_setup outcome={} waited_s={}",
+            self.session_setup_outcome.unwrap_or("-"),
+            fmt_secs(self.session_setup_waited_secs),
         );
         if let Some(error) = &self.error {
             let _ = writeln!(out, "error={error}");
@@ -1242,6 +1341,32 @@ mod tests {
         assert!(report.contains("held_early=1"), "{report}");
         assert!(report.contains("offer_at=1"), "{report}");
         assert!(report.contains("ended_at=45"), "{report}");
+    }
+
+    #[test]
+    fn blocked_session_timeout_report_names_setup_attempt() {
+        // Device report 2026-12-20: blocked-preflight,
+        // blocker=Session — the report must say setup was
+        // tried automatically and timed out, not repeat
+        // the old "message them first" dead end.
+        let mut diag = CallDiag::new(true, false, 0);
+        diag.readiness_verdict = Some("blocked");
+        diag.readiness_blocker = Some("Session");
+        diag.readiness_warning = Some("LinkBudget");
+        diag.route = Some("direct");
+        diag.use_stun = true;
+        diag.session_setup_outcome = Some("timeout");
+        diag.session_setup_waited_secs = Some(20);
+        diag.fail(FailureStage::BlockedPreflight, None, 20_000);
+        let (cause, next) = diag.cause_and_next(false);
+        assert!(cause.contains("tried automatically"), "{cause}");
+        assert!(next.contains("no message is needed first"), "{next}");
+        let report = diag.report_text(false);
+        assert!(
+            report.contains("session_setup outcome=timeout waited_s=20"),
+            "{report}"
+        );
+        assert!(report.contains("blocker=Session"), "{report}");
     }
 
     #[test]
