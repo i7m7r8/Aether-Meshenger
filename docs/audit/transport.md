@@ -163,8 +163,11 @@ Keep the strictness: never accept an unverified record — retry
 
 ## 6. DHT announce/lookup (public Mainline, BEP5/BEP44) — mostly sound. P2
 
-Sound: 4 public bootstraps (`dht.rs:162-167`, same as mainline
-defaults), pkarr-over-mainline BEP44 signed mutable items, honest
+Sound: 9 public bootstrap routers across independent operators
+(`DHT_BOOTSTRAP_NODES` in `dht.rs`: mainline's four plus the
+anacrolix/WebTorrent/Vuze FOSS defaults), joined through a
+rotating health-ordered 6-router window with KRPC-ping health
+probes demoting dead/blocked routers, pkarr-over-mainline BEP44 signed mutable items, honest
 Found/NotFound/Unavailable, diagnostics counters, testnet round-trip
 tests, DHT-off = truly off. Gaps:
 - Lookup timeout 20 s default (`dht.rs:173`) vs app 10 s

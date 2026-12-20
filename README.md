@@ -88,7 +88,10 @@ proprietary component, no tracking, no ads, no telemetry.
 ### Calls and media
 - 1:1 audio/video/screen-share calls, call forking to all your
   devices, answered-elsewhere sync, call history with search +
-  CSV export, incoming-call full-screen notification.
+  CSV export, incoming-call full-screen notification. When ICE
+  cannot connect (hard CGNAT on both sides), call media rides a
+  consenting volunteer contact's peer-relay session — sealed
+  end-to-end, no TURN server needed.
 - Group calls with a peer relay tree (no fixed participant cap;
   fan-out adapts to uplink), SFrame media encryption, per-frame
   authorship signatures, active-speaker spotlight, spatial audio
@@ -126,7 +129,9 @@ messages and file size are uncapped; capacity adapts to device,
 network and storage. Remaining bounds are anti-DoS safety
 (transport/reassembly, flood guards) and protocol formats (DHT
 record size, identifier formats). See `docs/audit/unlimited-*.md`.
-Hard CGNAT on both sides may still need a relay; group calls are
+Hard CGNAT on both sides uses a volunteer contact as call relay
+when one is online and known; with no volunteer reachable the
+call still cannot connect. Group calls are
 mesh-limited by bandwidth, never by an artificial number.
 
 ## Quick start

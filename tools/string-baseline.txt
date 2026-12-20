@@ -83,7 +83,10 @@ archived
 arrival-alert-clear
 arrival-alert-here
 arrival-alert-note
+attach-contact
+attach-gallery
 attach-live
+attach-location
 attach-poll
 attach-scheduled
 attach-timer
@@ -416,6 +419,8 @@ key-rotation-import
 key-rotation-input-label
 key-rotation-note
 key-rotation-sign
+lan-discovery
+lan-discovery-note
 lan-discovery-starting
 language
 latitude
@@ -483,6 +488,7 @@ nearby-lan-heading
 nearby-peers-hint
 network-discovery-heading
 new-chat
+new-group
 new-passphrase-label
 new-poll-note
 new-set-label
@@ -550,7 +556,9 @@ peer-sharing-screen
 peer-sharing-waiting
 pick-chat
 pin
+pin-chat
 pin-folder
+pinned-chats
 played
 poll-closed-label
 poll-open-label
@@ -822,6 +830,7 @@ unlocking
 unmark-verified
 unmute
 unpin
+unpin-chat
 unpin-folder
 unregister
 unverified
@@ -833,14 +842,20 @@ use
 use-my-location-gps
 use-peer-help
 use-peer-help-note
+username-code
+username-color
 username-copy-link
 username-current
 username-delete
 username-heading
+username-link
 username-note
 username-placeholder
 username-privacy
+username-reset
+username-scan
 username-set
+username-share-note
 verified
 verify-backup
 verify-explain
