@@ -63,6 +63,9 @@ export global S {
     out property <string> archived: bn ? "আর্কাইভ" : "Archived";
     out property <string> my-qr: bn ? "আমার QR" : "My QR";
     out property <string> new-chat: bn ? "নতুন চ্যাট" : "New chat";
+    out property <string> new-message: bn ? "নতুন বার্তা" : "New message";
+    out property <string> add-members: bn ? "সদস্য যোগ করুন" : "Add members";
+    out property <string> next-step: bn ? "পরবর্তী" : "Next";
     out property <string> back: bn ? "ফিরে যান" : "Back";
 
     // Presence / node status (Jami identity strip)
@@ -275,6 +278,14 @@ export global S {
 
     // Appearance / language settings
     out property <string> appearance: bn ? "চেহারা" : "Appearance";
+    out property <string> set-account: bn ? "অ্যাকাউন্ট" : "Account";
+    out property <string> set-privacy: bn ? "গোপনীয়তা" : "Privacy";
+    out property <string> set-calls: bn ? "কল ও মিডিয়া" : "Calls & media";
+    out property <string> set-network: bn ? "নেটওয়ার্ক" : "Network";
+    out property <string> set-invite: bn ? "ইনভাইট ও নিরাপত্তা" : "Invite & safety";
+    out property <string> set-storage: bn ? "ডেটা ও স্টোরেজ" : "Data & storage";
+    out property <string> set-backup: bn ? "ব্যাকআপ" : "Backup";
+    out property <string> set-about: bn ? "সম্পর্কে" : "About";
     out property <string> light: bn ? "লাইট" : "Light";
     out property <string> dark: bn ? "ডার্ক" : "Dark";
     out property <string> language: bn ? "ভাষা" : "Language";
@@ -959,10 +970,13 @@ export global S {
     // Shared-media gallery (Signal "All media" per chat)
     out property <string> all-media: bn ? "সব মিডিয়া" : "All media";
     out property <string> gallery-media-tab: bn ? "মিডিয়া" : "Media";
-    out property <string> gallery-files-tab: bn ? "ফাইল" : "Files";
+    out property <string> gallery-docs-tab: bn ? "ডকস" : "Docs";
+    out property <string> gallery-audio-tab: bn ? "অডিও" : "Audio";
+    out property <string> chat-settings: bn ? "চ্যাট সেটিংস" : "Chat settings";
     out property <string> gallery-links-tab: bn ? "লিংক" : "Links";
     out property <string> gallery-no-media: bn ? "এই চ্যাটে এখনো কোনো ছবি বা ভিডিও নেই।" : "No photos or videos in this chat yet.";
-    out property <string> gallery-no-files: bn ? "এই চ্যাটে এখনো কোনো ফাইল নেই।" : "No files in this chat yet.";
+    out property <string> gallery-no-docs: bn ? "এই চ্যাটে এখনো কোনো ডকুমেন্ট নেই।" : "No documents in this chat yet.";
+    out property <string> gallery-no-audio: bn ? "এই চ্যাটে এখনো কোনো অডিও নেই।" : "No audio in this chat yet.";
     out property <string> gallery-no-links: bn ? "এই চ্যাটে এখনো কোনো লিংক শেয়ার হয়নি।" : "No links shared in this chat yet.";
     out property <string> gallery-not-downloaded: bn ? "ডাউনলোড হয়নি" : "Not downloaded";
     out property <string> gallery-show-more: bn ? "আরও দেখান" : "Show more";
