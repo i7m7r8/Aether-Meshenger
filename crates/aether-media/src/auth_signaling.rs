@@ -642,7 +642,9 @@ impl SignalingReceiver {
             }
             CallSignaling::Answer(_) => self.seen_answer = true,
             CallSignaling::Hangup => self.terminated = true,
-            CallSignaling::IceCandidate(_) | CallSignaling::ScreenShare(_) => {}
+            CallSignaling::Ringing
+            | CallSignaling::IceCandidate(_)
+            | CallSignaling::ScreenShare(_) => {}
         }
         Ok(VerifiedSignaling {
             payload: envelope.payload.clone(),
@@ -700,6 +702,19 @@ impl SignalingReceiver {
                 match (binding, self.local_offer_binding) {
                     (Some(b), Some(local)) if b == local => {}
                     _ => return Err(invalid("answer not bound to our offer")),
+                }
+            }
+            CallSignaling::Ringing => {
+                // A ringing ack binds to OUR offer, exactly
+                // like an answer: the callee seals it bound
+                // to the offer it received, so an ack for
+                // another call (or a forged one) never shows
+                // "Ringing". Duplicates are allowed (offer
+                // retransmit refresh re-acks); the app
+                // transition is idempotent.
+                match (binding, self.local_offer_binding) {
+                    (Some(b), Some(local)) if b == local => {}
+                    _ => return Err(invalid("ringing ack not bound to our offer")),
                 }
             }
             CallSignaling::IceCandidate(_) | CallSignaling::ScreenShare(_) => {
@@ -836,7 +851,7 @@ fn validate_payload_size(payload: &CallSignaling) -> Result<()> {
                 return Err(invalid("ICE candidate size out of range"));
             }
         }
-        CallSignaling::Hangup | CallSignaling::ScreenShare(_) => {}
+        CallSignaling::Ringing | CallSignaling::Hangup | CallSignaling::ScreenShare(_) => {}
     }
     Ok(())
 }
@@ -892,7 +907,7 @@ fn validate_payload(payload: &CallSignaling) -> Result<()> {
             }
             Ok(())
         }
-        CallSignaling::Hangup | CallSignaling::ScreenShare(_) => Ok(()),
+        CallSignaling::Ringing | CallSignaling::Hangup | CallSignaling::ScreenShare(_) => Ok(()),
     }
 }
 
@@ -1050,6 +1065,7 @@ fn canonical_bytes(envelope: &AuthenticatedSignaling) -> Vec<u8> {
             field(b"ice");
             field(json.as_bytes());
         }
+        CallSignaling::Ringing => field(b"ringing"),
         CallSignaling::Hangup => field(b"hangup"),
         CallSignaling::ScreenShare(sharing) => {
             field(b"screen-share");
@@ -1141,6 +1157,16 @@ mod tests {
         bob_tx.note_remote_offer(&verified_offer).unwrap();
         let mut alice_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
         alice_rx.note_local_offer(&offer);
+        // Bob's device is ringing: the ack binds to Alice's
+        // offer and verifies only for a receiver that noted
+        // that offer — an unbound ack proves nothing.
+        let ringing_env = bob_tx.seal(CallSignaling::Ringing, NOW).unwrap();
+        let mut unbound_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+        assert!(unbound_rx.verify(&ringing_env, NOW).is_err());
+        assert!(matches!(
+            alice_rx.verify(&ringing_env, NOW).unwrap().payload(),
+            CallSignaling::Ringing
+        ));
         let answer_env = bob_tx
             .seal(CallSignaling::Answer(sdp("answer", "BB")), NOW)
             .unwrap();

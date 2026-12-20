@@ -79,8 +79,12 @@ pub enum GroupCallKind {
 /// State of one mesh leg (one remote participant).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LegState {
-    /// Invited, no answer yet.
+    /// Invited, no confirmation yet (invite in flight).
     Invited,
+    /// Their device confirmed it is ringing (authenticated
+    /// ringing ack); nobody has joined yet. Never entered
+    /// optimistically at invite time.
+    Ringing,
     /// Offer/answer exchanged, ICE gathering.
     Connecting,
     /// Media flowing.
@@ -124,6 +128,10 @@ pub enum GroupCallSignal {
         /// Audio or video.
         kind: GroupCallKind,
     },
+    /// Sender's device is ringing for this invite (the
+    /// group counterpart of the 1:1 ringing ack): the host
+    /// roster may show "ringing" only after this arrives.
+    Ringing,
     /// Sender is joining.
     Join,
     /// Sender is leaving.
@@ -293,7 +301,10 @@ impl GroupCallSession {
             .filter(|p| {
                 matches!(
                     p.leg,
-                    LegState::Invited | LegState::Connecting | LegState::Connected
+                    LegState::Invited
+                        | LegState::Ringing
+                        | LegState::Connecting
+                        | LegState::Connected
                 )
             })
             .count()
@@ -805,7 +816,10 @@ impl GroupCallSession {
                 let participant = self.participants.get(&neighbor)?;
                 if !matches!(
                     participant.leg,
-                    LegState::Invited | LegState::Connecting | LegState::Connected
+                    LegState::Invited
+                        | LegState::Ringing
+                        | LegState::Connecting
+                        | LegState::Connected
                 ) {
                     return None;
                 }
@@ -973,7 +987,7 @@ impl GroupCallSession {
                     MediaError::Invalid("group call join from non-participant".into())
                 })?;
                 match participant.leg {
-                    LegState::Invited | LegState::Failed => {
+                    LegState::Invited | LegState::Ringing | LegState::Failed => {
                         participant.leg = LegState::Connecting;
                         participant.joined_millis = now_millis;
                         Ok(Some(GroupCallEvent::PeerJoined {
@@ -984,6 +998,28 @@ impl GroupCallSession {
                     LegState::Connecting | LegState::Connected => Ok(None),
                     LegState::Left => Err(MediaError::Invalid(
                         "group call join after leave requires a new invite".into(),
+                    )),
+                }
+            }
+            GroupCallSignal::Ringing => {
+                if sender == self.local_id || self.ended {
+                    return Err(MediaError::Invalid(
+                        "group ringing ack from local peer or after end".into(),
+                    ));
+                }
+                let participant = self.participants.get_mut(sender).ok_or_else(|| {
+                    MediaError::Invalid("group ringing ack from non-participant".into())
+                })?;
+                match participant.leg {
+                    LegState::Invited | LegState::Failed => {
+                        participant.leg = LegState::Ringing;
+                        Ok(None)
+                    }
+                    // Duplicate ack, or ack racing the join:
+                    // already past ringing, nothing changes.
+                    LegState::Ringing | LegState::Connecting | LegState::Connected => Ok(None),
+                    LegState::Left => Err(MediaError::Invalid(
+                        "group ringing ack after leave requires a new invite".into(),
                     )),
                 }
             }
@@ -1347,6 +1383,25 @@ mod tests {
                 .is_err()
         );
         call.admit("a", 0).unwrap();
+        // Invited is not ringing: only their device's ack
+        // moves the roster to Ringing, duplicates are
+        // idempotent, strangers cannot ack.
+        assert_eq!(call.participant("a").unwrap().leg, LegState::Invited);
+        assert!(
+            call.apply_signal("stranger", &GroupCallSignal::Ringing, 0)
+                .is_err()
+        );
+        assert_eq!(
+            call.apply_signal("a", &GroupCallSignal::Ringing, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(call.participant("a").unwrap().leg, LegState::Ringing);
+        assert_eq!(
+            call.apply_signal("a", &GroupCallSignal::Ringing, 0)
+                .unwrap(),
+            None
+        );
         let event = call
             .apply_signal("a", &GroupCallSignal::Join, 0)
             .unwrap()

@@ -453,6 +453,14 @@ pub enum CallSignaling {
     Offer(SdpOffer),
     /// Responder -> initiator: SDP answer.
     Answer(SdpOffer),
+    /// Responder -> initiator: your offer arrived and this
+    /// device is ringing now. The only thing that may move
+    /// the caller's screen from "Calling" to "Ringing" —
+    /// sent when the pending offer is stored and the ring
+    /// surface is up, never before. Bound to the offer like
+    /// an answer, so it cannot be forged or replayed from
+    /// another call.
+    Ringing,
     /// Either side: ICE candidate (JSON string in v1).
     IceCandidate(String),
     /// Either side: hang up.
@@ -3339,6 +3347,13 @@ mod tests {
     #[test]
     fn call_state_machine_end_to_end_signalling_only() {
         let mut call = CallSession::outgoing("peer".into(), MediaKind::Video);
+        // Dialling: Connecting ("Calling") until the peer
+        // device's ringing ack, never optimistic Ringing.
+        assert_eq!(call.state, crate::call::CallState::Connecting);
+        let ringing_json = serde_json::to_string(&CallSignaling::Ringing).unwrap();
+        let decoded: CallSignaling = serde_json::from_str(&ringing_json).unwrap();
+        assert_eq!(decoded, CallSignaling::Ringing);
+        assert!(call.mark_peer_ringing());
         assert_eq!(call.state, crate::call::CallState::Ringing);
         let offer = SdpOffer {
             sdp_type: "offer".to_string(),

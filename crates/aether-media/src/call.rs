@@ -29,9 +29,14 @@ pub enum MediaKind {
 pub enum CallState {
     /// No call in progress.
     Idle,
-    /// Ringing the peer (outgoing) / being rung (incoming).
+    /// The peer device confirmed it is ringing (outgoing,
+    /// after its authenticated `Ringing` ack) / being rung
+    /// (incoming). Never entered optimistically at dial
+    /// time: showing "Ringing" before the peer device even
+    /// received the offer was the fake-ringing bug.
     Ringing,
-    /// Offer/answer exchanged, ICE gathering.
+    /// Dialling (outgoing, offer in flight, no ringing ack
+    /// yet) or offer/answer exchanged and ICE gathering.
     Connecting,
     /// Media flowing.
     Connected,
@@ -125,6 +130,11 @@ pub struct CallSession {
     /// renegotiation glare on a live call (yield =
     /// rollback + answer, never tear the call down).
     pub answered: bool,
+    /// The peer device confirmed it is ringing (outgoing:
+    /// its authenticated ringing ack arrived). Kept after
+    /// a timeout failure so the error can honestly say
+    /// "rang, no answer" vs "never confirmed ringing".
+    pub peer_ringing: bool,
     /// A local offer (initial dial or ICE restart) has
     /// been sent and no answer to it has been applied yet:
     /// the peer connection is in have-local-offer, so an
@@ -147,11 +157,16 @@ impl CallSession {
             peer_id,
             direction: CallDirection::Outgoing,
             media,
-            state: CallState::Ringing,
+            // Connecting ("Calling"), not Ringing: the peer
+            // device has not confirmed anything yet. Only
+            // its authenticated ringing ack
+            // (`mark_peer_ringing`) may show "Ringing".
+            state: CallState::Connecting,
             muted: false,
             camera_off: false,
             screen_sharing: false,
             answered: false,
+            peer_ringing: false,
             // The dial is an offer in flight from creation:
             // the session is stored only after the offer is
             // sent, and glare must be recognised from that
@@ -174,6 +189,7 @@ impl CallSession {
             camera_off: false,
             screen_sharing: false,
             answered: true,
+            peer_ringing: false,
             local_offer_pending: false,
             started_millis: now_millis(),
         }
@@ -253,21 +269,52 @@ impl CallSession {
         )
     }
 
-    /// Transition to Connecting. Only valid from Ringing.
+    /// The peer device confirmed it is ringing: its
+    /// authenticated `Ringing` ack for our offer arrived.
+    /// Only an unanswered outgoing call still dialling
+    /// (Connecting) moves to Ringing; a late ack after the
+    /// answer, a terminal call, or an incoming call is
+    /// ignored. Returns whether the state changed. The
+    /// phase clock is NOT reset: the callee's ring expires
+    /// 45 s after it received the offer, so extending our
+    /// window on ack would ring past their expiry.
+    pub fn mark_peer_ringing(&mut self) -> bool {
+        if self.direction == CallDirection::Outgoing
+            && self.state == CallState::Connecting
+            && !self.answered
+        {
+            self.state = CallState::Ringing;
+            self.peer_ringing = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transition to Connecting: from Ringing (incoming
+    /// accepted, or outgoing answered after the ringing
+    /// ack) or already Connecting (outgoing answered
+    /// before any ack — the answer itself proves the peer
+    /// device rang, no Ringing flash needed). Entering
+    /// from Ringing restarts the phase clock so ICE gets
+    /// its own window; already-Connecting keeps the dial
+    /// clock until `mark_answered` resets it.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn connect(&mut self) -> crate::Result<()> {
-        if self.state != CallState::Ringing {
-            return Err(crate::MediaError::Invalid(format!(
-                "cannot connect from state {:?}",
-                self.state
-            )));
+        match self.state {
+            CallState::Ringing => {
+                self.state = CallState::Connecting;
+                self.started_millis = now_millis();
+                Ok(())
+            }
+            CallState::Connecting => Ok(()),
+            other => Err(crate::MediaError::Invalid(format!(
+                "cannot connect from state {other:?}"
+            ))),
         }
-        self.state = CallState::Connecting;
-        self.started_millis = now_millis();
-        Ok(())
     }
 
     /// Transition to Connected. Only valid from Connecting.
@@ -380,7 +427,13 @@ mod tests {
     #[test]
     fn call_state_machine() {
         let mut call = CallSession::outgoing("peer".into(), MediaKind::Video);
+        // Dialling is Connecting ("Calling"), never an
+        // optimistic Ringing: only the peer's ack rings.
+        assert_eq!(call.state, CallState::Connecting);
+        assert!(call.mark_peer_ringing());
         assert_eq!(call.state, CallState::Ringing);
+        // A duplicate ack changes nothing.
+        assert!(!call.mark_peer_ringing());
         assert!(call.mark_connected().is_err());
         call.connect().unwrap();
         call.mark_connected().unwrap();
@@ -450,6 +503,20 @@ mod tests {
         let mut fresh = CallSession::outgoing("peer".into(), MediaKind::Video);
         assert!(!fresh.is_ring_expired());
         assert_eq!(fresh.ring_elapsed_millis(), fresh.ring_elapsed_millis());
+        // A ringing ack never extends the dial clock.
+        let mut acked = CallSession::outgoing("peer".into(), MediaKind::Audio);
+        acked.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS - 1_000);
+        assert!(acked.mark_peer_ringing());
+        assert!(!acked.is_ring_expired());
+        acked.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS + 1);
+        assert!(acked.is_ring_expired());
+        // Incoming / answered / terminal calls ignore acks.
+        let mut incoming = CallSession::incoming("peer".into(), MediaKind::Audio);
+        assert!(!incoming.mark_peer_ringing());
+        let mut answered = CallSession::outgoing("peer".into(), MediaKind::Audio);
+        answered.mark_answered();
+        assert!(!answered.mark_peer_ringing());
+        assert_eq!(answered.state, CallState::Connecting);
         // Answering late resets the clock: Connecting gets
         // its own full window instead of the ring's leftovers.
         // The outgoing path enters Connecting at dial time,

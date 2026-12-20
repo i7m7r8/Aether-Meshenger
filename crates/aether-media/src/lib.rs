@@ -39,13 +39,16 @@
 //!   encoder's periodic keyframe (every 5 s on desktop, every
 //!   1 s on Android), not by asking the sender for one.
 //!
-//! Call state machine: Idle -> Ringing -> Connecting -> Connected ->
-//! Ended, with mute / camera / screen-share toggles at any point
-//! after Ringing. A call that stays Ringing or Connecting past
+//! Call state machine: outgoing Idle -> Connecting ("Calling")
+//! -> Ringing (only on the peer device's authenticated ringing
+//! ack, never optimistically at dial time) -> Connecting ->
+//! Connected -> Ended; incoming rings on receipt. Mute / camera /
+//! screen-share toggles at any live point. A call that stays Ringing or Connecting past
 //! `RING_TIMEOUT_MILLIS` (45 s) must be failed by the app.
 //!
 //! - Authenticated signalling (`auth_signaling.rs`): offer /
-//!   answer / ICE / hangup / screen-share travel only inside
+//!   ringing ack / answer / ICE / hangup / screen-share travel
+//!   only inside
 //!   `AuthenticatedSignaling` envelopes — ratchet-bound MAC,
 //!   optional identity signature, replay window, offer/DTLS
 //!   fingerprint binding. The plain `CallSignaling` JSON frame
