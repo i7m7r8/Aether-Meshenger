@@ -45,14 +45,15 @@
 //!
 //! Call-id lifecycle: one [`PeerCallSignaling`] per peer.
 //! An outgoing offer and an incoming offer each start a
-//! fresh call id (renegotiation / ICE restart is a new call
-//! id, exactly as the media crate requires — a second offer
-//! on one call id is rejected). Retired call ids are
+//! fresh call id. Renegotiation / ICE restart is a second
+//! offer on the same call id, transcript-chained to the
+//! previous offer by the media crate; an unchained second
+//! offer is rejected. Retired call ids are
 //! remembered (bounded) so a captured offer from a finished
 //! call cannot ring again by replacing the current state;
-//! a duplicate offer on the *current* call id goes through
-//! the existing receiver and is rejected by its state check
-//! without resetting replay state. State is retained after
+//! a renegotiation offer on the *current* call id goes
+//! through the existing receiver; replays and unchained
+//! offers are rejected without resetting replay state. State is retained after
 //! hangup (terminated sender/receiver reject everything
 //! further) until the next offer replaces it, so the
 //! best-effort hangup thread cannot race a cleanup clear.
@@ -270,9 +271,20 @@ impl PeerCallSignaling {
         if self.is_terminated() {
             return Err("call signalling already terminated by hangup".to_string());
         }
-        self.sender
+        let offer_sdp = match &signal {
+            CallSignaling::Offer(sdp) => Some(sdp.clone()),
+            _ => None,
+        };
+        let envelope = self
+            .sender
             .seal_signed(signal, now_millis, signer)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // Renegotiation (ICE restart) offer: prime the
+        // receiver so the peer's fresh answer binds to it.
+        if let Some(sdp) = &offer_sdp {
+            self.receiver.note_local_offer(sdp);
+        }
+        Ok(envelope)
     }
 
     /// Verify one envelope, hybrid signature required.
@@ -295,9 +307,18 @@ impl PeerCallSignaling {
         if self.sender.is_terminated() {
             return Err("call signalling already terminated by hangup".to_string());
         }
-        self.receiver
+        let authenticated = self
+            .receiver
             .verify_signed(envelope, now_millis, verifier, true)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // Renegotiation / glare offer: our answer and ICE
+        // must bind to this latest verified offer.
+        if matches!(authenticated.payload(), CallSignaling::Offer(_)) {
+            self.sender
+                .note_remote_offer(&authenticated)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(authenticated)
     }
 }
 
@@ -432,9 +453,10 @@ impl CallSignalingBook {
                     return Err("offer for a retired call id (replay)".to_string());
                 }
                 if entry.current.call_id() == envelope.call_id {
-                    // Duplicate / renegotiation on the same
-                    // call id: the existing receiver rejects
-                    // it; state is never reset by a replay.
+                    // Renegotiation on the same call id goes
+                    // through the existing receiver (chained
+                    // offers verify, replays/unchained reject);
+                    // state is never reset by a replay.
                     let authenticated = entry.current.verify(envelope, now_millis, verifier)?;
                     return Ok(authenticated.into_payload());
                 }
@@ -481,9 +503,9 @@ const MAX_GROUP_LEGS: usize = 4096;
 
 /// Per-(peer, group call) hybrid-signed leg signalling
 /// state, held in `AppState` beside the 1:1 book. A leg
-/// offer starts state for that group call id; a second
-/// offer on the same leg is rejected by the existing
-/// receiver/sender, never by resetting state. There is no
+/// offer starts state for that group call id; a chained
+/// renegotiation offer on the same leg verifies through
+/// the existing receiver/sender, never by resetting state. There is no
 /// unauthenticated fallback: a non-offer leg message with
 /// no leg state, an unsigned envelope, or a signature from
 /// any key other than the session peer's is dropped.
@@ -516,8 +538,7 @@ impl GroupLegSignalingBook {
     /// # Errors
     ///
     /// Returns the reason when there is no leg state for a
-    /// non-offer message, the leg already offered, or
-    /// sealing fails.
+    /// non-offer message, or sealing fails.
     pub fn seal(
         &mut self,
         session_secret: &[u8],
@@ -531,8 +552,8 @@ impl GroupLegSignalingBook {
         let key = (peer_id.to_string(), call_id);
         if let Some(leg) = self.legs.get_mut(&key) {
             // Existing leg (either direction offered): seal
-            // through it. A second offer is rejected by the
-            // sender state, never by resetting the leg.
+            // through it. A second offer is a chained
+            // renegotiation, never a leg reset.
             return leg.seal(signal, now_millis, signer);
         }
         if !matches!(signal, CallSignaling::Offer(_)) {
@@ -983,16 +1004,21 @@ mod tests {
         ));
         // Replay of the same offer on the live leg.
         assert!(open(&mut bob_legs, &bob, call_id, &offer).is_err());
-        // Second offer from the offerer on the same leg.
-        assert!(
-            seal(
-                &mut alice_legs,
-                &alice,
-                call_id,
-                CallSignaling::Offer(sdp("offer", "AA"))
-            )
-            .is_err()
-        );
+        // Second offer from the offerer on the same leg is
+        // a chained renegotiation (ICE restart), not a
+        // rejection: it seals and verifies, and the answer
+        // below binds to this latest offer.
+        let restart = seal(
+            &mut alice_legs,
+            &alice,
+            call_id,
+            CallSignaling::Offer(sdp("offer", "EE")),
+        )
+        .unwrap();
+        assert!(matches!(
+            open(&mut bob_legs, &bob, call_id, &restart).unwrap(),
+            CallSignaling::Offer(_)
+        ));
         let answer = seal(
             &mut bob_legs,
             &bob,
