@@ -44,11 +44,12 @@ use aether_media::webrtc::{
     run_adaptive_loop,
 };
 use aether_media::{
-    AudioDevice, CallSession, CallSignaling, CallState, GlareDecision, IceConfig, MediaKind,
-    MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, PipelineStats, RemoteTrackSink,
-    TurnConfig, VideoCapture, VideoConfig, VideoFrame, VideoNotePlayer, VideoNotePlayerState,
-    VideoQuality, create_camera_back, i420_to_rgba_frame, platform_video_caps, resolve_video_tier,
-    ring_timeout_expired, tier_for_quality, video_config_for_tier,
+    AudioDevice, CallDirection, CallSession, CallSignaling, CallState, GlareDecision, IceConfig,
+    MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, PipelineStats,
+    RemoteTrackSink, TurnConfig, VideoCapture, VideoConfig, VideoFrame, VideoNotePlayer,
+    VideoNotePlayerState, VideoQuality, create_camera_back, i420_to_rgba_frame,
+    platform_video_caps, resolve_video_tier, ring_timeout_expired, tier_for_quality,
+    video_config_for_tier,
 };
 use aether_media::{VideoNoteRecorder, bundled_gifs};
 use aether_messaging::location::LiveLocationShare;
@@ -2621,6 +2622,19 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
             "",
         ),
         ("could not open ", "খোলা যায়নি: ", "", ""),
+        (
+            "file picker failed: the file picker is already open",
+            "ফাইল বাছাই ইতিমধ্যে খোলা আছে",
+            "",
+            "",
+        ),
+        (
+            "file picker failed: could not open the file picker",
+            "ফাইল বাছাই খোলা যায়নি",
+            "",
+            "",
+        ),
+        ("file picker failed: ", "ফাইল বাছাই ব্যর্থ: ", "", ""),
         ("could not restart: ", "restart করা যায়নি: ", "", ""),
         (
             "could not read voice note audio: ",
@@ -11757,7 +11771,16 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     }));
     app.set_call_state(SharedString::from(match call.state {
         CallState::Idle => tr(state, "Idle", "নিষ্ক্রিয়"),
+        // Ringing means the peer device confirmed it is
+        // ringing (its authenticated ack), never a guess.
         CallState::Ringing => tr(state, "Ringing", "রিং হচ্ছে"),
+        // Outgoing + unanswered + no ack yet is "Calling":
+        // the offer is still travelling / the peer device
+        // has not confirmed ringing. After the answer the
+        // same state is plain Connecting (ICE).
+        CallState::Connecting if call.direction == CallDirection::Outgoing && !call.answered => {
+            tr(state, "Calling…", "কল হচ্ছে…")
+        }
         CallState::Connecting => tr(state, "Connecting", "সংযোগ হচ্ছে"),
         CallState::Connected => tr(state, "Connected", "সংযুক্ত"),
         CallState::Ended => tr(state, "Ended", "কল শেষ"),
@@ -11865,11 +11888,32 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     // is already showing. A connected call clears any stale
     // failure text.
     if call.state == CallState::Failed && app.get_call_error().is_empty() {
-        app.set_call_error(SharedString::from(localise_ui(tr(
-            state,
-            "Call ended unexpectedly — the connection dropped. Try calling again.",
-            "কল হঠাৎ শেষ হয়ে গেছে — সংযোগ ছিন্ন হয়েছে। আবার কল করুন।",
-        ))));
+        // Honest timeout wording: never-confirmed-ringing
+        // (peer offline / unreachable) is a different fact
+        // from rang-but-unanswered.
+        let message = if call.direction == CallDirection::Outgoing
+            && !call.answered
+            && !call.peer_ringing
+        {
+            tr(
+                state,
+                "Couldn't reach their device — it never confirmed ringing. They may be offline; try again when they're online.",
+                "তাদের ডিভাইসে পৌঁছানো যায়নি — রিং হওয়ার নিশ্চয়তা আসেনি। তারা অফলাইন থাকতে পারেন; অনলাইন হলে আবার চেষ্টা করুন।",
+            )
+        } else if call.direction == CallDirection::Outgoing && !call.answered {
+            tr(
+                state,
+                "No answer — their device rang, but nobody picked up.",
+                "উত্তর নেই — তাদের ডিভাইসে রিং হয়েছে, কিন্তু কেউ ধরেননি।",
+            )
+        } else {
+            tr(
+                state,
+                "Call ended unexpectedly — the connection dropped. Try calling again.",
+                "কল হঠাৎ শেষ হয়ে গেছে — সংযোগ ছিন্ন হয়েছে। আবার কল করুন।",
+            )
+        };
+        app.set_call_error(SharedString::from(localise_ui(message)));
     } else if call.state == CallState::Connected {
         app.set_call_error(SharedString::from(localise_ui("")));
     }
@@ -17970,7 +18014,7 @@ async fn handle_call_signaling(
                         }
                         *guard = Some(PendingCallOffer {
                             peer_id: peer_id.clone(),
-                            addr,
+                            addr: addr.clone(),
                             offer,
                             received_millis,
                         });
@@ -18015,8 +18059,32 @@ async fn handle_call_signaling(
                 // ringtone alone. The poll keeps it synced
                 // from here (settle / foreground / lock).
                 push::sync_incoming_call_notification(state);
+                // The ring surface is up (pending offer +
+                // ringtone/notification): only now tell the
+                // caller their peer device is ringing. This
+                // ack is what moves their screen from
+                // "Calling" to "Ringing" — audio and video
+                // alike (the offer kind rides the SDP).
+                spawn_ringing_ack(state, &addr);
                 true
             }
+        }
+        // The peer device confirmed it is ringing. Only an
+        // unanswered outgoing call to that peer (or a fork
+        // leg of the dialled identity) may show Ringing; a
+        // late ack after answer/terminal changes nothing.
+        CallSignaling::Ringing => {
+            let fork_leg = call_fork_snapshot(state)
+                .is_some_and(|fork| fork.is_leg(&peer_id) && fork.winner().is_none());
+            let changed = state.call.lock().is_ok_and(|mut guard| {
+                guard.as_mut().is_some_and(|call| {
+                    (call.peer_id == peer_id || fork_leg) && call.mark_peer_ringing()
+                })
+            });
+            if changed {
+                info!("peer device {peer_id} confirmed ringing");
+            }
+            changed
         }
         // Answer / ICE / screen-share act on the single
         // stored peer connection, so they are only honoured
@@ -18354,10 +18422,19 @@ fn promote_waiting_call(state: &Arc<AppState>) {
         .and_then(|mut guard| guard.take());
     let Some(offer) = offer else { return };
     let peer_id = offer.peer_id.clone();
+    let offer_addr = offer.addr.clone();
+    let mut promoted = false;
     if let Ok(mut guard) = state.pending_call_offer.lock()
         && guard.is_none()
     {
         *guard = Some(offer);
+        promoted = true;
+    }
+    if !promoted {
+        // Ringing slot was taken after all: the offer
+        // stays un-rung, so no ringtone and no ringing ack
+        // may claim otherwise.
+        return;
     }
     if notification_profiles_app::call_suppressed_for_peer(state, &peer_id) {
         info!("promoted waiting call ring silenced by notification profile");
@@ -18368,6 +18445,9 @@ fn promote_waiting_call(state: &Arc<AppState>) {
             .start_ringing(&display_name_for(state, &peer_id));
     }
     push::sync_incoming_call_notification(state);
+    // Now actually ringing: ack the caller (their screen
+    // moves Calling -> Ringing only on this).
+    spawn_ringing_ack(state, &offer_addr);
     info!("waiting call from {peer_id} promoted to incoming");
 }
 
@@ -27320,11 +27400,42 @@ pub(crate) fn pick_files_to_send(gallery: bool) -> anyhow::Result<PickedFiles> {
     }
     #[cfg(target_os = "android")]
     {
-        match crate::android::pick_multiple_files_blocking(gallery)
-            .map_err(|e| anyhow::anyhow!("file picker failed: {e}"))?
-        {
-            Some(paths) => Ok(PickedFiles::TempPaths(paths)),
-            None => Ok(PickedFiles::TempPaths(Vec::new())),
+        match crate::android::pick_multiple_files_blocking(gallery) {
+            Ok(Some(paths)) => Ok(PickedFiles::TempPaths(paths)),
+            Ok(None) => Ok(PickedFiles::TempPaths(Vec::new())),
+            // A picker is genuinely on screen: never stack
+            // the fallback over it.
+            Err(e) if e == "the file picker is already open" => {
+                Err(anyhow::anyhow!("file picker failed: {e}"))
+            }
+            // The multi-select route failed to open (or
+            // died mid-pick): fall back to the single-file
+            // system picker instead of dead-ending the tap
+            // with an error. One file now beats no picker;
+            // Add more appends further picks as usual.
+            Err(e) => {
+                warn!("multi-select picker failed ({e}); single-file fallback");
+                let dialog = if gallery {
+                    robius_file_picker::FileDialog::new().add_filter(
+                        "Photo or video",
+                        &["jpg", "jpeg", "png", "webp", "gif", "mp4", "webm", "mov"],
+                    )
+                } else {
+                    robius_file_picker::FileDialog::new()
+                };
+                let local = run_picker_blocking(|tx| {
+                    dialog.pick_file(move |result| {
+                        let _ = tx.send(local_file_from_picked(result));
+                    })
+                })
+                .map_err(|fallback| {
+                    anyhow::anyhow!("file picker failed: {e}; fallback: {fallback}")
+                })?;
+                match local {
+                    Some(local) => Ok(PickedFiles::Local(vec![local])),
+                    None => Ok(PickedFiles::Local(Vec::new())),
+                }
+            }
         }
     }
     #[cfg(not(any(
@@ -30204,9 +30315,10 @@ fn start_call_with_kind(
             if let Ok(mut stored) = state.peer_connection.lock() {
                 *stored = Some(pc);
             }
-            if let Err(e) = call.connect() {
-                warn!("call could not move to Connecting: {e}");
-            }
+            // The session stays Connecting ("Calling") until
+            // the peer device's ringing ack — no optimistic
+            // Ringing, and no Connecting-before-answer claim
+            // beyond the dial itself.
             // The address was checked before setup, so it is known here.
             if let Some(addr) = &peer_addr {
                 // Call forking: ring every known device of
@@ -30558,6 +30670,57 @@ pub(crate) fn open_group_leg_envelope(
             None
         }
     }
+}
+
+/// Send the ringing ack without blocking the node task on
+/// a dial that may take seconds (hard CGNAT), and keep
+/// re-acking while this offer is still ringing here: a
+/// single lost ack would otherwise strand the caller on
+/// "Calling" for the whole ring — their offer retransmit
+/// is byte-identical and replay-rejected here, so it can
+/// never trigger a fresh ack on its own. Each attempt is
+/// freshly sealed (new signalling sequence, so a landed
+/// earlier ack makes later ones harmless idempotent
+/// duplicates, never replay drops that matter), relay
+/// fallback on unconfirmed direct dials, and the loop
+/// stops the moment delivery confirms or the pending
+/// offer settles (accept / decline / expiry).
+fn spawn_ringing_ack(state: &Arc<AppState>, addr: &iroh::EndpointAddr) {
+    let state = state.clone();
+    let addr = addr.clone();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        for (attempt, delay_secs) in [0_u64, 2, 4, 8, 15].into_iter().enumerate() {
+            if delay_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            }
+            let still_ringing = state.pending_call_offer.lock().is_ok_and(|guard| {
+                guard.as_ref().is_some_and(|offer| {
+                    offer.peer_id == addr.id.to_string() && !offer.is_expired(now_millis())
+                })
+            });
+            if !still_ringing {
+                return;
+            }
+            let Some(bytes) = seal_signaling_bytes(&state, &addr, &CallSignaling::Ringing) else {
+                warn!("could not seal ringing ack for {}", addr.id);
+                return;
+            };
+            let outcome = state.send_envelope_async_outcome(&addr, &bytes).await;
+            if outcome == SendOutcome::Sent {
+                return;
+            }
+            info!(
+                "ringing ack attempt {} to {} unconfirmed ({outcome:?}); relay + retry",
+                attempt + 1,
+                addr.id
+            );
+            relay_forward_app::send_signaling_via_relay(&state, &addr.id.to_string(), &bytes);
+            if outcome == SendOutcome::NodeGone {
+                return;
+            }
+        }
+    });
 }
 
 /// Wake-ping a peer for a live call (offer/answer): a
@@ -33837,6 +34000,13 @@ pub fn run_app() -> anyhow::Result<()> {
     // the virtual accessibility hierarchy before first paint so
     // the busy shell itself is already announceable.
     talkback_bridge_app::install(&app);
+    // Root Back -> exit confirmation dialog (Slint handle-back);
+    // confirm quits the event loop. Wired before startup so it
+    // works even on the busy shell / unlock screen. On Android
+    // android_main exits the process once the loop returns.
+    app.on_exit_app(|| {
+        let _ = slint::quit_event_loop();
+    });
     app.set_busy_text(SharedString::from(localise_ui("Starting…")));
     app.set_status_text(SharedString::from(localise_ui("Starting…")));
     let weak = app.as_weak();
@@ -38299,6 +38469,62 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_video_rings_only_on_peer_ack() {
+        let local_id = iroh::SecretKey::generate().public().to_string();
+        let (state, peer_state, peer, _dir, _peer_dir) = call_test_states(&local_id);
+        // We dialled a video call: Connecting ("Calling"),
+        // never an optimistic Ringing.
+        let mut call = CallSession::outgoing(peer.to_string(), MediaKind::Video);
+        assert_eq!(call.state, CallState::Connecting);
+        assert!(!call.peer_ringing);
+        if let Ok(mut guard) = state.call.lock() {
+            *guard = Some(call.clone());
+        }
+        // Seal our offer and open it on the peer side, so
+        // their ringing ack binds to this exact offer.
+        let offer = state
+            .runtime
+            .block_on(async {
+                let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+                add_audio_track(&pc).await.unwrap();
+                add_video_track(&pc).await.unwrap();
+                create_offer(&pc).await
+            })
+            .unwrap();
+        assert!(offer.has_video());
+        let plain =
+            seal_signaling_envelope(&state, &peer.to_string(), &CallSignaling::Offer(offer))
+                .expect("offer seals");
+        let opened =
+            open_signaling_envelope(&peer_state, &local_id, &plain).expect("peer opens our offer");
+        assert!(matches!(opened, CallSignaling::Offer(_)));
+        // Peer device rings and acks; only now Ringing.
+        let ack_plain = seal_signaling_envelope(&peer_state, &local_id, &CallSignaling::Ringing)
+            .expect("ringing ack seals bound to our offer");
+        let ack = open_signaling_envelope(&state, &peer.to_string(), &ack_plain)
+            .expect("ringing ack opens");
+        assert!(
+            state
+                .runtime
+                .block_on(handle_call_signaling(&state, &peer, ack))
+        );
+        call = state.call.lock().unwrap().clone().unwrap();
+        assert_eq!(call.state, CallState::Ringing);
+        assert!(call.peer_ringing);
+        assert_eq!(call.media, MediaKind::Video);
+        // A duplicate ack changes nothing.
+        let ack_plain = seal_signaling_envelope(&peer_state, &local_id, &CallSignaling::Ringing)
+            .expect("duplicate ack seals");
+        let ack = open_signaling_envelope(&state, &peer.to_string(), &ack_plain)
+            .expect("duplicate ack opens");
+        assert!(
+            !state
+                .runtime
+                .block_on(handle_call_signaling(&state, &peer, ack))
+        );
+    }
+
+    #[test]
     fn ringing_caller_ice_is_buffered_then_flushed_on_accept() {
         let local_id = iroh::SecretKey::generate().public().to_string();
         let (state, caller_state, peer, _dir, _caller_dir) = call_test_states(&local_id);
@@ -39720,6 +39946,14 @@ mod localise_ui_tests {
         // and would race this test either way.
         let bn = |message: &str| localise_ui_text_bn(message, true);
         assert_eq!(bn("Sending…"), "পাঠানো হচ্ছে…");
+        assert_eq!(
+            bn("file picker failed: the file picker is already open"),
+            "ফাইল বাছাই ইতিমধ্যে খোলা আছে"
+        );
+        assert_eq!(
+            bn("file picker failed: could not open the file picker: no VM"),
+            "ফাইল বাছাই খোলা যায়নি: no VM"
+        );
         assert_eq!(bn("invalid group id"), "অবৈধ গ্রুপ আইডি");
         assert_eq!(bn("Owner"), "মালিক");
         assert_eq!(bn("is typing…"), "লিখছেন…");
