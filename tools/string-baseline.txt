@@ -450,6 +450,7 @@ linked-devices-heading
 linked-devices-title
 live-location-note
 load-older
+loading-chats
 loading-identity
 location-precision-area
 location-precision-city

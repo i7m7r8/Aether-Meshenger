@@ -113,6 +113,7 @@ crates/aether-app/src/safety_change_app.rs	181
 crates/aether-app/src/search_filters_app.rs	182
 crates/aether-app/src/search_history_app.rs	350
 crates/aether-app/src/sos_app.rs	564
+crates/aether-app/src/startup_cache_app.rs	108
 crates/aether-app/src/storage_usage_app.rs	551
 crates/aether-app/src/stories_app.rs	1190
 crates/aether-app/src/story_dht_app.rs	364
