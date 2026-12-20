@@ -214,6 +214,15 @@ pub enum MailboxPayloadKind {
     /// gates, kept seeded until ack/expiry. See
     /// `crate::group_leave`.
     LeaveFrame,
+    /// Sealed 1:1 call-signalling frame (offer/answer,
+    /// `AESS01` ratchet frame bytes), deposited when the
+    /// direct dial and the volunteer relay both fail to
+    /// reach the peer (backgrounded / hard CGNAT). Short
+    /// TTL (ring window); fetched + handled through the
+    /// exact live signalling gates (hybrid signature,
+    /// replay, accepted-contact ring check), so a deposit
+    /// can never ring anyone the live copy could not.
+    CallSignalFrame,
 }
 
 impl MailboxPayloadKind {
@@ -226,6 +235,7 @@ impl MailboxPayloadKind {
             Self::MediaBytes => 5,
             Self::KeyRotationGossipFrame => 6,
             Self::LeaveFrame => 7,
+            Self::CallSignalFrame => 8,
         }
     }
     fn from_byte(byte: u8) -> Result<Self> {
@@ -237,6 +247,7 @@ impl MailboxPayloadKind {
             5 => Ok(Self::MediaBytes),
             6 => Ok(Self::KeyRotationGossipFrame),
             7 => Ok(Self::LeaveFrame),
+            8 => Ok(Self::CallSignalFrame),
             other => Err(invalid(format!("unknown mailbox payload kind {other}"))),
         }
     }
