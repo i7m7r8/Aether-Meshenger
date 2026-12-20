@@ -3779,17 +3779,34 @@ pub(crate) fn load_app_class_current<'local>(
     unsafe { load_app_class(env, activity_raw, name) }
 }
 
-/// Start `org.aether.MultiPickActivity`; false when a pick
-/// is already in flight or the activity cannot start.
+/// Why a multi-pick could not start. The distinction is
+/// load-bearing for the caller: `AlreadyOpen` must not
+/// stack a fallback picker over the live one, while
+/// `Unavailable` (VM/class/JNI failure) is exactly when
+/// the single-file fallback should open instead. The old
+/// `bool` collapsed both into the screenshot's generic
+/// "could not open the file picker" with no recovery.
+#[cfg(target_os = "android")]
+enum MultiPickStart {
+    Started,
+    AlreadyOpen,
+    Unavailable(String),
+}
+
+/// Start `org.aether.MultiPickActivity`.
 /// `gallery` selects the system photo picker (images and
 /// videos); otherwise the document picker (any file).
+/// The Java side reclaims a dead pick (result never
+/// taken, activity never created) itself, so
+/// `AlreadyOpen` means a picker is genuinely on screen
+/// or copying.
 #[cfg(target_os = "android")]
-fn multi_pick_request(gallery: bool) -> bool {
+fn multi_pick_request(gallery: bool) -> MultiPickStart {
     let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
-        return false;
+        return MultiPickStart::Unavailable("no Android activity or Java VM".to_string());
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
         // Safety: live activity reference, borrowed for this frame.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
         // Safety: same live activity reference as above.
@@ -3797,19 +3814,22 @@ fn multi_pick_request(gallery: bool) -> bool {
         env.call_static_method(
             class,
             jni::jni_str!("request"),
-            jni::jni_sig!("(Landroid/app/Activity;Z)Z"),
+            jni::jni_sig!("(Landroid/app/Activity;Z)I"),
             &[
                 jni::objects::JValue::Object(activity.as_ref()),
                 jni::objects::JValue::Bool(gallery),
             ],
         )?
-        .z()
+        .i()
     });
     match outcome {
-        Ok(started) => started,
+        // MultiPickActivity.START_STARTED / START_ALREADY_OPEN.
+        Ok(0) => MultiPickStart::Started,
+        Ok(1) => MultiPickStart::AlreadyOpen,
+        Ok(other) => MultiPickStart::Unavailable(format!("unexpected picker start code {other}")),
         Err(error) => {
             eprintln!("aether: multi-pick request failed: {error}");
-            false
+            MultiPickStart::Unavailable(error.to_string())
         }
     }
 }
@@ -3883,17 +3903,46 @@ fn multi_pick_take_cancelled() {
 /// robius single-file bridge).
 #[cfg(target_os = "android")]
 pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>>, String> {
-    if !multi_pick_request(gallery) {
-        return Err("could not open the file picker".to_string());
+    match multi_pick_request(gallery) {
+        MultiPickStart::Started => {}
+        MultiPickStart::AlreadyOpen => {
+            return Err("the file picker is already open".to_string());
+        }
+        MultiPickStart::Unavailable(detail) => {
+            return Err(format!("could not open the file picker: {detail}"));
+        }
     }
+    // Consecutive unreachable polls. One transient JNI
+    // failure mid-pick must not abandon a picker the user
+    // is looking at (and strand its result, which used to
+    // wedge every later pick); ~5 s of them is a real
+    // failure, reported honestly, never a fabricated
+    // cancel.
+    let mut unreachable_polls = 0_u32;
     loop {
         // 0 pending, 1 done, 2 cancelled, 3 error (see
-        // MultiPickActivity). A missing VM mid-pick is an
-        // error, never a fabricated cancel.
+        // MultiPickActivity).
         match multi_pick_state() {
-            0 => std::thread::sleep(std::time::Duration::from_millis(100)),
+            0 => {
+                unreachable_polls = 0;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             1 => {
-                let Some(joined) = multi_pick_take_string(jni::jni_str!("takePathsJoined")) else {
+                // Retry the read briefly: the result is
+                // already terminal Java-side, so a transient
+                // JNI failure here must not throw the picks
+                // away. takePathsJoined clears on success
+                // only from Rust's point of view — a failed
+                // call leaves the paths in place to re-read.
+                let mut joined = None;
+                for _ in 0..5 {
+                    joined = multi_pick_take_string(jni::jni_str!("takePathsJoined"));
+                    if joined.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                let Some(joined) = joined else {
                     // Reset the Java side even though reading
                     // the result failed, or ACTIVE stays set
                     // and every later pick refuses to open.
@@ -3905,6 +3954,12 @@ pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>
                     .filter(|line| !line.is_empty())
                     .map(PathBuf::from)
                     .collect();
+                if paths.is_empty() {
+                    // Done with no paths means the result was
+                    // already taken/cleared by a failed read;
+                    // report it instead of faking a cancel.
+                    return Err("could not read the picked files".to_string());
+                }
                 return Ok(Some(paths));
             }
             2 => {
@@ -3918,8 +3973,12 @@ pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>
                 return Err(message);
             }
             _ => {
-                multi_pick_take_cancelled();
-                return Err("the file picker closed without answering".to_string());
+                unreachable_polls += 1;
+                if unreachable_polls >= 50 {
+                    multi_pick_take_cancelled();
+                    return Err("the file picker closed without answering".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     }
