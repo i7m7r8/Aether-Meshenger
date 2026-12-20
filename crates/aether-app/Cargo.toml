@@ -231,6 +231,10 @@ name = "android.permission.FOREGROUND_SERVICE_CAMERA"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"
 [[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_PHONE_CALL"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_OWN_CALLS"
+[[package.metadata.android.uses_permission]]
 name = "android.permission.CAMERA"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.RECORD_AUDIO"

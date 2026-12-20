@@ -67,6 +67,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Ringing-call foreground service: the phoneCall type lets
+         CallService hold foreground importance + wake lock while
+         an incoming call rings, before answer and before any
+         mic/camera permission exists. MANAGE_OWN_CALLS is the
+         normal permission Android requires for that type. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <!-- Partial wake lock held only by CallService during an
          active call (bounded 12 h acquire, released on destroy).
          Normal permission. No other wake lock is taken anywhere:
@@ -194,16 +201,18 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
-        <!-- Foreground service for active calls, started from Rust
-             via startForegroundService (crates/aether-app/src/android.rs).
-             microphone|camera matches what a call uses; the service
+        <!-- Foreground service for ringing and active calls, started
+             from Rust via startForegroundService
+             (crates/aether-app/src/android.rs).
+             phoneCall while ringing (no mic/camera claim before
+             answer), microphone|camera once active; the service
              holds a bounded partial wake lock and posts an ongoing
              call notification. Not exported: only this app starts
              it. This is the only foreground service: there is no
              background messaging/node service. -->
         <service
             android:name="org.aether.CallService"
-            android:foregroundServiceType="microphone|camera|mediaProjection"
+            android:foregroundServiceType="phoneCall|microphone|camera|mediaProjection"
             android:exported="false" />
 
         <!-- Transparent activity for the MediaProjection permission

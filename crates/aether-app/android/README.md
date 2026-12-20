@@ -205,12 +205,17 @@ are compiled into DEX by cargo-apk2 (`java_sources =
 `javac` + `d8`, so the CI runner needs a JDK):
 
 - `CallService.java` — a manifest-declared foreground `Service`
-  for active calls. Started from Rust (`start_call_service` /
+  for ringing and active calls. Started from Rust
+  (`start_ringing_call_service` / `start_call_service` /
   `stop_call_service` in `src/android.rs`, via
-  `startForegroundService`). Holds a partial wake lock and posts
-  an ongoing call notification (channel `aether-call`), so a call
-  survives the app being backgrounded. `foregroundServiceType=
-  "microphone|camera"` in the manifest.
+  `startForegroundService`; the full-screen incoming-call
+  activity also starts the ringing form). Holds a partial wake
+  lock and posts an ongoing call notification (channel
+  `aether-call`), so a call survives the app being backgrounded
+  from the first ring, not only after answer.
+  `foregroundServiceType="phoneCall|microphone|camera|mediaProjection"`
+  in the manifest: phoneCall only while ringing (no mic/camera
+  permission needed before answer), the rest once active.
 - `ScreenCaptureActivity.java` — a transparent activity for the
   MediaProjection permission flow. Started from Rust
   (`start_android_screen_capture`), it shows only the system
@@ -257,7 +262,9 @@ Declared in `AndroidManifest.xml` and mirrored in
   `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE` (the Wi-Fi
   multicast lock mDNS needs), `FOREGROUND_SERVICE` plus the typed
   `FOREGROUND_SERVICE_MICROPHONE` / `FOREGROUND_SERVICE_CAMERA` /
-  `FOREGROUND_SERVICE_MEDIA_PROJECTION`.
+  `FOREGROUND_SERVICE_MEDIA_PROJECTION` /
+  `FOREGROUND_SERVICE_PHONE_CALL` + `MANAGE_OWN_CALLS` (the
+  ringing-call foreground type).
 - Runtime (requested from Rust at startup, see `src/android.rs`):
   `CAMERA`, `RECORD_AUDIO` (calls), `POST_NOTIFICATIONS` (API 33+),
   `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` / `READ_MEDIA_AUDIO`

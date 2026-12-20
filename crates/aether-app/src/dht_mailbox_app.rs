@@ -478,7 +478,7 @@ pub(crate) async fn publish_queued(
     match publish_payload_streaming(
         &dht,
         MailboxStreamingDeposit {
-            secret: &secret,
+            secret: &*secret,
             from_peer: &state.local_peer_id,
             to_peer: peer_id,
             slot,
@@ -833,7 +833,7 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht)
         };
         let slot_state = read_manifest_slot(
             dht,
-            &secret,
+            &*secret,
             &state.local_peer_id,
             &entry.to_peer,
             entry.epoch,
@@ -903,7 +903,7 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
         );
         match read_manifest_slot(
             dht,
-            &secret,
+            &*secret,
             &state.local_peer_id,
             &peer_id,
             epoch,
@@ -943,7 +943,7 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
         };
         let outcome = ensure_seeded(
             dht,
-            &secret,
+            &*secret,
             &state.local_peer_id,
             &mut book.entries[outbox_index],
             &mut seed_entries[seed_index],
@@ -1002,12 +1002,13 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                 let dht = dht.clone();
                 let semaphore = semaphore.clone();
                 let peer = peer.clone();
+                let secret = secret.clone();
                 let local = state.local_peer_id.clone();
                 joins.spawn(async move {
                     let _permit = semaphore.acquire_owned().await.ok()?;
                     let slot_state = read_manifest_slot(
                         &dht,
-                        &secret,
+                        &*secret,
                         &peer,
                         &local,
                         check_epoch,
@@ -1020,7 +1021,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                         ManifestSlotState::Manifest(manifest) => Some(SlotHit {
                             order,
                             peer,
-                            secret,
+                            secret: *secret,
                             epoch: check_epoch,
                             slot,
                             manifest,
@@ -1080,7 +1081,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             if manifest.kind == MailboxPayloadKind::SosFrame || peer_may_use_mailbox(state, &peer) {
                 let _ = ack_manifest_slot(
                     dht,
-                    &secret,
+                    &*secret,
                     &peer,
                     &state.local_peer_id,
                     check_epoch,
@@ -1096,7 +1097,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             // Media streams into a spool file; ack
             // only after successful finalize.
             let outcome =
-                fetch_media_deposit(state, dht, &secret, &peer, check_epoch, &manifest).await;
+                fetch_media_deposit(state, dht, &*secret, &peer, check_epoch, &manifest).await;
             if outcome == IngestOutcome::Landed {
                 landed += 1;
                 messages_changed = true;
@@ -1104,7 +1105,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                 inbox_changed = true;
                 let _ = ack_manifest_slot(
                     dht,
-                    &secret,
+                    &*secret,
                     &peer,
                     &state.local_peer_id,
                     check_epoch,
@@ -1121,7 +1122,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
         }
         match fetch_payload(
             dht,
-            &secret,
+            &*secret,
             &peer,
             &state.local_peer_id,
             check_epoch,
@@ -1146,7 +1147,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                     // refused deposit confirms nothing.
                     let _ = ack_manifest_slot(
                         dht,
-                        &secret,
+                        &*secret,
                         &peer,
                         &state.local_peer_id,
                         check_epoch,
@@ -1645,7 +1646,7 @@ async fn publish_and_register_deposit(
     let (receipt, seq, published_millis, expires_millis) = match publish_payload_streaming(
         dht,
         MailboxStreamingDeposit {
-            secret: &secret,
+            secret: &*secret,
             from_peer: &state.local_peer_id,
             to_peer: recipient,
             slot,

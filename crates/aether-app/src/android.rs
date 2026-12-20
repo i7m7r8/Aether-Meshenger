@@ -135,6 +135,8 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.FOREGROUND_SERVICE_CAMERA",
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+    "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+    "android.permission.MANAGE_OWN_CALLS",
     "android.permission.CAMERA",
     "android.permission.RECORD_AUDIO",
     "android.permission.POST_NOTIFICATIONS",
@@ -213,7 +215,13 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.FOREGROUND_SERVICE_CAMERA",
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
-    // CallService's bounded partial wake lock (active calls only).
+    // Ringing-call foreground service type (phoneCall): lets
+    // CallService hold wake importance while a call rings,
+    // before any mic/camera permission exists. MANAGE_OWN_CALLS
+    // is the normal permission Android requires for that type.
+    "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+    "android.permission.MANAGE_OWN_CALLS",
+    // CallService's bounded partial wake lock (ringing + active calls).
     "android.permission.WAKE_LOCK",
     // Incoming-call vibration in vibrate ringer mode.
     "android.permission.VIBRATE",
@@ -3029,7 +3037,31 @@ pub fn start_call_service(video: bool) -> bool {
         return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    call_service_via_vm(&vm, activity_raw, true, video)
+    call_service_via_vm(&vm, activity_raw, true, video, false)
+}
+
+/// Start the foreground service for a *ringing* incoming call,
+/// before answer: the phoneCall foreground type (no mic/camera
+/// claim, so no runtime permission is needed) plus the bounded
+/// partial wake lock keep the process at foreground importance
+/// for the whole ring window, so Android cannot freeze or kill
+/// it between offer and answer. Answering upgrades the same
+/// service via [`start_call_service`]. Returns `false` when the
+/// start is refused (background-start restriction, activity not
+/// published yet); the caller retries with backoff — a refusal
+/// while backgrounded usually succeeds once the full-screen
+/// incoming-call surface or the app comes forward.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn start_ringing_call_service(video: bool) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    call_service_via_vm(&vm, activity_raw, true, video, true)
 }
 
 /// Stop the foreground call service. Returns `false` when the
@@ -3044,7 +3076,7 @@ pub fn stop_call_service() -> bool {
         return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    call_service_via_vm(&vm, activity_raw, false, false)
+    call_service_via_vm(&vm, activity_raw, false, false, false)
 }
 
 /// Start or stop `org.aether.CallService` over JNI (see
@@ -3055,6 +3087,7 @@ fn call_service_via_vm(
     activity_raw: jni::sys::jobject,
     start: bool,
     video: bool,
+    ringing: bool,
 ) -> bool {
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
         // Safety: `activity_raw` is the live activity reference,
@@ -3082,6 +3115,19 @@ fn call_service_via_vm(
                 &[
                     jni::objects::JValue::Object(extra_video.as_ref()),
                     jni::objects::JValue::Bool(video),
+                ],
+            )?
+            .l()?;
+            // CallService.EXTRA_RINGING: phoneCall type only,
+            // no mic/camera claim before answer.
+            let extra_ringing = env.new_string("org.aether.CALL_RINGING")?;
+            env.call_method(
+                &intent,
+                jni::jni_str!("putExtra"),
+                jni::jni_sig!("(Ljava/lang/String;Z)Landroid/content/Intent;"),
+                &[
+                    jni::objects::JValue::Object(extra_ringing.as_ref()),
+                    jni::objects::JValue::Bool(ringing),
                 ],
             )?
             .l()?;
@@ -4173,6 +4219,8 @@ mod tests {
             "android.permission.FOREGROUND_SERVICE_MICROPHONE",
             "android.permission.FOREGROUND_SERVICE_CAMERA",
             "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+            "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+            "android.permission.MANAGE_OWN_CALLS",
             "android.permission.CHANGE_WIFI_MULTICAST_STATE",
         ] {
             assert!(

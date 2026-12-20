@@ -79,6 +79,7 @@ public class IncomingCallActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         showing = new WeakReference<>(this);
         render(getIntent());
+        startRingingService(getIntent());
         handler.postDelayed(finishRunnable, FINISH_AFTER_MILLIS);
     }
 
@@ -88,6 +89,7 @@ public class IncomingCallActivity extends Activity {
         setIntent(intent);
         showing = new WeakReference<>(this);
         render(intent);
+        startRingingService(intent);
         handler.removeCallbacks(finishRunnable);
         handler.postDelayed(finishRunnable, FINISH_AFTER_MILLIS);
     }
@@ -107,6 +109,28 @@ public class IncomingCallActivity extends Activity {
         IncomingCallActivity activity = ref == null ? null : ref.get();
         if (activity != null && !activity.isFinishing()) {
             activity.runOnUiThread(activity::finish);
+        }
+    }
+
+    /**
+     * Hold foreground importance + wake lock for the ring
+     * window. Rust starts the same service when the offer
+     * arrives, but a background start can be refused on
+     * Android 12+; this activity coming forward is the
+     * exemption that makes the retry succeed, so it starts
+     * the ringing service itself instead of hoping the next
+     * Rust poll lands in time.
+     */
+    private void startRingingService(Intent intent) {
+        boolean video = intent != null
+                && intent.getBooleanExtra(PushNotifications.EXTRA_VIDEO, false);
+        Intent service = new Intent(this, CallService.class)
+                .putExtra(CallService.EXTRA_RINGING, true)
+                .putExtra(CallService.EXTRA_VIDEO, video);
+        try {
+            startForegroundService(service);
+        } catch (Exception e) {
+            Log.w(TAG, "starting ringing call service failed", e);
         }
     }
 

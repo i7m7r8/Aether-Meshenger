@@ -6,14 +6,17 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
 /**
- * Foreground service for an active call.
+ * Foreground service for a ringing or active call.
  *
  * Started from Rust ({@code start_call_service} in
  * crates/aether-app/src/android.rs) via
@@ -34,15 +37,27 @@ import android.util.Log;
  * never granted — exactly the state of a user who only ever
  * made audio calls. On API 26-28 the untyped overload is used.
  *
+ * While ringing (before answer, {@link #EXTRA_RINGING}) the
+ * service claims only the phoneCall type: no microphone or
+ * camera runtime permission exists yet, and claiming those
+ * types would throw on Android 14+ exactly when the call must
+ * not be missed. The ringing service is START_STICKY with a
+ * persisted deadline: if the process is killed mid-ring the
+ * system restarts it, it re-promotes and holds the wake lock
+ * until the ring deadline, and tapping its notification
+ * relaunches the app, whose persisted ringing episode plus
+ * the caller's offer retransmit re-rings the call. It stops
+ * itself at the deadline so a dead ring never lingers.
+ *
  * Declared in android/AndroidManifest.xml with
- * {@code foregroundServiceType="microphone|camera|mediaProjection"}:
+ * {@code foregroundServiceType="phoneCall|microphone|camera|mediaProjection"}:
  * the mediaProjection type is claimed only while screen
  * sharing (Android 14+ refuses to create a VirtualDisplay
  * unless a foreground service of that type is running).
  * {@code android:exported="false"}: only this app starts it.
  *
  * <p>Honesty: this is the ONLY foreground service the app runs,
- * and only for an active call. There is no messaging/node
+ * and only for a ringing or active call. There is no messaging/node
  * foreground service keeping the P2P node alive in the
  * background — when the app is closed, delivery depends on a
  * UnifiedPush wake or the next app open, and the UI must not
@@ -59,6 +74,19 @@ public class CallService extends Service {
 
     /** Start-intent extra: true while screen sharing. */
     public static final String EXTRA_SCREEN = "org.aether.CALL_SCREEN";
+
+    /** Start-intent extra: true while an incoming call rings. */
+    public static final String EXTRA_RINGING = "org.aether.CALL_RINGING";
+
+    private static final String PREFS = "aether-call-service";
+    private static final String PREF_RINGING_DEADLINE = "ringing_deadline_millis";
+
+    /** Ring window (45 s in Rust) plus slack for the answer tap. */
+    private static final long RINGING_WINDOW_MILLIS = 55_000L;
+
+    /** Promote retries inside the ~5 s startForeground deadline. */
+    private static final int MAX_PROMOTE_ATTEMPTS = 6;
+    private static final long PROMOTE_RETRY_MILLIS = 600L;
 
     /**
      * True once {@link #promote} has actually claimed the
@@ -90,6 +118,19 @@ public class CallService extends Service {
 
     private PowerManager.WakeLock wakeLock;
 
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private Notification pendingNotification;
+    private boolean pendingVideo;
+    private boolean pendingScreen;
+    private boolean pendingRinging;
+    private int pendingStartId;
+    private int promoteAttempts;
+    private final Runnable promoteRetry = this::retryPromote;
+    private final Runnable ringingDeadlineStop = () -> {
+        clearRingingDeadline();
+        stopSelf();
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -105,10 +146,66 @@ public class CallService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        boolean ringing;
+        boolean video;
+        boolean screen;
+        if (intent == null) {
+            // START_STICKY restart after the process was killed
+            // mid-ring: only a persisted, unexpired ringing
+            // deadline revives the service. Anything else is a
+            // stale restart and stops at once.
+            long deadline = ringingDeadline();
+            if (deadline <= System.currentTimeMillis()) {
+                clearRingingDeadline();
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            ringing = true;
+            video = lastVideo;
+            screen = false;
+        } else {
+            ringing = intent.getBooleanExtra(EXTRA_RINGING, false);
+            video = intent.hasExtra(EXTRA_VIDEO)
+                    ? intent.getBooleanExtra(EXTRA_VIDEO, false)
+                    : lastVideo;
+            screen = intent.getBooleanExtra(EXTRA_SCREEN, false);
+        }
+        lastVideo = video;
+        if (ringing) {
+            persistRingingDeadline(
+                    System.currentTimeMillis() + RINGING_WINDOW_MILLIS);
+            handler.removeCallbacks(ringingDeadlineStop);
+            handler.postDelayed(ringingDeadlineStop, RINGING_WINDOW_MILLIS);
+        } else {
+            // Answered / outgoing: the active call owns the
+            // service now; the ring deadline no longer applies.
+            clearRingingDeadline();
+            handler.removeCallbacks(ringingDeadlineStop);
+        }
         // startForeground FIRST: it has a ~5 second deadline, and
         // nothing (least of all the wake lock) may throw before it.
         // Tap returns to the call screen; before this the
         // ongoing notification was a dead end.
+        Notification notification = buildNotification(ringing);
+        pendingNotification = notification;
+        pendingVideo = video;
+        pendingScreen = screen;
+        pendingRinging = ringing;
+        pendingStartId = startId;
+        promoteAttempts = 0;
+        handler.removeCallbacks(promoteRetry);
+        if (!tryPromote()) {
+            // A refused type claim (permission revoked mid-ring,
+            // background-start race) gets bounded retries inside
+            // the startForeground deadline instead of one shot:
+            // the refusal is often transient (the full-screen
+            // surface coming forward grants the exemption).
+            handler.postDelayed(promoteRetry, PROMOTE_RETRY_MILLIS);
+        }
+        return ringing ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private Notification buildNotification(boolean ringing) {
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         PendingIntent contentIntent = launch == null ? null : PendingIntent.getActivity(
                 this, NOTIFICATION_ID,
@@ -116,8 +213,8 @@ public class CallService extends Service {
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("AetherMesh call")
-                .setContentText("Call in progress")
+                .setContentTitle(ringing ? "Incoming AetherMesh call" : "AetherMesh call")
+                .setContentText(ringing ? "Ringing" : "Call in progress")
                 .setSmallIcon(android.R.drawable.ic_menu_call)
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -126,39 +223,69 @@ public class CallService extends Service {
         if (contentIntent != null) {
             builder.setContentIntent(contentIntent);
         }
-        Notification notification = builder.build();
-        boolean video = intent != null && intent.hasExtra(EXTRA_VIDEO)
-                ? intent.getBooleanExtra(EXTRA_VIDEO, false)
-                : lastVideo;
-        lastVideo = video;
-        boolean screen = intent != null && intent.getBooleanExtra(EXTRA_SCREEN, false);
-        if (!promote(notification, video, screen)) {
-            // No type combination was accepted (permission
-            // revoked mid-call, background-start refusal):
-            // stop rather than crash the app or linger as a
-            // started service that never promoted — Android
-            // kills the process for the latter. The call
-            // itself continues in-process; it just loses
-            // foreground importance, which Rust's call
-            // diagnostics already surface as a risk.
-            stopSelf(startId);
-            return START_NOT_STICKY;
+        return builder.build();
+    }
+
+    private void retryPromote() {
+        if (pendingNotification == null) {
+            return;
+        }
+        if (tryPromote()) {
+            return;
+        }
+        if (promoteAttempts >= MAX_PROMOTE_ATTEMPTS) {
+            // No type combination was accepted after retries:
+            // stop rather than linger as a started service that
+            // never promoted — Android kills the process for
+            // the latter. Rust's poll retries the start with
+            // backoff while the call still rings.
+            stopSelf(pendingStartId);
+            return;
+        }
+        handler.postDelayed(promoteRetry, PROMOTE_RETRY_MILLIS);
+    }
+
+    private boolean tryPromote() {
+        promoteAttempts++;
+        if (!promote(pendingNotification, pendingVideo, pendingScreen,
+                pendingRinging)) {
+            return false;
         }
         if (wakeLock != null) {
             try {
                 // Bounded acquire, re-armed on every start: a
                 // leaked lock can never drain the battery forever.
+                // Ringing holds it only for the ring window.
                 if (wakeLock.isHeld()) {
                     wakeLock.release();
                 }
-                wakeLock.acquire(WAKE_LOCK_TIMEOUT_MILLIS);
+                wakeLock.acquire(pendingRinging
+                        ? RINGING_WINDOW_MILLIS + 30_000L
+                        : WAKE_LOCK_TIMEOUT_MILLIS);
             } catch (SecurityException e) {
                 // WAKE_LOCK permission missing/revoked: the call
                 // continues under foreground importance alone.
                 // Never crash the service for the lock.
             }
         }
-        return START_NOT_STICKY;
+        return true;
+    }
+
+    private long ringingDeadline() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        return prefs.getLong(PREF_RINGING_DEADLINE, 0L);
+    }
+
+    private void persistRingingDeadline(long deadlineMillis) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putLong(PREF_RINGING_DEADLINE, deadlineMillis)
+                .apply();
+    }
+
+    private void clearRingingDeadline() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove(PREF_RINGING_DEADLINE)
+                .apply();
     }
 
     /**
@@ -173,7 +300,8 @@ public class CallService extends Service {
      * comes forward) instead of crashing the process with
      * an uncaught SecurityException.
      */
-    private boolean promote(Notification notification, boolean video, boolean screen) {
+    private boolean promote(Notification notification, boolean video, boolean screen,
+            boolean ringing) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             try {
                 startForeground(NOTIFICATION_ID, notification);
@@ -185,8 +313,26 @@ public class CallService extends Service {
                 return false;
             }
         }
+        int phoneCall = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL : 0;
         int microphone = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-        int wanted = microphone;
+        if (ringing) {
+            // PhoneCall only: no mic/camera claim exists to
+            // refuse before answer. Pre-API-30 has no phoneCall
+            // type, so microphone is the fallback claim there.
+            int ringingType = phoneCall != 0 ? phoneCall : microphone;
+            try {
+                startForeground(NOTIFICATION_ID, notification, ringingType);
+                screenTypeActive = false;
+                return true;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "startForeground refused for ringing type "
+                        + ringingType, e);
+                screenTypeActive = false;
+                return false;
+            }
+        }
+        int wanted = phoneCall | microphone;
         if (video) {
             wanted |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
         }
@@ -200,23 +346,34 @@ public class CallService extends Service {
         } catch (RuntimeException e) {
             Log.w(TAG, "startForeground refused for type " + wanted, e);
         }
-        if (wanted == microphone) {
-            screenTypeActive = false;
-            return false;
-        }
         // Drop the camera claim first (backgrounded answer),
         // but keep mediaProjection while sharing: without it
         // the VirtualDisplay cannot be created at all.
-        int reduced = microphone;
+        int reduced = phoneCall | microphone;
         if (screen) {
             reduced |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
         }
-        try {
-            startForeground(NOTIFICATION_ID, notification, reduced);
-            screenTypeActive = screen;
-            return true;
-        } catch (RuntimeException e) {
-            Log.w(TAG, "startForeground refused for reduced type " + reduced, e);
+        if (reduced != wanted) {
+            try {
+                startForeground(NOTIFICATION_ID, notification, reduced);
+                screenTypeActive = screen;
+                return true;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "startForeground refused for reduced type " + reduced, e);
+            }
+        }
+        // Mic claim refused too (revoked / while-in-use in the
+        // background): phoneCall alone keeps foreground
+        // importance and the wake lock, so the call is not
+        // killed; audio resumes when permission returns.
+        if (phoneCall != 0) {
+            try {
+                startForeground(NOTIFICATION_ID, notification, phoneCall);
+                screenTypeActive = false;
+                return true;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "startForeground refused for phoneCall type", e);
+            }
         }
         try {
             startForeground(NOTIFICATION_ID, notification, microphone);
@@ -231,6 +388,14 @@ public class CallService extends Service {
 
     @Override
     public void onDestroy() {
+        handler.removeCallbacks(promoteRetry);
+        handler.removeCallbacks(ringingDeadlineStop);
+        pendingNotification = null;
+        // A normal stop (settle / answer upgrade handled by a
+        // fresh start) clears the persisted ring deadline; a
+        // process kill never reaches onDestroy, so the sticky
+        // restart still finds it.
+        clearRingingDeadline();
         screenTypeActive = false;
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
