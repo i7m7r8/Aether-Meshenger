@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use crate::{
     P2pError, Result,
     dht::{DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, endpoint_data_for},
-    protocol::{ALPN, AetherProtocol, HandshakeFrame, IncomingFrame, read_frame, write_frame},
+    protocol::{ALPN, AetherProtocol, HandshakeFrame, IncomingFrame, write_frame},
 };
 
 /// How a node reaches the network.
@@ -311,6 +311,12 @@ impl Node {
     #[expect(clippy::too_many_lines)] // one linear bind sequence: STUN, canonical, fallback, DHT attach
     async fn bind(mode: NodeMode, secret: Option<SecretKey>) -> Result<Self> {
         let (handler, receiver) = AetherProtocol::new(128);
+        // Validate the relay URL before any network contact, so
+        // a malformed URL fails without probing anything.
+        let relay_url = match &mode {
+            NodeMode::CustomRelay { url } => Some(relay_map_for(url)?),
+            _ => None,
+        };
         // STUN before bind (DHT mode only): probe from the
         // canonical port so the NAT mapping matches the socket
         // iroh is about to bind. Local mode contacts nobody.
@@ -330,10 +336,6 @@ impl Node {
                 );
             }
         }
-        let relay_url = match &mode {
-            NodeMode::CustomRelay { url } => Some(relay_map_for(url)?),
-            _ => None,
-        };
         let make_builder = |secret: &Option<SecretKey>| {
             let mut builder = match &mode {
                 NodeMode::WithN0Relay => Endpoint::builder(presets::N0),
@@ -714,6 +716,13 @@ impl Node {
     ) {
         use std::str::FromStr as _;
 
+        // Documented no-op outside WithDht: enforce it, so a
+        // push/relay segment is never parked in endpoint user
+        // data where a lookup service could publish it in a
+        // mode the user did not choose for discovery.
+        if self.mode != NodeMode::WithDht {
+            return;
+        }
         // Encoding failure is a no-op, never a clear: the
         // caller asked to publish something, so wiping the
         // previously published push/relay segments (the old
@@ -853,6 +862,14 @@ impl Node {
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
     ) -> Result<Connection> {
+        if addr.id == self.id() {
+            // Self-dial (own invite, own mDNS service) would
+            // pool a connection to ourselves and deliver our
+            // own frames as if from a peer.
+            return Err(P2pError::InvalidAddress(
+                "refusing to dial own endpoint id".to_string(),
+            ));
+        }
         // Battery/network dial gate: every outbound dial
         // (send, handshake, call signalling, relay) funnels
         // through here, so the cap holds for all of them.
@@ -871,7 +888,7 @@ impl Node {
         );
         let candidates = crate::endpoints::with_canonical_variants(&ranked);
         let mut dial = EndpointAddr::new(addr.id);
-        for relay in addr.relay_urls() {
+        for relay in addr.relay_urls().take(16) {
             // Only relays the user consented to in this mode;
             // see `relay_url_allowed`.
             if relay_url_allowed(&self.mode, relay) {
@@ -1053,8 +1070,14 @@ impl Node {
         // a newcomer after pruning re-checks the pool first
         // (populated above before pruning), so it cannot race
         // into a duplicate dial.
-        if Arc::strong_count(&lock) == 1
-            && let Ok(mut locks) = self.dial_locks.lock()
+        // Count check under the table lock: a newcomer upgrades
+        // the weak entry only while holding that lock, so
+        // checking the count outside it raced — the entry could
+        // be removed while a newcomer already held the Arc,
+        // letting a third caller create a second lock and dial
+        // in parallel.
+        if let Ok(mut locks) = self.dial_locks.lock()
+            && Arc::strong_count(&lock) == 1
             && locks
                 .get(&peer)
                 .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&lock)))
@@ -1179,7 +1202,19 @@ impl Node {
     /// delivery confirmation is the application ack's job,
     /// not this layer's.
     async fn drain_response(recv: &mut iroh::endpoint::RecvStream) -> Result<()> {
-        match Box::pin(tokio::time::timeout(SEND_DRAIN_TIMEOUT, read_frame(recv))).await {
+        // Read at most one byte: the peer handler only finishes
+        // (clean EOF) or resets this stream, it never sends a
+        // response frame. Reading a whole frame here let a
+        // peer make every send allocate up to MAX_FRAME_BYTES
+        // of unsolicited response. Any byte, EOF, or timeout is
+        // "not refused"; only a stream error is a refusal.
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(
+            SEND_DRAIN_TIMEOUT,
+            tokio::io::AsyncReadExt::read(recv, &mut byte),
+        )
+        .await
+        {
             Ok(Ok(_)) | Err(_) => Ok(()),
             Ok(Err(e)) => Err(P2pError::Transport(format!("peer refused the stream: {e}"))),
         }
@@ -1193,9 +1228,19 @@ impl Node {
     /// Returns an error if the payload is over the fragmented
     /// message cap or delivery fails.
     pub async fn send_to_fragmented(&self, addr: EndpointAddr, payload: &[u8]) -> Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) ^ u64::from(std::process::id()) << 32;
+        if payload.is_empty() {
+            return Err(P2pError::Frame("empty frame payload".into()));
+        }
+        // Random 64-bit message id per send. The old
+        // pid+counter id repeated after a process restart with
+        // a reused pid, and the receiver's completed-id cache
+        // then silently dropped the new message's fragments
+        // while the sender reported success.
+        let id = u64::from_be_bytes(
+            iroh::SecretKey::generate().to_bytes()[..8]
+                .try_into()
+                .expect("8-byte slice"),
+        );
         match crate::fragment::split(payload, id)? {
             None => Box::pin(self.send_to(addr, payload)).await,
             Some(fragments) => {
@@ -1216,6 +1261,16 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn send_to(&self, addr: EndpointAddr, payload: &[u8]) -> Result<()> {
+        // Validate before dialing: opening a stream to a peer
+        // only to fail locally on an empty/oversized payload
+        // wastes a handshake and looks like a peer failure.
+        if payload.is_empty() || payload.len() > crate::MAX_FRAME_BYTES {
+            return Err(P2pError::Frame(format!(
+                "frame payload {} bytes out of range 1..={}",
+                payload.len(),
+                crate::MAX_FRAME_BYTES
+            )));
+        }
         let (mut send, mut recv) = self.open_stream(addr).await?;
         write_frame(&mut send, payload).await?;
         send.finish()
@@ -1586,6 +1641,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(node.id(), EndpointId::from(secret.public()));
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_dial_is_refused() {
+        let node = Node::bind_local().await.unwrap();
+        let own = node.addr();
+        assert!(matches!(
+            node.send_to(own, b"hello self").await,
+            Err(P2pError::InvalidAddress(_))
+        ));
         node.shutdown().await.unwrap();
     }
 

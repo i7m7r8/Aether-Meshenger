@@ -21,14 +21,16 @@
 //! [`RelayConsent::default`] forwards nothing and its dispatch
 //! returns no actions for bind attempts.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 
 use crate::relay::{
-    RELAY_FRAME_MAGIC, RelayAction, RelayConsent, RelayControl, RelayDropReason, RelayFeatures,
-    RelayForward, RelayFrame, RelayService, RelaySessionId, RelayStats,
+    DATAGRAM_HEADER_BYTES, FRAME_KIND_DATAGRAM, MAX_POLICY_BYTES_PER_SEC, MAX_POLICY_SESSION_BYTES,
+    MAX_POLICY_SESSION_DURATION, RELAY_FRAME_MAGIC, RelayAction, RelayConsent, RelayControl,
+    RelayDropReason, RelayFeatures, RelayForward, RelayFrame, RelayService, RelaySessionId,
+    RelayStats,
 };
 
 /// Whether `payload` is a relay frame (control or datagram).
@@ -145,6 +147,47 @@ impl RelayRouter {
         if !is_relay_frame(payload) {
             return None;
         }
+        // Datagram flood brake: validate the header shape and
+        // run the service's forwarding checks from the header
+        // alone, before decoding copies up to 1 MiB of
+        // ciphertext. Unknown-session / not-a-party / replay /
+        // rate-limited / oversize datagrams — the flood shapes —
+        // are dropped here at O(1) cost. Only a datagram that
+        // will actually forward is decoded.
+        if payload.get(5) == Some(&FRAME_KIND_DATAGRAM) {
+            // Header: magic(5) kind(1) session(16) seq(8)
+            // direction(1) ciphertext len(4).
+            let header_ok = payload.len() >= DATAGRAM_HEADER_BYTES && {
+                let ciphertext_len = usize::try_from(u32::from_be_bytes(
+                    payload[31..35].try_into().unwrap_or([0; 4]),
+                ))
+                .unwrap_or(usize::MAX);
+                matches!(payload[30], 0 | 1)
+                    && DATAGRAM_HEADER_BYTES.checked_add(ciphertext_len) == Some(payload.len())
+            };
+            if !header_ok {
+                return Some(RelayDispatch {
+                    malformed: true,
+                    ..RelayDispatch::default()
+                });
+            }
+            let mut session_id = [0u8; 16];
+            session_id.copy_from_slice(&payload[6..22]);
+            let seq = u64::from_be_bytes(payload[22..30].try_into().unwrap_or([0; 8]));
+            if let Some(reason) = self.service.precheck_datagram(
+                from,
+                RelaySessionId(session_id),
+                seq,
+                payload[30] == 1,
+                payload.len(),
+                now,
+            ) {
+                return Some(RelayDispatch {
+                    dropped: Some(reason),
+                    ..RelayDispatch::default()
+                });
+            }
+        }
         let Ok(frame) = RelayFrame::from_bytes(payload) else {
             return Some(RelayDispatch {
                 malformed: true,
@@ -197,15 +240,23 @@ pub struct RelayClient {
     features: RelayFeatures,
     presence_ttl: Option<Duration>,
     presence_registered_at: Option<Instant>,
-    bound: Option<BoundCaps>,
-    bound_session: Option<RelaySessionId>,
+    /// Granted caps per bound session, with the instant the
+    /// grant lapses. One client may hold several sessions
+    /// through the same relay; a single caps slot would let
+    /// the second `Bound` silently overwrite the first
+    /// session's caps and a later close clear the wrong one.
+    bound_sessions: HashMap<RelaySessionId, (BoundCaps, Instant)>,
     /// Sessions this client asked the relay to bind (or accepted
-    /// an invite for) and has not seen resolved yet. A `Bound`
-    /// naming anything else is not ours: without this, any peer
-    /// that learns a session id could forge `Bound` and make the
-    /// app flush queued payloads to the forger / mark a dead
-    /// route live. Bounded; see `note_pending`.
-    pending_sessions: HashSet<RelaySessionId>,
+    /// an invite for) and has not seen resolved yet, with when
+    /// the expectation was recorded. A `Bound` naming anything
+    /// else is not ours: without this, any peer that learns a
+    /// session id could forge `Bound` and make the app flush
+    /// queued payloads to the forger / mark a dead route live.
+    /// Expectations lapse after 24 h (a real relay's pending
+    /// invite expires far sooner) so an abandoned bind cannot
+    /// be resurrected by a replayed `Bound` days later.
+    /// Bounded; see `note_pending`.
+    pending_sessions: HashMap<RelaySessionId, Instant>,
 }
 
 /// Caps granted by the relay in `Bound`.
@@ -219,6 +270,11 @@ pub struct BoundCaps {
     pub ttl_secs: u32,
 }
 
+/// How long an unresolved bind/accept expectation stays valid.
+const PENDING_EXPECTATION_TTL: Duration = Duration::from_hours(24);
+/// Bound on pending + bound session expectations per client.
+const MAX_CLIENT_SESSIONS: usize = 1024;
+
 impl RelayClient {
     /// New client for volunteer `relay` advertising `features`.
     #[must_use]
@@ -228,9 +284,8 @@ impl RelayClient {
             features,
             presence_ttl: None,
             presence_registered_at: None,
-            bound: None,
-            bound_session: None,
-            pending_sessions: HashSet::new(),
+            bound_sessions: HashMap::new(),
+            pending_sessions: HashMap::new(),
         }
     }
 
@@ -240,10 +295,22 @@ impl RelayClient {
         self.relay
     }
 
-    /// Granted caps once `Bound` arrived.
+    /// Granted caps when exactly one session is bound. With
+    /// several bound sessions this is `None` (ambiguous) — use
+    /// [`RelayClient::bound_caps_for`].
     #[must_use]
     pub fn bound_caps(&self) -> Option<BoundCaps> {
-        self.bound
+        if self.bound_sessions.len() == 1 {
+            self.bound_sessions.values().next().map(|(caps, _)| *caps)
+        } else {
+            None
+        }
+    }
+
+    /// Granted caps for one bound session, if it is bound.
+    #[must_use]
+    pub fn bound_caps_for(&self, session_id: RelaySessionId) -> Option<BoundCaps> {
+        self.bound_sessions.get(&session_id).map(|(caps, _)| *caps)
     }
 
     /// Encoded `RegisterPresence` frame for the relay.
@@ -255,23 +322,37 @@ impl RelayClient {
     }
 
     fn note_pending(&mut self, session_id: RelaySessionId) {
+        // The all-zero id is the presence-keepalive sentinel
+        // and can never be bound; recording it would let a
+        // forged zero-id `Bound` be adopted as ours.
+        if session_id.0 == [0u8; 16] {
+            return;
+        }
         // Anti-DoS bound only: a client with more unresolved
         // binds than this has a leak, not a legitimate burst;
-        // an arbitrary expectation is simply forgotten (its
-        // `Bound` will be ignored, never misattributed).
-        if self.pending_sessions.len() >= 1024
-            && !self.pending_sessions.contains(&session_id)
-            && let Some(evicted) = self.pending_sessions.iter().next().copied()
+        // the oldest expectation is forgotten (its `Bound`
+        // will be ignored, never misattributed).
+        if self.pending_sessions.len() >= MAX_CLIENT_SESSIONS
+            && !self.pending_sessions.contains_key(&session_id)
+            && let Some(evicted) = self
+                .pending_sessions
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| *id)
         {
             self.pending_sessions.remove(&evicted);
         }
-        self.pending_sessions.insert(session_id);
+        self.pending_sessions.insert(session_id, Instant::now());
     }
 
     /// Record that an invite for `session_id` was accepted, so
     /// the relay's `Bound` for it is recognised as ours. Callers
     /// using the static [`RelayClient::accept_frame`] must call
     /// this too; [`RelayClient::accept_frame_for`] does both.
+    /// Only call this for an invite received from this client's
+    /// relay (transport-authenticated) naming an expected
+    /// initiator — recording a forged invite's session id would
+    /// make its forged `Bound` look like ours.
     pub fn note_invite(&mut self, session_id: RelaySessionId) {
         self.note_pending(session_id);
     }
@@ -316,17 +397,29 @@ impl RelayClient {
     /// Feed a control frame received from the relay. Returns
     /// `true` when it changed client state (`PresenceRegistered`
     /// arms the refresh timer; `Bound` records granted caps;
-    /// a `Closed`/`Reject` for the bound session clears them).
-    /// The caller must only feed frames from this client's relay
-    /// (transport-authenticated); within that, zero caps/TTLs a
-    /// real relay never grants are ignored, a `Bound` for a
-    /// session this client never bound/accepted is ignored, and
-    /// a close/reject naming some other session cannot clear
-    /// this session's caps.
+    /// a `Closed`/`Reject` for a pending/bound session clears
+    /// it). The caller must only feed frames from this client's
+    /// relay (transport-authenticated); within that, zero or
+    /// over-ceiling caps/TTLs a real relay never grants are
+    /// ignored, a `Bound` for a session this client never
+    /// bound/accepted (or whose expectation lapsed) is ignored,
+    /// a duplicate `Bound` with different caps cannot inflate
+    /// an existing grant, and a close/reject naming some other
+    /// session cannot clear this session's caps.
     pub fn on_control(&mut self, control: &RelayControl, now: Instant) -> bool {
+        // Lapsed expectations/grants are forgotten first, so a
+        // replayed frame cannot resurrect them.
+        self.pending_sessions
+            .retain(|_, at| now.saturating_duration_since(*at) < PENDING_EXPECTATION_TTL);
+        self.bound_sessions.retain(|_, (_, expiry)| now < *expiry);
         match control {
             RelayControl::PresenceRegistered { ttl_secs } => {
-                if *ttl_secs == 0 {
+                // A real relay's presence TTL is policy-validated
+                // to at most the session-duration ceiling. A
+                // larger TTL would arm the refresh timer for
+                // years while the relay's registration lapses in
+                // minutes, silently making us unreachable.
+                if *ttl_secs == 0 || u64::from(*ttl_secs) > MAX_POLICY_SESSION_DURATION.as_secs() {
                     return false;
                 }
                 self.presence_ttl = Some(Duration::from_secs(u64::from(*ttl_secs)));
@@ -339,36 +432,58 @@ impl RelayClient {
                 granted_session_bytes,
                 ttl_secs,
             } => {
-                if *granted_bytes_per_sec == 0 || *granted_session_bytes == 0 || *ttl_secs == 0 {
-                    return false;
-                }
-                // Only a session we bound/accepted (or a duplicate
-                // Bound for the already-bound session) may record
-                // caps. A forged Bound for an unknown session is
-                // ignored, not adopted.
-                if !self.pending_sessions.contains(session_id)
-                    && self.bound_session != Some(*session_id)
+                // Zero caps/TTL and caps over the hard policy
+                // ceilings are never granted by a real relay;
+                // adopting them would defeat the local byte-cap
+                // and expiry defenses in `RelayPeerSession`.
+                if session_id.0 == [0u8; 16]
+                    || *granted_bytes_per_sec == 0
+                    || *granted_bytes_per_sec > MAX_POLICY_BYTES_PER_SEC
+                    || *granted_session_bytes == 0
+                    || *granted_session_bytes > MAX_POLICY_SESSION_BYTES
+                    || *ttl_secs == 0
+                    || u64::from(*ttl_secs) > MAX_POLICY_SESSION_DURATION.as_secs()
                 {
                     return false;
                 }
-                self.pending_sessions.remove(session_id);
-                self.bound = Some(BoundCaps {
+                let caps = BoundCaps {
                     bytes_per_sec: *granted_bytes_per_sec,
                     session_bytes: *granted_session_bytes,
                     ttl_secs: *ttl_secs,
-                });
-                self.bound_session = Some(*session_id);
+                };
+                if let Some((existing, _)) = self.bound_sessions.get(session_id) {
+                    // Duplicate `Bound` (retransmit) is a no-op;
+                    // one carrying different caps is not a
+                    // retransmit and must not inflate the grant.
+                    return *existing == caps;
+                }
+                // Only a session we bound/accepted may record
+                // caps. A forged `Bound` for an unknown session
+                // is ignored, not adopted.
+                if self.pending_sessions.remove(session_id).is_none() {
+                    return false;
+                }
+                if self.bound_sessions.len() >= MAX_CLIENT_SESSIONS
+                    && let Some(evicted) = self
+                        .bound_sessions
+                        .iter()
+                        .min_by_key(|(_, (_, expiry))| *expiry)
+                        .map(|(id, _)| *id)
+                {
+                    self.bound_sessions.remove(&evicted);
+                }
+                let expiry = now
+                    .checked_add(Duration::from_secs(u64::from(*ttl_secs)))
+                    .unwrap_or(now);
+                self.bound_sessions.insert(*session_id, (caps, expiry));
                 true
             }
             RelayControl::Closed { session_id, .. } | RelayControl::Reject { session_id, .. }
-                if self.bound_session == Some(*session_id)
-                    || self.pending_sessions.contains(session_id) =>
+                if self.bound_sessions.contains_key(session_id)
+                    || self.pending_sessions.contains_key(session_id) =>
             {
                 self.pending_sessions.remove(session_id);
-                if self.bound_session == Some(*session_id) {
-                    self.bound = None;
-                    self.bound_session = None;
-                }
+                self.bound_sessions.remove(session_id);
                 true
             }
             _ => false,
@@ -566,5 +681,149 @@ mod tests {
         assert_eq!(outbound.len(), 2, "closes to both parties");
         assert_eq!(router.session_count(), 0);
         assert_eq!(router.presence_count(), 0);
+    }
+    #[test]
+    fn router_drops_unknown_session_datagram_from_header() {
+        let now = Instant::now();
+        let mut router = consenting_router(now);
+        let frame = RelayFrame::Datagram(crate::relay::SealedDatagram {
+            session_id: RelaySessionId([9; 16]),
+            seq: 0,
+            from_responder: false,
+            ciphertext: vec![0; 4096],
+        })
+        .to_bytes();
+        let dispatch = router.dispatch(peer(1), &frame, now).unwrap();
+        assert_eq!(
+            dispatch.dropped,
+            Some(crate::relay::RelayDropReason::UnknownOrPendingSession)
+        );
+        assert!(dispatch.outbound.is_empty());
+        // Header length field lying about the payload is
+        // malformed, never decoded.
+        let mut lying = frame.clone();
+        lying.truncate(100);
+        let dispatch = router.dispatch(peer(1), &lying, now).unwrap();
+        assert!(dispatch.malformed);
+    }
+
+    #[test]
+    fn client_rejects_over_ceiling_and_inflated_bound() {
+        let now = Instant::now();
+        let mut client = RelayClient::new(peer(9), RelayFeatures::all());
+        // Presence TTL beyond any real relay policy: ignored.
+        assert!(!client.on_control(
+            &RelayControl::PresenceRegistered { ttl_secs: u32::MAX },
+            now
+        ));
+        assert!(client.presence_refresh_due(now));
+        let session_id = RelaySessionId([7; 16]);
+        let _bind = client.bind_frame(session_id, peer(2), 0, 0);
+        for bound in [
+            RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: MAX_POLICY_BYTES_PER_SEC + 1,
+                granted_session_bytes: 4096,
+                ttl_secs: 60,
+            },
+            RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: MAX_POLICY_SESSION_BYTES + 1,
+                ttl_secs: 60,
+            },
+            RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 4096,
+                ttl_secs: u32::MAX,
+            },
+        ] {
+            assert!(
+                !client.on_control(&bound, now),
+                "over-ceiling Bound: {bound:?}"
+            );
+            assert!(client.bound_caps().is_none());
+        }
+        // The pending expectation survived the forgeries; the
+        // real Bound lands.
+        assert!(client.on_control(
+            &RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 4096,
+                ttl_secs: 60,
+            },
+            now
+        ));
+        // A duplicate Bound with inflated caps cannot replace
+        // the grant.
+        assert!(!client.on_control(
+            &RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: MAX_POLICY_BYTES_PER_SEC,
+                granted_session_bytes: MAX_POLICY_SESSION_BYTES,
+                ttl_secs: 60,
+            },
+            now
+        ));
+        assert_eq!(client.bound_caps().unwrap().bytes_per_sec, 1024);
+        // A second session through the same relay keeps its own
+        // caps; closing one leaves the other.
+        let second = RelaySessionId([8; 16]);
+        let _bind = client.bind_frame(second, peer(3), 0, 0);
+        assert!(client.on_control(
+            &RelayControl::Bound {
+                session_id: second,
+                granted_bytes_per_sec: 2048,
+                granted_session_bytes: 8192,
+                ttl_secs: 60,
+            },
+            now
+        ));
+        assert!(client.bound_caps().is_none(), "ambiguous with two bound");
+        assert_eq!(
+            client.bound_caps_for(session_id).unwrap().bytes_per_sec,
+            1024
+        );
+        assert_eq!(client.bound_caps_for(second).unwrap().bytes_per_sec, 2048);
+        assert!(client.on_control(
+            &RelayControl::Closed {
+                session_id,
+                reason: crate::relay::RelayCloseReason::PeerClosed,
+            },
+            now
+        ));
+        assert_eq!(client.bound_caps().unwrap().bytes_per_sec, 2048);
+    }
+
+    #[test]
+    fn client_zero_and_stale_pending_bound_ignored() {
+        let now = Instant::now();
+        let mut client = RelayClient::new(peer(9), RelayFeatures::all());
+        let _bind = client.bind_frame(RelaySessionId([0; 16]), peer(2), 0, 0);
+        assert!(!client.on_control(
+            &RelayControl::Bound {
+                session_id: RelaySessionId([0; 16]),
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 4096,
+                ttl_secs: 60,
+            },
+            now
+        ));
+        // An abandoned bind's expectation lapses: a Bound
+        // replayed a day later is not adopted.
+        let session_id = RelaySessionId([11; 16]);
+        let _bind = client.bind_frame(session_id, peer(2), 0, 0);
+        assert!(!client.on_control(
+            &RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 4096,
+                ttl_secs: 60,
+            },
+            now + Duration::from_hours(25)
+        ));
+        assert!(client.bound_caps().is_none());
     }
 }

@@ -50,12 +50,25 @@ pub fn safety_number_for(local: &PeerId, remote: &PeerId) -> String {
 /// This is the same number `Identity::safety_number_against` computes
 /// in `aether-crypto`; it takes fingerprints directly so a safety
 /// number can be computed from an invite, which carries the
-/// fingerprint rather than the full public keys. The order of the
-/// arguments matters: pass the local fingerprint first, as
-/// `safety_number_against` does.
+/// fingerprint rather than the full public keys. Argument order
+/// does not matter (the derivation sorts), and hex case is
+/// normalised, so both sides compute the same number.
+fn normalized_fingerprint(text: &str) -> Option<String> {
+    (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_lowercase())
+}
+
 #[must_use]
 pub fn safety_number_from_fingerprints(a: &str, b: &str) -> String {
-    safety_number(a, b)
+    // Fingerprints are hex; case must not change the number, or
+    // the same identity pasted in uppercase would verify against
+    // a different number than the lowercase original. Invalid
+    // (non-fingerprint) inputs pass through unchanged for API
+    // compatibility; `safety_number_for_invite` rejects them.
+    match (normalized_fingerprint(a), normalized_fingerprint(b)) {
+        (Some(a), Some(b)) => safety_number(&a, &b),
+        _ => safety_number(a, b),
+    }
 }
 
 /// Safety number for a peer learned from an invite, when the invite
@@ -70,7 +83,12 @@ pub fn safety_number_for_invite(
     local_fingerprint: &str,
     remote_fingerprint: Option<&str>,
 ) -> Option<String> {
-    remote_fingerprint.map(|remote| safety_number(local_fingerprint, remote))
+    // A malformed fingerprint (not 64 hex chars) is no
+    // fingerprint: never mint a plausible-looking safety number
+    // from garbage an invite/mDNS record supplied.
+    let local = normalized_fingerprint(local_fingerprint)?;
+    let remote = normalized_fingerprint(remote_fingerprint?)?;
+    Some(safety_number(&local, &remote))
 }
 
 /// Safety number against a peer's full public key material (hybrid
@@ -84,7 +102,7 @@ pub fn safety_number_from_public_identity(
     local_fingerprint: &str,
     remote: &PublicIdentity,
 ) -> String {
-    safety_number(local_fingerprint, &remote.fingerprint())
+    safety_number_from_fingerprints(local_fingerprint, &remote.fingerprint())
 }
 
 #[cfg(test)]
@@ -120,5 +138,26 @@ mod tests {
             Some(local.safety_number_against(&remote.fingerprint()))
         );
         assert_eq!(safety_number_for_invite(&local.fingerprint(), None), None);
+    }
+
+    #[test]
+    fn safety_number_rejects_garbage_and_ignores_hex_case() {
+        let local = aether_crypto::Identity::generate();
+        let remote = aether_crypto::Identity::generate();
+        assert_eq!(
+            safety_number_for_invite(&local.fingerprint(), Some("not-a-fingerprint")),
+            None
+        );
+        assert_eq!(
+            safety_number_for_invite("zz", Some(&remote.fingerprint())),
+            None
+        );
+        assert_eq!(
+            safety_number_from_fingerprints(
+                &local.fingerprint().to_ascii_uppercase(),
+                &remote.fingerprint()
+            ),
+            local.safety_number_against(&remote.fingerprint())
+        );
     }
 }

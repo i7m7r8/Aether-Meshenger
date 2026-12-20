@@ -22,7 +22,7 @@
 //!   as fragments keep arriving), repeats are deduplicated,
 //!   and one bad stream never poisons other reassemblies.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::{P2pError, Result};
@@ -173,18 +173,23 @@ pub fn split(payload: &[u8], id: u64) -> Result<Option<Vec<Fragment>>> {
     }
     let total = u16::try_from(payload.len().div_ceil(FRAGMENT_CHUNK_BYTES))
         .map_err(|_| P2pError::Frame("too many fragments".into()))?;
-    Ok(Some(
-        payload
-            .chunks(FRAGMENT_CHUNK_BYTES)
-            .enumerate()
-            .map(|(i, chunk)| Fragment {
+    // `total` was checked against MAX_FRAGMENTS above, so
+    // every index fits u16; collect through Result anyway so
+    // that stays a proof, not a silent wrong index.
+    let fragments = payload
+        .chunks(FRAGMENT_CHUNK_BYTES)
+        .enumerate()
+        .map(|(i, chunk)| {
+            Ok(Fragment {
                 id,
-                index: u16::try_from(i).unwrap_or(u16::MAX),
+                index: u16::try_from(i)
+                    .map_err(|_| P2pError::Frame("too many fragments".into()))?,
                 total,
                 data: chunk.to_vec(),
             })
-            .collect(),
-    ))
+        })
+        .collect::<Result<Vec<Fragment>>>()?;
+    Ok(Some(fragments))
 }
 
 struct Partial {
@@ -207,9 +212,18 @@ impl Partial {
 pub struct ReassemblyPool<K: Eq + std::hash::Hash + Clone> {
     partials: HashMap<(K, u64), Partial>,
     buffered_bytes: usize,
+    /// Buffered bytes / partial count per peer, maintained
+    /// incrementally: recomputing them by scanning every
+    /// partial on every fragment made a 2 GiB message pay
+    /// O(partials) per 32 KiB chunk.
+    peer_buffered: HashMap<K, usize>,
+    peer_partials: HashMap<K, usize>,
     /// Recently completed (peer, id): late duplicate fragments
     /// are ignored instead of starting a zombie reassembly.
+    /// Queue for expiry order, set for O(1) membership (a linear
+    /// scan of 8192 entries per fragment was a CPU amplifier).
     completed: VecDeque<(K, u64, Instant)>,
+    completed_set: HashSet<(K, u64)>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone> Default for ReassemblyPool<K> {
@@ -235,7 +249,10 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         Self {
             partials: HashMap::new(),
             buffered_bytes: 0,
+            peer_buffered: HashMap::new(),
+            peer_partials: HashMap::new(),
             completed: VecDeque::new(),
+            completed_set: HashSet::new(),
         }
     }
 
@@ -249,17 +266,39 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
     /// returns how many were expired. Called on each accept,
     /// so no timer task is needed for the bound to hold.
     pub fn expire(&mut self, now: Instant) -> usize {
-        let before = self.partials.len();
-        let mut freed = 0usize;
-        self.partials.retain(|_, p| {
-            let keep = now.duration_since(p.last_seen) < REASSEMBLY_TTL;
-            if !keep {
-                freed += p.buffered;
+        // saturating: `accept_at`/`expire` take a caller clock,
+        // and a `now` before a partial's last_seen must not
+        // panic (`Instant::duration_since` panics then).
+        let expired: Vec<(K, u64)> = self
+            .partials
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.last_seen) >= REASSEMBLY_TTL)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let count = expired.len();
+        for key in expired {
+            self.remove_partial(&key);
+        }
+        count
+    }
+
+    /// Remove one partial, keeping every budget counter exact.
+    fn remove_partial(&mut self, key: &(K, u64)) -> Option<Partial> {
+        let partial = self.partials.remove(key)?;
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(partial.buffered);
+        if let Some(bytes) = self.peer_buffered.get_mut(&key.0) {
+            *bytes = bytes.saturating_sub(partial.buffered);
+            if *bytes == 0 {
+                self.peer_buffered.remove(&key.0);
             }
-            keep
-        });
-        self.buffered_bytes = self.buffered_bytes.saturating_sub(freed);
-        before - self.partials.len()
+        }
+        if let Some(count) = self.peer_partials.get_mut(&key.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.peer_partials.remove(&key.0);
+            }
+        }
+        Some(partial)
     }
 
     /// Evict the least-progressed incomplete reassembly other
@@ -280,21 +319,12 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         let Some(candidate) = candidate else {
             return false;
         };
-        if let Some(evicted) = self.partials.remove(&candidate) {
-            self.buffered_bytes = self.buffered_bytes.saturating_sub(evicted.buffered);
-            true
-        } else {
-            false
-        }
+        self.remove_partial(&candidate).is_some()
     }
 
     /// Buffered fragment bytes currently held for `peer`.
     fn peer_buffered(&self, peer: &K) -> usize {
-        self.partials
-            .iter()
-            .filter(|((p, _), _)| p == peer)
-            .map(|(_, part)| part.buffered)
-            .sum()
+        self.peer_buffered.get(peer).copied().unwrap_or(0)
     }
 
     /// Feed one fragment. Returns the complete payload exactly
@@ -324,13 +354,18 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
     ) -> Result<Option<Vec<u8>>> {
         fragment.validate()?;
         self.expire(now);
-        self.completed
-            .retain(|(_, _, at)| now.duration_since(*at) < REASSEMBLY_TTL);
-        if self
+        // Completed entries expire from the front (insertion
+        // order); membership is the set, not a linear scan.
+        while self
             .completed
-            .iter()
-            .any(|(p, id, _)| p == peer && *id == fragment.id)
+            .front()
+            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) >= REASSEMBLY_TTL)
         {
+            if let Some((p, id, _)) = self.completed.pop_front() {
+                self.completed_set.remove(&(p, id));
+            }
+        }
+        if self.completed_set.contains(&(peer.clone(), fragment.id)) {
             return Ok(None);
         }
         let key = (peer.clone(), fragment.id);
@@ -339,8 +374,7 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
             // least-progressed partials (this peer's first for
             // its own concurrency bound, then anyone's for the
             // global bound) so the newcomer always starts.
-            while self.partials.keys().filter(|(p, _)| p == peer).count()
-                >= MAX_REASSEMBLIES_PER_PEER
+            while self.peer_partials.get(peer).copied().unwrap_or(0) >= MAX_REASSEMBLIES_PER_PEER
                 && self.evict_least_progressed(&key, Some(peer))
             {}
             while self.partials.len() >= MAX_REASSEMBLIES_GLOBAL
@@ -355,6 +389,7 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
                     last_seen: now,
                 },
             );
+            *self.peer_partials.entry(peer.clone()).or_insert(0) += 1;
         }
         {
             let Some(partial) = self.partials.get_mut(&key) else {
@@ -368,8 +403,18 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
             // Any fragment (even a duplicate) proves the sender
             // is still transmitting: slide the idle expiry.
             partial.last_seen = now;
-            if partial.chunks.contains_key(&fragment.index) {
-                return Ok(None); // duplicate: dedupe, never double-count
+            if let Some(existing) = partial.chunks.get(&fragment.index) {
+                // Exact duplicate: dedupe, never double-count.
+                // Same index, different bytes is a sender bug or
+                // an id collision between two messages; silently
+                // keeping the first copy would reassemble a
+                // corrupted payload and report success.
+                if *existing == fragment.data {
+                    return Ok(None);
+                }
+                return Err(P2pError::Frame(
+                    "fragment index conflicts with in-flight reassembly".into(),
+                ));
             }
         }
         // Make room in the byte budgets by evicting
@@ -387,6 +432,16 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         if self.peer_buffered(peer) + fragment.data.len() > MAX_BUFFERED_BYTES_PER_PEER
             || self.buffered_bytes + fragment.data.len() > MAX_BUFFERED_BYTES
         {
+            // Do not leave the empty partial behind: it would
+            // hold a concurrency slot (and slide its own TTL on
+            // every retry) for a message that can never fit.
+            if self
+                .partials
+                .get(&key)
+                .is_some_and(|partial| partial.chunks.is_empty())
+            {
+                self.remove_partial(&key);
+            }
             return Err(P2pError::Frame(
                 "single message exceeds reassembly memory budget".into(),
             ));
@@ -395,22 +450,30 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
             return Ok(None);
         };
         self.buffered_bytes += fragment.data.len();
+        *self.peer_buffered.entry(peer.clone()).or_insert(0) += fragment.data.len();
         partial.buffered += fragment.data.len();
         partial.chunks.insert(fragment.index, fragment.data);
         if partial.chunks.len() < usize::from(partial.total) {
             return Ok(None);
         }
-        let Some(done) = self.partials.remove(&key) else {
+        let Some(mut done) = self.remove_partial(&key) else {
             return Ok(None);
         };
-        self.buffered_bytes = self.buffered_bytes.saturating_sub(done.buffered);
         self.completed.push_back((peer.clone(), fragment.id, now));
+        self.completed_set.insert((peer.clone(), fragment.id));
         while self.completed.len() > 8192 {
-            self.completed.pop_front();
+            if let Some((p, id, _)) = self.completed.pop_front() {
+                self.completed_set.remove(&(p, id));
+            }
         }
+        // Consume chunks as they are copied so peak memory is
+        // the output plus the not-yet-copied remainder, not the
+        // output plus the whole buffered message.
         let mut out = Vec::with_capacity(done.buffered);
         for i in 0..done.total {
-            out.extend_from_slice(&done.chunks[&i]);
+            if let Some(chunk) = done.chunks.remove(&i) {
+                out.extend_from_slice(&chunk);
+            }
         }
         Ok(Some(out))
     }
@@ -564,6 +627,28 @@ mod tests {
             "flood partial evicted"
         );
         assert_eq!(pool.buffered_bytes, 3 * 32 * 1024);
+    }
+
+    #[test]
+    fn conflicting_duplicate_fragment_rejected_not_silently_kept() {
+        let mut pool: ReassemblyPool<u32> = ReassemblyPool::new();
+        let fragments = split(&payload(300_000), 11).unwrap().unwrap();
+        pool.accept(&1, fragments[0].clone()).unwrap();
+        // Exact duplicate dedupes.
+        assert!(pool.accept(&1, fragments[0].clone()).unwrap().is_none());
+        // Same index, different bytes: id collision / corruption.
+        let mut evil = fragments[0].clone();
+        evil.data[0] ^= 0xff;
+        assert!(pool.accept(&1, evil).is_err());
+        // The original still completes byte-identical.
+        let mut done = None;
+        for fragment in &fragments[1..] {
+            done = pool.accept(&1, fragment.clone()).unwrap().or(done);
+        }
+        assert_eq!(done.unwrap(), payload(300_000));
+        assert_eq!(pool.buffered_bytes, 0);
+        assert!(pool.peer_buffered.is_empty());
+        assert!(pool.peer_partials.is_empty());
     }
 
     #[test]

@@ -77,9 +77,15 @@ impl EndpointIdResolver for DhtDiscovery {
 /// found" instead of an error.
 #[must_use]
 pub fn parse_endpoint_id(text: &str) -> Option<EndpointId> {
+    let text = text.trim();
+    // Length first: lowercasing an unbounded paste allocates a
+    // copy of it before the decoder can reject it.
+    if text.len() != 64 {
+        return None;
+    }
     // iroh's hex decoder is lowercase-only; normalise first so
     // an uppercase paste is not rejected as invalid.
-    EndpointId::from_str(&text.trim().to_ascii_lowercase()).ok()
+    EndpointId::from_str(&text.to_ascii_lowercase()).ok()
 }
 
 /// Search for a peer by endpoint id through `resolver`, giving up
@@ -91,7 +97,12 @@ pub async fn search_with_resolver(
     peer: EndpointId,
     timeout: Duration,
 ) -> Option<EndpointSearchResult> {
-    let info = resolver.resolve_info(peer, timeout).await?;
+    // Enforce the deadline here, not only in the resolver: a
+    // resolver that ignores its timeout must not hang the
+    // search UI (or a queued send) forever.
+    let info = tokio::time::timeout(timeout, resolver.resolve_info(peer, timeout))
+        .await
+        .ok()??;
     if info.endpoint_id != peer {
         // The DHT returned a record for a different id: ignore it
         // instead of trusting it (a resolver that verifies

@@ -34,6 +34,18 @@
 
 use ed25519_dalek::{Signature, VerifyingKey};
 
+/// Largest BEP 44 mutable-item value (and pkarr DNS packet) the
+/// DHT stores. A larger "record" is not a record any storing
+/// node accepted — it is a hand-crafted response — so it is
+/// rejected before its bytes are copied into a signable buffer,
+/// however genuine its signature. Mirrors
+/// `crate::rendezvous::MAX_RECORD_VALUE_BYTES`.
+const MAX_VALUE_BYTES: usize = 1000;
+
+/// Longest BEP 44 salt (spec cap). Mirrors
+/// `crate::rendezvous::MAX_RECORD_SALT_BYTES`.
+const MAX_SALT_BYTES: usize = 64;
+
 /// Strictly verify `signature` over `message` under `public_key`.
 ///
 /// Returns `false` for a malformed key, a small-order key or `R`,
@@ -81,7 +93,11 @@ pub(crate) fn verify_bep44_record_strict(
     value: &[u8],
     signature: &[u8; 64],
 ) -> bool {
-    if item_key != expected_key || item_salt != expected_salt {
+    if item_key != expected_key
+        || item_salt != expected_salt
+        || value.len() > MAX_VALUE_BYTES
+        || expected_salt.is_some_and(|salt| salt.len() > MAX_SALT_BYTES)
+    {
         return false;
     }
     verify_strict_ed25519(
@@ -97,16 +113,18 @@ pub(crate) fn verify_bep44_record_strict(
 #[must_use]
 pub(crate) fn verify_pkarr_packet_strict(bytes: &[u8], expected_key: &[u8; 32]) -> bool {
     const HEADER: usize = 32 + 64 + 8;
-    if bytes.len() < HEADER || &bytes[..32] != expected_key.as_slice() {
+    if bytes.len() < HEADER
+        || bytes.len() > HEADER + MAX_VALUE_BYTES
+        || &bytes[..32] != expected_key.as_slice()
+    {
         return false;
     }
     let mut signature = [0u8; 64];
     signature.copy_from_slice(&bytes[32..96]);
-    let timestamp = u64::from_be_bytes(
-        bytes[96..HEADER]
-            .try_into()
-            .expect("timestamp slice is 8 bytes"),
-    );
+    let Ok(timestamp_bytes) = bytes[96..HEADER].try_into() else {
+        return false;
+    };
+    let timestamp = u64::from_be_bytes(timestamp_bytes);
     let encoded_packet = &bytes[HEADER..];
     let mut signable = format!("3:seqi{timestamp}e1:v{}:", encoded_packet.len()).into_bytes();
     signable.extend_from_slice(encoded_packet);
@@ -180,6 +198,43 @@ mod tests {
             b"record-value",
             &signature,
         ));
+    }
+
+    #[test]
+    fn oversized_genuine_records_are_rejected() {
+        // A hand-crafted response can carry a genuine signature
+        // over a value no storing node would accept (>1000 B) or
+        // an over-long salt; bounds are checked before verify.
+        let signer = keypair();
+        let public = signer.verifying_key().to_bytes();
+        let big = vec![b'x'; MAX_VALUE_BYTES + 1];
+        let signature = signer.sign(&bep44_signable(1, &big, None)).to_bytes();
+        assert!(!verify_bep44_record_strict(
+            &public, None, &public, None, 1, &big, &signature,
+        ));
+        let salt = vec![b's'; MAX_SALT_BYTES + 1];
+        let signature = signer
+            .sign(&bep44_signable(1, b"value", Some(&salt)))
+            .to_bytes();
+        assert!(!verify_bep44_record_strict(
+            &public,
+            Some(&salt),
+            &public,
+            Some(&salt),
+            1,
+            b"value",
+            &signature,
+        ));
+        // Same for pkarr: DNS tail over the BEP 44 cap.
+        let timestamp: u64 = 1_700_000_000_000_000;
+        let mut signable = format!("3:seqi{timestamp}e1:v{}:", big.len()).into_bytes();
+        signable.extend_from_slice(&big);
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&public);
+        packet.extend_from_slice(&signer.sign(&signable).to_bytes());
+        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&big);
+        assert!(!verify_pkarr_packet_strict(&packet, &public));
     }
 
     #[test]

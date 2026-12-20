@@ -142,7 +142,23 @@ fn scope(addr: &SocketAddr) -> Scope {
             if let Some(v4) = embedded {
                 return scope(&SocketAddr::from((v4, addr.port())));
             }
-            if v6.is_unspecified()
+            if seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0 && seg[6..] != [0, 0] && seg[6..] != [0, 1]
+                // ::a.b.c.d IPv4-compatible (deprecated): embeds
+                // an IPv4 (possibly loopback/private) that some
+                // stacks still route as that IPv4.
+                || (seg[0] == 0x2001 && seg[1] == 0)
+                // 2001::/32 Teredo: embedded IPv4 is XOR-obfuscated.
+                || seg[0] == 0x2002
+                // 2002::/16 6to4: embeds an IPv4 in seg[1..3].
+                || (seg[0] == 0x2001 && seg[1] == 0x0002)
+                // 2001:2::/48 benchmarking.
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
+                // 2001:10::/28 + 2001:20::/28 ORCHID.
+                || seg[0] == 0x5f00
+            // 5f00::/16 SRv6 SIDs, not peer addresses.
+            {
+                Scope::Unusable
+            } else if v6.is_unspecified()
                 || v6.is_multicast()
                 // 2001:db8::/32 documentation, 100::/64 discard.
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
@@ -188,18 +204,29 @@ pub fn rank_addrs(
     local_ipv4: &[std::net::Ipv4Addr],
     cap: usize,
 ) -> Vec<SocketAddr> {
+    // Bound the scan itself: the iterator is untrusted-sized
+    // (mDNS address sets, persisted cache entries), and
+    // collecting it all before truncating to `cap` would let
+    // its length, not `cap`, decide memory use. 4096 examined
+    // is far beyond any real address set (dial cap is 128).
+    const MAX_RANK_INPUT: usize = 4096;
     let mut seen = HashSet::new();
     // Input order is freshness order (callers put freshest first);
     // it is the final tiebreak so a just-learned address beats a
     // stale one of the same scope/port instead of address luck.
     let mut kept: Vec<(usize, SocketAddr)> = addrs
         .into_iter()
+        .take(MAX_RANK_INPUT)
         .map(normalize)
         .enumerate()
         .filter(|(_, a)| seen.insert(*a))
         .filter(|(_, a)| match (source, scope(a)) {
             (_, Scope::Unusable)
-            | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal)
+            // ULA from the DHT is a foreign LAN's private space
+            // exactly like RFC1918 (we have no local-v6 subnet
+            // list to prove same-LAN), so it is dropped too;
+            // Invite/Lan sources keep it.
+            | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal | Scope::UlaV6)
             | (AddrSource::Invite, Scope::Loopback) => false,
             (AddrSource::Dht, Scope::PrivateV4) => match a.ip() {
                 IpAddr::V4(v4) => local_ipv4
@@ -232,7 +259,9 @@ pub fn rank_endpoint_addr(
 ) -> EndpointAddr {
     let ranked = rank_addrs(addr.ip_addrs().copied(), source, local_ipv4, MAX_DIAL_ADDRS);
     let mut out = EndpointAddr::new(addr.id);
-    for relay in addr.relay_urls() {
+    // Cap preserved relay URLs: a signed record can carry an
+    // arbitrary list, and each is a dial target.
+    for relay in addr.relay_urls().take(16) {
         out = out.with_relay_url(relay.clone());
     }
     for socket in ranked {
@@ -277,7 +306,11 @@ pub fn canonical_advertise_port(addr: &EndpointAddr) -> u16 {
     }
     counts
         .into_iter()
-        .max_by_key(|(port, n)| (*port == CANONICAL_PORT, *n))
+        // Deterministic on ties (smallest port): `max_by_key`
+        // alone returns the last maximum, so equal-count ports
+        // were chosen by address-set iteration order and could
+        // flip between restarts (port churn).
+        .max_by_key(|(port, n)| (*port == CANONICAL_PORT, *n, std::cmp::Reverse(*port)))
         .map_or(0, |(port, _)| port)
 }
 
@@ -306,11 +339,29 @@ pub fn merge_ranked(
 /// the exact known canonical address; variants are fallbacks.
 #[must_use]
 pub fn with_canonical_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let mut out: Vec<SocketAddr> = addrs.to_vec();
+    // Exact known addresses first, variants after, total still
+    // capped at MAX_DIAL_ADDRS: doubling a full dial set to 256
+    // would defeat the cap the ranking just applied. Unusable
+    // addresses (port 0, multicast, documentation, ...) get no
+    // variant — a canonical port must not resurrect them into
+    // dialable targets (e.g. `127.0.0.1:0` -> `127.0.0.1:42420`).
+    let mut seen: HashSet<SocketAddr> = HashSet::new();
+    let mut out: Vec<SocketAddr> = Vec::new();
     for addr in addrs {
-        if addr.port() != CANONICAL_PORT {
+        if out.len() >= MAX_DIAL_ADDRS {
+            break;
+        }
+        if seen.insert(*addr) {
+            out.push(*addr);
+        }
+    }
+    for addr in addrs {
+        if out.len() >= MAX_DIAL_ADDRS {
+            break;
+        }
+        if addr.port() != CANONICAL_PORT && scope(addr) != Scope::Unusable {
             let variant = SocketAddr::new(addr.ip(), CANONICAL_PORT);
-            if !out.contains(&variant) {
+            if seen.insert(variant) {
                 out.push(variant);
             }
         }
@@ -384,6 +435,36 @@ mod tests {
             ranked,
             vec![sa("192.168.0.111:42420"), sa("93.184.216.7:42420")]
         );
+    }
+
+    #[test]
+    fn v6_embedding_and_ula_do_not_bypass_dht_filter() {
+        let ranked = rank_addrs(
+            [
+                sa("[::7f00:1]:42420"),                             // ::127.0.0.1 compatible
+                sa("[2001:0:4136:e378:8000:63bf:3fff:fdd2]:42420"), // Teredo
+                sa("[2002:7f00:1::]:42420"),                        // 6to4 embedding 127.0.0.1
+                sa("[fd00::1]:42420"),                              // foreign ULA
+                sa("[2001:20::1]:42420"),                           // ORCHIDv2
+                sa("[2606:4700:4700::1111]:42420"),                 // global v6: keep
+            ],
+            AddrSource::Dht,
+            &[],
+            MAX_DIAL_ADDRS,
+        );
+        assert_eq!(ranked, vec![sa("[2606:4700:4700::1111]:42420")]);
+        // ULA stays dialable from an invite (same-LAN v6).
+        let invited = rank_addrs([sa("[fd00::1]:42420")], AddrSource::Invite, &[], 8);
+        assert_eq!(invited, vec![sa("[fd00::1]:42420")]);
+        // Variants never resurrect port-0 or exceed the dial cap.
+        assert_eq!(
+            with_canonical_variants(&[sa("127.0.0.1:0")]),
+            vec![sa("127.0.0.1:0")]
+        );
+        let many: Vec<SocketAddr> = (0..200u16)
+            .map(|i| sa(&format!("93.184.{}.{}:55555", i / 250, i % 250)))
+            .collect();
+        assert!(with_canonical_variants(&many).len() <= MAX_DIAL_ADDRS);
     }
 
     #[test]

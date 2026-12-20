@@ -55,6 +55,27 @@ fn is_valid_fingerprint(text: &str) -> bool {
 /// or no usable interface exists.
 #[must_use]
 pub fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    // Cached for 2s: this is called on every peer merge and
+    // every dial ranking, and `getifaddrs` per mDNS event is
+    // a battery/CPU amplifier on a hostile LAN. 2s of staleness
+    // after a network switch only affects address ranking,
+    // never correctness of the dial set.
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<Ipv4Addr>)>> =
+        std::sync::Mutex::new(None);
+    if let Ok(cache) = CACHE.lock()
+        && let Some((at, addrs)) = &*cache
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return addrs.clone();
+    }
+    let addrs = local_ipv4_addrs_uncached();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((std::time::Instant::now(), addrs.clone()));
+    }
+    addrs
+}
+
+fn local_ipv4_addrs_uncached() -> Vec<Ipv4Addr> {
     match if_addrs::get_if_addrs() {
         Ok(interfaces) => interfaces
             .into_iter()
@@ -88,9 +109,15 @@ pub fn pick_advertise_addr(addrs: &[Ipv4Addr]) -> Ipv4Addr {
             1
         } else if o[0] == 172 && (16..32).contains(&o[1]) {
             2
+        } else if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() {
+            7
         } else if addr.is_loopback() {
-            5
+            6
         } else if addr.is_link_local() {
+            5
+        } else if o[0] == 100 && (64..128).contains(&o[1]) {
+            // CGNAT interface address: not reachable from the
+            // LAN, so it must not beat a real LAN/public addr.
             4
         } else {
             3
@@ -239,7 +266,26 @@ impl KnownPeerCache {
     /// bounded by [`MAX_KNOWN_PEERS`], evicting the least
     /// recently seen peer — and a stale newcomer never evicts
     /// a fresher entry.
-    fn merge_peer(&mut self, info: PeerInfo) {
+    fn merge_peer(&mut self, mut info: PeerInfo) {
+        // Sanitize untrusted sightings (mDNS is unauthenticated;
+        // persisted entries are only as trustworthy as the file):
+        // - fingerprint must be 64 hex, stored lowercase, or it
+        //   would mint safety numbers from garbage;
+        // - display name is bounded (it is persisted);
+        // - last_seen cannot be in the future, or a poisoned
+        //   entry (u64::MAX) would be unevictable forever.
+        info.identity_fingerprint = info
+            .identity_fingerprint
+            .filter(|fingerprint| is_valid_fingerprint(fingerprint))
+            .map(|fingerprint| fingerprint.to_ascii_lowercase());
+        if info
+            .display_name
+            .as_ref()
+            .is_some_and(|name| name.len() > 256)
+        {
+            info.display_name = None;
+        }
+        info.last_seen_millis = info.last_seen_millis.min(now_millis());
         if let Some(existing) = self.peers.get_mut(&info.id) {
             // Fresh first, ranked, capped: stale ports fall
             // off instead of unioning forever.
@@ -252,10 +298,29 @@ impl KnownPeerCache {
             if existing.display_name.is_none() {
                 existing.display_name.clone_from(&info.display_name);
             }
-            if existing.identity_fingerprint.is_none() {
-                existing
-                    .identity_fingerprint
-                    .clone_from(&info.identity_fingerprint);
+            match (&existing.identity_fingerprint, &info.identity_fingerprint) {
+                (None, Some(_)) => {
+                    existing
+                        .identity_fingerprint
+                        .clone_from(&info.identity_fingerprint);
+                }
+                (Some(known), Some(seen)) if known != seen => {
+                    // Conflicting fingerprints for one endpoint
+                    // id: at most one is the peer's. Keeping the
+                    // first forever lets a LAN attacker who
+                    // advertised the victim's id first poison the
+                    // safety number permanently; trusting the
+                    // newest lets them overwrite a verified one.
+                    // Drop to unknown — no safety number is
+                    // better than a wrong one, and a fresh
+                    // invite/handshake can re-establish it.
+                    warn!(
+                        "conflicting identity fingerprints for peer {}; clearing until re-exchanged",
+                        info.id
+                    );
+                    existing.identity_fingerprint = None;
+                }
+                _ => {}
             }
             existing.last_seen_millis = existing.last_seen_millis.max(info.last_seen_millis);
             return;
@@ -274,7 +339,6 @@ impl KnownPeerCache {
             }
             self.peers.remove(&oldest_id);
         }
-        let mut info = info;
         info.direct_addresses = crate::endpoints::merge_ranked(
             info.direct_addresses.iter().copied(),
             [],
@@ -317,6 +381,14 @@ impl KnownPeerCache {
     /// Returns an error if the invite is malformed, a v2 invite
     /// lacks a fingerprint, or the fingerprint is not 64 hex chars.
     pub fn parse_invite_full(invite: &str) -> crate::Result<ParsedInvite> {
+        // An invite is untrusted pasted text; bound it before
+        // any splitting/scanning. A maximal legitimate invite
+        // (64 addresses + fingerprint + push segment) is ~4 KiB.
+        if invite.len() > 16 * 1024 {
+            return Err(crate::P2pError::InvalidAddress(
+                "invite too long".to_string(),
+            ));
+        }
         let invite = invite.trim();
         let (body, is_v2) = match invite.strip_prefix(INVITE_V2_PREFIX) {
             Some(rest) => (rest, true),
@@ -343,15 +415,19 @@ impl KnownPeerCache {
             },
             None => (None, None),
         };
+        // The first `push=` segment is authoritative: scanning
+        // past a malformed one to a later duplicate would let
+        // an appended segment silently replace the inviter's
+        // push endpoint.
         let push_endpoint = push_segment.and_then(|segments| {
-            segments.split(';').find_map(|segment| {
-                let value = segment.strip_prefix("push=")?;
-                let endpoint = PushEndpoint::from_invite_segment(value);
-                if endpoint.is_none() {
-                    warn!("invite has a malformed push endpoint segment; ignoring it");
-                }
-                endpoint
-            })
+            let value = segments
+                .split(';')
+                .find_map(|segment| segment.strip_prefix("push="))?;
+            let endpoint = PushEndpoint::from_invite_segment(value);
+            if endpoint.is_none() {
+                warn!("invite has a malformed push endpoint segment; ignoring it");
+            }
+            endpoint
         });
         let identity_fingerprint = match (is_v2, fingerprint_text) {
             (true, Some(fingerprint)) => {
@@ -383,14 +459,24 @@ impl KnownPeerCache {
                 "invalid invite endpoint id: empty".to_string(),
             ));
         }
-        let id: EndpointId = id_part.parse().map_err(|e| {
+        // iroh's hex decoder is lowercase-only; an uppercase
+        // paste of a valid invite must not be rejected (the
+        // search box already normalises the same way).
+        let id: EndpointId = id_part.to_ascii_lowercase().parse().map_err(|e| {
             crate::P2pError::InvalidAddress(format!("invalid invite endpoint id: {e}"))
         })?;
         let mut addr = EndpointAddr::new(id);
         if let Some(addrs) = addrs_part {
             // Cap parsed addresses: an invite is untrusted text,
-            // not an unbounded dial list.
-            for part in addrs.split(',').take(crate::endpoints::MAX_DIAL_ADDRS) {
+            // not an unbounded dial list. Reject rather than
+            // silently truncate, so filler addresses cannot push
+            // the real ones past the cap unnoticed.
+            if addrs.split(',').count() > crate::endpoints::MAX_DIAL_ADDRS {
+                return Err(crate::P2pError::InvalidAddress(
+                    "invite has too many addresses".to_string(),
+                ));
+            }
+            for part in addrs.split(',') {
                 let socket: std::net::SocketAddr = part.parse().map_err(|e| {
                     crate::P2pError::InvalidAddress(format!("invalid invite address: {e}"))
                 })?;
@@ -1154,6 +1240,33 @@ mod tests {
                 assert_ne!(info.id.to_string().len(), 0);
             }
         }
+    }
+
+    #[test]
+    fn conflicting_fingerprint_clears_instead_of_poisoning() {
+        let mut cache = KnownPeerCache::new();
+        let id: EndpointId = "44".repeat(32).parse().unwrap();
+        let peer = |fingerprint: Option<String>, seen: u64| PeerInfo {
+            id,
+            direct_addresses: Vec::new(),
+            display_name: None,
+            identity_fingerprint: fingerprint,
+            last_seen_millis: seen,
+        };
+        cache.note_seen(peer(Some("ab".repeat(32)), 10));
+        // Attacker sighting with a different fingerprint.
+        cache.note_seen(peer(Some("cd".repeat(32)), 20));
+        assert_eq!(cache.peers()[0].identity_fingerprint, None);
+        // Garbage fingerprints and future timestamps never stick.
+        cache.note_seen(peer(Some("garbage".into()), u64::MAX));
+        assert_eq!(cache.peers()[0].identity_fingerprint, None);
+        assert!(cache.peers()[0].last_seen_millis < u64::MAX);
+        // A fresh exchange re-establishes it (lowercased).
+        cache.note_seen(peer(Some("AB".repeat(32)), 30));
+        assert_eq!(
+            cache.peers()[0].identity_fingerprint.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
     }
 
     #[test]

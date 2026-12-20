@@ -172,6 +172,15 @@ pub const DHT_BOOTSTRAP_NODES: [&str; 4] = [
 /// (first bootstrap + routing-table fill) without hanging a caller.
 pub const DEFAULT_DHT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Longest lookup timeout honoured. Caller timeouts are
+/// clamped to this: an unbounded `Duration` would overflow
+/// `Instant + timeout` (a panic) and park a lookup forever.
+const MAX_DHT_LOOKUP_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// Most relay URLs carried into a published record. A node
+/// has at most a handful; the cap bounds shrink-to-fit work.
+const MAX_PUBLISHED_RELAYS: usize = 8;
+
 /// TTL of a published pkarr record, in seconds (1 h, matching the
 /// republish interval). This must stay at or above the pkarr
 /// client's 300 s minimum TTL: a shorter TTL (iroh's own default
@@ -486,11 +495,19 @@ struct Inner {
     republish_interval_millis: std::sync::atomic::AtomicU64,
 }
 
+/// Lock, recovering from poisoning: the guarded state is
+/// plain data (status / counters / pending slot), so a panic
+/// elsewhere must not silently wedge publishing or reset
+/// diagnostics to zero for the rest of the process.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Ok(task) = self.publish_task.lock()
-            && let Some(handle) = task.as_ref()
-        {
+        if let Some(handle) = lock(&self.publish_task).as_ref() {
             handle.abort();
         }
     }
@@ -607,10 +624,7 @@ impl DhtDiscovery {
     /// Current honest status (see [`DhtStatus`]).
     #[must_use]
     pub fn status(&self) -> DhtStatus {
-        self.inner
-            .status
-            .lock()
-            .map_or(DhtStatus::NotStarted, |status| status.clone())
+        lock(&self.inner.status).clone()
     }
 
     /// Current diagnostics (see [`DhtDiagnostics`]): lookups and
@@ -619,37 +633,31 @@ impl DhtDiscovery {
     /// publish.
     #[must_use]
     pub fn diagnostics(&self) -> DhtDiagnostics {
-        self.inner
-            .diagnostics
-            .lock()
-            .map_or(DhtDiagnostics::default(), |diagnostics| diagnostics.clone())
+        lock(&self.inner.diagnostics).clone()
     }
 
     fn set_status(&self, status: DhtStatus) {
-        if let Ok(mut current) = self.inner.status.lock() {
-            *current = status;
-        }
+        *lock(&self.inner.status) = status;
     }
 
     /// Record one finished lookup in the diagnostics: the
     /// outcome class, and the last error (set on `Unavailable`,
     /// cleared when the DHT answers again).
     fn record_lookup(&self, outcome: &DhtLookup) {
-        if let Ok(mut diagnostics) = self.inner.diagnostics.lock() {
-            diagnostics.lookups_attempted += 1;
-            match outcome {
-                DhtLookup::Found(_) => {
-                    diagnostics.lookups_found += 1;
-                    diagnostics.last_lookup_error = None;
-                }
-                DhtLookup::NotFound => {
-                    diagnostics.lookups_not_found += 1;
-                    diagnostics.last_lookup_error = None;
-                }
-                DhtLookup::Unavailable(reason) => {
-                    diagnostics.lookups_unavailable += 1;
-                    diagnostics.last_lookup_error = Some(reason.clone());
-                }
+        let mut diagnostics = lock(&self.inner.diagnostics);
+        diagnostics.lookups_attempted = diagnostics.lookups_attempted.saturating_add(1);
+        match outcome {
+            DhtLookup::Found(_) => {
+                diagnostics.lookups_found = diagnostics.lookups_found.saturating_add(1);
+                diagnostics.last_lookup_error = None;
+            }
+            DhtLookup::NotFound => {
+                diagnostics.lookups_not_found = diagnostics.lookups_not_found.saturating_add(1);
+                diagnostics.last_lookup_error = None;
+            }
+            DhtLookup::Unavailable(reason) => {
+                diagnostics.lookups_unavailable = diagnostics.lookups_unavailable.saturating_add(1);
+                diagnostics.last_lookup_error = Some(reason.clone());
             }
         }
     }
@@ -658,19 +666,18 @@ impl DhtDiscovery {
     /// the node count and time on success (clearing the last
     /// publish error), the reason on failure.
     fn record_publish(&self, result: &std::result::Result<u32, String>) {
-        if let Ok(mut diagnostics) = self.inner.diagnostics.lock() {
-            diagnostics.publishes_attempted += 1;
-            match result {
-                Ok(stored) => {
-                    diagnostics.publishes_succeeded += 1;
-                    diagnostics.last_publish_nodes = Some(*stored);
-                    diagnostics.last_publish_millis = Some(now_millis());
-                    diagnostics.last_publish_error = None;
-                }
-                Err(reason) => {
-                    diagnostics.publishes_failed += 1;
-                    diagnostics.last_publish_error = Some(reason.clone());
-                }
+        let mut diagnostics = lock(&self.inner.diagnostics);
+        diagnostics.publishes_attempted = diagnostics.publishes_attempted.saturating_add(1);
+        match result {
+            Ok(stored) => {
+                diagnostics.publishes_succeeded = diagnostics.publishes_succeeded.saturating_add(1);
+                diagnostics.last_publish_nodes = Some(*stored);
+                diagnostics.last_publish_millis = Some(now_millis());
+                diagnostics.last_publish_error = None;
+            }
+            Err(reason) => {
+                diagnostics.publishes_failed = diagnostics.publishes_failed.saturating_add(1);
+                diagnostics.last_publish_error = Some(reason.clone());
             }
         }
     }
@@ -722,13 +729,22 @@ impl DhtDiscovery {
     /// lookup the DHT actually answered (`Found` / `NotFound` /
     /// `Invalid`) or the deadline returns. The timeout itself is
     /// `Unreachable`, which both callers map to `Unavailable`.
-    async fn resolve_with_timeout(&self, peer: EndpointId, timeout: Duration) -> ResolveOutcome {
+    async fn resolve_with_timeout(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+        network_only: bool,
+    ) -> ResolveOutcome {
+        let timeout = timeout.min(MAX_DHT_LOOKUP_TIMEOUT);
         let deadline = tokio::time::Instant::now() + timeout;
+        // Retry backoff: a flat 200 ms retry against an
+        // unreachable DHT fires ~100 full queries in 20 s.
+        let mut retry_delay = Duration::from_millis(200);
         // One stale/corrupt cached answer must not be terminal:
         // on Invalid, retry once bypassing the cache
         // (NetworkOnly) before giving a verdict. Trust is not
         // relaxed — the fresh record is verified the same way.
-        let mut retried_invalid = false;
+        let mut retried_invalid = network_only;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -744,7 +760,8 @@ impl DhtDiscovery {
                 Ok(ResolveOutcome::Unreachable(_)) | Err(_) => {
                     // Never sleep past the caller's deadline.
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
+                    tokio::time::sleep(remaining.min(retry_delay)).await;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
                 }
                 Ok(ResolveOutcome::Invalid(_)) if !retried_invalid => {
                     retried_invalid = true;
@@ -782,7 +799,7 @@ impl DhtDiscovery {
     /// answered (`Found` / `NotFound`) or a permanently unusable
     /// record returns early.
     pub async fn lookup_with_timeout(&self, peer: EndpointId, timeout: Duration) -> DhtLookup {
-        let outcome = outcome_to_lookup(self.resolve_with_timeout(peer, timeout).await);
+        let outcome = outcome_to_lookup(self.resolve_with_timeout(peer, timeout, false).await);
         // One finished lookup, whatever the outcome — the
         // diagnostics count attempts, not internal retries.
         self.record_lookup(&outcome);
@@ -804,7 +821,7 @@ impl DhtDiscovery {
         peer: EndpointId,
         timeout: Duration,
     ) -> Option<EndpointInfo> {
-        let outcome = self.resolve_with_timeout(peer, timeout).await;
+        let outcome = self.resolve_with_timeout(peer, timeout, false).await;
         let lookup = outcome_to_lookup(outcome.clone());
         self.record_lookup(&lookup);
         self.note_lookup(&lookup);
@@ -950,23 +967,27 @@ impl AddressLookup for DhtDiscovery {
             && data.relay_urls().next().is_none()
         {
             debug!("DHT publish skipped: no publishable addresses; pending record cleared");
-            if let Ok(mut pending) = self.inner.pending_publish.lock() {
-                *pending = None;
-            }
+            *lock(&self.inner.pending_publish) = None;
             return;
         }
         // Coalesce into the pending slot; the single publish task
         // (spawned once) debounces, builds shrink-to-fit, PUTs,
         // and republishes at the battery-policy cadence with a fresh
         // packet timestamp. Bursts never abort an in-flight PUT.
-        if let Ok(mut pending) = self.inner.pending_publish.lock() {
-            *pending = Some(data);
-        }
+        *lock(&self.inner.pending_publish) = Some(data);
         self.inner.publish_notify.notify_one();
-        let Ok(mut task_slot) = self.inner.publish_task.lock() else {
-            return;
-        };
+        let mut task_slot = lock(&self.inner.publish_task);
         if task_slot.is_none() {
+            // `tokio::spawn` panics outside a runtime; iroh
+            // normally calls publish from within one, but a
+            // stray synchronous call must degrade to "not
+            // published", never crash the process. The pending
+            // slot stays set, so the next in-runtime publish
+            // spawns the task and publishes the latest data.
+            if tokio::runtime::Handle::try_current().is_err() {
+                warn!("DHT publish deferred: no Tokio runtime in this thread");
+                return;
+            }
             let this = self.clone();
             let task = tokio::spawn(async move {
                 loop {
@@ -977,27 +998,33 @@ impl AddressLookup for DhtDiscovery {
                         }
                         () = tokio::time::sleep(this.republish_interval()) => {}
                     }
-                    let Some(data) = this
-                        .inner
-                        .pending_publish
-                        .lock()
-                        .ok()
-                        .and_then(|pending| pending.clone())
-                    else {
+                    let Some(data) = lock(&this.inner.pending_publish).clone() else {
                         continue;
                     };
                     let Some(secret) = this.inner.secret_key.clone() else {
                         return;
                     };
                     let result = match build_shrink_to_fit_packet(&secret, &data) {
-                        Ok(packet) => match this.inner.client.publish(&packet).await {
-                            Ok(stored) => {
+                        // Bounded: a hung PUT must not wedge
+                        // the single publish task forever while
+                        // address updates queue behind it.
+                        Ok(packet) => match tokio::time::timeout(
+                            Duration::from_mins(1),
+                            this.inner.client.publish(&packet),
+                        )
+                        .await
+                        {
+                            Ok(Ok(stored)) => {
                                 debug!("published DHT record, stored on {stored:?} DHT nodes");
                                 Ok(stored)
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 warn!("DHT publish failed: {e}");
                                 Err(e.to_string())
+                            }
+                            Err(_) => {
+                                warn!("DHT publish timed out");
+                                Err("DHT publish timed out".to_string())
                             }
                         },
                         Err(reason) => {
@@ -1018,21 +1045,17 @@ impl AddressLookup for DhtDiscovery {
     ) -> Option<BoxStream<Result<AddressLookupItem, AddressLookupError>>> {
         let this = self.clone();
         let stream = futures::stream::once(async move {
-            // Bounded like every other lookup: an unbounded
-            // resolve would leave iroh's connect waiting on
-            // the DHT with no deadline of ours.
-            let outcome = match tokio::time::timeout(
-                DEFAULT_DHT_LOOKUP_TIMEOUT,
-                this.resolve_info(endpoint_id, true),
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => ResolveOutcome::Unreachable(format!(
-                    "DHT lookup timed out after {}s",
-                    DEFAULT_DHT_LOOKUP_TIMEOUT.as_secs()
-                )),
-            };
+            // Same bounded retry loop as the direct lookups:
+            // a single-shot resolve would fail iroh's connect
+            // on the first transient bootstrap hiccup, while
+            // an unbounded one would leave it waiting on the
+            // DHT with no deadline of ours. Network-only, as
+            // before: iroh asks here when it needs a dialable
+            // address now, so a cached record must not send
+            // the dial at stale addresses.
+            let outcome = this
+                .resolve_with_timeout(endpoint_id, DEFAULT_DHT_LOOKUP_TIMEOUT, true)
+                .await;
             match outcome {
                 ResolveOutcome::Found(info) => {
                     // Same dial filtering as the direct lookup
@@ -1086,7 +1109,9 @@ pub fn endpoint_data_for(addr: &EndpointAddr) -> EndpointData {
     let mut data = EndpointData::from_iter(crate::endpoints::transport_addrs(
         &crate::endpoints::publishable_addrs(addr),
     ));
-    for relay in addr.relay_urls() {
+    // Bounded like the address list: an unbounded relay list
+    // would make shrink-to-fit rebuild the packet per relay.
+    for relay in addr.relay_urls().take(MAX_PUBLISHED_RELAYS) {
         data.add_relay_url(relay.clone());
     }
     data
@@ -1105,7 +1130,11 @@ fn build_shrink_to_fit_packet(
     // Rank for a remote reader; global/reflexive first.
     let probe = EndpointAddr::from_parts(secret.public(), data.addrs().cloned());
     let mut sockets = crate::endpoints::publishable_addrs(&probe);
-    let mut relays: Vec<_> = data.relay_urls().cloned().collect();
+    let mut relays: Vec<_> = data
+        .relay_urls()
+        .take(MAX_PUBLISHED_RELAYS)
+        .cloned()
+        .collect();
     let mut user_data = data.user_data().cloned();
     loop {
         if sockets.is_empty() && relays.is_empty() {
@@ -1122,11 +1151,14 @@ fn build_shrink_to_fit_packet(
         match info.to_pkarr_signed_packet(secret, DHT_RECORD_TTL_SECS) {
             Ok(packet) => {
                 let raw = packet.as_bytes();
-                let public_key = pkarr::PublicKey::try_from(&raw[..32])
+                let (Some(key_bytes), Some(payload)) = (raw.get(..32), raw.get(32..)) else {
+                    return Err("signed DHT record is shorter than its key".to_string());
+                };
+                let public_key = pkarr::PublicKey::try_from(key_bytes)
                     .map_err(|e| format!("record key conversion failed: {e}"))?;
                 return pkarr::SignedPacket::from_relay_payload(
                     &public_key,
-                    &bytes::Bytes::copy_from_slice(&raw[32..]),
+                    &bytes::Bytes::copy_from_slice(payload),
                 )
                 .map_err(|e| format!("record conversion failed: {e}"));
             }

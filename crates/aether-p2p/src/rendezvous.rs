@@ -58,7 +58,7 @@
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
 use mainline::async_dht::AsyncDht;
@@ -82,6 +82,58 @@ pub const MAX_RECORD_VALUE_BYTES: usize = 1000;
 /// (20 bytes); the cap stops a caller from parking a large,
 /// identifying blob in the target derivation.
 pub const MAX_RECORD_SALT_BYTES: usize = 64;
+
+/// Most raw candidates one filter pass examines. Without this,
+/// an endless stream of duplicates / undialable poison would
+/// loop forever without ever filling the output cap.
+const MAX_CANDIDATES_EXAMINED: usize = MAX_RENDEZVOUS_PEERS * 8;
+
+/// Most infohashes one `lookup_peers_many` queries. Callers ask
+/// for previous/current/next epoch (3); the cap stops a caller
+/// (or a bug) from fanning out unbounded concurrent DHT queries.
+/// Excess infohashes are not queried and `completed` reports
+/// `false`, never a silently truncated "complete" answer.
+const MAX_LOOKUP_INFOHASHES: usize = 16;
+
+/// Most BEP 44 items one record lookup examines. Each queried
+/// node returns at most one item, so this is far above a real
+/// iterative query's response count; it bounds the work a
+/// Sybil-heavy neighbourhood can make us verify.
+const MAX_RECORD_ITEMS_EXAMINED: usize = 256;
+
+/// Longest lookup timeout honoured. Caller timeouts are
+/// clamped to this: an unbounded `Duration` would overflow
+/// `Instant + timeout` (a panic) and park a query forever.
+const MAX_LOOKUP_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// Longest announce/publish PUT honoured before it is reported
+/// as failed instead of hanging the caller. The `mainline`
+/// put query has no overall deadline of its own.
+const MAX_PUT_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Clock skew tolerated on a record `seq`, which by contract
+/// here is Unix millis (see `publish_record`). The same 5 min
+/// bound the pkarr/username/prekey freshness checks use. A
+/// record dated further into the future is poison or a broken
+/// clock: on a publicly derivable slot key (username claims)
+/// anyone can sign, and a far-future `seq` would otherwise win
+/// "most recent" forever and permanently squat the slot — the
+/// owner can never publish a higher seq. Future-dated items
+/// are therefore ignored on lookup and refused on publish.
+const MAX_SEQ_CLOCK_SKEW_MILLIS: i64 = 5 * 60 * 1000;
+
+/// Unix millis now, saturating (never panics, never wraps).
+fn now_millis_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Whether `seq` is a plausible Unix-millis sequence number:
+/// non-negative and not future-dated beyond the skew bound.
+fn seq_is_plausible(seq: i64, now_millis: i64) -> bool {
+    seq >= 0 && seq <= now_millis.saturating_add(MAX_SEQ_CLOCK_SKEW_MILLIS)
+}
 
 /// Outcome of a `get_peers` lookup: the candidates found, and
 /// whether the DHT query actually completed. `completed == false`
@@ -140,11 +192,36 @@ pub struct RecordReceipt {
     pub stored_at: u32,
 }
 
+/// IPv4 ranges no peer can own as a dialable address:
+/// `0.0.0.0/8`, `192.0.0.0/29`, the TEST-NET documentation
+/// ranges, `198.18.0.0/15` benchmarking and `240.0.0.0/4`
+/// reserved. Mirrors `endpoints::is_non_global_v4`; a poisoned
+/// answer carrying one must not spend dials on it.
+fn is_non_global_v4(o: [u8; 4]) -> bool {
+    matches!(o, [0 | 240..=255, ..] | [198, 18..=19, ..])
+        || matches!(&o[..3], [192, 0, 2] | [198, 51, 100] | [203, 0, 113])
+        || matches!(o, [192, 0, 0, 0..=7])
+}
+
+/// Whether one candidate is dialable at all (see
+/// [`filter_candidates`] for the rules).
+fn is_dialable_candidate(addr: SocketAddrV4) -> bool {
+    let ip = *addr.ip();
+    addr.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !is_non_global_v4(ip.octets())
+}
+
 /// Filter, deduplicate, and cap raw `get_peers` candidates.
 ///
 /// Drops addresses that can never be a dialable peer: port 0, the
 /// unspecified address, broadcast, multicast, loopback, and
-/// link-local. Candidates are unauthenticated, so a poisoned
+/// link-local, and non-global ranges (TEST-NET,
+/// benchmarking, reserved). Candidates are unauthenticated, so a poisoned
 /// answer must not be able to aim dials at this device's own
 /// loopback services or link-local neighbours (the same rule
 /// `endpoints::rank_addrs` applies to DHT records).
@@ -158,18 +235,11 @@ pub struct RecordReceipt {
 pub fn filter_candidates(candidates: impl IntoIterator<Item = SocketAddrV4>) -> Vec<SocketAddrV4> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for addr in candidates {
+    for addr in candidates.into_iter().take(MAX_CANDIDATES_EXAMINED) {
         if out.len() >= MAX_RENDEZVOUS_PEERS {
             break;
         }
-        let ip = *addr.ip();
-        if addr.port() == 0
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || ip.is_loopback()
-            || ip.is_link_local()
-        {
+        if !is_dialable_candidate(addr) {
             continue;
         }
         if seen.insert(addr) {
@@ -186,10 +256,23 @@ pub fn filter_candidates(candidates: impl IntoIterator<Item = SocketAddrV4>) -> 
 /// candidate is poison or stale, never a route to the peer.
 fn is_foreign_private(addr: SocketAddrV4, local_ipv4: &[Ipv4Addr]) -> bool {
     let ip = *addr.ip();
-    ip.is_private()
-        && !local_ipv4
+    if ip.is_private() {
+        return !local_ipv4
             .iter()
-            .any(|local| local.octets()[..3] == ip.octets()[..3])
+            .any(|local| local.octets()[..3] == ip.octets()[..3]);
+    }
+    // CGNAT shared space (100.64.0.0/10) is private in effect:
+    // an announcer's CGNAT address is only stored by nodes
+    // inside that carrier NAT, so a foreign one aims dials at
+    // an ISP neighbour. Keep it only when we have an interface
+    // in the same /10.
+    let o = ip.octets();
+    o[0] == 100
+        && (64..128).contains(&o[1])
+        && !local_ipv4.iter().any(|local| {
+            let l = local.octets();
+            l[0] == 100 && (l[1] >> 6) == (o[1] >> 6)
+        })
 }
 
 /// A mainline DHT client for rotating-infohash rendezvous and
@@ -280,10 +363,13 @@ impl RendezvousDht {
                 "refusing to announce rendezvous with port 0".into(),
             ));
         }
-        self.dht
-            .announce_peer(Id::from(infohash), port)
-            .await
-            .map_err(|e| crate::P2pError::Transport(format!("rendezvous announce failed: {e}")))?;
+        tokio::time::timeout(
+            MAX_PUT_TIMEOUT,
+            self.dht.announce_peer(Id::from(infohash), port),
+        )
+        .await
+        .map_err(|_| crate::P2pError::Transport("rendezvous announce timed out".into()))?
+        .map_err(|e| crate::P2pError::Transport(format!("rendezvous announce failed: {e}")))?;
         Ok(())
     }
 
@@ -292,39 +378,56 @@ impl RendezvousDht {
     /// Candidates are filtered/deduplicated/capped by
     /// [`filter_candidates`] and remain unauthenticated claims.
     pub async fn lookup_peers(&self, infohash: [u8; 20], timeout: Duration) -> RendezvousLookup {
+        let timeout = timeout.min(MAX_LOOKUP_TIMEOUT);
+        let local_ipv4 = crate::discovery::local_ipv4_addrs();
         let mut stream = self.dht.get_peers(Id::from(infohash));
-        let mut raw: Vec<SocketAddrV4> = Vec::new();
+        // Filter/dedupe incrementally as batches arrive: raw
+        // collection first would let duplicate / loopback /
+        // foreign-private poison fill the raw cap and crowd a
+        // genuine announcer out of the answer entirely.
+        let mut seen = HashSet::new();
+        let mut peers: Vec<SocketAddrV4> = Vec::new();
+        let mut examined = 0usize;
+        let mut saw_batch = false;
         let deadline = tokio::time::Instant::now() + timeout;
         let completed = loop {
+            if peers.len() >= MAX_RENDEZVOUS_PEERS || examined >= MAX_CANDIDATES_EXAMINED {
+                // Capped by poison volume: the query did not
+                // complete, and we say so.
+                break false;
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break false;
             }
             match tokio::time::timeout(remaining, stream.next()).await {
                 Ok(Some(batch)) => {
-                    // Bound even a single oversized batch
-                    // before it lands in memory.
-                    let room = (MAX_RENDEZVOUS_PEERS * 4).saturating_sub(raw.len());
-                    raw.extend(batch.into_iter().take(room));
-                    if raw.len() >= MAX_RENDEZVOUS_PEERS * 4 {
-                        // Enough candidates; a poisoned infohash
-                        // must not keep us collecting forever. The
-                        // query did not complete, and we say so.
-                        break false;
+                    saw_batch = true;
+                    for addr in batch {
+                        examined += 1;
+                        if examined > MAX_CANDIDATES_EXAMINED || peers.len() >= MAX_RENDEZVOUS_PEERS
+                        {
+                            break;
+                        }
+                        if is_foreign_private(addr, &local_ipv4) {
+                            continue;
+                        }
+                        // Dedupe is ours so repeats never
+                        // consume output slots.
+                        if is_dialable_candidate(addr) && seen.insert(addr) {
+                            peers.push(addr);
+                        }
                     }
                 }
-                Ok(None) => break true,
+                // Stream end with no batch at all means no DHT
+                // node ever answered (empty routing table /
+                // bootstrap unreachable): that is "unknown",
+                // never a completed empty answer.
+                Ok(None) => break saw_batch,
                 Err(_) => break false,
             }
         };
-        let local_ipv4 = crate::discovery::local_ipv4_addrs();
-        RendezvousLookup {
-            peers: filter_candidates(
-                raw.into_iter()
-                    .filter(|addr| !is_foreign_private(*addr, &local_ipv4)),
-            ),
-            completed,
-        }
+        RendezvousLookup { peers, completed }
     }
 
     /// Look up several infohashes (previous/current/next epoch)
@@ -336,15 +439,27 @@ impl RendezvousDht {
         infohashes: &[[u8; 20]],
         timeout: Duration,
     ) -> RendezvousLookup {
+        // Dedupe (a repeated epoch is one query, not several)
+        // and cap fan-out; excess infohashes are not queried.
+        let mut seen = HashSet::new();
+        let unique: Vec<[u8; 20]> = infohashes
+            .iter()
+            .copied()
+            .filter(|infohash| seen.insert(*infohash))
+            .take(MAX_LOOKUP_INFOHASHES)
+            .collect();
+        let truncated = unique.len() < seen.len();
         let lookups = futures::future::join_all(
-            infohashes
+            unique
                 .iter()
                 .map(|infohash| self.lookup_peers(*infohash, timeout)),
         )
         .await;
         // No infohashes means no query ran: that is "unknown",
-        // never a completed empty answer.
-        let completed = !lookups.is_empty() && lookups.iter().all(|lookup| lookup.completed);
+        // never a completed empty answer. A truncated fan-out
+        // likewise never reports complete.
+        let completed =
+            !truncated && !lookups.is_empty() && lookups.iter().all(|lookup| lookup.completed);
         let peers = filter_candidates(lookups.into_iter().flat_map(|lookup| lookup.peers));
         RendezvousLookup { peers, completed }
     }
@@ -357,9 +472,14 @@ impl RendezvousDht {
     ///
     /// `seq` must be strictly greater than the seq of any previous
     /// version under the same key + salt, or storing nodes keep the
-    /// old version; callers use a monotonic value (Unix millis, or
-    /// previous seq + 1 after a read). The receipt's `stored_at`
-    /// count is the honest success signal: zero stored nowhere.
+    /// old version; callers use Unix millis (or previous seq + 1
+    /// after a read, staying within the clock-skew bound).
+    /// Negative / far-future seqs are refused: on a publicly
+    /// derivable slot key anyone can sign, and a far-future seq
+    /// would squat the slot forever, so lookups ignore such
+    /// items and this refuses to create one. The receipt's
+    /// `stored_at` count is the honest success signal: zero
+    /// stored nowhere.
     ///
     /// # Errors
     ///
@@ -384,11 +504,25 @@ impl RendezvousDht {
                 "DHT record salt exceeds {MAX_RECORD_SALT_BYTES} bytes"
             )));
         }
+        if value.is_empty() {
+            return Err(crate::P2pError::Frame(
+                "DHT record value is empty; storing nodes drop it".into(),
+            ));
+        }
+        // `seq` is Unix millis by contract. Refuse a negative
+        // or far-future seq locally instead of squatting our
+        // own slot with a version no later publish can beat
+        // (or one every lookup now ignores as future-dated).
+        if !seq_is_plausible(seq, now_millis_i64()) {
+            return Err(crate::P2pError::Frame(format!(
+                "DHT record seq {seq} is not a plausible Unix-millis timestamp"
+            )));
+        }
         let item = MutableItem::new(SigningKey::from_bytes(signing_key_bytes), value, seq, salt);
-        let outcome =
-            self.dht.put_mutable(item, None).await.map_err(|e| {
-                crate::P2pError::Transport(format!("DHT record publish failed: {e}"))
-            })?;
+        let outcome = tokio::time::timeout(MAX_PUT_TIMEOUT, self.dht.put_mutable(item, None))
+            .await
+            .map_err(|_| crate::P2pError::Transport("DHT record publish timed out".into()))?
+            .map_err(|e| crate::P2pError::Transport(format!("DHT record publish failed: {e}")))?;
         Ok(RecordReceipt {
             target: *outcome.target.as_bytes(),
             stored_at: outcome.stored_at,
@@ -398,44 +532,136 @@ impl RendezvousDht {
     /// Read the most recent verified BEP 44 record for
     /// `public_key` + `salt`, waiting at most `timeout`. Only
     /// signature-verified items are ever returned (the client
-    /// drops forgeries); among versions, the highest `seq` wins.
+    /// drops forgeries); among versions, the highest plausible
+    /// `seq` wins (see `select_record`).
     ///
     /// The `mainline` client verifies with plain Ed25519
-    /// `verify`, so the item is re-verified with `verify_strict`
-    /// (and its key/salt checked against the request) before it
-    /// is returned — see `crate::strict_verify`. A record that
-    /// fails strict verification is dropped exactly like a
-    /// forgery: `NotFound`, never a trusted value.
+    /// `verify`, so every item is re-verified with
+    /// `verify_strict` (and its key/salt checked against the
+    /// request) before it can be selected — see
+    /// `crate::strict_verify`. Items that fail strict
+    /// verification, exceed the BEP 44 size cap, are empty, or
+    /// carry a negative / far-future `seq` are ignored, never
+    /// trusted and never allowed to hide a genuine record
+    /// behind them.
+    ///
+    /// `NotFound` means the DHT actually answered and no
+    /// usable record exists; a query nobody answered (empty
+    /// routing table, only invalid responses) is `TimedOut`
+    /// ("unknown"), never conflated with absence. If the
+    /// deadline passes after a verified record already
+    /// arrived, that record is returned rather than discarded.
     pub async fn lookup_record(
         &self,
         public_key: &[u8; 32],
         salt: Option<&[u8]>,
         timeout: Duration,
     ) -> RecordLookup {
-        match tokio::time::timeout(timeout, self.dht.get_mutable_most_recent(public_key, salt))
-            .await
-        {
-            Ok(Some(item))
-                if item.value().len() <= MAX_RECORD_VALUE_BYTES
-                    && crate::strict_verify::verify_bep44_record_strict(
-                        public_key,
-                        salt,
-                        item.key(),
-                        item.salt(),
-                        item.seq(),
-                        item.value(),
-                        item.signature(),
-                    ) =>
-            {
-                RecordLookup::Found(DhtRecord {
-                    value: item.value().to_vec(),
-                    seq: item.seq(),
-                })
+        if salt.is_some_and(|salt| salt.len() > MAX_RECORD_SALT_BYTES) {
+            // No storing node accepts such a salt, so no record
+            // can exist under it.
+            return RecordLookup::NotFound;
+        }
+        let timeout = timeout.min(MAX_LOOKUP_TIMEOUT);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let detailed = self.dht.get_mutable_detailed(public_key, salt, None);
+        let mut items_stream = detailed.items;
+        let mut items: Vec<MutableItem> = Vec::new();
+        let mut examined = 0usize;
+        let mut stream_ended = false;
+        loop {
+            if examined >= MAX_RECORD_ITEMS_EXAMINED {
+                break;
             }
-            Ok(Some(_) | None) => RecordLookup::NotFound,
-            Err(_) => RecordLookup::TimedOut,
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, items_stream.next()).await {
+                Ok(Some(item)) => {
+                    examined += 1;
+                    // Keep only items that could be selected;
+                    // selection re-checks everything, this just
+                    // bounds memory against oversized values.
+                    if !item.value().is_empty()
+                        && item.value().len() <= MAX_RECORD_VALUE_BYTES
+                        && seq_is_plausible(item.seq(), now_millis_i64())
+                    {
+                        items.push(item);
+                    }
+                }
+                Ok(None) => {
+                    stream_ended = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(record) = select_record(&items, public_key, salt, now_millis_i64()) {
+            return RecordLookup::Found(record);
+        }
+        if !stream_ended {
+            return RecordLookup::TimedOut;
+        }
+        // No usable item: `NotFound` only when at least one
+        // node gave a valid answer (value / no-value). Zero
+        // valid responses means nobody really answered.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, detailed.outcome.recv()).await {
+            Ok(outcome) if outcome.valid_responses() > 0 => RecordLookup::NotFound,
+            Ok(_) | Err(_) => RecordLookup::TimedOut,
         }
     }
+}
+
+/// Pick the record to trust from the items a lookup collected:
+/// strict-verified, size-bounded, plausible-`seq` items only;
+/// highest `seq` wins, ties broken by how many nodes returned
+/// that exact value (a same-seq poison value stored on one
+/// Sybil node must not outvote the owner's value stored on
+/// the honest neighbourhood), then by value bytes so the
+/// choice is deterministic. Future-dated items are ignored
+/// entirely — on a publicly derivable slot key, a far-future
+/// `seq` is the permanent-squat poison (see
+/// `MAX_SEQ_CLOCK_SKEW_MILLIS`).
+fn select_record(
+    items: &[MutableItem],
+    expected_key: &[u8; 32],
+    expected_salt: Option<&[u8]>,
+    now_millis: i64,
+) -> Option<DhtRecord> {
+    let mut distinct: Vec<(i64, &[u8], usize)> = Vec::new();
+    for item in items {
+        if item.value().is_empty()
+            || item.value().len() > MAX_RECORD_VALUE_BYTES
+            || !seq_is_plausible(item.seq(), now_millis)
+            || !crate::strict_verify::verify_bep44_record_strict(
+                expected_key,
+                expected_salt,
+                item.key(),
+                item.salt(),
+                item.seq(),
+                item.value(),
+                item.signature(),
+            )
+        {
+            continue;
+        }
+        match distinct
+            .iter_mut()
+            .find(|(seq, value, _)| *seq == item.seq() && *value == item.value())
+        {
+            Some((_, _, count)) => *count += 1,
+            None => distinct.push((item.seq(), item.value(), 1)),
+        }
+    }
+    distinct
+        .into_iter()
+        .max_by(|a, b| (a.0, a.2, a.1).cmp(&(b.0, b.2, b.1)))
+        .map(|(seq, value, _)| DhtRecord {
+            value: value.to_vec(),
+            seq,
+        })
 }
 
 #[cfg(test)]
@@ -457,6 +683,10 @@ mod tests {
             addr("127.0.0.1:42420"),       // loopback (poison aims at own device)
             addr("169.254.10.5:42420"),    // link-local
             addr("103.234.202.15:0"),      // port 0
+            addr("203.0.113.7:42420"),     // TEST-NET documentation
+            addr("198.18.0.7:42420"),      // benchmarking
+            addr("240.0.0.7:42420"),       // reserved
+            addr("0.1.2.3:42420"),         // "this network"
             addr("103.234.202.15:42420"),
         ]);
         assert_eq!(
@@ -476,12 +706,19 @@ mod tests {
         assert!(is_foreign_private(addr("192.168.1.5:42420"), &[]));
         // Public addresses are never foreign-private.
         assert!(!is_foreign_private(addr("103.234.202.15:42420"), &[]));
+        // CGNAT shared space is foreign unless we share the /10.
+        assert!(is_foreign_private(addr("100.64.0.5:42420"), &local));
+        assert!(is_foreign_private(addr("100.64.0.5:42420"), &[]));
+        assert!(!is_foreign_private(
+            addr("100.100.0.5:42420"),
+            &[Ipv4Addr::new(100, 64, 0, 20)]
+        ));
     }
 
     #[test]
     fn filter_candidates_caps_poisoned_answers() {
         let poisoned: Vec<SocketAddrV4> = (0..5000u16)
-            .map(|i| SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 10_000 + i))
+            .map(|i| SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 10_000 + i))
             .collect();
         let filtered = filter_candidates(poisoned);
         assert_eq!(filtered.len(), MAX_RENDEZVOUS_PEERS);
@@ -633,5 +870,88 @@ mod tests {
                 .is_err()
         );
         assert!(dht.announce([0u8; 20], Some(0)).await.is_err());
+        // Empty value, negative seq, and far-future seq are
+        // refused locally, never published as slot poison.
+        assert!(dht.publish_record(&[1u8; 32], None, b"", 1).await.is_err());
+        assert!(
+            dht.publish_record(&[1u8; 32], None, b"x", -1)
+                .await
+                .is_err()
+        );
+        assert!(
+            dht.publish_record(&[1u8; 32], None, b"x", i64::MAX)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn select_record_ignores_future_seq_poison() {
+        // Publicly derivable slot key: anyone can sign. A
+        // far-future-seq garbage item must not hide (or
+        // permanently squat over) the owner's genuine record.
+        let secret = [42u8; 32];
+        let signer = SigningKey::from_bytes(&secret);
+        let public = signer.verifying_key().to_bytes();
+        let now: i64 = 1_700_000_000_000;
+        let genuine = MutableItem::new(signer.clone(), b"owner-claim", now - 1000, None);
+        let poison = MutableItem::new(signer.clone(), b"garbage", i64::MAX, None);
+        let future = MutableItem::new(signer.clone(), b"garbage2", now + 86_400_000, None);
+        let negative = MutableItem::new(signer, b"garbage3", -5, None);
+        let selected = select_record(&[poison, future, negative, genuine], &public, None, now);
+        assert_eq!(
+            selected,
+            Some(DhtRecord {
+                value: b"owner-claim".to_vec(),
+                seq: now - 1000,
+            })
+        );
+        // Within-skew newer record still wins.
+        let signer = SigningKey::from_bytes(&secret);
+        let newer = MutableItem::new(signer, b"newer-claim", now + 60_000, None);
+        let genuine = MutableItem::new(
+            SigningKey::from_bytes(&secret),
+            b"owner-claim",
+            now - 1000,
+            None,
+        );
+        assert_eq!(
+            select_record(&[genuine, newer], &public, None, now).map(|r| r.value),
+            Some(b"newer-claim".to_vec())
+        );
+    }
+
+    #[test]
+    fn select_record_same_seq_majority_and_forgery() {
+        let secret = [42u8; 32];
+        let public = SigningKey::from_bytes(&secret).verifying_key().to_bytes();
+        let now: i64 = 1_700_000_000_000;
+        let owner = || MutableItem::new(SigningKey::from_bytes(&secret), b"owner", now, None);
+        // Same seq, lexicographically larger poison value from
+        // one node; owner's value from three nodes wins.
+        let poison = MutableItem::new(SigningKey::from_bytes(&secret), b"zzzz-poison", now, None);
+        let selected = select_record(&[poison, owner(), owner(), owner()], &public, None, now);
+        assert_eq!(selected.map(|r| r.value), Some(b"owner".to_vec()));
+        // Forged signature (unchecked construction) never selects.
+        let forged = MutableItem::new_signed_unchecked(public, [0u8; 64], b"forged", now, None);
+        assert_eq!(select_record(&[forged], &public, None, now), None);
+        // Wrong salt never selects.
+        let salted = MutableItem::new(
+            SigningKey::from_bytes(&secret),
+            b"salted",
+            now,
+            Some(b"epoch"),
+        );
+        assert_eq!(select_record(&[salted], &public, None, now), None);
+    }
+
+    #[test]
+    fn filter_candidates_examined_bound_terminates() {
+        // Endless duplicates / undialable poison: the examined
+        // bound terminates the pass instead of looping forever.
+        let filtered = filter_candidates(std::iter::repeat(addr("127.0.0.1:42420")));
+        assert!(filtered.is_empty());
+        let filtered = filter_candidates(std::iter::repeat(addr("93.184.216.34:42420")));
+        assert_eq!(filtered, vec![addr("93.184.216.34:42420")]);
     }
 }

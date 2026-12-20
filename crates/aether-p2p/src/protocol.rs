@@ -79,6 +79,20 @@ pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Observed peer addresses kept per peer (freshest first).
 const MAX_OBSERVED_PER_PEER: usize = 32;
+/// Global inbound payload byte budget, in 64 KiB units
+/// (4096 units = 256 MiB). Stream/connection count caps alone
+/// do not bound memory: 8192 admitted streams could each buffer
+/// a 64 MiB frame. Permits are acquired incrementally as frame
+/// bytes actually arrive (never for the claimed length, so a
+/// header alone cannot reserve the budget) and held until the
+/// frame is queued to the application; excess senders get
+/// honest backpressure/reset instead of unbounded buffering.
+pub const MAX_INBOUND_BUFFERED_BYTES: usize = 256 * 1024 * 1024;
+const BUDGET_UNIT_BYTES: usize = 64 * 1024;
+/// Handshake frames carry one Noise/KEM message (~5 KiB);
+/// anything near this bound is not a handshake, and routing it
+/// to the handshake parser would waste its work on garbage.
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 1024 * 1024;
 
 /// ALPN identifying the aether protocol.
 pub const ALPN: &[u8] = b"aether/1";
@@ -214,6 +228,9 @@ impl HandshakeFrame {
                 "not a handshake frame: missing YZHSv1 magic".into(),
             ));
         }
+        if bytes.len() > MAX_HANDSHAKE_FRAME_BYTES {
+            return Err(P2pError::Frame("handshake frame too large".into()));
+        }
         if bytes.len() < HANDSHAKE_FRAME_MAGIC.len() + 2 {
             return Err(P2pError::Frame(
                 "handshake frame too short for kind + payload".into(),
@@ -260,6 +277,9 @@ pub struct AetherProtocol {
     admission: Arc<Admission>,
     /// Global inbound stream-task cap.
     stream_permits: Arc<tokio::sync::Semaphore>,
+    /// Global inbound payload byte budget (see
+    /// [`MAX_INBOUND_BUFFERED_BYTES`]).
+    byte_budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl AetherProtocol {
@@ -274,6 +294,9 @@ impl AetherProtocol {
                 fragments: Arc::new(Mutex::new(ReassemblyPool::new())),
                 admission: Arc::new(Admission::default()),
                 stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_STREAMS)),
+                byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_INBOUND_BUFFERED_BYTES / BUDGET_UNIT_BYTES,
+                )),
             },
             receiver,
         )
@@ -348,8 +371,48 @@ impl AetherProtocol {
     /// the transport hop is local). Returns `false` when the
     /// application has dropped the receiver.
     pub async fn inject_frame(&self, frame: IncomingFrame) -> bool {
+        // Same bounds as the wire path: an injected frame must
+        // not bypass the size cap or the byte budget.
+        if frame.payload.is_empty() || frame.payload.len() > crate::fragment::MAX_MESSAGE_BYTES {
+            return false;
+        }
+        let units = budget_units(frame.payload.len());
+        let Ok(_permit) = acquire_budget(&self.byte_budget, units).await else {
+            return false;
+        };
         self.sender.send(frame).await.is_ok()
     }
+}
+
+/// Budget units for `bytes`, clamped to the whole budget so a
+/// single legitimate payload larger than the budget (a
+/// reassembled message up to the per-peer fragment cap) can
+/// still proceed once the budget is empty instead of waiting
+/// for permits that can never exist.
+fn budget_units(bytes: usize) -> u32 {
+    let units = bytes.div_ceil(BUDGET_UNIT_BYTES);
+    u32::try_from(units.min(MAX_INBOUND_BUFFERED_BYTES / BUDGET_UNIT_BYTES)).unwrap_or(u32::MAX)
+}
+
+/// Acquire `units` of inbound byte budget, waiting at most
+/// [`FRAME_READ_TIMEOUT`] — backpressure first, honest reset
+/// after, never unbounded buffering.
+async fn acquire_budget(
+    budget: &Arc<tokio::sync::Semaphore>,
+    units: u32,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    if units == 0 {
+        // Still return a permit-shaped guard with no units.
+        return budget
+            .clone()
+            .acquire_many_owned(0)
+            .await
+            .map_err(|_| P2pError::Frame("inbound byte budget closed".into()));
+    }
+    tokio::time::timeout(FRAME_READ_TIMEOUT, budget.clone().acquire_many_owned(units))
+        .await
+        .map_err(|_| P2pError::Frame("inbound byte budget exhausted".into()))?
+        .map_err(|_| P2pError::Frame("inbound byte budget closed".into()))
 }
 
 impl ProtocolHandler for AetherProtocol {
@@ -414,7 +477,12 @@ impl ProtocolHandler for AetherProtocol {
                 // was never delivered.
                 let mut clean = false;
                 loop {
-                    let frame = match Box::pin(read_frame(&mut recv)).await {
+                    let (frame, mut budget_permit) = match Box::pin(read_frame_budgeted(
+                        &mut recv,
+                        &handler.byte_budget,
+                    ))
+                    .await
+                    {
                         Ok(Some(frame)) => frame,
                         Ok(None) => {
                             clean = true;
@@ -441,7 +509,28 @@ impl ProtocolHandler for AetherProtocol {
                             .map_err(|_| P2pError::Frame("reassembly lock poisoned".into()))
                             .and_then(|mut pool| pool.accept(&peer, fragment));
                         match complete {
-                            Ok(Some(payload)) => payload,
+                            Ok(Some(payload)) => {
+                                // The fragment frame's permit is
+                                // released; the completed payload
+                                // (far larger) takes its own budget
+                                // before queueing to the app.
+                                drop(budget_permit);
+                                match acquire_budget(
+                                    &handler.byte_budget,
+                                    budget_units(payload.len()),
+                                )
+                                .await
+                                {
+                                    Ok(permit) => {
+                                        budget_permit = vec![permit];
+                                        payload
+                                    }
+                                    Err(e) => {
+                                        warn!("reassembled payload from {peer}: {e}");
+                                        break;
+                                    }
+                                }
+                            }
                             Ok(None) => continue,
                             Err(e) => {
                                 warn!("fragment reassembly from {peer}: {e}");
@@ -451,12 +540,13 @@ impl ProtocolHandler for AetherProtocol {
                     } else {
                         frame
                     };
-                    if handler
+                    let delivered = handler
                         .sender
                         .send(IncomingFrame { peer, payload })
                         .await
-                        .is_err()
-                    {
+                        .is_ok();
+                    drop(budget_permit);
+                    if !delivered {
                         break;
                     }
                 }
@@ -480,10 +570,25 @@ impl ProtocolHandler for AetherProtocol {
 ///
 /// Returns an error if the operation fails.
 pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
-    Box::pin(read_frame_inner(recv)).await
+    Box::pin(read_frame_inner(recv, None))
+        .await
+        .map(|frame| frame.map(|(payload, _permit)| payload))
 }
 
-async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
+/// [`read_frame`] charging the inbound byte budget incrementally
+/// as payload bytes arrive; the returned permit must be held
+/// until the payload is queued to the application.
+async fn read_frame_budgeted(
+    recv: &mut iroh::endpoint::RecvStream,
+    budget: &Arc<tokio::sync::Semaphore>,
+) -> Result<Option<(Vec<u8>, Vec<tokio::sync::OwnedSemaphorePermit>)>> {
+    Box::pin(read_frame_inner(recv, Some(budget))).await
+}
+
+async fn read_frame_inner(
+    recv: &mut iroh::endpoint::RecvStream,
+    budget: Option<&Arc<tokio::sync::Semaphore>>,
+) -> Result<Option<(Vec<u8>, Vec<tokio::sync::OwnedSemaphorePermit>)>> {
     // Idle timeout per read (see FRAME_READ_TIMEOUT): total
     // frame duration is unbounded while bytes keep arriving.
     // The first header byte is read separately so a clean EOF
@@ -522,11 +627,42 @@ async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Optio
     }
     // Incremental read: never pre-allocate the claimed length, so
     // a header claiming 64 MiB costs only what actually arrives.
+    // Budget permits are likewise acquired per 64 KiB actually
+    // about to be buffered, never for the claimed length.
     let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
     let mut remaining = len;
     let mut chunk = vec![0u8; 64 * 1024].into_boxed_slice();
+    let started = Instant::now();
     while remaining > 0 {
+        // Minimum-progress floor: the per-read idle timeout
+        // alone lets a peer trickle 1 byte per 119 s and pin a
+        // stream task (and its budget) for years. After a
+        // FRAME_READ_TIMEOUT grace, the frame must average at
+        // least 1 KiB/s — far below any real link, far above a
+        // trickle. Large frames on slow links still pass: the
+        // allowance scales with bytes delivered.
+        let elapsed = started.elapsed();
+        if elapsed > FRAME_READ_TIMEOUT {
+            let required = usize::try_from(
+                (elapsed - FRAME_READ_TIMEOUT)
+                    .as_secs()
+                    .saturating_mul(1024),
+            )
+            .unwrap_or(usize::MAX);
+            if payload.len() < required.min(len) {
+                return Err(P2pError::Frame(
+                    "frame read below minimum progress rate (slow-loris?)".into(),
+                ));
+            }
+        }
         let want = remaining.min(chunk.len());
+        if let Some(budget) = budget {
+            let units_needed = (payload.len() + want).div_ceil(BUDGET_UNIT_BYTES);
+            while permits.len() < units_needed {
+                permits.push(acquire_budget(budget, 1).await?);
+            }
+        }
         let n = tokio::time::timeout(
             FRAME_READ_TIMEOUT,
             tokio::io::AsyncReadExt::read(&mut *recv, &mut chunk[..want]),
@@ -540,7 +676,7 @@ async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Optio
         payload.extend_from_slice(&chunk[..n]);
         remaining -= n;
     }
-    Ok(Some(payload))
+    Ok(Some((payload, permits)))
 }
 
 /// Write one length-prefixed frame to a stream.
@@ -568,7 +704,27 @@ pub async fn write_frame(send: &mut iroh::endpoint::SendStream, payload: &[u8]) 
     // to a peer that stopped reading would otherwise block
     // the sending task forever, while a steadily draining
     // slow link never trips the per-chunk bound.
+    let started = Instant::now();
+    let mut written = 0usize;
     for chunk in std::iter::once(&len.to_be_bytes()[..]).chain(payload.chunks(64 * 1024)) {
+        // Same minimum-progress floor as the read side: a peer
+        // draining 1 byte per timeout window must not pin the
+        // sending task indefinitely.
+        let elapsed = started.elapsed();
+        if elapsed > FRAME_WRITE_TIMEOUT {
+            let required = usize::try_from(
+                (elapsed - FRAME_WRITE_TIMEOUT)
+                    .as_secs()
+                    .saturating_mul(1024),
+            )
+            .unwrap_or(usize::MAX);
+            if written < required.min(payload.len()) {
+                return Err(P2pError::Transport(
+                    "frame write below minimum progress rate (peer not reading?)".into(),
+                ));
+            }
+        }
+        written += chunk.len();
         tokio::time::timeout(FRAME_WRITE_TIMEOUT, send.write_all(chunk))
             .await
             .map_err(|_| P2pError::Transport("frame write timed out (peer not reading?)".into()))?

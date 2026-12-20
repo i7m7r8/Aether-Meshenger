@@ -67,7 +67,15 @@ pub fn parse_binding_response(bytes: &[u8], txid: &[u8; 12]) -> Option<SocketAdd
     let msg_type = u16::from_be_bytes(bytes[0..2].try_into().ok()?);
     let msg_len = usize::from(u16::from_be_bytes(bytes[2..4].try_into().ok()?));
     let cookie = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
-    if msg_type != BINDING_SUCCESS || cookie != MAGIC_COOKIE || &bytes[8..20] != txid {
+    // RFC 5389: message length is a multiple of 4 and counts
+    // exactly the attributes after the 20-byte header. Trailing
+    // bytes beyond it are ignored only if the length itself is
+    // well-formed.
+    if msg_type != BINDING_SUCCESS
+        || cookie != MAGIC_COOKIE
+        || &bytes[8..20] != txid
+        || msg_len % 4 != 0
+    {
         return None;
     }
     let body = bytes.get(20..20usize.checked_add(msg_len)?)?;
@@ -79,6 +87,13 @@ pub fn parse_binding_response(bytes: &[u8], txid: &[u8; 12]) -> Option<SocketAdd
             body[offset + 2..offset + 4].try_into().ok()?,
         ));
         let value = body.get(offset + 4..offset + 4 + len)?;
+        // Padding to a 4-byte boundary must actually be present;
+        // a truncated final attribute is malformed, not a
+        // usable answer.
+        let padded = 4 + len.div_ceil(4) * 4;
+        if offset + padded > body.len() {
+            return None;
+        }
         if (attr == ATTR_XOR_MAPPED || attr == ATTR_MAPPED)
             && let Some(addr) = parse_address_attr(value, attr == ATTR_XOR_MAPPED, txid)
         {
@@ -87,13 +102,19 @@ pub fn parse_binding_response(bytes: &[u8], txid: &[u8; 12]) -> Option<SocketAdd
             }
             mapped = Some(addr);
         }
-        offset += 4 + len.div_ceil(4) * 4;
+        offset += padded;
+    }
+    // Leftover bytes that cannot hold an attribute header are
+    // malformed too.
+    if offset != body.len() {
+        return None;
     }
     mapped
 }
 
 fn parse_address_attr(value: &[u8], xor: bool, txid: &[u8; 12]) -> Option<SocketAddr> {
-    if value.len() < 4 {
+    if value.len() < 4 || value[0] != 0 {
+        // Reserved byte must be zero (RFC 5389 §15.1).
         return None;
     }
     let family = value[1];
@@ -103,6 +124,9 @@ fn parse_address_attr(value: &[u8], xor: bool, txid: &[u8; 12]) -> Option<Socket
     }
     match family {
         0x01 => {
+            if value.len() != 8 {
+                return None;
+            }
             let mut ip = [0u8; 4];
             ip.copy_from_slice(value.get(4..8)?);
             if xor {
@@ -114,6 +138,9 @@ fn parse_address_attr(value: &[u8], xor: bool, txid: &[u8; 12]) -> Option<Socket
             Some(SocketAddr::from((ip, port)))
         }
         0x02 => {
+            if value.len() != 20 {
+                return None;
+            }
             let mut ip = [0u8; 16];
             ip.copy_from_slice(value.get(4..20)?);
             if xor {
@@ -168,6 +195,31 @@ fn classify(first: SocketAddr, second: SocketAddr) -> NatMapping {
     }
 }
 
+/// Whether a reflexive answer is a plausible public address
+/// for our IPv4 socket. A STUN server outside our NAT can only
+/// observe a global IPv4 egress; a private / CGNAT / link-local
+/// / documentation / reserved answer is a broken or spoofed
+/// server, and publishing it would send peers dialing into
+/// their own LANs. IPv6 answers are impossible for the IPv4
+/// probe socket and are rejected likewise.
+fn is_plausible_reflexive(addr: SocketAddr) -> bool {
+    let std::net::IpAddr::V4(ip) = addr.ip() else {
+        return false;
+    };
+    let o = ip.octets();
+    addr.port() != 0
+        && !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_unspecified()
+        && !(o[0] == 100 && (64..128).contains(&o[1])) // CGNAT 100.64/10
+        && !matches!(o, [0 | 240..=255, ..] | [198, 18..=19, ..])
+        && !matches!(&o[..3], [192, 0, 2] | [198, 51, 100] | [203, 0, 113])
+        && !matches!(o, [192, 0, 0, 0..=7])
+}
+
 /// Probe STUN servers from a socket bound to `local_port`
 /// (the canonical port in production) and return the reflexive
 /// address. Servers are resolved and probed in parallel; the
@@ -197,6 +249,11 @@ pub async fn discover_reflexive_classified(
     // The deadline covers resolution and sending too, not just
     // the receive wait: a stalled DNS lookup must never hold
     // node bind hostage past `timeout`.
+    // Cap the wait (a huge caller timeout must not overflow
+    // the instant arithmetic or hold bind hostage) and the
+    // server list (each entry is a DNS lookup + UDP send).
+    let timeout = timeout.min(Duration::from_secs(60));
+    let servers = &servers[..servers.len().min(16)];
     let mut deadline = tokio::time::Instant::now() + timeout;
     let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, local_port))
         .await
@@ -215,16 +272,24 @@ pub async fn discover_reflexive_classified(
     // this check any host that learns or guesses the txid can
     // race the real server and poison the published address.
     let mut queried: Vec<SocketAddr> = Vec::new();
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let resolved = tokio::time::timeout(remaining, tokio::net::lookup_host(server)).await;
+        // Each lookup gets only its share of the remaining
+        // time: one stalled DNS name must not consume the
+        // whole budget and starve the other servers (the
+        // documented parallel probe was sequential with a
+        // single shared deadline).
+        let share = remaining / u32::try_from(servers.len() - index).unwrap_or(1);
+        let resolved = tokio::time::timeout(share, tokio::net::lookup_host(server)).await;
         if let Ok(Ok(mut addrs)) = resolved
             && let Some(addr) = addrs.find(SocketAddr::is_ipv4)
-            && socket.send_to(&request, addr).await.is_ok()
             && !queried.contains(&addr)
+            && tokio::time::timeout(share, socket.send_to(&request, addr))
+                .await
+                .is_ok_and(|sent| sent.is_ok())
         {
             queried.push(addr);
         }
@@ -234,20 +299,34 @@ pub async fn discover_reflexive_classified(
     }
     let mut buf = [0u8; 512];
     let mut first: Option<(SocketAddr, SocketAddr)> = None; // (reflexive, server)
+    // Retransmit until the first answer (RFC 5389 §7.2.1):
+    // a single UDP packet lost on a mobile path previously
+    // meant no reflexive address at all for the whole session.
+    let mut next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+        let wait = if first.is_none() {
+            remaining.min(next_resend.saturating_duration_since(tokio::time::Instant::now()))
+        } else {
+            remaining
+        };
+        if wait.is_zero() {
+            for addr in &queried {
+                let _ = socket.send_to(&request, *addr).await;
+            }
+            next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
+            continue;
+        }
+        match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, from))) => {
                 if !queried.contains(&from) {
                     continue;
                 }
                 if let Some(addr) = parse_binding_response(&buf[..n], &txid) {
-                    // A reflexive loopback/unspecified answer is a
-                    // broken or spoofed server, not a dialable addr.
-                    if addr.ip().is_loopback() || addr.ip().is_unspecified() || addr.port() == 0 {
+                    if !is_plausible_reflexive(addr) {
                         continue;
                     }
                     match first {
@@ -259,7 +338,9 @@ pub async fn discover_reflexive_classified(
                             deadline = deadline
                                 .min(tokio::time::Instant::now() + Duration::from_millis(300));
                         }
-                        Some((first_addr, first_from)) if from.ip() != first_from.ip() => {
+                        // A different destination socket (IP or
+                        // port) is a different NAT mapping test.
+                        Some((first_addr, first_from)) if from != first_from => {
                             let nat = classify(first_addr, addr);
                             return Some(Reflexive {
                                 addr: first_addr,
@@ -269,6 +350,13 @@ pub async fn discover_reflexive_classified(
                         Some(_) => {}
                     }
                 }
+            }
+            Err(_) if first.is_none() => {
+                // Resend tick (or deadline, rechecked at loop top).
+                for addr in &queried {
+                    let _ = socket.send_to(&request, *addr).await;
+                }
+                next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
             }
             _ => break,
         }
@@ -356,14 +444,14 @@ mod tests {
             };
             assert_eq!(n, 20);
             let txid: [u8; 12] = buf[8..20].try_into().unwrap();
-            let response = xor_response([203, 0, 113, 9], 42420, txid);
+            let response = xor_response([93, 184, 216, 9], 42420, txid);
             let _ = server.send_to(&response, from).await;
         });
         let server_name = server_addr.to_string();
         let found = discover_reflexive(&[server_name.as_str()], 0, Duration::from_secs(2)).await;
         handle.abort();
         if let Some(addr) = found {
-            assert_eq!(addr, "203.0.113.9:42420".parse::<SocketAddr>().unwrap());
+            assert_eq!(addr, "93.184.216.9:42420".parse::<SocketAddr>().unwrap());
         } else {
             eprintln!("skipping loopback STUN test: UDP unavailable here");
         }

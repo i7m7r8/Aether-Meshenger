@@ -209,7 +209,9 @@ impl QuicDiagnostics {
         if self.sent_packets == 0 {
             return None;
         }
-        Some(self.lost_packets.saturating_mul(1000) / self.sent_packets)
+        // Clamp: inconsistent counters (lost > sent across
+        // paths) must not report more than 100% loss.
+        Some((self.lost_packets.saturating_mul(1000) / self.sent_packets).min(1000))
     }
 
     /// Whether any selected path has reported live figures.
