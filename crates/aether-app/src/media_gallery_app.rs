@@ -1,10 +1,11 @@
 //! Shared-media gallery: Signal-style "All media" per chat.
 //!
 //! Opened from the chat header ⋯ menu or the profile overlay.
-//! Three tabs exactly like Signal: Media (photos / videos /
-//! GIFs in a 3-column grid, newest first, grouped by month),
-//! Files (documents + voice notes) and Links (URLs shared in
-//! text messages). Everything comes from the encrypted store
+//! Four tabs: Media (photos / videos / GIFs in a 3-column
+//! grid, newest first, grouped by month), Links (URLs shared
+//! in text messages), Docs (documents/files) and Audio
+//! (voice notes) — Signal's All-media tabs with docs and
+//! audio split out instead of one mixed Files list. Everything comes from the encrypted store
 //! for the open conversation only — nothing is fetched, and
 //! media that has not downloaded yet shows as an honest
 //! placeholder tile instead of a fake thumbnail. Tapping a
@@ -65,14 +66,16 @@ const MONTH_NAMES_BN: [&str; 12] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Media,
-    Files,
+    Docs,
+    Audio,
 }
 
 fn tab_for_kind(kind: &str) -> Option<Tab> {
     match kind {
         // Stickers are excluded, as in Signal's All media.
         "image" | "video" | "gif" | "video_note" => Some(Tab::Media),
-        "file" | "voice" => Some(Tab::Files),
+        "file" => Some(Tab::Docs),
+        "voice" => Some(Tab::Audio),
         _ => None,
     }
 }
@@ -570,6 +573,7 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
     // renders them a page at a time (see `append_page`).
     let mut tiles: Vec<TileMeta> = Vec::new();
     let mut file_items: Vec<GalleryFileItem> = Vec::new();
+    let mut audio_items: Vec<GalleryFileItem> = Vec::new();
     let mut links: Vec<GalleryLinkItem> = Vec::new();
     for message in &messages {
         for link in extract_links(&message.body) {
@@ -611,7 +615,7 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
                         .map(PathBuf::from),
                 });
             }
-            Tab::Files => {
+            Tab::Docs | Tab::Audio => {
                 let name = media
                     .as_ref()
                     .and_then(|record| record.file_name.clone())
@@ -622,7 +626,7 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
                             tr(state, "File", "ফাইল").to_string()
                         }
                     });
-                file_items.push(GalleryFileItem {
+                let item = GalleryFileItem {
                     message_id: SharedString::from(message.id.clone()),
                     name: SharedString::from(name),
                     detail: SharedString::from(format!(
@@ -639,7 +643,12 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
                         "file"
                     }),
                     downloaded,
-                });
+                };
+                if tab == Tab::Audio {
+                    audio_items.push(item);
+                } else {
+                    file_items.push(item);
+                }
             }
         }
     }
@@ -658,8 +667,10 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
     app.set_gallery_title(SharedString::from(title));
     app.set_gallery_media_count(i32::try_from(media_total).unwrap_or(i32::MAX));
     app.set_gallery_files_count(i32::try_from(file_items.len()).unwrap_or(i32::MAX));
+    app.set_gallery_audio_count(i32::try_from(audio_items.len()).unwrap_or(i32::MAX));
     app.set_gallery_links_count(i32::try_from(links.len()).unwrap_or(i32::MAX));
     app.set_gallery_files(ModelRc::new(VecModel::from(file_items)));
+    app.set_gallery_audio(ModelRc::new(VecModel::from(audio_items)));
     app.set_gallery_links(ModelRc::new(VecModel::from(links)));
     app.set_gallery_tab(SharedString::from("media"));
     app.set_gallery_visible(true);
@@ -743,8 +754,8 @@ mod tests {
         assert_eq!(tab_for_kind("video"), Some(Tab::Media));
         assert_eq!(tab_for_kind("gif"), Some(Tab::Media));
         assert_eq!(tab_for_kind("video_note"), Some(Tab::Media));
-        assert_eq!(tab_for_kind("file"), Some(Tab::Files));
-        assert_eq!(tab_for_kind("voice"), Some(Tab::Files));
+        assert_eq!(tab_for_kind("file"), Some(Tab::Docs));
+        assert_eq!(tab_for_kind("voice"), Some(Tab::Audio));
         assert_eq!(tab_for_kind("sticker"), None);
         assert_eq!(tab_for_kind("text"), None);
         assert_eq!(tab_for_kind("poll"), None);

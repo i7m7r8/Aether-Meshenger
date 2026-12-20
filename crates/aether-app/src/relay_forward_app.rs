@@ -1622,6 +1622,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             && !state
                 .call_ice_connected
                 .load(std::sync::atomic::Ordering::SeqCst)
+            && !call_relay_bound(state, &peer_id)
         {
             dial_relay_for_call(state, &peer_id);
         }
