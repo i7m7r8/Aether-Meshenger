@@ -35948,6 +35948,12 @@ mod tests {
         assert!(state.pending_call_offer.lock().unwrap().is_none());
         assert!(expire_pending_call_offer(&state).is_none());
         assert_eq!(calls_app::unseen_missed(&state), 1);
+        // The user looks at the missed call: a repeat miss
+        // inside the coalesce window is news again only
+        // once the earlier entry is seen (an unseen entry
+        // absorbs an offer/hangup loop as one episode).
+        assert_eq!(calls_app::mark_missed_seen(&state, "", None), 1);
+        assert_eq!(calls_app::unseen_missed(&state), 0);
         // An accept tap after expiry is a missed call with a
         // human reason, never an answer to the stale offer.
         assert!(deliver_caller_signal(
@@ -35964,7 +35970,9 @@ mod tests {
         assert!(err.contains("expired"), "{err}");
         assert!(state.pending_call_offer.lock().unwrap().is_none());
         assert!(state.peer_connection.lock().unwrap().is_none());
-        assert_eq!(calls_app::unseen_missed(&state), 2);
+        // The second expiry recorded its own missed entry
+        // (the first was seen, so it did not coalesce).
+        assert_eq!(calls_app::unseen_missed(&state), 1);
     }
 
     #[test]
