@@ -441,6 +441,22 @@ pub enum StoryAction {
         /// Unix millis when viewed (viewer clock).
         viewed_millis: u64,
     },
+    /// Signal story reply: text sent only to the author,
+    /// bound to this story id (never a group/public post).
+    Reply {
+        /// Reply text.
+        text: String,
+        /// Unix millis when replied (sender clock).
+        replied_millis: u64,
+    },
+    /// Signal story reaction: one emoji per viewer per
+    /// story; empty `emoji` removes the sender's reaction.
+    Reaction {
+        /// Reaction emoji, or empty to remove.
+        emoji: String,
+        /// Unix millis when reacted (sender clock).
+        reacted_millis: u64,
+    },
     /// An action from a newer build (forward compatibility):
     /// parses, applies as `Ignored`, never an error.
     #[serde(other)]
@@ -496,6 +512,10 @@ pub enum StoryOutcome {
     Deleted,
     /// A view receipt for our story was recorded.
     Viewed,
+    /// A reply to our story was recorded.
+    Replied,
+    /// A reaction to our story was recorded/removed.
+    Reacted,
     /// Dropped: forgery, expired, duplicate, or not ours.
     Ignored,
 }
@@ -523,12 +543,34 @@ pub struct StoryBook {
     seen: BTreeSet<Uuid>,
     /// Our story id -> viewer peer id -> first viewed millis.
     viewers: BTreeMap<Uuid, BTreeMap<String, u64>>,
+    /// Our story id -> reactor peer id -> emoji.
+    #[serde(default)]
+    reactions: BTreeMap<Uuid, BTreeMap<String, String>>,
+    /// Other author's story id -> our own reaction emoji.
+    #[serde(default)]
+    my_reactions: BTreeMap<Uuid, String>,
+    /// Replies to our stories, oldest first.
+    #[serde(default)]
+    replies: Vec<StoryReply>,
     /// Author-bound delete tombstones, kept until the story
     /// would have expired. A DHT-mailbox post can arrive
     /// after its delete deposit; without this it would
     /// resurrect a story the author already deleted.
     #[serde(default)]
     deleted: Vec<DeletedStory>,
+}
+
+/// One reply to one of our stories.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoryReply {
+    /// Story replied to.
+    pub story_id: Uuid,
+    /// Replying peer id (authenticated sender).
+    pub peer_id: String,
+    /// Reply text.
+    pub text: String,
+    /// Unix millis when replied.
+    pub replied_millis: u64,
 }
 
 /// One author-bound story delete tombstone.
@@ -635,6 +677,8 @@ impl StoryBook {
             .retain(|story| !(story.id == story_id && story.author == local_peer_id));
         self.seen.remove(&story_id);
         self.viewers.remove(&story_id);
+        self.reactions.remove(&story_id);
+        self.replies.retain(|r| r.story_id != story_id);
         self.deleted
             .retain(|entry| !(entry.author == local_peer_id && entry.story_id == story_id));
         self.deleted.push(DeletedStory {
@@ -758,7 +802,112 @@ impl StoryBook {
                 *entry = (*entry).min(*viewed_millis);
                 StoryOutcome::Viewed
             }
+            StoryAction::Reply {
+                text,
+                replied_millis,
+            } => {
+                let ours = self.stories.iter().any(|story| {
+                    story.id == frame.story_id
+                        && story.author == local_peer_id
+                        && story.is_live(now_millis)
+                });
+                let text = text.trim();
+                if !ours
+                    || text.is_empty()
+                    || *replied_millis > now_millis.saturating_add(STORY_MAX_FUTURE_SKEW_MILLIS)
+                    || self.replies.iter().any(|r| {
+                        r.story_id == frame.story_id
+                            && r.peer_id == envelope_sender
+                            && r.replied_millis == *replied_millis
+                            && r.text == text
+                    })
+                {
+                    return StoryOutcome::Ignored;
+                }
+                self.replies.push(StoryReply {
+                    story_id: frame.story_id,
+                    peer_id: envelope_sender.to_string(),
+                    text: text.to_string(),
+                    replied_millis: *replied_millis,
+                });
+                StoryOutcome::Replied
+            }
+            StoryAction::Reaction {
+                emoji,
+                reacted_millis,
+            } => {
+                let ours = self.stories.iter().any(|story| {
+                    story.id == frame.story_id
+                        && story.author == local_peer_id
+                        && story.is_live(now_millis)
+                });
+                if !ours
+                    || emoji.chars().count() > 8
+                    || *reacted_millis > now_millis.saturating_add(STORY_MAX_FUTURE_SKEW_MILLIS)
+                {
+                    return StoryOutcome::Ignored;
+                }
+                if emoji.is_empty() {
+                    if let Some(map) = self.reactions.get_mut(&frame.story_id) {
+                        map.remove(envelope_sender);
+                    }
+                } else {
+                    self.reactions
+                        .entry(frame.story_id)
+                        .or_default()
+                        .insert(envelope_sender.to_string(), emoji.clone());
+                }
+                StoryOutcome::Reacted
+            }
         }
+    }
+
+    /// Record our own reaction to another author's story
+    /// (empty removes); returns the frame to send the author.
+    pub fn react_own(
+        &mut self,
+        local_peer_id: &str,
+        story_id: Uuid,
+        emoji: &str,
+        now_millis: u64,
+    ) -> StoryFrame {
+        if emoji.is_empty() {
+            self.my_reactions.remove(&story_id);
+        } else {
+            self.my_reactions.insert(story_id, emoji.to_string());
+        }
+        StoryFrame {
+            peer_id: local_peer_id.to_string(),
+            story_id,
+            action: StoryAction::Reaction {
+                emoji: emoji.to_string(),
+                reacted_millis: now_millis,
+            },
+        }
+    }
+
+    /// Our reaction to a story, if any.
+    #[must_use]
+    pub fn my_reaction(&self, story_id: Uuid) -> Option<&str> {
+        self.my_reactions.get(&story_id).map(String::as_str)
+    }
+
+    /// Reactions to one of our stories: `(peer, emoji)`.
+    #[must_use]
+    pub fn reactions_of(&self, story_id: Uuid) -> Vec<(String, String)> {
+        self.reactions
+            .get(&story_id)
+            .map_or_default(|map| map.iter().map(|(p, e)| (p.clone(), e.clone())).collect())
+    }
+
+    /// Replies to one of our stories, oldest first.
+    #[must_use]
+    pub fn replies_of(&self, story_id: Uuid) -> Vec<StoryReply> {
+        self.replies
+            .iter()
+            .filter(|r| r.story_id == story_id)
+            .cloned()
+            .collect()
     }
 
     /// Mark a story seen; `true` only the first time (the app
@@ -786,6 +935,9 @@ impl StoryBook {
         self.stories.retain(|story| live.contains(&story.id));
         self.seen.retain(|id| live.contains(id));
         self.viewers.retain(|id, _| live.contains(id));
+        self.reactions.retain(|id, _| live.contains(id));
+        self.my_reactions.retain(|id, _| live.contains(id));
+        self.replies.retain(|r| live.contains(&r.story_id));
         self.deleted
             .retain(|entry| now_millis <= entry.expires_millis);
         before - self.stories.len()
@@ -1238,5 +1390,57 @@ mod tests {
             book.apply_remote("bob", "me", &frame, 1_000),
             StoryOutcome::Posted
         );
+    }
+    #[test]
+    fn reply_and_reaction_bind_to_own_story_only() {
+        let mut mine = StoryBook::new();
+        let frame = mine.post_own("me", "hello", 1, 1_000).unwrap();
+        let reply = StoryFrame {
+            peer_id: "bob".into(),
+            story_id: frame.story_id,
+            action: StoryAction::Reply {
+                text: " nice ".into(),
+                replied_millis: 2_000,
+            },
+        };
+        assert_eq!(
+            mine.apply_remote("bob", "me", &reply, 2_000),
+            StoryOutcome::Replied
+        );
+        assert_eq!(
+            mine.apply_remote("bob", "me", &reply, 2_000),
+            StoryOutcome::Ignored
+        );
+        assert_eq!(
+            mine.apply_remote("mallory", "me", &reply, 2_000),
+            StoryOutcome::Ignored
+        );
+        assert_eq!(mine.replies_of(frame.story_id)[0].text, "nice");
+        let react = StoryFrame {
+            peer_id: "bob".into(),
+            story_id: frame.story_id,
+            action: StoryAction::Reaction {
+                emoji: "❤️".into(),
+                reacted_millis: 2_100,
+            },
+        };
+        assert_eq!(
+            mine.apply_remote("bob", "me", &react, 2_100),
+            StoryOutcome::Reacted
+        );
+        assert_eq!(mine.reactions_of(frame.story_id).len(), 1);
+        let remove = StoryFrame {
+            peer_id: "bob".into(),
+            story_id: frame.story_id,
+            action: StoryAction::Reaction {
+                emoji: String::new(),
+                reacted_millis: 2_200,
+            },
+        };
+        assert_eq!(
+            mine.apply_remote("bob", "me", &remove, 2_200),
+            StoryOutcome::Reacted
+        );
+        assert!(mine.reactions_of(frame.story_id).is_empty());
     }
 }

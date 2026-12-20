@@ -101,6 +101,34 @@ const HYBRID_SIGNATURE_LEN: usize = 3_373;
 /// without limit; the oldest hashes evict first.
 const MAX_ACCEPTED_INITIATES_PER_PEER: usize = 8_192;
 
+/// Post-quantum rekey policy. The Double Ratchet's DH rotation
+/// is X25519-only, so post-compromise security between
+/// handshakes is classical; only a fresh hybrid handshake
+/// (ML-KEM-768 + X25519, PQXDH prekey when available) restores
+/// PQ security. A session is therefore re-handshaked after
+/// this many sent ratchet frames or this long, whichever
+/// first — the SPQR-style periodic PQ ratchet step, at
+/// handshake granularity. Ratchets are in-memory only, so a
+/// restart already forces a fresh PQ handshake; this bound
+/// covers long-lived processes.
+pub const PQ_REKEY_AFTER_SENT_FRAMES: u64 = 1_000;
+/// See [`PQ_REKEY_AFTER_SENT_FRAMES`]: 7 days.
+pub const PQ_REKEY_AFTER_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Minimum gap between PQ rekey attempts to one peer, so a
+/// peer who never answers cannot be handshake-flooded.
+pub const PQ_REKEY_ATTEMPT_COOLDOWN_MILLIS: u64 = 60 * 60 * 1000;
+
+/// Per-peer PQ rekey bookkeeping for the installed session.
+#[derive(Clone, Copy, Debug, Default)]
+struct PqSessionState {
+    /// When the current session's PQ handshake completed.
+    established_millis: u64,
+    /// Ratchet frames sent since that handshake.
+    sent_since_pq: u64,
+    /// Last PQ rekey attempt (0 = none).
+    last_attempt_millis: u64,
+}
+
 /// Incoming text has no fixed size limit (Jami-style):
 /// transport frame/fragment bounds and device storage are
 /// the only limits, never an artificial product cap.
@@ -379,6 +407,9 @@ pub struct MessagingSession {
     /// never once per device, and a removal from a different
     /// device of the same identity still lands.
     device_identity: Mutex<HashMap<String, String>>,
+    /// PQ rekey bookkeeping per peer (see
+    /// [`PQ_REKEY_AFTER_SENT_FRAMES`]).
+    pq_sessions: Mutex<HashMap<String, PqSessionState>>,
 }
 
 /// What one incoming P2P frame carried, after decryption:
@@ -540,6 +571,7 @@ impl MessagingSession {
             last_respond: Mutex::new(HashMap::new()),
             peer_keys: Mutex::new(HashMap::new()),
             device_identity: Mutex::new(HashMap::new()),
+            pq_sessions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -621,6 +653,9 @@ impl MessagingSession {
         };
         if changed {
             self.ratchets.lock().map_err(|e| lock_error(&e))?.clear();
+            if let Ok(mut pq) = self.pq_sessions.lock() {
+                pq.clear();
+            }
             self.pending_handshakes
                 .lock()
                 .map_err(|e| lock_error(&e))?
@@ -1015,6 +1050,7 @@ impl MessagingSession {
             peer_id.to_string(),
             Arc::new(Mutex::new(established.into_ratchet())),
         );
+        self.note_pq_session_established(peer_id);
         self.peer_keys.lock().map_err(|e| lock_error(&e))?.insert(
             peer_id.to_string(),
             PeerSessionKeys {
@@ -1134,6 +1170,7 @@ impl MessagingSession {
             peer_id.to_string(),
             Arc::new(Mutex::new(established.into_ratchet())),
         );
+        self.note_pq_session_established(peer_id);
         if let Ok(mut peer_keys) = self.peer_keys.lock()
             && let Some(keys) = peer_keys.get_mut(peer_id)
         {
@@ -1201,6 +1238,63 @@ impl MessagingSession {
         self.ratchets.lock().is_ok_and(|r| r.contains_key(peer_id))
     }
 
+    /// Record that a fresh PQ handshake just installed the
+    /// session for `peer_id`, resetting its PQ rekey clock.
+    fn note_pq_session_established(&self, peer_id: &str) {
+        if let Ok(mut pq) = self.pq_sessions.lock() {
+            pq.insert(
+                peer_id.to_string(),
+                PqSessionState {
+                    established_millis: now_millis(),
+                    sent_since_pq: 0,
+                    last_attempt_millis: 0,
+                },
+            );
+        }
+    }
+
+    /// Whether the installed session with `peer_id` is due a
+    /// post-quantum rekey (fresh ML-KEM handshake): at least
+    /// [`PQ_REKEY_AFTER_SENT_FRAMES`] sent frames or
+    /// [`PQ_REKEY_AFTER_MILLIS`] since the last PQ handshake,
+    /// and the attempt cooldown has passed. Only the side
+    /// whose local peer id sorts first initiates, so both
+    /// sides never re-handshake at once (glare would install
+    /// competing ratchets); the other side simply accepts.
+    /// A session with no bookkeeping (installed before this
+    /// policy existed in-process) is treated as due once,
+    /// subject to the same tie-break.
+    #[must_use]
+    pub fn pq_rekey_due(&self, peer_id: &str) -> bool {
+        if self.local_peer_id.as_str() >= peer_id || !self.has_session(peer_id) {
+            return false;
+        }
+        let now = now_millis();
+        let Ok(pq) = self.pq_sessions.lock() else {
+            return false;
+        };
+        let Some(state) = pq.get(peer_id) else {
+            return true;
+        };
+        if state.last_attempt_millis != 0
+            && now.saturating_sub(state.last_attempt_millis) < PQ_REKEY_ATTEMPT_COOLDOWN_MILLIS
+        {
+            return false;
+        }
+        state.sent_since_pq >= PQ_REKEY_AFTER_SENT_FRAMES
+            || now.saturating_sub(state.established_millis) >= PQ_REKEY_AFTER_MILLIS
+    }
+
+    /// Record a PQ rekey attempt to `peer_id` (starts the
+    /// attempt cooldown whether or not the peer answers).
+    pub fn mark_pq_rekey_attempt(&self, peer_id: &str) {
+        if let Ok(mut pq) = self.pq_sessions.lock() {
+            pq.entry(peer_id.to_string())
+                .or_default()
+                .last_attempt_millis = now_millis();
+        }
+    }
+
     /// Rekey the session with a peer in place: rotate the ratchet's
     /// DH keys (see `Ratchet::rekey`). Messages sent after the rekey
     /// use fresh DH material; messages the peer already sent in the
@@ -1263,6 +1357,12 @@ impl MessagingSession {
         let message = ratchet
             .encrypt(plaintext, RATCHET_MESSAGE_AAD)
             .map_err(crate::MessagingError::Crypto)?;
+        drop(ratchet);
+        if let Ok(mut pq) = self.pq_sessions.lock()
+            && let Some(state) = pq.get_mut(peer_id)
+        {
+            state.sent_since_pq = state.sent_since_pq.saturating_add(1);
+        }
         Ok(message.to_bytes())
     }
 
@@ -3222,6 +3322,35 @@ mod tests {
             envelope.message.unwrap().text_body(),
             Some("second session")
         );
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn pq_rekey_due_after_age_with_deterministic_initiator_and_cooldown() {
+        let (store_a, path_a) = temp_store("pq-rekey-a");
+        let (store_b, path_b) = temp_store("pq-rekey-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        // Fresh PQ handshake: neither side is due.
+        assert!(!session_a.pq_rekey_due("bob"));
+        assert!(!session_b.pq_rekey_due("alice"));
+        // Age both sessions past the PQ bound.
+        for (session, peer) in [(&session_a, "bob"), (&session_b, "alice")] {
+            let mut pq = session.pq_sessions.lock().unwrap();
+            pq.get_mut(peer).unwrap().established_millis =
+                now_millis().saturating_sub(PQ_REKEY_AFTER_MILLIS + 1);
+        }
+        // Only the lexicographically-first side initiates
+        // (alice < bob), so rekeys never glare.
+        assert!(session_a.pq_rekey_due("bob"));
+        assert!(!session_b.pq_rekey_due("alice"));
+        // An attempt starts the cooldown.
+        session_a.mark_pq_rekey_attempt("bob");
+        assert!(!session_a.pq_rekey_due("bob"));
+        // A completed re-handshake resets the clock.
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        assert!(!session_a.pq_rekey_due("bob"));
         cleanup(&path_a);
         cleanup(&path_b);
     }
