@@ -1067,7 +1067,7 @@ mod tests {
         // attempt changes nothing.
         assert!(b.step_receiving_to(MAX_SKIPPED_KEYS + 1).is_err());
         assert_eq!(b.recv_number, 0);
-        assert!(b.skipped_keys.is_empty());
+        assert_eq!(b.skipped_keys.len(), 0);
     }
 
     #[test]
