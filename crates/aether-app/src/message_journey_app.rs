@@ -300,18 +300,13 @@ fn hop_label(hop: &HopView, bn: bool) -> (String, &'static str) {
         return (pick(bn, en, bn_text).to_string(), state);
     }
     let (en, bn_text, state) = match (hop.route, hop.outcome) {
-        (RouteKind::Lan, HopOutcome::Sent) => (
-            "Sent over same Wi-Fi (LAN)",
-            "একই Wi-Fi (LAN) দিয়ে পাঠানো হয়েছে",
-            "done",
-        ),
         (RouteKind::Direct, HopOutcome::Sent) => {
             ("Sent direct P2P", "সরাসরি P2P পাঠানো হয়েছে", "done")
         }
-        (RouteKind::Lan | RouteKind::Direct, HopOutcome::Failed) => {
+        (RouteKind::Direct, HopOutcome::Failed) => {
             ("Direct P2P failed", "সরাসরি P2P ব্যর্থ হয়েছে", "failed")
         }
-        (RouteKind::Lan | RouteKind::Direct, HopOutcome::TimedOut) => (
+        (RouteKind::Direct, HopOutcome::TimedOut) => (
             "Direct P2P timed out",
             "সরাসরি P2P সময় শেষ হয়ে গেছে",
             "failed",

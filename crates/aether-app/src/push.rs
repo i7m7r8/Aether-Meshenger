@@ -146,6 +146,9 @@ pub enum NotificationAction {
     },
     /// Missed-call notification tapped: open the Calls tab.
     OpenCalls,
+    /// Contact-request notification tapped: open Contacts,
+    /// where the pending request can be accepted/declined.
+    OpenContacts,
     /// "Answer" tapped on the ringing incoming-call
     /// notification / full-screen surface.
     AnswerCall {
@@ -353,6 +356,9 @@ pub fn start_push(state: &Arc<AppState>) {
         }
         if consume_launch_open_calls() {
             forward_notification_action(NotificationAction::OpenCalls);
+        }
+        if consume_launch_open_contacts() {
+            forward_notification_action(NotificationAction::OpenContacts);
         }
     }
     #[cfg(not(target_os = "android"))]
@@ -2187,6 +2193,13 @@ pub fn register_push_natives() {
                     notification_open_calls_native as *mut std::ffi::c_void,
                 )
             },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationOpenContacts"),
+                    jni::jni_str!("()V"),
+                    notification_open_contacts_native as *mut std::ffi::c_void,
+                )
+            },
         ];
         unsafe {
             env.register_native_methods(open_class, &open_methods)?;
@@ -2504,7 +2517,9 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // onto the PIN pad and the notification stays in
             // the shade (Java no longer cancels it), so there
             // is nothing to repost.
-            NotificationAction::Open { .. } | NotificationAction::OpenCalls => {}
+            NotificationAction::Open { .. }
+            | NotificationAction::OpenCalls
+            | NotificationAction::OpenContacts => {}
             // Answer / Decline behind the PIN pad: refused
             // like every shade action (the call keeps
             // ringing; unlock and answer in-app). The Java
@@ -2560,6 +2575,9 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
         }
         NotificationAction::OpenCalls => {
             crate::open_calls_from_notification(state);
+        }
+        NotificationAction::OpenContacts => {
+            crate::open_contacts_from_notification(state);
         }
         NotificationAction::AnswerCall { peer_id, group_id } => {
             // Stale-tap guard: only answer the exact call
@@ -2788,6 +2806,36 @@ fn consume_launch_open_calls() -> bool {
     }
 }
 
+/// Whether a cold-start contact-request tap asked for
+/// Contacts, consuming the launch extra.
+#[cfg(target_os = "android")]
+fn consume_launch_open_contacts() -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("consumeLaunchOpenContacts"),
+                jni::jni_sig!("(Landroid/app/Activity;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(open) => open,
+        Err(error) => {
+            warn!("push: consuming launch open-contacts failed: {error}");
+            false
+        }
+    }
+}
+
 /// Native callback for
 /// `NotificationActionReceiver.nativeOnNotificationCallBack`.
 #[cfg(target_os = "android")]
@@ -2886,6 +2934,20 @@ extern "system" fn notification_open_calls_native(
 ) {
     env.with_env(|_env| -> jni::errors::Result<()> {
         forward_notification_action(NotificationAction::OpenCalls);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `NotificationOpenActivity.nativeOnNotificationOpenContacts`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_open_contacts_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        forward_notification_action(NotificationAction::OpenContacts);
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>();

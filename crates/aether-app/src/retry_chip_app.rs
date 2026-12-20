@@ -46,7 +46,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use slint::{ComponentHandle, Model, SharedString, Weak};
 
 use crate::{
-    AppState, AppWindow, NodeRequest, conversation_record, delivery_planner_app, is_bn, now_millis,
+    AppState, AppWindow, NodeRequest, conversation_record, delivery_planner_app, dht_mailbox_app,
+    is_bn, now_millis,
 };
 
 fn pick<'a>(bn: bool, en: &'a str, bn_text: &'a str) -> &'a str {
@@ -90,10 +91,14 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
         return String::new();
     }
     if gates.is_empty() {
+        // No live-dial gate: the sealed copy is being
+        // deposited to the public DHT mailbox and live
+        // retry continues — never claim the peer must be
+        // online now (that was the old online-only copy).
         return pick(
             bn,
-            "Online retry — peer must be online now",
-            "পৌঁছানো গেলেই আবার চেষ্টা হবে",
+            "Queued — DHT mailbox deposit + retry",
+            "অপেক্ষমাণ — DHT mailbox deposit + retry",
         )
         .to_string();
     }
@@ -136,6 +141,30 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
         .iter()
         .filter_map(|peer_id| delivery_planner_app::explain_peer(state, peer_id).1)
         .collect();
+    // A live DHT mailbox deposit outranks the dial gate:
+    // the sealed copy already sits on the public DHT and
+    // lands on the peer's next online poll, sender online
+    // or not — say exactly that instead of a countdown.
+    let queued_ids: Vec<uuid::Uuid> = state
+        .store
+        .list_messages()
+        .unwrap_or_default()
+        .iter()
+        .filter(|record| {
+            record.sender_id == state.local_peer_id
+                && record.status == "queued"
+                && record.conversation_id == conversation_id.to_string()
+        })
+        .filter_map(|record| uuid::Uuid::parse_str(&record.id).ok())
+        .collect();
+    if dht_mailbox_app::any_published(state, &queued_ids) {
+        return pick(
+            is_bn(state),
+            "On DHT mailbox — delivers when peer is online",
+            "DHT mailbox-এ আছে — peer online হলেই পৌঁছবে",
+        )
+        .to_string();
+    }
     chip_label(others.len(), &gates, is_bn(state))
 }
 
@@ -304,9 +333,12 @@ mod tests {
     fn no_gate_never_invents_a_deadline() {
         assert_eq!(
             chip_label(1, &[], false),
-            "Online retry — peer must be online now"
+            "Queued — DHT mailbox deposit + retry"
         );
-        assert_eq!(chip_label(3, &[], true), "পৌঁছানো গেলেই আবার চেষ্টা হবে");
+        assert_eq!(
+            chip_label(3, &[], true),
+            "অপেক্ষমাণ — DHT mailbox deposit + retry"
+        );
         assert_eq!(chip_label(0, &[(5_000, 2)], false), "");
     }
 

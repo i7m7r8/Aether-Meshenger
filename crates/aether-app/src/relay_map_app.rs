@@ -201,26 +201,11 @@ fn role_label(bn: bool, sighting: &HelperSighting) -> String {
 /// a row, the overlay scrolls.
 pub(crate) fn build_rows(
     book: &HelperBook,
-    lan_peer_ids: &[String],
     now: u64,
     bn: bool,
     name_of: &dyn Fn(&str) -> String,
 ) -> Vec<RelayMapRow> {
     let mut entries: Vec<HelperSighting> = book.sightings().to_vec();
-    // LAN peers with no encounter exchange yet: present, but
-    // their helper status is honestly unknown.
-    for peer_id in lan_peer_ids {
-        if book.get(peer_id).is_none() {
-            entries.push(HelperSighting {
-                peer_id: peer_id.clone(),
-                carry: false,
-                relay: false,
-                flags_known: false,
-                is_contact: false,
-                last_seen_millis: now,
-            });
-        }
-    }
     let mut rows: Vec<RelayMapRow> = entries
         .iter()
         .map(|sighting| {
@@ -303,13 +288,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let bn = is_bn(state);
     let now = now_millis();
     let (facts, book) = relay_forward_app::relay_snapshot(state);
-    let lan_peer_ids: Vec<String> = state
-        .lan_peers
-        .lock()
-        .map_or_default(|guard| guard.keys().cloned().collect());
-    let rows = build_rows(&book, &lan_peer_ids, now, bn, &|peer_id| {
-        display_name_for(state, peer_id)
-    });
+    let rows = build_rows(&book, now, bn, &|peer_id| display_name_for(state, peer_id));
     let items: Vec<RelayHelperItem> = rows
         .iter()
         .map(|row| RelayHelperItem {
@@ -368,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_sort_helpers_fresh_first_and_mark_unknown_lan_peers() {
+    fn rows_sort_helpers_fresh_first() {
         let now = 10_000_000;
         let mut book = HelperBook::default();
         book.record(
@@ -377,23 +356,13 @@ mod tests {
         );
         book.record(sighting("fresh-relay", false, true, now - 60_000), now);
         book.record(sighting("bystander", false, false, now), now);
-        let rows = build_rows(
-            &book,
-            &["lan-only".to_string(), "fresh-relay".to_string()],
-            now,
-            false,
-            &|id| id.to_string(),
-        );
+        let rows = build_rows(&book, now, false, &|id| id.to_string());
         let order: Vec<&str> = rows.iter().map(|row| row.peer_id.as_str()).collect();
-        assert_eq!(
-            order,
-            ["fresh-relay", "old-helper", "bystander", "lan-only"]
-        );
+        assert_eq!(order, ["fresh-relay", "old-helper", "bystander"]);
         assert!(rows[0].helper && rows[0].fresh);
         assert_eq!(rows[0].role, "Online relay volunteer");
-        assert_eq!(rows[3].role, "Nearby peer — relay status unknown");
         // BN role + age labels.
-        let bn_rows = build_rows(&book, &[], now, true, &|id| id.to_string());
+        let bn_rows = build_rows(&book, now, true, &|id| id.to_string());
         assert!(bn_rows[0].detail.contains("মিনিট আগে"));
     }
 

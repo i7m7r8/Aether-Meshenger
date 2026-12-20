@@ -1597,13 +1597,6 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                 let _ = node.send_to(candidate.addr, &frame).await;
             }
         }
-        let lan_peers: Vec<String> = state
-            .lan_peers
-            .lock()
-            .map_or_default(|guard| guard.keys().cloned().collect());
-        for lan_peer in lan_peers {
-            on_encounter(state, &lan_peer);
-        }
         // Live call with no relay session yet (no candidate
         // was known at dial time, or every bind was refused):
         // re-dial as discovery learns volunteers, while ICE
