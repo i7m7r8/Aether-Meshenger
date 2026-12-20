@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <!-- AetherMesh launcher icon: a geometric æ (a-bowl + shared stem +
+       e-bowl) with three teal mesh nodes, on deep navy. Own artwork.
+       Geometry matches make_icon.py and the adaptive-icon vector
+       drawables in res/drawable/. Foreground spans x 21-85, y 33-79,
+       inside the adaptive-icon safe zone. -->
+  <rect width="108" height="108" fill="#0A1630"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="6">
+    <circle cx="38" cy="56" r="14"/>
+    <path d="M52 39 V73"/>
+    <path d="M79.3 64.2 A14 14 0 1 1 82 56"/>
+    <path d="M54 56 H82"/>
+  </g>
+  <g fill="#00D09C" stroke="#0A1630" stroke-width="1.5">
+    <circle cx="38" cy="37" r="4.2"/>
+    <circle cx="68" cy="37" r="4.2"/>
+    <circle cx="52" cy="75" r="4.2"/>
+  </g>
+</svg>

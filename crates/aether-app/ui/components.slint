@@ -204,6 +204,9 @@ export component CallButton inherits VerticalLayout {
     in property <string> label;
     in property <string> kind: "normal";
     in property <length> size: 64px;
+    // Signal group-call sheet: icon-only circles (the
+    // accessible label still carries the name).
+    in property <bool> show-label: true;
     callback clicked();
     property <bool> pressed-state: false;
     accessible-role: button;
@@ -236,7 +239,7 @@ export component CallButton inherits VerticalLayout {
             }
         }
     }
-    Text {
+    if show-label: Text {
         accessible-role: none;
         text: label; font-size: 12px * Theme.font-scale; color: Theme.on-dark-2;
         horizontal-alignment: center; overflow: elide;

@@ -283,6 +283,10 @@ export global S {
 
     // Stories row / chat list / header (Signal layout)
     out property <string> stories: bn ? "স্টোরি" : "Stories";
+    out property <string> pinned-chats: bn ? "পিন করা" : "Pinned";
+    out property <string> pin-chat: bn ? "চ্যাট পিন করুন" : "Pin chat";
+    out property <string> unpin-chat: bn ? "চ্যাটের পিন খুলুন" : "Unpin chat";
+    out property <string> new-group: bn ? "নতুন গ্রুপ" : "New group";
     out property <string> my-story: bn ? "আমার স্টোরি" : "My story";
     out property <string> add-story: bn ? "স্টোরি যোগ করুন" : "Add story";
     out property <string> story-hint: bn ? "আপনার স্টোরি লিখুন…" : "Write your story…";
@@ -541,6 +545,9 @@ export global S {
     out property <string> attach-live: bn ? "লাইভ" : "Live";
     out property <string> attach-scheduled: bn ? "নির্ধারিত" : "Sched.";
     out property <string> attach-poll: bn ? "পোল" : "Poll";
+    out property <string> attach-gallery: bn ? "গ্যালারি" : "Gallery";
+    out property <string> attach-contact: bn ? "যোগাযোগ" : "Contact";
+    out property <string> attach-location: bn ? "লোকেশন" : "Location";
     out property <string> chat-capabilities-note: bn ? "টেক্সট • উত্তর • রিঅ্যাকশন • ভয়েস • ফাইল • ছবি • ভিডিও ফাইল • GIF • স্টিকার — সব পিয়ার-টু-পিয়ার, এন্ড-টু-এন্ড এনক্রিপ্টেড। লম্বা টেক্সট ও বড় ফাইল অংশে অংশে পাঠানো হয় — আকার যত বড়, সময় ও ডেটা তত বেশি লাগে।" : "Text • replies • reactions • voice • files • images • video files • GIF • stickers — all peer-to-peer, end-to-end encrypted. Long texts and large files are sent in chunks — the bigger they are, the more time and data they take.";
     out property <string> search-no-match-hint: bn ? "অন্য নাম, অথবা ওই চ্যাটের বার্তার কোনো শব্দ দিয়ে চেষ্টা করুন।" : "Try a different name, or a word from a message in that chat.";
     out property <string> add-contact-hint: bn ? "ব্যক্তিগত, এন্ড-টু-এন্ড এনক্রিপ্টেড কথোপকথন শুরু করতে ইনভাইট দিয়ে যোগাযোগ যোগ করুন।" : "Add a contact with their invite to start a private, end-to-end encrypted conversation.";
@@ -678,7 +685,9 @@ export global S {
     out property <string> equivocation-import-clear: bn ? "মুছুন" : "Clear";
     out property <string> got-it: bn ? "বুঝেছি" : "Got it";
     out property <string> dht-discovery: bn ? "DHT আবিষ্কার" : "DHT discovery";
-    out property <string> dht-discovery-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু। চালু থাকলে এই ডিভাইস তার সরাসরি IP ঠিকানা পাবলিক স্বাক্ষরিত রেকর্ডে প্রকাশ করে যাতে অন্যরা এন্ডপয়েন্ট আইডি দিয়ে খুঁজে পায়, এবং পিয়ার নেটওয়ার্কে যোগ দিতে চারটি DHT বুটস্ট্র্যাপ নোডে (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) যোগাযোগ করে। কোনো কেন্দ্রীয় সার্ভার নেই, অ্যাকাউন্ট নেই, বার্তা কোথাও সংরক্ষিত হয় না — কিন্তু আপনার এন্ডপয়েন্ট আইডি জানা যে কারো কাছে আপনার সরাসরি IP দৃশ্যমান। তখন সার্ভার ছাড়াই সারা বিশ্বে এন্ডপয়েন্ট আইডি দিয়ে ডায়াল করা যায়। শুধু ইনভাইট বা LAN দিয়ে খুঁজে পাওয়া যায় এমন রাখতে বন্ধ করুন। পুনরায় চালুর পর কার্যকর হয়।" : "DHT discovery is on by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts the four DHT bootstrap nodes (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Turn it off to stay findable only by invite or on your LAN. Takes effect after a restart.";
+    out property <string> dht-discovery-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু। চালু থাকলে এই ডিভাইস তার সরাসরি IP ঠিকানা পাবলিক স্বাক্ষরিত রেকর্ডে প্রকাশ করে যাতে অন্যরা এন্ডপয়েন্ট আইডি দিয়ে খুঁজে পায়, এবং পিয়ার নেটওয়ার্কে যোগ দিতে নয়টি পাবলিক DHT বুটস্ট্র্যাপ রাউটারের (router.bittorrent.com, router.utorrent.com, router.bittorrent.cloud, dht.transmissionbt.com, dht.aelitis.com, dht.libtorrent.org, relay.pkarr.org, dht.anacrolix.link, router.silotis.us) একটি ঘূর্ণায়মান অংশে যোগাযোগ করে। কোনো কেন্দ্রীয় সার্ভার নেই, অ্যাকাউন্ট নেই, বার্তা কোথাও সংরক্ষিত হয় না — কিন্তু আপনার এন্ডপয়েন্ট আইডি জানা যে কারো কাছে আপনার সরাসরি IP দৃশ্যমান। তখন সার্ভার ছাড়াই সারা বিশ্বে এন্ডপয়েন্ট আইডি দিয়ে ডায়াল করা যায়। শুধু ইনভাইট বা LAN দিয়ে খুঁজে পাওয়া যায় এমন রাখতে বন্ধ করুন। পুনরায় চালুর পর কার্যকর হয়।" : "DHT discovery is on by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts a rotating subset of the nine public DHT bootstrap routers (router.bittorrent.com, router.utorrent.com, router.bittorrent.cloud, dht.transmissionbt.com, dht.aelitis.com, dht.libtorrent.org, relay.pkarr.org, dht.anacrolix.link, router.silotis.us) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Turn it off to stay findable only by invite or on your LAN. Takes effect after a restart.";
+    out property <string> lan-discovery: bn ? "LAN আবিষ্কার (mDNS)" : "LAN discovery (mDNS)";
+    out property <string> lan-discovery-note: bn ? "ডিফল্টভাবে বন্ধ — অনলাইন কল ও বার্তার জন্য DHT আবিষ্কারই ব্যবহৃত হয়। চালু করলে একই Wi-Fi-তে কাছের পিয়ার খুঁজে পাওয়া যাবে এবং এই ডিভাইস LAN-এ নিজেকে ঘোষণা করবে। পুনরায় চালুর পর কার্যকর হয়।" : "Off by default — online DHT discovery is used for calls and messaging. Turn it on to find nearby peers on the same Wi-Fi; this device then also advertises itself on the LAN. Takes effect after a restart.";
     out property <string> messages-privacy-heading: bn ? "বার্তা ও গোপনীয়তা" : "MESSAGES & PRIVACY";
     out property <string> mute-1h: bn ? "১ ঘণ্টা" : "1 hour";
     out property <string> mute-8h: bn ? "৮ ঘণ্টা" : "8 hours";
@@ -816,6 +825,12 @@ export global S {
     out property <string> username-delete: bn ? "মুছুন" : "Delete";
     out property <string> username-copy-link: bn ? "লিংক কপি করুন" : "Copy link";
     out property <string> username-privacy: bn ? "কে আমাকে ব্যবহারকারীর নামে খুঁজে পাবে" : "Who can find me by username";
+    out property <string> username-code: bn ? "কোড" : "Code";
+    out property <string> username-scan: bn ? "স্ক্যান" : "Scan";
+    out property <string> username-link: bn ? "লিংক" : "Link";
+    out property <string> username-color: bn ? "রং" : "Color";
+    out property <string> username-reset: bn ? "রিসেট" : "Reset";
+    out property <string> username-share-note: bn ? "আপনার QR কোড ও লিংক শুধু বিশ্বস্ত মানুষের সঙ্গে শেয়ার করুন। শেয়ার করলে অন্যরা আপনার ব্যবহারকারীর নাম দেখতে ও আপনার সঙ্গে চ্যাট শুরু করতে পারবে।" : "Only share your QR code and link with people you trust. When shared others will be able to see your username and start a chat with you.";
     out property <string> username-current: bn ? "আপনার ব্যবহারকারীর নাম:" : "Your username:";
     out property <string> prekeys-heading: bn ? "প্রিকি" : "PREKEYS";
     out property <string> prekeys-title: bn ? "স্বাক্ষরিত ও একবারের প্রিকি" : "Signed & one-time prekeys";
