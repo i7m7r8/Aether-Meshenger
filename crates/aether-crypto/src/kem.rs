@@ -109,6 +109,12 @@ impl std::fmt::Debug for HybridKemKeypair {
 
 impl HybridKemKeypair {
     /// Generate a fresh keypair.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the freshly generated ML-KEM keypair is not
+    /// seed-backed, which the `ml-kem` crate guarantees for
+    /// keypairs it generates itself.
     #[must_use]
     pub fn generate() -> Self {
         let (mlkem_secret, _encapsulation_key) = MlKem768::generate_keypair();
