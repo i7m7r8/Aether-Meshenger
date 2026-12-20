@@ -109,6 +109,15 @@ impl HelperBook {
         self.sightings.iter().find(|entry| entry.peer_id == peer_id)
     }
 
+    /// Whether `peer_id` is recorded as a fresh live relay
+    /// volunteer right now. The encounter handler gates relay
+    /// candidate noting on this recorded fact, so a sighting
+    /// that was pruned or revoked never becomes a candidate.
+    pub(crate) fn is_fresh_helper(&self, peer_id: &str, now: u64) -> bool {
+        self.get(peer_id)
+            .is_some_and(|entry| entry.is_helper() && entry.is_fresh(now))
+    }
+
     pub(crate) fn sightings(&self) -> &[HelperSighting] {
         &self.sightings
     }
@@ -205,7 +214,7 @@ pub(crate) fn build_rows(
     bn: bool,
     name_of: &dyn Fn(&str) -> String,
 ) -> Vec<RelayMapRow> {
-    let mut entries: Vec<HelperSighting> = book.sightings().to_vec();
+    let entries: Vec<HelperSighting> = book.sightings().to_vec();
     let mut rows: Vec<RelayMapRow> = entries
         .iter()
         .map(|sighting| {

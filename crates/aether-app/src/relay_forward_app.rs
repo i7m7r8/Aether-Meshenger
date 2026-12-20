@@ -353,6 +353,11 @@ pub fn handle_relay_encounter_frame(
     frame: &RelayEncounterFrame,
 ) -> bool {
     let now = now_millis();
+    // Gate candidate noting on the recorded sighting: only a
+    // peer the helper book confirms as a fresh live volunteer
+    // becomes a relay candidate. If the book lock is poisoned
+    // the frame's own claim stands (previous behaviour).
+    let mut recorded_helper = frame.relay_volunteer;
     if let Ok(mut guard) = state.relay_forward.lock() {
         guard.helpers.record(
             HelperSighting {
@@ -365,9 +370,10 @@ pub fn handle_relay_encounter_frame(
             },
             now,
         );
+        recorded_helper = guard.helpers.is_fresh_helper(peer_id, now);
         guard.persist(&state.store);
     }
-    if frame.relay_volunteer
+    if recorded_helper
         && let Ok(peer) = peer_id.parse::<iroh::EndpointId>()
         && let Some(addr) = state.peer_addr(peer_id)
         && let Ok(capability) = RelayCapability::new(
