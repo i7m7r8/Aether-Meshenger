@@ -850,10 +850,21 @@ fn snippet_for(body: &str, parsed: &ParsedQuery, max_chars: usize) -> Snippet {
         return Snippet::default();
     }
     let chars: Vec<char> = body.chars().collect();
-    let lower: Vec<char> = chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
+    // Lowercase + Bengali canonical folding, matching the
+    // indexed/query form: a precomposed য় in the body must
+    // highlight for a decomposed query term (and vice versa).
+    // Folding can expand one char into two, so each folded
+    // char maps back to its original char index.
+    let mut lower: Vec<char> = Vec::with_capacity(chars.len());
+    let mut folded_origin: Vec<usize> = Vec::with_capacity(chars.len());
+    for (index, c) in chars.iter().enumerate() {
+        for lowered in c.to_lowercase() {
+            for folded in normalize_search_text(&lowered.to_string()).chars() {
+                lower.push(folded);
+                folded_origin.push(index);
+            }
+        }
+    }
     // Needles: bare terms plus whole phrases (space-joined,
     // matched against the raw text lowercased).
     let mut needles: Vec<Vec<char>> = parsed
@@ -864,7 +875,10 @@ fn snippet_for(body: &str, parsed: &ParsedQuery, max_chars: usize) -> Snippet {
     for phrase in &parsed.phrases {
         needles.push(phrase.join(" ").chars().collect());
     }
-    let occurrences = find_occurrences(&lower, &needles);
+    let occurrences: Vec<(usize, usize)> = find_occurrences(&lower, &needles)
+        .into_iter()
+        .map(|(start, end)| (folded_origin[start], folded_origin[end - 1] + 1))
+        .collect();
 
     let (start, end) = match occurrences.first() {
         Some(&(match_start, _)) => {
@@ -1390,6 +1404,13 @@ mod tests {
         assert_eq!(snippet.text, "prefix wor…");
         assert_eq!(snippet.highlights.len(), 0);
         assert_eq!(make_snippet(body, "report", 0), Snippet::default());
+        // Precomposed য় (U+09DF) in the body, decomposed
+        // য+় query: highlight must still land on the word.
+        let body = "আমি \u{09DF}াব কাল";
+        let snippet = make_snippet(body, "\u{09AF}\u{09BC}াব", 120);
+        assert_eq!(snippet.highlights.len(), 1);
+        let (start, end) = snippet.highlights[0];
+        assert_eq!(&snippet.text[start..end], "\u{09DF}াব");
     }
 
     #[test]

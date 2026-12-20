@@ -807,7 +807,12 @@ impl Store {
             }
             let key =
                 derive_passphrase_key(passphrase, &header.salt, header.m_kib, header.t, header.p)?;
-            if !header.verify_key(&key) {
+            // Same rolled-back-header rule as explicit open:
+            // canary alone could pass while records are sealed
+            // under a newer key, mixing writes under two keys.
+            if !header.verify_key(&key)
+                || (store.has_any_record()? && !store.key_decrypts_a_record(&key)?)
+            {
                 return Err(crate::StoreError::Invalid("wrong passphrase".into()));
             }
             *store.lock_key_write() = *key;
@@ -1594,7 +1599,11 @@ impl Store {
         }
         if let Some(media_id) = &message.media_id {
             let mut t = txn.open_table(MEDIA_BY_CONV)?;
-            let media_key = format!("{}:{media_id}", message.conversation_id);
+            // Per-message key: two messages in one conversation
+            // can reference the same media id (forward/resend);
+            // a conv:media key made deleting one message drop
+            // the other's gallery entry.
+            let media_key = format!("{}:{media_id}:{}", message.conversation_id, message.id);
             t.insert(media_key.as_str(), media_id.as_bytes())?;
         }
         Ok(())
@@ -1648,8 +1657,11 @@ impl Store {
         }
         if let Some(media_id) = &message.media_id {
             let mut t = txn.open_table(MEDIA_BY_CONV)?;
-            let media_key = format!("{}:{media_id}", message.conversation_id);
+            let media_key = format!("{}:{media_id}:{}", message.conversation_id, message.id);
             t.remove(media_key.as_str())?;
+            // Legacy conv:media entry from before per-message keys.
+            let legacy_key = format!("{}:{media_id}", message.conversation_id);
+            t.remove(legacy_key.as_str())?;
         }
         Ok(())
     }
@@ -2231,8 +2243,12 @@ impl Store {
         let prefix = format!("{conversation_id}:");
         let ids = self.index_values_with_prefix(MEDIA_BY_CONV, &prefix)?;
         let mut media = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::new();
         for id in ids {
             let id = String::from_utf8_lossy(&id).into_owned();
+            if !seen.insert(id.clone()) {
+                continue;
+            }
             if let Some(record) = self.get_media(&id)? {
                 media.push(record);
             }
@@ -4696,6 +4712,17 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "media-1");
         assert_eq!(store.list_media_for("conv-b").unwrap().len(), 0);
+        // Same media referenced by a second message in the
+        // conversation: deleting one message must not drop
+        // the other's gallery entry, and listing dedupes.
+        let mut second = message("m3", "conv-a", "photo again", 3);
+        second.media_id = Some("media-1".into());
+        store.put_message(&second).unwrap();
+        assert_eq!(store.list_media_for("conv-a").unwrap().len(), 1);
+        assert!(store.delete_message("m1").unwrap());
+        assert_eq!(store.list_media_for("conv-a").unwrap().len(), 1);
+        assert!(store.delete_message("m3").unwrap());
+        assert_eq!(store.list_media_for("conv-a").unwrap().len(), 0);
     }
 
     #[test]
