@@ -216,7 +216,6 @@ jobs:
       apk_name: ${{ steps.stage.outputs.apk_name }}
     steps:
       - uses: actions/checkout@v7
-        with:
       - run: sh tools/decode-assets.sh
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
