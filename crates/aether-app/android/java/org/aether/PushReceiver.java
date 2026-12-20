@@ -3,6 +3,7 @@ package org.aether;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.util.Log;
 
 /**
@@ -42,6 +43,20 @@ public class PushReceiver extends BroadcastReceiver {
             "org.unifiedpush.android.connector.UNREGISTERED";
     public static final String ACTION_TEMP_UNAVAILABLE =
             "org.unifiedpush.android.connector.TEMP_UNAVAILABLE";
+
+    /**
+     * Call wake ping prefix, kept in sync with
+     * {@code WakePing.CALL_PREFIX} in
+     * {@code crates/aether-push/src/unifiedpush.rs}. Checked
+     * here, without loading the native library, so a
+     * frozen/killed callee can be raised before Rust runs.
+     */
+    static final String CALL_WAKE_PREFIX = "aether-call-wake-v1:";
+
+    private static final String WAKE_PREFS = "aether-wake";
+    private static final String PREF_LAST_CALL_WAKE = "last_call_wake_millis";
+    /** One app-raise per ring burst; forged pings stay cheap. */
+    private static final long CALL_WAKE_MIN_INTERVAL_MILLIS = 15_000L;
 
     private static native void nativeOnNewEndpoint(
             String token, String endpoint, String id);
@@ -102,12 +117,24 @@ public class PushReceiver extends BroadcastReceiver {
                 if (id != null) {
                     PushConnector.sendAck(context, token, id);
                 }
+                boolean callWake = isCallWake(bytes);
                 try {
                     nativeOnMessage(token, bytes, id);
                 } catch (UnsatisfiedLinkError e) {
                     PushNotifications.queuePendingAction(context, "push_message", token,
                             android.util.Base64.encodeToString(
                                     bytes, android.util.Base64.NO_WRAP));
+                }
+                if (callWake) {
+                    // Frozen/killed callee: the queued ping alone
+                    // never rings — nothing starts the app/node.
+                    // Raise it now (foreground hold + activity
+                    // launch); Rust replays the ping, polls the
+                    // DHT mailbox for the deposited offer and
+                    // rings only after verification. Also runs
+                    // when the process was alive, so it cannot
+                    // refreeze mid-fetch.
+                    raiseForCallWake(context);
                 }
                 break;
             }
@@ -145,5 +172,49 @@ public class PushReceiver extends BroadcastReceiver {
                 Log.w(TAG, "UnifiedPush unknown action ignored: " + action);
                 break;
         }
+    }
+
+    /**
+     * True for a well-formed call wake ping:
+     * {@code aether-call-wake-v1:<64 hex>}. Anything else
+     * (message ping, spam POST) never raises the app.
+     */
+    static boolean isCallWake(byte[] bytes) {
+        if (bytes == null || bytes.length != CALL_WAKE_PREFIX.length() + 64) {
+            return false;
+        }
+        String text = new String(bytes, java.nio.charset.StandardCharsets.US_ASCII);
+        if (!text.startsWith(CALL_WAKE_PREFIX)) {
+            return false;
+        }
+        for (int i = CALL_WAKE_PREFIX.length(); i < text.length(); i++) {
+            char c = text.charAt(i);
+            boolean hex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Start {@link WakeService}, rate-limited across process
+     * deaths (the timestamp is persisted): offer retransmits
+     * re-ping every ~15 s and one raise covers the ring, while
+     * a forged-ping flood can raise the app at most once per
+     * interval and never rings anything by itself.
+     */
+    private static void raiseForCallWake(Context context) {
+        long now = System.currentTimeMillis();
+        SharedPreferences prefs =
+                context.getSharedPreferences(WAKE_PREFS, Context.MODE_PRIVATE);
+        long last = prefs.getLong(PREF_LAST_CALL_WAKE, 0L);
+        if (now - last < CALL_WAKE_MIN_INTERVAL_MILLIS) {
+            return;
+        }
+        prefs.edit().putLong(PREF_LAST_CALL_WAKE, now).apply();
+        WakeService.start(context);
     }
 }

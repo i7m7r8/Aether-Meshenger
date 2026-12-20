@@ -50,7 +50,12 @@
 //     the last field and its action button can be scrolled above
 //     the keyboard. The chat composer is not in a Flickable, so
 //     it cannot scroll; it relies on the window shrinking above
-//     the keyboard instead.
+//     the keyboard instead — `adjustResize` on Android 14 and
+//     below, and on Android 15+ (edge-to-edge enforced at
+//     targetSdk 37, where adjustResize no longer shrinks the
+//     window) the IME-inset padding installed by
+//     org.aether.ImeInsetsHelper, which shrinks the content
+//     rect by the keyboard height the same way.
 //   * The Rust side never reads `current-chat` (it tracks the
 //     open conversation in its own state), so clearing
 //     `current-chat` in Slint is purely a narrow-screen
@@ -5742,7 +5747,11 @@ export component AppWindow inherits Window {
                             animate border-color { duration: Theme.motion-fast; }
                             min-width: 0px;
                             Rectangle {
-                                width: 44px; height: 48px; y: parent.height - 48px; background: transparent;
+                                // Explicit x: without it Slint
+                                // stretches this cell across the
+                                // pill and the centred icon lands
+                                // on the placeholder text.
+                                x: 0px; width: 44px; height: 48px; y: parent.height - 48px; background: transparent;
                                 Icon { name: "smile"; size: 24px; tint: col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                                 TouchArea {
                                     accessible-role: button;
@@ -5755,7 +5764,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.a11y-camera;
-                                    accessible-action-default => { root.pick-media(); } clicked => { root.pick-media(); } }
+                                    accessible-action-default => { root.pick-gallery(); } clicked => { root.pick-gallery(); } }
                             }
                             if !composer-sendable && !voice-recording: Rectangle {
                                 width: 44px; height: 48px; x: parent.width - 44px; y: parent.height - 48px; background: transparent;
@@ -5765,7 +5774,7 @@ export component AppWindow inherits Window {
                                     accessible-label: S.a11y-voice-message;
                                     accessible-action-default => { root.pick-voice(); } clicked => { root.pick-voice(); } }
                             }
-                            Text { text: S.message-hint; x: 44px; y: 14px; font-size: 16px * Theme.font-scale; color: col-muted; visible: message-input == ""; }
+                            Text { text: S.message-hint; x: 44px; y: 14px; width: parent.width - 44px - (!composer-sendable && !voice-recording ? 88px : 16px); overflow: elide; font-size: 16px * Theme.font-scale; color: col-muted; visible: message-input == ""; }
                             message-field := TextInput {
                                 accessible-label: S.message-hint;
                                 x: 44px;

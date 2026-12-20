@@ -9,6 +9,8 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
 import android.provider.OpenableColumns;
@@ -18,7 +20,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -63,6 +67,13 @@ public class MultiPickActivity extends Activity {
     private static volatile String pathsJoined = "";
     private static volatile String error = "";
     private static volatile boolean galleryMode;
+    // Live instance (recreated on rotation): copy completion
+    // must finish the current instance, not a destroyed one,
+    // or a transparent blank activity stays on screen.
+    private static volatile WeakReference<MultiPickActivity> current =
+            new WeakReference<>(null);
+    private static volatile long createdGeneration = -1;
+    private static final long CREATE_TIMEOUT_MILLIS = 10_000;
     // Bumped per request (and when a finishing activity
     // cancels a copy still in flight): a stale copy thread
     // from a cancelled pick must never publish its result
@@ -89,12 +100,26 @@ public class MultiPickActivity extends Activity {
         // Rust calls this from a worker thread; starting an
         // activity must happen on the UI thread.
         activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                fail("could not open the file picker: app is closing", generation);
+                return;
+            }
             try {
                 activity.startActivity(new Intent(activity, MultiPickActivity.class));
             } catch (RuntimeException e) {
                 fail("could not open the file picker: " + e.getMessage(), generation);
             }
         });
+        // Background-activity-start restrictions can silently
+        // drop the launch: never leave Rust polling (and
+        // ACTIVE stuck) forever if onCreate never runs.
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (ACTIVE.get() && state == STATE_PENDING
+                    && generation == GENERATION.get()
+                    && createdGeneration != generation) {
+                fail("could not open the file picker", generation);
+            }
+        }, CREATE_TIMEOUT_MILLIS);
         return true;
     }
 
@@ -142,49 +167,113 @@ public class MultiPickActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        current = new WeakReference<>(this);
         pickGeneration = GENERATION.get();
+        createdGeneration = pickGeneration;
         if (savedInstanceState != null) {
             launched = savedInstanceState.getBoolean("launched", false);
+            galleryMode = savedInstanceState.getBoolean("gallery", galleryMode);
+            pickGeneration = savedInstanceState.getLong("generation", pickGeneration);
+            createdGeneration = pickGeneration;
         }
         if (launched) {
             // Recreated (rotation / process restore) while the
             // system picker is up: its result is redelivered to
             // onActivityResult, so do not launch a second one.
+            // If the copy already finished, the result is in
+            // the statics for Rust: close this blank instance.
+            if (state != STATE_PENDING) {
+                finish();
+            }
             return;
         }
         launched = true;
-        Intent intent;
+        launchPicker();
+    }
+
+    /**
+     * Launch the best available picker, falling back instead
+     * of failing: system photo picker (API 33+, images +
+     * videos, no storage permission) -> SAF document picker
+     * -> ACTION_GET_CONTENT. Some OEM builds ship no photo
+     * picker activity, and a photo-picker max limit of 1
+     * would make EXTRA_PICK_IMAGES_MAX invalid (the system
+     * returns RESULT_CANCELED instantly, looking like a
+     * missing permission), so that case goes straight to
+     * SAF multi-select. No READ_MEDIA_* permission is
+     * declared or needed: every route grants read access
+     * to exactly the URIs the user picked.
+     */
+    private void launchPicker() {
+        List<Intent> candidates = new ArrayList<>();
         if (galleryMode && Build.VERSION.SDK_INT >= 33) {
-            // System photo picker: images + videos, no
-            // storage permission, Signal-style gallery.
-            intent = new Intent(MediaStore.ACTION_PICK_IMAGES);
-            intent.setType("*/*");
-            intent.putExtra(
-                    MediaStore.EXTRA_PICK_IMAGES_MAX,
-                    MediaStore.getPickImagesMaxLimit());
-        } else {
-            intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
-            if (galleryMode) {
-                intent.setType("image/*");
-                intent.putExtra(
-                        Intent.EXTRA_MIME_TYPES,
-                        new String[] {"image/*", "video/*"});
-            } else {
-                intent.setType("*/*");
+            int max = MediaStore.getPickImagesMaxLimit();
+            if (max > 1) {
+                Intent photoPicker = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                photoPicker.setType("*/*");
+                photoPicker.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, max);
+                candidates.add(photoPicker);
             }
-            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         }
-        try {
-            startActivityForResult(intent, REQUEST_PICK);
-        } catch (ActivityNotFoundException e) {
-            fail("no document picker is available on this device", pickGeneration);
-            finish();
+        Intent document = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        document.addCategory(Intent.CATEGORY_OPENABLE);
+        if (galleryMode) {
+            document.setType("image/*");
+            document.putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    new String[] {"image/*", "video/*"});
+        } else {
+            document.setType("*/*");
+        }
+        document.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        document.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        candidates.add(document);
+
+        Intent getContent = new Intent(Intent.ACTION_GET_CONTENT);
+        getContent.addCategory(Intent.CATEGORY_OPENABLE);
+        if (galleryMode) {
+            getContent.setType("image/*");
+            getContent.putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    new String[] {"image/*", "video/*"});
+        } else {
+            getContent.setType("*/*");
+        }
+        getContent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        getContent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        candidates.add(getContent);
+
+        RuntimeException lastError = null;
+        for (Intent intent : candidates) {
+            try {
+                startActivityForResult(intent, REQUEST_PICK);
+                return;
+            } catch (ActivityNotFoundException | SecurityException e) {
+                lastError = e;
+            } catch (RuntimeException e) {
+                lastError = e;
+            }
+        }
+        fail("no file picker is available on this device"
+                + (lastError == null ? "" : ": " + lastError.getMessage()),
+                pickGeneration);
+        finish();
+    }
+
+    /** Finish the live instance (copy runs off-thread). */
+    private static void finishCurrent() {
+        MultiPickActivity activity = current.get();
+        if (activity != null) {
+            activity.runOnUiThread(activity::finish);
         }
     }
 
     @Override
     protected void onDestroy() {
+        if (current.get() == this) {
+            current = new WeakReference<>(null);
+        }
         super.onDestroy();
         // Destroyed while finishing with no result delivered
         // (backed out of the transparent activity, system
@@ -205,6 +294,8 @@ public class MultiPickActivity extends Activity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean("launched", launched);
+        outState.putBoolean("gallery", galleryMode);
+        outState.putLong("generation", pickGeneration);
     }
 
     @Override
@@ -236,9 +327,26 @@ public class MultiPickActivity extends Activity {
             finish();
             return;
         }
+        // Dedupe (some pickers repeat the first item in both
+        // ClipData and data), preserving pick order.
+        final List<Uri> pickedUris = new ArrayList<>(new LinkedHashSet<>(uris));
+        // Best effort: SAF grants can be persisted so a
+        // process restart during the copy keeps read access.
+        // Photo-picker grants are not persistable and throw;
+        // the immediate copy below does not need it.
+        if ((data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
+            for (Uri uri : pickedUris) {
+                try {
+                    getContentResolver().takePersistableUriPermission(
+                            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (RuntimeException ignored) {
+                    // Temporary grant still covers the copy.
+                }
+            }
+        }
         // Copying can be gigabytes; never on the UI thread.
         long generation = pickGeneration;
-        new Thread(() -> copyPicks(uris, generation), "aether-multi-pick-copy").start();
+        new Thread(() -> copyPicks(pickedUris, generation), "aether-multi-pick-copy").start();
     }
 
     private void copyPicks(List<Uri> uris, long generation) {
@@ -269,7 +377,7 @@ public class MultiPickActivity extends Activity {
                 }
                 copied.add(dest);
             }
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException | Error e) {
             for (File file : copied) {
                 // Best effort: Rust's staging sweep owns the
                 // cache dir, but do not leave partial albums.
@@ -277,7 +385,7 @@ public class MultiPickActivity extends Activity {
             }
             dir.delete();
             fail("could not read the picked files: " + e.getMessage(), generation);
-            runOnUiThread(this::finish);
+            finishCurrent();
             return;
         }
         StringBuilder joined = new StringBuilder();
@@ -295,12 +403,12 @@ public class MultiPickActivity extends Activity {
                 file.delete();
             }
             dir.delete();
-            runOnUiThread(this::finish);
+            finishCurrent();
             return;
         }
         pathsJoined = joined.toString();
         state = STATE_DONE;
-        runOnUiThread(this::finish);
+        finishCurrent();
     }
 
     private static String displayName(ContentResolver resolver, Uri uri, int index) {
@@ -336,7 +444,7 @@ public class MultiPickActivity extends Activity {
         if (result.isEmpty() || result.equals(".") || result.equals("..")) {
             result = "picked-" + index;
         }
-        if (!result.contains(".")) {
+        if (!result.contains(".") || result.endsWith(".")) {
             // Photo-picker URIs often carry no extension;
             // the send path derives kind/MIME from it, so
             // recover it from the content type or an image
@@ -346,7 +454,7 @@ public class MultiPickActivity extends Activity {
                     ? null
                     : MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
             if (ext != null && !ext.isEmpty()) {
-                result = result + "." + ext;
+                result = result + (result.endsWith(".") ? ext : "." + ext);
             }
         }
         return result;

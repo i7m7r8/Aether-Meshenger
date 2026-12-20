@@ -60,6 +60,10 @@
          normal permission Android requires for that type. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <!-- Call-wake foreground hold (org.aether.WakeService):
+         dataSync type on API 29-33; API 34+ claims shortService,
+         which needs no typed permission. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Partial wake lock held only by CallService during an
          active call (bounded 12 h acquire, released on destroy).
          Normal permission. No other wake lock is taken anywhere:
@@ -156,11 +160,16 @@
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode|fontScale|locale|touchscreen|navigation|colorMode|mcc|mnc">
-            <!-- `adjustResize`: the window resizes when the soft
-                 keyboard shows, so the Slint content rect shrinks
-                 and the chat composer is never covered by the
-                 keyboard (without it the composer sits under the
-                 keyboard on phones). -->
+            <!-- `adjustResize`: on Android 14 and below the window
+                 resizes when the soft keyboard shows, so the Slint
+                 content rect shrinks and the chat composer is never
+                 covered by the keyboard. On Android 15+ this app
+                 targets SDK 37, so edge-to-edge is enforced and
+                 adjustResize alone no longer shrinks the window;
+                 org.aether.ImeInsetsHelper applies the IME inset
+                 as content padding there instead. Keep both: the
+                 attribute is also what makes the platform deliver
+                 IME insets at all. -->
             <!-- NativeActivity loads lib<value>.so; this must stay in
                  sync with the cdylib library name in Cargo.toml. -->
             <meta-data
@@ -301,6 +310,16 @@
                 <action android:name="org.unifiedpush.android.connector.RAISE_TO_FOREGROUND" />
             </intent-filter>
         </service>
+
+        <!-- Call-wake hold (see WakeService.java): PushReceiver
+             starts it on a call wake ping so a frozen/killed
+             callee is raised (foreground hold + activity launch)
+             before Rust runs; it stops itself after the ring
+             window. Not exported: only this app starts it. -->
+        <service
+            android:name="org.aether.WakeService"
+            android:foregroundServiceType="dataSync|shortService"
+            android:exported="false" />
 
     </application>
 
