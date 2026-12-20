@@ -32,6 +32,13 @@ url = "2"
 # is verified in tests. The `pkcs1v15` feature gates the
 # PKCS#1 v1.5 signing/verification API.
 rsa = { version = "0.10", features = ["pkcs1v15"] }
+# GMS WebPush (src/gms.rs): VAPID ES256 signing + RFC 8291
+# subscription ECDH on P-256, HKDF key schedule, AES-128-GCM
+# payload. All pure Rust; no Firebase SDK / AAR anywhere.
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "std"] }
+aes-gcm = "0.11"
+hkdf = { workspace = true }
+rand = { workspace = true }
 
 # Delta update client (src/update.rs): SHA-256 verification of the
 # downloaded / reconstructed APK and its signing certificates.

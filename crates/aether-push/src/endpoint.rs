@@ -76,6 +76,25 @@ pub enum PushEndpoint {
         /// FCM registration token for the peer's device.
         token: SecretString,
     },
+    /// GMS WebPush subscription (see `gms`): Play services
+    /// registration token plus the keys that authorise a wake
+    /// POST to it. Unlike the other kinds this carries secrets,
+    /// so it is **never** published in the DHT record or an
+    /// invite — [`Self::to_user_data_string`] and
+    /// [`Self::to_invite_segment`] return `None` for it. It only
+    /// travels inside the encrypted P2P session to accepted
+    /// contacts and into the local encrypted contact record
+    /// ([`Self::to_contact_string`]).
+    Gms {
+        /// GMS registration token (endpoint suffix).
+        token: SecretString,
+        /// VAPID private key, base64url scalar.
+        vapid_private: SecretString,
+        /// Subscription public key `p256dh`, base64url point.
+        subscription_public: String,
+        /// Subscription auth secret, base64url 16 bytes.
+        auth_secret: SecretString,
+    },
 }
 
 impl PushEndpoint {
@@ -86,6 +105,7 @@ impl PushEndpoint {
         match self {
             Self::UnifiedPush { .. } => "UnifiedPush",
             Self::Fcm { .. } => "FCM",
+            Self::Gms { .. } => "GMS",
         }
     }
 
@@ -106,6 +126,10 @@ impl PushEndpoint {
             Self::Fcm { project_id, token } => {
                 let prefix: String = token.chars().take(8).collect();
                 format!("FCM project {project_id} token {prefix}…")
+            }
+            Self::Gms { token, .. } => {
+                let prefix: String = token.chars().take(8).collect();
+                format!("GMS (Play services) token {prefix}…")
             }
         }
     }
@@ -190,6 +214,47 @@ impl PushEndpoint {
         Ok(())
     }
 
+    /// Validate GMS WebPush parts: token non-empty without
+    /// separators/whitespace; keys base64url of the exact
+    /// lengths (32-byte scalar, 65-byte point, 16-byte auth).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PushError::InvalidEndpoint`] on any malformation.
+    pub fn validate_gms(
+        token: &str,
+        vapid_private: &str,
+        subscription_public: &str,
+        auth_secret: &str,
+    ) -> Result<(), PushError> {
+        if token.is_empty()
+            || token.len() > 4096
+            || token
+                .chars()
+                .any(|c| c.is_whitespace() || c == ';' || c == ':')
+        {
+            return Err(PushError::InvalidEndpoint(
+                "GMS token is empty, over-long, or contains a separator".to_string(),
+            ));
+        }
+        for (value, len, what) in [
+            (vapid_private, 32, "VAPID private key"),
+            (subscription_public, 65, "subscription public key"),
+            (auth_secret, 16, "auth secret"),
+        ] {
+            let decoded = URL_SAFE_NO_PAD.decode(value).map_err(|e| {
+                PushError::InvalidEndpoint(format!("GMS {what} is not base64url: {e}"))
+            })?;
+            if decoded.len() != len {
+                return Err(PushError::InvalidEndpoint(format!(
+                    "GMS {what} must decode to {len} bytes, got {}",
+                    decoded.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The inner compact string (`yzpush1;up=…` /
     /// `yzpush1;fcm=…`), validated. Returns `None` when the
     /// endpoint is invalid. This is NOT the wire form: the wire
@@ -211,7 +276,56 @@ impl PushEndpoint {
                     token.expose_secret()
                 ))
             }
+            // Secrets: never a public carrier (DHT / invite).
+            Self::Gms { .. } => None,
         }
+    }
+
+    /// Contact-record / encrypted-session encoding. Same wire
+    /// form as [`Self::to_user_data_string`] but without the
+    /// 245-byte DHT cap, and the only encoding a
+    /// [`Self::Gms`] endpoint (which carries wake keys) may use.
+    /// Callers must only put this in the encrypted contact
+    /// record or an encrypted session frame — never in the DHT
+    /// record or an invite.
+    #[must_use]
+    pub fn to_contact_string(&self) -> Option<String> {
+        let compact = match self {
+            Self::Gms {
+                token,
+                vapid_private,
+                subscription_public,
+                auth_secret,
+            } => {
+                Self::validate_gms(token, vapid_private, subscription_public, auth_secret).ok()?;
+                format!(
+                    "{PUSH_USER_DATA_PREFIX};gms={}:{}:{subscription_public}:{}",
+                    token.expose_secret(),
+                    vapid_private.expose_secret(),
+                    auth_secret.expose_secret()
+                )
+            }
+            _ => return self.to_user_data_string(),
+        };
+        let encoded = URL_SAFE_NO_PAD.encode(compact.as_bytes());
+        if encoded.len() > 2048 {
+            return None;
+        }
+        Some(encoded)
+    }
+
+    /// Parse a contact-record / session encoding written by
+    /// [`Self::to_contact_string`]. Also accepts the public
+    /// carriers' wire form (a contact learned from the DHT
+    /// record is stored the same way).
+    #[must_use]
+    pub fn from_contact_str(value: &str) -> Option<Self> {
+        if value.is_empty() || value.len() > 2048 {
+            return None;
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(value).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        Self::from_compact_str(text)
     }
 
     /// The wire form (base64url, no padding, of
@@ -263,6 +377,21 @@ impl PushEndpoint {
             return Some(Self::Fcm {
                 project_id: project_id.to_string(),
                 token: token.into(),
+            });
+        }
+        if let Some(gms) = rest.strip_prefix("gms=") {
+            let mut parts = gms.split(':');
+            let (token, vapid_private, subscription_public, auth_secret) =
+                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() {
+                return None;
+            }
+            Self::validate_gms(token, vapid_private, subscription_public, auth_secret).ok()?;
+            return Some(Self::Gms {
+                token: token.into(),
+                vapid_private: vapid_private.into(),
+                subscription_public: subscription_public.to_string(),
+                auth_secret: auth_secret.into(),
             });
         }
         None
@@ -439,6 +568,25 @@ mod tests {
         ] {
             assert_eq!(PushEndpoint::from_invite_segment(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn gms_endpoint_is_contact_only_never_public() {
+        let keys = crate::GmsKeys::generate().unwrap();
+        let endpoint = PushEndpoint::Gms {
+            token: "gms-token-abc123".into(),
+            vapid_private: keys.vapid_private.clone(),
+            subscription_public: keys.subscription_public_b64url().unwrap(),
+            auth_secret: keys.auth_secret.clone(),
+        };
+        // Secrets must never reach the DHT record or an invite.
+        assert_eq!(endpoint.to_user_data_string(), None);
+        assert_eq!(endpoint.to_invite_segment(), None);
+        // Contact/session encoding round-trips.
+        let encoded = endpoint.to_contact_string().unwrap();
+        assert_eq!(PushEndpoint::from_contact_str(&encoded).unwrap(), endpoint);
+        assert_eq!(endpoint.kind(), "GMS");
+        assert!(!endpoint.describe().contains("abc123"));
     }
 
     #[test]

@@ -76,16 +76,13 @@ pub const FCM_OAUTH2_SCOPE: &str = "https://www.googleapis.com/auth/firebase.mes
 /// status text. Deliberately a constant, not a log line: the
 /// user must be able to read exactly what is missing and what
 /// it would take.
-pub const FCM_GAP: &str = "FCM is unavailable in this build: the registration token \
-can only be minted by the Firebase Messaging SDK (Java AAR), which the pure-Rust \
-cargo-apk2 build cannot package, and there is no aether Firebase project \
-(no google-services.json). Sending would also need the recipient project's \
-service-account key, which has no safe distribution story in a serverless app. \
-UnifiedPush is the supported push path; everything FCM needs except the SDK \
-binding is implemented in aether-push (token storage, FCM v1 send, service-account \
-OAuth2 minting). What it would take: a Firebase project, a Gradle (or vendored-AAR) \
-build to package firebase-messaging, and a per-user service-account key shared \
-with contacts.";
+pub const FCM_GAP: &str = "Firebase-project FCM is unavailable in this build: \
+there is no aether Firebase project (no google-services.json) and the \
+Firebase Messaging SDK AAR cannot be packaged by the pure-Rust cargo-apk2 \
+build. That no longer blocks Google push: GMS WebPush (see gms) registers \
+automatically with Play services using an on-device VAPID key — no project, \
+no SDK, no user setup — and peers wake this device with an RFC 8030 POST. \
+The FCM v1 sender below remains for project-token endpoints only.";
 
 fn fcm_v1_send_url(base_url: &str, project_id: &str) -> String {
     format!("{base_url}/projects/{project_id}/messages:send")

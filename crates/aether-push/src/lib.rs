@@ -36,7 +36,12 @@
 //! story in a serverless app. Everything that does not need the
 //! SDK is implemented (token storage/exchange types, FCM v1 send
 //! over HTTPS, service-account `OAuth2` minting), and the missing
-//! piece is documented, not faked.
+//! piece is documented, not faked. So that notifications still
+//! auto-register on a phone with no distributor app installed,
+//! `embedded` adds a built-in fallback: an account-free topic on
+//! the public FOSS instance `ntfy.sh`, published like a
+//! `UnifiedPush` endpoint and subscribed to in-app. A real
+//! distributor replaces it whenever one is installed.
 //!
 //! # What this crate does not do
 //!
@@ -52,8 +57,10 @@
 //!   `aether-app/src/push.rs` and call into this crate through the
 //!   [`LocalNotifier`] / [`RingtonePlayer`] traits.
 
+mod embedded;
 mod endpoint;
 mod fcm;
+mod gms;
 mod notifier;
 mod ringtone;
 mod sender;
@@ -61,12 +68,22 @@ mod state;
 mod unifiedpush;
 pub mod update;
 
+pub use embedded::{
+    EMBEDDED_DISTRIBUTOR, EMBEDDED_PUSH_BASE, EmbeddedEvent, embedded_endpoint,
+    embedded_http_client, embedded_reconnect_backoff_secs, is_embedded_endpoint,
+    new_embedded_topic_secret, parse_embedded_line, run_embedded_subscription,
+    validate_embedded_endpoint,
+};
 pub use endpoint::{
     MAX_PUSH_USER_DATA_BYTES, PUSH_USER_DATA_PREFIX, PushEndpoint, UP_ENDPOINT_MAX_BYTES,
 };
 pub use fcm::{
     AccessToken, FCM_GAP, FCM_V1_BASE_URL, FcmSender, FcmServiceAccount, FcmToken,
     GOOGLE_OAUTH2_TOKEN_URL,
+};
+pub use gms::{
+    GMS_ENDPOINT_PREFIX, GMS_PUSH_ORIGIN, GMS_VAPID_EXP_SECS, GMS_VAPID_SUBJECT, GmsKeys,
+    GmsSender, GmsWakeKeys, encrypt_webpush, vapid_authorization,
 };
 pub use notifier::{
     CommandNotifier, IncomingCallLabels, IncomingCallRequest, LocalNotifier, MissedCallLabels,

@@ -157,6 +157,7 @@ enum NotifyOp {
     IncomingCall(IncomingCallRequest, mpsc::Sender<bool>),
     CancelIncomingCall,
     CancelConversation(String),
+    CancelContactRequest(String),
     CancelMissedCall(String),
     CancelAllMissedCalls,
 }
@@ -258,6 +259,9 @@ impl PushManager {
                     NotifyOp::CancelConversation(id) => {
                         let _ = notifier.cancel_conversation(&id);
                     }
+                    NotifyOp::CancelContactRequest(id) => {
+                        let _ = notifier.cancel_contact_request(&id);
+                    }
                     NotifyOp::CancelMissedCall(key) => {
                         let _ = notifier.cancel_missed_call(&key);
                     }
@@ -320,12 +324,110 @@ impl PushManager {
         if !notifications_enabled {
             return "Push notifications are off — turn on notifications to register with a push distributor.".to_string();
         }
+        if self.gms_registered() {
+            return "Push: registered with Google Play services (GMS). Wake pings carry only your endpoint id, never message content.".to_string();
+        }
         if let Some((distributor, _)) = self.unifiedpush_registration() {
+            if distributor == crate::EMBEDDED_DISTRIBUTOR {
+                return "Push: auto-registered with the built-in push connection (no distributor app needed). Wake pings carry only your endpoint id, never message content.".to_string();
+            }
             return format!(
                 "Push: registered with distributor {distributor} (UnifiedPush). Wake pings carry only your endpoint id, never message content."
             );
         }
-        "Push: not registered — no UnifiedPush distributor found on this device yet. Install one (e.g. ntfy) and reopen Settings to register.".to_string()
+        "Push: registering automatically — no setup needed.".to_string()
+    }
+
+    /// Whether Play services has issued us a GMS token.
+    #[must_use]
+    pub fn gms_registered(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|guard| guard.gms_token.is_some() && guard.gms_keys().is_some())
+    }
+
+    /// Our GMS registration material for the Java glue:
+    /// (VAPID public key base64url, subtype). Generates and
+    /// persists keys + subtype on first call — registration is
+    /// fully automatic, there is no user setup step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when key generation or persistence fails.
+    pub fn gms_registration_material(&self) -> Result<(String, String), PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        if guard.gms_keys().is_none() || guard.gms_subtype.is_none() {
+            let keys = crate::GmsKeys::generate()?;
+            let subtype = format!("wp:{}", Uuid::new_v4());
+            guard.set_gms_keys(&keys, &subtype);
+            let state = guard.clone();
+            drop(guard);
+            (self.persist)(&state)?;
+            return Ok((keys.vapid_public_b64url()?, subtype));
+        }
+        let keys = guard.gms_keys().expect("checked above");
+        let subtype = guard.gms_subtype.clone().expect("checked above");
+        Ok((keys.vapid_public_b64url()?, subtype))
+    }
+
+    /// Record the GMS token Play services issued; returns our
+    /// GMS endpoint for accepted contacts (session/contact
+    /// record only, never public carriers).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the token is malformed, keys are
+    /// missing, or persistence fails.
+    pub fn set_gms_token(&self, token: &str) -> Result<PushEndpoint, PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.gms_token = Some(token.into());
+        let endpoint = guard.our_gms_endpoint().ok_or_else(|| {
+            PushError::InvalidEndpoint("GMS token/keys do not form a valid endpoint".to_string())
+        })?;
+        let state = guard.clone();
+        drop(guard);
+        (self.persist)(&state)?;
+        Ok(endpoint)
+    }
+
+    /// Our GMS endpoint for accepted contacts, if registered.
+    #[must_use]
+    pub fn our_gms_endpoint(&self) -> Option<PushEndpoint> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.our_gms_endpoint())
+    }
+
+    /// Decrypt a GMS-delivered `rawData` body into a wake ping
+    /// (sender id + kind). `None` for anything that does not
+    /// decrypt under our subscription keys or is not a ping.
+    #[must_use]
+    pub fn on_gms_wake(&self, raw_data: &[u8]) -> Option<(String, WakeKind)> {
+        let keys = self.state.lock().ok()?.gms_keys()?;
+        WakePing::decode_kind(&keys.decrypt(raw_data)?)
+    }
+
+    /// Clear GMS state (notifications off) and persist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when persistence fails.
+    pub fn clear_gms_registration(&self) -> Result<(), PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.clear_gms();
+        let state = guard.clone();
+        drop(guard);
+        (self.persist)(&state)
     }
 
     /// Record a successful `UnifiedPush` registration and persist
@@ -547,6 +649,14 @@ impl PushManager {
             .send(NotifyOp::CancelConversation(conversation_id.to_string()));
     }
 
+    /// Cancel one contact-request notification (request
+    /// accepted / declined, in-app or from the shade).
+    pub fn cancel_contact_request_notification(&self, conversation_id: &str) {
+        let _ = self
+            .notify_tx
+            .send(NotifyOp::CancelContactRequest(conversation_id.to_string()));
+    }
+
     /// Wake a peer whose messages are queued: POST the opaque
     /// ping to their distributor endpoint. Throttled to one
     /// successful ping per peer per [`WAKE_PING_MIN_INTERVAL`]
@@ -583,13 +693,13 @@ impl PushManager {
         let Some(endpoint) = self.peer_endpoint(peer_id) else {
             return WakeOutcome::NoEndpoint;
         };
-        let url = match &endpoint {
-            PushEndpoint::UnifiedPush { url } => url.clone(),
-            // Never woken automatically and never throttled: if
-            // the peer later publishes a UnifiedPush endpoint,
-            // the first ping must go out immediately.
-            PushEndpoint::Fcm { .. } => return WakeOutcome::FcmNeedsCredentials,
-        };
+        // FCM project endpoints are never woken automatically
+        // and never throttled: if the peer later shares a
+        // UnifiedPush/GMS endpoint, the first ping must go out
+        // immediately.
+        if matches!(endpoint, PushEndpoint::Fcm { .. }) {
+            return WakeOutcome::FcmNeedsCredentials;
+        }
         // Throttle state is per kind: message and call wakes
         // must not throttle each other.
         let throttle_key = match kind {
@@ -614,8 +724,34 @@ impl PushManager {
         }
         let outcome = match WakePing::encode_kind(local_endpoint_id_hex, kind) {
             Some(ping) => {
-                let sender = UnifiedPushSender::new(self.http.clone());
-                match sender.send_wake_ping(&url, &ping).await {
+                let result = match &endpoint {
+                    PushEndpoint::UnifiedPush { url } => {
+                        UnifiedPushSender::new(self.http.clone())
+                            .send_wake_ping(url, &ping)
+                            .await
+                    }
+                    PushEndpoint::Gms {
+                        token,
+                        vapid_private,
+                        subscription_public,
+                        auth_secret,
+                    } => {
+                        crate::GmsSender::new(self.http.clone())
+                            .send_wake_ping(
+                                &crate::GmsWakeKeys {
+                                    token: token.clone(),
+                                    vapid_private: vapid_private.clone(),
+                                    subscription_public: subscription_public.clone(),
+                                    auth_secret: auth_secret.clone(),
+                                },
+                                &ping,
+                                kind == WakeKind::Call,
+                            )
+                            .await
+                    }
+                    PushEndpoint::Fcm { .. } => unreachable!("returned above"),
+                };
+                match result {
                     Ok(()) => WakeOutcome::Pinged,
                     Err(e) => WakeOutcome::Failed(e.to_string()),
                 }
@@ -653,7 +789,7 @@ impl PushManager {
 fn endpoint_url(endpoint: &PushEndpoint) -> &str {
     match endpoint {
         PushEndpoint::UnifiedPush { url } => url.expose_secret(),
-        PushEndpoint::Fcm { .. } => "",
+        PushEndpoint::Fcm { .. } | PushEndpoint::Gms { .. } => "",
     }
 }
 
@@ -787,7 +923,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager_in(&dir);
         assert!(manager.status_text(false).contains("off"));
-        assert!(manager.status_text(true).contains("not registered"));
+        assert!(
+            manager
+                .status_text(true)
+                .contains("registering automatically")
+        );
         manager
             .set_unifiedpush_registration(
                 "550e8400-e29b-41d4-a716-446655440000",

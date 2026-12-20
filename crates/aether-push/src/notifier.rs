@@ -22,6 +22,10 @@ pub struct NotificationLabels {
     pub mark_read: String,
     /// Group-summary line ("New messages").
     pub summary: String,
+    /// "Accept" action button (contact-request kind only).
+    pub accept: String,
+    /// "Decline" action button (contact-request kind only).
+    pub decline: String,
 }
 
 impl Default for NotificationLabels {
@@ -31,6 +35,8 @@ impl Default for NotificationLabels {
             reply_hint: "Reply…".to_string(),
             mark_read: "Mark as read".to_string(),
             summary: "New messages".to_string(),
+            accept: "Accept".to_string(),
+            decline: "Decline".to_string(),
         }
     }
 }
@@ -104,6 +110,10 @@ pub struct NotificationRequest {
     pub body: String,
     /// Conversation the notification opens / replies into.
     pub conversation_id: String,
+    /// Requester peer id (contact-request kind only): the
+    /// Accept / Decline shade actions carry it back so the app
+    /// settles exactly this request. Empty for every other kind.
+    pub peer_id: String,
     /// Display name of the member who sent the message.
     pub sender_name: String,
     /// Whether this is a group/channel conversation.
@@ -147,6 +157,7 @@ impl NotificationRequest {
             title: title.to_string(),
             body: body.to_string(),
             conversation_id: conversation_id.to_string(),
+            peer_id: String::new(),
             sender_name: title.to_string(),
             is_group: false,
             unread_count: 1,
@@ -319,6 +330,14 @@ pub trait LocalNotifier: Send + Sync {
     /// Cancel the notification for one conversation (chat opened,
     /// marked read, or replied to). Default: unsupported.
     fn cancel_conversation(&self, conversation_id: &str) -> bool {
+        let _ = conversation_id;
+        false
+    }
+
+    /// Cancel the contact-request notification for one
+    /// conversation (request accepted / declined in-app or from
+    /// the shade). Default: unsupported.
+    fn cancel_contact_request(&self, conversation_id: &str) -> bool {
         let _ = conversation_id;
         false
     }

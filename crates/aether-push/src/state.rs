@@ -45,6 +45,24 @@ pub struct PushState {
     /// Firebase project id for `fcm_token`, if any.
     #[serde(default)]
     pub fcm_project_id: Option<String>,
+    /// GMS WebPush VAPID private key (base64url), generated
+    /// automatically on first registration attempt.
+    #[serde(default)]
+    pub gms_vapid_private: Option<SecretString>,
+    /// GMS WebPush subscription private key (base64url).
+    #[serde(default)]
+    pub gms_subscription_private: Option<SecretString>,
+    /// GMS WebPush subscription auth secret (base64url).
+    #[serde(default)]
+    pub gms_auth_secret: Option<SecretString>,
+    /// GMS registration subtype (`wp:<uuid>`), stable across
+    /// re-registrations so Play services reuses the subscription.
+    #[serde(default)]
+    pub gms_subtype: Option<String>,
+    /// GMS registration token from Play services, once the
+    /// `REGISTRATION` broadcast answers.
+    #[serde(default)]
+    pub gms_token: Option<SecretString>,
 }
 
 impl std::fmt::Debug for PushState {
@@ -116,6 +134,63 @@ impl PushState {
     pub fn clear_unifiedpush_token(&mut self) {
         self.unifiedpush_token = None;
         self.unifiedpush_endpoint = None;
+    }
+
+    /// Our GMS keys, if generated.
+    #[must_use]
+    pub fn gms_keys(&self) -> Option<crate::GmsKeys> {
+        match (
+            &self.gms_vapid_private,
+            &self.gms_subscription_private,
+            &self.gms_auth_secret,
+        ) {
+            (Some(vapid), Some(subscription), Some(auth)) => Some(crate::GmsKeys {
+                vapid_private: vapid.clone(),
+                subscription_private: subscription.clone(),
+                auth_secret: auth.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Store freshly generated GMS keys + subtype.
+    pub fn set_gms_keys(&mut self, keys: &crate::GmsKeys, subtype: &str) {
+        self.gms_vapid_private = Some(keys.vapid_private.clone());
+        self.gms_subscription_private = Some(keys.subscription_private.clone());
+        self.gms_auth_secret = Some(keys.auth_secret.clone());
+        self.gms_subtype = Some(subtype.to_string());
+    }
+
+    /// Our GMS endpoint for accepted contacts (encrypted
+    /// session / contact record only — never the DHT record or
+    /// an invite; see [`PushEndpoint::Gms`]).
+    #[must_use]
+    pub fn our_gms_endpoint(&self) -> Option<PushEndpoint> {
+        let keys = self.gms_keys()?;
+        let token = self.gms_token.clone()?;
+        let endpoint = PushEndpoint::Gms {
+            token,
+            vapid_private: keys.vapid_private.clone(),
+            subscription_public: keys.subscription_public_b64url().ok()?,
+            auth_secret: keys.auth_secret.clone(),
+        };
+        endpoint.to_contact_string()?;
+        Some(endpoint)
+    }
+
+    /// Clear the GMS registration token (Play services refused
+    /// or rotated it); keys/subtype stay for the retry.
+    pub fn clear_gms_token(&mut self) {
+        self.gms_token = None;
+    }
+
+    /// Clear all GMS state (notifications off).
+    pub fn clear_gms(&mut self) {
+        self.gms_vapid_private = None;
+        self.gms_subscription_private = None;
+        self.gms_auth_secret = None;
+        self.gms_subtype = None;
+        self.gms_token = None;
     }
 
     /// Clear the `UnifiedPush` registration (unregistered, or the
