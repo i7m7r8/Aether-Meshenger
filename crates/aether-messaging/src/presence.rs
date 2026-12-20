@@ -170,6 +170,11 @@ struct PresenceEntry {
     state: PresenceState,
     /// Receiver-clock millis of the last accepted heartbeat.
     received_millis: u64,
+    /// Sender-clock millis of the last accepted heartbeat, for
+    /// replay rejection. Defaulted so trackers persisted by
+    /// older builds still load.
+    #[serde(default)]
+    sent_millis: u64,
 }
 
 /// Receiver-side presence table, keyed by peer id.
@@ -202,10 +207,25 @@ impl PresenceTracker {
         if frame.sent_millis > now_millis.saturating_add(PRESENCE_MAX_FUTURE_SKEW_MILLIS) {
             return false;
         }
-        // An old replayed online frame must not resurrect a peer
-        // who has since said offline / been seen more recently.
+        // A heartbeat already older than its TTL (plus skew) is
+        // a replay or a badly delayed frame: accepting it at
+        // receiver-now would resurrect an offline peer as
+        // online for a full TTL.
+        if frame.sent_millis
+            < now_millis
+                .saturating_sub(PRESENCE_TTL_MILLIS)
+                .saturating_sub(PRESENCE_MAX_FUTURE_SKEW_MILLIS)
+        {
+            return false;
+        }
+        // Monotonic sender clock per peer: an old replayed
+        // online frame must not overwrite a newer offline /
+        // away state, and an exact duplicate must not extend
+        // the TTL. (Entries persisted before `sent_millis`
+        // existed carry 0 and accept the next frame.)
         if let Some(existing) = self.entries.get(envelope_sender)
-            && existing.received_millis > now_millis
+            && ((existing.sent_millis != 0 && frame.sent_millis <= existing.sent_millis)
+                || existing.received_millis > now_millis)
         {
             return false;
         }
@@ -214,6 +234,7 @@ impl PresenceTracker {
             PresenceEntry {
                 state: frame.state,
                 received_millis: now_millis,
+                sent_millis: frame.sent_millis,
             },
         );
         true
@@ -362,6 +383,21 @@ mod tests {
             tracker.status("bob", 2_000),
             PresenceStatus::LastSeen(2_000)
         );
+        // Replay of the old online frame must not resurrect bob.
+        assert!(!tracker.record("bob", &online, 3_000), "replayed online");
+        assert_eq!(
+            tracker.status("bob", 3_000),
+            PresenceStatus::LastSeen(2_000)
+        );
+        // A long-delayed first-seen heartbeat is not fresh online.
+        let mut tracker = PresenceTracker::new();
+        let stale = PresenceFrame::new("bob".into(), PresenceState::Online, 1_000);
+        assert!(!tracker.record(
+            "bob",
+            &stale,
+            1_000 + PRESENCE_TTL_MILLIS + PRESENCE_MAX_FUTURE_SKEW_MILLIS + 1
+        ));
+        assert_eq!(tracker.status("bob", 999_999), PresenceStatus::Unknown);
     }
 
     #[test]

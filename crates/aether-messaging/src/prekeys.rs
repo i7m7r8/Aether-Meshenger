@@ -1239,7 +1239,12 @@ fn lookup_infohashes_from_ikm(
     purpose: RendezvousPurpose,
 ) -> Vec<(u64, [u8; INFOHASH_LEN])> {
     let epoch = rendezvous_epoch(now_millis);
-    let mut epochs = vec![epoch.saturating_sub(1), epoch, epoch.saturating_add(1)];
+    // Freshest first: candidate order is dial order, so a stale
+    // previous-epoch announcement must never outrank the current
+    // epoch's endpoint (port/IP churn makes the old one dead).
+    // Next epoch second (early-announce window / clock skew),
+    // previous last as the skew fallback.
+    let mut epochs = vec![epoch, epoch.saturating_add(1), epoch.saturating_sub(1)];
     epochs.dedup();
     epochs
         .into_iter()

@@ -216,10 +216,14 @@ mod tests {
         // Secret infohash differs from fingerprint infohash, and
         // secret announce/lookup lists line up epoch-for-epoch.
         assert_ne!(
-            secret_rendezvous_infohash(b"shared", epoch, RendezvousPurpose::PrekeyBundle),
+            secret_rendezvous_infohash(
+                b"shared-secret-at-least-32-bytes!!",
+                epoch,
+                RendezvousPurpose::PrekeyBundle
+            ),
             prekey_now
         );
-        let secret = b"contact-shared-secret";
+        let secret = b"contact-shared-secret-32-bytes!!";
         let announce = secret_announce_infohashes(secret, NOW, RendezvousPurpose::Presence);
         let lookup = secret_lookup_infohashes(secret, NOW, RendezvousPurpose::Presence);
         for (epoch, infohash) in &announce {
@@ -231,6 +235,10 @@ mod tests {
         for entry in &announce {
             assert!(lookup.contains(entry));
         }
+        // Freshest epoch first: stale previous-epoch candidates
+        // must not outrank the current endpoint in dial order.
+        let epochs: Vec<u64> = lookup.iter().map(|(epoch, _)| *epoch).collect();
+        assert_eq!(epochs, vec![epoch, epoch + 1, epoch - 1]);
     }
 
     #[test]

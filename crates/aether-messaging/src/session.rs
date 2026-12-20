@@ -409,6 +409,14 @@ pub struct HandledFrame {
     /// seen times (`seen::SeenState::apply_legacy_receipt`).
     /// Only authenticated delivered/read receipts surface here.
     pub receipt: Option<Receipt>,
+    /// A genuine duplicate of a message already stored (same
+    /// author identity + conversation). Surfaced separately
+    /// from `message` so the app re-sends the delivered
+    /// receipt — if the first receipt was lost, the sender
+    /// otherwise sits on a single tick forever, because every
+    /// re-delivery was dropped silently — without bumping
+    /// unread or notifying again.
+    pub duplicate_message: Option<Message>,
 }
 
 impl HandledFrame {
@@ -464,6 +472,14 @@ impl HandledFrame {
     fn with_custom(custom: CustomFrame) -> Self {
         Self {
             custom: Some(custom),
+            ..Self::default()
+        }
+    }
+
+    /// A frame that re-delivered an already-stored message.
+    fn with_duplicate_message(message: Message) -> Self {
+        Self {
+            duplicate_message: Some(message),
             ..Self::default()
         }
     }
@@ -2300,7 +2316,9 @@ impl MessagingSession {
                 == self.canonical_identity(&message.sender_id)
                 && existing.conversation_id == message.conversation_id.to_string()
             {
-                return Ok(HandledFrame::default());
+                // Genuine duplicate: surface it for a receipt
+                // re-send only (see `duplicate_message`).
+                return Ok(HandledFrame::with_duplicate_message(message));
             }
             return Err(crate::MessagingError::Invalid(format!(
                 "message id {} already exists with a different author or conversation",
@@ -4907,6 +4925,13 @@ mod tests {
             .handle_envelope("alice", Envelope::for_message("alice".into(), overwrite))
             .unwrap();
         assert!(handled.message.is_none(), "duplicate must be dropped");
+        // ...but surfaced for a delivered-receipt re-send, so a
+        // lost first receipt does not strand the sender on a
+        // single tick forever.
+        assert_eq!(
+            handled.duplicate_message.as_ref().map(|m| m.id),
+            Some(message_id)
+        );
         let history = session_b.history(conv.id).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].body, "original");
