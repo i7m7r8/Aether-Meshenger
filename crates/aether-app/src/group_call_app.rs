@@ -4172,7 +4172,15 @@ pub async fn handle_group_call_frame(
                 call_id,
                 call_kind,
                 members,
-                received_millis: now_millis(),
+                // A re-invite after this process died mid-ring
+                // keeps the persisted episode's ring clock.
+                received_millis: crate::push::recovered_ring_received(
+                    state,
+                    peer_id,
+                    &group_id.map_or_else(String::new, |id| id.to_string()),
+                    &call_id.to_string(),
+                )
+                .unwrap_or_else(now_millis),
                 pinned_devices,
             };
             let noted = state
