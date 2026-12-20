@@ -1472,10 +1472,11 @@ export component AppWindow inherits Window {
     in-out property <string> max-video-quality: "1080p";
     in-out property <string> relay-url: "";
     in-out property <bool> use-relay: false;
-    // Opt-in STUN for calls (off by default): when on, calls ask
-    // the public Google STUN server for this device's public
-    // address to help cross NAT. It never sees call content.
-    in-out property <bool> use-stun: false;
+    // STUN for calls (on by default): calls ask the public
+    // STUN servers (Google + Cloudflare) for this device's
+    // public address to help cross NAT. It never sees call
+    // content. Rust overwrites this from saved settings.
+    in-out property <bool> use-stun: true;
     // DHT discovery for worldwide lookup by endpoint id
     // (on by default): when on, this device publishes its direct
     // IP address in a public signed DHT record and contacts the
