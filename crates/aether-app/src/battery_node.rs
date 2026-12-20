@@ -188,6 +188,17 @@ pub struct NodeSchedule {
     /// How often to heartbeat connected peers (presence /
     /// keepalive).
     pub heartbeat_interval: Duration,
+    /// How often to re-resolve contacts' dial candidates on
+    /// the public DHT (per peer: presence + prekey
+    /// `get_peers` plus the signed pkarr record) and warm
+    /// the routing table. This used to be a fixed 30 s round
+    /// for every contact whatever the battery — the single
+    /// biggest background radio cost in the app. Foreground /
+    /// call / pending-outbound keep the fast 30 s round (a
+    /// peer who just came online is found near-instantly);
+    /// background saver/critical stretch it to minutes.
+    #[serde(default = "default_candidate_refresh_interval")]
+    pub candidate_refresh_interval: Duration,
     /// Maximum simultaneous outbound dials. Zero offline.
     pub max_concurrent_dials: u8,
     /// Whether this node may spend its battery/bandwidth
@@ -201,6 +212,10 @@ pub struct NodeSchedule {
     pub defer_bulk_transfers: bool,
     /// Why this schedule, for diagnostics.
     pub reasons: Vec<NodePolicyReason>,
+}
+
+fn default_candidate_refresh_interval() -> Duration {
+    Duration::from_secs(30)
 }
 
 impl Default for NodeSchedule {
@@ -241,12 +256,12 @@ impl NodeSchedule {
             NodeMode::Full | NodeMode::Balanced => None,
             NodeMode::Saver | NodeMode::Critical => Some(if bn {
                 format!(
-                    "ব্যাটারি বাঁচাতে node ধীরে চলছে ({}): DHT announce প্রায় প্রতি {announce_min} মিনিটে, presence heartbeat ধীর — মাঝে মাঝে last-seen দেখাতে পারে। 1 MiB-এর বড় ফাইল/মিডিয়া অপেক্ষা করবে, ছোট মেসেজ সঙ্গে সঙ্গে যাবে। অ্যাপ বন্ধ থাকলে কোনো background service node চালু রাখে না; delivery UnifiedPush wake বা পরের বার অ্যাপ খোলার উপর নির্ভর করে।",
+                    "ব্যাটারি বাঁচাতে node ধীরে চলছে ({}): DHT announce প্রায় প্রতি {announce_min} মিনিটে, presence heartbeat ও peer lookup ধীর — মাঝে মাঝে last-seen দেখাতে পারে। 1 MiB-এর বড় ফাইল/মিডিয়া অপেক্ষা করবে, ছোট মেসেজ সঙ্গে সঙ্গে যাবে। অ্যাপ বন্ধ থাকলে কোনো background service node চালু রাখে না; delivery UnifiedPush wake বা পরের বার অ্যাপ খোলার উপর নির্ভর করে।",
                     self.mode.label()
                 )
             } else {
                 format!(
-                    "Node slowed to save battery ({}): DHT announce about every {announce_min} min, presence heartbeats stretched — peers may see last-seen between beats. Files/media over 1 MiB wait for better conditions; small messages go immediately. No background service keeps the node running while the app is closed; delivery then depends on a UnifiedPush wake or the next app open.",
+                    "Node slowed to save battery ({}): DHT announce about every {announce_min} min, presence heartbeats and peer lookups stretched — peers may see last-seen between beats. Files/media over 1 MiB wait for better conditions; small messages go immediately. No background service keeps the node running while the app is closed; delivery then depends on a UnifiedPush wake or the next app open.",
                     self.mode.label()
                 )
             }),
@@ -285,17 +300,52 @@ impl Default for BatteryNodePolicy {
 }
 
 /// Base cadence per mode, before urgency/metered modifiers:
-/// (announce, heartbeat, dials, defer bulk).
-fn base_cadence(mode: NodeMode) -> (Duration, Duration, u8, bool) {
+/// (announce, heartbeat, candidate refresh, dials, defer bulk).
+fn base_cadence(mode: NodeMode) -> (Duration, Duration, Duration, u8, bool) {
     match mode {
-        // Announce matches the p2p crate's 15-minute republish
-        // cadence when nothing constrains us.
-        NodeMode::Full => (Duration::from_mins(15), Duration::from_secs(30), 8, false),
-        NodeMode::Balanced => (Duration::from_mins(20), Duration::from_secs(60), 4, false),
-        NodeMode::Saver => (MAX_ANNOUNCE_INTERVAL, Duration::from_mins(3), 2, true),
-        NodeMode::Critical => (MAX_ANNOUNCE_INTERVAL, Duration::from_mins(5), 1, true),
+        // Announce matches the rendezvous 5-minute reannounce
+        // cadence when nothing constrains us: the announcement
+        // is how a cold contact finds us online, so it stays
+        // fresh against NAT remap / storing-node churn.
+        // Heartbeat 15 s keeps presence near-instant while
+        // unconstrained (TTL is 180 s, so this is freshness,
+        // not survival).
+        NodeMode::Full => (
+            Duration::from_mins(5),
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+            8,
+            false,
+        ),
+        NodeMode::Balanced => (
+            Duration::from_mins(10),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            4,
+            false,
+        ),
+        NodeMode::Saver => (
+            MAX_ANNOUNCE_INTERVAL,
+            Duration::from_mins(3),
+            Duration::from_mins(5),
+            2,
+            true,
+        ),
+        NodeMode::Critical => (
+            MAX_ANNOUNCE_INTERVAL,
+            Duration::from_mins(5),
+            Duration::from_mins(10),
+            1,
+            true,
+        ),
         // Timers are paused offline; these are resume values.
-        NodeMode::Offline => (MAX_ANNOUNCE_INTERVAL, Duration::from_mins(5), 0, true),
+        NodeMode::Offline => (
+            MAX_ANNOUNCE_INTERVAL,
+            Duration::from_mins(5),
+            Duration::from_mins(10),
+            0,
+            true,
+        ),
     }
 }
 
@@ -403,7 +453,8 @@ impl BatteryNodePolicy {
         context: &NodePowerContext,
         reasons: Vec<NodePolicyReason>,
     ) -> NodeSchedule {
-        let (announce, mut heartbeat, mut dials, mut defer_bulk) = base_cadence(mode);
+        let (announce, mut heartbeat, mut candidate_refresh, mut dials, mut defer_bulk) =
+            base_cadence(mode);
 
         if mode != NodeMode::Offline {
             // Metered/cellular background heartbeats cost data
@@ -412,6 +463,7 @@ impl BatteryNodePolicy {
             // looking at the app outranks the saving.
             if context.metered || context.network == NodeNetwork::Cellular {
                 heartbeat = (heartbeat * 2).min(Duration::from_mins(10));
+                candidate_refresh = (candidate_refresh * 2).min(Duration::from_mins(10));
             }
             if context.metered {
                 defer_bulk = true;
@@ -422,17 +474,27 @@ impl BatteryNodePolicy {
             // peer-helping, or bulk deferral.
             if context.active_call {
                 heartbeat = heartbeat.min(Duration::from_secs(15));
+                candidate_refresh = candidate_refresh.min(Duration::from_secs(30));
                 dials = dials.max(1);
             } else if context.pending_outbound {
-                heartbeat = heartbeat.min(Duration::from_secs(30));
+                heartbeat = heartbeat.min(Duration::from_secs(15));
+                // Queued mail is waiting on a peer address:
+                // resolving candidates fast is the delivery.
+                candidate_refresh = candidate_refresh.min(Duration::from_secs(30));
                 dials = dials.max(1);
             } else if context.foreground {
                 let cap = if mode == NodeMode::Critical {
                     Duration::from_secs(60)
                 } else {
-                    Duration::from_secs(30)
+                    Duration::from_secs(15)
                 };
                 heartbeat = heartbeat.min(cap);
+                let candidate_cap = match mode {
+                    NodeMode::Critical => Duration::from_mins(2),
+                    NodeMode::Saver => Duration::from_secs(60),
+                    _ => Duration::from_secs(30),
+                };
+                candidate_refresh = candidate_refresh.min(candidate_cap);
             }
         }
 
@@ -450,6 +512,7 @@ impl BatteryNodePolicy {
             // of what the table above ever becomes.
             announce_interval: announce.min(MAX_ANNOUNCE_INTERVAL),
             heartbeat_interval: heartbeat,
+            candidate_refresh_interval: candidate_refresh,
             max_concurrent_dials: dials,
             may_help_peers,
             defer_bulk_transfers: defer_bulk,
@@ -516,8 +579,8 @@ mod tests {
     fn desktop_on_mains_is_full_and_may_help() {
         let schedule = schedule_for(&context(None));
         assert_eq!(schedule.mode, NodeMode::Full);
-        assert_eq!(schedule.announce_interval, Duration::from_mins(15));
-        assert_eq!(schedule.heartbeat_interval, Duration::from_secs(30));
+        assert_eq!(schedule.announce_interval, Duration::from_mins(5));
+        assert_eq!(schedule.heartbeat_interval, Duration::from_secs(15));
         assert!(schedule.may_help_peers);
         assert!(!schedule.defer_bulk_transfers);
         assert!(schedule.reasons.contains(&NodePolicyReason::MainsPower));
@@ -573,7 +636,7 @@ mod tests {
         ctx.pending_outbound = true;
         let schedule = schedule_for(&ctx);
         assert_eq!(schedule.mode, NodeMode::Critical);
-        assert_eq!(schedule.heartbeat_interval, Duration::from_secs(30));
+        assert_eq!(schedule.heartbeat_interval, Duration::from_secs(15));
         // Urgency does not re-enable generosity.
         assert!(!schedule.may_help_peers);
         assert!(schedule.defer_bulk_transfers);
@@ -591,6 +654,55 @@ mod tests {
         assert_eq!(
             schedule_for(&ctx).heartbeat_interval,
             Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn candidate_refresh_adapts_to_battery_and_urgency() {
+        // Unconstrained: the fast 30 s round, unchanged.
+        assert_eq!(
+            schedule_for(&context(None)).candidate_refresh_interval,
+            Duration::from_secs(30)
+        );
+        // Background saver/critical: minutes, not 30 s rounds
+        // of three DHT lookups per contact.
+        assert_eq!(
+            schedule_for(&context(Some(25))).candidate_refresh_interval,
+            Duration::from_mins(5)
+        );
+        assert_eq!(
+            schedule_for(&context(Some(10))).candidate_refresh_interval,
+            Duration::from_mins(10)
+        );
+        // Metered background stretches further.
+        let mut ctx = context(Some(25));
+        ctx.metered = true;
+        ctx.network = NodeNetwork::Cellular;
+        assert_eq!(
+            schedule_for(&ctx).candidate_refresh_interval,
+            Duration::from_mins(10)
+        );
+        // Foreground saver: fresher, not full rate.
+        ctx.metered = false;
+        ctx.network = NodeNetwork::Wifi;
+        ctx.foreground = true;
+        assert_eq!(
+            schedule_for(&ctx).candidate_refresh_interval,
+            Duration::from_secs(60)
+        );
+        // Pending mail / a call resolve candidates fast even
+        // on a critical battery: that lookup is the delivery.
+        let mut ctx = context(Some(8));
+        ctx.pending_outbound = true;
+        assert_eq!(
+            schedule_for(&ctx).candidate_refresh_interval,
+            Duration::from_secs(30)
+        );
+        ctx.pending_outbound = false;
+        ctx.active_call = true;
+        assert_eq!(
+            schedule_for(&ctx).candidate_refresh_interval,
+            Duration::from_secs(30)
         );
     }
 
@@ -658,6 +770,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn heartbeat_ceiling_fits_presence_fresh_window() {
+        // The receiver keeps a peer fresh for two announced
+        // beats + 30 s, capped at PRESENCE_MAX_FRESH_MILLIS.
+        // If any battery mode ever beats slower than that cap
+        // allows, one lost beat flaps the peer to last-seen
+        // between beats — pin the two policies together.
+        let cap_millis = aether_messaging::presence::PRESENCE_MAX_FRESH_MILLIS;
+        for level in [None, Some(0), Some(15), Some(30), Some(50), Some(100)] {
+            for charging in [false, true] {
+                for power_saver in [false, true] {
+                    for metered in [false, true] {
+                        for network in [
+                            NodeNetwork::Wifi,
+                            NodeNetwork::Cellular,
+                            NodeNetwork::Offline,
+                        ] {
+                            for foreground in [false, true] {
+                                let ctx = NodePowerContext {
+                                    battery_percent: level,
+                                    charging,
+                                    power_saver,
+                                    metered,
+                                    network,
+                                    foreground,
+                                    ..NodePowerContext::default()
+                                };
+                                let heartbeat = schedule_for(&ctx).heartbeat_interval;
+                                let heartbeat_millis =
+                                    u64::try_from(heartbeat.as_millis()).unwrap_or(u64::MAX);
+                                assert!(
+                                    heartbeat_millis * 2 + 30_000 <= cap_millis,
+                                    "heartbeat {heartbeat:?} outruns presence window for {ctx:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The slowest real cadence is critical + metered
+        // background, and it is exactly the sized-for case.
+        let mut ctx = context(Some(8));
+        ctx.metered = true;
+        ctx.network = NodeNetwork::Cellular;
+        assert_eq!(
+            schedule_for(&ctx).heartbeat_interval,
+            Duration::from_mins(10)
+        );
     }
 
     #[test]

@@ -36,6 +36,7 @@ use crate::{
     conversation_record, date_label_for, display_name_for, format_call_duration, format_time,
     is_bn, now_millis, open_direct_chat, peer_initial, refresh_chats, refresh_messages,
     run_in_background, show_error, start_audio_call, start_call, sync_call_ui, tr,
+    warm_call_for_peer,
 };
 
 /// App-state key in the encrypted store.
@@ -1220,6 +1221,24 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         }
         if let Some(app) = weak.upgrade() {
             refresh_calls(&app, &state_clone);
+        }
+        // Instant call-back: opening the Calls tab is the
+        // intent signal for its top row — pre-warm session,
+        // route, relay bind and ICE for the most recent
+        // direct peer so the call-back tap only sends the
+        // offer, exactly like opening their chat does.
+        // Warm itself gates on accepted + not blocked.
+        let latest_direct_peer = state_clone.call_history.lock().ok().and_then(|history| {
+            history
+                .book
+                .entries(false)
+                .into_iter()
+                .filter(|record| record.group_id.is_none())
+                .max_by_key(|record| record.started_millis)
+                .map(|record| record.peer_id.clone())
+        });
+        if let Some(peer_id) = latest_direct_peer.as_deref() {
+            warm_call_for_peer(&state_clone, peer_id);
         }
     });
 
