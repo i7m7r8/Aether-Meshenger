@@ -283,8 +283,8 @@ fn strip_related_address(candidate: &str) -> String {
 /// created after gathering started carries candidates
 /// inline; trickled candidates get the same treatment in
 /// `on_ice_candidate`.
-fn strip_sdp_related_addresses(sdp: &str) -> String {
-    strip_local_sdp(sdp, false)
+fn strip_sdp_related_addresses(sdp: &str, relay_only: bool) -> String {
+    strip_local_sdp(sdp, relay_only)
 }
 
 /// Sanitise locally generated SDP before it is signalled:
@@ -1044,7 +1044,7 @@ pub async fn create_offer(pc: &Arc<dyn PeerConnection>) -> Result<SdpOffer> {
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = strip_local_sdp(&offer.sdp, pc_relay_only(pc));
+    let sdp = strip_sdp_related_addresses(&offer.sdp, pc_relay_only(pc));
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -1071,7 +1071,7 @@ pub async fn create_ice_restart_offer(pc: &Arc<dyn PeerConnection>) -> Result<Sd
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = strip_local_sdp(&offer.sdp, pc_relay_only(pc));
+    let sdp = strip_sdp_related_addresses(&offer.sdp, pc_relay_only(pc));
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -1371,7 +1371,7 @@ pub async fn create_answer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Re
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = answer.sdp_type.to_string();
-    let sdp = strip_local_sdp(&answer.sdp, pc_relay_only(pc));
+    let sdp = strip_sdp_related_addresses(&answer.sdp, pc_relay_only(pc));
     pc.set_local_description(answer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -3114,7 +3114,7 @@ mod tests {
         // SDP-embedded candidates are stripped the same way;
         // other lines pass through untouched.
         let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:3 1 udp 16777215 45.67.89.11 3478 typ relay raddr 192.168.0.5 rport 5000\r\na=ice-ufrag:abcd\r\n";
-        let stripped = strip_sdp_related_addresses(sdp);
+        let stripped = strip_sdp_related_addresses(sdp, false);
         assert!(!stripped.contains("raddr"), "{stripped}");
         assert!(!stripped.contains("192.168.0.5"), "{stripped}");
         assert!(stripped.contains("a=ice-ufrag:abcd"), "{stripped}");

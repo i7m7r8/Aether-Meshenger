@@ -1247,7 +1247,7 @@ mod tests {
             .unwrap();
         bob_rx.verify(&offer, NOW).unwrap();
         let mut ices = Vec::new();
-        for i in 0..10 {
+        for _i in 0..10 {
             ices.push(
                 alice_tx
                     .seal(CallSignaling::IceCandidate("{}".into()), NOW)
