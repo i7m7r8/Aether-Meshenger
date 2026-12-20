@@ -1399,9 +1399,12 @@ impl GroupCallManager {
     ) {
         self.leg_diag.fail_leg(peer_id, stage, error, now_millis);
         if let Some(session) = self.session.as_mut()
-            && session
-                .participant(peer_id)
-                .is_some_and(|p| matches!(p.leg, LegState::Invited | LegState::Connecting))
+            && session.participant(peer_id).is_some_and(|p| {
+                matches!(
+                    p.leg,
+                    LegState::Invited | LegState::Ringing | LegState::Connecting
+                )
+            })
         {
             // A connected leg keeps its state: the book
             // already refused to reclassify it.
@@ -1433,7 +1436,7 @@ impl GroupCallManager {
         let leg_ok = session.participant(peer_id).is_some_and(|p| {
             matches!(
                 p.leg,
-                LegState::Invited | LegState::Connecting | LegState::Failed
+                LegState::Invited | LegState::Ringing | LegState::Connecting | LegState::Failed
             )
         });
         leg_ok
@@ -1481,10 +1484,12 @@ impl GroupCallManager {
         let newly = self.leg_diag.expire(now_millis);
         if let Some(session) = self.session.as_mut() {
             for peer in &newly {
-                if session
-                    .participant(peer)
-                    .is_some_and(|p| matches!(p.leg, LegState::Invited | LegState::Connecting))
-                {
+                if session.participant(peer).is_some_and(|p| {
+                    matches!(
+                        p.leg,
+                        LegState::Invited | LegState::Ringing | LegState::Connecting
+                    )
+                }) {
                     let _ = session.set_leg(peer, LegState::Failed);
                 }
             }
@@ -1638,6 +1643,7 @@ impl GroupCallManager {
             };
             let state = match participant.leg {
                 LegState::Invited => "invited",
+                LegState::Ringing => "ringing",
                 LegState::Connecting => "connecting",
                 LegState::Connected => "connected",
                 LegState::Failed => "failed",
@@ -3884,11 +3890,44 @@ pub fn promote_waiting_group_invite(state: &Arc<AppState>) -> bool {
             .start_ringing(&display_name_for(state, &invite.host_id));
     }
     crate::push::sync_incoming_call_notification(state);
+    // Now actually ringing (waiting never acked): tell
+    // the host, with retransmits while still pending.
+    spawn_group_ringing_ack(state, &invite.host_id, invite.call_id);
     info!(
         "waiting group call invite from {} promoted to incoming",
         invite.host_id
     );
     true
+}
+
+/// Ack the host that this device is ringing for their
+/// group invite, retransmitting while the invite is still
+/// pending here: a single lost ack would leave the host
+/// roster on "invited" for the whole ring (their invite
+/// retransmit is replay-rejected here and cannot re-trigger
+/// an ack). Each attempt is freshly signed (new nonce), so
+/// duplicates are idempotent on the host, never replay
+/// drops that matter. Stops when the invite settles.
+fn spawn_group_ringing_ack(state: &Arc<AppState>, host_id: &str, call_id: Uuid) {
+    let state = state.clone();
+    let host_id = host_id.to_string();
+    state.runtime.spawn(async move {
+        for delay_secs in [0_u64, 2, 4, 8, 15] {
+            if delay_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            }
+            let still_ringing = state.group_call.lock().is_ok_and(|manager| {
+                manager
+                    .pending_invite()
+                    .is_some_and(|invite| invite.call_id == call_id && invite.host_id == host_id)
+            });
+            if !still_ringing {
+                return;
+            }
+            let frame = GroupCallFrame::signal(call_id, GroupCallSignal::Ringing);
+            send_frame_expanded(&state, &host_id, &frame).await;
+        }
+    });
 }
 
 /// End the live group call: `Leave` fan-out, leg teardown,
@@ -4167,7 +4206,7 @@ pub async fn handle_group_call_frame(
                 };
             }
             let invite = PendingGroupInvite {
-                host_id,
+                host_id: host_id.clone(),
                 group_id,
                 call_id,
                 call_kind,
@@ -4224,6 +4263,10 @@ pub async fn handle_group_call_frame(
                     // Backgrounded: CallStyle + full-screen
                     // notification, exactly like a 1:1 ring.
                     crate::push::sync_incoming_call_notification(state);
+                    // Ring surface is up: ack the host so
+                    // their roster may show "ringing" for us
+                    // (never before this confirmation).
+                    spawn_group_ringing_ack(state, &host_id, call_id);
                     true
                 }
                 Err(reason) => {
@@ -4816,6 +4859,10 @@ async fn handle_leg_signal(
             Box::pin(reconcile_legs(state, call_id, kind, None)).await;
             true
         }
+        // Group legs auto-answer; there is no ringing
+        // surface to ack. A 1:1 ringing ack on a leg is
+        // meaningless and changes nothing.
+        CallSignaling::Ringing => false,
         CallSignaling::ScreenShare(sharing) => {
             if let Ok(mut manager) = state.group_call.lock() {
                 let _ = manager.apply_signal(
@@ -4875,9 +4922,12 @@ pub fn poll_group_legs(state: &Arc<AppState>) -> bool {
                     }
                 });
                 if let Some(session) = manager.session_mut()
-                    && session
-                        .participant(&peer)
-                        .is_some_and(|p| matches!(p.leg, LegState::Invited | LegState::Connecting))
+                    && session.participant(&peer).is_some_and(|p| {
+                        matches!(
+                            p.leg,
+                            LegState::Invited | LegState::Ringing | LegState::Connecting
+                        )
+                    })
                 {
                     let _ = session.set_leg(&peer, LegState::Connected);
                     any_connected = true;
