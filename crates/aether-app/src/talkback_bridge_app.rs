@@ -1965,7 +1965,8 @@ mod android_bridge {
             // Safety: `activity_raw` is the live activity
             // reference, borrowed for this JNI frame only.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/TalkBackBridgeView"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.TalkBackBridgeView")?;
             let result = if install {
                 env.call_static_method(
                     class,
@@ -2001,7 +2002,8 @@ mod android_bridge {
                 return;
             };
             let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-                let class = env.find_class(jni::jni_str!("org/aether/TalkBackBridgeView"))?;
+                let class =
+                    crate::android::load_app_class_current(env, "org.aether.TalkBackBridgeView")?;
                 let argument = env.new_string(&json)?;
                 env.call_static_method(
                     class,
@@ -2035,7 +2037,8 @@ mod android_bridge {
             return;
         };
         let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-            let class = env.find_class(jni::jni_str!("org/aether/TalkBackBridgeView"))?;
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.TalkBackBridgeView")?;
             // Safety: the function matches the declared Java
             // signature
             // `nativeAction(int, int, String, int, int, int,

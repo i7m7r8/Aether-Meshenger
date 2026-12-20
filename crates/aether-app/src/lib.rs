@@ -473,6 +473,13 @@ const NO_MISS_RETENTION_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// group deliveries (millis). The loop itself polls every ~50 ms;
 /// this throttle keeps the retry scan cheap.
 const RETRY_FLUSH_INTERVAL_MILLIS: u64 = 5_000;
+/// How long a sent handshake Initiate may await its Respond
+/// before the in-flight marker expires and a fresh Initiate
+/// may be sent. The dial itself is bounded at 8 s; 30 s
+/// covers a slow peer answering over a fresh DHT-resolved
+/// route without letting one lost Respond wedge session
+/// establishment (and therefore every call) forever.
+const HANDSHAKE_INFLIGHT_TIMEOUT_MILLIS: u64 = 30_000;
 /// Backoff (millis) before retry attempt `attempts` (0-based).
 /// Past the table the last delay repeats, so a caller that keeps
 /// retrying never spins.
@@ -4211,8 +4218,14 @@ pub struct AppState {
     /// identity did, keyed by peer id: processed as soon as the
     /// identity exchange lands.
     pending_handshake_frames: Mutex<HashMap<String, Vec<u8>>>,
-    /// Peers with a handshake Initiate sent and a Respond awaited.
-    handshake_inflight: Mutex<HashSet<String>>,
+    /// Peers with a handshake Initiate sent and a Respond
+    /// awaited, with when the Initiate was marked in flight.
+    /// The timestamp matters: a Respond that never arrives
+    /// (peer went offline mid-handshake, reply dial failed)
+    /// must expire, or `establish_peer_session` returns early
+    /// forever and the peer stays session-less — every call
+    /// then blocks at preflight with "no secure session".
+    handshake_inflight: Mutex<HashMap<String, u64>>,
     /// Typing indicators received from peers, keyed by
     /// conversation id then peer id: (peer's display name,
     /// action, when it arrived). Several group members can be
@@ -5312,17 +5325,34 @@ impl AppState {
             .cloned()
     }
 
-    /// Whether a handshake Initiate is already in flight for a peer.
+    /// Whether a handshake Initiate is already in flight for
+    /// a peer and still fresh. A marker older than
+    /// [`HANDSHAKE_INFLIGHT_TIMEOUT_MILLIS`] is stale — the
+    /// Respond is not coming (peer offline, reply lost) — so
+    /// it is dropped and the caller may re-initiate instead
+    /// of waiting forever on a dead handshake.
     fn handshake_inflight(&self, peer_id: &str) -> bool {
+        let now = now_millis();
         self.handshake_inflight
             .lock()
-            .is_ok_and(|guard| guard.contains(peer_id))
+            .is_ok_and(|mut guard| match guard.get(peer_id) {
+                Some(marked_at)
+                    if now.saturating_sub(*marked_at) < HANDSHAKE_INFLIGHT_TIMEOUT_MILLIS =>
+                {
+                    true
+                }
+                Some(_) => {
+                    guard.remove(peer_id);
+                    false
+                }
+                None => false,
+            })
     }
 
     /// Mark a handshake Initiate as in flight for a peer.
     fn mark_handshake_inflight(&self, peer_id: &str) {
         if let Ok(mut guard) = self.handshake_inflight.lock() {
-            guard.insert(peer_id.to_string());
+            guard.insert(peer_id.to_string(), now_millis());
         }
     }
 
@@ -5869,6 +5899,29 @@ async fn handle_identity_exchange(
             )
             .await;
         }
+    }
+    // Identity arrival is the moment a session *can* start,
+    // but nothing used to start it: both sides exchanged
+    // identities and then sat session-less until a message
+    // send happened to drive `establish_peer_session` — and
+    // a call in that window blocked at preflight with "no
+    // secure session". Initiate now, deterministically: only
+    // the lexicographically-first peer id initiates, so both
+    // sides never glare-install competing ratchets; the
+    // other side accepts. Known peers only (address or
+    // pinned fingerprint), never a stranger who merely
+    // presented an identity. Worker thread, never inline:
+    // establishment blocks on this very node task.
+    if !state.session.has_session(&peer_id)
+        && state.local_peer_id.as_str() < peer_id.as_str()
+        && (state.peer_addr(&peer_id).is_some() || state.expected_fingerprint(&peer_id).is_some())
+    {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || {
+            if let Err(e) = establish_peer_session(&state, &peer_id) {
+                warn!("session establishment after identity exchange with {peer_id} deferred: {e}");
+            }
+        });
     }
     true
 }
@@ -12577,8 +12630,10 @@ fn kind_for_path(path: &Path) -> &'static str {
         .to_lowercase()
         .as_str()
     {
-        "png" | "jpg" | "jpeg" | "webp" => "image",
-        "mp4" | "mov" | "webm" | "mkv" => "video",
+        "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "avif" | "bmp" | "tif" | "tiff" => {
+            "image"
+        }
+        "mp4" | "mov" | "webm" | "mkv" | "3gp" | "m4v" => "video",
         "opus" | "ogg" | "wav" | "mp3" | "flac" | "m4a" => "voice",
         "gif" => "gif",
         _ => "file",
@@ -13579,7 +13634,7 @@ fn send_media_source_to(
     // stored or sent. A picked file stream-strips to a copy
     // in constant memory (the stripped copy becomes the
     // local file), documents included.
-    let (prepared, mut local_path, size_bytes, hash) = match source {
+    let (mut prepared, mut local_path, size_bytes, hash) = match source {
         MediaSource::Owned { bytes, local_path } => {
             let stripped = strip_outgoing_media(state, kind, &bytes)?;
             let owned = match stripped {
@@ -13699,6 +13754,34 @@ fn send_media_source_to(
             (PreparedMedia::Path(path), local_path, size, hash)
         }
     };
+    // A caption-sheet pick streams from app-private staging
+    // (`media-caption-stage/`), and the sheet deletes that
+    // staged copy as soon as this send returns — including
+    // when the row only queued (peer offline / no session
+    // yet). The media record must therefore never point at
+    // the staged path: persist an owned copy under
+    // `media-sent/` first, so the queued flush / DHT deposit
+    // still has bytes to resend. (Images that re-encoded or
+    // stripped already landed in `media-sent/`; this covers
+    // Original-quality images and plain files, which used
+    // to queue with a dangling local_path and never send.)
+    if let PreparedMedia::Path(path) = &prepared
+        && path
+            .components()
+            .any(|part| part.as_os_str() == "media-caption-stage")
+    {
+        let dir = state.data_dir.join("media-sent");
+        std::fs::create_dir_all(&dir)?;
+        let safe_name = Path::new(file_name)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty() && !name.starts_with('.'))
+            .unwrap_or_else(|| "media".to_string());
+        let owned = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+        std::fs::copy(path, &owned)?;
+        local_path = Some(owned.to_string_lossy().into_owned());
+        prepared = PreparedMedia::Path(owned);
+    }
     // Consume the composer toggle only now that the send is
     // known-valid: a rejected send must
     // not silently eat the armed view-once intent.
@@ -15062,7 +15145,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow
         mdns_lock_held: Mutex::new(true),
         mdns_status: Mutex::new("LAN discovery is starting…".to_string()),
         pending_handshake_frames: Mutex::new(HashMap::new()),
-        handshake_inflight: Mutex::new(HashSet::new()),
+        handshake_inflight: Mutex::new(HashMap::new()),
         peer_typing: Mutex::new(HashMap::new()),
         seen_book: Mutex::new(seen_book),
         contact_book: Mutex::new(contact_book),
@@ -20322,6 +20405,11 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
             u64::try_from(schedule.heartbeat_interval.as_millis()).unwrap_or(45_000)
         },
     );
+    // Contact requests are retransmitted until accepted
+    // (throttled inside): the first best-effort send races
+    // session establishment / stale addresses and was lost
+    // silently, so no request notification ever arrived.
+    contact_presence::resend_pending_requests(state);
     // mDNS re-registration (throttled inside).
     reregister_mdns_if_needed(state, node);
     // Opt-in cover traffic: one decoy when a silence gap is due.
@@ -21922,38 +22010,22 @@ fn start_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
             return;
         }
     }
-    let mut camera = match create_camera_back() {
-        Ok(camera) => camera,
-        Err(e) => {
-            let detail = e.to_string();
-            let message = if detail.contains("no cameras") {
-                "No camera found on this device — paste the invite instead.".to_string()
-            } else {
-                format!(
-                    "Couldn't open the camera ({detail}) — it may be in use by another app; close that app and try again."
-                )
-            };
-            set_qr_scan_status(weak, &message);
-            return;
-        }
-    };
-    if let Err(e) = camera.start(
-        qr_scan::SCAN_CAPTURE_WIDTH,
-        qr_scan::SCAN_CAPTURE_HEIGHT,
-        15,
-    ) {
-        set_qr_scan_status(
-            weak,
-            &format!("Couldn't start the camera ({e}) — try again."),
-        );
-        return;
-    }
+    // Register the session before opening the camera, and open
+    // it on the scan thread: Camera2 open/start (including the
+    // busy-retry sleep) can take hundreds of milliseconds, and
+    // doing it here froze the UI on every Scan tap. Cancel
+    // during the open still works through the stop flag.
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = state.qr_scan.lock() {
         *guard = Some(QrScanSession {
             stop: Arc::clone(&stop),
         });
     }
+    // Stable vertical scanner: portrait lock for the scan's
+    // lifetime (released on cancel and on every outcome), so
+    // tilting the phone cannot flip the UI against the
+    // sensor-fixed camera frame mid-scan.
+    crate::android::set_portrait_orientation_lock(true);
     if let Some(app) = weak.upgrade() {
         app.set_qr_scanning(true);
         app.set_qr_scan_preview_image(Image::default());
@@ -21965,7 +22037,75 @@ fn start_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     let weak_thread = weak.clone();
     let state_thread = state.clone();
     std::thread::spawn(move || {
+        let mut camera = match create_camera_back() {
+            Ok(camera) => camera,
+            Err(e) => {
+                let detail = e.to_string();
+                let message = if detail.contains("no cameras") {
+                    "No camera found on this device — paste the invite instead.".to_string()
+                } else {
+                    format!(
+                        "Couldn't open the camera ({detail}) — it may be in use by another app; close that app and try again."
+                    )
+                };
+                finish_qr_scan_without_camera(&weak_thread, &state_thread, &stop, &message);
+                return;
+            }
+        };
+        if let Err(e) = camera.start(
+            qr_scan::SCAN_CAPTURE_WIDTH,
+            qr_scan::SCAN_CAPTURE_HEIGHT,
+            15,
+        ) {
+            finish_qr_scan_without_camera(
+                &weak_thread,
+                &state_thread,
+                &stop,
+                &format!("Couldn't start the camera ({e}) — try again."),
+            );
+            return;
+        }
+        if stop.load(Ordering::SeqCst) {
+            camera.stop();
+            return;
+        }
         run_qr_scan_loop(&weak_thread, &state_thread, &stop, &mut camera);
+    });
+}
+
+/// The camera never opened: clear the session this scan
+/// registered (unless Cancel already took it), release the
+/// portrait lock, and show why — never a silent stop or a
+/// scanner UI stuck in the scanning state.
+fn finish_qr_scan_without_camera(
+    weak: &Weak<AppWindow>,
+    state: &Arc<AppState>,
+    stop: &Arc<AtomicBool>,
+    message: &str,
+) {
+    let ours = state
+        .qr_scan
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            let is_ours = guard
+                .as_ref()
+                .is_some_and(|session| Arc::ptr_eq(&session.stop, stop));
+            if is_ours { guard.take() } else { None }
+        })
+        .is_some();
+    if !ours {
+        return;
+    }
+    let weak = weak.clone();
+    let message = message.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_qr_scanning(false);
+            app.set_qr_scan_preview_image(Image::default());
+        }
+        crate::android::set_portrait_orientation_lock(false);
+        set_qr_scan_status(&weak, &message);
     });
 }
 
@@ -21978,6 +22118,7 @@ fn cancel_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     {
         session.stop.store(true, Ordering::SeqCst);
     }
+    crate::android::set_portrait_orientation_lock(false);
     if let Some(app) = weak.upgrade() {
         app.set_qr_scanning(false);
         app.set_qr_scan_preview_image(Image::default());
@@ -22012,8 +22153,17 @@ fn run_qr_scan_loop(
     camera: &mut Box<dyn VideoCapture>,
 ) {
     let started = std::time::Instant::now();
+    // Sensor frames arrive sideways in portrait (back sensor
+    // typically 90°); the preview is rotated upright with this.
+    // Decoding is rotation-invariant and uses the raw frame.
+    let preview_rotation = camera.upright_rotation_degrees();
     let timeout = Duration::from_secs(qr_scan::SCAN_TIMEOUT_SECS);
     let mut last_preview = std::time::Instant::now();
+    // Decode at most ~8x/s: rqrr tries full, half-scale and
+    // inverted passes per frame, and running that on every
+    // 15 fps camera frame starves the preview repaint and
+    // heats the phone without finding codes any faster.
+    let mut last_decode: Option<std::time::Instant> = None;
     let mut last_status = String::new();
     let outcome = loop {
         if stop.load(Ordering::SeqCst) {
@@ -22028,9 +22178,14 @@ fn run_qr_scan_loop(
                     >= Duration::from_millis(qr_scan::SCAN_PREVIEW_INTERVAL_MILLIS)
                 {
                     last_preview = std::time::Instant::now();
-                    post_qr_scan_preview(weak, &frame);
+                    post_qr_scan_preview(weak, &frame, preview_rotation);
                 }
-                if let Some(text) = qr_scan::decode_rgba_frame(&frame) {
+                let decode_due =
+                    last_decode.is_none_or(|at| at.elapsed() >= Duration::from_millis(120));
+                if decode_due {
+                    last_decode = Some(std::time::Instant::now());
+                }
+                if decode_due && let Some(text) = qr_scan::decode_rgba_frame(&frame) {
                     match KnownPeerCache::parse_invite_full(&text) {
                         Ok(_) => break QrScanOutcome::Found(text),
                         Err(_)
@@ -22090,6 +22245,7 @@ fn run_qr_scan_loop(
         };
         app.set_qr_scanning(false);
         app.set_qr_scan_preview_image(Image::default());
+        crate::android::set_portrait_orientation_lock(false);
         match outcome {
             QrScanOutcome::Found(invite) if parse_safety_qr(&invite).is_some() => {
                 let scanned = parse_safety_qr(&invite).unwrap_or_default();
@@ -22186,7 +22342,14 @@ fn set_qr_scan_status_once(last_status: &mut String, weak: &Weak<AppWindow>, sta
 /// event-loop closure: `slint::Image` is not `Send`, so the raw
 /// RGBA bytes (which are) cross the thread boundary and the image
 /// is constructed on the UI thread that owns it.
-fn post_qr_scan_preview(weak: &Weak<AppWindow>, frame: &aether_media::VideoFrame) {
+fn post_qr_scan_preview(
+    weak: &Weak<AppWindow>,
+    frame: &aether_media::VideoFrame,
+    rotation_degrees: i32,
+) {
+    // Upright for the portrait preview (sensor-orientation
+    // rotation); a 0 rotation is the frame unchanged.
+    let frame = &qr_scan::upright_preview_frame(frame, rotation_degrees);
     let width = usize::try_from(frame.width).unwrap_or(0);
     let height = usize::try_from(frame.height).unwrap_or(0);
     if width == 0
@@ -23326,7 +23489,12 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_pick_media(move || {
-        pick_and_send(&weak, &state_clone);
+        pick_and_send(&weak, &state_clone, false);
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pick_gallery(move || {
+        pick_and_send(&weak, &state_clone, true);
     });
 
     // Media caption preview sheet: Send / Cancel / Replace
@@ -25837,6 +26005,15 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
             warn!("could not persist known peers: {e}");
         }
     }
+    // Record + send the contact request NOW, before the
+    // handshake: adding a contact used to only establish a
+    // session, so no request frame was ever sent, the other
+    // phone got no request notification, and messaging/calls
+    // stayed blocked as "no secure session / not accepted".
+    // Recording first also means a handshake failure here
+    // does not lose the request — the retransmit round
+    // re-establishes and re-sends until accepted.
+    contact_presence::request_contact(state, &peer_id, conversation.id);
     // The address is recorded above, so the handshake (and the
     // identity exchange that precedes it) can start now.
     establish_peer_session(state, &peer_id)?;
@@ -25967,9 +26144,10 @@ impl PickedFiles {
     any(target_os = "linux", target_os = "macos", target_os = "windows"),
     allow(clippy::unnecessary_wraps)
 )]
-pub(crate) fn pick_files_to_send() -> anyhow::Result<PickedFiles> {
+pub(crate) fn pick_files_to_send(gallery: bool) -> anyhow::Result<PickedFiles> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
+        let _ = gallery;
         let paths = rfd::FileDialog::new()
             .set_title("Send media")
             .pick_files()
@@ -25978,7 +26156,7 @@ pub(crate) fn pick_files_to_send() -> anyhow::Result<PickedFiles> {
     }
     #[cfg(target_os = "android")]
     {
-        match crate::android::pick_multiple_files_blocking()
+        match crate::android::pick_multiple_files_blocking(gallery)
             .map_err(|e| anyhow::anyhow!("file picker failed: {e}"))?
         {
             Some(paths) => Ok(PickedFiles::TempPaths(paths)),
@@ -26147,7 +26325,7 @@ fn save_backup_file(path: &Path) -> anyhow::Result<bool> {
 /// spends in the system picker, and staging stream-copies
 /// the pick: both run on a worker thread; the UI thread
 /// only paints the sheet.
-fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
+fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>, gallery: bool) {
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -26168,7 +26346,7 @@ fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     run_in_background(
         weak.clone(),
         move || -> anyhow::Result<bool> {
-            let picked = pick_files_to_send()?;
+            let picked = pick_files_to_send(gallery)?;
             if picked.is_empty() {
                 return Ok(false);
             }
@@ -27597,7 +27775,14 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
                 .and_then(|guard| guard.get(&peer).cloned())
                 .unwrap_or_else(|| peer.clone());
             let known = state_clone.peer_addr(&peer_id).is_some();
-            let report = call_readiness(&state_clone, &peer_id, MediaKind::Video, known, false);
+            let report = call_readiness(
+                &state_clone,
+                &peer_id,
+                MediaKind::Video,
+                known,
+                false,
+                false,
+            );
             app.set_call_readiness_code(SharedString::from(report.verdict.code()));
             app.set_call_readiness_text(SharedString::from(call_readiness_text(
                 &state_clone,
@@ -27644,7 +27829,14 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
                 .and_then(|guard| guard.get(&peer).cloned())
                 .unwrap_or_else(|| peer.clone());
             let known = state_clone.peer_addr(&peer_id).is_some();
-            let report = call_readiness(&state_clone, &peer_id, MediaKind::Audio, known, false);
+            let report = call_readiness(
+                &state_clone,
+                &peer_id,
+                MediaKind::Audio,
+                known,
+                false,
+                false,
+            );
             app.set_call_readiness_code(SharedString::from(report.verdict.code()));
             app.set_call_readiness_text(SharedString::from(call_readiness_text(
                 &state_clone,
@@ -28222,6 +28414,7 @@ fn call_readiness(
     kind: MediaKind,
     has_known_addr: bool,
     route_lookup_exhausted: bool,
+    session_setup_attempted: bool,
 ) -> call_readiness_app::ReadinessReport {
     let settings = state.store.settings().ok();
     let already_in_call = state.call.lock().is_ok_and(|guard| {
@@ -28241,6 +28434,12 @@ fn call_readiness(
         already_in_call,
         blocked: is_blocked(state, peer_id),
         has_session: state.session.has_session(peer_id),
+        // Missing session only blocks once automatic setup
+        // was tried and timed out; before that, with a
+        // known address or DHT to find one, the dial path
+        // establishes it itself (see
+        // `wait_for_call_session`).
+        session_setup_possible: !session_setup_attempted && (has_known_addr || state.dht_enabled()),
         has_known_addr,
         dht_enabled: state.dht_enabled(),
         route_lookup_exhausted,
@@ -28282,8 +28481,8 @@ fn call_readiness_text(state: &AppState, report: &call_readiness_app::ReadinessR
             Check::NotBlocked => tr(state, "this contact is blocked", "এই কন্টাক্ট ব্লক করা"),
             Check::Session => tr(
                 state,
-                "no secure session yet — message them first",
-                "নিরাপদ সেশন নেই — আগে মেসেজ করুন",
+                "establishing a secure session…",
+                "নিরাপদ সেশন তৈরি হচ্ছে…",
             ),
             Check::Route => tr(state, "looking up their address…", "তাদের ঠিকানা খোঁজা হচ্ছে…"),
             Check::Presence => tr(state, "they may not be online", "তারা অনলাইনে নাও থাকতে পারেন"),
@@ -28516,6 +28715,114 @@ pub(crate) fn group_call_readiness_error(
     })
 }
 
+/// How long the pre-call auto-handshake waits for a
+/// session before the readiness gate reports the Session
+/// blocker. Long enough for identity exchange + prekey
+/// bundle fetch + Initiate/Respond over a slow mobile
+/// link with one retry; short enough that an offline peer
+/// fails while the user is still looking at "Setting up
+/// call…" instead of after a full ring timeout.
+const CALL_SESSION_WAIT: Duration = Duration::from_secs(20);
+/// Grace window for the fetched prekey bundle to land
+/// before initiating, so the session mixes the PQXDH
+/// prekey secret. Skipped entirely when a bundle is
+/// already held or the request could not be sent.
+const CALL_PREKEY_GRACE: Duration = Duration::from_millis(2_500);
+/// Re-drive `establish_peer_session` at this cadence while
+/// waiting: identity arrival does not itself trigger an
+/// initiation, so the retry is what starts the handshake
+/// once the peer's keys land.
+const CALL_SESSION_RETRY: Duration = Duration::from_secs(2);
+/// A handshake still in flight after this long with no
+/// session installed means the Initiate or Respond frame
+/// was lost (the node task only clears the marker on send
+/// failure): clear it so the next retry sends a fresh
+/// Initiate instead of waiting on a dead pending state.
+const CALL_HANDSHAKE_STALE: Duration = Duration::from_secs(7);
+
+/// Auto-establish the secure session a call needs, instead
+/// of failing preflight with "message them first"
+/// (device report 2026-12-20: blocked-preflight,
+/// blocker=Session, on a peer who was reachable). Runs on
+/// the call worker thread, never the UI thread:
+///
+/// 1. Fetch a fresh prekey bundle (`request_bundle`) and
+///    give the response a short grace window to land, so
+///    the initiation is PQXDH, not the flagged legacy root.
+/// 2. Drive `establish_peer_session` — identity exchange
+///    first, then the hybrid-KEM Initiate — retrying while
+///    the peer's identity / Respond frame is in flight,
+///    and re-initiating if a handshake goes stale.
+/// 3. Return as soon as the ratchet session is installed;
+///    `false` only after `CALL_SESSION_WAIT` with no
+///    session (peer offline / unreachable), which the
+///    readiness gate then reports honestly.
+fn ensure_session_for_call(state: &AppState, peer_id: &str) -> bool {
+    if state.session.has_session(peer_id) {
+        return true;
+    }
+    let started = std::time::Instant::now();
+    info!("call: no secure session with {peer_id} yet; auto-handshaking before dial");
+    // Prekey fetch first: a bundle already held needs no
+    // grace, and a request that could not be sent (no
+    // address / throttled) must not stall the handshake.
+    if !rendezvous_app::has_fetched_bundle(state, peer_id)
+        && rendezvous_app::request_bundle(state, peer_id)
+    {
+        while started.elapsed() < CALL_PREKEY_GRACE {
+            if state.session.has_session(peer_id) {
+                return true;
+            }
+            if rendezvous_app::has_fetched_bundle(state, peer_id) {
+                info!("call: prekey bundle fetched from {peer_id}; initiating PQXDH handshake");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let mut last_attempt: Option<std::time::Instant> = None;
+    let mut inflight_since: Option<std::time::Instant> = None;
+    while started.elapsed() < CALL_SESSION_WAIT {
+        if state.session.has_session(peer_id) {
+            info!(
+                "call: secure session with {peer_id} established in {:?}",
+                started.elapsed()
+            );
+            return true;
+        }
+        if state.handshake_inflight(peer_id) {
+            let since = *inflight_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= CALL_HANDSHAKE_STALE {
+                warn!(
+                    "call: handshake with {peer_id} stale after {:?}; re-initiating",
+                    since.elapsed()
+                );
+                state.clear_handshake_inflight(peer_id);
+                inflight_since = None;
+                last_attempt = None;
+            }
+        } else {
+            inflight_since = None;
+        }
+        let retry_due = last_attempt.is_none_or(|at| at.elapsed() >= CALL_SESSION_RETRY);
+        if retry_due && !state.handshake_inflight(peer_id) {
+            last_attempt = Some(std::time::Instant::now());
+            if let Err(e) = establish_peer_session(state, peer_id) {
+                warn!("call: auto-handshake with {peer_id} could not start: {e}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let established = state.session.has_session(peer_id);
+    if !established {
+        warn!(
+            "call: no secure session with {peer_id} after {:?} of auto-handshake",
+            started.elapsed()
+        );
+    }
+    established
+}
+
 /// Start a call with a peer of the given kind. Returns an error
 /// with a human reason and next step when the call could not start
 /// (no address for the peer, no call permissions on Android, or
@@ -28573,6 +28880,39 @@ fn start_call_with_kind(
     clear_early_ice(state, &peer_id);
     diag_begin(state, true, kind == MediaKind::Video);
     let peer_addr = call_peer_addr(state, &peer_id);
+    // No secure session is not a dead end when the peer is
+    // reachable: fetch their prekey bundle and run the
+    // handshake now, on this worker thread, so signalling
+    // can be sealed when the offer is created. Only a peer
+    // with no route at all (readiness reports Route) or a
+    // blocked contact (readiness reports NotBlocked) skips
+    // the wait — auto-handshaking either would be wasted
+    // or unwanted.
+    let mut session_setup_attempted = false;
+    if peer_addr.is_some() && !is_blocked(state, &peer_id) {
+        let had_session = state.session.has_session(&peer_id);
+        let setup_started = std::time::Instant::now();
+        let established = ensure_session_for_call(state, &peer_id);
+        session_setup_attempted = !had_session;
+        // Diagnostics must distinguish "session already
+        // existed" from "setup was tried and the peer did
+        // not answer" — the old report showed only
+        // blocker=Session for both.
+        diag_with(state, |diag| {
+            diag.session_setup_outcome = Some(if had_session {
+                "not-needed"
+            } else if established {
+                "established"
+            } else {
+                "timeout"
+            });
+            diag.session_setup_waited_secs = Some(setup_started.elapsed().as_secs());
+        });
+    } else {
+        diag_with(state, |diag| {
+            diag.session_setup_outcome = Some("not-attempted");
+        });
+    }
     let mut call = CallSession::outgoing(peer_id.clone(), kind);
     // Call history: track from dial; every fail path below
     // finishes it, a connected call finishes at hangup.
@@ -28601,6 +28941,7 @@ fn start_call_with_kind(
         kind,
         peer_addr.is_some(),
         peer_addr.is_none(),
+        session_setup_attempted,
     );
     diag_note_readiness(state, &readiness);
     info!(
@@ -28641,7 +28982,7 @@ fn start_call_with_kind(
                     .to_string()
             }
             Check::Session => {
-                "Call couldn't start — no secure session with this peer yet. Send them a message and wait for a reply, then try again."
+                "Call couldn't start — secure-session setup was tried automatically, but they didn't answer in time. Ask them to open AetherMesh and accept the contact request if shown, then call again — no message is needed first."
                     .to_string()
             }
             Check::RelayPolicy => {
@@ -35188,7 +35529,7 @@ mod tests {
             mdns_lock_held: Mutex::new(true),
             mdns_status: Mutex::new("LAN discovery is starting…".to_string()),
             pending_handshake_frames: Mutex::new(HashMap::new()),
-            handshake_inflight: Mutex::new(HashSet::new()),
+            handshake_inflight: Mutex::new(HashMap::new()),
             peer_typing: Mutex::new(HashMap::new()),
             seen_book: Mutex::new(SeenBook::new()),
             contact_book: Mutex::new(aether_messaging::contact::ContactBook::new()),
