@@ -1899,6 +1899,7 @@ pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
     app.set_stories_enabled(enabled);
     app.set_my_story_count(i32::try_from(own_count).unwrap_or(0));
     if !enabled {
+        app.set_stories_unseen(0);
         app.set_stories(ModelRc::new(VecModel::from(Vec::<StoryItem>::new())));
         return;
     }
@@ -1922,6 +1923,9 @@ pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
+    app.set_stories_unseen(
+        i32::try_from(items.iter().filter(|item| item.has_unseen).count()).unwrap_or(0),
+    );
     app.set_stories(ModelRc::new(VecModel::from(items)));
 }
 
@@ -2032,6 +2036,36 @@ pub fn show_current(app: &AppWindow, state: &AppState) {
     } else {
         String::new()
     };
+    let viewers_text = if is_mine {
+        let (reactions, replies) = state
+            .story_book
+            .lock()
+            .map_or_default(|book| (book.reactions_of(story.id), book.replies_of(story.id)));
+        let mut text = viewers_text;
+        for (peer, emoji) in reactions {
+            let _ = write!(text, "\n{emoji} {}", display_name_for(state, &peer));
+        }
+        for reply in replies {
+            let _ = write!(
+                text,
+                "\n{}: {}",
+                display_name_for(state, &reply.peer_id),
+                reply.text
+            );
+        }
+        text
+    } else {
+        viewers_text
+    };
+    app.set_story_reply_status(SharedString::from(""));
+    app.set_story_my_reaction(SharedString::from(
+        state
+            .story_book
+            .lock()
+            .ok()
+            .and_then(|book| book.my_reaction(story.id).map(str::to_string))
+            .unwrap_or_default(),
+    ));
     app.set_story_viewer_name(SharedString::from(if is_mine {
         tr(state, "My story", "আমার স্টোরি").to_string()
     } else {
@@ -2159,6 +2193,90 @@ pub fn close_viewer(app: &AppWindow, state: &AppState) {
     }
     clear_story_cache(state);
     app.set_story_viewer_visible(false);
+}
+
+/// Current viewer story (author, id), if any.
+fn current_story(state: &AppState) -> Option<(String, Uuid)> {
+    let (author, index) = state.story_cursor.lock().ok()?.clone()?;
+    let story = state
+        .story_book
+        .lock()
+        .ok()?
+        .stories_of(&author, now_millis())
+        .get(index)
+        .cloned()?;
+    Some((author, story.id))
+}
+
+/// Signal story reply: ratchet frame to the author only,
+/// bound to the story id, and mirrored into the 1:1 chat
+/// (Signal behaviour) so the author sees it even after
+/// the story expires; the story-bound copy also lists
+/// under the author's viewers.
+fn send_story_reply(app: &AppWindow, state: &AppState, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let Some((author, story_id)) = current_story(state) else {
+        return;
+    };
+    if author == state.local_peer_id {
+        return;
+    }
+    let frame = StoryFrame {
+        peer_id: state.local_peer_id.clone(),
+        story_id,
+        action: StoryAction::Reply {
+            text: text.to_string(),
+            replied_millis: now_millis(),
+        },
+    };
+    if let Ok(custom) = frame.to_custom_frame() {
+        send_custom(state, &author, custom);
+    }
+    if let Ok(conversation) = crate::open_direct_chat(state, &author) {
+        let _ = crate::send_text_to_conversation(
+            state,
+            conversation,
+            &format!(
+                "\u{21a9} {}: {text}",
+                tr(state, "Story reply", "স্টোরির উত্তর")
+            ),
+        );
+    }
+    app.set_story_reply_text(SharedString::from(""));
+    app.set_story_reply_status(SharedString::from(tr(
+        state,
+        "Reply sent",
+        "উত্তর পাঠানো হয়েছে",
+    )));
+}
+
+/// Signal story reaction: tapping the same emoji again
+/// removes it; a different emoji replaces it.
+fn send_story_reaction(app: &AppWindow, state: &AppState, emoji: &str) {
+    let Some((author, story_id)) = current_story(state) else {
+        return;
+    };
+    if author == state.local_peer_id {
+        return;
+    }
+    let frame = state.story_book.lock().ok().map(|mut book| {
+        let next = if book.my_reaction(story_id) == Some(emoji) {
+            ""
+        } else {
+            emoji
+        };
+        book.react_own(&state.local_peer_id, story_id, next, now_millis())
+    });
+    if let Some(frame) = frame {
+        save_book(state);
+        if let Ok(custom) = frame.to_custom_frame() {
+            send_custom(state, &author, custom);
+        }
+    }
+    show_current(app, state);
 }
 
 /// Delete the own story on screen and tell the audience.
@@ -2448,6 +2566,22 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if let Some(app) = weak.upgrade() {
             close_viewer(&app, &state_clone);
             refresh_stories_row(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_reply(move |text| {
+        if let Some(app) = weak.upgrade() {
+            send_story_reply(&app, &state_clone, text.as_str());
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_react(move |emoji| {
+        if let Some(app) = weak.upgrade() {
+            send_story_reaction(&app, &state_clone, emoji.as_str());
         }
     });
 
