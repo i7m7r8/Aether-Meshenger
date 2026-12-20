@@ -182,9 +182,22 @@ impl CallSession {
     /// The peer answered our outstanding offer (or we
     /// answered theirs): no local offer is outstanding
     /// any more, and later offers are renegotiations.
+    /// The first answer also restarts the phase clock:
+    /// an outgoing call enters Connecting at dial time
+    /// (before the offer is even sent), so without this
+    /// the 45 s ring budget is shared between waiting
+    /// for the peer to pick up and ICE connecting — a
+    /// slow pickup (away peer, push wake, unlock) left
+    /// ICE only the leftovers and the call failed as if
+    /// the connection had dropped. Connecting gets its
+    /// own full window, as [`Self::connect`] documents.
+    /// Later answers (renegotiation) never extend it.
     pub fn mark_answered(&mut self) {
         if matches!(self.state, CallState::Ended | CallState::Failed) {
             return;
+        }
+        if !self.answered {
+            self.started_millis = now_millis();
         }
         self.answered = true;
         self.local_offer_pending = false;
@@ -222,6 +235,22 @@ impl CallSession {
             std::cmp::Ordering::Greater => GlareDecision::YieldToPeerOffer,
             std::cmp::Ordering::Equal => GlareDecision::NotGlare,
         }
+    }
+
+    /// Whether this session is a live call (ringing,
+    /// connecting or connected). A terminal `Failed` /
+    /// `Ended` session stays stored so the call screen can
+    /// show the outcome, but it must never count as busy:
+    /// treating it as live made the next incoming offer
+    /// from the same peer a "renegotiation" against a peer
+    /// connection that no longer exists (dropped, no ring)
+    /// and a different caller wait behind a dead call.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.state,
+            CallState::Ringing | CallState::Connecting | CallState::Connected
+        )
     }
 
     /// Transition to Connecting. Only valid from Ringing.
@@ -423,10 +452,17 @@ mod tests {
         assert_eq!(fresh.ring_elapsed_millis(), fresh.ring_elapsed_millis());
         // Answering late resets the clock: Connecting gets
         // its own full window instead of the ring's leftovers.
+        // The outgoing path enters Connecting at dial time,
+        // so the reset must happen at the first answer, not
+        // only in `connect`.
         fresh.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS - 1_000);
         fresh.connect().unwrap();
+        fresh.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS - 1_000);
+        fresh.mark_answered();
         assert!(!fresh.is_ring_expired());
+        // A renegotiation answer must not extend the window.
         fresh.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS + 1);
+        fresh.mark_answered();
         assert!(fresh.is_ring_expired());
         assert!(fresh.fail());
         assert_eq!(fresh.state, CallState::Failed);

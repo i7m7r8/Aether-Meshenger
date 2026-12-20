@@ -1052,6 +1052,23 @@ pub async fn create_peer_connection_configured(
         .with_setting_engine(setting_engine)
         .with_runtime(Arc::new(TokioRuntime))
         .with_handler(Arc::new(handler))
+        // Dedicated reactor pool (bounded, process-global,
+        // lazily threaded): with the default pool size 0 the
+        // crate's `Drop` does NOT stop the driver task, and
+        // the app drops peer connections without an async
+        // `close()` on every path that is not a live call —
+        // warm pre-gather refresh evicts two PCs every 40 s,
+        // chat switches and call cleanup drop theirs. Each
+        // leaked driver kept its three UDP sockets, ICE
+        // agent and handler (holding the shared connected
+        // flag) alive for the process lifetime, so a day of
+        // chat opens accumulated hundreds of sockets toward
+        // FD exhaustion, after which new PCs fail to build.
+        // A non-zero pool makes Drop signal the driver to
+        // stop and release its sockets. Four slots bound the
+        // parked reactor threads; group-call legs share them
+        // round-robin.
+        .with_dedicated_reactor_pool_size(4)
         // Three UDP sockets: the IPv4 wildcard gathers the
         // device's LAN address (the candidate a remote peer on
         // the same Wi-Fi dials), the IPv6 wildcard gathers its
