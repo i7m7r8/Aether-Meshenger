@@ -340,25 +340,37 @@ pub async fn discover_reflexive_classified(
     // comes from the address the request was sent to); without
     // this check any host that learns or guesses the txid can
     // race the real server and poison the published address.
+    // Resolve + send to every server concurrently. The old
+    // sequential loop gave each name only `remaining / count`
+    // (250 ms of a 1.5 s budget for six servers): a cold
+    // Android DNS lookup routinely exceeds that, so the first
+    // servers were skipped before they were ever queried and
+    // the probe often reached only the last names — or none,
+    // leaving no reflexive address to announce. Parallel
+    // resolution bounds the whole phase by the slowest single
+    // lookup, still inside the caller's deadline.
+    let socket = std::sync::Arc::new(socket);
+    let mut sends = tokio::task::JoinSet::new();
+    for server in servers {
+        let socket = std::sync::Arc::clone(&socket);
+        let server = (*server).to_string();
+        sends.spawn(async move {
+            let resolved = tokio::time::timeout(
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                tokio::net::lookup_host(server.as_str()),
+            )
+            .await;
+            let Ok(Ok(mut addrs)) = resolved else {
+                return None;
+            };
+            let addr = addrs.find(SocketAddr::is_ipv4)?;
+            socket.send_to(&request, addr).await.ok().map(|_| addr)
+        });
+    }
     let mut queried: Vec<SocketAddr> = Vec::new();
-    for (index, server) in servers.iter().enumerate() {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        // Each lookup gets only its share of the remaining
-        // time: one stalled DNS name must not consume the
-        // whole budget and starve the other servers (the
-        // documented parallel probe was sequential with a
-        // single shared deadline).
-        let share = remaining / u32::try_from(servers.len() - index).unwrap_or(1);
-        let resolved = tokio::time::timeout(share, tokio::net::lookup_host(server)).await;
-        if let Ok(Ok(mut addrs)) = resolved
-            && let Some(addr) = addrs.find(SocketAddr::is_ipv4)
+    while let Some(joined) = sends.join_next().await {
+        if let Ok(Some(addr)) = joined
             && !queried.contains(&addr)
-            && tokio::time::timeout(share, socket.send_to(&request, addr))
-                .await
-                .is_ok_and(|sent| sent.is_ok())
         {
             queried.push(addr);
         }

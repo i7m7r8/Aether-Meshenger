@@ -479,7 +479,6 @@ impl Discovery for KnownPeerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{Duration, timeout};
 
     #[test]
     fn cache_round_trip() {

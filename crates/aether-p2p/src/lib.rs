@@ -36,6 +36,7 @@
 //!   Safety numbers come from `aether-crypto`.
 
 pub mod dht;
+pub mod dht6;
 pub mod discovery;
 pub mod endpoints;
 pub mod fragment;
@@ -43,6 +44,7 @@ pub mod identity;
 pub mod node;
 pub mod protocol;
 pub mod relay;
+pub mod relay_discovery;
 pub mod relay_router;
 pub mod rendezvous;
 pub mod search;
@@ -52,8 +54,15 @@ pub mod transport;
 
 pub use dht::{
     BootstrapNodeHealth, DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_BOOTSTRAP_WINDOW,
-    DHT_RECORD_TTL_SECS, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, bootstrap_health,
+    DHT_CACHE_MAX_TTL_SECS, DHT_RECORD_TTL_SECS, DHT_REQUEST_TIMEOUT, DHT_SOCKET_PORT,
+    DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, RENDEZVOUS_SOCKET_PORT, bootstrap_health,
     endpoint_data_for, probe_bootstrap_health, rotated_bootstrap_nodes,
+};
+pub use dht6::{
+    DHT6_SOCKET_PORT, Dht6Client, Dht6FindNode, Dht6Lookup, Dht6Node, KrpcResponse, MAX_DHT6_PEERS,
+    encode_compact_nodes, encode_compact_peer, filter_candidates6, is_dialable_peer6,
+    is_global_ipv6, krpc_is_error_reply, parse_compact_nodes, parse_compact_peer,
+    parse_krpc_response,
 };
 pub use discovery::{Discovery, KnownPeerCache, PeerInfo};
 pub use identity::{
@@ -76,9 +85,16 @@ pub use relay::{
     RoutePlanInput, SealedDatagram, capability_from_user_data, combine_user_data,
     rank_relay_candidates, split_user_data,
 };
+pub use relay_discovery::{
+    RELAY_DISCOVERY_PORT, RELAY_SWARM_EPOCH_MILLIS, RelayAdvert, RelayDiscoveryResponder,
+    announce_volunteer, discover_volunteers, probe_volunteers, probe_volunteers_dual,
+    relay_swarm_infohash, relay_swarm_infohashes,
+};
 pub use rendezvous::{
-    DhtRecord, MAX_RECORD_SALT_BYTES, MAX_RECORD_VALUE_BYTES, MAX_RENDEZVOUS_PEERS, RecordLookup,
-    RecordReceipt, RendezvousDht, RendezvousLookup, filter_candidates,
+    DhtRecord, DhtRoutingNode, DhtRoutingSnapshot, ImmutableLookup, MAX_CACHED_BOOTSTRAP_NODES,
+    MAX_CACHED_BOOTSTRAP_PER_SUBNET, MAX_RECORD_SALT_BYTES, MAX_RECORD_VALUE_BYTES,
+    MAX_RENDEZVOUS_PEERS, RecordLookup, RecordReceipt, RendezvousDht, RendezvousLookup,
+    diversify_candidates, filter_candidates, immutable_target, sanitize_cached_bootstrap,
 };
 pub use search::{
     EndpointIdResolver, EndpointSearchResult, parse_endpoint_id, search_by_endpoint_id,

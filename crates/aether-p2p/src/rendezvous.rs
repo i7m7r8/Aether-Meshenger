@@ -56,10 +56,19 @@
 //! rotating windows of the same bootstrap list
 //! ([`crate::rotated_bootstrap_nodes`]); they are two clients of
 //! one peer network, not two services.
+//!
+//! The `mainline` client is IPv4-only, so announce/lookup here
+//! also run the dual-stack BEP 32 client in [`crate::dht6`]
+//! concurrently: `announce` stores our IPv6 peer entry
+//! (peers6) beside the IPv4 one, and `lookup_peers` merges
+//! IPv6 candidates into [`RendezvousLookup::peers6`]. Either
+//! family succeeding is success; neither is faked.
 
-use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
 use mainline::async_dht::AsyncDht;
@@ -107,6 +116,43 @@ const MAX_RECORD_ITEMS_EXAMINED: usize = 256;
 /// `Instant + timeout` (a panic) and park a query forever.
 const MAX_LOOKUP_TIMEOUT: Duration = Duration::from_mins(2);
 
+/// Grace kept after the first usable answer (a dialable
+/// `get_peers` candidate, a selectable BEP 44 record) before
+/// a lookup returns early instead of waiting out the
+/// iterative query's dead-node tail. Long enough for the
+/// first response wave from the closest nodes (which is
+/// where a genuine announcer/record lives) to finish
+/// arriving, short enough to cut most of the tail.
+const LOOKUP_EARLY_EXIT_GRACE: Duration = Duration::from_millis(400);
+
+/// How long a `get_peers` answer with candidates is served
+/// from the in-memory lookup cache. Presence refresh, queue
+/// flush and call setup all resolve the same rotating
+/// infohashes; without a cache every one of them paid a full
+/// iterative DHT query (hundreds of ms even warm) before it
+/// could dial an address it had just resolved. Candidates
+/// are unauthenticated claims either way — identity is
+/// verified on dial — so serving a seconds-old set while a
+/// background revalidation refreshes it cannot connect us to
+/// the wrong peer, only (rarely) to a just-churned address
+/// the dial then falls past.
+const LOOKUP_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(15);
+
+/// How long a *completed* empty `get_peers` answer is
+/// cached. Short: a peer that just came online must be
+/// found on the next retry, but retry loops (queue flush,
+/// heal, call setup) must not each fire a full query at a
+/// peer who is simply offline. An *incomplete* empty answer
+/// (no node answered / timed out) is never cached — that is
+/// "unknown", and the next caller must ask again.
+const LOOKUP_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+
+/// Most infohashes held in the lookup cache. Rotating
+/// infohashes churn every epoch; the cap (with expiry
+/// pruning on insert) bounds memory when many contacts /
+/// relay swarms are resolved.
+const LOOKUP_CACHE_MAX_ENTRIES: usize = 512;
+
 /// Longest announce/publish PUT honoured before it is reported
 /// as failed instead of hanging the caller. The `mainline`
 /// put query has no overall deadline of its own.
@@ -145,8 +191,37 @@ pub struct RendezvousLookup {
     /// Deduplicated, filtered, capped candidate addresses.
     /// Unauthenticated: verify identity on dial (see module docs).
     pub peers: Vec<SocketAddrV4>,
+    /// IPv6 candidates from the dual-stack BEP 32 walk
+    /// (18-byte peers6 `values` entries), filtered to global
+    /// unicast. Same unauthenticated-claim contract as `peers`.
+    pub peers6: Vec<SocketAddrV6>,
     /// Whether the DHT query ran to completion before the timeout.
     pub completed: bool,
+}
+
+/// One cached `get_peers` answer (see
+/// [`LOOKUP_CACHE_POSITIVE_TTL`]).
+#[derive(Clone, Debug)]
+struct LookupCacheEntry {
+    stored_at: Instant,
+    lookup: RendezvousLookup,
+}
+
+/// Whether a cached answer of `age` may still be served, and
+/// whether it is old enough that serving it should also kick
+/// off a background revalidation (stale-while-revalidate:
+/// the caller dials instantly, the next caller gets the
+/// refreshed set). Pure, for tests.
+fn lookup_cache_decision(age: Duration, lookup: &RendezvousLookup) -> (bool, bool) {
+    let ttl = if !lookup.peers.is_empty() || !lookup.peers6.is_empty() {
+        LOOKUP_CACHE_POSITIVE_TTL
+    } else if lookup.completed {
+        LOOKUP_CACHE_NEGATIVE_TTL
+    } else {
+        // Unknown is never served from cache.
+        return (false, false);
+    };
+    (age < ttl, age >= ttl / 2)
 }
 
 /// A verified BEP 44 record read from the DHT. The `mainline`
@@ -179,6 +254,92 @@ pub enum RecordLookup {
     /// The lookup did not complete in time. Says nothing about
     /// whether a record exists.
     TimedOut,
+}
+
+/// Outcome of a BEP 44 immutable lookup. The `mainline`
+/// client reports no valid-response count for immutable
+/// gets, so "answered, absent" and "nobody answered" cannot
+/// be told apart; both are `Unresolved`, never a claimed
+/// absence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImmutableLookup {
+    /// Value whose bencoded SHA-1 is exactly the target.
+    Found(Vec<u8>),
+    /// No verified value arrived before the deadline (or the
+    /// query ended empty). Says nothing about existence.
+    Unresolved,
+}
+
+/// BEP 44 immutable target: SHA-1 of the bencoded value
+/// (`<len>:<value>`). Hand-rolled SHA-1 (FIPS 180-1) so the
+/// target is verified here instead of trusting the client's
+/// word; tested against the BEP 44 known vector below.
+#[must_use]
+pub fn immutable_target(value: &[u8]) -> [u8; 20] {
+    let mut msg = format!("{}:", value.len()).into_bytes();
+    msg.extend_from_slice(value);
+    sha1(&msg)
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 /// Receipt for a published BEP 44 record.
@@ -250,6 +411,42 @@ pub fn filter_candidates(candidates: impl IntoIterator<Item = SocketAddrV4>) -> 
     out
 }
 
+/// Reorder candidates round-robin across /24 subnets,
+/// preserving arrival order inside each subnet. `get_peers`
+/// answers are unauthenticated: a Sybil cluster announcing
+/// hundreds of addresses from one subnet (or one host, many
+/// ports) would otherwise fill the head of the dial list and
+/// starve the genuine announcer behind serial dial timeouts.
+/// Interleaving means the first dials always span distinct
+/// subnets, so one poisoned neighbourhood costs at most one
+/// early dial slot per round. Nothing is dropped — the full
+/// capped list is still returned, only the order changes.
+#[must_use]
+pub fn diversify_candidates(peers: Vec<SocketAddrV4>) -> Vec<SocketAddrV4> {
+    let mut buckets: Vec<([u8; 3], std::collections::VecDeque<SocketAddrV4>)> = Vec::new();
+    for addr in peers {
+        let o = addr.ip().octets();
+        let subnet = [o[0], o[1], o[2]];
+        match buckets.iter_mut().find(|(key, _)| *key == subnet) {
+            Some((_, queue)) => queue.push_back(addr),
+            None => buckets.push((subnet, std::collections::VecDeque::from([addr]))),
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        let mut progressed = false;
+        for (_, queue) in &mut buckets {
+            if let Some(addr) = queue.pop_front() {
+                out.push(addr);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            return out;
+        }
+    }
+}
+
 /// Whether `addr` is a private address outside every local
 /// /24: on our LAN it would point at an unrelated device, and
 /// a genuine announcer's private address is only ever stored
@@ -276,6 +473,172 @@ fn is_foreign_private(addr: SocketAddrV4, local_ipv4: &[Ipv4Addr]) -> bool {
         })
 }
 
+/// One public mainline DHT node returned as among the closest
+/// secure nodes to our own DHT id. These are real routing-table
+/// neighbours reported by the `mainline` client, not invented
+/// peers: the address/id pair is a claim other DHT nodes made,
+/// so the UI labels it as a routing node and never as a contact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DhtRoutingNode {
+    /// Full 160-bit DHT node id, lowercase hex.
+    pub id_hex: String,
+    /// IPv4 UDP address other DHT nodes reported for it.
+    pub address: SocketAddrV4,
+    /// XOR distance from our DHT id (0 = us, 160 = furthest).
+    pub xor_distance: u8,
+    /// BEP 42 secure-id check for its reported IP.
+    pub secure: bool,
+    /// Not seen for over the client's stale threshold.
+    pub stale: bool,
+    /// Holds a still-valid BEP 44 write token.
+    pub valid_token: bool,
+}
+
+/// Live snapshot of this client's place in the public
+/// BitTorrent mainline DHT: our DHT id/address as the network
+/// sees it, the client's DHT-size estimate, and the closest
+/// secure routing nodes. Measured from the running client;
+/// before bootstrap answers, `nodes` is honestly empty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DhtRoutingSnapshot {
+    /// Our 160-bit DHT node id, lowercase hex.
+    pub own_id_hex: String,
+    /// Whether our id passes the BEP 42 secure-id check for
+    /// our public address (the client regenerates the id
+    /// from the address consensus; `false` before consensus
+    /// or behind CGNAT where no public address is ours).
+    /// Secure ids are what routing tables prefer and what
+    /// per-IP Sybil limits key on.
+    pub own_id_secure: bool,
+    /// Public IPv4 address consensus from responding DHT
+    /// nodes, when known.
+    pub public_address: Option<SocketAddrV4>,
+    /// Whether public addressability could not be confirmed.
+    pub firewalled: bool,
+    /// Whether this node answers other nodes' queries.
+    pub server_mode: bool,
+    /// Estimated total mainline DHT size (nodes).
+    pub dht_size_estimate: usize,
+    /// Standard deviation of that estimate, as a fraction.
+    pub dht_size_stddev: f64,
+    /// Closest secure routing nodes to our id (at most 20).
+    pub nodes: Vec<DhtRoutingNode>,
+}
+
+fn hex_id(bytes: &[u8; 20]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(40);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Most cached routing nodes carried into a later launch's
+/// bootstrap set. Enough independent neighbourhoods that churn
+/// since the last session cannot kill the join, bounded so a
+/// poisoned cache file cannot fan the join out unboundedly.
+pub const MAX_CACHED_BOOTSTRAP_NODES: usize = 64;
+
+/// Validate cached bootstrap entries from a previous session's
+/// routing table ([`RendezvousDht::to_bootstrap`]): literal
+/// public `IPv4:port` only. Hostnames are refused (a cache must
+/// never become a DNS-redirect vector), as are private / CGNAT /
+/// loopback / link-local / non-global addresses — a genuine
+/// routing node is publicly reachable, anything else in the
+/// cache is poison or stale LAN state. Deduplicated, capped at
+/// [`MAX_CACHED_BOOTSTRAP_NODES`], order preserved.
+#[must_use]
+pub fn sanitize_cached_bootstrap(cached: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut per_subnet: HashMap<[u8; 3], usize> = HashMap::new();
+    let mut out = Vec::new();
+    for entry in cached {
+        if out.len() >= MAX_CACHED_BOOTSTRAP_NODES {
+            break;
+        }
+        let Ok(addr) = entry.parse::<SocketAddrV4>() else {
+            continue;
+        };
+        if !is_dialable_candidate(addr) || addr.ip().is_private() || is_foreign_private(addr, &[]) {
+            continue;
+        }
+        // Eclipse guard: at most a few cached nodes per /24.
+        // A routing table captured while Sybils surrounded us
+        // (or a poisoned cache file) must not become next
+        // launch's whole view of the DHT — the join needs
+        // independent neighbourhoods, and the public router
+        // window is always queried alongside the cache.
+        let o = addr.ip().octets();
+        let subnet_count = per_subnet.entry([o[0], o[1], o[2]]).or_insert(0);
+        if *subnet_count >= MAX_CACHED_BOOTSTRAP_PER_SUBNET {
+            continue;
+        }
+        if seen.insert(addr) {
+            *subnet_count += 1;
+            out.push(addr.to_string());
+        }
+    }
+    out
+}
+
+/// Most cached bootstrap nodes accepted from one /24 (see
+/// [`sanitize_cached_bootstrap`]). Four leaves room for a
+/// genuinely dense neighbourhood while forcing the 64-node
+/// cache to span at least 16 subnets.
+pub const MAX_CACHED_BOOTSTRAP_PER_SUBNET: usize = 4;
+
+/// XOR distances whose k-buckets the warm sweep refreshes.
+/// The public mainline DHT holds millions of nodes, so the
+/// closest populated buckets sit around distance 136-145 and
+/// every bucket from there to 160 (the opposite half of the
+/// keyspace) is full; buckets below ~128 are empty in
+/// practice and refreshing them only wastes queries. The
+/// range starts at 128 so a much smaller DHT (or a regional
+/// partition) still gets its closest buckets swept.
+const BUCKET_REFRESH_DISTANCES: [u8; 33] = [
+    160, 159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146, 145, 144, 143, 142,
+    141, 140, 139, 138, 137, 136, 135, 134, 133, 132, 131, 130, 129, 128,
+];
+
+/// Bucket targets refreshed per warm cycle, on top of the
+/// `find_node(self)` query. At the app's ~30 s candidate
+/// refresh cadence, 3 per cycle sweeps all 33 distances in
+/// ~6 minutes — well inside the routing table's 15-minute
+/// stale/purge horizon — for four small UDP queries a cycle.
+const BUCKET_REFRESH_PER_WARM: usize = 3;
+
+/// A random id at exactly XOR `distance` (1..=160) from
+/// `own`: the bit at position `160 - distance` (from the
+/// most significant bit) is flipped, every more-significant
+/// bit matches `own`, and the less-significant bits are
+/// filled from a xorshift64 seeded by `seed`, so successive
+/// refreshes of one bucket ask for different neighbourhoods
+/// inside it. Pure, for tests.
+fn bucket_refresh_target(own: &[u8; 20], distance: u8, seed: u64) -> [u8; 20] {
+    debug_assert!((1..=160).contains(&distance));
+    let flip_bit = usize::from(160 - distance);
+    let mut target = *own;
+    target[flip_bit / 8] ^= 0x80 >> (flip_bit % 8);
+    // xorshift64*: deterministic in-bucket spread, no RNG
+    // dependency and no entropy claim — the target is a
+    // public query, not a secret.
+    let mut state = seed | 1;
+    for bit in (flip_bit + 1)..160 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let byte = &mut target[bit / 8];
+        let mask = 0x80_u8 >> (bit % 8);
+        if state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 63 == 1 {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+    }
+    target
+}
+
 /// A mainline DHT client for rotating-infohash rendezvous and
 /// small signed records. See the module docs for the privacy
 /// contract; in particular, only construct this when DHT discovery
@@ -284,6 +647,32 @@ fn is_foreign_private(addr: SocketAddrV4, local_ipv4: &[Ipv4Addr]) -> bool {
 pub struct RendezvousDht {
     dht: AsyncDht,
     bootstrap: Vec<String>,
+    /// In-memory `get_peers` answer cache, shared by clones
+    /// (the app clones this client into every lookup task;
+    /// a per-clone cache would never hit).
+    lookup_cache: Arc<Mutex<HashMap<[u8; 20], LookupCacheEntry>>>,
+    /// Infohashes with a background revalidation already
+    /// running, so a burst of cache hits spawns one query,
+    /// not one per caller.
+    revalidating: Arc<Mutex<HashSet<[u8; 20]>>>,
+    /// Rotating bucket-refresh cursor, shared by clones so
+    /// successive warm cycles sweep successive XOR-distance
+    /// buckets instead of re-querying the same ones.
+    bucket_refresh_cursor: Arc<AtomicUsize>,
+    /// Lazily built dual-stack BEP 32 client (see
+    /// [`crate::dht6`]), shared by clones. Built on first
+    /// announce/lookup (warmed at construction when a runtime
+    /// is present); a failed build is not cached, so the next
+    /// call retries with fresh DNS/sockets.
+    dht6: Arc<Mutex<Option<crate::dht6::Dht6Client>>>,
+    /// Bootstrap hostnames for the dual-stack client when
+    /// they differ from `bootstrap`: the default join
+    /// pre-resolves the router window to IPv4 literals for
+    /// the `mainline` builder, which would starve the BEP 32
+    /// client of AAAA seeds, so the original window
+    /// hostnames are kept for it. Empty means use
+    /// `bootstrap` verbatim (custom/testnet lists).
+    dht6_bootstrap_hosts: Vec<String>,
 }
 
 impl RendezvousDht {
@@ -310,10 +699,75 @@ impl RendezvousDht {
     ///
     /// Returns an error if the DHT node cannot start.
     pub fn new() -> crate::Result<Self> {
-        let bootstrap = crate::rotated_bootstrap_nodes();
-        let dht = Self::build(&bootstrap, None)?;
+        Self::new_with_cached(&[])
+    }
+
+    /// Join the public mainline DHT through a rotating router
+    /// window *plus* `cached` routing nodes from a previous
+    /// session ([`Self::to_bootstrap`], sanitized by
+    /// [`sanitize_cached_bootstrap`]). Cached nodes mean the
+    /// join no longer depends solely on six well-known router
+    /// hostnames resolving and answering: an ISP that blocks
+    /// those names, or a DNS outage at launch, still leaves
+    /// dozens of previously-seen public DHT nodes to join
+    /// through — the same reason BitTorrent clients persist
+    /// their routing table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when *no* bootstrap address resolves
+    /// (routers unresolvable and no usable cache) instead of
+    /// building a permanently isolated client: callers retry
+    /// on their next tick with fresh DNS. Also errors when
+    /// the DHT node cannot start.
+    pub fn new_with_cached(cached: &[String]) -> crate::Result<Self> {
+        let window = crate::rotated_bootstrap_nodes();
+        // Probe first so its DNS/UDP work overlaps the build.
         crate::dht::spawn_bootstrap_health_probe();
-        Ok(dht)
+        // Concurrent, deadline-bounded pre-resolution (the
+        // builder would resolve sequentially with no timeout
+        // and silently drop failures). Only literal IPv4
+        // results count as resolved: the resolver's
+        // nothing-resolved fallback returns the hostnames,
+        // which is exactly the dead-at-launch case that must
+        // error here so the caller retries with fresh DNS.
+        let mut bootstrap: Vec<String> = crate::dht::resolve_bootstrap_fast(&window)
+            .into_iter()
+            .filter(|entry| entry.parse::<SocketAddrV4>().is_ok())
+            .collect();
+        for node in sanitize_cached_bootstrap(cached) {
+            if !bootstrap.contains(&node) {
+                bootstrap.push(node);
+            }
+        }
+        if bootstrap.is_empty() {
+            return Err(crate::P2pError::Transport(
+                "no DHT bootstrap router resolved and no cached routing nodes; will retry".into(),
+            ));
+        }
+        let mut client = Self::build(&bootstrap, None)?;
+        client.dht6_bootstrap_hosts = window;
+        Ok(client)
+    }
+
+    /// This client's routing table as bootstrap entries for a
+    /// later launch (persist them; pass back to
+    /// [`Self::new_with_cached`]). Sanitized and capped the
+    /// same way on the way out, so what is persisted is
+    /// exactly what a later join will accept. Empty before
+    /// bootstrap answers — persist only a non-empty result,
+    /// never overwrite a good cache with an empty one.
+    pub async fn to_bootstrap(&self) -> Vec<String> {
+        sanitize_cached_bootstrap(&self.dht.to_bootstrap().await)
+    }
+
+    /// Whether the bootstrap query has completed (routing
+    /// table populated), bounded by `timeout`. `false` means
+    /// not yet / unreachable, never a fake ready.
+    pub async fn bootstrapped(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.dht.bootstrapped())
+            .await
+            .unwrap_or(false)
     }
 
     /// The bootstrap routers this client joined through: by
@@ -322,6 +776,108 @@ impl RendezvousDht {
     #[must_use]
     pub fn bootstrap_nodes(&self) -> &[String] {
         &self.bootstrap
+    }
+
+    /// Live routing snapshot for the connection constellation:
+    /// our DHT identity/address/size estimate plus the closest
+    /// secure routing nodes to our own id, straight from the
+    /// running `mainline` client. `find_node` is a real DHT
+    /// query, so callers run this on open/refresh only, never
+    /// per frame; `timeout` bounds the wait and an unanswered
+    /// query returns the info half with zero nodes rather than
+    /// hanging or inventing neighbours.
+    pub async fn routing_snapshot(&self, timeout: Duration) -> DhtRoutingSnapshot {
+        let info = self.dht.info().await;
+        let own_id = *info.id();
+        let nodes = tokio::time::timeout(timeout, self.dht.find_node(own_id))
+            .await
+            .map(|found| {
+                found
+                    .iter()
+                    .map(|node| DhtRoutingNode {
+                        id_hex: hex_id(node.id().as_bytes()),
+                        address: node.address(),
+                        xor_distance: own_id.distance(node.id()),
+                        secure: node.is_secure(),
+                        stale: node.is_stale(),
+                        valid_token: node.valid_token(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (dht_size_estimate, dht_size_stddev) = info.dht_size_estimate();
+        DhtRoutingSnapshot {
+            own_id_hex: hex_id(own_id.as_bytes()),
+            own_id_secure: info
+                .public_address()
+                .is_some_and(|addr| own_id.is_valid_for_ip(*addr.ip())),
+            public_address: info.public_address(),
+            firewalled: info.firewalled(),
+            server_mode: info.server_mode(),
+            dht_size_estimate,
+            dht_size_stddev,
+            nodes,
+        }
+    }
+
+    /// Keep the routing table warm: bounded `find_node`
+    /// queries for our own id plus a rotating sweep of
+    /// XOR-distance buckets, concurrently. A DHT client that
+    /// only queries when a message/call needs a peer pays
+    /// the cold-table cost (dead buckets, stale closest
+    /// nodes, no public-address consensus) on exactly that
+    /// first lookup; periodic warm queries keep the buckets
+    /// populated with live nodes and the NAT mapping for
+    /// the DHT socket fresh, so announce/`get_peers` start
+    /// from a live table.
+    ///
+    /// Why a sweep, not just self + opposite half: the
+    /// `mainline` routing table is one k-bucket (K = 20) per
+    /// XOR distance 1..=160 — already finer than classic
+    /// Kademlia bucket splitting, so there is nothing to
+    /// split — but its only built-in refresh is
+    /// `find_node(self)` every 15 minutes, and a bucket
+    /// entry's `last_seen` is never refreshed on re-add
+    /// (upstream `RoutingTable::add` returns early for an
+    /// already-known IP), so every entry goes stale 15
+    /// minutes after insertion and is purged en masse.
+    /// Querying a random target inside each populated
+    /// distance bucket in rotation (classic Kademlia bucket
+    /// refresh) keeps fresh candidates flowing into every
+    /// bucket: stale heads get evicted on insert, purged
+    /// buckets refill within one sweep, and lookups for
+    /// infohashes far from our own id start from live
+    /// buckets too. Returns how many routing nodes answered
+    /// across all queries (0 = unreachable, never a fake
+    /// warm). Callers run this on their refresh cadence in
+    /// the background; `timeout` bounds each query.
+    pub async fn warm_routing(&self, timeout: Duration) -> usize {
+        let own_id = *self.dht.info().await.id();
+        let start = self
+            .bucket_refresh_cursor
+            .fetch_add(BUCKET_REFRESH_PER_WARM, Ordering::Relaxed);
+        let mut targets = vec![own_id];
+        for step in 0..BUCKET_REFRESH_PER_WARM {
+            let index = (start + step) % BUCKET_REFRESH_DISTANCES.len();
+            let distance = BUCKET_REFRESH_DISTANCES[index];
+            // Vary the in-bucket target every sweep so the
+            // refresh explores the whole bucket range instead
+            // of re-asking for the same neighbourhood.
+            let seed = (start + step) as u64 ^ u64::from(distance) << 32;
+            targets.push(Id::from(bucket_refresh_target(
+                own_id.as_bytes(),
+                distance,
+                seed,
+            )));
+        }
+        let queries = targets
+            .into_iter()
+            .map(|target| tokio::time::timeout(timeout, self.dht.find_node(target)));
+        futures::future::join_all(queries)
+            .await
+            .into_iter()
+            .map(|answered| answered.map_or(0, |nodes| nodes.len()))
+            .sum()
     }
 
     /// Join through `bootstrap`, binding the DHT socket to
@@ -339,17 +895,49 @@ impl RendezvousDht {
     }
 
     fn build(bootstrap: &[String], bind_address: Option<Ipv4Addr>) -> crate::Result<Self> {
-        let mut builder = mainline::Dht::builder();
-        builder.bootstrap(bootstrap);
-        if let Some(addr) = bind_address {
-            builder.bind_address(addr);
-        }
-        let dht = builder.build().map_err(|e| {
-            crate::P2pError::Transport(format!("rendezvous DHT failed to start: {e}"))
-        })?;
+        // Pre-resolve concurrently under a deadline: the builder
+        // would otherwise resolve hostnames sequentially with no
+        // timeout on this thread (see
+        // `crate::dht::resolve_bootstrap_fast`).
+        let bootstrap_resolved = crate::dht::resolve_bootstrap_fast(bootstrap);
+        let build = |port: Option<u16>| {
+            let mut builder = mainline::Dht::builder();
+            builder.bootstrap(&bootstrap_resolved);
+            // 900 ms, not the 2 s default: an iterative query
+            // ends only when its slowest visited node times
+            // out, so the default made every announce/lookup
+            // cost a full 2 s (see `crate::DHT_REQUEST_TIMEOUT`).
+            builder.request_timeout(crate::DHT_REQUEST_TIMEOUT);
+            if let Some(port) = port {
+                builder.port(port);
+            }
+            if let Some(addr) = bind_address {
+                builder.bind_address(addr);
+            }
+            builder.build()
+        };
+        // Stable socket port first (see
+        // `crate::RENDEZVOUS_SOCKET_PORT` — not 6881, not a
+        // fresh ephemeral port every start); fall back to the
+        // default port choice if it is taken.
+        let dht = match build(Some(crate::RENDEZVOUS_SOCKET_PORT)) {
+            Ok(dht) => dht,
+            Err(first) => build(None).map_err(|e| {
+                crate::P2pError::Transport(format!(
+                    "rendezvous DHT failed to start: {e} \
+                     (fixed port {}: {first})",
+                    crate::RENDEZVOUS_SOCKET_PORT
+                ))
+            })?,
+        };
         Ok(Self {
             dht: dht.as_async(),
             bootstrap: bootstrap.to_vec(),
+            lookup_cache: Arc::new(Mutex::new(HashMap::new())),
+            revalidating: Arc::new(Mutex::new(HashSet::new())),
+            bucket_refresh_cursor: Arc::new(AtomicUsize::new(0)),
+            dht6: Arc::new(Mutex::new(None)),
+            dht6_bootstrap_hosts: Vec::new(),
         })
     }
 
@@ -376,6 +964,76 @@ impl RendezvousDht {
                 "refusing to announce rendezvous with port 0".into(),
             ));
         }
+        // Dual-stack: the IPv4 announce (mainline client) and
+        // the BEP 32 announce (stores our peers6 entry) run
+        // concurrently; either family storing us is success,
+        // because a contact on either family can then find us.
+        // The IPv6 side is bounded well under the IPv4 put
+        // timeout so a dead IPv6 path cannot tax every
+        // presence announce.
+        let announce6 = async {
+            match self.dht6_client().await {
+                Some(client) => client
+                    .announce(
+                        infohash,
+                        port.unwrap_or(crate::endpoints::CANONICAL_PORT),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .map(|_| ()),
+                None => Err(crate::P2pError::Transport(
+                    "dual-stack DHT client unavailable".into(),
+                )),
+            }
+        };
+        let (ipv4, ipv6) = tokio::join!(self.announce_ipv4(infohash, port), announce6);
+        match (ipv4, ipv6) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(ipv4_err), Err(ipv6_err)) => Err(crate::P2pError::Transport(format!(
+                "{ipv4_err} (dual-stack: {ipv6_err})"
+            ))),
+        }
+    }
+
+    /// The dual-stack BEP 32 client, built once and shared.
+    /// `None` when it cannot build right now (no socket);
+    /// the next call retries instead of caching the failure.
+    async fn dht6_client(&self) -> Option<crate::dht6::Dht6Client> {
+        if let Ok(guard) = self.dht6.lock()
+            && let Some(client) = guard.as_ref()
+        {
+            return Some(client.clone());
+        }
+        let hosts = if self.dht6_bootstrap_hosts.is_empty() {
+            &self.bootstrap
+        } else {
+            &self.dht6_bootstrap_hosts
+        };
+        let client = crate::dht6::Dht6Client::with_bootstrap_hosts(hosts)
+            .await
+            .ok()?;
+        if let Ok(mut guard) = self.dht6.lock() {
+            *guard = Some(client.clone());
+        }
+        Some(client)
+    }
+
+    /// Whether the dual-stack client has an IPv6 socket
+    /// (building it if needed): the honest signal for status
+    /// surfaces, never a claimed dual-stack on a v4-only
+    /// network.
+    pub async fn ipv6_dht_available(&self) -> bool {
+        self.dht6_client()
+            .await
+            .is_some_and(|client| client.ipv6_available())
+    }
+
+    async fn announce_ipv4(&self, infohash: [u8; 20], port: Option<u16>) -> crate::Result<()> {
+        if port == Some(0) {
+            return Err(crate::P2pError::InvalidAddress(
+                "refusing to announce rendezvous with port 0".into(),
+            ));
+        }
         tokio::time::timeout(
             MAX_PUT_TIMEOUT,
             self.dht.announce_peer(Id::from(infohash), port),
@@ -387,12 +1045,132 @@ impl RendezvousDht {
     }
 
     /// Look up peers announced under one `infohash`, collecting
-    /// answers until the query completes or `timeout` passes.
-    /// Candidates are filtered/deduplicated/capped by
-    /// [`filter_candidates`] and remain unauthenticated claims.
+    /// answers until the query completes, `timeout` passes, or
+    /// a short grace after the first dialable candidate (early
+    /// exit — `completed` is then false, never a claim the
+    /// answer set is exhaustive). Candidates are
+    /// filtered/deduplicated/capped by [`filter_candidates`]
+    /// and remain unauthenticated claims.
+    ///
+    /// A fresh cached answer (see [`LOOKUP_CACHE_POSITIVE_TTL`]
+    /// / [`LOOKUP_CACHE_NEGATIVE_TTL`]) returns immediately —
+    /// presence refresh, queue flush and call setup resolve
+    /// the same infohashes back to back, and only the first
+    /// of them should pay the iterative query. A cache hit in
+    /// the second half of its TTL also spawns one background
+    /// revalidation, so the set stays current without any
+    /// caller waiting on it.
     pub async fn lookup_peers(&self, infohash: [u8; 20], timeout: Duration) -> RendezvousLookup {
+        if let Some((lookup, revalidate)) = self.cached_lookup(&infohash) {
+            if revalidate {
+                self.spawn_revalidation(infohash, timeout);
+            }
+            return lookup;
+        }
+        let lookup = self.lookup_peers_uncached(infohash, timeout).await;
+        self.store_lookup(infohash, &lookup);
+        lookup
+    }
+
+    /// Drop any cached answer for `infohash`. Callers that
+    /// dialled every candidate and verified none of them
+    /// (all poison, or the peer churned) call this so the
+    /// next lookup re-queries the DHT instead of re-serving
+    /// the same poisoned set for the rest of its TTL.
+    pub fn invalidate_lookup(&self, infohash: &[u8; 20]) {
+        if let Ok(mut cache) = self.lookup_cache.lock() {
+            cache.remove(infohash);
+        }
+    }
+
+    /// Fresh cached answer for `infohash`, if any, plus
+    /// whether serving it should trigger revalidation.
+    fn cached_lookup(&self, infohash: &[u8; 20]) -> Option<(RendezvousLookup, bool)> {
+        let cache = self.lookup_cache.lock().ok()?;
+        let entry = cache.get(infohash)?;
+        let (fresh, revalidate) = lookup_cache_decision(entry.stored_at.elapsed(), &entry.lookup);
+        fresh.then(|| (entry.lookup.clone(), revalidate))
+    }
+
+    /// Cache a just-completed answer, pruning expired entries
+    /// and bounding the map. Incomplete-empty answers are
+    /// not stored (unknown must be re-asked).
+    fn store_lookup(&self, infohash: [u8; 20], lookup: &RendezvousLookup) {
+        if lookup.peers.is_empty() && lookup.peers6.is_empty() && !lookup.completed {
+            return;
+        }
+        if let Ok(mut cache) = self.lookup_cache.lock() {
+            let now = Instant::now();
+            cache.retain(|_, entry| {
+                lookup_cache_decision(now.duration_since(entry.stored_at), &entry.lookup).0
+            });
+            if cache.len() >= LOOKUP_CACHE_MAX_ENTRIES && !cache.contains_key(&infohash) {
+                // Evict the oldest entry; rotating infohashes
+                // make strict LRU bookkeeping pointless here.
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.stored_at)
+                    .map(|(key, _)| *key)
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(
+                infohash,
+                LookupCacheEntry {
+                    stored_at: now,
+                    lookup: lookup.clone(),
+                },
+            );
+        }
+    }
+
+    /// One background revalidation per infohash at a time.
+    fn spawn_revalidation(&self, infohash: [u8; 20], timeout: Duration) {
+        let Ok(mut revalidating) = self.revalidating.lock() else {
+            return;
+        };
+        if !revalidating.insert(infohash) {
+            return;
+        }
+        drop(revalidating);
+        let client = self.clone();
+        tokio::spawn(async move {
+            let lookup = client.lookup_peers_uncached(infohash, timeout).await;
+            // A failed/unknown revalidation must not evict a
+            // still-usable positive answer: only store when
+            // the new answer says something (candidates, or a
+            // completed empty).
+            if !lookup.peers.is_empty() || !lookup.peers6.is_empty() || lookup.completed {
+                client.store_lookup(infohash, &lookup);
+            }
+            if let Ok(mut revalidating) = client.revalidating.lock() {
+                revalidating.remove(&infohash);
+            }
+        });
+    }
+
+    /// The uncached iterative `get_peers` query.
+    async fn lookup_peers_uncached(
+        &self,
+        infohash: [u8; 20],
+        timeout: Duration,
+    ) -> RendezvousLookup {
         let timeout = timeout.min(MAX_LOOKUP_TIMEOUT);
         let local_ipv4 = crate::discovery::local_ipv4_addrs();
+        // Dual-stack BEP 32 walk, concurrent with the IPv4
+        // stream below: it collects peers6 (and bridging IPv4
+        // claims) the v4-only client cannot represent. Spawned
+        // first so its iterative rounds overlap the stream's.
+        let mut dual = {
+            let client = self.clone();
+            tokio::spawn(async move {
+                match client.dht6_client().await {
+                    Some(dht6) => Some(dht6.get_peers(infohash, timeout).await),
+                    None => None,
+                }
+            })
+        };
         let mut stream = self.dht.get_peers(Id::from(infohash));
         // Filter/dedupe incrementally as batches arrive: raw
         // collection first would let duplicate / loopback /
@@ -402,7 +1180,19 @@ impl RendezvousDht {
         let mut peers: Vec<SocketAddrV4> = Vec::new();
         let mut examined = 0usize;
         let mut saw_batch = false;
-        let deadline = tokio::time::Instant::now() + timeout;
+        let hard_deadline = tokio::time::Instant::now() + timeout;
+        let mut deadline = hard_deadline;
+        // Early exit: once a dialable candidate is in hand,
+        // only a short grace remains for further batches. The
+        // stream otherwise ends when the iterative query does
+        // — i.e. when its slowest visited node times out
+        // (~900 ms even after the request-timeout cut) — so
+        // waiting for stream end taxed every presence refresh
+        // the full query tail for candidates that arrived in
+        // the first wave. `completed` stays false on a grace
+        // exit: the query did not run to completion, and the
+        // caller must not read the result as exhaustive.
+        let mut grace_armed = false;
         let completed = loop {
             if peers.len() >= MAX_RENDEZVOUS_PEERS || examined >= MAX_CANDIDATES_EXAMINED {
                 // Capped by poison volume: the query did not
@@ -431,6 +1221,11 @@ impl RendezvousDht {
                             peers.push(addr);
                         }
                     }
+                    if !grace_armed && !peers.is_empty() {
+                        grace_armed = true;
+                        deadline =
+                            deadline.min(tokio::time::Instant::now() + LOOKUP_EARLY_EXIT_GRACE);
+                    }
                 }
                 // Stream end with no batch at all means no DHT
                 // node ever answered (empty routing table /
@@ -440,7 +1235,50 @@ impl RendezvousDht {
                 Err(_) => break false,
             }
         };
-        RendezvousLookup { peers, completed }
+        // Collect the dual-stack walk without giving back
+        // the early-exit win: with IPv4 candidates already in
+        // hand, peers6 is a bonus worth one grace; with none,
+        // the IPv6 walk may be the only path to the peer, so
+        // it gets up to one request timeout more — never past
+        // the caller's hard deadline either way.
+        let mut peers6: Vec<SocketAddrV6> = Vec::new();
+        let mut completed = completed;
+        let wait = if peers.is_empty() {
+            Duration::from_millis(900)
+        } else {
+            LOOKUP_EARLY_EXIT_GRACE
+        };
+        let wait_until = (tokio::time::Instant::now() + wait).min(hard_deadline);
+        let dual_wait = wait_until.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(dual_wait, &mut dual).await {
+            Ok(Ok(Some(dual))) => {
+                completed = completed || dual.completed;
+                peers6 = crate::dht6::filter_candidates6(dual.peers6);
+                // Bridging IPv4 claims from the dual walk get
+                // exactly the stream's filters before joining.
+                for addr in dual.peers {
+                    if peers.len() >= MAX_RENDEZVOUS_PEERS {
+                        break;
+                    }
+                    if !is_foreign_private(addr, &local_ipv4)
+                        && is_dialable_candidate(addr)
+                        && seen.insert(addr)
+                    {
+                        peers.push(addr);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => dual.abort(),
+        }
+        RendezvousLookup {
+            // Dial order spans subnets first (see
+            // `diversify_candidates`): a Sybil cluster's
+            // answers must not head the whole dial list.
+            peers: diversify_candidates(peers),
+            peers6,
+            completed,
+        }
     }
 
     /// Look up several infohashes (previous/current/next epoch)
@@ -473,8 +1311,17 @@ impl RendezvousDht {
         // likewise never reports complete.
         let completed =
             !truncated && !lookups.is_empty() && lookups.iter().all(|lookup| lookup.completed);
-        let peers = filter_candidates(lookups.into_iter().flat_map(|lookup| lookup.peers));
-        RendezvousLookup { peers, completed }
+        let mut peers = Vec::new();
+        let mut peers6 = Vec::new();
+        for lookup in lookups {
+            peers.extend(lookup.peers);
+            peers6.extend(lookup.peers6);
+        }
+        RendezvousLookup {
+            peers: diversify_candidates(filter_candidates(peers)),
+            peers6: crate::dht6::filter_candidates6(peers6),
+            completed,
+        }
     }
 
     /// Publish a BEP 44 mutable record signed by
@@ -506,6 +1353,31 @@ impl RendezvousDht {
         value: &[u8],
         seq: i64,
     ) -> crate::Result<RecordReceipt> {
+        self.publish_record_cas(signing_key_bytes, salt, value, seq, None)
+            .await
+    }
+
+    /// [`Self::publish_record`] with BEP 44 compare-and-swap:
+    /// `cas` is the seq the caller last read for this slot.
+    /// Storing nodes reject the put (error 301) if their
+    /// current seq differs, so a probe-then-publish caller
+    /// cannot silently clobber a version that landed between
+    /// its probe and its put (lost-update race). `cas` must
+    /// be a plausible seq strictly below `seq`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish_record`], plus a distinct
+    /// CAS-conflict transport error the caller should answer
+    /// by re-probing, never by blindly re-putting.
+    pub async fn publish_record_cas(
+        &self,
+        signing_key_bytes: &[u8; 32],
+        salt: Option<&[u8]>,
+        value: &[u8],
+        seq: i64,
+        cas: Option<i64>,
+    ) -> crate::Result<RecordReceipt> {
         if value.len() > MAX_RECORD_VALUE_BYTES {
             return Err(crate::P2pError::Frame(format!(
                 "DHT record value is {} bytes, max {MAX_RECORD_VALUE_BYTES} (BEP 44)",
@@ -531,15 +1403,139 @@ impl RendezvousDht {
                 "DHT record seq {seq} is not a plausible Unix-millis timestamp"
             )));
         }
+        if let Some(cas) = cas
+            && (cas >= seq || !seq_is_plausible(cas, now_millis_i64()))
+        {
+            return Err(crate::P2pError::Frame(format!(
+                "DHT record cas {cas} must be a plausible seq below {seq}"
+            )));
+        }
         let item = MutableItem::new(SigningKey::from_bytes(signing_key_bytes), value, seq, salt);
-        let outcome = tokio::time::timeout(MAX_PUT_TIMEOUT, self.dht.put_mutable(item, None))
-            .await
-            .map_err(|_| crate::P2pError::Transport("DHT record publish timed out".into()))?
-            .map_err(|e| crate::P2pError::Transport(format!("DHT record publish failed: {e}")))?;
+        // Self-verify strictly before sending: if the signable
+        // encoding ever drifts from BEP 44, fail here instead
+        // of publishing a record every strict reader drops.
+        if !crate::strict_verify::verify_bep44_record_strict(
+            item.key(),
+            salt,
+            item.key(),
+            item.salt(),
+            item.seq(),
+            item.value(),
+            item.signature(),
+        ) {
+            return Err(crate::P2pError::Transport(
+                "DHT record self-verification failed; not publishing".into(),
+            ));
+        }
+        // Write tokens are obtained by the client from the
+        // get that precedes the put, but a cached closest-node
+        // set can carry tokens the storing nodes no longer
+        // honour (BEP 44 error 203). One identical re-put is
+        // idempotent and forces a fresh token round; a CAS
+        // conflict is never retried blindly.
+        let mut attempt = 0;
+        let outcome = loop {
+            attempt += 1;
+            match tokio::time::timeout(MAX_PUT_TIMEOUT, self.dht.put_mutable(item.clone(), cas))
+                .await
+            {
+                Err(_) => {
+                    return Err(crate::P2pError::Transport(
+                        "DHT record publish timed out".into(),
+                    ));
+                }
+                Ok(Ok(outcome)) => break outcome,
+                Ok(Err(e)) => {
+                    let text = e.to_string();
+                    let concurrency =
+                        matches!(e, mainline::errors::PutMutableError::Concurrency(_));
+                    if concurrency {
+                        return Err(crate::P2pError::Transport(format!(
+                            "DHT record CAS conflict (re-probe before retry): {text}"
+                        )));
+                    }
+                    if attempt >= 2 {
+                        return Err(crate::P2pError::Transport(format!(
+                            "DHT record publish failed: {text}"
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        };
         Ok(RecordReceipt {
             target: *outcome.target.as_bytes(),
             stored_at: outcome.stored_at,
         })
+    }
+
+    /// Publish a BEP 44 immutable item: content-addressed by
+    /// [`immutable_target`], no key, seq, or signature. The
+    /// The client reports no stored-at count for immutable
+    /// puts, so the receipt's `stored_at` is 0 (unknown) and
+    /// a successful return means only that the put query
+    /// completed without a query error; callers that need
+    /// proof read the target back.
+    ///
+    /// # Errors
+    ///
+    /// Empty / oversized value, or the put query fails.
+    pub async fn publish_immutable(&self, value: &[u8]) -> crate::Result<RecordReceipt> {
+        if value.is_empty() || value.len() > MAX_RECORD_VALUE_BYTES {
+            return Err(crate::P2pError::Frame(format!(
+                "DHT immutable value is {} bytes, must be 1..={MAX_RECORD_VALUE_BYTES} (BEP 44)",
+                value.len()
+            )));
+        }
+        let expected = immutable_target(value);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match tokio::time::timeout(MAX_PUT_TIMEOUT, self.dht.put_immutable(value)).await {
+                Err(_) => {
+                    return Err(crate::P2pError::Transport(
+                        "DHT immutable publish timed out".into(),
+                    ));
+                }
+                Ok(Ok(target)) => {
+                    if *target.as_bytes() != expected {
+                        return Err(crate::P2pError::Transport(
+                            "DHT immutable target mismatch; not trusting receipt".into(),
+                        ));
+                    }
+                    return Ok(RecordReceipt {
+                        target: expected,
+                        stored_at: 0,
+                    });
+                }
+                Ok(Err(e)) => {
+                    if attempt >= 2 {
+                        return Err(crate::P2pError::Transport(format!(
+                            "DHT immutable publish failed: {e}"
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+
+    /// Read a BEP 44 immutable item by target, waiting at
+    /// most `timeout`. A returned value is re-hashed here:
+    /// only bytes whose bencoded SHA-1 is exactly `target`
+    /// are `Found`, whatever any node claimed.
+    pub async fn lookup_immutable(&self, target: [u8; 20], timeout: Duration) -> ImmutableLookup {
+        let timeout = timeout.min(MAX_LOOKUP_TIMEOUT);
+        match tokio::time::timeout(timeout, self.dht.get_immutable(Id::from(target))).await {
+            Ok(Some(value))
+                if !value.is_empty()
+                    && value.len() <= MAX_RECORD_VALUE_BYTES
+                    && immutable_target(&value) == target =>
+            {
+                ImmutableLookup::Found(value.into_vec())
+            }
+            Ok(_) | Err(_) => ImmutableLookup::Unresolved,
+        }
     }
 
     /// Read the most recent verified BEP 44 record for
@@ -576,12 +1572,19 @@ impl RendezvousDht {
             return RecordLookup::NotFound;
         }
         let timeout = timeout.min(MAX_LOOKUP_TIMEOUT);
-        let deadline = tokio::time::Instant::now() + timeout;
+        let mut deadline = tokio::time::Instant::now() + timeout;
         let detailed = self.dht.get_mutable_detailed(public_key, salt, None);
         let mut items_stream = detailed.items;
         let mut items: Vec<MutableItem> = Vec::new();
         let mut examined = 0usize;
         let mut stream_ended = false;
+        // Early exit (see `LOOKUP_EARLY_EXIT_GRACE`): once a
+        // strictly-verified selectable record is in hand, only
+        // the grace remains for a newer-seq copy to arrive —
+        // the stream otherwise ends at the iterative query's
+        // dead-node timeout, taxing every mailbox/username
+        // poll the full tail after the answer already landed.
+        let mut grace_armed = false;
         loop {
             if examined >= MAX_RECORD_ITEMS_EXAMINED {
                 break;
@@ -600,6 +1603,25 @@ impl RendezvousDht {
                         && item.value().len() <= MAX_RECORD_VALUE_BYTES
                         && seq_is_plausible(item.seq(), now_millis_i64())
                     {
+                        // Arm the early-exit grace only on an
+                        // item that would actually be selected
+                        // (strict signature + key/salt match):
+                        // a forged/poison item must not cut the
+                        // lookup short before the genuine
+                        // record arrives.
+                        if !grace_armed
+                            && select_record(
+                                std::slice::from_ref(&item),
+                                public_key,
+                                salt,
+                                now_millis_i64(),
+                            )
+                            .is_some()
+                        {
+                            grace_armed = true;
+                            deadline =
+                                deadline.min(tokio::time::Instant::now() + LOOKUP_EARLY_EXIT_GRACE);
+                        }
                         items.push(item);
                     }
                 }
@@ -686,6 +1708,82 @@ mod tests {
     }
 
     #[test]
+    fn bucket_refresh_targets_hit_exact_distance() {
+        let own = [0xA5_u8; 20];
+        let own_id = Id::from(own);
+        for distance in 1..=160_u8 {
+            for seed in [0_u64, 1, 42, u64::MAX] {
+                let target = bucket_refresh_target(&own, distance, seed);
+                assert_eq!(
+                    own_id.distance(&Id::from(target)),
+                    distance,
+                    "distance {distance} seed {seed}"
+                );
+            }
+        }
+        // Successive seeds explore different neighbourhoods
+        // inside one bucket, not the same target forever.
+        assert_ne!(
+            bucket_refresh_target(&own, 160, 1),
+            bucket_refresh_target(&own, 160, 2)
+        );
+        // The sweep covers the populated range without gaps
+        // or repeats, farthest bucket first.
+        let mut swept = BUCKET_REFRESH_DISTANCES.to_vec();
+        swept.sort_unstable();
+        swept.dedup();
+        assert_eq!(swept.len(), BUCKET_REFRESH_DISTANCES.len());
+        assert_eq!(swept.first(), Some(&128));
+        assert_eq!(swept.last(), Some(&160));
+    }
+
+    #[test]
+    fn lookup_cache_serves_fresh_and_revalidates_stale() {
+        let positive = RendezvousLookup {
+            peers: vec![addr("103.234.202.15:42420")],
+            peers6: Vec::new(),
+            completed: false,
+        };
+        // Fresh positive: served, no revalidation yet.
+        assert_eq!(
+            lookup_cache_decision(Duration::from_secs(1), &positive),
+            (true, false)
+        );
+        // Second half of the TTL: served instantly *and*
+        // revalidated in the background.
+        assert_eq!(
+            lookup_cache_decision(Duration::from_secs(10), &positive),
+            (true, true)
+        );
+        // Past the TTL: not served.
+        assert_eq!(
+            lookup_cache_decision(LOOKUP_CACHE_POSITIVE_TTL, &positive).0,
+            false
+        );
+        // Completed empty: short negative cache.
+        let negative = RendezvousLookup {
+            peers: Vec::new(),
+            peers6: Vec::new(),
+            completed: true,
+        };
+        assert_eq!(
+            lookup_cache_decision(Duration::from_secs(1), &negative),
+            (true, false)
+        );
+        assert_eq!(
+            lookup_cache_decision(LOOKUP_CACHE_NEGATIVE_TTL, &negative).0,
+            false
+        );
+        // Incomplete empty is unknown: never cached, however
+        // fresh, or a just-online peer stays invisible.
+        let unknown = RendezvousLookup::default();
+        assert_eq!(
+            lookup_cache_decision(Duration::ZERO, &unknown),
+            (false, false)
+        );
+    }
+
+    #[test]
     fn filter_candidates_drops_undialable_and_dedupes() {
         let filtered = filter_candidates([
             addr("192.168.1.5:42420"),
@@ -706,6 +1804,79 @@ mod tests {
             filtered,
             vec![addr("192.168.1.5:42420"), addr("103.234.202.15:42420")]
         );
+    }
+
+    #[test]
+    fn sanitize_cached_bootstrap_keeps_only_public_literals() {
+        let cached: Vec<String> = [
+            "93.184.216.34:6881",         // public routing node: kept
+            "93.184.216.34:6881",         // duplicate
+            "router.bittorrent.com:6881", // hostname: refused
+            "192.168.1.5:6881",           // private
+            "100.64.0.5:6881",            // CGNAT
+            "127.0.0.1:6881",             // loopback
+            "169.254.1.5:6881",           // link-local
+            "203.0.113.7:6881",           // TEST-NET
+            "93.184.216.35:0",            // port 0
+            "garbage",
+            "[2001:db8::1]:6881", // IPv6: client is IPv4-only
+            "8.8.8.8:25401",
+        ]
+        .iter()
+        .map(|entry| entry.to_string())
+        .collect();
+        assert_eq!(
+            sanitize_cached_bootstrap(&cached),
+            vec![
+                "93.184.216.34:6881".to_string(),
+                "8.8.8.8:25401".to_string()
+            ]
+        );
+        // Eclipse guard: one subnet cannot fill the cache,
+        // however many ports it claims.
+        let flood: Vec<String> = (0..5000u16)
+            .map(|i| format!("93.184.216.34:{}", 10_000 + i))
+            .collect();
+        assert_eq!(
+            sanitize_cached_bootstrap(&flood).len(),
+            MAX_CACHED_BOOTSTRAP_PER_SUBNET
+        );
+        // A diverse flood still hits the overall cap.
+        let diverse: Vec<String> = (0..5000u32)
+            .map(|i| {
+                format!(
+                    "{}.{}.{}.{}:6881",
+                    11 + (i >> 16) % 200,
+                    (i >> 8) % 256,
+                    i % 256,
+                    1 + i % 250
+                )
+            })
+            .collect();
+        assert_eq!(
+            sanitize_cached_bootstrap(&diverse).len(),
+            MAX_CACHED_BOOTSTRAP_NODES
+        );
+    }
+
+    #[test]
+    fn diversify_candidates_interleaves_subnets() {
+        // A Sybil cluster's batch arrives first; the genuine
+        // announcer on another subnet must not sit behind
+        // every poisoned address in dial order.
+        let mut peers: Vec<SocketAddrV4> = (0..50u16)
+            .map(|i| SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 10_000 + i))
+            .collect();
+        peers.push(addr("103.234.202.15:42420"));
+        peers.push(addr("45.33.32.156:42420"));
+        let diversified = diversify_candidates(peers);
+        assert_eq!(diversified.len(), 52);
+        assert_eq!(diversified[1], addr("103.234.202.15:42420"));
+        assert_eq!(diversified[2], addr("45.33.32.156:42420"));
+        // In-subnet arrival order is preserved.
+        assert_eq!(diversified[0].port(), 10_000);
+        assert_eq!(diversified[3].port(), 10_001);
+        assert!(diversify_candidates(Vec::new()).is_empty());
     }
 
     #[test]
@@ -864,6 +2035,45 @@ mod tests {
             .lookup_record(&public, Some(&[10u8; 20]), Duration::from_secs(3))
             .await;
         assert_eq!(wrong_salt, RecordLookup::NotFound);
+
+        // CAS put: correct cas (last read seq) stores; stale
+        // cas is a conflict error, never a silent overwrite.
+        announcer
+            .publish_record_cas(&secret, Some(&salt), b"prekey-advert-v3", 1002, Some(1001))
+            .await
+            .unwrap();
+        assert!(
+            announcer
+                .publish_record_cas(&secret, Some(&salt), b"prekey-advert-v4", 1003, Some(1001))
+                .await
+                .is_err(),
+            "stale cas must conflict"
+        );
+
+        // Immutable put/get round-trip, content-addressed.
+        let receipt = announcer
+            .publish_immutable(b"immutable-chunk")
+            .await
+            .unwrap();
+        assert_eq!(receipt.target, immutable_target(b"immutable-chunk"));
+        let mut found = ImmutableLookup::Unresolved;
+        for _ in 0..20 {
+            found = looker
+                .lookup_immutable(receipt.target, Duration::from_secs(2))
+                .await;
+            if matches!(found, ImmutableLookup::Found(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(found, ImmutableLookup::Found(b"immutable-chunk".to_vec()));
+        // Unknown target never fabricates a value.
+        assert_eq!(
+            looker
+                .lookup_immutable(immutable_target(b"never-published"), Duration::from_secs(2))
+                .await,
+            ImmutableLookup::Unresolved
+        );
     }
 
     #[tokio::test]
@@ -956,6 +2166,52 @@ mod tests {
             Some(b"epoch"),
         );
         assert_eq!(select_record(&[salted], &public, None, now), None);
+    }
+
+    #[test]
+    fn immutable_target_matches_bep44_vector() {
+        // Known vector from BEP 44 implementations: SHA-1 of
+        // the bencoded string.
+        let target = immutable_target(b"From the river to the sea, Palestine will be free");
+        let mut hex = String::new();
+        for byte in target {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        assert_eq!(hex, "4238af8aff56cf6e0007d9d2003bf23d33eea7c3");
+        // Length prefix matters: same bytes, different framing
+        // is a different item.
+        assert_ne!(immutable_target(b"abc"), immutable_target(b"3:abc"));
+        // SHA-1 padding edge: 55/56/64-byte inputs differ.
+        assert_ne!(immutable_target(&[1u8; 55]), immutable_target(&[1u8; 56]));
+        assert_ne!(immutable_target(&[1u8; 64]), immutable_target(&[1u8; 65]));
+    }
+
+    #[tokio::test]
+    async fn immutable_and_cas_validation_refused_locally() {
+        let dht = RendezvousDht::with_bootstrap_and_bind(&[], Ipv4Addr::LOCALHOST).unwrap();
+        assert!(dht.publish_immutable(b"").await.is_err());
+        assert!(
+            dht.publish_immutable(&vec![0u8; MAX_RECORD_VALUE_BYTES + 1])
+                .await
+                .is_err()
+        );
+        // cas must be plausible and strictly below seq.
+        assert!(
+            dht.publish_record_cas(&[1u8; 32], None, b"x", 100, Some(100))
+                .await
+                .is_err()
+        );
+        assert!(
+            dht.publish_record_cas(&[1u8; 32], None, b"x", 100, Some(-1))
+                .await
+                .is_err()
+        );
+        assert!(
+            dht.publish_record_cas(&[1u8; 32], None, b"x", 100, Some(i64::MAX))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

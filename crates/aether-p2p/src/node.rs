@@ -288,7 +288,11 @@ struct ReflexiveState {
 pub struct Node {
     endpoint: Endpoint,
     router: Router,
-    receiver: mpsc::Receiver<IncomingFrame>,
+    /// Behind an async mutex so `Node` is shareable (`Arc<Node>`):
+    /// the app spawns one task per outbound request instead of
+    /// serialising every send behind the slowest dial, while the
+    /// single receiver still has exactly one consumer at a time.
+    receiver: tokio::sync::Mutex<mpsc::Receiver<IncomingFrame>>,
     handler: AetherProtocol,
     mode: NodeMode,
     /// Mainline DHT discovery handle, present only in
@@ -341,7 +345,11 @@ pub const MAX_POOLED_CONNECTIONS: usize = 512;
 
 impl Node {
     #[expect(clippy::too_many_lines)] // one linear bind sequence: STUN, canonical, fallback, DHT attach
-    async fn bind(mode: NodeMode, secret: Option<SecretKey>) -> Result<Self> {
+    async fn bind(
+        mode: NodeMode,
+        secret: Option<SecretKey>,
+        cached_bootstrap: &[String],
+    ) -> Result<Self> {
         let (handler, receiver) = AetherProtocol::new(128);
         // Validate the relay URL before any network contact, so
         // a malformed URL fails without probing anything.
@@ -478,7 +486,10 @@ impl Node {
         // `dht_status` reports the failure honestly instead of the
         // bind failing or the DHT silently pretending to work.
         let (dht, dht_error) = if mode == NodeMode::WithDht {
-            match DhtDiscovery::with_secret(endpoint.secret_key().clone()) {
+            match DhtDiscovery::with_secret_and_cached(
+                endpoint.secret_key().clone(),
+                cached_bootstrap,
+            ) {
                 Ok(dht) => match endpoint.address_lookup() {
                     Ok(services) => {
                         services.add(dht.clone());
@@ -507,7 +518,7 @@ impl Node {
         Ok(Self {
             endpoint,
             router,
-            receiver,
+            receiver: tokio::sync::Mutex::new(receiver),
             handler,
             mode,
             dht,
@@ -531,7 +542,7 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn bind_local() -> Result<Self> {
-        Self::bind(NodeMode::Local, None).await
+        Self::bind(NodeMode::Local, None, &[]).await
     }
 
     /// Bind a local-only node with a persistent secret key.
@@ -542,7 +553,7 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn bind_local_with_key(secret: SecretKey) -> Result<Self> {
-        Self::bind(NodeMode::Local, Some(secret)).await
+        Self::bind(NodeMode::Local, Some(secret), &[]).await
     }
 
     /// Bind with iroh's public relay/lookup (opt-in, see `NodeMode`).
@@ -551,7 +562,7 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn bind_with_n0() -> Result<Self> {
-        Self::bind(NodeMode::WithN0Relay, None).await
+        Self::bind(NodeMode::WithN0Relay, None, &[]).await
     }
 
     /// Bind with a user-run relay instead of n0's.
@@ -571,6 +582,7 @@ impl Node {
                 url: relay_url.to_string(),
             },
             None,
+            &[],
         )
         .await
     }
@@ -587,6 +599,7 @@ impl Node {
                 url: relay_url.to_string(),
             },
             Some(secret),
+            &[],
         )
         .await
     }
@@ -603,7 +616,7 @@ impl Node {
     ///
     /// Returns an error if the endpoint cannot bind.
     pub async fn bind_with_dht() -> Result<Self> {
-        Self::bind(NodeMode::WithDht, None).await
+        Self::bind(NodeMode::WithDht, None, &[]).await
     }
 
     /// Bind a node with mainline DHT discovery and a persistent
@@ -616,7 +629,26 @@ impl Node {
     ///
     /// Returns an error if the endpoint cannot bind.
     pub async fn bind_with_dht_and_key(secret: SecretKey) -> Result<Self> {
-        Self::bind(NodeMode::WithDht, Some(secret)).await
+        Self::bind(NodeMode::WithDht, Some(secret), &[]).await
+    }
+
+    /// Like [`Self::bind_with_dht_and_key`], plus cached
+    /// public-DHT routing nodes from a previous session, so
+    /// pkarr publish/resolve joins even when the well-known
+    /// router hostnames do not resolve at launch. Production
+    /// bind path; the cache is the same sanitized list the
+    /// rendezvous client persists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint cannot bind. A DHT
+    /// join failure still binds direct-only and is reported
+    /// by [`Node::dht_status`].
+    pub async fn bind_with_dht_and_key_cached(
+        secret: SecretKey,
+        cached_bootstrap: &[String],
+    ) -> Result<Self> {
+        Self::bind(NodeMode::WithDht, Some(secret), cached_bootstrap).await
     }
 
     /// This node's DHT discovery handle, when in `WithDht` mode
@@ -845,6 +877,25 @@ impl Node {
         self.connect(EndpointAddr::new(peer)).await
     }
 
+    /// Warm the pooled QUIC connection to `addr` without
+    /// sending any application frame: dial (or reuse the
+    /// pooled connection) so the NAT mapping, RTT estimate
+    /// and path are already live when the first real frame
+    /// (call offer, message) goes out — that send then pays
+    /// no dial handshake. The outbound dial also punches
+    /// our NAT mapping open for the peer's simultaneous
+    /// dial back. Best-effort: callers ignore failure, the
+    /// real send redials honestly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the peer cannot be reached.
+    pub async fn warm_connection(&self, addr: EndpointAddr) -> Result<()> {
+        self.pooled_connection(addr, crate::endpoints::AddrSource::Invite)
+            .await
+            .map(drop)
+    }
+
     /// This node's mode.
     #[must_use]
     pub fn mode(&self) -> &NodeMode {
@@ -1050,6 +1101,13 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Whether a live pooled connection to `peer` is held
+    /// right now (a closed entry is evicted on sight).
+    #[must_use]
+    pub fn is_warm(&self, peer: &EndpointId) -> bool {
+        self.pooled_live(peer).is_some()
     }
 
     /// Warm pooled connections currently held (diagnostics).
@@ -1571,8 +1629,8 @@ impl Node {
 
     /// Take the next incoming frame, if any. Returns `None` when the
     /// receiver is closed.
-    pub async fn next_frame(&mut self) -> Option<IncomingFrame> {
-        self.receiver.recv().await
+    pub async fn next_frame(&self) -> Option<IncomingFrame> {
+        self.receiver.lock().await.recv().await
     }
 
     /// Shut the node down.
@@ -1757,7 +1815,7 @@ mod tests {
         // hanging CI; on a host with working UDP it verifies the
         // full send/receive path.
         let node_a = Node::bind_local().await.unwrap();
-        let mut node_b = Node::bind_local().await.unwrap();
+        let node_b = Node::bind_local().await.unwrap();
         let sent = tokio::time::timeout(
             std::time::Duration::from_secs(8),
             node_a.send_to(node_b.addr(), b"hello frame"),
@@ -1785,7 +1843,7 @@ mod tests {
         // connection (one stream each), not two dials.
         // Same UDP-blocked skip pattern as the frame test.
         let node_a = Node::bind_local().await.unwrap();
-        let mut node_b = Node::bind_local().await.unwrap();
+        let node_b = Node::bind_local().await.unwrap();
         for payload in [b"first".as_slice(), b"second".as_slice()] {
             let sent = tokio::time::timeout(
                 std::time::Duration::from_secs(8),
@@ -1911,7 +1969,7 @@ mod tests {
 
     #[tokio::test]
     async fn inject_frame_delivers_handshake_frame_locally() {
-        let mut node = Node::bind_local().await.unwrap();
+        let node = Node::bind_local().await.unwrap();
         let peer_secret = SecretKey::generate();
         let peer = EndpointId::from(peer_secret.public());
         let frame = HandshakeFrame::Initiate(vec![1, 2, 3, 4]);
@@ -1935,7 +1993,7 @@ mod tests {
         // the test in environments where UDP is blocked instead of
         // hanging CI.
         let node_a = Node::bind_local().await.unwrap();
-        let mut node_b = Node::bind_local().await.unwrap();
+        let node_b = Node::bind_local().await.unwrap();
         let frame = HandshakeFrame::Respond(vec![7, 7, 7]);
         let sent = tokio::time::timeout(
             std::time::Duration::from_secs(8),

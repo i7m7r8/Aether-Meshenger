@@ -70,13 +70,13 @@ pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// nothing for this long is a slow-loris and is dropped.
 /// Per-read, not per-frame — a large frame arriving steadily
 /// over a slow link is never cut for its total duration.
-pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(120);
+pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Idle window between frame bytes written: a peer that stops
 /// reading (flow window full, app wedged) must not pin the
 /// sending task forever. Per chunk, not per frame — a large
 /// frame draining steadily over a slow link is never cut for
 /// its total duration.
-pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Observed peer addresses kept per peer (freshest first).
 const MAX_OBSERVED_PER_PEER: usize = 32;
 /// Global inbound payload byte budget, in 64 KiB units

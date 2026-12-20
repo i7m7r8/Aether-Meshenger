@@ -93,8 +93,12 @@
 //! [`DHT_BOOTSTRAP_WINDOW`]-router window of that list — see
 //! [`rotated_bootstrap_nodes`] — so no single router (or operator,
 //! or ISP block of one hostname) is load-bearing worldwide, and a
-//! background KRPC-ping health probe ([`probe_bootstrap_health`])
-//! swaps repeatedly-failing routers out of later windows. They
+//! background KRPC-ping health probe ([`probe_bootstrap_health`],
+//! re-run half-hourly) swaps repeatedly-failing routers out of
+//! later windows. Window hostnames are resolved concurrently
+//! under a deadline before the client is built, so a dead
+//! resolver cannot stall the join on stacked sequential DNS
+//! timeouts inside the builder. They
 //! are ordinary DHT peer nodes: they only answer
 //! "which DHT nodes are near this key?" and hold no aether data, no
 //! accounts, and no messages. Once our routing table is populated
@@ -134,6 +138,7 @@
 //!
 //! [pkarr]: https://pkarr.org
 
+use std::net::SocketAddrV4;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -193,10 +198,8 @@ pub const DHT_BOOTSTRAP_NODES: [&str; 9] = [
 /// How many of [`DHT_BOOTSTRAP_NODES`] one default client joins
 /// through. Six of nine: enough independent operators that any
 /// one router, operator or blocked hostname failing still leaves
-/// a working join path, while bounding the sequential DNS
-/// resolution `mainline`/`pkarr` do per hostname at build time
-/// (a dead resolver entry costs a full DNS timeout per extra
-/// hostname, on the startup path). The two default clients in one
+/// a working join path, without every client hammering every
+/// router on every join. The two default clients in one
 /// process (pkarr discovery + rendezvous) take windows three
 /// apart, so together they cover all nine.
 pub const DHT_BOOTSTRAP_WINDOW: usize = 6;
@@ -295,10 +298,6 @@ static BOOTSTRAP_HEALTH: Mutex<[BootstrapNodeHealth; 9]> = Mutex::new([
 /// handed out; combined with a time/pid seed so the worldwide
 /// fleet does not all join through the same routers first.
 static BOOTSTRAP_ROTATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Unix millis of the last background health probe spawn.
-static LAST_BOOTSTRAP_PROBE_MILLIS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 
 /// Snapshot of per-router bootstrap health (see
 /// [`BootstrapNodeHealth`]), in [`DHT_BOOTSTRAP_NODES`] order.
@@ -521,35 +520,121 @@ pub async fn probe_bootstrap_health(timeout: Duration) -> Vec<BootstrapNodeHealt
     bootstrap_health()
 }
 
-/// Spawn the background bootstrap health probe, at most once per
-/// [`BOOTSTRAP_PROBE_INTERVAL_MILLIS`] per process and only inside
-/// a Tokio runtime. Called when a default DHT client is built:
-/// the probe never blocks the join (the first window is
-/// rotation-only, health unknown), and its results order/demote
-/// routers for the next client or rebuild.
+/// Whether the periodic bootstrap health probe loop is running.
+static BOOTSTRAP_PROBE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Spawn the background bootstrap health probe loop, once per
+/// process and only inside a Tokio runtime. Called when a
+/// default DHT client is built: the probe never blocks the join
+/// (the first window is rotation-only, health unknown), and its
+/// results order/demote routers for the next client or rebuild.
+/// It repeats every [`BOOTSTRAP_PROBE_INTERVAL_MILLIS`]: clients
+/// are long-lived (built once, kept for the process), so a
+/// one-shot probe at build time would leave demotion decisions
+/// based on health measured hours ago on a network the phone
+/// may have left since.
 pub(crate) fn spawn_bootstrap_health_probe() {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
-    let now = now_millis();
-    let last = LAST_BOOTSTRAP_PROBE_MILLIS.load(std::sync::atomic::Ordering::SeqCst);
-    if last != 0 && now.saturating_sub(last) < BOOTSTRAP_PROBE_INTERVAL_MILLIS {
-        return;
-    }
-    if LAST_BOOTSTRAP_PROBE_MILLIS
-        .compare_exchange(
-            last,
-            now,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        )
-        .is_err()
-    {
+    if BOOTSTRAP_PROBE_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     tokio::spawn(async {
-        probe_bootstrap_health(Duration::from_secs(3)).await;
+        loop {
+            probe_bootstrap_health(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(BOOTSTRAP_PROBE_INTERVAL_MILLIS)).await;
+        }
     });
+}
+
+/// Overall deadline for [`resolve_bootstrap_fast`]. Healthy DNS
+/// answers in tens of milliseconds; 1.5 s leaves room for a slow
+/// mobile resolver while bounding what a dead one can cost the
+/// join (the sequential resolution it replaces could stall for
+/// a full DNS timeout — seconds to tens of seconds — *per*
+/// hostname).
+const BOOTSTRAP_RESOLVE_DEADLINE: Duration = Duration::from_millis(1500);
+
+/// Most IPv4 addresses kept per bootstrap hostname. Routers
+/// usually publish one or two A records; the cap bounds the
+/// bootstrap query fan-out if a hostname ever returns a long
+/// list.
+const BOOTSTRAP_ADDRS_PER_HOST: usize = 2;
+
+/// Resolve bootstrap `"host:port"` entries to IPv4 literals,
+/// concurrently, under one overall deadline — the fast join
+/// path.
+///
+/// `mainline`'s builder resolves bootstrap hostnames itself:
+/// synchronously, sequentially, with no timeout
+/// (`to_socket_addrs` per entry on the calling thread). Six
+/// window hostnames behind a dead or ISP-blocked resolver
+/// therefore stall node bind for six stacked DNS timeouts
+/// before the first DHT packet is even sent. Resolving here
+/// instead — one thread per entry, literals out — makes the
+/// builder's own resolution instant, drops hostnames that do
+/// not answer within [`BOOTSTRAP_RESOLVE_DEADLINE`] for this
+/// build (the health probe records and demotes them), and
+/// preserves window order (health ordering survives).
+///
+/// If *nothing* resolves in time, the original entries are
+/// returned unchanged: the builder then does its slow
+/// sequential resolution as a last resort rather than the node
+/// joining through nobody. Literal IPs pass through instantly,
+/// so custom/test bootstrap lists are unaffected.
+pub(crate) fn resolve_bootstrap_fast(bootstrap: &[String]) -> Vec<String> {
+    use std::net::ToSocketAddrs as _;
+    if bootstrap.is_empty() {
+        return Vec::new();
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
+    for (index, entry) in bootstrap.iter().enumerate() {
+        let tx = tx.clone();
+        let entry = entry.clone();
+        std::thread::spawn(move || {
+            let addrs: Vec<String> = entry
+                .to_socket_addrs()
+                .map(|resolved| {
+                    resolved
+                        .filter(std::net::SocketAddr::is_ipv4)
+                        .take(BOOTSTRAP_ADDRS_PER_HOST)
+                        .map(|addr| addr.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = tx.send((index, addrs));
+        });
+    }
+    drop(tx);
+    let mut by_index: Vec<Vec<String>> = vec![Vec::new(); bootstrap.len()];
+    let deadline = std::time::Instant::now() + BOOTSTRAP_RESOLVE_DEADLINE;
+    let mut received = 0usize;
+    while received < bootstrap.len() {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok((index, addrs)) => {
+                if let Some(slot) = by_index.get_mut(index) {
+                    *slot = addrs;
+                }
+                received += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    let resolved: Vec<String> = by_index.into_iter().flatten().collect();
+    if resolved.is_empty() {
+        debug!(
+            "no bootstrap hostname resolved within {BOOTSTRAP_RESOLVE_DEADLINE:?}; \
+             falling back to builder-side resolution"
+        );
+        bootstrap.to_vec()
+    } else {
+        resolved
+    }
 }
 
 /// How long a DHT lookup may take before it is reported as
@@ -557,6 +642,42 @@ pub(crate) fn spawn_bootstrap_health_probe() {
 /// second once bootstrapped; 20 s leaves room for a cold start
 /// (first bootstrap + routing-table fill) without hanging a caller.
 pub const DEFAULT_DHT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Per-request UDP timeout for both DHT clients (pkarr record
+/// client and the rendezvous client), replacing the `mainline`
+/// default of 2 s.
+///
+/// Why this dominates lookup/announce latency: a mainline
+/// iterative query visits the closest 20 nodes concurrently
+/// and is only "done" when *no* request is still in flight —
+/// so every `get_peers` / `announce_peer` / BEP 44 get/put
+/// takes as long as its slowest visited node, and among 20
+/// arbitrary public DHT nodes at least one is almost always
+/// dead or unreachable. At the 2 s default, essentially every
+/// query therefore costs a full 2 s even when the answer
+/// arrived in 200 ms. 900 ms is still several times a mobile
+/// RTT to a responsive node anywhere (BD→EU ≈ 150–300 ms);
+/// a node that has not answered by then is overwhelmingly
+/// dead, and with 20-way parallelism dropping it costs no
+/// accuracy that matters for finding the closest live nodes.
+pub const DHT_REQUEST_TIMEOUT: Duration = Duration::from_millis(900);
+
+/// Fixed UDP port for the pkarr DHT client's socket, next to
+/// the endpoint's canonical port (42420). The `mainline`
+/// default is 6881 — the classic `BitTorrent` port, which
+/// some ISPs/CGNATs throttle or filter as a *source* port —
+/// and whichever of our two DHT clients built second silently
+/// fell back to a random ephemeral port, so its NAT mapping
+/// (and any routing-table reachability) changed every start.
+/// A stable, unremarkable port keeps the mapping stable
+/// across restarts. If the port is taken, the build retries
+/// without it (see `build_client`) rather than failing DHT.
+pub const DHT_SOCKET_PORT: u16 = 42421;
+
+/// Fixed UDP port for the rendezvous DHT client's socket.
+/// Distinct from [`DHT_SOCKET_PORT`] so the two clients never
+/// collide with each other; same rationale otherwise.
+pub const RENDEZVOUS_SOCKET_PORT: u16 = 42422;
 
 /// Longest lookup timeout honoured. Caller timeouts are
 /// clamped to this: an unbounded `Duration` would overflow
@@ -573,6 +694,23 @@ const MAX_PUBLISHED_RELAYS: usize = 8;
 /// is 30 s) would make our own record look expired to a resolver
 /// and therefore unresolvable.
 pub const DHT_RECORD_TTL_SECS: u32 = 3600;
+
+/// Longest a resolved pkarr packet is served from the
+/// client's local cache (builder `maximum_ttl`, which also
+/// lowers its `minimum_ttl` to match). The pkarr defaults
+/// (min 300 s, max 24 h) clamp our 1 h record TTL to a
+/// full hour of cache freshness measured from *receipt* —
+/// so cache-first resolve could hand the dialer addresses
+/// the peer left an hour ago, which is why the iroh
+/// address-lookup path used to bypass the cache entirely
+/// and pay a full DHT query on every connect. Bounding
+/// cache freshness to 60 s makes cache-first safe to use
+/// everywhere: repeat resolves inside a minute (presence
+/// refresh, queue flush, call setup all resolving the
+/// same peer) answer instantly, and anything older goes
+/// back to the network. The published record TTL is
+/// unchanged — this bounds only our own cache.
+pub const DHT_CACHE_MAX_TTL_SECS: u32 = 60;
 
 /// Clock skew tolerated on a resolved record's authored
 /// timestamp (5 min, the same bound the username-claim and
@@ -614,6 +752,23 @@ pub const MIN_REPUBLISH_DELAY: Duration = Duration::from_secs(60);
 #[must_use]
 pub fn clamp_republish_delay(requested: Duration) -> Duration {
     requested.clamp(MIN_REPUBLISH_DELAY, MAX_REPUBLISH_DELAY)
+}
+
+/// Delay before retrying a failed publish: 2 s doubling to
+/// a 15-second cap, never longer than the republish interval
+/// itself. A failed publish used to wait out the whole
+/// 15-30 minute cadence, so two transient failures in a row
+/// could let the one-hour record expire while the node was
+/// online the whole time.
+#[must_use]
+pub fn publish_retry_delay(consecutive_failures: u32, interval: Duration) -> Duration {
+    if consecutive_failures == 0 {
+        return interval;
+    }
+    let shift = (consecutive_failures - 1).min(3);
+    Duration::from_secs(2_u64 << shift)
+        .min(Duration::from_secs(15))
+        .min(interval)
 }
 
 /// Debounce before the first publish in the background task, so a
@@ -879,6 +1034,11 @@ struct Inner {
     /// Battery-policy republish cadence in millis (see
     /// [`DhtDiscovery::set_republish_interval`]).
     republish_interval_millis: std::sync::atomic::AtomicU64,
+    /// Wakes the publish task when the cadence changes, so
+    /// shortening it (charger plugged in, app foregrounded)
+    /// takes effect from the last publish, not after the
+    /// old long sleep runs out.
+    republish_notify: tokio::sync::Notify,
 }
 
 /// Lock, recovering from poisoning: the guarded state is
@@ -918,6 +1078,7 @@ impl DhtDiscovery {
                 republish_interval_millis: std::sync::atomic::AtomicU64::new(
                     u64::try_from(REPUBLISH_DELAY.as_millis()).unwrap_or(900_000),
                 ),
+                republish_notify: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -926,12 +1087,76 @@ impl DhtDiscovery {
         rotated_bootstrap_nodes()
     }
 
+    /// Merge pre-resolved router-window literals with sanitized
+    /// cached routing nodes from a previous session, deduped,
+    /// window first. Pure so the join policy is unit-testable
+    /// without live DNS/UDP.
+    fn merge_bootstrap(resolved_window: Vec<String>, cached: &[String]) -> Vec<String> {
+        let mut bootstrap: Vec<String> = resolved_window
+            .into_iter()
+            .filter(|entry| entry.parse::<SocketAddrV4>().is_ok())
+            .collect();
+        for node in crate::rendezvous::sanitize_cached_bootstrap(cached) {
+            if !bootstrap.contains(&node) {
+                bootstrap.push(node);
+            }
+        }
+        bootstrap
+    }
+
+    /// Bootstrap list for a default client that must not be
+    /// born isolated: rotating router window pre-resolved
+    /// concurrently under a deadline, plus `cached` routing
+    /// nodes (previous session, sanitized). Errors when
+    /// nothing resolves and no usable cache exists — the
+    /// pkarr builder would otherwise silently drop every
+    /// failed hostname and cache a permanently isolated
+    /// client for the whole session (the rendezvous client
+    /// already refuses this; Jami/OpenDHT likewise re-joins
+    /// instead of trusting a dead-at-launch table).
+    fn default_bootstrap_with_cached(cached: &[String]) -> crate::Result<Vec<String>> {
+        let window = Self::default_bootstrap();
+        let bootstrap = Self::merge_bootstrap(resolve_bootstrap_fast(&window), cached);
+        if bootstrap.is_empty() {
+            return Err(crate::P2pError::Transport(
+                "no DHT bootstrap router resolved and no cached routing nodes; will retry".into(),
+            ));
+        }
+        Ok(bootstrap)
+    }
+
     fn build_client(bootstrap: &[String]) -> crate::Result<pkarr::Client> {
-        let mut builder = pkarr::Client::builder();
-        builder.bootstrap(bootstrap);
-        builder
-            .build()
-            .map_err(|e| crate::P2pError::Transport(format!("DHT node failed to start: {e}")))
+        // Pre-resolve concurrently under a deadline: the builder
+        // would otherwise resolve hostnames sequentially with no
+        // timeout on this thread (see `resolve_bootstrap_fast`).
+        let bootstrap = resolve_bootstrap_fast(bootstrap);
+        let build = |port: Option<u16>| {
+            let mut builder = pkarr::Client::builder();
+            builder.bootstrap(&bootstrap);
+            builder.dht_request_timeout(DHT_REQUEST_TIMEOUT);
+            // Bound local-cache freshness (see
+            // `DHT_CACHE_MAX_TTL_SECS`) so cache-first
+            // resolve is instant without being stale.
+            builder.maximum_ttl(DHT_CACHE_MAX_TTL_SECS);
+            if let Some(port) = port {
+                builder.dht(|config| {
+                    config.port = Some(port);
+                    config
+                });
+            }
+            builder.build()
+        };
+        // Stable socket port first (see `DHT_SOCKET_PORT`); if
+        // another process holds it, fall back to the client's
+        // default port choice instead of losing DHT entirely.
+        match build(Some(DHT_SOCKET_PORT)) {
+            Ok(client) => Ok(client),
+            Err(first) => build(None).map_err(|e| {
+                crate::P2pError::Transport(format!(
+                    "DHT node failed to start: {e} (fixed port {DHT_SOCKET_PORT}: {first})"
+                ))
+            }),
+        }
     }
 
     /// Build a resolve-only DHT handle on the default bootstrap
@@ -944,10 +1169,7 @@ impl DhtDiscovery {
     /// Returns an error if the DHT node cannot start (for example
     /// when no UDP socket can be bound).
     pub fn new() -> crate::Result<Self> {
-        let bootstrap = Self::default_bootstrap();
-        let client = Self::build_client(&bootstrap)?;
-        spawn_bootstrap_health_probe();
-        Ok(Self::from_parts(client, None, bootstrap))
+        Self::new_with_cached(&[])
     }
 
     /// Build a DHT handle that also publishes our own address,
@@ -960,9 +1182,40 @@ impl DhtDiscovery {
     /// Returns an error if the DHT node cannot start (for example
     /// when no UDP socket can be bound).
     pub fn with_secret(secret: SecretKey) -> crate::Result<Self> {
-        let bootstrap = Self::default_bootstrap();
-        let client = Self::build_client(&bootstrap)?;
+        Self::with_secret_and_cached(secret, &[])
+    }
+
+    /// Like [`Self::new`], plus cached routing nodes from a
+    /// previous session so the join survives router-hostname
+    /// DNS failure / ISP blocking at launch. Errors instead
+    /// of building an isolated client when nothing resolves
+    /// and the cache is unusable; callers retry next tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no bootstrap address is usable or
+    /// the DHT node cannot start.
+    pub fn new_with_cached(cached: &[String]) -> crate::Result<Self> {
         spawn_bootstrap_health_probe();
+        let bootstrap = Self::default_bootstrap_with_cached(cached)?;
+        let client = Self::build_client(&bootstrap)?;
+        Ok(Self::from_parts(client, None, bootstrap))
+    }
+
+    /// Like [`Self::with_secret`], plus cached routing nodes
+    /// from a previous session (see [`Self::new_with_cached`]).
+    /// This is the production node-bind path: publish/resolve
+    /// must recover from a dead-DNS launch exactly like the
+    /// rendezvous announce/lookup path already does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no bootstrap address is usable or
+    /// the DHT node cannot start.
+    pub fn with_secret_and_cached(secret: SecretKey, cached: &[String]) -> crate::Result<Self> {
+        spawn_bootstrap_health_probe();
+        let bootstrap = Self::default_bootstrap_with_cached(cached)?;
+        let client = Self::build_client(&bootstrap)?;
         Ok(Self::from_parts(client, Some(secret), bootstrap))
     }
 
@@ -1081,15 +1334,21 @@ impl DhtDiscovery {
 
     /// Set the background republish cadence (battery policy).
     /// Clamped to [`MIN_REPUBLISH_DELAY`]..=[`MAX_REPUBLISH_DELAY`]
-    /// so no battery state can let the record expire. Takes
-    /// effect from the next republish tick; an address change
-    /// still publishes immediately.
+    /// so no battery state can let the record expire. A
+    /// changed cadence wakes the publish task at once and is
+    /// measured from the last publish attempt, so plugging
+    /// in a charger freshens the record on the new cadence
+    /// instead of after the old saver sleep; an address
+    /// change still publishes immediately.
     pub fn set_republish_interval(&self, interval: Duration) {
         let clamped = clamp_republish_delay(interval);
-        self.inner.republish_interval_millis.store(
+        let previous = self.inner.republish_interval_millis.swap(
             u64::try_from(clamped.as_millis()).unwrap_or(1_800_000),
             std::sync::atomic::Ordering::SeqCst,
         );
+        if previous != u64::try_from(clamped.as_millis()).unwrap_or(1_800_000) {
+            self.inner.republish_notify.notify_waiters();
+        }
     }
 
     /// Current republish cadence.
@@ -1377,15 +1636,47 @@ impl AddressLookup for DhtDiscovery {
             }
             let this = self.clone();
             let task = tokio::spawn(async move {
+                // Last publish attempt + consecutive failures:
+                // the wait is measured from the attempt, so a
+                // cadence change mid-sleep recomputes the
+                // deadline instead of restarting a full sleep,
+                // and a failed publish retries on a short
+                // backoff instead of the whole cadence.
+                let mut last_attempt: Option<tokio::time::Instant> = None;
+                let mut consecutive_failures: u32 = 0;
                 loop {
-                    // Wait for first/next data, or republish tick.
-                    tokio::select! {
-                        () = this.inner.publish_notify.notified() => {
+                    let interval = this.republish_interval();
+                    let effective = publish_retry_delay(consecutive_failures, interval);
+                    let wait = last_attempt.map_or(Duration::ZERO, |attempt| {
+                        effective.saturating_sub(attempt.elapsed())
+                    });
+                    enum Wake {
+                        Data,
+                        CadenceChanged,
+                        Tick,
+                    }
+                    let wake = tokio::select! {
+                        () = this.inner.publish_notify.notified() => Wake::Data,
+                        () = this.inner.republish_notify.notified() => Wake::CadenceChanged,
+                        () = tokio::time::sleep(wait) => Wake::Tick,
+                    };
+                    match wake {
+                        Wake::Data => {
                             tokio::time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
                         }
-                        () = tokio::time::sleep(this.republish_interval()) => {}
+                        // Recompute the deadline under the new
+                        // cadence; publish now only if it has
+                        // already passed.
+                        Wake::CadenceChanged => continue,
+                        Wake::Tick => {}
                     }
                     let Some(data) = lock(&this.inner.pending_publish).clone() else {
+                        // Nothing publishable: park on the
+                        // cadence clock (data arrival wakes via
+                        // publish_notify) instead of spinning
+                        // on an already-passed deadline.
+                        last_attempt = Some(tokio::time::Instant::now());
+                        consecutive_failures = 0;
                         continue;
                     };
                     let Some(secret) = this.inner.secret_key.clone() else {
@@ -1419,6 +1710,12 @@ impl AddressLookup for DhtDiscovery {
                             Err(reason)
                         }
                     };
+                    last_attempt = Some(tokio::time::Instant::now());
+                    consecutive_failures = if result.is_ok() {
+                        0
+                    } else {
+                        consecutive_failures.saturating_add(1)
+                    };
                     this.record_publish(&result);
                 }
             });
@@ -1436,12 +1733,18 @@ impl AddressLookup for DhtDiscovery {
             // a single-shot resolve would fail iroh's connect
             // on the first transient bootstrap hiccup, while
             // an unbounded one would leave it waiting on the
-            // DHT with no deadline of ours. Network-only, as
-            // before: iroh asks here when it needs a dialable
-            // address now, so a cached record must not send
-            // the dial at stale addresses.
+            // DHT with no deadline of ours. Cache-first:
+            // the client's cache freshness is bounded to
+            // `DHT_CACHE_MAX_TTL_SECS`, so a hit is at most
+            // a minute old — dialling it instantly beats
+            // paying a full iterative query on every
+            // connect, and a miss/expired entry still goes
+            // to the network (with the invalid-cache retry
+            // bypassing the cache once). This used to be
+            // network-only because the pkarr default cache
+            // could serve an hour-old record.
             let outcome = this
-                .resolve_with_timeout(endpoint_id, DEFAULT_DHT_LOOKUP_TIMEOUT, true)
+                .resolve_with_timeout(endpoint_id, DEFAULT_DHT_LOOKUP_TIMEOUT, false)
                 .await;
             match outcome {
                 ResolveOutcome::Found(info) => {
@@ -1702,6 +2005,57 @@ mod tests {
         ));
         assert!(!krpc_ping_response_ok(b"not bencode", *b"az"));
         assert!(!krpc_ping_response_ok(&[], *b"az"));
+    }
+
+    #[test]
+    fn resolve_bootstrap_fast_literals_bad_entries_and_fallback() {
+        // Literal IPs pass through in window order, instantly.
+        let literals = vec!["127.0.0.1:6881".to_string(), "127.0.0.2:25401".to_string()];
+        assert_eq!(resolve_bootstrap_fast(&literals), literals);
+        // An entry that cannot resolve is dropped for this build;
+        // the resolvable one still joins. (Syntactically invalid
+        // host, so no DNS is consulted and the test is hermetic.)
+        let mixed = vec!["not a host:6881".to_string(), "127.0.0.1:6881".to_string()];
+        assert_eq!(
+            resolve_bootstrap_fast(&mixed),
+            vec!["127.0.0.1:6881".to_string()]
+        );
+        // Nothing resolves: originals return unchanged so the
+        // builder's own resolution remains the last resort
+        // instead of joining through nobody.
+        let dead = vec!["not a host:6881".to_string(), "also not:1".to_string()];
+        assert_eq!(resolve_bootstrap_fast(&dead), dead);
+        // Empty stays empty (testnet / no-bootstrap callers).
+        assert!(resolve_bootstrap_fast(&[]).is_empty());
+    }
+
+    #[test]
+    fn merge_bootstrap_keeps_window_literals_and_sanitized_cache() {
+        // Hostname fallback entries (nothing resolved) are not
+        // a join path; cached public literals are, deduped,
+        // with private/hostname cache entries refused.
+        let merged = DhtDiscovery::merge_bootstrap(
+            vec![
+                "router.bittorrent.com:6881".to_string(),
+                "1.2.3.4:6881".to_string(),
+            ],
+            &[
+                "1.2.3.4:6881".to_string(),
+                "5.6.7.8:42421".to_string(),
+                "192.168.1.9:42421".to_string(),
+                "evil.example:42421".to_string(),
+            ],
+        );
+        assert_eq!(
+            merged,
+            vec!["1.2.3.4:6881".to_string(), "5.6.7.8:42421".to_string()]
+        );
+        // Dead DNS + no cache = empty = constructor errors
+        // instead of caching an isolated client.
+        assert!(
+            DhtDiscovery::merge_bootstrap(vec!["router.bittorrent.com:6881".to_string()], &[])
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -2230,6 +2584,22 @@ mod tests {
         assert_eq!(
             clamp_republish_delay(Duration::from_mins(15)),
             Duration::from_mins(15)
+        );
+    }
+
+    #[test]
+    fn failed_publish_retries_on_backoff_not_full_cadence() {
+        let interval = Duration::from_mins(30);
+        assert_eq!(publish_retry_delay(0, interval), interval);
+        assert_eq!(publish_retry_delay(1, interval), Duration::from_secs(2));
+        assert_eq!(publish_retry_delay(2, interval), Duration::from_secs(4));
+        assert_eq!(publish_retry_delay(3, interval), Duration::from_secs(8));
+        // Capped at 15 s however many failures, and never
+        // longer than a short cadence itself.
+        assert_eq!(publish_retry_delay(9, interval), Duration::from_secs(15));
+        assert_eq!(
+            publish_retry_delay(9, Duration::from_secs(3)),
+            Duration::from_secs(3)
         );
     }
 }
