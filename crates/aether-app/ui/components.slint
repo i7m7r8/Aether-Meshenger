@@ -61,7 +61,7 @@ export component VerifiedBadge inherits Rectangle {
     }
 }
 
-// Node strip pill: DHT/LAN health at a glance (Aether extra,
+// Node strip pill: public-DHT health at a glance (Aether extra,
 // styled as a quiet Signal filter chip).
 // state: "ready" (teal) | "searching" (amber) | "off" (grey).
 // Rust feeds counts: e.g. label "Node ready · 61 peers · LAN".
@@ -70,7 +70,7 @@ export component NodePill inherits Rectangle {
     in property <string> label;
     callback clicked();
     accessible-role: button;
-    accessible-label: label + ". " + S.constellation-open;
+    accessible-label: label + ". " + S.set-network;
     accessible-action-default => { root.clicked(); }
     height: 36px; border-radius: 18px;
     background: state == "ready" ? Theme.cobalt-soft
@@ -442,6 +442,12 @@ export component GestureArea inherits TouchArea {
 // instantiate with `if open:` and clear the flag in `closed`.
 export component BottomSheet inherits Rectangle {
     in property <length> sheet-height: 320px;
+    // Never taller than the screen: a fixed sheet-height
+    // (540/560px journey/translate/route sheets) on a short
+    // or landscape display pushed the sheet top off-screen
+    // with the handle unreachable. Cap centrally so every
+    // caller is safe; scrollable content shrinks inside.
+    property <length> effective-height: Math.min(root.sheet-height, root.height * 0.92);
     callback closed();
     property <float> progress: 0;
     property <length> drag-y: 0px;
@@ -476,8 +482,8 @@ export component BottomSheet inherits Rectangle {
     Rectangle {
         x: 0px;
         width: parent.width;
-        height: root.sheet-height + 24px + Theme.safe-bottom;
-        y: parent.height - root.sheet-height * root.progress + root.drag-y;
+        height: root.effective-height + 24px + Theme.safe-bottom;
+        y: parent.height - root.effective-height * root.progress + root.drag-y;
         background: Theme.surface;
         border-radius: 20px;
         border-width: 1px; border-color: Theme.hairline;

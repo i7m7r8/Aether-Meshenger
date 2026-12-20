@@ -484,8 +484,8 @@ struct PendingContactItem {
 }
 
 
-// Online relay map row: one nearby live relay volunteer
-// sighting, unlimited list.
+// Peer-relay row: one live relay volunteer sighting,
+// unlimited list.
 struct RelayHelperItem {
     name: string,
     role: string,
@@ -494,6 +494,21 @@ struct RelayHelperItem {
     avatar-index: int,
     fresh: bool,
     helper: bool,
+}
+
+// Constellation plot/list row: a real bootstrap router,
+// routing node or online contact measured by Rust.
+// x/y are schematic plot fractions (ring = class/XOR
+// distance), never geographic.
+struct ConstellationNodeItem {
+    label: string,
+    detail: string,
+    initial: string,
+    avatar-index: int,
+    kind: string,
+    healthy: bool,
+    x: float,
+    y: float,
 }
 
 struct GroupMemberItem {
@@ -1223,10 +1238,13 @@ export component AppWindow inherits Window {
     // real DHT state — never invented counts.
     in-out property <string> node-state: "off";
     in-out property <string> node-label: "";
-    // Connection constellation overlay (innovation): real LAN
-    // peers plotted as stars around you; summary from Rust.
+    // Network status overlay: public-DHT state from Rust.
     in-out property <bool> constellation-visible: false;
     in-out property <string> constellation-summary: "";
+    in-out property <[ConstellationNodeItem]> constellation-nodes: [];
+    in-out property <string> constellation-dht-summary: "";
+    in-out property <string> constellation-bootstrap-summary: "";
+    in-out property <string> constellation-contacts-summary: "";
     // Collaborative canvas / shared whiteboard overlay:
     // strokes + status from Rust, live preview path while
     // drawing, colour/width chip selection by index.
@@ -1245,8 +1263,7 @@ export component AppWindow inherits Window {
     in-out property <int> canvas-color-index: 1;
     in-out property <int> canvas-width-index: 1;
     in-out property <bool> canvas-clear-armed: false;
-    // Online relay map section inside the constellation overlay:
-    // carried/waiting summary + nearby helper rows from Rust.
+    // Peer-relay count + live helper rows from Rust.
     in-out property <string> relay-summary: "";
     // Story DHT health line (queued/published/retry/re-seed
     // state of story deposits) from Rust's encrypted outbox;
@@ -1256,8 +1273,8 @@ export component AppWindow inherits Window {
     // from Rust's seed keeper; never invented counts.
     in-out property <string> dht-storage-health: "";
     in-out property <[RelayHelperItem]> relay-helpers: [];
-    // QUIC BBR3 diagnostics section inside the constellation
-    // overlay: live selected-path figures from Rust.
+    // QUIC figures from Rust (not rendered on the clean
+    // network page; kept for diagnostics plumbing).
     in-out property <string> quic-diagnostics-summary: "";
     in-out property <[StoryItem]> stories: [];
     // Stories (Signal): row hidden entirely when privacy is
@@ -1906,6 +1923,7 @@ export component AppWindow inherits Window {
     callback refresh-sos();
     callback hide-my-qr();
     callback open-settings();
+    callback refresh-constellation();
     // App updates (Settings → About).
     callback check-for-updates();
     callback download-update();
@@ -2414,7 +2432,7 @@ export component AppWindow inherits Window {
                             label: node-label == "" ? status-text : node-label;
                             horizontal-stretch: 1;
                             min-width: 0px;
-                            clicked => { constellation-visible = true; }
+                            clicked => { constellation-visible = true; root.refresh-constellation(); }
                         }
                         Rectangle {
                             width: 36px; height: 36px; background: col-raised; border-radius: 18px;
@@ -3546,6 +3564,10 @@ export component AppWindow inherits Window {
                     Rectangle {
                         x: parent.width - 16px - 224px; y: 64px;
                         width: 224px;
+                        // Explicit height (6 + 3*48 + 6): without it
+                        // the card fills the full-height overlay and
+                        // the dropdown becomes a giant blank sheet.
+                        height: 156px;
                         background: col-surface;
                         border-radius: 14px;
                         border-width: 1px; border-color: col-hairline;
@@ -3762,10 +3784,19 @@ export component AppWindow inherits Window {
                     // they need a group id, which the chat view
                     // does not have — Group info opens the profile
                     // overlay, which lists the members.
-                    if chat-more-open && current-chat != "": VerticalLayout {
-                        spacing: 4px;
+                    // Signal ⋯ dropdown: one compact card with
+                    // an explicit height (rows x 48 + padding),
+                    // never a full-height sheet. Inline in the
+                    // column so it cannot cover the composer.
+                    if chat-more-open && current-chat != "": Rectangle {
+                        height: (current-chat-kind == "direct" ? 6 : 5) * 48px + 12px;
+                        background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 14px;
+                        drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000040;
+                        clip: true;
+                        VerticalLayout {
+                        padding-top: 6px; padding-bottom: 6px;
                         Rectangle {
-                            height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            height: 48px; background: transparent;
                             HorizontalLayout {
                                 spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
                                 Icon { name: current-chat-kind == "group" ? "users" : "user"; size: 20px; tint: col-text2; }
@@ -3777,7 +3808,7 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { chat-more-open = false; root.open-peer-profile(); } clicked => { chat-more-open = false; root.open-peer-profile(); } }
                         }
                         Rectangle {
-                            height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            height: 48px; background: transparent;
                             HorizontalLayout {
                                 spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
                                 Icon { name: "camera"; size: 20px; tint: col-text2; }
@@ -3789,7 +3820,7 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { chat-more-open = false; root.open-media-gallery(); } clicked => { chat-more-open = false; root.open-media-gallery(); } }
                         }
                         Rectangle {
-                            height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            height: 48px; background: transparent;
                             HorizontalLayout {
                                 spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
                                 Icon { name: "edit"; size: 20px; tint: col-text2; }
@@ -3801,7 +3832,7 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { chat-more-open = false; root.open-whiteboard(); } clicked => { chat-more-open = false; root.open-whiteboard(); } }
                         }
                         if current-chat-kind == "direct": Rectangle {
-                            height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            height: 48px; background: transparent;
                             HorizontalLayout {
                                 spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
                                 Icon { name: "shield"; size: 20px; tint: col-text2; }
@@ -3813,7 +3844,7 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { chat-more-open = false; root.verify-safety(); } clicked => { chat-more-open = false; root.verify-safety(); } }
                         }
                         Rectangle {
-                            height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            height: 48px; background: transparent;
                             HorizontalLayout {
                                 spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
                                 Icon { name: "timer"; size: 20px; tint: col-text2; }
@@ -3825,7 +3856,7 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { chat-more-open = false; show-disappearing-picker = !show-disappearing-picker; } clicked => { chat-more-open = false; show-disappearing-picker = !show-disappearing-picker; } }
                         }
                         Rectangle {
-                            height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            height: 48px; background: transparent;
                             HorizontalLayout {
                                 spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
                                 Icon { name: "archive"; size: 20px; tint: col-text2; }
@@ -3835,6 +3866,7 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: S.archive;
                                 accessible-action-default => { chat-more-open = false; root.archive-chat(current-chat); } clicked => { chat-more-open = false; root.archive-chat(current-chat); } }
+                        }
                         }
                     }
                     if current-chat-kind == "group" && current-chat-members-text != "": Text {
@@ -12634,11 +12666,14 @@ export component AppWindow inherits Window {
             }
         }
     }
+    // Network status (Signal-clean): real public-DHT state,
+    // DHT mailbox and peer-relay counts only. No map, no
+    // rings, no explanatory dump text.
     if constellation-visible: Rectangle {
         width: root.width; height: root.height;
         background: col-window;
         accessible-role: text;
-        accessible-label: S.constellation + ". " + constellation-summary;
+        accessible-label: S.set-network + ". " + constellation-summary;
         Flickable {
             width: parent.width; height: parent.height;
             content-width: self.width;
@@ -12657,28 +12692,89 @@ export component AppWindow inherits Window {
                             accessible-role: button; accessible-label: S.close;
                             accessible-action-default => { constellation-visible = false; } clicked => { constellation-visible = false; } }
                     }
-                    Text { text: S.constellation; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; wrap: word-wrap; }
+                    Text { text: S.set-network; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; wrap: word-wrap; }
                 }
-                Text { text: constellation-summary; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                Rectangle {
+                    border-radius: 16px; background: col-surface;
+                    VerticalLayout {
+                        padding-left: 16px; padding-right: 16px;
+                        padding-top: 6px; padding-bottom: 6px;
+                        HorizontalLayout {
+                            height: 56px; spacing: 12px; cross-axis-alignment: center;
+                            Rectangle {
+                                width: 10px; height: 10px; border-radius: 5px;
+                                background: node-state == "ready" ? col-teal : node-state == "searching" ? col-amber : col-muted;
+                            }
+                            Text { text: S.public-dht; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                            Text {
+                                text: node-state == "ready" ? S.call-connected : node-state == "searching" ? S.call-connecting : S.offline;
+                                font-size: 14px * Theme.font-scale; color: col-text2; vertical-alignment: center;
+                            }
+                        }
+                        if dht-storage-health != "": Rectangle { height: 1px; background: col-hairline; }
+                        if dht-storage-health != "": Rectangle {
+                            height: 48px;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                                vertical-alignment: center;
+                                accessible-role: text; accessible-label: dht-storage-health;
+                            }
+                        }
+                        Rectangle { height: 1px; background: col-hairline; }
+                        HorizontalLayout {
+                            height: 56px; spacing: 12px; cross-axis-alignment: center;
+                            Text { text: S.peer-relay; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                            Text { text: relay-summary; font-size: 14px * Theme.font-scale; color: col-text2; vertical-alignment: center; }
+                        }
+                    }
+                }
+                Text { text: S.constellation; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
                 Rectangle {
                     height: 300px; border-radius: 16px; background: col-surface;
-                    // Orbit rings: DHT reach (outer) + nearby (inner).
-                    Rectangle { x: (parent.width - 260px) / 2; y: 20px; width: 260px; height: 260px; border-radius: 130px; background: transparent; border-width: 1px; border-color: node-state == "ready" ? col-accent : col-muted; }
-                    Rectangle { x: (parent.width - 160px) / 2; y: 70px; width: 160px; height: 160px; border-radius: 80px; background: transparent; border-width: 1px; border-color: col-muted; }
-                    // You, centre star.
+                    accessible-role: image;
+                    accessible-label: S.constellation + ". " + constellation-dht-summary + ". " + constellation-bootstrap-summary + ". " + constellation-contacts-summary;
+                    Rectangle { x: (parent.width - 264px) / 2; y: 18px; width: 264px; height: 264px; border-radius: 132px; background: transparent; border-width: 1px; border-color: col-muted; }
+                    Rectangle { x: (parent.width - 176px) / 2; y: 62px; width: 176px; height: 176px; border-radius: 88px; background: transparent; border-width: 1px; border-color: col-muted; }
+                    Rectangle { x: (parent.width - 96px) / 2; y: 102px; width: 96px; height: 96px; border-radius: 48px; background: transparent; border-width: 1px; border-color: col-muted; }
+                    for node in constellation-nodes: Rectangle {
+                        width: node.kind == "contact" ? 34px : node.kind == "bootstrap" ? 18px : 14px;
+                        height: self.width;
+                        x: parent.width * node.x - self.width / 2;
+                        y: parent.height * node.y - self.height / 2;
+                        border-radius: self.width / 2;
+                        background: node.kind == "contact" ? Theme.avatar-colors[Math.mod(node.avatar-index, 8)] : node.healthy ? col-teal : col-amber;
+                        border-width: 2px; border-color: col-surface;
+                        if node.kind == "contact": Text { text: node.initial; font-size: 13px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    }
                     Rectangle {
                         x: parent.width / 2 - 26px; y: parent.height / 2 - 26px;
                         width: 52px; height: 52px; border-radius: 26px; background: col-accent;
-                        accessible-role: image; accessible-label: S.constellation-you;
                         Text { text: S.me; font-size: 13px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
-                Text { text: node-label; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                Text { text: constellation-dht-summary; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                Text { text: constellation-bootstrap-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                Text { text: constellation-contacts-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
                 Text { text: S.constellation-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                // ---- Online relay map (no offline mailbox) ----
-                Text { text: S.relay-map; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
-                Text { text: relay-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
-                if relay-helpers.length == 0: Text { text: S.relay-map-empty; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                for node in constellation-nodes: Rectangle {
+                    height: 56px; border-radius: 12px; background: col-surface;
+                    accessible-role: text;
+                    accessible-label: node.label + ". " + node.detail;
+                    HorizontalLayout {
+                        padding: 10px; spacing: 10px; cross-axis-alignment: center;
+                        Rectangle {
+                            width: 36px; height: 36px; border-radius: 18px;
+                            background: node.kind == "contact" ? Theme.avatar-colors[Math.mod(node.avatar-index, 8)] : node.healthy ? col-teal : col-amber;
+                            Text { text: node.initial; font-size: 13px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        VerticalLayout {
+                            alignment: center; spacing: 2px;
+                            Text { text: node.label; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
+                            Text { text: node.detail; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                        }
+                    }
+                }
                 for helper in relay-helpers: Rectangle {
                     height: 64px; border-radius: 12px; background: col-surface;
                     accessible-role: text;
@@ -12703,23 +12799,6 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                Text { text: S.relay-map-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                // ---- DHT mailbox health (measured, from Rust) ----
-                Text {
-                    text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
-                    accessible-role: text; accessible-label: dht-storage-health;
-                }
-                Text {
-                    text: story-dht-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
-                    accessible-role: text; accessible-label: story-dht-health;
-                }
-                // ---- QUIC BBR3 diagnostics (live figures) ----
-                Text { text: S.quic-diagnostics; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
-                Text {
-                    text: quic-diagnostics-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
-                    accessible-role: text; accessible-label: S.quic-diagnostics + ". " + quic-diagnostics-summary;
-                }
-                Text { text: S.quic-diagnostics-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 Rectangle {
                     height: 48px; background: col-raised; border-radius: 24px;
                     Text { text: S.settings; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
@@ -13220,6 +13299,14 @@ export component AppWindow inherits Window {
                     accessible-action-default => { root.open-emoji-sheet(true); } clicked => { root.open-emoji-sheet(true); } }
             }
         }
+        // Rows scroll inside the capped sheet: on a short
+        // screen the 0.92 cap used to clip Delete off the
+        // bottom with no way to reach it.
+        Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            VerticalLayout {
+                width: parent.width;
         if sheet-msg-queued && !sheet-msg-deleted: ActionRow { icon: "send"; label: S.send-now; clicked => { root.send-now-message(more-actions-for); more-actions-for = ""; } }
         if !sheet-msg-deleted: ActionRow { icon: "reply"; label: S.reply; clicked => { root.set-reply(more-actions-for); more-actions-for = ""; } }
         if sheet-msg-text && !sheet-msg-deleted: ActionRow { icon: "copy"; label: S.copy-message; clicked => { root.copy-message(more-actions-for); more-actions-for = ""; } }
@@ -13242,6 +13329,8 @@ export component AppWindow inherits Window {
             clicked => { if (sheet-delete-armed == "all") { root.delete-message(more-actions-for); more-actions-for = ""; sheet-delete-armed = ""; } else { sheet-delete-armed = "all"; } } }
         Text { text: S.delete-for-me-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap;
             x: 20px; width: root.width - 40px; height: 40px; }
+            }
+        }
     }
     // Full emoji sheet (Signal-style): categories, search,
     // recents, skin tone, virtualized 8-column grid. Composer
@@ -13432,7 +13521,7 @@ export component AppWindow inherits Window {
             x: 20px; width: root.width - 40px; height: 36px; vertical-alignment: center;
         }
         Flickable {
-            height: 400px;
+            vertical-stretch: 1;
             content-width: self.width;
             VerticalLayout {
                 width: parent.width;
@@ -13499,7 +13588,7 @@ export component AppWindow inherits Window {
             x: 20px; width: root.width - 40px; height: 28px;
         }
         Flickable {
-            height: 300px;
+            vertical-stretch: 1;
             content-width: self.width;
             VerticalLayout {
                 width: parent.width;
@@ -13550,7 +13639,8 @@ export component AppWindow inherits Window {
             vertical-alignment: center; overflow: elide;
         }
         Flickable {
-            height: 400px;
+            vertical-stretch: 1;
+            content-width: self.width;
             VerticalLayout {
                 padding-left: 20px; padding-right: 20px; spacing: 14px;
                 for row in route-rows: HorizontalLayout {
@@ -13594,6 +13684,15 @@ export component AppWindow inherits Window {
             Avatar { initial: sheet-chat-initial; color-index: sheet-chat-avatar-index; size: 44px; }
             Text { text: sheet-chat-name; font-size: 17px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; overflow: elide; }
         }
+        // Everything under the header scrolls: the sheet is
+        // capped at 0.92 of the screen, and without this the
+        // folder/mute rows at the bottom were clipped away
+        // unreachable on short displays.
+        Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            VerticalLayout {
+                width: parent.width;
         ActionRow { icon: "pin"; label: sheet-chat-pinned ? S.unpin-chat : S.pin-chat; clicked => { root.toggle-pin-chat(sheet-chat-name); sheet-chat-name = ""; } }
         ActionRow { icon: "archive"; label: sheet-chat-archived ? S.unarchive : S.archive; clicked => { root.archive-chat(sheet-chat-name); sheet-chat-name = ""; } }
         if sheet-chat-unread > 0: ActionRow { icon: "check"; label: S.mark-read; clicked => { root.mark-chat-read(sheet-chat-id); sheet-chat-name = ""; } }
@@ -13752,6 +13851,8 @@ export component AppWindow inherits Window {
                         Text { text: S.remove-from-folder; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-danger; vertical-alignment: center; } }
                     TouchArea { clicked => { root.move-chat-to-folder(sheet-chat-name, ""); sheet-chat-name = ""; } }
                 }
+            }
+        }
             }
         }
     }

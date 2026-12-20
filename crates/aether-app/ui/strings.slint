@@ -78,15 +78,10 @@ export global S {
     out property <string> node-ready: bn ? "নোড প্রস্তুত" : "Node ready";
     out property <string> node-searching: bn ? "পিয়ার খুঁজছে…" : "Finding peers…";
     out property <string> no-server: bn ? "কোনো সার্ভার নেই · P2P" : "No server · peer-to-peer";
+    out property <string> public-dht: bn ? "পাবলিক DHT" : "Public DHT";
     out property <string> constellation: bn ? "সংযোগ নক্ষত্রমণ্ডল" : "Connection constellation";
-    out property <string> constellation-you: bn ? "আপনি" : "You";
-    out property <string> constellation-note: bn ? "অনলাইন DHT পিয়ারদের আলাদা করে আঁকা হয় না — তাদের অবস্থান জানা নেই, ভুয়া অবস্থান দেখানো হয় না। LAN আবিষ্কার নেই।" : "Online DHT peers are not plotted individually — their position is unknown, and no fake position is shown. There is no LAN discovery.";
-    out property <string> relay-map: bn ? "অনলাইন রিলে মানচিত্র" : "Online relay map";
-    out property <string> relay-map-empty: bn ? "কাছে এখনো কোনো লাইভ রিলে স্বেচ্ছাসেবী দেখা যায়নি। অনলাইন পিয়ার রিলে হতে সম্মত হলে এখানে দেখা যাবে — সংখ্যার কোনো সীমা নেই। অফলাইন মেইলবক্স নেই।" : "No live relay volunteer seen online yet. Online peers who consented to relay appear here — there is no limit on how many. There is no offline mailbox.";
-    out property <string> relay-map-note: bn ? "প্রতিটি সারি সাম্প্রতিক লাইভ এনকাউন্টারের ভিত্তিতে। রিলে শুধু দুই পিয়ারই অনলাইন থাকলে সাহায্য করে; অফলাইন বার্তা জমা থাকে না। অবস্থান ভৌগোলিক নয় — কোনো লোকেশন সংগ্রহ করা হয় না।" : "Each row is a recent live encounter. A relay helps only while both peers are online; nothing is stored for later delivery. Positions are not geographic — no location is collected.";
-    out property <string> constellation-open: bn ? "সংযোগ নক্ষত্রমণ্ডল খুলুন" : "Open connection constellation";
-    out property <string> quic-diagnostics: bn ? "QUIC · BBR3 ডায়াগনস্টিক" : "QUIC · BBR3 diagnostics";
-    out property <string> quic-diagnostics-note: bn ? "সংখ্যাগুলো লাইভ সংযোগ থেকে সরাসরি পড়া — BBR3 নিজে যা রিপোর্ট করে। ইনবাউন্ড সংযোগ শুধু গোনা হয়, তাদের পথের হিসাব রাখা হয় না বলে RTT/উইন্ডো বানানো হয় না।" : "Figures are read live from the connections — what BBR3 itself reports. Inbound connections are only counted; their paths are not retained, so no RTT or window is invented for them.";
+    out property <string> constellation-note: bn ? "বাইরের বলয়: পাবলিক বুটস্ট্র্যাপ রাউটার · মাঝের বলয়: আসল DHT রাউটিং নোড (XOR দূরত্ব) · ভেতরে: অনলাইন কন্টাক্ট। অবস্থান ভৌগোলিক নয়।" : "Outer ring: public bootstrap routers · middle: real DHT routing nodes by XOR distance · inner: online contacts. Position is not geographic.";
+    out property <string> peer-relay: bn ? "পিয়ার রিলে" : "Peer relay";
     out property <string> delivery-route: bn ? "ডেলিভারি রুট" : "Delivery route";
     out property <string> message-journey: bn ? "বার্তার যাত্রা" : "Message journey";
     out property <string> send-now: bn ? "এখনই পাঠান" : "Send now";
