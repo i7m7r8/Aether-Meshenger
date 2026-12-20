@@ -1614,8 +1614,10 @@ impl MediaPipeline {
     /// frames, played 90", "No microphone · No audio heard from
     /// peer yet", "Peer audio arrived (40 frames) but the
     /// speaker never played it (3 playback errors)". The
-    /// pipeline's `last_error` is deliberately not appended: it
-    /// may hold a video warning, and the audio line stays audio.
+    /// pipeline's `last_error` is appended only to the
+    /// microphone-failing clause, where the mic loop is what
+    /// wrote it; elsewhere it may hold a video warning, and
+    /// the audio line stays audio.
     #[must_use]
     pub fn audio_status_text(&self) -> String {
         let stats = self.stats();
@@ -1623,10 +1625,14 @@ impl MediaPipeline {
         if stats.has_mic {
             if stats.sent_audio_packets == 0 {
                 if stats.mic_capture_errors > 0 || stats.mic_encode_errors > 0 {
-                    parts.push(format!(
+                    let mut clause = format!(
                         "Microphone failing ({} capture, {} encode errors) — nothing sent",
                         stats.mic_capture_errors, stats.mic_encode_errors
-                    ));
+                    );
+                    if let Some(error) = self.last_error() {
+                        clause.push_str(&format!(" · {error}"));
+                    }
+                    parts.push(clause);
                 } else {
                     parts.push("Mic on · nothing sent yet".to_string());
                 }
@@ -1761,8 +1767,6 @@ pub(crate) fn mic_loop(
         pipeline.set_error("Opus encoder could not be created".to_string());
         return;
     };
-    let in_rate = mic.input_sample_rate();
-    let in_channels = mic.input_channels();
     let mut sequence: u16 = 0;
     let mut timestamp: u32 = 0;
     // Last adaptive (audio bps, loss %) applied to the Opus
@@ -1781,15 +1785,32 @@ pub(crate) fn mic_loop(
                 let _ = opus.set_expected_loss_percent(target.1);
             }
         }
-        let Ok(frame) = mic.capture_frame() else {
-            // A failing microphone must be counted, not spun on
-            // silently: repeated capture errors with zero sent
-            // packets is the "call connects, nobody hears me"
-            // failure, and the counters are what prove it.
-            pipeline.mic_capture_errors.fetch_add(1, Ordering::Release);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            continue;
+        let frame = match mic.capture_frame() {
+            Ok(frame) => frame,
+            Err(error) => {
+                // A failing microphone must be counted, not spun
+                // on silently: repeated capture errors with zero
+                // sent packets is the "call connects, nobody
+                // hears me" failure, and the counters are what
+                // prove it. The exact backend error is kept too
+                // (first failure, then every fiftieth) — a bare
+                // count cannot tell a starved AAudio stream from
+                // a disconnected device.
+                let previous = pipeline.mic_capture_errors.fetch_add(1, Ordering::Release);
+                if previous == 0 || previous % 50 == 49 {
+                    pipeline.set_error(format!("microphone capture failing: {error}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
         };
+        // Re-read per frame: a microphone reopen (route change,
+        // fallback-ladder step) may negotiate a different rate
+        // or channel count mid-call, and resampling from the
+        // format reported at open would garble every frame
+        // after it.
+        let in_rate = mic.input_sample_rate();
+        let in_channels = mic.input_channels();
         // The mute gate spans the mute check, the encode and the
         // send: `set_muted` takes the same lock, so a mute can
         // never land between the check and the send and let one

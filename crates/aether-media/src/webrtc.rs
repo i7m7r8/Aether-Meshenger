@@ -2,19 +2,18 @@
 //!
 //! Signalling (offer / answer / ICE exchange) is carried over the
 //! P2P messaging layer — there is no call server. ICE uses the
-//! servers in [`IceConfig`]: by default there are none at all —
-//! calls gather host candidates (direct and LAN addresses, plus
-//! addresses learned from the peer via invite / DHT exchange) and
-//! contact no third-party server. STUN is strictly opt-in: when
-//! the user turns it on, ICE also asks the public Google STUN
-//! server `stun:stun.l.google.com:19302`, which only ever learns
-//! the peers' public addresses for NAT discovery — no media is
-//! relayed through it and no account or registration is involved.
-//! A TURN server is used only when the user configures one
-//! (URL + username + credential in the encrypted settings); with
-//! `relay_only` the connection is forced through that TURN relay.
-//! With no TURN configured, calls are direct only (plus opt-in
-//! STUN when the user enables it).
+//! servers in [`IceConfig`]: by default the public STUN servers
+//! in [`DEFAULT_STUN_URLS`] (Google + Cloudflare), so calls gather
+//! server-reflexive (srflx) candidates and can cross NAT without
+//! any setup — the same public STUN hosts the DHT-mode bind probe
+//! already asks for this device's public address at launch. STUN
+//! only ever learns the peers' public addresses for NAT
+//! discovery — no media is relayed through it and no account or
+//! registration is involved. The user can turn STUN off in
+//! Settings (host candidates only), and a TURN server is used
+//! only when the user configures one (URL + username + credential
+//! in the encrypted settings); with `relay_only` the connection
+//! is forced through that TURN relay and STUN is suppressed.
 //!
 //! `CallEventHandler` forwards every gathered ICE candidate over
 //! the signalling channel as `CallSignaling::IceCandidate`, and
@@ -51,13 +50,24 @@ use aether_crypto::SecretString;
 
 use crate::{MediaError, Result};
 
-/// The public STUN server used ONLY when the user explicitly opts
-/// into STUN in Settings (off by default). It learns the peers'
-/// public addresses while gathering candidates; no media is
-/// relayed through it, and it needs no account. The app never
-/// contacts it — or any other third-party server — for calls
-/// unless the user turns STUN on or configures a TURN server.
+/// The first default public STUN server. Kept under its old
+/// name for call sites that name a single server; the full
+/// default set is [`DEFAULT_STUN_URLS`].
 pub const OPT_IN_STUN_URL: &str = "stun:stun.l.google.com:19302";
+
+/// Default public STUN servers for calls, on unless the user
+/// turns STUN off in Settings or enables always-relay. Two
+/// independent providers (Google, Cloudflare) plus a second
+/// Google host, so one unreachable server does not leave a
+/// call with host candidates only behind NAT. These are the
+/// same hosts the DHT-mode bind probe uses
+/// (`aether_p2p::stun::DEFAULT_STUN_SERVERS`); they learn only
+/// the device's public address, never call content or media.
+pub const DEFAULT_STUN_URLS: [&str; 3] = [
+    OPT_IN_STUN_URL,
+    "stun:stun.cloudflare.com:3478",
+    "stun:stun1.l.google.com:19302",
+];
 
 /// A user-configured TURN server (relay). All three fields come
 /// from the encrypted settings store; an empty URL means "no
@@ -82,11 +92,11 @@ impl TurnConfig {
 
 /// ICE server configuration for one peer connection.
 ///
-/// Zero server contact by default: `stun_urls` is empty (no
-/// STUN, no TURN) — calls gather host candidates only (direct +
-/// LAN addresses, plus addresses learned from the peer). STUN is
-/// opt-in only — see [`IceConfig::with_opt_in_stun`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// The default carries [`DEFAULT_STUN_URLS`] so calls gather
+/// srflx candidates and cross NAT out of the box; an empty
+/// `stun_urls` (see [`IceConfig::direct_only`], or STUN turned
+/// off in Settings) means host candidates only.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IceConfig {
     /// STUN server URLs used for NAT discovery. Empty means
     /// "direct (host candidates) only".
@@ -100,27 +110,39 @@ pub struct IceConfig {
     pub relay_only: bool,
 }
 
-impl IceConfig {
-    /// ICE configuration with no servers at all: direct
-    /// host-candidate connections only, no third-party contact.
-    /// This is the default; kept as an explicit name so call
-    /// sites can say they mean "direct only" on purpose.
-    #[must_use]
-    pub fn direct_only() -> Self {
-        Self::default()
-    }
-
-    /// ICE configuration with the opt-in public STUN server
-    /// ([`OPT_IN_STUN_URL`]) for NAT discovery, and nothing else.
-    /// Use only when the user explicitly turned STUN on in
-    /// Settings; never as a default.
-    #[must_use]
-    pub fn with_opt_in_stun() -> Self {
+impl Default for IceConfig {
+    /// Default ICE: public STUN ([`DEFAULT_STUN_URLS`]) for
+    /// srflx NAT discovery, no TURN, not relay-only.
+    fn default() -> Self {
         Self {
-            stun_urls: vec![OPT_IN_STUN_URL.to_string()],
+            stun_urls: DEFAULT_STUN_URLS.iter().map(ToString::to_string).collect(),
             turn: TurnConfig::default(),
             relay_only: false,
         }
+    }
+}
+
+impl IceConfig {
+    /// ICE configuration with no servers at all: direct
+    /// host-candidate connections only, no third-party contact.
+    /// Explicit opt-out (STUN off in Settings, tests); never
+    /// the silent default, or calls behind NAT cannot connect.
+    #[must_use]
+    pub fn direct_only() -> Self {
+        Self {
+            stun_urls: Vec::new(),
+            turn: TurnConfig::default(),
+            relay_only: false,
+        }
+    }
+
+    /// ICE configuration with the default public STUN servers
+    /// ([`DEFAULT_STUN_URLS`]) for NAT discovery, and nothing
+    /// else. Same as [`IceConfig::default`]; kept under its
+    /// old name for existing call sites.
+    #[must_use]
+    pub fn with_opt_in_stun() -> Self {
+        Self::default()
     }
 
     /// Validate user-configured ICE servers. A malformed TURN
@@ -890,8 +912,8 @@ fn local_track(
 }
 
 /// Create a WebRTC peer connection with the default ICE
-/// configuration (direct host candidates only — no STUN, no
-/// TURN, no third-party server contacted). `signalling`
+/// configuration (public STUN for srflx NAT discovery, no
+/// TURN). `signalling`
 /// receives every gathered ICE candidate as
 /// `CallSignaling::IceCandidate`; pass `None` to gather without
 /// forwarding. Returns an `Arc<dyn PeerConnection>` so the initiator
@@ -2975,34 +2997,44 @@ mod tests {
     }
 
     #[test]
-    fn ice_config_defaults_to_no_servers() {
-        // Zero server contact by default: no STUN, no TURN.
-        // Calls gather host candidates only.
+    fn ice_config_defaults_to_public_stun() {
+        // Production default: public STUN (two providers) so
+        // calls gather srflx candidates and cross NAT with no
+        // setup. No TURN, not relay-only.
         let config = IceConfig::default();
-        assert_eq!(config.stun_urls, Vec::<String>::new());
+        assert_eq!(
+            config.stun_urls,
+            DEFAULT_STUN_URLS
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        );
         assert!(!config.turn.is_configured());
         assert!(!config.use_relay_only());
+        let servers = config.ice_servers();
+        assert_eq!(servers.len(), DEFAULT_STUN_URLS.len());
+        for (server, url) in servers.iter().zip(DEFAULT_STUN_URLS) {
+            assert_eq!(server.urls, vec![url.to_string()]);
+            assert_eq!(server.username, "");
+        }
+        // `direct_only` is the explicit opt-out: no servers.
+        let direct = IceConfig::direct_only();
+        assert_eq!(direct.stun_urls, Vec::<String>::new());
         assert_eq!(
-            config.ice_servers(),
+            direct.ice_servers(),
             [] as [webrtc::peer_connection::RTCIceServer; 0]
         );
-        // `direct_only` is the same configuration, spelled out.
-        assert_eq!(IceConfig::direct_only(), config);
     }
 
     #[test]
     fn ice_config_opt_in_stun_uses_public_stun() {
-        // STUN is available when explicitly opted into — and
-        // only then. The opt-in server is the public Google
-        // STUN server, used for NAT discovery only.
+        // The legacy name resolves to the default public STUN
+        // set (Google + Cloudflare), NAT discovery only.
         let config = IceConfig::with_opt_in_stun();
-        assert_eq!(config.stun_urls, vec![OPT_IN_STUN_URL.to_string()]);
+        assert_eq!(config, IceConfig::default());
+        assert_eq!(config.stun_urls[0], OPT_IN_STUN_URL);
         assert!(!config.turn.is_configured());
         assert!(!config.use_relay_only());
-        let servers = config.ice_servers();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].urls, vec![OPT_IN_STUN_URL.to_string()]);
-        assert_eq!(servers[0].username, "");
     }
 
     #[test]

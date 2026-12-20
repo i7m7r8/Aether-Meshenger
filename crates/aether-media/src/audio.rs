@@ -822,26 +822,34 @@ impl AudioDevice {
         self.output_name.as_deref()
     }
 
-    /// Negotiated input sample rate in Hz.
+    /// Negotiated input sample rate in Hz. Live from the
+    /// microphone: a reopen (route change, fallback ladder)
+    /// may renegotiate mid-stream, and a cached rate would
+    /// resample every later frame wrong.
     #[must_use]
     pub fn input_sample_rate(&self) -> u32 {
-        self.input_sample_rate
+        self.mic
+            .as_ref()
+            .map_or(self.input_sample_rate, |mic| mic.input_sample_rate())
     }
 
-    /// Negotiated input channel count.
+    /// Negotiated input channel count, live like
+    /// [`Self::input_sample_rate`].
     #[must_use]
     pub fn input_channels(&self) -> u16 {
-        self.input_channels
+        self.mic
+            .as_ref()
+            .map_or(self.input_channels, |mic| mic.input_channels())
     }
 
     /// Samples in one `capture_frame` result: 20 ms of interleaved
     /// i16 at the negotiated rate and channel count.
     #[must_use]
     pub fn frame_len(&self) -> usize {
-        let per_channel = self.input_sample_rate / 1000 * AUDIO_FRAME_MILLIS;
+        let per_channel = self.input_sample_rate() / 1000 * AUDIO_FRAME_MILLIS;
         usize::try_from(per_channel)
             .unwrap_or(usize::MAX)
-            .saturating_mul(usize::from(self.input_channels))
+            .saturating_mul(usize::from(self.input_channels()))
     }
 
     /// Read one 20 ms frame of interleaved i16 PCM from the input.

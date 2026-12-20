@@ -10,9 +10,9 @@
 //!   otherwise. See `video.rs`.
 //! - Calls: WebRTC via the `webrtc` crate (0.21, `PeerConnectionBuilder`
 //!   API), with signalling carried over the P2P messaging layer —
-//!   there is no call server. ICE contacts no server by default
-//!   (host candidates only); STUN is strictly opt-in in Settings
-//!   and TURN is used only when the user configures one. See `webrtc.rs`.
+//!   there is no call server. ICE uses public STUN by default
+//!   (srflx NAT discovery; can be turned off in Settings) and
+//!   TURN only when the user configures one. See `webrtc.rs`.
 //! - Capture: real backends behind the `VideoCapture` /
 //!   `ScreenCapture` traits — `NokhwaCamera` (nokhwa) for cameras
 //!   and `XcapScreen` (xcap) for screens on desktop;
@@ -246,8 +246,8 @@ pub use vpn::{
     parse_ipv4, virtual_ip_for_peer,
 };
 pub use webrtc::{
-    CallEventHandler, CallSignaling, IceConfig, OPT_IN_STUN_URL, RemoteTrackPayload,
-    RemoteTrackSink, SdpOffer, TurnConfig, add_audio_track, add_video_track,
+    CallEventHandler, CallSignaling, DEFAULT_STUN_URLS, IceConfig, OPT_IN_STUN_URL,
+    RemoteTrackPayload, RemoteTrackSink, SdpOffer, TurnConfig, add_audio_track, add_video_track,
     collect_counter_snapshot, create_answer, create_ice_restart_offer, create_offer,
     create_peer_connection, create_peer_connection_configured, create_peer_connection_with_sink,
     handle_answer, handle_ice_candidate, remote_ice_candidate_allowed, rollback_local_offer,

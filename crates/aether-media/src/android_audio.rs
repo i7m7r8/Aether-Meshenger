@@ -40,11 +40,14 @@
 //!
 //! A stream that dies mid-call (route change, device switch,
 //! Bluetooth connect) is reopened once per `capture_frame` /
-//! `play_pcm` call, same negotiated format, and the read /
-//! write retried — a dead stream must not silence the rest of
-//! the call, and a reopen that negotiates a different format
-//! is refused (the pipeline resamples from the format reported
-//! at open).
+//! `play_pcm` call and the read / write retried — a dead
+//! stream must not silence the rest of the call. The
+//! microphone walks a fallback ladder of configurations,
+//! probe-reading each rung, because a fixed low-latency stereo
+//! request opens cleanly on HALs that then never deliver a
+//! sample for it; a reopen may therefore negotiate a different
+//! format, and callers re-read the reported rate / channels
+//! per frame.
 //!
 //! This module is Android-only (`#[cfg(target_os = "android")]`
 //! in `lib.rs`); it cannot be exercised on a host build, and the
@@ -53,10 +56,12 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use ndk::audio::{
-    AudioDirection, AudioFormat, AudioPerformanceMode, AudioStream, AudioStreamBuilder,
+    AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStream,
+    AudioStreamBuilder, AudioStreamState,
 };
 
 use crate::audio::{AUDIO_FRAME_MILLIS, MicSource, OPUS_SAMPLE_RATE, SpeakerSink};
@@ -76,56 +81,278 @@ fn audio_unavailable(error: ndk::audio::AudioError) -> MediaError {
     MediaError::AudioUnavailable(error.to_string())
 }
 
-/// Open an AAudio input stream for the microphone.
+/// How long stream start may take before the stream counts as
+/// dead. `request_start` is asynchronous: reading before the
+/// stream reaches `Started` fails with `InvalidState` on some
+/// HALs, and a stream stuck in `Starting` never delivers a
+/// sample — both used to surface as an endless capture-error
+/// count with no recovery.
+const START_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long the open-time probe waits for the first samples.
+/// A stream that opens and starts but delivers nothing (a
+/// route / preset / performance-mode combination the HAL
+/// accepts on paper and then starves) is exactly the
+/// "microphone failing, nothing sent" device report, so open
+/// success alone is not proof the microphone works.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Frames the probe asks for: 10 ms at 48 kHz, small enough
+/// that a delivering stream answers immediately.
+const PROBE_FRAMES: usize = 480;
+
+/// Start a stream and wait until it is actually `Started`.
+fn start_stream(stream: &AudioStream) -> Result<()> {
+    stream.request_start().map_err(audio_unavailable)?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        match stream.state() {
+            AudioStreamState::Started => return Ok(()),
+            AudioStreamState::Disconnected
+            | AudioStreamState::Stopped
+            | AudioStreamState::Closed
+            | AudioStreamState::Closing => {
+                return Err(MediaError::AudioUnavailable(format!(
+                    "audio stream entered {:?} state on start",
+                    stream.state()
+                )));
+            }
+            state => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(MediaError::AudioUnavailable(format!(
+                        "audio stream stuck in {state:?} state on start"
+                    )));
+                }
+                let wait_nanos = i64::try_from(remaining.as_nanos()).unwrap_or(i64::MAX);
+                // A timeout here just means "still starting";
+                // the deadline above bounds the loop.
+                let _ = stream.wait_for_state_change(state, wait_nanos);
+            }
+        }
+    }
+}
+
+/// One rung of the input fallback ladder. `None` leaves the
+/// choice to the device, which is the most compatible request
+/// AAudio accepts.
+#[derive(Clone, Copy)]
+struct InputConfig {
+    sample_rate: Option<i32>,
+    channels: Option<i32>,
+    performance: AudioPerformanceMode,
+}
+
+/// Input configurations tried in order, best first.
 ///
-/// Deliberately uses only the AAudio calls available from API 26
-/// (the app's minSdk): the `VoiceCommunication` input preset and
-/// the usage / content-type setters are API 28 in the `ndk`
-/// crate, so requesting them would break the stream open (or the
-/// library load) on API 26/27 devices. The pipeline resamples
-/// whatever the device negotiates, so the stream still works;
-/// device echo cancellation is simply not requested.
-///
-/// # Errors
-///
-/// Returns `MediaError::AudioUnavailable` when the stream cannot
-/// be opened or started.
-fn open_input_stream() -> Result<AudioStream> {
-    let stream = AudioStreamBuilder::new()
+/// The single fixed request this replaces (48 kHz stereo,
+/// low-latency) opens cleanly on hardware whose HAL then never
+/// delivers a sample for it — many phones only run their
+/// low-latency capture path mono, and some starve a stereo
+/// low-latency input entirely — so every rung is probe-read
+/// before it is accepted, and the ladder ends at a fully
+/// device-chosen stream. The pipeline resamples whatever
+/// format wins to 48 kHz stereo, so a mono or 44.1 kHz winner
+/// loses nothing for a voice call.
+const INPUT_LADDER: [InputConfig; 4] = [
+    InputConfig {
+        sample_rate: Some(OPUS_SAMPLE_RATE as i32),
+        channels: Some(2),
+        performance: AudioPerformanceMode::LowLatency,
+    },
+    InputConfig {
+        sample_rate: Some(OPUS_SAMPLE_RATE as i32),
+        channels: Some(1),
+        performance: AudioPerformanceMode::LowLatency,
+    },
+    InputConfig {
+        sample_rate: Some(OPUS_SAMPLE_RATE as i32),
+        channels: Some(1),
+        performance: AudioPerformanceMode::None,
+    },
+    InputConfig {
+        sample_rate: None,
+        channels: None,
+        performance: AudioPerformanceMode::None,
+    },
+];
+
+/// An opened input stream plus the samples its probe read
+/// already captured (kept, so no audio is dropped) and the
+/// ladder rung that produced it.
+struct OpenedInput {
+    stream: AudioStream,
+    probe_samples: Vec<i16>,
+    config_index: usize,
+}
+
+/// Open and start one ladder rung. Only API-26 AAudio calls
+/// are used (see the module docs): no input preset, usage or
+/// content type.
+fn try_open_input(config: InputConfig) -> Result<AudioStream> {
+    let mut builder = AudioStreamBuilder::new()
         .map_err(audio_unavailable)?
         .direction(AudioDirection::Input)
-        .sample_rate(OPUS_SAMPLE_RATE as i32)
-        .channel_count(2)
         .format(AudioFormat::PCM_I16)
-        .performance_mode(AudioPerformanceMode::LowLatency)
-        .open_stream()
-        .map_err(audio_unavailable)?;
-    stream.request_start().map_err(audio_unavailable)?;
+        .sharing_mode(AudioSharingMode::Shared)
+        .performance_mode(config.performance);
+    if let Some(rate) = config.sample_rate {
+        builder = builder.sample_rate(rate);
+    }
+    if let Some(channels) = config.channels {
+        builder = builder.channel_count(channels);
+    }
+    let stream = builder.open_stream().map_err(audio_unavailable)?;
+    if stream.format() != AudioFormat::PCM_I16 {
+        return Err(MediaError::AudioUnavailable(format!(
+            "microphone negotiated non-i16 format {:?}",
+            stream.format()
+        )));
+    }
+    start_stream(&stream)?;
     Ok(stream)
+}
+
+/// Read the first samples from a freshly started input
+/// stream, proving it actually delivers. Silence counts:
+/// a muted or permission-silenced microphone still delivers
+/// frames, and that is a working stream.
+fn probe_input(stream: &AudioStream, channels: u16) -> Result<Vec<i16>> {
+    let channels = usize::from(channels.max(1));
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(MediaError::AudioUnavailable(
+                "microphone stream delivered no samples".to_string(),
+            ));
+        }
+        let mut buf = vec![0i16; PROBE_FRAMES.saturating_mul(channels)];
+        let timeout_nanos = i64::try_from(remaining.as_nanos()).unwrap_or(i64::MAX);
+        // Safety: `buf` holds exactly `PROBE_FRAMES * channels`
+        // samples and AAudio writes at most that many.
+        let read = unsafe {
+            stream.read(
+                buf.as_mut_ptr().cast::<c_void>(),
+                i32::try_from(PROBE_FRAMES).unwrap_or(0),
+                timeout_nanos,
+            )
+        };
+        match read {
+            Ok(0) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(frames) => {
+                let got = usize::try_from(frames)
+                    .unwrap_or(0)
+                    .min(PROBE_FRAMES)
+                    .saturating_mul(channels);
+                buf.truncate(got);
+                return Ok(buf);
+            }
+            Err(error) => return Err(audio_unavailable(error)),
+        }
+    }
+}
+
+/// Open the microphone, walking the fallback ladder from
+/// `start_index` (wrapping) until a rung probe-reads
+/// successfully.
+///
+/// If every rung opens but none delivers (microphone held by
+/// another app, route not ready yet), the first opened stream
+/// is returned anyway: the capture loop's reopen path keeps
+/// retrying the ladder, so a transient blockage recovers
+/// mid-call instead of failing the call at setup. Only when
+/// no rung even opens is this an error.
+fn open_input_stream(start_index: usize) -> Result<OpenedInput> {
+    let mut first_opened: Option<OpenedInput> = None;
+    let mut last_error: Option<MediaError> = None;
+    for step in 0..INPUT_LADDER.len() {
+        let config_index = (start_index + step) % INPUT_LADDER.len();
+        let stream = match try_open_input(INPUT_LADDER[config_index]) {
+            Ok(stream) => stream,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let (_, channels) = negotiated(&stream);
+        match probe_input(&stream, channels) {
+            Ok(probe_samples) => {
+                return Ok(OpenedInput {
+                    stream,
+                    probe_samples,
+                    config_index,
+                });
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if first_opened.is_none() {
+                    first_opened = Some(OpenedInput {
+                        stream,
+                        probe_samples: Vec::new(),
+                        config_index,
+                    });
+                }
+            }
+        }
+    }
+    match first_opened {
+        Some(opened) => Ok(opened),
+        None => Err(last_error.unwrap_or_else(|| {
+            MediaError::AudioUnavailable("no microphone stream could be opened".to_string())
+        })),
+    }
 }
 
 /// Open an AAudio output stream for the speaker.
 ///
-/// Same API-26 restriction as [`open_input_stream`]: no usage /
+/// Same API-26 restriction as the input ladder: no usage /
 /// content-type setters (API 28), so the stream is plain
-/// playback; the call pipeline still routes remote audio to it.
+/// playback; the call pipeline still routes remote audio to
+/// it. Falls back from low-latency stereo to a device-chosen
+/// stream when the preferred request cannot open or start.
 ///
 /// # Errors
 ///
-/// Returns `MediaError::AudioUnavailable` when the stream cannot
-/// be opened or started.
+/// Returns `MediaError::AudioUnavailable` when no output
+/// stream can be opened or started.
 fn open_output_stream() -> Result<AudioStream> {
-    let stream = AudioStreamBuilder::new()
-        .map_err(audio_unavailable)?
-        .direction(AudioDirection::Output)
-        .sample_rate(OPUS_SAMPLE_RATE as i32)
-        .channel_count(2)
-        .format(AudioFormat::PCM_I16)
-        .performance_mode(AudioPerformanceMode::LowLatency)
-        .open_stream()
-        .map_err(audio_unavailable)?;
-    stream.request_start().map_err(audio_unavailable)?;
-    Ok(stream)
+    let mut last_error: Option<MediaError> = None;
+    for (rate, channels, performance) in [
+        (
+            Some(OPUS_SAMPLE_RATE as i32),
+            Some(2),
+            AudioPerformanceMode::LowLatency,
+        ),
+        (None, None, AudioPerformanceMode::None),
+    ] {
+        let mut builder = AudioStreamBuilder::new()
+            .map_err(audio_unavailable)?
+            .direction(AudioDirection::Output)
+            .format(AudioFormat::PCM_I16)
+            .sharing_mode(AudioSharingMode::Shared)
+            .performance_mode(performance);
+        if let Some(rate) = rate {
+            builder = builder.sample_rate(rate);
+        }
+        if let Some(channels) = channels {
+            builder = builder.channel_count(channels);
+        }
+        match builder.open_stream().map_err(audio_unavailable) {
+            Ok(stream) if stream.format() == AudioFormat::PCM_I16 => match start_stream(&stream) {
+                Ok(()) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            },
+            Ok(stream) => {
+                last_error = Some(MediaError::AudioUnavailable(format!(
+                    "speaker negotiated non-i16 format {:?}",
+                    stream.format()
+                )));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        MediaError::AudioUnavailable("no speaker stream could be opened".to_string())
+    }))
 }
 
 /// Negotiated (rate, channels) of an open stream, with sane
@@ -157,6 +384,10 @@ pub struct AndroidMic {
     pending: VecDeque<i16>,
     sample_rate: u32,
     channels: u16,
+    /// Ladder rung the current stream came from; a reopen
+    /// starts walking from the next rung so a configuration
+    /// that just starved is not retried first.
+    config_index: usize,
 }
 
 // Safety: `AAudioStream` is an opaque handle; AAudio stream I/O
@@ -172,38 +403,78 @@ impl AndroidMic {
     ///
     /// # Errors
     ///
-    /// Returns `MediaError::AudioUnavailable` when the AAudio
-    /// input stream cannot be opened or started.
+    /// Returns `MediaError::AudioUnavailable` when no AAudio
+    /// input stream can be opened at all. A stream that opens
+    /// but does not deliver yet is not an error here — the
+    /// capture loop keeps reopening down the ladder.
     pub fn new() -> Result<Self> {
-        let stream = open_input_stream()?;
-        let (sample_rate, channels) = negotiated(&stream);
+        let opened = open_input_stream(0)?;
+        let (sample_rate, channels) = negotiated(&opened.stream);
         Ok(Self {
-            stream,
-            pending: VecDeque::new(),
+            stream: opened.stream,
+            pending: opened.probe_samples.into(),
             sample_rate,
             channels,
+            config_index: opened.config_index,
         })
+    }
+
+    /// Replace the current stream with the next ladder rung
+    /// that delivers (or the first that opens). The negotiated
+    /// format may change; pending samples from the old format
+    /// are dropped and callers re-read
+    /// `input_sample_rate` / `input_channels` per frame.
+    fn reopen(&mut self) -> Result<()> {
+        let opened = open_input_stream(self.config_index + 1)?;
+        let (sample_rate, channels) = negotiated(&opened.stream);
+        self.stream = opened.stream;
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        self.config_index = opened.config_index;
+        self.pending.clear();
+        self.pending.extend(opened.probe_samples);
+        Ok(())
     }
 }
 
 impl MicSource for AndroidMic {
     fn capture_frame(&mut self) -> Result<Vec<i16>> {
-        let want = self.frame_len();
-        let deadline = Instant::now() + CAPTURE_TIMEOUT;
-        let channels = usize::from(self.channels);
+        let mut deadline = Instant::now() + CAPTURE_TIMEOUT;
         // One reopen per call: a stream that dies on every read
-        // must not spin stream opens until the deadline.
+        // must not spin stream opens until the deadline. The
+        // reopen walks the fallback ladder, so a configuration
+        // the HAL starves is replaced, not retried forever —
+        // and a plain read timeout reopens too, because a
+        // started stream that delivers nothing for a whole
+        // capture window is dead in every way that matters
+        // (route change, preset starvation, device switch),
+        // even when AAudio never reports an error for it.
         let mut reopened = false;
-        while self.pending.len() < want {
+        loop {
+            let want = self.frame_len();
+            if self.pending.len() >= want {
+                return Ok(self.pending.drain(..want).collect());
+            }
+            let channels = usize::from(self.channels.load(Ordering::Acquire));
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(MediaError::AudioUnavailable(
-                    "timed out waiting for audio input".to_string(),
-                ));
+                if reopened {
+                    return Err(MediaError::AudioUnavailable(
+                        "timed out waiting for audio input".to_string(),
+                    ));
+                }
+                reopened = true;
+                self.reopen()?;
+                deadline = Instant::now() + CAPTURE_TIMEOUT;
+                continue;
             }
             let need_frames = ((want - self.pending.len()) / channels).min(MAX_FFI_FRAMES);
             if need_frames == 0 {
-                break;
+                // A partial frame is pending and the format
+                // changed under it; drop it rather than return
+                // a short frame the resampler would pad wrong.
+                self.pending.clear();
+                continue;
             }
             let mut buf = vec![0i16; need_frames.saturating_mul(channels)];
             let timeout_nanos = i64::try_from(remaining.as_nanos()).unwrap_or(i64::MAX);
@@ -221,7 +492,6 @@ impl MicSource for AndroidMic {
             match read {
                 Ok(0) => {
                     std::thread::sleep(Duration::from_millis(1));
-                    continue;
                 }
                 Ok(frames) => {
                     // Never trust the HAL to stay inside the
@@ -232,38 +502,16 @@ impl MicSource for AndroidMic {
                         .saturating_mul(channels);
                     self.pending.extend(buf.iter().take(got).copied());
                 }
-                // A dead stream (route change, device switch,
-                // Bluetooth connect) must not silence the rest
-                // of the call: reopen once, same format, and
-                // retry the read. A reopen that negotiates a
-                // different rate / channel count is refused —
-                // the pipeline resamples from the format this
-                // mic reported at open, and the pending samples
-                // are in that format — so the error stands and
-                // the mic loop retries on the next frame.
                 Err(error) => {
                     if reopened {
                         return Err(audio_unavailable(error));
                     }
                     reopened = true;
-                    let same_format = open_input_stream().is_ok_and(|stream| {
-                        let (rate, stream_channels) = negotiated(&stream);
-                        if rate == self.sample_rate && stream_channels == self.channels {
-                            self.stream = stream;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if same_format {
-                        continue;
-                    }
-                    return Err(audio_unavailable(error));
+                    self.reopen()?;
+                    deadline = Instant::now() + CAPTURE_TIMEOUT;
                 }
             }
         }
-        let take = want.min(self.pending.len());
-        Ok(self.pending.drain(..take).collect())
     }
 
     fn frame_len(&self) -> usize {
@@ -293,8 +541,10 @@ pub struct AndroidSpeaker {
     /// on a route change, under the same `write_lock` that
     /// serialises all writes.
     stream: Mutex<AudioStream>,
-    sample_rate: u32,
-    channels: u16,
+    /// Negotiated format; atomics because a reopen may land
+    /// on a different format and `play_pcm` takes `&self`.
+    sample_rate: AtomicU32,
+    channels: AtomicU16,
     /// Serialises `write` calls: `play_pcm` may be called from
     /// the remote-audio task and (for the ringtone) from another
     /// thread, and AAudio writes must not interleave.
@@ -324,8 +574,8 @@ impl AndroidSpeaker {
         let (sample_rate, channels) = negotiated(&stream);
         Ok(Self {
             stream: Mutex::new(stream),
-            sample_rate,
-            channels,
+            sample_rate: AtomicU32::new(sample_rate),
+            channels: AtomicU16::new(channels),
             write_lock: Mutex::new(()),
         })
     }
@@ -350,13 +600,13 @@ impl SpeakerSink for AndroidSpeaker {
         // negotiated rate/channels (see `output_sample_rate` /
         // `output_channels` below), so the frames written here
         // are in the stream's own format.
-        let channels = usize::from(self.channels);
+        let channels = usize::from(self.channels.load(Ordering::Acquire));
         let total_frames = samples.len() / channels;
         let mut written_frames = 0usize;
         // One reopen per call, as for the microphone: a dead
         // stream (route change, device switch) is reopened
-        // once, same format, and the write retried — a stream
-        // that dies on every write must not spin stream opens.
+        // once and the write retried when the format held — a
+        // stream that dies on every write must not spin opens.
         let mut reopened = false;
         while written_frames < total_frames {
             let offset = written_frames.saturating_mul(channels);
@@ -367,7 +617,7 @@ impl SpeakerSink for AndroidSpeaker {
             let duration_nanos = i64::try_from(frames_left)
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1_000_000_000)
-                / i64::from(self.sample_rate.max(1));
+                / i64::from(self.sample_rate.load(Ordering::Acquire).max(1));
             let timeout_nanos = 50_000_000i64.saturating_add(duration_nanos);
             // Safety: `samples[offset..]` is live for the whole
             // call and holds at least `frames_left * channels`
@@ -393,14 +643,20 @@ impl SpeakerSink for AndroidSpeaker {
                         return Err(audio_unavailable(error));
                     }
                     reopened = true;
+                    // Install whatever reopened, even at a
+                    // different format: the caller resamples
+                    // per call from the reported format, so
+                    // the next `play_pcm` is correct. Only a
+                    // same-format reopen may retry this call —
+                    // `samples` are in the old format.
                     let same_format = open_output_stream().is_ok_and(|new_stream| {
                         let (rate, stream_channels) = negotiated(&new_stream);
-                        if rate == self.sample_rate && stream_channels == self.channels {
-                            *stream = new_stream;
-                            true
-                        } else {
-                            false
-                        }
+                        let same = rate == self.sample_rate.load(Ordering::Acquire)
+                            && usize::from(stream_channels) == channels;
+                        *stream = new_stream;
+                        self.sample_rate.store(rate, Ordering::Release);
+                        self.channels.store(stream_channels, Ordering::Release);
+                        same
                     });
                     if same_format {
                         continue;
@@ -417,10 +673,10 @@ impl SpeakerSink for AndroidSpeaker {
     }
 
     fn output_sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.sample_rate.load(Ordering::Acquire)
     }
 
     fn output_channels(&self) -> u16 {
-        self.channels
+        self.channels.load(Ordering::Acquire)
     }
 }
