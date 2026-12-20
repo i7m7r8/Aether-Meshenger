@@ -76,7 +76,17 @@ use uuid::Uuid;
 
 /// Manifest slots per direction per epoch: max mailbox
 /// messages per contact in flight; more stay queued locally.
-pub const MANIFEST_SLOTS: u8 = 4;
+/// Was 4: the fifth unacked message to an offline peer
+/// never deposited at all until an ack or the 7-day
+/// expiry freed a slot, so a burst of queued messages
+/// silently stopped at four. 16 keeps a real burst in
+/// flight; recipient slot reads are parallel and a found
+/// deposit no longer waits out every empty slot (see the
+/// app fetch round), so the wider scan is not latency.
+/// Both phones must run a build with the same slot count:
+/// an older build rejects slot >= 4 manifests and never
+/// polls those slots.
+pub const MANIFEST_SLOTS: u8 = 16;
 /// Default deposit lifetime before expiry-unacked = failed.
 pub const DEFAULT_MAILBOX_TTL_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Longest TTL a caller may request.
@@ -147,7 +157,15 @@ const RETAINED_SEGMENT_LINKS: u32 = 512;
 /// a spool, so a pair member depositing a huge envelope
 /// cannot OOM the recipient's auto-poll.
 const MAX_IN_MEMORY_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
-const SEQ_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Per-attempt slot-probe timeout. A timed-out probe
+/// blocks the deposit outright (`slot_blocks_publish`:
+/// occupant unknown), and an empty slot only answers
+/// `NotFound` once the iterative query exhausts — on a
+/// mobile NAT that routinely takes longer than the old
+/// 3 s, so deposits aborted with chunks already stored
+/// and no root ever published. `probe_slot` retries a
+/// timed-out probe once before giving up.
+const SEQ_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const ACK_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Errors from DHT mailbox operations.
@@ -671,11 +689,24 @@ impl MailboxOutboxBook {
     /// First slot free for `peer_id`, or `None` if all busy.
     #[must_use]
     pub fn free_slot(&self, peer_id: &str) -> Option<u8> {
+        self.free_slot_at(peer_id, 0)
+    }
+    /// [`Self::free_slot`] treating expired entries as
+    /// free: an expired unacked deposit can never be
+    /// fetched again, but it held its slot until the
+    /// housekeeping round retired it, so a fresh deposit
+    /// reported "slots full" behind dead entries. The
+    /// expired entry itself stays in the book for
+    /// housekeeping to retire (failed marking, seed/health
+    /// cleanup); `upsert` supersedes it when the new
+    /// deposit registers in the same slot.
+    #[must_use]
+    pub fn free_slot_at(&self, peer_id: &str, now_millis: u64) -> Option<u8> {
         (0..MANIFEST_SLOTS).find(|slot| {
             !self
                 .entries
                 .iter()
-                .any(|e| e.to_peer == peer_id && e.slot == *slot)
+                .any(|e| e.to_peer == peer_id && e.slot == *slot && !e.is_expired(now_millis))
         })
     }
     /// Insert or replace by message id. One manifest slot
@@ -1515,7 +1546,16 @@ async fn probe_slot(
     let slot_public = SigningKey::from_bytes(&slot_seed)
         .verifying_key()
         .to_bytes();
-    let (existing_seq, state) = match dht.lookup_record(&slot_public, None, timeout).await {
+    // One retry on timeout: a timed-out probe blocks the
+    // deposit/ack outright, and the first lookup is the
+    // one that warms the routing table toward this slot
+    // target, so the second usually answers. Found /
+    // NotFound are definitive and never retried.
+    let mut lookup = dht.lookup_record(&slot_public, None, timeout).await;
+    if matches!(lookup, RecordLookup::TimedOut) {
+        lookup = dht.lookup_record(&slot_public, None, timeout).await;
+    }
+    let (existing_seq, state) = match lookup {
         RecordLookup::Found(record) => {
             let key = manifest_aead_key(secret, sender, recipient, epoch, slot);
             let state = decrypt(
@@ -3159,6 +3199,13 @@ mod tests {
         }
         assert_eq!(book.free_slot("bob"), None);
         assert_eq!(book.free_slot("carol"), Some(0));
+        // Expired entries free their slot for a fresh
+        // deposit instead of reporting slots-full behind
+        // dead deposits until housekeeping retires them.
+        assert_eq!(
+            book.free_slot_at("bob", NOW + DEFAULT_MAILBOX_TTL_MILLIS),
+            Some(0)
+        );
         assert!(book.remove(Uuid::from_u128(1)));
         assert_eq!(book.free_slot("bob"), Some(0));
         let mut e = entry(9, 0);

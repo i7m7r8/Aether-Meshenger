@@ -102,8 +102,18 @@ pub async fn announce_rendezvous(
 ) -> Result<Vec<u64>> {
     let mut epochs = Vec::new();
     for (epoch, infohash) in announce_infohashes(fingerprint_hex, now_millis, purpose)? {
-        dht.announce(infohash, Some(port)).await?;
-        epochs.push(epoch);
+        // The current epoch (first) must store; a next-epoch
+        // early announce failing inside the 10-minute window
+        // must not report the whole announce failed when
+        // contacts resolving the current epoch already find
+        // us — the boundary-forced cycle re-announces the new
+        // epoch as current minutes later. The returned epoch
+        // list stays honest about what actually stored.
+        match dht.announce(infohash, Some(port)).await {
+            Ok(()) => epochs.push(epoch),
+            Err(e) if epochs.is_empty() => return Err(e.into()),
+            Err(_) => break,
+        }
     }
     Ok(epochs)
 }
@@ -124,8 +134,13 @@ pub async fn announce_secret_rendezvous(
 ) -> Result<Vec<u64>> {
     let mut epochs = Vec::new();
     for (epoch, infohash) in secret_announce_infohashes(shared_secret, now_millis, purpose) {
-        dht.announce(infohash, Some(port)).await?;
-        epochs.push(epoch);
+        // Same partial-success rule as [`announce_rendezvous`]:
+        // current epoch stored is success.
+        match dht.announce(infohash, Some(port)).await {
+            Ok(()) => epochs.push(epoch),
+            Err(e) if epochs.is_empty() => return Err(e.into()),
+            Err(_) => break,
+        }
     }
     Ok(epochs)
 }

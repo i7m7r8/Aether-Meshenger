@@ -239,11 +239,15 @@ struct PeerSessionKeys {
 
 /// A handshake this side initiated: the Noise/KEM state, the exact
 /// msg1 bytes sent (to pre-verify the responder's signature over
-/// them before the pending state is consumed), and the prekey
-/// secret to mix into the ratchet root on completion.
+/// them before the pending state is consumed), the exact Initiate
+/// payload sent (re-sent verbatim when simultaneous initiation —
+/// glare — resolves in this side's favour, see
+/// [`MessagingSession::accept_session`]), and the prekey secret to
+/// mix into the ratchet root on completion.
 struct PendingHandshake {
     state: InitiatorSessionHandshake,
     msg1_bytes: Vec<u8>,
+    initiate_payload: Vec<u8>,
     prekey_secret: Option<Zeroizing<[u8; 32]>>,
     used_one_time_prekey: bool,
 }
@@ -531,6 +535,24 @@ impl MessagingSession {
     fn ratchet_for(&self, peer_id: &str) -> Result<Option<Arc<Mutex<Ratchet>>>> {
         let ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
         Ok(ratchets.get(peer_id).cloned())
+    }
+
+    /// Remember an Initiate payload hash from `peer_id` as dealt
+    /// with — accepted, or refused in glare this side won — so
+    /// the same payload can never (re)install a ratchet later.
+    /// Bounded, oldest evicted first.
+    fn record_accepted_initiate(&self, peer_id: &str, payload_hash: [u8; 32]) -> Result<()> {
+        let mut accepted = self.accepted_initiates.lock().map_err(|e| lock_error(&e))?;
+        let (hashes, order) = accepted.entry(peer_id.to_string()).or_default();
+        if hashes.insert(payload_hash) {
+            order.push_back(payload_hash);
+            while order.len() > MAX_ACCEPTED_INITIATES_PER_PEER {
+                if let Some(oldest) = order.pop_front() {
+                    hashes.remove(&oldest);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a session with ourselves: a reflected handshake or
@@ -875,6 +897,7 @@ impl MessagingSession {
                 PendingHandshake {
                     state,
                     msg1_bytes,
+                    initiate_payload: payload.clone(),
                     prekey_secret,
                     used_one_time_prekey,
                 },
@@ -930,8 +953,28 @@ impl MessagingSession {
     /// most recent one gets the same Respond frame back; an older
     /// replay is an error.
     ///
-    /// Returns the [`HandshakeFrame::Respond`] frame to send back to
-    /// the peer.
+    /// Glare (both sides initiated at once — first contact from
+    /// both phones, or both restarting with queued mail): exactly
+    /// one initiation must survive, or each side accepts the
+    /// other's Initiate and then completes its own, leaving both
+    /// with `has_session == true` on *different* ratchets that
+    /// encrypt fine and decrypt nothing, forever. The side whose
+    /// local peer id sorts first wins (the same deterministic
+    /// initiator rule as [`MessagingSession::pq_rekey_due`]): it
+    /// refuses the peer's Initiate — no ratchet installed, no
+    /// one-time prekey consumed, and the refused payload is
+    /// remembered so a duplicate delivery after convergence
+    /// cannot reinstall it — and returns its own pending Initiate
+    /// frame to re-send. The losing side abandons its pending
+    /// handshake and accepts normally. The decision is made only
+    /// after the initiator authenticates, so a forged Initiate
+    /// can neither drop a pending handshake nor elicit the
+    /// re-send.
+    ///
+    /// Returns the frame to send back to the peer: normally the
+    /// [`HandshakeFrame::Respond`], or — glare won by this side —
+    /// this side's own [`HandshakeFrame::Initiate`] re-sent
+    /// verbatim. Callers must send whichever frame is returned.
     ///
     /// # Errors
     ///
@@ -1035,6 +1078,38 @@ impl MessagingSession {
             )
             .map_err(crate::MessagingError::Crypto)
         })?;
+        // Glare: we also have a handshake in flight to this peer.
+        // Resolved only now, after the initiator authenticated
+        // (see the method docs): the lexicographically-first
+        // peer id's initiation survives.
+        let own_initiate = {
+            let pending = self.pending_handshakes.lock().map_err(|e| lock_error(&e))?;
+            pending
+                .get(peer_id)
+                .map(|pending| pending.initiate_payload.clone())
+        };
+        if let Some(own_initiate) = own_initiate {
+            if self.local_peer_id.as_str() < peer_id {
+                // We win: discard the responder session just
+                // derived, consume no one-time prekey, remember
+                // the refused Initiate so a duplicate delivery
+                // cannot reinstall it after convergence, and
+                // re-send our own Initiate — the peer, losing the
+                // same tie-break, abandons its pending handshake
+                // and answers ours.
+                drop(prekey_guard);
+                drop(established);
+                self.record_accepted_initiate(peer_id, payload_hash)?;
+                return Ok(HandshakeFrame::Initiate(own_initiate));
+            }
+            // We lose: abandon our pending initiation so its
+            // Respond (if one was ever sent) can never overwrite
+            // the responder ratchet installed below.
+            self.pending_handshakes
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .remove(peer_id);
+        }
         // Initiator authenticated: now burn the one-time secret
         // and persist, so consumption survives restart.
         if let Some(store) = prekey_guard.as_mut().and_then(|guard| guard.as_mut()) {
@@ -1060,18 +1135,7 @@ impl MessagingSession {
                 used_one_time_prekey: Some(used_one_time_prekey),
             },
         );
-        {
-            let mut accepted = self.accepted_initiates.lock().map_err(|e| lock_error(&e))?;
-            let (hashes, order) = accepted.entry(peer_id.to_string()).or_default();
-            if hashes.insert(payload_hash) {
-                order.push_back(payload_hash);
-                while order.len() > MAX_ACCEPTED_INITIATES_PER_PEER {
-                    if let Some(oldest) = order.pop_front() {
-                        hashes.remove(&oldest);
-                    }
-                }
-            }
-        }
+        self.record_accepted_initiate(peer_id, payload_hash)?;
         self.last_respond
             .lock()
             .map_err(|e| lock_error(&e))?
@@ -2124,9 +2188,12 @@ impl MessagingSession {
     }
 
     /// Handle one incoming handshake frame from a peer: an initiate
-    /// frame is accepted (returning the respond frame to send back),
-    /// a respond frame completes a handshake this side initiated
-    /// (returning `None`). `peer_kem_pub` and `peer_sig_pub` are the
+    /// frame is accepted (returning the frame to send back — the
+    /// respond frame, or this side's own initiate re-sent when
+    /// simultaneous initiation resolves in this side's favour; see
+    /// [`MessagingSession::accept_session`]), a respond frame
+    /// completes a handshake this side initiated (returning
+    /// `None`). `peer_kem_pub` and `peer_sig_pub` are the
     /// peer's public keys, obtained out of band (invite / public
     /// identity); the handshake verifies against them.
     ///
@@ -5090,6 +5157,221 @@ mod tests {
         let handled = session_b.handle_envelope("alice", cross_reaction).unwrap();
         assert!(handled.message.is_none());
         assert_eq!(session_b.list_reactions_for(message_id).unwrap().len(), 0);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    /// Assert one encrypted envelope flows each way between the
+    /// two sessions (the property glare used to break while
+    /// `has_session` stayed true on both sides).
+    fn assert_messages_flow_both_ways(
+        session_a: &MessagingSession,
+        session_b: &MessagingSession,
+        conv: Uuid,
+    ) {
+        let bytes = session_a
+            .send_text(conv, "alice to bob", &[0u8; 32])
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.message.unwrap().text_body(), Some("alice to bob"));
+        let reply = Envelope::for_message(
+            "bob".to_string(),
+            Message::text(conv, "bob".to_string(), "bob to alice".to_string()),
+        );
+        let reply_bytes = session_b
+            .encrypt_envelope_for_peer("alice", &reply)
+            .unwrap();
+        let plain = session_a.decrypt_for_peer("bob", &reply_bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.message.unwrap().text_body(), Some("bob to alice"));
+    }
+
+    #[test]
+    fn simultaneous_initiate_glare_converges_on_first_peer_id() {
+        let (store_a, path_a) = temp_store("glare-a");
+        let (store_b, path_b) = temp_store("glare-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        // Both phones add each other / flush queued mail at once:
+        // both initiate before either Initiate is delivered.
+        // "alice" < "bob", so Alice's initiation must survive.
+        let initiate_a = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let initiate_b = session_b
+            .establish_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap();
+        // Bob's Initiate reaches Alice first: she refuses it (no
+        // ratchet installed) and re-sends her own Initiate
+        // verbatim instead of answering with a Respond.
+        let resent = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap();
+        assert!(matches!(resent, HandshakeFrame::Initiate(_)));
+        assert_eq!(resent.payload(), initiate_a.payload());
+        assert!(
+            !session_a.has_session("bob"),
+            "glare winner must not install the loser's ratchet"
+        );
+        // Alice's Initiate reaches Bob: he loses the tie-break,
+        // abandons his pending handshake and answers normally.
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &resent,
+            )
+            .unwrap();
+        assert!(matches!(respond, HandshakeFrame::Respond(_)));
+        assert!(session_b.has_session("alice"));
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .unwrap();
+        assert!(session_a.has_session("bob"));
+        // One session, agreed by both sides — not two competing
+        // ratchets that encrypt and never decrypt.
+        assert_eq!(
+            session_a.session_handshake_hash("bob").unwrap(),
+            session_b.session_handshake_hash("alice").unwrap()
+        );
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        // A duplicate delivery of Bob's refused Initiate after
+        // convergence must not reinstall his ratchet and
+        // re-diverge the session.
+        assert!(
+            session_a
+                .accept_session(
+                    "bob",
+                    &identity_b.kem_public(),
+                    &identity_b.signing_public(),
+                    &initiate_b,
+                )
+                .is_err()
+        );
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn simultaneous_rekey_glare_converges_and_messages_continue() {
+        let (store_a, path_a) = temp_store("glare-rekey-a");
+        let (store_b, path_b) = temp_store("glare-rekey-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        // Both sides re-handshake at once (e.g. both restarted
+        // with queued mail and heal the session simultaneously).
+        let initiate_a = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let initiate_b = session_b
+            .establish_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap();
+        // Deliver in the order that used to diverge: each side
+        // receives the other's Initiate before any Respond.
+        let resent = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap();
+        assert_eq!(resent.payload(), initiate_a.payload());
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &initiate_a,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .unwrap();
+        assert_eq!(
+            session_a.session_handshake_hash("bob").unwrap(),
+            session_b.session_handshake_hash("alice").unwrap()
+        );
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn forged_initiate_does_not_drop_pending_handshake_in_glare() {
+        let (store_a, path_a) = temp_store("glare-forged-a");
+        let (store_b, path_b) = temp_store("glare-forged-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        // Bob (the tie-break loser against "alice") has a
+        // handshake in flight; a forged Initiate claiming to be
+        // Alice's must fail authentication without dropping it.
+        let _initiate_b = session_b
+            .establish_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap();
+        let forged = HandshakeFrame::Initiate(vec![7u8; 512]);
+        assert!(
+            session_b
+                .accept_session(
+                    "alice",
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                    &forged,
+                )
+                .is_err()
+        );
+        assert!(!session_b.has_session("alice"));
+        // The genuine glare still resolves: Alice initiates, Bob
+        // abandons his pending handshake and answers, Alice
+        // completes, and messages flow both ways.
+        let initiate_a = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &initiate_a,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .unwrap();
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
         cleanup(&path_a);
         cleanup(&path_b);
     }

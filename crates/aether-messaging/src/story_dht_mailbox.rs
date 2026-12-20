@@ -47,14 +47,20 @@ use uuid::Uuid;
 
 use crate::dht_mailbox::{
     MAILBOX_EPOCH_MILLIS, MAILBOX_MAX_SKEW_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
-    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MailboxManifest, MailboxPayloadKind,
-    MailboxPublishReceipt, MailboxStreamingDeposit, ManifestSlotState, ack_manifest_slot,
-    fetch_payload_to_writer, mailbox_epoch, publish_payload_streaming, read_manifest_slot,
+    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MailboxManifest, MailboxPayloadKind, MailboxPublishReceipt,
+    MailboxStreamingDeposit, ManifestSlotState, ack_manifest_slot, fetch_payload_to_writer,
+    mailbox_epoch, publish_payload_streaming, read_manifest_slot,
 };
 use crate::stories::STORY_TTL_MILLIS;
 
 /// Manifest slots per author→recipient direction.
-pub const STORY_DHT_SLOTS: u8 = MANIFEST_SLOTS;
+/// Deliberately not the generic mailbox slot count:
+/// story slot reads are serial per author, so widening
+/// with the message mailbox (16) would tax every story
+/// poll 32 sequential lookups per author. Four unacked
+/// stories per recipient is the story shape; message
+/// bursts needed the wider mailbox, stories do not.
+pub const STORY_DHT_SLOTS: u8 = 4;
 /// Slot-key epoch length (generic mailbox epoch).
 pub const STORY_DHT_EPOCH_MILLIS: u64 = MAILBOX_EPOCH_MILLIS;
 /// Recipient poll cadence while online.
