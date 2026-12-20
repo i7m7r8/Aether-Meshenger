@@ -30,10 +30,14 @@ use crate::{PushEndpoint, PushError};
 
 /// Minimum time between two wake pings to the same peer. A ping
 /// is only a hint that the sender has queued mail; the recipient
-/// fetches on the first one, so re-pinging faster only spams the
-/// distributor (and the recipient's notification shade, once the
-/// app wakes and shows the message).
-pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_mins(5);
+/// fetches on the first one. 90 s (not minutes): a phone that
+/// woke, fetched, and slept again inside a long throttle would
+/// otherwise sit on the next message until its mailbox poll
+/// cadence — the exact latency the ping exists to remove. The
+/// distributor cost of one small POST per 90 s per active
+/// conversation is noise, and the recipient only acts on pings
+/// from accepted contacts.
+pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(90);
 
 /// Minimum time before re-trying a wake ping that *failed*
 /// (distributor rejected it or the request errored). Shorter
@@ -800,7 +804,7 @@ mod tests {
                 url: "https://ntfy.example.com/topic".into(),
             },
         );
-        // A success 31 s ago still throttles (5 min interval).
+        // A success 31 s ago still throttles (90 s interval).
         manager.last_ping.lock().unwrap().insert(
             "peer-up".to_string(),
             (
