@@ -124,6 +124,7 @@ pub mod android_camera;
 pub mod android_player;
 
 /// Re-exported so callers can hold a peer connection in shared state.
+pub use ::webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 pub use ::webrtc::peer_connection::PeerConnection;
 pub use adaptive::{
     AUDIO_ONLY_RUNG, AdaptationDecision, AdaptationReason, AdaptiveController, AdaptivePolicy,
