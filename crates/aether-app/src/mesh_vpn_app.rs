@@ -36,7 +36,7 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aether_media::vpn::{MeshVpn, VPN_MTU, VpnOutbound, VpnPeerPolicy, VpnStats};
+use aether_media::vpn::{MeshVpn, VPN_HEADER_LEN, VPN_MTU, VpnOutbound, VpnPeerPolicy, VpnStats};
 
 /// One sealed datagram to send to a peer over P2P transport.
 pub type VpnOutboundDatagram = (String, Vec<u8>);
@@ -47,9 +47,25 @@ pub type VpnOutboundDatagram = (String, Vec<u8>);
 /// bounded and the frame stays disjoint from other kinds).
 pub const VPN_FRAME_KIND: &str = "mesh-vpn";
 
-/// Encode one datagram as an envelope payload.
+/// Largest legitimate frame: hex of a max datagram
+/// (`VPN_MTU` + header + tag) plus JSON overhead. Anything
+/// larger is rejected *before* JSON parsing so a peer
+/// cannot force unbounded allocation/CPU with a giant
+/// payload that merely claims to be a VPN frame.
+const MAX_VPN_FRAME_BYTES: usize = 4096;
+/// Smallest legitimate datagram: header + tag + minimal
+/// IPv4 packet.
+const MIN_VPN_DATAGRAM_BYTES: usize = VPN_HEADER_LEN + 16 + 20;
+
+/// Encode one datagram as an envelope payload. Oversized
+/// input (never produced by the core) encodes as empty,
+/// which every decoder rejects, instead of allocating a
+/// hex string without bound.
 #[must_use]
 pub fn encode_vpn_frame(datagram: &[u8]) -> Vec<u8> {
+    if datagram.len() > VPN_MTU + 64 {
+        return Vec::new();
+    }
     use std::fmt::Write as _;
     let hex = datagram.iter().fold(
         String::with_capacity(datagram.len() * 2),
@@ -67,12 +83,16 @@ pub fn encode_vpn_frame(datagram: &[u8]) -> Vec<u8> {
 /// frame or the hex is malformed/oversized.
 #[must_use]
 pub fn decode_vpn_frame(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() > MAX_VPN_FRAME_BYTES {
+        return None;
+    }
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if value.get("kind")?.as_str()? != VPN_FRAME_KIND {
         return None;
     }
     let hex = value.get("datagram")?.as_str()?;
-    if hex.len() % 2 != 0 || hex.len() / 2 > VPN_MTU + 64 {
+    if hex.len() % 2 != 0 || hex.len() / 2 > VPN_MTU + 64 || hex.len() / 2 < MIN_VPN_DATAGRAM_BYTES
+    {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
@@ -96,7 +116,11 @@ pub struct VpnLoopStats {
     pub tun_written: u64,
     /// Exit-forward packets dropped (forwarding not wired).
     pub exit_dropped: u64,
-    /// TUN read/write errors.
+    /// Sealed datagrams dropped because the bounded
+    /// outbound queue was full (forwarder slower than the
+    /// TUN; dropping beats unbounded memory growth).
+    pub outbound_dropped: u64,
+    /// TUN read/write errors (including would-block drops).
     pub io_errors: u64,
 }
 
@@ -122,17 +146,23 @@ impl MeshVpnLoop {
     /// `tunFd()`, or a desktop tun device fd). The fd is
     /// duplicated; the caller keeps ownership of theirs.
     /// Sealed datagrams go to `outbound` for the app to send
-    /// over P2P transport.
+    /// over P2P transport. The channel must be bounded
+    /// (`sync_channel`): the read thread `try_send`s and
+    /// drops+counts when full, so a slow/unreachable peer
+    /// can never grow an unbounded queue of sealed packets.
+    /// The fd is put in non-blocking mode (shared with the
+    /// caller's duplicate) so TUN writes can never block
+    /// the inbound path or `stop`/`Drop` indefinitely.
     ///
     /// # Errors
     ///
     /// Reason text when the identity is invalid or the fd
-    /// cannot be duplicated.
+    /// cannot be duplicated / set non-blocking.
     #[cfg(unix)]
     pub fn start(
         own_id: &str,
         tun_fd: std::os::unix::io::RawFd,
-        outbound: std::sync::mpsc::Sender<VpnOutboundDatagram>,
+        outbound: std::sync::mpsc::SyncSender<VpnOutboundDatagram>,
     ) -> Result<Self, String> {
         use std::os::unix::io::FromRawFd;
         let core = MeshVpn::new(own_id).map_err(|e| e.to_string())?;
@@ -145,6 +175,8 @@ impl MeshVpnLoop {
         }
         // SAFETY: dup_fd is a fresh owned fd from dup(2).
         let tun_read = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+        set_nonblocking(&tun_read)
+            .map_err(|e| format!("could not set the TUN fd non-blocking: {e}"))?;
         let tun_write_file = tun_read
             .try_clone()
             .map_err(|e| format!("could not clone the TUN fd: {e}"))?;
@@ -267,23 +299,23 @@ impl MeshVpnLoop {
     }
 
     fn write_tun(&self, packet: &[u8]) -> bool {
-        let Ok(mut guard) = self.tun_write.lock() else {
-            return false;
+        let written = {
+            let Ok(mut guard) = self.tun_write.lock() else {
+                return false;
+            };
+            let Some(file) = guard.as_mut() else {
+                return false;
+            };
+            write_packet_once(file, packet)
         };
-        let Some(file) = guard.as_mut() else {
-            return false;
-        };
-        if matches!(file.write_all(packet), Ok(())) {
-            if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.inner.lock() {
+            if written {
                 inner.stats.tun_written = inner.stats.tun_written.saturating_add(1);
-            }
-            true
-        } else {
-            if let Ok(mut inner) = self.inner.lock() {
+            } else {
                 inner.stats.io_errors = inner.stats.io_errors.saturating_add(1);
             }
-            false
         }
+        written
     }
 }
 
@@ -293,13 +325,43 @@ impl Drop for MeshVpnLoop {
     }
 }
 
+/// Put the TUN fd in non-blocking mode. `O_NONBLOCK` lives
+/// on the open file description, so this also affects the
+/// caller's duplicate; the Android service never reads or
+/// writes its copy, and the read loop already polls.
+#[cfg(unix)]
+fn set_nonblocking(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: fcntl on a live owned fd; F_GETFL reads flags,
+    // F_SETFL writes them back with O_NONBLOCK added.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: same live fd, flag word derived from F_GETFL.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Write exactly one packet with a single `write(2)`.
+/// `write_all` on a packet device can partial-write then
+/// retry the remainder as a second, corrupt packet; a
+/// non-blocking TUN either takes the whole packet or
+/// returns `EAGAIN`, in which case the packet is dropped
+/// and counted by the caller.
+fn write_packet_once(file: &mut std::fs::File, packet: &[u8]) -> bool {
+    matches!(file.write(packet), Ok(n) if n == packet.len())
+}
+
 #[cfg(unix)]
 fn read_loop(
     mut tun: std::fs::File,
     inner: &Arc<Mutex<Inner>>,
     stop: &Arc<AtomicBool>,
     tun_write: &Arc<Mutex<Option<std::fs::File>>>,
-    outbound: &std::sync::mpsc::Sender<VpnOutboundDatagram>,
+    outbound: &std::sync::mpsc::SyncSender<VpnOutboundDatagram>,
 ) {
     use std::os::unix::io::AsRawFd;
     let mut buf = vec![0u8; VPN_MTU + 64];
@@ -359,15 +421,33 @@ fn read_loop(
                 };
                 match outcome {
                     Ok(VpnOutbound::Sealed { peer_id, datagram }) => {
-                        if outbound.send((peer_id, datagram)).is_err() {
-                            return;
+                        match outbound.try_send((peer_id, datagram)) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                // Bounded queue full: drop and
+                                // count, never grow without bound
+                                // behind a slow forwarder.
+                                if let Ok(mut guard) = inner.lock() {
+                                    guard.stats.outbound_dropped =
+                                        guard.stats.outbound_dropped.saturating_add(1);
+                                }
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
                         }
                     }
                     Ok(VpnOutbound::Local) => {
-                        if let Ok(mut guard) = tun_write.lock()
-                            && let Some(file) = guard.as_mut()
-                        {
-                            let _ = file.write_all(packet);
+                        let written = match tun_write.lock() {
+                            Ok(mut guard) => guard
+                                .as_mut()
+                                .is_some_and(|file| write_packet_once(file, packet)),
+                            Err(_) => false,
+                        };
+                        if let Ok(mut guard) = inner.lock() {
+                            if written {
+                                guard.stats.tun_written = guard.stats.tun_written.saturating_add(1);
+                            } else {
+                                guard.stats.io_errors = guard.stats.io_errors.saturating_add(1);
+                            }
                         }
                     }
                     Err(_drop) => {
@@ -376,6 +456,11 @@ fn read_loop(
                 }
             }
             Err(error) => {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    // Spurious poll wakeup on the non-blocking
+                    // fd; loop back to poll/stop check.
+                    continue;
+                }
                 if error.kind() == std::io::ErrorKind::Interrupted && !stop.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -414,27 +499,28 @@ mod tests {
     use aether_media::vpn::virtual_ip_for_peer;
 
     fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
-        let total = 20 + payload.len();
-        let mut packet = vec![0u8; total];
-        packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&u16::try_from(total).unwrap().to_be_bytes());
-        packet[8] = 64;
-        packet[9] = 17;
-        packet[12..16].copy_from_slice(&src.octets());
-        packet[16..20].copy_from_slice(&dst.octets());
-        packet[20..].copy_from_slice(payload);
-        packet
+        // Core builder: valid header checksum (the hand-rolled
+        // version here omitted it, so the core rightly dropped
+        // every packet this test fed the loop).
+        aether_media::vpn::build_ipv4_packet(src, dst, 17, payload)
     }
 
     #[test]
     fn vpn_frame_round_trips_and_rejects_others() {
-        let datagram = vec![0xde, 0xad, 0xbe, 0xef];
+        let datagram = vec![0xde; MIN_VPN_DATAGRAM_BYTES];
         assert_eq!(
             decode_vpn_frame(&encode_vpn_frame(&datagram)),
             Some(datagram)
         );
         assert_eq!(decode_vpn_frame(b"{\"kind\":\"typing\"}"), None);
         assert_eq!(decode_vpn_frame(b"not json"), None);
+        // Oversized payloads are rejected before JSON parsing,
+        // and oversized datagrams never encode.
+        let huge = vec![b'a'; MAX_VPN_FRAME_BYTES + 1];
+        assert_eq!(decode_vpn_frame(&huge), None);
+        assert!(encode_vpn_frame(&vec![0u8; VPN_MTU + 65]).is_empty());
+        // Undersized datagrams cannot be legitimate.
+        assert_eq!(decode_vpn_frame(&encode_vpn_frame(&[1, 2, 3, 4])), None);
     }
 
     #[cfg(unix)]
@@ -444,7 +530,7 @@ mod tests {
         // A socketpair stands in for the TUN fd: packets we
         // write to one end are read by the loop on the other.
         let (tun_side, app_side) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel::<VpnOutboundDatagram>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(16);
         let secret = [7u8; 32];
         let alice = MeshVpnLoop::start("alice", tun_side.as_raw_fd(), tx).unwrap();
         let bob_vip = alice

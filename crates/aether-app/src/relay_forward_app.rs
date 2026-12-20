@@ -304,7 +304,7 @@ pub fn on_encounter(state: &AppState, peer_id: &str) {
 pub fn handle_relay_encounter_frame(
     state: &std::sync::Arc<AppState>,
     peer_id: &str,
-    frame: RelayEncounterFrame,
+    frame: &RelayEncounterFrame,
 ) -> bool {
     let now = now_millis();
     if let Ok(mut guard) = state.relay_forward.lock() {
