@@ -2949,6 +2949,14 @@ fn save_push_state_to(
 /// Deterministic avatar colour index (0..8) from a peer id /
 /// title hash — Slint cannot hash strings, so Rust passes
 /// the index and `Theme.avatar-colors` does the rest.
+/// Avatar initial: first character of the display name,
+/// uppercased; "æ" when the name is empty.
+fn avatar_initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .map_or_else(|| "æ".to_string(), |c| c.to_uppercase().collect())
+}
+
 fn avatar_index(seed: &str) -> i32 {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in seed.bytes() {
@@ -7103,12 +7111,15 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
         .map(|contact| {
             let selected = draft_set.contains(contact.peer_id.as_str());
             GroupMemberItem {
+                initial: SharedString::from(avatar_initial(&contact.display_name)),
+                avatar_index: avatar_index(&contact.peer_id),
                 name: SharedString::from(contact.display_name.clone()),
                 peer_id: SharedString::from(contact.peer_id.clone()),
                 selected,
             }
         })
         .collect();
+    app.set_group_selected_count(i32::try_from(draft.len()).unwrap_or(i32::MAX));
     app.set_group_members(ModelRc::new(VecModel::from(member_items)));
     let conversations = state.store.list_conversations().unwrap_or_default();
     let group_items: Vec<GroupItem> = conversations
@@ -9522,6 +9533,8 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
                     })
             });
             ContactItem {
+                initial: SharedString::from(avatar_initial(&contact.display_name)),
+                avatar_index: avatar_index(&contact.peer_id),
                 name: SharedString::from(contact.display_name.clone()),
                 peer_id: SharedString::from(contact.peer_id.clone()),
                 safety_number: SharedString::from(safety_number),
@@ -9826,8 +9839,38 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
 /// Fill the profile panel with a group's own details (title as
 /// the name, member list as the path). Returns `true` when the
 /// record is a group and the panel was filled.
-fn show_group_profile(app: &AppWindow, record: &ConversationRecord) -> bool {
-    if record.kind != "group" {
+/// Fill the chat-info (Signal chat settings) fields behind
+/// the profile overlay from the open conversation, or clear
+/// them when the profile was opened outside a chat — the
+/// Message/Audio/Video/Mute row and settings list key off
+/// `profile-chat-id`, so a stale id would act on the wrong
+/// chat. Mute state is read live from the mute book.
+fn set_profile_chat(app: &AppWindow, state: &Arc<AppState>, record: Option<&ConversationRecord>) {
+    let Some(record) = record else {
+        app.set_profile_chat_id(SharedString::from(""));
+        app.set_profile_chat_kind(SharedString::from(""));
+        app.set_profile_muted(false);
+        app.set_profile_mute_label(SharedString::from(""));
+        return;
+    };
+    app.set_profile_chat_id(SharedString::from(record.id.clone()));
+    app.set_profile_chat_kind(SharedString::from(record.kind.clone()));
+    match record.id.parse::<Uuid>() {
+        Ok(id) => {
+            app.set_profile_muted(notification_profiles_app::conversation_muted(state, id));
+            app.set_profile_mute_label(SharedString::from(notification_profiles_app::mute_label(
+                state, id,
+            )));
+        }
+        Err(_) => {
+            app.set_profile_muted(record.muted);
+            app.set_profile_mute_label(SharedString::from(""));
+        }
+    }
+}
+
+fn show_group_profile(app: &AppWindow, state: &Arc<AppState>, record: &ConversationRecord) -> bool {
+    if record.kind != "group" && record.kind != "channel" {
         return false;
     }
     let name = record.title.clone();
@@ -9837,9 +9880,14 @@ fn show_group_profile(app: &AppWindow, record: &ConversationRecord) -> bool {
     app.set_profile_peer_id(SharedString::from(""));
     app.set_profile_safety_number(SharedString::from(""));
     app.set_profile_verified(false);
-    app.set_profile_path(SharedString::from(localise_ui(
-        app.get_current_chat_members_text().to_string(),
-    )));
+    app.set_profile_blocked(false);
+    set_profile_chat(app, state, Some(record));
+    let members = app.get_current_chat_members_text().to_string();
+    app.set_profile_path(SharedString::from(localise_ui(if members.is_empty() {
+        format!("{} {}", record.members.len(), tr(state, "members", "সদস্য"))
+    } else {
+        members
+    })));
     app.set_profile_visible(true);
     true
 }
@@ -9848,6 +9896,7 @@ fn show_group_profile(app: &AppWindow, record: &ConversationRecord) -> bool {
 /// `open-peer-profile`).
 fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
+    let state_own = state.clone();
     app.on_open_my_profile(move || {
         let Some(app) = weak.upgrade() else {
             return;
@@ -9871,6 +9920,8 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
         app.set_profile_peer_id(SharedString::from(app.get_my_fingerprint().to_string()));
         app.set_profile_safety_number(SharedString::from(safety));
         app.set_profile_verified(false);
+        app.set_profile_blocked(false);
+        set_profile_chat(&app, &state_own, None);
         app.set_profile_path(SharedString::from(localise_ui(
             "This device · your identity — no server, no account",
         )));
@@ -9892,7 +9943,7 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
             .and_then(|id| conversation_record(&state_clone, id));
         if let Some(record) = &conversation
             && selected.is_empty()
-            && show_group_profile(&app, record)
+            && show_group_profile(&app, &state_clone, record)
         {
             return;
         }
@@ -9915,8 +9966,8 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
         } else {
             display_name_for(&state_clone, &peer_id)
         };
-        let (safety, verified) = if peer_id.is_empty() {
-            (String::new(), false)
+        let (safety, verified, blocked) = if peer_id.is_empty() {
+            (String::new(), false, false)
         } else {
             match state_clone.store.get_contact(&peer_id).ok().flatten() {
                 Some(contact) => (
@@ -9924,9 +9975,11 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
                         "No safety number yet — no fingerprint exchanged".to_string()
                     }),
                     contact.verified,
+                    contact.blocked,
                 ),
                 None => (
                     "No safety number yet — no fingerprint exchanged".to_string(),
+                    false,
                     false,
                 ),
             }
@@ -9935,9 +9988,21 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
         app.set_profile_kind(SharedString::from("peer"));
         app.set_profile_name(SharedString::from(name.clone()));
         app.set_profile_initial(SharedString::from(peer_initial(&name)));
-        app.set_profile_peer_id(SharedString::from(peer_id));
+        app.set_profile_peer_id(SharedString::from(peer_id.clone()));
         app.set_profile_safety_number(SharedString::from(safety));
         app.set_profile_verified(verified);
+        app.set_profile_blocked(blocked);
+        // Chat-scoped rows only when the open conversation is
+        // this peer's direct chat; a profile opened from the
+        // contacts list for someone else must not mute or
+        // show media for whatever chat happens to be open.
+        let chat_record = conversation.as_ref().filter(|record| {
+            record.kind == "direct" && record.members.iter().any(|member| member == &peer_id)
+        });
+        set_profile_chat(&app, &state_clone, chat_record);
+        if chat_record.is_none() {
+            app.set_profile_chat_kind(SharedString::from("direct"));
+        }
         app.set_profile_path(SharedString::from(localise_ui(if path.is_empty() {
             "Direct P2P · no relay".to_string()
         } else {
@@ -15891,7 +15956,6 @@ async fn flush_queued_messages_forced(
         // of its chunks would strand the recipient with a
         // header and no bytes. A forced Send-now always probes
         // direct too (the user asked for an attempt now).
-        let mut relay_started = false;
         if media_action != queued_media_app::QueuedMediaAction::ResendChunks {
             match delivery_planner_app::route_switch(state, &peer_id) {
                 delivery_planner_app::RouteSwitch::RelayOnlyDirectParked if !forced => {
@@ -15913,7 +15977,7 @@ async fn flush_queued_messages_forced(
                 | delivery_planner_app::RouteSwitch::RelayOnlyDirectParked => {
                     // Relay learned better: start its bind now
                     // and probe direct in the same flush.
-                    relay_started = relay_forward_app::dial_relay_for_message(state, &message);
+                    relay_forward_app::dial_relay_for_message(state, &message);
                 }
                 delivery_planner_app::RouteSwitch::DirectFirst => {}
             }
@@ -20949,9 +21013,7 @@ async fn node_task(
                 // Peer reachable on LAN now: flush queued /
                 // unreceipted mail immediately instead of
                 // waiting for the 15 s housekeeping cycle.
-                if flush_if_due(&state, &node, 5_000).await {
-                    messages_changed = true;
-                }
+                let _ = flush_if_due(&state, &node, 5_000).await;
                 let weak = weak.clone();
                 let state_clone = state.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -21390,6 +21452,8 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
             let items: Vec<ContactItem> = contacts
                 .into_iter()
                 .map(|contact| ContactItem {
+                    initial: SharedString::from(avatar_initial(&contact.display_name)),
+                    avatar_index: avatar_index(&contact.peer_id),
                     name: SharedString::from(contact.display_name.clone()),
                     peer_id: SharedString::from(contact.peer_id.clone()),
                     safety_number: SharedString::from(""),
@@ -28723,6 +28787,15 @@ fn send_call_offer(
         let Some(bytes) = seal_signaling_bytes(state, addr, &CallSignaling::Offer(offer.clone()))
         else {
             warn!("call offer to {peer_name} device {device_id} could not be sealed");
+            if let Ok(mut fork) = state.call_fork.lock()
+                && let Some(fork) = fork.as_mut()
+            {
+                let still_ringing = fork.on_leg_failed(device_id);
+                info!(
+                    "call fork leg {device_id} settled; {} device(s) still ringing",
+                    still_ringing.len()
+                );
+            }
             continue;
         };
         let outcome = state
