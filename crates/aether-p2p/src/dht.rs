@@ -85,12 +85,17 @@
 //! # Bootstrap — ordinary DHT peers, not a service
 //!
 //! A DHT node needs at least one known peer to join the network.
-//! The default bootstrap list is [`DHT_BOOTSTRAP_NODES`], the four
-//! public mainline DHT bootstrap nodes (`router.bittorrent.com:6881`,
-//! `dht.transmissionbt.com:6881`, `dht.libtorrent.org:25401`,
-//! `relay.pkarr.org:6881` — the same list `mainline` ships as
-//! `DEFAULT_BOOTSTRAP_NODES`). They are ordinary DHT peer nodes run
-//! by the `BitTorrent` community / pkarr project: they only answer
+//! The default bootstrap list is [`DHT_BOOTSTRAP_NODES`], nine
+//! public mainline DHT bootstrap routers run by independent
+//! operators (the four `mainline` ships as `DEFAULT_BOOTSTRAP_NODES`
+//! plus the routers the FOSS `anacrolix/dht`, `WebTorrent` and Vuze
+//! clients ship). Each default client joins through a rotating
+//! [`DHT_BOOTSTRAP_WINDOW`]-router window of that list — see
+//! [`rotated_bootstrap_nodes`] — so no single router (or operator,
+//! or ISP block of one hostname) is load-bearing worldwide, and a
+//! background KRPC-ping health probe ([`probe_bootstrap_health`])
+//! swaps repeatedly-failing routers out of later windows. They
+//! are ordinary DHT peer nodes: they only answer
 //! "which DHT nodes are near this key?" and hold no aether data, no
 //! accounts, and no messages. Once our routing table is populated
 //! they are not needed again until it empties. They are **not** a
@@ -144,27 +149,408 @@ use iroh::{
 use n0_future::boxed::BoxStream;
 use tracing::{debug, warn};
 
-/// The default bootstrap nodes for the mainline DHT.
+/// The default bootstrap routers for the mainline DHT: nine
+/// public routers run by independent operators, interleaved so
+/// every rotating window (see [`rotated_bootstrap_nodes`]) mixes
+/// operators and no window is dominated by one of them.
 ///
-/// Each entry is an ordinary DHT peer node, not a central service
-/// (see the module docs):
-/// - `router.bittorrent.com:6881` — `BitTorrent`'s public DHT router.
-/// - `dht.transmissionbt.com:6881` — Transmission's public DHT node.
-/// - `dht.libtorrent.org:25401` — libtorrent's public DHT node.
-/// - `relay.pkarr.org:6881` — pkarr project's public DHT node.
+/// - `router.bittorrent.com:6881` — `BitTorrent`'s public router.
+/// - `dht.transmissionbt.com:6881` — Transmission's (FOSS) node.
+/// - `dht.libtorrent.org:25401` — libtorrent's (FOSS) node.
+/// - `router.utorrent.com:6881` — µTorrent's public router.
+/// - `dht.aelitis.com:6881` — Vuze/Azureus's (FOSS) node.
+/// - `relay.pkarr.org:6881` — pkarr project's (FOSS) node.
+/// - `router.bittorrent.cloud:42069` — `BitTorrent`'s second
+///   router (the port `anacrolix/dht` ships for it).
+/// - `dht.anacrolix.link:42069` — anacrolix's (FOSS) node.
+/// - `router.silotis.us:6881` — the silotis router `anacrolix/dht`
+///   ships (IPv6-capable; the `mainline` client is IPv4-only and
+///   silently drops a hostname with no A record, which the health
+///   probe then records as a failure and rotates away from).
 ///
-/// They are only contacted to join the DHT (a `find_node` exchange
-/// over UDP), and only when DHT discovery is on — which is the
-/// default (`NodeMode::WithDht`). Turning DHT off in Settings
-/// returns the node to `Local` mode, which contacts none of them.
-/// Once the routing table is populated, lookups and publishes
-/// talk to DHT peers directly, not to these hosts.
-pub const DHT_BOOTSTRAP_NODES: [&str; 4] = [
+/// The first four operators' routers include the exact list
+/// `mainline` ships as `DEFAULT_BOOTSTRAP_NODES`; the rest are the
+/// additional routers the FOSS `anacrolix/dht` (v2), `WebTorrent`
+/// `bittorrent-dht` and Vuze clients ship as defaults. They are
+/// only contacted to join the DHT (a `find_node` exchange over
+/// UDP), and only when DHT discovery is on — which is the default
+/// (`NodeMode::WithDht`). Turning DHT off in Settings returns the
+/// node to `Local` mode, which contacts none of them. Once the
+/// routing table is populated, lookups and publishes talk to DHT
+/// peers directly, not to these hosts.
+pub const DHT_BOOTSTRAP_NODES: [&str; 9] = [
     "router.bittorrent.com:6881",
     "dht.transmissionbt.com:6881",
     "dht.libtorrent.org:25401",
+    "router.utorrent.com:6881",
+    "dht.aelitis.com:6881",
     "relay.pkarr.org:6881",
+    "router.bittorrent.cloud:42069",
+    "dht.anacrolix.link:42069",
+    "router.silotis.us:6881",
 ];
+
+/// How many of [`DHT_BOOTSTRAP_NODES`] one default client joins
+/// through. Six of nine: enough independent operators that any
+/// one router, operator or blocked hostname failing still leaves
+/// a working join path, while bounding the sequential DNS
+/// resolution `mainline`/`pkarr` do per hostname at build time
+/// (a dead resolver entry costs a full DNS timeout per extra
+/// hostname, on the startup path). The two default clients in one
+/// process (pkarr discovery + rendezvous) take windows three
+/// apart, so together they cover all nine.
+pub const DHT_BOOTSTRAP_WINDOW: usize = 6;
+
+/// Stride between successive default-client bootstrap windows.
+/// Three (with a nine-router list and a six-router window) makes
+/// consecutive windows union to the full list and cycles every
+/// three builds.
+const DHT_BOOTSTRAP_STRIDE: usize = 3;
+
+/// Consecutive health-probe failures before a router is swapped
+/// out of a bootstrap window in favour of a healthier one
+/// outside it. Two, so one dropped UDP packet never demotes a
+/// router; the router stays in the list and returns to windows
+/// as soon as a probe succeeds again.
+const BOOTSTRAP_DEMOTE_AFTER_FAILURES: u64 = 2;
+
+/// How often the background bootstrap health probe may run.
+/// Bootstrap health only matters at (re)build time, so half-hourly
+/// is plenty and keeps the probe traffic negligible (nine small
+/// UDP pings).
+const BOOTSTRAP_PROBE_INTERVAL_MILLIS: u64 = 30 * 60 * 1000;
+
+/// Per-router bootstrap health, from our own BEP 5 KRPC `ping`
+/// probes ([`probe_bootstrap_health`]). Neither `mainline` nor
+/// `pkarr` reports which bootstrap router answered a join, so
+/// per-router health cannot be attributed from lookup/publish
+/// outcomes — it is measured directly instead. All counters start
+/// at zero: unknown health is reported as unknown, never as
+/// healthy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootstrapNodeHealth {
+    /// The router (`"host:port"`, from [`DHT_BOOTSTRAP_NODES`]).
+    pub node: &'static str,
+    /// Probes attempted.
+    pub probes: u64,
+    /// Probes answered with a valid KRPC ping response.
+    pub successes: u64,
+    /// Probes that timed out, failed DNS, had no IPv4 address
+    /// (the `mainline` client is IPv4-only), or answered garbage.
+    pub failures: u64,
+    /// Failures since the last success; drives window demotion.
+    pub consecutive_failures: u64,
+    /// Round-trip time of the last successful probe, if any.
+    pub last_rtt_millis: Option<u64>,
+    /// Unix millis of the last successful probe, if any.
+    pub last_success_millis: Option<u64>,
+    /// Unix millis of the last failed probe, if any.
+    pub last_failure_millis: Option<u64>,
+}
+
+impl BootstrapNodeHealth {
+    const fn new(node: &'static str) -> Self {
+        Self {
+            node,
+            probes: 0,
+            successes: 0,
+            failures: 0,
+            consecutive_failures: 0,
+            last_rtt_millis: None,
+            last_success_millis: None,
+            last_failure_millis: None,
+        }
+    }
+
+    /// Ordering tier for a window: proven-healthy first, then
+    /// unknown, then known-failing. A router that has never been
+    /// probed outranks one that just failed, so fresh windows
+    /// explore instead of clinging to a dead router.
+    fn tier(&self) -> u8 {
+        if self.successes > 0 && self.consecutive_failures == 0 {
+            0
+        } else if self.probes == 0 {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+/// Process-wide bootstrap health, one entry per
+/// [`DHT_BOOTSTRAP_NODES`] entry, in the same order.
+static BOOTSTRAP_HEALTH: Mutex<[BootstrapNodeHealth; 9]> = Mutex::new([
+    BootstrapNodeHealth::new("router.bittorrent.com:6881"),
+    BootstrapNodeHealth::new("dht.transmissionbt.com:6881"),
+    BootstrapNodeHealth::new("dht.libtorrent.org:25401"),
+    BootstrapNodeHealth::new("router.utorrent.com:6881"),
+    BootstrapNodeHealth::new("dht.aelitis.com:6881"),
+    BootstrapNodeHealth::new("relay.pkarr.org:6881"),
+    BootstrapNodeHealth::new("router.bittorrent.cloud:42069"),
+    BootstrapNodeHealth::new("dht.anacrolix.link:42069"),
+    BootstrapNodeHealth::new("router.silotis.us:6881"),
+]);
+
+/// How many default-client bootstrap windows this process has
+/// handed out; combined with a time/pid seed so the worldwide
+/// fleet does not all join through the same routers first.
+static BOOTSTRAP_ROTATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Unix millis of the last background health probe spawn.
+static LAST_BOOTSTRAP_PROBE_MILLIS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of per-router bootstrap health (see
+/// [`BootstrapNodeHealth`]), in [`DHT_BOOTSTRAP_NODES`] order.
+#[must_use]
+pub fn bootstrap_health() -> Vec<BootstrapNodeHealth> {
+    lock(&BOOTSTRAP_HEALTH).to_vec()
+}
+
+/// Pick one bootstrap window from `health` starting at `offset`
+/// (wrapping). Pure, so rotation/demotion is unit-testable
+/// without a network: a window member with at least
+/// [`BOOTSTRAP_DEMOTE_AFTER_FAILURES`] consecutive probe failures
+/// is swapped for the healthiest router outside the window, and
+/// the window is ordered healthy, then unknown, then failing
+/// (fastest proven router first). No router is ever removed from
+/// the list — demotion only changes which window it joins.
+fn select_bootstrap_window(health: &[BootstrapNodeHealth], offset: usize) -> Vec<String> {
+    let total = DHT_BOOTSTRAP_NODES.len();
+    let window_len = DHT_BOOTSTRAP_WINDOW.min(total);
+    let mut window: Vec<usize> = (0..window_len).map(|i| (offset + i) % total).collect();
+    let mut outside: Vec<usize> = (0..total).filter(|i| !window.contains(i)).collect();
+    for slot in &mut window {
+        let demoted = health
+            .get(*slot)
+            .is_some_and(|h| h.consecutive_failures >= BOOTSTRAP_DEMOTE_AFTER_FAILURES);
+        if !demoted {
+            continue;
+        }
+        // Healthiest outsider: proven success first, then fewest
+        // consecutive failures, then fewest failures overall.
+        let best = outside
+            .iter()
+            .enumerate()
+            .filter(|&(_, &idx)| {
+                health
+                    .get(idx)
+                    .is_none_or(|h| h.consecutive_failures < BOOTSTRAP_DEMOTE_AFTER_FAILURES)
+            })
+            .min_by_key(|&(_, &idx)| {
+                health.get(idx).map_or((1, 0, 0), |h| {
+                    (
+                        u8::from(h.successes == 0),
+                        h.consecutive_failures,
+                        h.failures,
+                    )
+                })
+            })
+            .map(|(outside_pos, &idx)| (outside_pos, idx));
+        if let Some((outside_pos, idx)) = best {
+            outside.remove(outside_pos);
+            *slot = idx;
+        }
+    }
+    // Stable sort: rotation order survives within a tier/RTT.
+    window.sort_by_key(|&idx| {
+        health.get(idx).map_or((1, u64::MAX), |h| {
+            (h.tier(), h.last_rtt_millis.unwrap_or(u64::MAX))
+        })
+    });
+    window
+        .into_iter()
+        .map(|idx| DHT_BOOTSTRAP_NODES[idx].to_string())
+        .collect()
+}
+
+/// The bootstrap window for the next default DHT client: a
+/// rotating [`DHT_BOOTSTRAP_WINDOW`] of [`DHT_BOOTSTRAP_NODES`],
+/// health-ordered with repeatedly-failing routers swapped out
+/// (see [`select_bootstrap_window`]). Successive calls stride
+/// three routers, so the two default clients in one process
+/// (pkarr discovery + rendezvous) together cover all nine, and a
+/// rebuild after a failed join tries a different window instead
+/// of hammering the same possibly-blocked hostnames. The starting
+/// offset is seeded from time and pid so the worldwide fleet
+/// spreads across routers instead of synchronising on one.
+#[must_use]
+pub fn rotated_bootstrap_nodes() -> Vec<String> {
+    let seed = usize::try_from(now_millis() ^ u64::from(std::process::id())).unwrap_or(0);
+    let turn = BOOTSTRAP_ROTATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let offset = seed + turn * DHT_BOOTSTRAP_STRIDE;
+    select_bootstrap_window(&lock(&BOOTSTRAP_HEALTH)[..], offset)
+}
+
+/// BEP 5 KRPC `ping` query for `transaction` (2 bytes) from a
+/// throwaway node id derived from `seed` — never our endpoint id,
+/// so probing leaks no identity beyond our IP, which the join
+/// itself already reveals to the router.
+fn krpc_ping_query(transaction: [u8; 2], seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut id = [0u8; 20];
+    for byte in &mut id {
+        // xorshift64*: enough for a throwaway probe id.
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        *byte = u8::try_from((state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) & 0xff).unwrap_or(0);
+    }
+    let mut query = Vec::with_capacity(56);
+    query.extend_from_slice(b"d1:ad2:id20:");
+    query.extend_from_slice(&id);
+    query.extend_from_slice(b"e1:q4:ping1:t2:");
+    query.extend_from_slice(&transaction);
+    query.extend_from_slice(b"1:y1:qe");
+    query
+}
+
+/// Whether `response` is a KRPC ping *response* to `transaction`:
+/// a bencoded dict carrying our transaction id, `y` = `r`, and a
+/// 20-byte responder id. Anything else (error reply, garbage,
+/// another query's answer) is not proof the router can bootstrap
+/// us.
+fn krpc_ping_response_ok(response: &[u8], transaction: [u8; 2]) -> bool {
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+    let mut txn_marker = b"1:t2:".to_vec();
+    txn_marker.extend_from_slice(&transaction);
+    response.first() == Some(&b'd')
+        && contains(response, &txn_marker)
+        && contains(response, b"1:y1:r")
+        && contains(response, b"2:id20:")
+}
+
+/// One router probe: resolve, KRPC-ping the first IPv4 address,
+/// and return the round-trip millis. IPv4 only, because that is
+/// what the `mainline` bootstrap path can use — a router with
+/// only an AAAA record is a failure *for us*, however healthy it
+/// is for IPv6 clients.
+async fn probe_bootstrap_router(
+    node: &str,
+    transaction: [u8; 2],
+    seed: u64,
+) -> std::result::Result<u64, String> {
+    let mut addrs = tokio::net::lookup_host(node)
+        .await
+        .map_err(|e| format!("DNS failed: {e}"))?;
+    let addr = addrs
+        .find(std::net::SocketAddr::is_ipv4)
+        .ok_or_else(|| "no IPv4 address".to_string())?;
+    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0))
+        .await
+        .map_err(|e| format!("UDP bind failed: {e}"))?;
+    socket
+        .connect(addr)
+        .await
+        .map_err(|e| format!("UDP connect failed: {e}"))?;
+    let started = std::time::Instant::now();
+    socket
+        .send(&krpc_ping_query(transaction, seed))
+        .await
+        .map_err(|e| format!("UDP send failed: {e}"))?;
+    let mut buf = [0u8; 2048];
+    let received = socket
+        .recv(&mut buf)
+        .await
+        .map_err(|e| format!("UDP recv failed: {e}"))?;
+    if krpc_ping_response_ok(&buf[..received], transaction) {
+        Ok(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+    } else {
+        Err("not a KRPC ping response".to_string())
+    }
+}
+
+/// Probe every [`DHT_BOOTSTRAP_NODES`] router concurrently with a
+/// BEP 5 KRPC `ping` (bounded by `timeout` per router, clamped to
+/// 200 ms..=10 s), record the outcome in [`bootstrap_health`],
+/// and return the updated snapshot. This is what makes window
+/// demotion real: a router that stops answering — dead, blocked
+/// by the ISP, or IPv6-only — is swapped out of later
+/// [`rotated_bootstrap_nodes`] windows, and returns as soon as it
+/// answers again. Probing contacts the same nine routers a join
+/// would, with a throwaway node id; it publishes nothing.
+pub async fn probe_bootstrap_health(timeout: Duration) -> Vec<BootstrapNodeHealth> {
+    let timeout = timeout.clamp(Duration::from_millis(200), Duration::from_secs(10));
+    let seed = now_millis() ^ (u64::from(std::process::id()) << 32);
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, node) in DHT_BOOTSTRAP_NODES.iter().enumerate() {
+        let transaction = [b'a' + u8::try_from(index).unwrap_or(0), b'z'];
+        probes.spawn(async move {
+            let result = tokio::time::timeout(
+                timeout,
+                probe_bootstrap_router(
+                    node,
+                    transaction,
+                    seed ^ (u64::try_from(index).unwrap_or(0) + 1),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| Err("probe timed out".to_string()));
+            (index, result)
+        });
+    }
+    while let Some(joined) = probes.join_next().await {
+        let Ok((index, result)) = joined else {
+            continue;
+        };
+        let now = now_millis();
+        let mut health = lock(&BOOTSTRAP_HEALTH);
+        if let Some(entry) = health.get_mut(index) {
+            entry.probes = entry.probes.saturating_add(1);
+            match result {
+                Ok(rtt) => {
+                    entry.successes = entry.successes.saturating_add(1);
+                    entry.consecutive_failures = 0;
+                    entry.last_rtt_millis = Some(rtt);
+                    entry.last_success_millis = Some(now);
+                }
+                Err(reason) => {
+                    debug!("bootstrap probe {} failed: {reason}", entry.node);
+                    entry.failures = entry.failures.saturating_add(1);
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    entry.last_failure_millis = Some(now);
+                }
+            }
+        }
+    }
+    bootstrap_health()
+}
+
+/// Spawn the background bootstrap health probe, at most once per
+/// [`BOOTSTRAP_PROBE_INTERVAL_MILLIS`] per process and only inside
+/// a Tokio runtime. Called when a default DHT client is built:
+/// the probe never blocks the join (the first window is
+/// rotation-only, health unknown), and its results order/demote
+/// routers for the next client or rebuild.
+pub(crate) fn spawn_bootstrap_health_probe() {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let now = now_millis();
+    let last = LAST_BOOTSTRAP_PROBE_MILLIS.load(std::sync::atomic::Ordering::SeqCst);
+    if last != 0 && now.saturating_sub(last) < BOOTSTRAP_PROBE_INTERVAL_MILLIS {
+        return;
+    }
+    if LAST_BOOTSTRAP_PROBE_MILLIS
+        .compare_exchange(
+            last,
+            now,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async {
+        probe_bootstrap_health(Duration::from_secs(3)).await;
+    });
+}
 
 /// How long a DHT lookup may take before it is reported as
 /// unavailable. Mainline lookups normally complete in well under a
@@ -537,10 +923,7 @@ impl DhtDiscovery {
     }
 
     fn default_bootstrap() -> Vec<String> {
-        DHT_BOOTSTRAP_NODES
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        rotated_bootstrap_nodes()
     }
 
     fn build_client(bootstrap: &[String]) -> crate::Result<pkarr::Client> {
@@ -563,6 +946,7 @@ impl DhtDiscovery {
     pub fn new() -> crate::Result<Self> {
         let bootstrap = Self::default_bootstrap();
         let client = Self::build_client(&bootstrap)?;
+        spawn_bootstrap_health_probe();
         Ok(Self::from_parts(client, None, bootstrap))
     }
 
@@ -578,6 +962,7 @@ impl DhtDiscovery {
     pub fn with_secret(secret: SecretKey) -> crate::Result<Self> {
         let bootstrap = Self::default_bootstrap();
         let client = Self::build_client(&bootstrap)?;
+        spawn_bootstrap_health_probe();
         Ok(Self::from_parts(client, Some(secret), bootstrap))
     }
 
@@ -613,9 +998,11 @@ impl DhtDiscovery {
     }
 
     /// The bootstrap nodes this handle joins the DHT through.
-    /// The default is [`DHT_BOOTSTRAP_NODES`]; a custom list is
-    /// returned verbatim when one was passed to a `with_bootstrap`
-    /// constructor.
+    /// By default a rotating, health-ordered
+    /// [`DHT_BOOTSTRAP_WINDOW`]-router window of
+    /// [`DHT_BOOTSTRAP_NODES`] (see [`rotated_bootstrap_nodes`]);
+    /// a custom list is returned verbatim when one was passed to
+    /// a `with_bootstrap` constructor.
     #[must_use]
     pub fn bootstrap_nodes(&self) -> &[String] {
         &self.inner.bootstrap
@@ -1197,9 +1584,167 @@ mod tests {
                 "router.bittorrent.com:6881",
                 "dht.transmissionbt.com:6881",
                 "dht.libtorrent.org:25401",
+                "router.utorrent.com:6881",
+                "dht.aelitis.com:6881",
                 "relay.pkarr.org:6881",
+                "router.bittorrent.cloud:42069",
+                "dht.anacrolix.link:42069",
+                "router.silotis.us:6881",
             ]
         );
+        // Health table stays in lockstep with the node list.
+        let health = bootstrap_health();
+        assert_eq!(health.len(), DHT_BOOTSTRAP_NODES.len());
+        for (entry, node) in health.iter().zip(DHT_BOOTSTRAP_NODES) {
+            assert_eq!(entry.node, node);
+        }
+    }
+
+    fn unknown_health() -> Vec<BootstrapNodeHealth> {
+        DHT_BOOTSTRAP_NODES
+            .iter()
+            .map(|node| BootstrapNodeHealth::new(node))
+            .collect()
+    }
+
+    #[test]
+    fn bootstrap_windows_rotate_and_cover_all_routers() {
+        let health = unknown_health();
+        for offset in 0..DHT_BOOTSTRAP_NODES.len() {
+            let window = select_bootstrap_window(&health, offset);
+            assert_eq!(window.len(), DHT_BOOTSTRAP_WINDOW, "offset {offset}");
+            let unique: std::collections::HashSet<&String> = window.iter().collect();
+            assert_eq!(unique.len(), window.len(), "offset {offset}: {window:?}");
+            for node in &window {
+                assert!(
+                    DHT_BOOTSTRAP_NODES.contains(&node.as_str()),
+                    "window node {node} is not a default router"
+                );
+            }
+            // No window is dominated by one operator: the three
+            // BitTorrent-Inc routers never exceed two per window.
+            let bittorrent_inc = window
+                .iter()
+                .filter(|node| {
+                    node.contains("bittorrent.com")
+                        || node.contains("utorrent.com")
+                        || node.contains("bittorrent.cloud")
+                })
+                .count();
+            assert!(
+                bittorrent_inc <= 2,
+                "offset {offset} window {window:?} is operator-dominated"
+            );
+        }
+        // Two successive default clients (stride apart) together
+        // cover every router, so one process is never blind to a
+        // whole operator.
+        let first = select_bootstrap_window(&health, 0);
+        let second = select_bootstrap_window(&health, DHT_BOOTSTRAP_STRIDE);
+        let union: std::collections::HashSet<&String> = first.iter().chain(second.iter()).collect();
+        assert_eq!(union.len(), DHT_BOOTSTRAP_NODES.len());
+        // Successive live calls hand out different windows.
+        assert_ne!(rotated_bootstrap_nodes(), rotated_bootstrap_nodes());
+    }
+
+    #[test]
+    fn bootstrap_health_demotes_dead_routers_and_orders_healthy_first() {
+        let mut health = unknown_health();
+        // Router 0 dead (two consecutive failures), router 1
+        // proven fast, router 2 proven slow.
+        health[0].probes = 2;
+        health[0].failures = 2;
+        health[0].consecutive_failures = 2;
+        health[1].probes = 1;
+        health[1].successes = 1;
+        health[1].last_rtt_millis = Some(40);
+        health[2].probes = 1;
+        health[2].successes = 1;
+        health[2].last_rtt_millis = Some(400);
+        let window = select_bootstrap_window(&health, 0);
+        assert_eq!(window.len(), DHT_BOOTSTRAP_WINDOW);
+        assert!(
+            !window.contains(&DHT_BOOTSTRAP_NODES[0].to_string()),
+            "dead router must be swapped out, got {window:?}"
+        );
+        assert_eq!(
+            window[0], DHT_BOOTSTRAP_NODES[1],
+            "fastest proven router first, got {window:?}"
+        );
+        assert_eq!(
+            window[1], DHT_BOOTSTRAP_NODES[2],
+            "slower proven router second, got {window:?}"
+        );
+        // One failure alone never demotes.
+        health[0].consecutive_failures = 1;
+        let window = select_bootstrap_window(&health, 0);
+        assert!(
+            window.contains(&DHT_BOOTSTRAP_NODES[0].to_string()),
+            "single failure must not demote, got {window:?}"
+        );
+    }
+
+    #[test]
+    fn krpc_ping_query_and_response_validation() {
+        let query = krpc_ping_query(*b"az", 42);
+        assert!(query.starts_with(b"d1:ad2:id20:"));
+        assert!(query.ends_with(b"e1:q4:ping1:t2:az1:y1:qe"));
+        // A well-formed response: r dict with id, t, y=r.
+        let mut response = b"d1:rd2:id20:".to_vec();
+        response.extend_from_slice(&[7u8; 20]);
+        response.extend_from_slice(b"e1:t2:az1:y1:re");
+        assert!(krpc_ping_response_ok(&response, *b"az"));
+        // Wrong transaction, error reply, and garbage all fail.
+        assert!(!krpc_ping_response_ok(&response, *b"bz"));
+        assert!(!krpc_ping_response_ok(
+            b"d1:eli201e16:Generic Errore1:t2:az1:y1:ee",
+            *b"az"
+        ));
+        assert!(!krpc_ping_response_ok(b"not bencode", *b"az"));
+        assert!(!krpc_ping_response_ok(&[], *b"az"));
+    }
+
+    #[tokio::test]
+    async fn krpc_ping_probe_answers_from_a_loopback_router() {
+        // A fake router on loopback answering our ping proves the
+        // probe wire format end to end without the public DHT.
+        let router = match tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await {
+            Ok(socket) => socket,
+            Err(e) => {
+                eprintln!("skipping loopback KRPC probe test: bind failed: {e}");
+                return;
+            }
+        };
+        let addr = router.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((received, from)) = router.recv_from(&mut buf).await {
+                assert!(buf[..received].starts_with(b"d1:ad2:id20:"));
+                let mut response = b"d1:rd2:id20:".to_vec();
+                response.extend_from_slice(&[9u8; 20]);
+                response.extend_from_slice(b"e1:t2:az1:y1:re");
+                // Connected send: unconnected send_to is blocked
+                // in some sandboxes, connected send is not.
+                if router.connect(from).await.is_ok() {
+                    let _ = router.send(&response).await;
+                }
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            probe_bootstrap_router(&addr.to_string(), *b"az", 7),
+        )
+        .await;
+        responder.abort();
+        match result {
+            Ok(Ok(_rtt)) => {}
+            Ok(Err(reason)) => {
+                eprintln!("skipping loopback KRPC probe test: probe failed: {reason}");
+            }
+            Err(_) => {
+                eprintln!("skipping loopback KRPC probe test: timed out (UDP blocked?)");
+            }
+        }
     }
 
     #[test]

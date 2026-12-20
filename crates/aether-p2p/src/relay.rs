@@ -179,7 +179,7 @@ pub(crate) const FRAME_KIND_DATAGRAM: u8 = 2;
 /// endpoint(32) + rate(4) + session bytes(8)). Anything longer
 /// is malformed by construction and rejected by length alone,
 /// before any parsing work.
-const MAX_CONTROL_FRAME_BYTES: usize = 7 + 16 + 32 + 4 + 8;
+const MAX_CONTROL_FRAME_BYTES: usize = 7 + 16 + 32 + 4 + 8 + 1;
 /// Smallest useful session byte cap / datagram cap: one minimal
 /// sealed datagram (header + AEAD overhead, empty payload).
 const MIN_RELAY_DATAGRAM_BYTES: usize = DATAGRAM_HEADER_BYTES + SEAL_OVERHEAD_BYTES;
@@ -1189,6 +1189,38 @@ impl RelaySessionKeys {
         }
     }
 
+    /// Derive keys for an initiator-chosen random `session_id`
+    /// (the call-media path: the id travels in `Bind`/`Invite`,
+    /// so both ends bind the same volunteer session while the
+    /// keys stay unlinkable across calls). The id is mixed into
+    /// the HKDF salt, so keys from one call can never open
+    /// another call's datagrams even for the same peer pair.
+    #[must_use]
+    pub fn derive_for_session(
+        shared_secret: &[u8; 32],
+        initiator: &EndpointId,
+        responder: &EndpointId,
+        session_id: RelaySessionId,
+    ) -> Self {
+        let mut salt = Vec::with_capacity(80);
+        salt.extend_from_slice(initiator.as_bytes());
+        salt.extend_from_slice(responder.as_bytes());
+        salt.extend_from_slice(&session_id.0);
+        Self {
+            session_id,
+            initiator_to_responder: aether_crypto::derive_key(
+                shared_secret,
+                &salt,
+                b"aether relay call initiator-to-responder v1",
+            ),
+            responder_to_initiator: aether_crypto::derive_key(
+                shared_secret,
+                &salt,
+                b"aether relay call responder-to-initiator v1",
+            ),
+        }
+    }
+
     /// The derived session id both peers present to the relay.
     #[must_use]
     pub fn session_id(&self) -> RelaySessionId {
@@ -1677,6 +1709,14 @@ pub enum RelayControl {
         requested_bytes_per_sec: u32,
         /// Requested total byte cap (0 = policy default).
         requested_session_bytes: u64,
+        /// What this session will carry. Messaging binds encode
+        /// byte-identically to the original wire form (no
+        /// trailing byte) so older volunteers still accept
+        /// them; a call-media bind appends the feature byte,
+        /// which an older volunteer rejects — the caller then
+        /// fails over to another candidate instead of silently
+        /// relaying call media as messaging.
+        features: RelayFeatures,
     },
     /// Relay → target: `initiator` wants a session. Nothing is
     /// forwarded until the target accepts.
@@ -1689,6 +1729,8 @@ pub enum RelayControl {
         granted_bytes_per_sec: u32,
         /// Total byte cap that would be granted.
         granted_session_bytes: u64,
+        /// What the initiator wants carried (see `Bind`).
+        features: RelayFeatures,
     },
     /// Target → relay: accept the invite.
     Accept {
@@ -1794,6 +1836,9 @@ impl<'a> Reader<'a> {
         EndpointId::from_bytes(&raw)
             .map_err(|_| RelayError::Malformed("invalid endpoint id in frame".to_string()))
     }
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.offset)
+    }
     fn finish(&self) -> RelayResult<()> {
         if self.offset == self.bytes.len() {
             Ok(())
@@ -1829,22 +1874,30 @@ impl RelayControl {
                 target,
                 requested_bytes_per_sec,
                 requested_session_bytes,
+                features,
             } => {
                 writer.session(session_id);
                 writer.endpoint(target);
                 writer.u32(*requested_bytes_per_sec);
                 writer.u64(*requested_session_bytes);
+                if features.calls {
+                    writer.u8(features.to_bits());
+                }
             }
             Self::Invite {
                 session_id,
                 initiator,
                 granted_bytes_per_sec,
                 granted_session_bytes,
+                features,
             } => {
                 writer.session(session_id);
                 writer.endpoint(initiator);
                 writer.u32(*granted_bytes_per_sec);
                 writer.u64(*granted_session_bytes);
+                if features.calls {
+                    writer.u8(features.to_bits());
+                }
             }
             Self::Accept { session_id } | Self::Keepalive { session_id } => {
                 writer.session(session_id);
@@ -1881,18 +1934,54 @@ impl RelayControl {
                 ttl_secs: reader.u32()?,
             },
             3 => Self::UnregisterPresence,
-            4 => Self::Bind {
-                session_id: reader.session()?,
-                target: reader.endpoint()?,
-                requested_bytes_per_sec: reader.u32()?,
-                requested_session_bytes: reader.u64()?,
-            },
-            5 => Self::Invite {
-                session_id: reader.session()?,
-                initiator: reader.endpoint()?,
-                granted_bytes_per_sec: reader.u32()?,
-                granted_session_bytes: reader.u64()?,
-            },
+            4 => {
+                let session_id = reader.session()?;
+                let target = reader.endpoint()?;
+                let requested_bytes_per_sec = reader.u32()?;
+                let requested_session_bytes = reader.u64()?;
+                // Optional trailing feature byte: absent is the
+                // original messaging-only wire form.
+                let features = if reader.remaining() == 1 {
+                    RelayFeatures::from_bits(reader.u8()?)
+                        .filter(|f| f.messaging || f.calls)
+                        .ok_or_else(|| RelayError::Malformed("bad feature bits".to_string()))?
+                } else {
+                    RelayFeatures {
+                        messaging: true,
+                        calls: false,
+                    }
+                };
+                Self::Bind {
+                    session_id,
+                    target,
+                    requested_bytes_per_sec,
+                    requested_session_bytes,
+                    features,
+                }
+            }
+            5 => {
+                let session_id = reader.session()?;
+                let initiator = reader.endpoint()?;
+                let granted_bytes_per_sec = reader.u32()?;
+                let granted_session_bytes = reader.u64()?;
+                let features = if reader.remaining() == 1 {
+                    RelayFeatures::from_bits(reader.u8()?)
+                        .filter(|f| f.messaging || f.calls)
+                        .ok_or_else(|| RelayError::Malformed("bad feature bits".to_string()))?
+                } else {
+                    RelayFeatures {
+                        messaging: true,
+                        calls: false,
+                    }
+                };
+                Self::Invite {
+                    session_id,
+                    initiator,
+                    granted_bytes_per_sec,
+                    granted_session_bytes,
+                    features,
+                }
+            }
             6 => Self::Accept {
                 session_id: reader.session()?,
             },
@@ -2596,12 +2685,14 @@ impl RelayService {
                 target,
                 requested_bytes_per_sec,
                 requested_session_bytes,
+                features,
             } => self.bind(
                 peer,
                 session_id,
                 target,
                 requested_bytes_per_sec,
                 requested_session_bytes,
+                features,
                 now,
             ),
             RelayControl::Accept { session_id } => self.accept(peer, session_id, now),
@@ -2672,6 +2763,7 @@ impl RelayService {
         }]
     }
 
+    #[expect(clippy::too_many_arguments)] // one cohesive bind decision
     fn bind(
         &mut self,
         initiator: EndpointId,
@@ -2679,6 +2771,7 @@ impl RelayService {
         target: EndpointId,
         requested_bytes_per_sec: u32,
         requested_session_bytes: u64,
+        features: RelayFeatures,
         now: Instant,
     ) -> Vec<RelayAction> {
         let policy = self.consent.policy;
@@ -2746,8 +2839,14 @@ impl RelayService {
         // at least one relayed feature (registration rejects
         // featureless presence; re-checking here keeps bind honest
         // if a registration path ever changes).
+        // The target must have registered for exactly what
+        // this bind will carry: a call-media bind to a peer
+        // that only registered messaging presence is refused
+        // here, never invited as a messaging session.
         let target_present = self.presence.get(&target).is_some_and(|presence| {
-            now < presence.expires_at && (presence.features.messaging || presence.features.calls)
+            now < presence.expires_at
+                && (!features.messaging || presence.features.messaging)
+                && (!features.calls || presence.features.calls)
         });
         if !target_present {
             self.presence.remove(&target);
@@ -2792,6 +2891,7 @@ impl RelayService {
                 initiator,
                 granted_bytes_per_sec,
                 granted_session_bytes,
+                features,
             }),
         }]
     }
@@ -3194,6 +3294,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -3231,6 +3335,142 @@ mod tests {
             RelayPeerSession::new(keys, RelayRole::Responder, 128 * 1024 * 1024, ttl, now),
             session_id,
         )
+    }
+
+    #[test]
+    fn call_media_bind_wire_and_presence_feature_gate() {
+        let initiator = peer();
+        let target = peer();
+        let session_id = RelaySessionId([9u8; 16]);
+        // Messaging bind encodes byte-identically to the
+        // original wire form (no trailing feature byte), so
+        // older volunteers still accept it.
+        let messaging = RelayFrame::Control(RelayControl::Bind {
+            session_id,
+            target,
+            requested_bytes_per_sec: 0,
+            requested_session_bytes: 0,
+            features: RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+        });
+        assert_eq!(messaging.to_bytes().len(), 7 + 16 + 32 + 4 + 8);
+        assert_eq!(
+            RelayFrame::from_bytes(&messaging.to_bytes()).unwrap(),
+            messaging
+        );
+        // Call-media bind appends the feature byte and
+        // round-trips with calls set.
+        let call = RelayFrame::Control(RelayControl::Bind {
+            session_id,
+            target,
+            requested_bytes_per_sec: 0,
+            requested_session_bytes: 0,
+            features: RelayFeatures {
+                messaging: false,
+                calls: true,
+            },
+        });
+        assert_eq!(call.to_bytes().len(), 7 + 16 + 32 + 4 + 8 + 1);
+        assert_eq!(RelayFrame::from_bytes(&call.to_bytes()).unwrap(), call);
+
+        // A call bind to messaging-only presence is refused;
+        // after the target registers call presence it invites
+        // with the call feature carried through.
+        let now = Instant::now();
+        let mut service = anyone_service(now);
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
+            },
+            now,
+        );
+        let bind = |session_id| RelayControl::Bind {
+            session_id,
+            target,
+            requested_bytes_per_sec: 0,
+            requested_session_bytes: 0,
+            features: RelayFeatures {
+                messaging: false,
+                calls: true,
+            },
+        };
+        let actions = service.handle_control(initiator, bind(session_id), now);
+        assert!(
+            matches!(
+                &actions[..],
+                [RelayAction::SendTo {
+                    frame: RelayFrame::Control(RelayControl::Reject {
+                        reason: RelayRejectReason::TargetOffline,
+                        ..
+                    }),
+                    ..
+                }]
+            ),
+            "call bind to messaging-only presence refused: {actions:?}"
+        );
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        // Invite cooldown from the refused attempt: step past it.
+        let later = now + Duration::from_secs(3);
+        let actions = service.handle_control(initiator, bind(RelaySessionId([10u8; 16])), later);
+        assert!(
+            matches!(
+                &actions[..],
+                [RelayAction::SendTo {
+                    peer,
+                    frame: RelayFrame::Control(RelayControl::Invite { features, .. })
+                }] if *peer == target && features.calls
+            ),
+            "call invite carries the feature: {actions:?}"
+        );
+
+        // derive_for_session: both ends seal/open, and a
+        // different session id derives different keys.
+        let keys_a =
+            RelaySessionKeys::derive_for_session(&[7u8; 32], &initiator, &target, session_id);
+        let keys_b =
+            RelaySessionKeys::derive_for_session(&[7u8; 32], &initiator, &target, session_id);
+        let mut alice = RelayPeerSession::new(
+            keys_a,
+            RelayRole::Initiator,
+            1 << 20,
+            Duration::from_mins(5),
+            now,
+        );
+        let mut bob = RelayPeerSession::new(
+            keys_b,
+            RelayRole::Responder,
+            1 << 20,
+            Duration::from_mins(5),
+            now,
+        );
+        let datagram = alice.seal(RelayPayloadKind::Data, b"opus", now).unwrap();
+        assert_eq!(bob.open(&datagram, now).unwrap().1, b"opus");
+        let other_keys = RelaySessionKeys::derive_for_session(
+            &[7u8; 32],
+            &initiator,
+            &target,
+            RelaySessionId([11u8; 16]),
+        );
+        let mut other = RelayPeerSession::new(
+            other_keys,
+            RelayRole::Responder,
+            1 << 20,
+            Duration::from_mins(5),
+            now,
+        );
+        assert!(other.open(&datagram, now).is_err());
     }
 
     #[test]
@@ -3565,6 +3805,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -3629,6 +3873,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -3652,6 +3900,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -3687,6 +3939,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -3719,6 +3975,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now + Duration::from_secs(60),
         );
@@ -3767,6 +4027,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: u32::MAX,
                 requested_session_bytes: u64::MAX,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -3877,6 +4141,10 @@ mod tests {
             target,
             requested_bytes_per_sec: 0,
             requested_session_bytes: 0,
+            features: RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
         };
         assert_eq!(service.handle_control(a, bind(b, 1), now).len(), 1);
         let actions = service.handle_control(a, bind(c, 2), now);
@@ -3979,6 +4247,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -4123,6 +4395,10 @@ mod tests {
             target: b,
             requested_bytes_per_sec: 0,
             requested_session_bytes: 0,
+            features: RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
         };
         assert_eq!(service.handle_control(a, bind(1), now).len(), 1);
         // No tick(): the next control frame after pending expiry
@@ -4212,6 +4488,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -4259,12 +4539,20 @@ mod tests {
                 target: b,
                 requested_bytes_per_sec: 1024,
                 requested_session_bytes: 2048,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             RelayControl::Invite {
                 session_id,
                 initiator: a,
                 granted_bytes_per_sec: 1024,
                 granted_session_bytes: 2048,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             RelayControl::Accept { session_id },
             RelayControl::Reject {
@@ -4330,6 +4618,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             later + Duration::from_secs(10),
         );
@@ -4355,6 +4647,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             later + Duration::from_secs(20),
         );
@@ -4376,6 +4672,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             later + Duration::from_secs(30),
         );
@@ -4410,6 +4710,10 @@ mod tests {
                     target,
                     requested_bytes_per_sec: 0,
                     requested_session_bytes: 0,
+                    features: RelayFeatures {
+                        messaging: true,
+                        calls: false,
+                    },
                 },
                 now,
             )
@@ -4475,6 +4779,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -4497,6 +4805,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );
@@ -4526,6 +4838,10 @@ mod tests {
                 target,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 10,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now + Duration::from_secs(3),
         );
@@ -4570,6 +4886,10 @@ mod tests {
             target: relay,
             requested_bytes_per_sec: 0,
             requested_session_bytes: 0,
+            features: RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
         })
         .to_bytes();
         assert_eq!(wire.len(), MAX_CONTROL_FRAME_BYTES);
@@ -4636,6 +4956,10 @@ mod tests {
                 target: contact,
                 requested_bytes_per_sec: 0,
                 requested_session_bytes: 0,
+                features: RelayFeatures {
+                    messaging: true,
+                    calls: false,
+                },
             },
             now,
         );

@@ -32,10 +32,13 @@ use crate::endpoints::CANONICAL_PORT;
 
 /// Default public STUN servers (host:port), probed in parallel;
 /// first valid answer wins.
-pub const DEFAULT_STUN_SERVERS: [&str; 3] = [
+pub const DEFAULT_STUN_SERVERS: [&str; 6] = [
     "stun.l.google.com:19302",
     "stun.cloudflare.com:3478",
     "stun1.l.google.com:19302",
+    "stun.twilio.com:3478",
+    "stun.sipgate.net:3478",
+    "stun.ekiga.net:3478",
 ];
 
 const MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -173,13 +176,77 @@ pub enum NatMapping {
     Unknown,
 }
 
-/// Reflexive address plus NAT classification.
+/// How the NAT allocates external ports across destinations,
+/// inferred from several STUN samples of the same socket.
+/// This is what makes port prediction possible: a sequential
+/// allocator's next mapping (the one created when the peer
+/// dials us) is a small step from the published samples, so a
+/// dialer can spray the predicted window and land the
+/// simultaneous-open hole-punch even behind symmetric NAT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortAllocation {
+    /// Same external port for every destination (cone).
+    Preserved,
+    /// Ports advance by a consistent small step per new
+    /// destination (typical CGNAT sequential allocator).
+    Sequential(u16),
+    /// Ports jump unpredictably; only a wide birthday spray
+    /// or peer-relay can connect.
+    Random,
+    /// Fewer than two samples; cannot infer.
+    Unknown,
+}
+
+/// Infer allocation behaviour from reflexive samples (answer
+/// order). Samples on different egress IPs are a NAT pool:
+/// prediction across pool members is meaningless, so that is
+/// `Random` unless every sample is identical (cone).
+#[must_use]
+pub fn infer_allocation(samples: &[SocketAddr]) -> PortAllocation {
+    let mut uniq: Vec<SocketAddr> = Vec::new();
+    for a in samples {
+        if !uniq.contains(a) {
+            uniq.push(*a);
+        }
+    }
+    if uniq.len() < 2 {
+        return if samples.len() >= 2 {
+            PortAllocation::Preserved
+        } else {
+            PortAllocation::Unknown
+        };
+    }
+    if uniq.iter().any(|a| a.ip() != uniq[0].ip()) {
+        return PortAllocation::Random;
+    }
+    let ports: Vec<i32> = uniq.iter().map(|a| i32::from(a.port())).collect();
+    let diffs: Vec<i32> = ports.windows(2).map(|w| w[1] - w[0]).collect();
+    // Sequential allocators advance monotonically (other apps
+    // on the same NAT consume ports between our probes, so
+    // diffs are positive multiples of the step).
+    if diffs.iter().all(|d| *d > 0) {
+        let step = diffs.iter().copied().min().unwrap_or(0);
+        if (1..=64).contains(&step) && diffs.iter().all(|d| d % step == 0) {
+            return PortAllocation::Sequential(u16::try_from(step).unwrap_or(1));
+        }
+    }
+    PortAllocation::Random
+}
+
+/// Reflexive address plus NAT classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reflexive {
     /// Server-observed `ip:port` of the canonical socket.
     pub addr: SocketAddr,
     /// Mapping behaviour across destinations.
     pub nat: NatMapping,
+    /// Every distinct reflexive sample observed (answer
+    /// order, capped). Publishing all of them lets a dialer
+    /// infer the allocation step itself and predict the
+    /// mapping this socket will get when it dials the dialer.
+    pub samples: Vec<SocketAddr>,
+    /// Inferred external-port allocation behaviour.
+    pub allocation: PortAllocation,
 }
 
 /// Classify NAT mapping from two servers' answers. Cone
@@ -298,72 +365,83 @@ pub async fn discover_reflexive_classified(
         return None;
     }
     let mut buf = [0u8; 512];
-    let mut first: Option<(SocketAddr, SocketAddr)> = None; // (reflexive, server)
-    // Retransmit until the first answer (RFC 5389 §7.2.1):
-    // a single UDP packet lost on a mobile path previously
-    // meant no reflexive address at all for the whole session.
+    // (reflexive, server) per distinct answering server, in
+    // answer order: several samples are what let us (and, via
+    // the published record, the dialer) infer the NAT's port
+    // allocation step for prediction.
+    let mut samples: Vec<(SocketAddr, SocketAddr)> = Vec::new();
+    // Retransmit until the deadline (RFC 5389 §7.2.1): a
+    // single UDP packet lost on a mobile path previously
+    // meant no reflexive address at all for the whole session,
+    // and later servers' samples are needed for allocation
+    // inference, not just the first answer.
     let mut next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || samples.len() >= 4 {
             break;
         }
-        let wait = if first.is_none() {
-            remaining.min(next_resend.saturating_duration_since(tokio::time::Instant::now()))
-        } else {
-            remaining
-        };
+        let wait =
+            remaining.min(next_resend.saturating_duration_since(tokio::time::Instant::now()));
         if wait.is_zero() {
             for addr in &queried {
-                let _ = socket.send_to(&request, *addr).await;
+                if !samples.iter().any(|(_, from)| from == addr) {
+                    let _ = socket.send_to(&request, *addr).await;
+                }
             }
             next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
             continue;
         }
         match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, from))) => {
-                if !queried.contains(&from) {
+                if !queried.contains(&from) || samples.iter().any(|(_, f)| *f == from) {
                     continue;
                 }
                 if let Some(addr) = parse_binding_response(&buf[..n], &txid) {
                     if !is_plausible_reflexive(addr) {
                         continue;
                     }
-                    match first {
-                        None => {
-                            first = Some((addr, from));
-                            // Short grace for a second server's
-                            // answer to classify the NAT; never
-                            // hold bind hostage for it.
-                            deadline = deadline
-                                .min(tokio::time::Instant::now() + Duration::from_millis(300));
-                        }
-                        // A different destination socket (IP or
-                        // port) is a different NAT mapping test.
-                        Some((first_addr, first_from)) if from != first_from => {
-                            let nat = classify(first_addr, addr);
-                            return Some(Reflexive {
-                                addr: first_addr,
-                                nat,
-                            });
-                        }
-                        Some(_) => {}
+                    if samples.is_empty() {
+                        // Short grace for more servers' samples
+                        // (classification + allocation step);
+                        // never hold bind hostage for them.
+                        deadline =
+                            deadline.min(tokio::time::Instant::now() + Duration::from_millis(600));
                     }
+                    samples.push((addr, from));
                 }
             }
-            Err(_) if first.is_none() => {
+            Err(_) => {
                 // Resend tick (or deadline, rechecked at loop top).
                 for addr in &queried {
-                    let _ = socket.send_to(&request, *addr).await;
+                    if !samples.iter().any(|(_, from)| from == addr) {
+                        let _ = socket.send_to(&request, *addr).await;
+                    }
                 }
                 next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
             }
             _ => break,
         }
     }
-    first.map(|(addr, _)| Reflexive {
-        addr,
-        nat: NatMapping::Unknown,
+    let (first_addr, _) = *samples.first()?;
+    let addrs: Vec<SocketAddr> = samples.iter().map(|(a, _)| *a).collect();
+    let nat = if addrs.len() < 2 {
+        NatMapping::Unknown
+    } else {
+        // Any differing sample is per-destination mapping,
+        // even if the first two happened to agree.
+        let differing = addrs
+            .iter()
+            .find(|a| **a != first_addr)
+            .unwrap_or(&first_addr);
+        classify(first_addr, *differing)
+    };
+    let allocation = infer_allocation(&addrs);
+    Some(Reflexive {
+        addr: first_addr,
+        nat,
+        samples: addrs,
+        allocation,
     })
 }
 
@@ -427,6 +505,32 @@ mod tests {
             classify(a, "93.184.216.34:55555".parse().unwrap()),
             NatMapping::Symmetric
         );
+    }
+
+    #[test]
+    fn allocation_inference_sequential_random_preserved() {
+        let sa = |p: u16| -> SocketAddr { format!("93.184.216.9:{p}").parse().unwrap() };
+        assert_eq!(infer_allocation(&[sa(5000)]), PortAllocation::Unknown);
+        assert_eq!(
+            infer_allocation(&[sa(5000), sa(5000), sa(5000)]),
+            PortAllocation::Preserved
+        );
+        // Sequential step 1, other NAT users consumed ports.
+        assert_eq!(
+            infer_allocation(&[sa(5000), sa(5003), sa(5004)]),
+            PortAllocation::Sequential(1)
+        );
+        assert_eq!(
+            infer_allocation(&[sa(5000), sa(5016), sa(5032)]),
+            PortAllocation::Sequential(16)
+        );
+        // Non-monotonic / pool egress: unpredictable.
+        assert_eq!(
+            infer_allocation(&[sa(5000), sa(61000), sa(5200)]),
+            PortAllocation::Random
+        );
+        let pool: SocketAddr = "93.184.216.10:5001".parse().unwrap();
+        assert_eq!(infer_allocation(&[sa(5000), pool]), PortAllocation::Random);
     }
 
     #[tokio::test]

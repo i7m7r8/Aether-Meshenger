@@ -33,7 +33,8 @@ pub enum NodeMode {
     /// our direct addresses are published as a signed pkarr record
     /// to the DHT, and peers are found by endpoint id from the
     /// DHT. The DHT is a peer network, not a server; the only
-    /// well-known hosts are the four public DHT bootstrap nodes
+    /// well-known hosts are the nine public DHT bootstrap routers
+    /// (joined through a rotating health-ordered window)
     /// (see `crate::dht::DHT_BOOTSTRAP_NODES`), used solely to
     /// join the network. Trade-off: our direct IP addresses are
     /// visible in a public signed record to anyone who knows our
@@ -130,13 +131,28 @@ pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// exhausted stream credit and never accepts, or the path
 /// died without the connection noticing — either way the
 /// sending task must fail honestly instead of pinning
-/// forever. Ten seconds, not minutes: the app node loop
-/// processes sends sequentially, so a two-minute stream
-/// open on a silently-dead pooled connection would stall
-/// every queued frame — call offer/answer/ICE included —
-/// behind it. A burst that cannot open a stream in 10 s
-/// fails honestly and the outbox/retransmit retries.
-pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// forever. Three seconds, not ten: opening a stream on a
+/// live QUIC connection is local and instant, so any wait
+/// at all means dead path or exhausted credit — and the
+/// app node loop processes sends sequentially, so every
+/// second here stalls every queued frame (call
+/// offer/answer/ICE included) behind a silently-dead
+/// pooled connection before the honest redial. A burst
+/// that cannot open a stream in 3 s fails honestly and
+/// the outbox/retransmit retries on a fresh dial.
+pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Happy-eyeballs delay before the predicted-port spray
+/// dial starts *in parallel* with the exact dial (see
+/// `connect_from`). The old serial phase burned 40% of
+/// the connect budget (4 s) waiting on exact candidates
+/// before symmetric-NAT spray even began — pure latency
+/// on exactly the CGNAT path that needs help. 700 ms is
+/// several intercontinental RTTs: a working exact path
+/// (cone/LAN/global) wins inside it and no spray traffic
+/// is sent; a dead exact path overlaps the spray instead
+/// of preceding it.
+pub const SPRAY_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(700);
 
 /// Default simultaneous outbound dials before the app's
 /// battery policy sets a tighter limit (see
@@ -277,6 +293,9 @@ pub struct Node {
     /// (CGNAT) means the reflexive port likely will not
     /// hole-punch and peer-relay/LAN is the honest fallback.
     nat_kind: crate::stun::NatMapping,
+    /// External-port allocation behaviour (sequential step
+    /// etc.) from STUN samples; diagnostics + prediction.
+    port_allocation: crate::stun::PortAllocation,
     /// Why DHT discovery is unavailable in `WithDht` mode when
     /// `dht` is `None`: the DHT node itself failed to start (e.g.
     /// no UDP socket could be bound). `None` in any other mode.
@@ -329,7 +348,14 @@ impl Node {
         } else {
             None
         };
-        let nat_kind = probed.map_or(crate::stun::NatMapping::Unknown, |r| r.nat);
+        let nat_kind = probed
+            .as_ref()
+            .map_or(crate::stun::NatMapping::Unknown, |r| r.nat);
+        let port_allocation = probed
+            .as_ref()
+            .map_or(crate::stun::PortAllocation::Unknown, |r| r.allocation);
+        let reflexive_samples: Vec<SocketAddr> =
+            probed.as_ref().map_or_else(Vec::new, |r| r.samples.clone());
         let reflexive = probed.map(|r| r.addr);
         if let Some(addr) = reflexive {
             info!("STUN reflexive address {addr} (canonical port mapping, NAT {nat_kind:?})");
@@ -408,7 +434,16 @@ impl Node {
         // actually holds the canonical socket the STUN probe
         // mapped; on ephemeral fallback it would be a wrong guess.
         let reflexive_addr = if bound_port == crate::endpoints::CANONICAL_PORT {
-            if let Some(addr) = reflexive {
+            // Publish every reflexive sample, not just the
+            // first: a dialer infers our allocator step from
+            // the sample ports and predicts the mapping we
+            // get when we dial it (simultaneous-open punch).
+            for addr in reflexive_samples.iter().take(4) {
+                endpoint.add_external_addr(*addr).await;
+            }
+            if reflexive_samples.is_empty()
+                && let Some(addr) = reflexive
+            {
                 endpoint.add_external_addr(addr).await;
             }
             reflexive
@@ -467,6 +502,7 @@ impl Node {
             bound_port,
             reflexive_addr,
             nat_kind,
+            port_allocation,
             dht_error,
             dial_gate: Arc::new(DialGate::new(DEFAULT_MAX_CONCURRENT_DIALS)),
             connections: Mutex::new(HashMap::new()),
@@ -899,18 +935,106 @@ impl Node {
                 dial = dial.with_relay_url(relay.clone());
             }
         }
-        for socket in candidates {
-            dial = dial.with_ip_addr(socket);
+        for socket in &candidates {
+            dial = dial.with_ip_addr(*socket);
         }
-        tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(dial, ALPN))
-            .await
-            .map_err(|_| {
-                P2pError::Transport(format!(
-                    "connect timed out after {}s (dead or foreign endpoint?)",
-                    CONNECT_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|e| P2pError::Transport(e.to_string()))
+        // Happy-eyeballs dial, online-instant first:
+        // exact + canonical candidates (global, cone NAT,
+        // port-preserved, same-LAN fallback — the worldwide
+        // common case) start immediately; the predicted-port
+        // spray for symmetric NAT/CGNAT joins *in parallel*
+        // after SPRAY_HAPPY_EYEBALLS_DELAY instead of after
+        // a serial 4 s phase-1 failure. The peer's mapping
+        // toward us (created when it dials us for presence /
+        // a message / a call offer — simultaneous open) sits
+        // a small allocator step past its published reflexive
+        // samples; spraying that window lands an Initial on
+        // the exact mapping it opened toward us. The short
+        // head start keeps cone peers and shared-CGNAT
+        // neighbours free of spray traffic when the direct
+        // path works, and first success wins either way —
+        // neither dial is cancelled-and-restarted, so an
+        // exact path completing at 1.5 s still wins.
+        let spray = crate::endpoints::with_predicted_port_variants(&candidates);
+        if spray.len() <= candidates.len() {
+            // No spray candidates (cone/canonical): one
+            // honest full attempt on the exact set.
+            return tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(dial, ALPN))
+                .await
+                .map_err(|_| {
+                    P2pError::Transport(format!(
+                        "connect timed out after {}s (dead or foreign endpoint?)",
+                        CONNECT_TIMEOUT.as_secs()
+                    ))
+                })?
+                .map_err(|e| P2pError::Transport(e.to_string()));
+        }
+        let mut dial2 = EndpointAddr::new(addr.id);
+        for relay in dial.relay_urls().take(16) {
+            dial2 = dial2.with_relay_url(relay.clone());
+        }
+        for socket in &spray {
+            dial2 = dial2.with_ip_addr(*socket);
+        }
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let exact = self.endpoint.connect(dial, ALPN);
+        tokio::pin!(exact);
+        // Head start for the exact path.
+        match tokio::time::timeout(SPRAY_HAPPY_EYEBALLS_DELAY, &mut exact).await {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(_)) => {
+                // Exact failed fast: spray alone, full
+                // remaining budget.
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                return tokio::time::timeout(remaining, self.endpoint.connect(dial2, ALPN))
+                    .await
+                    .map_err(|_| {
+                        P2pError::Transport(format!(
+                            "connect timed out after {}s incl. predicted-port spray \
+                             (dead or foreign endpoint?)",
+                            CONNECT_TIMEOUT.as_secs()
+                        ))
+                    })?
+                    .map_err(|e| P2pError::Transport(e.to_string()));
+            }
+            Err(_) => {}
+        }
+        // Race exact vs spray; first success wins, one
+        // failure never cancels the other.
+        let spray_dial = self.endpoint.connect(dial2, ALPN);
+        tokio::pin!(spray_dial);
+        let mut exact_done = false;
+        let mut spray_done = false;
+        let mut last_err = String::new();
+        loop {
+            if exact_done && spray_done {
+                return Err(P2pError::Transport(last_err));
+            }
+            tokio::select! {
+                biased;
+                result = &mut exact, if !exact_done => {
+                    exact_done = true;
+                    match result {
+                        Ok(conn) => return Ok(conn),
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                result = &mut spray_dial, if !spray_done => {
+                    spray_done = true;
+                    match result {
+                        Ok(conn) => return Ok(conn),
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(P2pError::Transport(format!(
+                        "connect timed out after {}s incl. predicted-port spray \
+                         (dead or foreign endpoint?)",
+                        CONNECT_TIMEOUT.as_secs()
+                    )));
+                }
+            }
+        }
     }
 
     /// Warm pooled connections currently held (diagnostics).
@@ -1187,6 +1311,13 @@ impl Node {
         self.nat_kind
     }
 
+    /// External-port allocation behaviour inferred from STUN
+    /// samples (sequential step / random / preserved).
+    #[must_use]
+    pub fn port_allocation(&self) -> crate::stun::PortAllocation {
+        self.port_allocation
+    }
+
     /// Remote addresses observed on incoming connections from
     /// `peer`, freshest first — the route learned by accepting.
     #[must_use]
@@ -1277,7 +1408,11 @@ impl Node {
         // Bound the write too: on a silently-dead pooled
         // connection an unbounded write pins the sequential
         // node loop (and all call signalling behind it).
-        tokio::time::timeout(Duration::from_secs(15), write_frame(&mut send, payload))
+        // Size-scaled: a message/call-signalling frame gets
+        // 3 s (dead path fails fast, retransmit redials),
+        // large media frames keep up to the old 15 s.
+        let write_budget = Duration::from_secs((3 + payload.len() / (1024 * 1024)).min(15) as u64);
+        tokio::time::timeout(write_budget, write_frame(&mut send, payload))
             .await
             .map_err(|_| P2pError::Transport("frame write timed out".to_string()))??;
         send.finish()
@@ -1604,13 +1739,19 @@ mod tests {
         };
         assert_eq!(node.mode(), &NodeMode::WithDht);
         if let Some(dht) = node.dht_discovery() {
-            assert_eq!(
-                dht.bootstrap_nodes(),
-                crate::dht::DHT_BOOTSTRAP_NODES
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            );
+            // A rotating health-ordered window of the nine public
+            // routers: exactly window-sized, unique, and every
+            // entry a named default router (never a surprise host).
+            let window = dht.bootstrap_nodes();
+            assert_eq!(window.len(), crate::dht::DHT_BOOTSTRAP_WINDOW);
+            let unique: std::collections::HashSet<&String> = window.iter().collect();
+            assert_eq!(unique.len(), window.len(), "window {window:?}");
+            for node in window {
+                assert!(
+                    crate::dht::DHT_BOOTSTRAP_NODES.contains(&node.as_str()),
+                    "bootstrap node {node} is not a default router"
+                );
+            }
         }
         let unknown: EndpointId = SecretKey::generate().public();
         let outcome = node

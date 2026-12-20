@@ -52,9 +52,10 @@
 //! through the `pkarr` crate, which does not expose raw
 //! `announce_peer`/`get_peers` or arbitrary BEP 44 salts. This
 //! module therefore runs its own `mainline` node on its own UDP
-//! socket. Both join the same public mainline DHT through the same
-//! bootstrap list; they are two clients of one peer network, not
-//! two services.
+//! socket. Both join the same public mainline DHT through
+//! rotating windows of the same bootstrap list
+//! ([`crate::rotated_bootstrap_nodes`]); they are two clients of
+//! one peer network, not two services.
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -282,6 +283,7 @@ fn is_foreign_private(addr: SocketAddrV4, local_ipv4: &[Ipv4Addr]) -> bool {
 #[derive(Clone, Debug)]
 pub struct RendezvousDht {
     dht: AsyncDht,
+    bootstrap: Vec<String>,
 }
 
 impl RendezvousDht {
@@ -298,18 +300,28 @@ impl RendezvousDht {
         Self::build(bootstrap, None)
     }
 
-    /// Join the public mainline DHT through
-    /// [`crate::DHT_BOOTSTRAP_NODES`].
+    /// Join the public mainline DHT through a rotating,
+    /// health-ordered window of [`crate::DHT_BOOTSTRAP_NODES`]
+    /// (see [`crate::rotated_bootstrap_nodes`]), and spawn the
+    /// background bootstrap health probe that orders/demotes
+    /// routers for later clients.
     ///
     /// # Errors
     ///
     /// Returns an error if the DHT node cannot start.
     pub fn new() -> crate::Result<Self> {
-        let bootstrap: Vec<String> = crate::DHT_BOOTSTRAP_NODES
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        Self::build(&bootstrap, None)
+        let bootstrap = crate::rotated_bootstrap_nodes();
+        let dht = Self::build(&bootstrap, None)?;
+        crate::dht::spawn_bootstrap_health_probe();
+        Ok(dht)
+    }
+
+    /// The bootstrap routers this client joined through: by
+    /// default a rotating window of [`crate::DHT_BOOTSTRAP_NODES`],
+    /// verbatim when a custom list was passed.
+    #[must_use]
+    pub fn bootstrap_nodes(&self) -> &[String] {
+        &self.bootstrap
     }
 
     /// Join through `bootstrap`, binding the DHT socket to
@@ -337,6 +349,7 @@ impl RendezvousDht {
         })?;
         Ok(Self {
             dht: dht.as_async(),
+            bootstrap: bootstrap.to_vec(),
         })
     }
 

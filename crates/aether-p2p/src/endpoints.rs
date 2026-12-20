@@ -239,13 +239,31 @@ pub fn rank_addrs(
             _ => true,
         })
         .collect();
-    // Same-/24 private = same WiFi: fastest, no NAT hairpin, dial
-    // it before any global address. Foreign private (Invite/Lan
-    // source only) keeps its low scope rank.
+    // Online-first (owner directive 2026-12-20: LAN/offline
+    // paused, instant online call + messaging is the focus).
+    // A same-/24 private address used to rank first, but the
+    // /24 match proves nothing worldwide: 192.168.0.0/24 is
+    // every home router on Earth, so a peer who left our WiFi
+    // (or was never on it) left a stale LAN candidate that
+    // iroh probed ahead of the live global route. Global
+    // addresses now rank first; same-LAN stays in the dial
+    // set right behind them (still probed in the same
+    // connect, still wins on real same-WiFi via RTT), ahead
+    // of CGNAT/foreign-private fallbacks.
     let rank = |a: &SocketAddr| -> u8 {
         let same_lan = matches!(a.ip(), IpAddr::V4(v4) if v4.is_private()
             && local_ipv4.iter().any(|l| l.octets()[..3] == v4.octets()[..3]));
-        if same_lan { 0 } else { scope(a) as u8 + 1 }
+        match scope(a) {
+            Scope::GlobalV4 => 0,
+            Scope::GlobalV6 => 1,
+            _ if same_lan => 2,
+            Scope::CgnatV4 => 3,
+            Scope::PrivateV4 => 4,
+            Scope::UlaV6 => 5,
+            Scope::LinkLocal => 6,
+            Scope::Loopback => 7,
+            Scope::Unusable => 8,
+        }
     };
     kept.sort_by_key(|(freshness, a)| (rank(a), a.port() != CANONICAL_PORT, *freshness));
     kept.truncate(cap);
@@ -371,6 +389,107 @@ pub fn with_canonical_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     out
 }
 
+/// Predicted-port variants for symmetric-NAT hole-punching
+/// (simultaneous open + port prediction).
+///
+/// A peer behind symmetric NAT/CGNAT gets a *different*
+/// external port for traffic to us than the reflexive port it
+/// published, so dialing the published port alone hits a
+/// mapping whose filtering only admits the STUN server. But
+/// most CGNAT allocators are sequential: when the peer dials
+/// us (message, presence heartbeat, call offer — the
+/// simultaneous-open half), its new mapping lands a small
+/// step past its published samples. Spraying that predicted
+/// window makes one of our QUIC Initials arrive at the exact
+/// mapping the peer just opened toward us, completing the
+/// punch worldwide with no relay and no server.
+///
+/// Step inference: several published samples on one IP give
+/// the allocator step (smallest positive port difference,
+/// when every difference is a multiple of it); a single
+/// non-canonical sample assumes the common step of 1.
+/// Canonical-port-only peers are port-preserved/cone — exact
+/// dial already works, no spray. Window: 24 steps forward
+/// (mapping created after the samples) and 8 back (created
+/// just before), exact addresses first, total capped at
+/// `MAX_DIAL_ADDRS`. Callers dial exact candidates first and
+/// only fall back to this spray, so cone/LAN peers never pay
+/// for it and CGNAT neighbours sharing the egress IP only
+/// see Initials when the exact path already failed.
+#[must_use]
+pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut seen: HashSet<SocketAddr> = HashSet::new();
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr in addrs {
+        if seen.insert(*addr) {
+            out.push(*addr);
+        }
+    }
+    // Group global IPv4 ports by egress IP, in input order.
+    let mut groups: Vec<(std::net::Ipv4Addr, Vec<u16>)> = Vec::new();
+    for addr in addrs {
+        if scope(addr) != Scope::GlobalV4 {
+            continue;
+        }
+        let IpAddr::V4(ip) = addr.ip() else { continue };
+        match groups.iter_mut().find(|(g, _)| *g == ip) {
+            Some((_, ports)) => {
+                if !ports.contains(&addr.port()) {
+                    ports.push(addr.port());
+                }
+            }
+            None => groups.push((ip, vec![addr.port()])),
+        }
+    }
+    for (ip, ports) in groups {
+        if ports.iter().all(|p| *p == CANONICAL_PORT) {
+            continue;
+        }
+        let step: i32 = if ports.len() >= 2 {
+            let mut sorted = ports.clone();
+            sorted.sort_unstable();
+            let diffs: Vec<i32> = sorted
+                .windows(2)
+                .map(|w| i32::from(w[1]) - i32::from(w[0]))
+                .filter(|d| *d > 0)
+                .collect();
+            let min = diffs.iter().copied().min().unwrap_or(0);
+            // Random allocation (huge/non-multiple jumps):
+            // prediction is a guess; still spray step 1
+            // around the freshest sample — sequential is
+            // common enough that the window is worth it,
+            // and exact-first dialing bounds the cost.
+            if (1..=64).contains(&min) && diffs.iter().all(|d| d % min == 0) {
+                min
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        let base = i32::from(*ports.iter().max().unwrap_or(&CANONICAL_PORT));
+        // Interleave forward/back so a capped window still
+        // covers both sides of the freshest sample.
+        for k in 1..=24i32 {
+            for cand in [base + step * k, base - step * k] {
+                if k > 8 && cand < base {
+                    continue;
+                }
+                if out.len() >= MAX_DIAL_ADDRS {
+                    return out;
+                }
+                if (1024..=65535).contains(&cand) {
+                    let variant = SocketAddr::from((ip, u16::try_from(cand).unwrap_or(0)));
+                    if seen.insert(variant) {
+                        out.push(variant);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `TransportAddr` list for `EndpointData`, from ranked sockets.
 #[must_use]
 pub fn transport_addrs(sockets: &[SocketAddr]) -> Vec<TransportAddr> {
@@ -395,7 +514,7 @@ mod tests {
                 sa("169.254.1.2:42420"),
                 sa("10.9.9.9:42420"),       // foreign LAN
                 sa("192.168.0.111:42420"),  // same /24: keep
-                sa("188.89.110.121:42420"), // global: keep, after LAN
+                sa("188.89.110.121:42420"), // global: keep, online-first
                 sa("188.89.110.121:42420"), // dup
                 sa("192.168.0.111:0"),      // port 0: drop
             ],
@@ -403,10 +522,10 @@ mod tests {
             &local,
             MAX_DIAL_ADDRS,
         );
-        // Same-WiFi LAN first (no hairpin), global second.
+        // Online-first: global before same-LAN (stale-LAN delay).
         assert_eq!(
             ranked,
-            vec![sa("192.168.0.111:42420"), sa("188.89.110.121:42420")]
+            vec![sa("188.89.110.121:42420"), sa("192.168.0.111:42420")]
         );
     }
 
@@ -435,7 +554,7 @@ mod tests {
         );
         assert_eq!(
             ranked,
-            vec![sa("192.168.0.111:42420"), sa("93.184.216.7:42420")]
+            vec![sa("93.184.216.7:42420"), sa("192.168.0.111:42420")]
         );
     }
 
@@ -507,6 +626,36 @@ mod tests {
         assert_eq!(ranked[0], sa("93.184.216.8:42420"));
         // Same scope+port class: fresher (earlier input) first.
         assert_eq!(ranked[1], sa("93.184.216.7:55555"));
+    }
+
+    #[test]
+    fn predicted_port_spray_infers_step_and_skips_cone() {
+        // Sequential samples step 16: predict past the max.
+        let spray = with_predicted_port_variants(&[
+            sa("93.184.216.7:50000"),
+            sa("93.184.216.7:50016"),
+            sa("93.184.216.7:50032"),
+        ]);
+        assert_eq!(spray[0], sa("93.184.216.7:50000"));
+        assert!(spray.contains(&sa("93.184.216.7:50048")));
+        assert!(spray.contains(&sa("93.184.216.7:50416"))); // +24 steps
+        assert!(spray.contains(&sa("93.184.216.7:49904"))); // -8 steps
+        assert!(!spray.contains(&sa("93.184.216.7:50001"))); // no step-1 noise
+        assert!(spray.len() <= MAX_DIAL_ADDRS);
+        // Single sample: step 1 window.
+        let single = with_predicted_port_variants(&[sa("93.184.216.7:50000")]);
+        assert!(single.contains(&sa("93.184.216.7:50024")));
+        assert!(single.contains(&sa("93.184.216.7:49992")));
+        assert!(!single.contains(&sa("93.184.216.7:50025")));
+        // Cone/canonical and private/LAN: no spray at all.
+        assert_eq!(
+            with_predicted_port_variants(&[sa("93.184.216.7:42420")]),
+            vec![sa("93.184.216.7:42420")]
+        );
+        assert_eq!(
+            with_predicted_port_variants(&[sa("192.168.0.111:50000")]),
+            vec![sa("192.168.0.111:50000")]
+        );
     }
 
     #[test]

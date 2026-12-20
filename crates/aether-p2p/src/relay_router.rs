@@ -369,13 +369,55 @@ impl RelayClient {
         requested_bytes_per_sec: u32,
         requested_session_bytes: u64,
     ) -> Vec<u8> {
+        self.bind_frame_with_features(
+            session_id,
+            target,
+            requested_bytes_per_sec,
+            requested_session_bytes,
+            RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+        )
+    }
+
+    /// [`Self::bind_frame`] for a session carrying `features`
+    /// (call media sets `calls`, which appends the feature
+    /// byte an older volunteer rejects — failover, never a
+    /// silent downgrade to a messaging session).
+    #[must_use]
+    pub fn bind_frame_with_features(
+        &mut self,
+        session_id: RelaySessionId,
+        target: EndpointId,
+        requested_bytes_per_sec: u32,
+        requested_session_bytes: u64,
+        features: RelayFeatures,
+    ) -> Vec<u8> {
         self.note_pending(session_id);
         encode_control(&RelayControl::Bind {
             session_id,
             target,
             requested_bytes_per_sec,
             requested_session_bytes,
+            features,
         })
+    }
+
+    /// Upgrade the features this client registers presence
+    /// for (a client first created for messaging must start
+    /// advertising call-media presence once calls use the
+    /// relay, or call binds to us are refused at the
+    /// volunteer). The next presence refresh carries it;
+    /// callers that need it now re-register immediately.
+    pub fn set_features(&mut self, features: RelayFeatures) {
+        if self.features == features {
+            return;
+        }
+        self.features = features;
+        // Force the next refresh check to re-register with
+        // the new feature set instead of waiting out the TTL.
+        self.presence_registered_at = None;
     }
 
     /// Encoded `Accept` frame for an invite (target side).

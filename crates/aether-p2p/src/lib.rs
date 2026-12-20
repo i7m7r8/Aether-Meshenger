@@ -20,9 +20,10 @@
 //!   (see `dht`) publishes our direct addresses as a signed pkarr
 //!   record to the `BitTorrent` mainline DHT and resolves peers by
 //!   endpoint id from it — no relay, no n0 servers, no central
-//!   directory. The only well-known hosts are the four public DHT
-//!   bootstrap nodes (`dht::DHT_BOOTSTRAP_NODES`), ordinary DHT
-//!   peers used solely to join the network. DHT discovery is
+//!   directory. The only well-known hosts are the nine public DHT
+//!   bootstrap routers (`dht::DHT_BOOTSTRAP_NODES`, joined through
+//!   a rotating health-ordered window), ordinary DHT peers used
+//!   solely to join the network. DHT discovery is
 //!   opt-in; the default `Local` mode publishes nothing anywhere.
 //! - **Peer relay for hard CGNAT.** `relay` lets a consenting
 //!   peer (opt-in, capped, revocable — never a server) forward
@@ -50,8 +51,9 @@ pub mod stun;
 pub mod transport;
 
 pub use dht::{
-    DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS, DhtDiagnostics,
-    DhtDiscovery, DhtLookup, DhtStatus, endpoint_data_for,
+    BootstrapNodeHealth, DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_BOOTSTRAP_WINDOW,
+    DHT_RECORD_TTL_SECS, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, bootstrap_health,
+    endpoint_data_for, probe_bootstrap_health, rotated_bootstrap_nodes,
 };
 pub use discovery::{
     Discovery, KnownPeerCache, MDNS_SERVICE_TYPE, MdnsDiscovery, MdnsEvent, MdnsStatus, PeerInfo,
