@@ -1,8 +1,8 @@
 //! Session/contact blocker reason codes (diagnostics honesty).
 //!
 //! A queued message to a peer with no ratchet session used to
-//! say only "Waiting for secure session — contact request
-//! retrying" for hours, whether the real blocker was no DHT
+//! say only "Waiting for session" for hours, whether the
+//! real blocker was no DHT
 //! candidate, a failed dial, a handshake that never answered,
 //! or a prekey bundle that never arrived. A screenshot of that
 //! chip proved nothing about which step was stuck.
@@ -10,8 +10,8 @@
 //! Every establishment step now records its exact failure
 //! here as a stable reason code, and the retry chip renders
 //! the latest code with its age, EN/BN:
-//! `Waiting for secure session · NO_CANDIDATE — no DHT
-//! address found for peer (2 min ago)`.
+//! `Waiting for session · NO_CANDIDATE — no DHT address
+//! (2 min ago) · Send now`, wrapped inside the screen.
 //!
 //! Honesty rules:
 //! - A code is recorded only at the site that observed the
@@ -82,22 +82,22 @@ impl SessionBlocker {
     /// Short human explanation, EN/BN.
     pub(crate) fn explain(self, bn: bool) -> &'static str {
         match (self, bn) {
-            (Self::NoCandidate, false) => "no DHT address found for peer",
+            (Self::NoCandidate, false) => "no DHT address for peer",
             (Self::NoCandidate, true) => "peer-এর DHT address পাওয়া যায়নি",
-            (Self::DialFailed, false) => "dial to peer failed",
+            (Self::DialFailed, false) => "dial failed",
             (Self::DialFailed, true) => "peer-কে dial করা যায়নি",
-            (Self::HandshakeTimeout, false) => "peer did not answer the handshake",
+            (Self::HandshakeTimeout, false) => "handshake unanswered",
             (Self::HandshakeTimeout, true) => "peer handshake-এর উত্তর দেয়নি",
-            (Self::HandshakeWaiting, false) => "handshake sent, awaiting peer reply",
+            (Self::HandshakeWaiting, false) => "handshake sent, awaiting reply",
             (Self::HandshakeWaiting, true) => "handshake পাঠানো হয়েছে, peer-এর উত্তরের অপেক্ষায়",
-            (Self::BundleFailed, false) => "prekey bundle did not arrive",
+            (Self::BundleFailed, false) => "bundle did not arrive",
             (Self::BundleFailed, true) => "prekey bundle আসেনি",
             (Self::IdentityWaiting, false) => "waiting for peer identity",
             (Self::IdentityWaiting, true) => "peer identity-র অপেক্ষায়",
             (Self::NodeDown, false) => "P2P node is not running",
             (Self::NodeDown, true) => "P2P node চলছে না",
-            (Self::ContactPending, false) => "contact request awaiting acceptance",
-            (Self::ContactPending, true) => "যোগাযোগের অনুরোধ গ্রহণের অপেক্ষায়",
+            (Self::ContactPending, false) => "awaiting acceptance",
+            (Self::ContactPending, true) => "গ্রহণের অপেক্ষায়",
         }
     }
 }
@@ -210,7 +210,7 @@ mod tests {
         let at = 1_000_000;
         assert_eq!(
             suffix(Some((SessionBlocker::NoCandidate, at)), at + 125_000, false),
-            "NO_CANDIDATE — no DHT address found for peer (2 min ago)"
+            "NO_CANDIDATE — no DHT address for peer (2 min ago)"
         );
         assert_eq!(
             suffix(Some((SessionBlocker::DialFailed, at)), at + 9_000, true),

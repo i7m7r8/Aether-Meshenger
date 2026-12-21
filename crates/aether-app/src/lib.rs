@@ -45,8 +45,8 @@ use aether_media::webrtc::{
     run_adaptive_loop,
 };
 use aether_media::{
-    AudioDevice, CallDirection, CallSession, CallSignaling, CallState, GlareDecision, IceConfig,
-    MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, PipelineStats,
+    AudioDevice, CallCause, CallDirection, CallSession, CallSignaling, CallState, GlareDecision,
+    IceConfig, MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, PipelineStats,
     RemoteTrackSink, TurnConfig, VideoCapture, VideoConfig, VideoFrame, VideoNotePlayer,
     VideoNotePlayerState, VideoQuality, create_camera_back, i420_to_rgba_frame,
     platform_video_caps, resolve_video_tier, ring_timeout_expired, tier_for_quality,
@@ -249,6 +249,10 @@ mod equivocation_import_app;
 /// adaptive queue (soft memory budget, idle expiry, peer
 /// binding); legitimate transfers are never rejected.
 mod file_transfer_app;
+/// First-contact DHT bootstrap wiring (`src/first_contact_app.rs`):
+/// signed identity-record publish, sealed contact-request deposit,
+/// inbox poll/ingest — CGNAT first contact with no dial/volunteer.
+mod first_contact_app;
 /// Group-call app wiring (`src/group_call_app.rs`): manager,
 /// invite fan-out frames, per-leg `PeerConnection` registry.
 mod group_call_app;
@@ -411,11 +415,20 @@ pub mod talkback_bridge_app;
 /// video re-encodes, their measured percent and the banner
 /// Cancel button's flags.
 mod transcode_progress_app;
+/// Transfer offer banner + waiting persistence + resume
+/// (`src/transfer_offer_app.rs`).
+mod transfer_offer_app;
 /// On-device BN <-> EN dictionary helper
 /// (`src/translate_app.rs`): bundled word/phrase/Banglish
 /// tables, word-by-word gloss with honest coverage; no
 /// network, not machine translation.
 mod translate_app;
+/// Trust gate (`src/trust_gate_app.rs`): one derived trust
+/// level (Tofu/Verified/Changed/Blocked) over the contact
+/// book + safety alerts + persisted trust book; identity
+/// change and ban shut message/call/presence gates, decline
+/// arms request-discard cutoffs.
+mod trust_gate_app;
 /// Typing-indicator privacy (`src/typing_indicators_app.rs`):
 /// Signal-style toggle, reciprocity, immediate persist.
 mod typing_indicators_app;
@@ -2481,6 +2494,12 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "Call couldn't start — microphone permission is off. Turn it on in Android Settings, then try again." => {
             Some("কল শুরু করা যায়নি — মাইক্রোফোন অনুমতি বন্ধ। Android Settings-এ চালু করে আবার চেষ্টা করুন।")
         }
+        "Voice note needs microphone permission — allow it in the system dialog, or turn it on in Android Settings, then tap Voice again." => {
+            Some(
+                "ভয়েস নোটের জন্য মাইক্রোফোন অনুমতি লাগবে — সিস্টেম ডায়ালগে অনুমতি দিন, বা Android Settings-এ চালু করে আবার Voice চাপুন।",
+            )
+        }
+        "Waiting for microphone permission…" => Some("মাইক্রোফোন অনুমতির অপেক্ষা…"),
         "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again." => {
             Some(
                 "কল শুরু করা যায়নি — Android Settings-এ ক্যামেরা ও মাইক্রোফোন অনুমতি চালু আছে কিনা যাচাই করে আবার চেষ্টা করুন।",
@@ -4413,6 +4432,12 @@ pub struct AppState {
     /// the `CallSignaling::ScreenShare` message the peer sends
     /// when toggling screen share. Cleared when the call ends.
     remote_sharing_screen: AtomicBool,
+    /// Peer's announced media state (`CallSignaling::MediaState`):
+    /// muted / camera on. Defaults describe an unmuted peer
+    /// with camera on; cleared when the call ends so a stale
+    /// badge never describes the next call.
+    remote_muted: AtomicBool,
+    remote_video_on: AtomicBool,
     /// Whether the live call routes peer audio to the
     /// loudspeaker (Android `AudioManager` speakerphone). True
     /// by default: calls used to play through the loudspeaker
@@ -5786,6 +5811,15 @@ fn note_peer_identity(
 ) -> anyhow::Result<()> {
     let contact = state.store.get_contact(peer_id).ok().flatten();
     let new_number = safety_number_from_public_identity(&state.fingerprint, identity);
+    // Trust book: pin on first sight, flip to Changed
+    // (message/call/presence gated) when an accepted
+    // identity presents a different fingerprint.
+    let _ = trust_gate_app::note_identity_observed(
+        state,
+        peer_id,
+        &identity.fingerprint(),
+        &new_number,
+    );
     if let Some(expected) = state.expected_fingerprint(peer_id) {
         if identity.fingerprint() != expected {
             // Old number: the contact's stored number, else the
@@ -6086,6 +6120,14 @@ fn establish_peer_session_inner(
         info!("post-quantum rekey due for {peer_endpoint_id}; re-handshaking");
     }
     if state.handshake_inflight(peer_endpoint_id) {
+        return Ok(());
+    }
+    // A first-contact DHT deposit owns the pending handshake
+    // for this peer this boot: direct re-initiation would
+    // overwrite it, and the deposit's Respond could then never
+    // complete — the CGNAT pair would loop forever. Forced
+    // re-handshake (decrypt-failure heal) still goes through.
+    if !force && first_contact_app::deposit_active(peer_endpoint_id) {
         return Ok(());
     }
     let addr = match state.peer_addr(peer_endpoint_id) {
@@ -8253,6 +8295,14 @@ pub(crate) fn is_blocked(state: &AppState, peer_id: &str) -> bool {
 /// from a busy-decline that this device is online. Fails
 /// closed on a poisoned lock.
 pub(crate) fn peer_may_call(state: &AppState, peer_id: &str) -> bool {
+    // Trust gate: an identity change (safety number changed,
+    // not yet re-verified) or a ban shuts message/call/
+    // presence admission even for an accepted contact — the
+    // keys on the other end are not the keys that were
+    // accepted. Tofu/Verified pass (accept is enough).
+    if !trust_gate_app::gate_open(state, peer_id) {
+        return false;
+    }
     fn direct(state: &AppState, peer_id: &str) -> bool {
         match state.contact_book.lock() {
             Ok(book) => match book.state(peer_id) {
@@ -8612,6 +8662,11 @@ pub fn set_contact_blocked(state: &AppState, peer_id: &str, blocked: bool) -> an
         }
     }
     contact_presence::save_contact_book(state);
+    if blocked {
+        trust_gate_app::note_blocked(state, peer_id);
+    } else {
+        trust_gate_app::note_unblocked(state, peer_id);
+    }
     linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     Ok(())
 }
@@ -9290,6 +9345,7 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
 /// from every view except Archived. Saved Messages is first,
 /// then most-recently-active first.
 pub(crate) fn refresh_chats(app: &AppWindow, state: &AppState) {
+    transfer_offer_app::refresh_offers(app, state);
     // Synced folder/mute/archive entries waiting for a
     // conversation row that has since appeared apply now.
     chat_organization_app::reapply_if_needed(state);
@@ -11938,6 +11994,8 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         app.set_call_state_code(SharedString::from("idle"));
         app.set_call_state(SharedString::from(tr(state, "Idle", "নিষ্ক্রিয়")));
         app.set_call_is_video(false);
+        app.set_call_on_hold(false);
+        app.set_call_peer_on_hold(false);
         app.set_call_camera_off(false);
         app.set_call_sharing_screen(false);
         app.set_remote_sharing_screen(false);
@@ -11970,14 +12028,19 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     };
     // Code drives Slint logic; the label is display-only and
     // localised, so BN mode can never hide live controls.
-    app.set_call_state_code(SharedString::from(match call.state {
-        CallState::Idle => "idle",
-        CallState::Ringing => "ringing",
-        CallState::Connecting => "connecting",
-        CallState::Connected => "connected",
-        CallState::Ended => "ended",
-        CallState::Failed => "failed",
+    app.set_call_state_code(SharedString::from(match (call.state, call.cause) {
+        // Exact terminal cause beats generic Failed.
+        (CallState::Failed, Some(CallCause::Busy)) => "busy",
+        (CallState::Failed, Some(CallCause::Declined)) => "declined",
+        (CallState::Idle, _) => "idle",
+        (CallState::Ringing, _) => "ringing",
+        (CallState::Connecting, _) => "connecting",
+        (CallState::Connected, _) => "connected",
+        (CallState::Ended, _) => "ended",
+        (CallState::Failed, _) => "failed",
     }));
+    app.set_call_on_hold(call.on_hold);
+    app.set_call_peer_on_hold(call.peer_on_hold);
     app.set_call_state(SharedString::from(match call.state {
         CallState::Idle => tr(state, "Idle", "নিষ্ক্রিয়"),
         // Ringing means the peer device confirmed it is
@@ -11993,6 +12056,10 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         CallState::Connecting => tr(state, "Connecting", "সংযোগ হচ্ছে"),
         CallState::Connected => tr(state, "Connected", "সংযুক্ত"),
         CallState::Ended => tr(state, "Ended", "কল শেষ"),
+        CallState::Failed if call.cause == Some(CallCause::Busy) => tr(state, "Busy", "ব্যস্ত"),
+        CallState::Failed if call.cause == Some(CallCause::Declined) => {
+            tr(state, "Declined", "প্রত্যাখ্যাত")
+        }
         CallState::Failed => tr(state, "Failed", "কল ব্যর্থ"),
     }));
     {
@@ -12046,6 +12113,8 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     app.set_call_sharing_screen(call.screen_sharing);
     let remote_sharing = state.remote_sharing_screen.load(Ordering::SeqCst);
     app.set_remote_sharing_screen(remote_sharing);
+    let remote_muted = state.remote_muted.load(Ordering::SeqCst);
+    let remote_video_on = state.remote_video_on.load(Ordering::SeqCst);
     app.set_call_speakerphone(state.call_speakerphone.load(Ordering::SeqCst));
     // The status line: what our video is doing (camera / screen
     // share / off, at which tier) and what the peer's video is
@@ -12080,6 +12149,28 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         remote_decoded,
         platform_video_caps().decoder_supported,
     );
+    if remote_muted {
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        status.push_str("Peer muted");
+    }
+    if call.media == MediaKind::Video && !remote_video_on && !remote_sharing {
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        status.push_str("Peer camera off");
+    }
+    if call.state == CallState::Connected && (call.on_hold || call.peer_on_hold) {
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        status.push_str(if call.on_hold {
+            tr(state, "On hold", "হোল্ডে আছে")
+        } else {
+            tr(state, "Peer on hold", "অপর পক্ষ হোল্ডে রেখেছে")
+        });
+    }
     if let Some(problem) = call_audio_problem(state, &call) {
         if status.is_empty() {
             status = problem;
@@ -12321,7 +12412,7 @@ fn refresh_group_rings(app: &AppWindow, state: &AppState) {
 /// shows one grade + at most one actionable tip. No
 /// pipeline / no connected call resets the coach and hides
 /// the pill — a stale grade must never describe a dead call.
-fn refresh_call_coach(app: &AppWindow, state: &AppState) {
+fn refresh_call_coach(app: &AppWindow, state: &Arc<AppState>) {
     let call = state.call.lock().ok().and_then(|guard| guard.clone());
     let pipeline = state
         .media_pipeline
@@ -12335,6 +12426,22 @@ fn refresh_call_coach(app: &AppWindow, state: &AppState) {
         app.set_call_coach_text(SharedString::from(""));
         return;
     };
+    // Keyframe recovery: our decoder dropped interframes
+    // for want of a keyframe — ask the peer for one over
+    // the authenticated signalling channel (throttled in
+    // the pipeline), instead of waiting out their periodic
+    // keyframe. Best effort on a worker thread (the dial
+    // blocks); a lost ask re-fires on the next need.
+    if call.state == CallState::Connected
+        && call.media == MediaKind::Video
+        && pipeline.take_keyframe_request_due(now_millis())
+        && let Some(addr) = state.peer_addr(&call.peer_id)
+    {
+        let state_for_signal = state.clone();
+        std::thread::spawn(move || {
+            send_signaling(&state_for_signal, &addr, &CallSignaling::KeyframeRequest);
+        });
+    }
     let pipeline_stats = pipeline.stats();
     let input = call_coach_app::CoachInput {
         connected: call.state == CallState::Connected,
@@ -12701,6 +12808,17 @@ fn send_text_part_to_conversation(
         })
         .or_else(|| current_peer_id(state))
         .ok_or_else(|| anyhow::anyhow!("no peer for this conversation"))?;
+    // Identity-change gate (Signal parity): do not seal new
+    // text to keys that replaced the accepted ones until the
+    // user re-verifies the new safety number. The composer
+    // text is not persisted as queued — sending it later
+    // under the old assumption is exactly the silent-trust
+    // failure this gate exists to stop.
+    if trust_gate_app::level(state, &peer_id) == aether_messaging::trust::TrustLevel::Changed {
+        anyhow::bail!(
+            "safety number changed for this contact — compare the new number out of band and mark it verified before sending"
+        );
+    }
     if !state.session.has_session(&peer_id) {
         // No ratchet session yet: keep the message locally as
         // Queued FIRST, then start the handshake / identity
@@ -14586,6 +14704,32 @@ fn send_media_source_to(
         let mut hops: Vec<route_hops_app::HopInput> = Vec::new();
         for recipient in &recipients {
             let recipient_started = std::time::Instant::now();
+            // File offers (Jami pull-model control): peers
+            // advertising transfer_control get an Offer first
+            // and a persisted waiting entry; Decline/Pause
+            // then gate chunks, Accept/Resume missing ranges
+            // drive resend. Legacy peers: push path unchanged.
+            if kind == "file"
+                && capabilities_app::gate(state, recipient, "transfer_control")
+                    == aether_messaging::capabilities::CapabilityGate::Supported
+            {
+                transfer_offer_app::register_outgoing(
+                    state,
+                    recipient,
+                    conversation_id,
+                    message_id,
+                    file_name,
+                    kind,
+                    size_bytes,
+                    &hash,
+                    state
+                        .store
+                        .get_media(&media_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|media| media.local_path),
+                );
+            }
             let recipient_sent = match &prepared {
                 PreparedMedia::Bytes(bytes) => send_chunks_reader_to(
                     state,
@@ -15795,6 +15939,8 @@ fn startup_with_store(
         call_connected_at: Mutex::new(None),
         call_video: Mutex::new(None),
         remote_sharing_screen: AtomicBool::new(false),
+        remote_muted: AtomicBool::new(false),
+        remote_video_on: AtomicBool::new(true),
         call_speakerphone: AtomicBool::new(true),
         last_queue_flush_millis: Mutex::new(0),
         last_retry_flush_millis: Mutex::new(0),
@@ -17746,14 +17892,55 @@ async fn apply_ice_candidate(state: &Arc<AppState>, peer_id: &str, json: &str) -
 }
 
 /// End the call when the peer hangs up.
+/// The terminal signal to send `peer_id` for a busy /
+/// decline refusal: the exact Busy/Decline variant only
+/// when the peer advertised `call_busy_decline_hold`;
+/// otherwise a plain Hangup, which every build
+/// understands — an old caller must never ring to timeout
+/// because it could not parse our refusal.
+fn refusal_signal(state: &AppState, peer_id: &str, busy: bool) -> CallSignaling {
+    let supported = capabilities_app::gate(state, peer_id, "call_busy_decline_hold")
+        == aether_messaging::capabilities::CapabilityGate::Supported;
+    match (supported, busy) {
+        (true, true) => CallSignaling::Busy,
+        (true, false) => CallSignaling::Decline,
+        (false, _) => CallSignaling::Hangup,
+    }
+}
+
+/// Whether `peer_id` understands Hold signals.
+fn hold_supported(state: &AppState, peer_id: &str) -> bool {
+    capabilities_app::gate(state, peer_id, "call_busy_decline_hold")
+        == aether_messaging::capabilities::CapabilityGate::Supported
+}
+
 fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
+    end_call_from_peer_with_cause(state, peer_id, None)
+}
+
+/// [`end_call_from_peer`] with an authenticated terminal
+/// cause (Busy/Decline signal): history records the exact
+/// outcome and the terminal session stays on screen as
+/// Failed with that cause instead of vanishing.
+fn end_call_from_peer_with_cause(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    cause: Option<CallCause>,
+) -> bool {
     // History: caller hanging up while ringing is a missed
     // call; peer hanging up a live call completes / no-answer
-    // by direction + connected-ness (see calls_app).
+    // by direction + connected-ness (see calls_app). A
+    // Busy/Decline signal records its exact outcome.
     calls_app::finish_peer(
         state,
         peer_id,
-        aether_messaging::call_history::CallEndReason::PeerHangup,
+        match cause {
+            Some(CallCause::Busy) => aether_messaging::call_history::CallEndReason::PeerBusy,
+            Some(CallCause::Declined) => {
+                aether_messaging::call_history::CallEndReason::PeerDeclined
+            }
+            _ => aether_messaging::call_history::CallEndReason::PeerHangup,
+        },
     );
     // Only this peer's pending offer / live call ends: a
     // stray Hangup from someone else must not kill the call
@@ -17779,10 +17966,21 @@ fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     if let Ok(mut guard) = state.call.lock()
         && guard.as_ref().is_some_and(|call| call.peer_id == peer_id)
     {
-        if let Some(call) = guard.as_mut() {
-            call.end();
+        match cause {
+            // Keep the terminal session: the call
+            // screen shows "Busy" / "Declined".
+            Some(cause) => {
+                if let Some(call) = guard.as_mut() {
+                    call.fail_with(cause);
+                }
+            }
+            None => {
+                if let Some(call) = guard.as_mut() {
+                    call.end();
+                }
+                *guard = None;
+            }
         }
-        *guard = None;
         ended_something = true;
     }
     if !ended_something {
@@ -18218,7 +18416,11 @@ async fn handle_call_signaling(
                 info!("waiting call offer from {peer_id} — banner over live call");
                 true
             } else if decision == call_waiting_app::WaitingDecision::BusyDecline {
-                send_signaling_async(state, &addr, &CallSignaling::Hangup).await;
+                // Exact Busy so the caller shows "Busy",
+                // not a hangup guess (Hangup fallback for
+                // peers without the capability).
+                let signal = refusal_signal(state, &peer_id, true);
+                send_signaling_async(state, &addr, &signal).await;
                 info!("declined incoming call from {peer_id}: already in a call");
                 // Busy auto-decline is a missed call in
                 // history (Signal), with the tab badge.
@@ -18278,7 +18480,8 @@ async fn handle_call_signaling(
                 };
                 if let Some((old_peer, old_addr)) = superseded {
                     clear_early_ice(state, &old_peer);
-                    send_signaling_async(state, &old_addr, &CallSignaling::Hangup).await;
+                    let signal = refusal_signal(state, &old_peer, true);
+                    send_signaling_async(state, &old_addr, &signal).await;
                 }
                 if !refresh {
                     clear_early_ice(state, &peer_id);
@@ -18449,17 +18652,32 @@ async fn handle_call_signaling(
             }
             apply_ice_candidate(state, &peer_id, &json).await
         }
-        CallSignaling::Hangup => {
+        signal @ (CallSignaling::Hangup | CallSignaling::Busy | CallSignaling::Decline) => {
+            // Terminal response. Busy/Decline carry the
+            // exact cause; a plain Hangup is the old wire.
+            let cause = match signal {
+                CallSignaling::Busy => Some(CallCause::Busy),
+                CallSignaling::Decline => Some(CallCause::Declined),
+                _ => None,
+            };
             // Call fork: one device declining keeps the
             // others ringing; only every leg declining, or
             // the winner hanging up, ends the call. A
             // loser's racing hangup is ignored outright —
             // it must not finish history or kill the call.
+            // Busy/decline legs aggregate by subcall rules.
             let fork_decision = state.call_fork.lock().ok().and_then(|mut guard| {
                 guard
                     .as_mut()
                     .filter(|fork| fork.is_leg(&peer_id))
-                    .map(|fork| (fork.identity_id().to_string(), fork.on_hangup(&peer_id)))
+                    .map(|fork| {
+                        let decision = match cause {
+                            Some(CallCause::Busy) => fork.on_busy(&peer_id),
+                            Some(CallCause::Declined) => fork.on_decline(&peer_id),
+                            _ => fork.on_hangup(&peer_id),
+                        };
+                        (fork.identity_id().to_string(), decision)
+                    })
             });
             match fork_decision {
                 Some((_, call_fork_app::HangupDecision::Ignore)) => {
@@ -18474,22 +18692,31 @@ async fn handle_call_signaling(
                     );
                     true
                 }
-                Some((identity_id, call_fork_app::HangupDecision::AllDeclined)) => {
+                Some((identity_id, call_fork_app::HangupDecision::AllDeclined { cause })) => {
                     clear_early_ice(state, &peer_id);
                     calls_app::finish_peer(
                         state,
                         &identity_id,
-                        aether_messaging::call_history::CallEndReason::PeerHangup,
+                        match cause {
+                            CallCause::Busy => {
+                                aether_messaging::call_history::CallEndReason::PeerBusy
+                            }
+                            CallCause::Declined => {
+                                aether_messaging::call_history::CallEndReason::PeerDeclined
+                            }
+                            _ => aether_messaging::call_history::CallEndReason::PeerHangup,
+                        },
                     );
-                    if let Ok(mut guard) = state.call.lock() {
-                        if let Some(call) = guard.as_mut() {
-                            call.end();
-                        }
-                        *guard = None;
+                    // Keep the terminal session so the call
+                    // screen shows the aggregated cause.
+                    if let Ok(mut guard) = state.call.lock()
+                        && let Some(call) = guard.as_mut()
+                    {
+                        call.fail_with(cause);
                     }
                     end_call_cleanup(state);
                     promote_waiting_call(state);
-                    info!("call fork: every device declined");
+                    info!("call fork: every device settled, cause {cause:?}");
                     true
                 }
                 Some((identity_id, call_fork_app::HangupDecision::WinnerHungUp)) => {
@@ -18510,8 +18737,28 @@ async fn handle_call_signaling(
                     info!("call fork: winning device {peer_id} hung up");
                     true
                 }
-                None => end_call_from_peer(state, &peer_id),
+                None => end_call_from_peer_with_cause(state, &peer_id, cause),
             }
+        }
+        // The peer put the connected call on hold (or
+        // resumed): their media pauses either way, this
+        // makes our screen say so instead of freezing.
+        CallSignaling::Hold { held } => {
+            if !is_live_call_peer(state, &peer_id) {
+                warn!("hold signal from {peer_id} ignored: not the live call peer");
+                return false;
+            }
+            let changed = state
+                .call
+                .lock()
+                .is_ok_and(|mut guard| guard.as_mut().is_some_and(|call| call.set_peer_hold(held)));
+            if changed {
+                info!(
+                    "peer {peer_id} {} the call",
+                    if held { "put on hold" } else { "resumed" }
+                );
+            }
+            changed
         }
         // The peer started / stopped sharing their screen: the
         // video itself arrives on the VP8 track either way, but
@@ -18530,6 +18777,75 @@ async fn handle_call_signaling(
             );
             true
         }
+        // Peer's decoder lost its reference frame: force a
+        // keyframe on the next sent frame (PLI/FIR over the
+        // authenticated channel; pipeline rate-limits).
+        CallSignaling::KeyframeRequest => {
+            if !is_live_call_peer(state, &peer_id) {
+                warn!("keyframe request from {peer_id} ignored: not the live call peer");
+                return false;
+            }
+            if let Some(pipeline) = state
+                .media_pipeline
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+            {
+                pipeline.request_local_keyframe(now_millis());
+            }
+            true
+        }
+        // Peer's announced mute/camera state for the call
+        // screen badges.
+        CallSignaling::MediaState { muted, video_on } => {
+            if !is_live_call_peer(state, &peer_id) {
+                warn!("media state from {peer_id} ignored: not the live call peer");
+                return false;
+            }
+            state.remote_muted.store(muted, Ordering::SeqCst);
+            state.remote_video_on.store(video_on, Ordering::SeqCst);
+            true
+        }
+    }
+}
+
+/// Announce our mute/camera state after a toggle: to the
+/// 1:1 peer over authenticated call signalling and to the
+/// group roster over signed roster signals. `video_on:
+/// None` keeps the call's current camera flag (mute
+/// toggle); the mute argument is ignored when `video_on`
+/// is given (camera toggle reads the live mute flag).
+/// Best effort — a lost announce is healed by the next
+/// toggle, and the media itself already stopped/started
+/// in the pipeline either way.
+fn announce_media_state(state: &Arc<AppState>, muted: bool, video_on: Option<bool>) {
+    let (peer_id, muted, video_on) = {
+        let Ok(guard) = state.call.lock() else {
+            return;
+        };
+        let Some(call) = guard.as_ref() else {
+            return;
+        };
+        (
+            call.peer_id.clone(),
+            if video_on.is_some() {
+                call.muted
+            } else {
+                muted
+            },
+            video_on.unwrap_or(!call.camera_off),
+        )
+    };
+    group_call_app::broadcast_local_media_state(state, muted, video_on);
+    if let Some(addr) = state.peer_addr(&peer_id) {
+        let state_for_signal = state.clone();
+        std::thread::spawn(move || {
+            send_signaling(
+                &state_for_signal,
+                &addr,
+                &CallSignaling::MediaState { muted, video_on },
+            );
+        });
     }
 }
 
@@ -18638,7 +18954,8 @@ pub fn decline_pending_call(state: &Arc<AppState>) -> bool {
         &offer.peer_id,
         aether_messaging::call_history::CallEndReason::DeclinedLocally,
     );
-    send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+    let signal = refusal_signal(state, &offer.peer_id, false);
+    send_signaling(state, &offer.addr, &signal);
     info!("declined incoming call from {}", offer.peer_id);
     true
 }
@@ -18731,7 +19048,8 @@ pub fn decline_waiting_call(state: &Arc<AppState>) -> bool {
         &offer.peer_id,
         aether_messaging::call_history::CallEndReason::DeclinedLocally,
     );
-    send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+    let signal = refusal_signal(state, &offer.peer_id, false);
+    send_signaling(state, &offer.addr, &signal);
     info!("declined waiting call from {}", offer.peer_id);
     true
 }
@@ -19636,6 +19954,9 @@ pub(crate) fn handle_custom_frame(
     if capabilities_app::handle_frame(state, peer, custom) {
         return FrameOutcome::Handled;
     }
+    if transfer_offer_app::handle_frame(state, weak, peer, custom) {
+        return FrameOutcome::Handled;
+    }
     if key_rotation_app::handle_frame(state, peer, custom) {
         return FrameOutcome::Handled;
     }
@@ -20471,6 +20792,10 @@ fn send_typing_frame(state: &AppState, conversation_id: Uuid, action: TypingActi
 /// before their header are buffered; finalization waits for both.
 fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: &Chunk) -> bool {
     let transfer_id = chunk.transfer_id;
+    // Declined/paused waiting transfer: chunks do not spool.
+    if !transfer_offer_app::chunk_admitted(state, transfer_id) {
+        return false;
+    }
     let total = chunk.total;
     let (done_bytes, total_bytes, pruned) = {
         let Ok(mut guard) = state.reassemblers.lock() else {
@@ -20518,6 +20843,7 @@ fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: &Chunk) 
             should_refresh = true;
         }
     }
+    transfer_offer_app::note_chunk(state, transfer_id, chunk.index, done_bytes);
     if try_finalize_transfer(state, peer, transfer_id) {
         return true;
     }
@@ -20809,6 +21135,7 @@ pub(crate) fn finalize_partial_inner(
         unarchive_on_message(state, conversation_id);
     }
     touch_conversation(state, conversation_id);
+    transfer_offer_app::note_complete(state, header.transfer_id);
     info!("received file {} from {}", header.file_name, peer);
     true
 }
@@ -21692,6 +22019,7 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
             *guard = 0;
         }
         dht_mailbox_app::wake_poll(state);
+        first_contact_app::wake_poll(state);
     }
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
@@ -21747,6 +22075,13 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     // addressed to us (accepted-contact gate inside),
     // keeper re-seeds our deposits before expiry.
     dht_mailbox_app::poll(state);
+    // First-contact DHT bootstrap: identity-record publish,
+    // sealed contact-request deposit, inbox poll/ingest
+    // (throttled inside; no-op with DHT discovery off).
+    first_contact_app::tick(state);
+    // Own-device sync catch-up: resend only the domains a
+    // sibling is behind on (watermark book, throttled inside).
+    linked_devices_app::tick(state);
     story_dht_app::poll(state);
     // Group-media DHT mailbox: keeper live-retry/publish/
     // re-seed/ack for our deposits, fetch deposits addressed
@@ -22231,6 +22566,7 @@ async fn node_task(
                         // dial below — the dial alone finds
                         // nobody in that case.
                         dht_mailbox_app::wake_poll(&state);
+                        first_contact_app::wake_poll(&state);
                         // A distributor woke us: the peer has queued
                         // mail for us. Resolve them — learning their
                         // push endpoint from the DHT record when
@@ -23189,6 +23525,7 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
 fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
     wire_contact_selection(app, state);
     wire_contact_block_toggle(app, state);
+    transfer_offer_app::wire(app, state);
 
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -23460,23 +23797,34 @@ fn start_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         );
         return;
     }
-    // Android only: the camera is a runtime permission, requested
-    // at startup. A denial is not re-requested here (the call
-    // path does the same): the user must allow it in Settings,
-    // because a second system prompt after a denial is ignored.
-    #[cfg(target_os = "android")]
-    {
-        let granted = crate::android::android_app().is_some_and(|app| {
-            crate::android::runtime_permission_granted(&app, "android.permission.CAMERA")
-        });
-        if !granted {
-            crate::android::request_camera_permission();
-            set_qr_scan_status(
-                weak,
-                "Camera permission is off — allow Camera in the system prompt (or Android Settings), then tap Scan QR again.",
-            );
+    // Camera is an on-demand runtime permission (never
+    // requested at startup): request it and WAIT for the
+    // dialog on a worker thread, then start this same scan
+    // on grant instead of making the user tap again.
+    if !crate::android::camera_permission_granted() {
+        static QR_CAMERA_WAIT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if QR_CAMERA_WAIT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
             return;
         }
+        set_qr_scan_status(weak, "Waiting for camera permission…");
+        let weak_wait = weak.clone();
+        let state_wait = state.clone();
+        std::thread::spawn(move || {
+            let granted = crate::android::wait_for_camera_permission();
+            QR_CAMERA_WAIT_IN_FLIGHT.store(false, Ordering::SeqCst);
+            let _ = slint::invoke_from_event_loop(move || {
+                if granted {
+                    start_qr_scan(&weak_wait, &state_wait);
+                } else {
+                    set_qr_scan_status(
+                        &weak_wait,
+                        "Camera permission is off — allow Camera in the system prompt (or Android Settings), then tap Scan QR again.",
+                    );
+                }
+            });
+        });
+        return;
     }
     // Register the session before opening the camera, and open
     // it on the scan thread: Camera2 open/start (including the
@@ -26602,18 +26950,38 @@ fn wire_location_gps_fix(app: &AppWindow, state: &Arc<AppState>) {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        // Android only: the location permission is requested on
-        // demand, not at startup. When it is not granted yet, ask
-        // for it and tell the user to tap again after allowing
-        // it — the dialog's result is not forwarded to Rust, so
-        // there is nothing to wait on here.
+        // Location is an on-demand runtime permission (never
+        // at startup): request it and WAIT for the dialog on
+        // a worker thread, then re-run this same fix on
+        // grant (precise or approximate) instead of making
+        // the user tap again.
         #[cfg(target_os = "android")]
         {
             if !crate::android::location_permission_granted() {
-                crate::android::request_location_permission();
+                static LOCATION_WAIT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if LOCATION_WAIT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+                    return;
+                }
                 app.set_location_status(SharedString::from(localise_ui(
-                    "Location permission requested — allow Location for aether, then tap “Use my location” again.",
+                    "Waiting for location permission…",
                 )));
+                let weak_wait = weak.clone();
+                std::thread::spawn(move || {
+                    let granted = crate::android::wait_for_location_permission();
+                    LOCATION_WAIT_IN_FLIGHT.store(false, Ordering::SeqCst);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak_wait.upgrade() {
+                            if granted {
+                                app.invoke_request_gps_fix();
+                            } else {
+                                app.set_location_status(SharedString::from(localise_ui(
+                                    "Location permission is off — allow Location for aether in the system prompt (or Android Settings), then tap “Use my location” again.",
+                                )));
+                            }
+                        }
+                    });
+                });
                 return;
             }
         }
@@ -27999,8 +28367,47 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         show_error(weak, "select a chat first, then record a voice note");
         return;
     };
-    #[cfg(target_os = "android")]
-    crate::android::request_mic_permission();
+    // Mic permission: request and WAIT for the dialog on a
+    // worker thread, then start this same recording on
+    // grant. The old path fired the async request and opened
+    // the capture device immediately, so first use always
+    // failed ("no microphone") before the user could answer
+    // the dialog, and granting never retried.
+    if !crate::android::mic_permission_granted() {
+        // One wait at a time: a second tap while the dialog
+        // is up must not queue a second recording start.
+        static MIC_WAIT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if MIC_WAIT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        set_busy(weak, "Waiting for microphone permission…");
+        let weak_wait = weak.clone();
+        let state_wait = state.clone();
+        std::thread::spawn(move || {
+            let granted = crate::android::wait_for_mic_permission();
+            MIC_WAIT_IN_FLIGHT.store(false, Ordering::SeqCst);
+            let _ = slint::invoke_from_event_loop(move || {
+                clear_busy(&weak_wait);
+                if granted {
+                    start_voice_record(&weak_wait, &state_wait, conversation_id);
+                } else {
+                    show_error(
+                        &weak_wait,
+                        "Voice note needs microphone permission — allow it in the system dialog, or turn it on in Android Settings, then tap Voice again.",
+                    );
+                }
+            });
+        });
+        return;
+    }
+    start_voice_record(weak, state, conversation_id);
+}
+
+/// Open the microphone and start capturing a voice note in
+/// `conversation_id`. Caller has already ensured the mic
+/// permission (Android) and that no recording is running.
+fn start_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>, conversation_id: Uuid) {
     let device = match AudioDevice::new() {
         Ok(device) => device,
         Err(e) => {
@@ -28290,6 +28697,44 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         show_error(weak, "select a chat first, then record a video note");
         return;
     };
+    // Camera permission: request and WAIT for the dialog on a
+    // worker thread, then start this same recording on
+    // grant. This path previously never requested CAMERA,
+    // so first use always failed in `create_camera_back`
+    // with no dialog ever shown.
+    if !crate::android::camera_permission_granted() {
+        static CAMERA_WAIT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if CAMERA_WAIT_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        set_busy(weak, "Waiting for camera permission…");
+        let weak_wait = weak.clone();
+        let state_wait = state.clone();
+        std::thread::spawn(move || {
+            let granted = crate::android::wait_for_camera_permission();
+            CAMERA_WAIT_IN_FLIGHT.store(false, Ordering::SeqCst);
+            let _ = slint::invoke_from_event_loop(move || {
+                clear_busy(&weak_wait);
+                if granted {
+                    start_video_note_record(&weak_wait, &state_wait, conversation_id);
+                } else {
+                    show_error(
+                        &weak_wait,
+                        "Video note needs camera permission — allow it in the system dialog, or turn it on in Android Settings, then tap Note again.",
+                    );
+                }
+            });
+        });
+        return;
+    }
+    start_video_note_record(weak, state, conversation_id);
+}
+
+/// Open the camera and start capturing a video note in
+/// `conversation_id`. Caller has already ensured the camera
+/// permission (Android) and that no recording is running.
+fn start_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>, conversation_id: Uuid) {
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = state.video_note_recording.lock() {
         *guard = Some(VideoRecording {
@@ -29700,6 +30145,57 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         {
             pipeline.set_muted(muted);
         }
+        if let Some(muted) = muted {
+            announce_media_state(&state_clone, muted, None);
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+    });
+
+    // Hold toggle (1:1 connected only): pause our media
+    // for real (mic muted + camera paused in the pipeline,
+    // restored to the pre-hold mute/camera state on
+    // resume) and tell the peer with an authenticated
+    // Hold signal when they support it. An old peer just
+    // sees the media pause; we never claim they were told.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_hold(move || {
+        let (held, peer_id, muted, camera_off) = {
+            let Ok(mut guard) = state_clone.call.lock() else {
+                return;
+            };
+            let Some(call) = guard.as_mut() else {
+                return;
+            };
+            let target = !call.on_hold;
+            if !call.set_hold(target) {
+                return;
+            }
+            (target, call.peer_id.clone(), call.muted, call.camera_off)
+        };
+        if let Ok(pipeline) = state_clone.media_pipeline.lock()
+            && let Some(pipeline) = pipeline.as_ref()
+        {
+            // Hold pauses both directions of capture;
+            // resume restores exactly the user's own
+            // mute/camera choices, never unmutes for them.
+            pipeline.set_muted(held || muted);
+            pipeline.set_camera_off(held || camera_off);
+        }
+        if hold_supported(&state_clone, &peer_id) {
+            let addr = call_fork_snapshot(&state_clone)
+                .and_then(|fork| fork.winner().map(str::to_string))
+                .and_then(|winner| state_clone.peer_addr(&winner))
+                .or_else(|| state_clone.peer_addr(&peer_id));
+            if let Some(addr) = addr {
+                let state_for_signal = state_clone.clone();
+                std::thread::spawn(move || {
+                    send_signaling(&state_for_signal, &addr, &CallSignaling::Hold { held });
+                });
+            }
+        }
         if let Some(app) = weak.upgrade() {
             sync_call_ui(&app, &state_clone);
         }
@@ -29773,6 +30269,9 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             && let Some(pipeline) = pipeline.as_ref()
         {
             pipeline.set_camera_off(camera_off);
+        }
+        if let Some(camera_off) = camera_off {
+            announce_media_state(&state_clone, false, Some(!camera_off));
         }
         if let Some(app) = weak.upgrade() {
             sync_call_ui(&app, &state_clone);
@@ -33964,6 +34463,7 @@ fn wire_safety_confirm(app: &AppWindow, state: &Arc<AppState>) {
             // Re-verifying the new number is what clears an
             // accepted safety-change alert.
             safety_change_app::clear_alert_if_verified(&state_clone.store, &peer, &number);
+            trust_gate_app::note_verified(&state_clone, &peer, &number);
             clear_error(&weak);
             if let Some(app) = weak.upgrade() {
                 app.set_safety_verify_changed(SharedString::from(""));
@@ -37435,6 +37935,8 @@ mod tests {
             call_connected_at: Mutex::new(None),
             call_video: Mutex::new(None),
             remote_sharing_screen: AtomicBool::new(false),
+            remote_muted: AtomicBool::new(false),
+            remote_video_on: AtomicBool::new(true),
             call_speakerphone: AtomicBool::new(true),
             last_queue_flush_millis: Mutex::new(0),
             last_retry_flush_millis: Mutex::new(0),
@@ -38166,6 +38668,7 @@ mod tests {
                 linked_at_millis: 0,
                 last_active_millis: 0,
                 primary,
+                fingerprint: String::new(),
             }
         }
         let dir = temp_dir();
@@ -38326,6 +38829,7 @@ mod tests {
                 linked_at_millis: 0,
                 last_active_millis: 0,
                 primary,
+                fingerprint: String::new(),
             }
         }
         let dir = temp_dir();
@@ -40149,6 +40653,7 @@ mod tests {
             linked_at_millis: 0,
             last_active_millis: 0,
             primary,
+            fingerprint: String::new(),
         };
         let book = LinkedDeviceBook {
             list: SignedDeviceList::sign(
