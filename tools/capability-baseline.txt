@@ -20,6 +20,7 @@ chat_organization_sync
 contact_requests
 cover_traffic
 dht_mailbox
+direct_pq_media
 disappearing_timer_sync
 draft_sync
 frame_padding
@@ -29,6 +30,7 @@ group_call_forking
 group_leave
 group_media
 group_media_dht_mailbox
+group_message_hybrid_auth
 group_typing
 incoming_call_history_sync
 key_rotation_gossip

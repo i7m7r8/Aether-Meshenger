@@ -49,7 +49,7 @@ crates/aether-app/src/call_diagnostics_app.rs	693
 crates/aether-app/src/call_fork_app.rs	160
 crates/aether-app/src/call_readiness_app.rs	354
 crates/aether-app/src/call_screen_geometry.rs	79
-crates/aether-app/src/call_security_app.rs	109
+crates/aether-app/src/call_security_app.rs	163
 crates/aether-app/src/call_signaling_app.rs	540
 crates/aether-app/src/call_waiting_app.rs	94
 crates/aether-app/src/calls_app.rs	701
@@ -140,7 +140,7 @@ crates/aether-app/ui/components.slint	245
 crates/aether-app/ui/icons.slint	37
 crates/aether-app/ui/strings.slint	419
 crates/aether-app/ui/theme.slint	58
-crates/aether-crypto/src/aead.rs	54
+crates/aether-crypto/src/aead.rs	69
 crates/aether-crypto/src/hash.rs	85
 crates/aether-crypto/src/identity.rs	177
 crates/aether-crypto/src/kem.rs	179
@@ -158,7 +158,7 @@ crates/aether-media/src/android_player.rs	265
 crates/aether-media/src/android_vp8.rs	836
 crates/aether-media/src/audio.rs	463
 crates/aether-media/src/audio_quality.rs	504
-crates/aether-media/src/auth_signaling.rs	629
+crates/aether-media/src/auth_signaling.rs	810
 crates/aether-media/src/call.rs	272
 crates/aether-media/src/capture.rs	446
 crates/aether-media/src/document_strip.rs	957
@@ -189,7 +189,7 @@ crates/aether-messaging/src/call_history.rs	868
 crates/aether-messaging/src/capabilities.rs	197
 crates/aether-messaging/src/channel_history.rs	570
 crates/aether-messaging/src/channels.rs	171
-crates/aether-messaging/src/channels_v2.rs	649
+crates/aether-messaging/src/channels_v2.rs	863
 crates/aether-messaging/src/chat_export.rs	455
 crates/aether-messaging/src/chat_organization.rs	226
 crates/aether-messaging/src/contact.rs	428
@@ -206,7 +206,7 @@ crates/aether-messaging/src/envelope.rs	468
 crates/aether-messaging/src/ephemeral_room.rs	365
 crates/aether-messaging/src/folders.rs	616
 crates/aether-messaging/src/forward.rs	250
-crates/aether-messaging/src/group.rs	368
+crates/aether-messaging/src/group.rs	469
 crates/aether-messaging/src/group_leave.rs	148
 crates/aether-messaging/src/group_media_mailbox.rs	368
 crates/aether-messaging/src/key_rotation.rs	526
@@ -251,7 +251,7 @@ crates/aether-p2p/src/endpoints.rs	338
 crates/aether-p2p/src/fragment.rs	295
 crates/aether-p2p/src/identity.rs	81
 crates/aether-p2p/src/lib.rs	58
-crates/aether-p2p/src/node.rs	928
+crates/aether-p2p/src/node.rs	1196
 crates/aether-p2p/src/protocol.rs	432
 crates/aether-p2p/src/relay.rs	2326
 crates/aether-p2p/src/relay_discovery.rs	266

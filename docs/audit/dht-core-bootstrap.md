@@ -115,3 +115,49 @@ Honest limits unchanged: live join still not provable from
 the build VM (UDP egress blocked); device proof owed —
 cold start with some router hostnames blocked still joins,
 second cold start joins via the diversified cache.
+
+## Bootstrap stability follow-up (2026-12-21)
+
+Directive: DHT node connection more stable, no message/call
+delay. Slice scope: bootstrap/routing (`dht.rs`); rendezvous
+lookup/announce paths were being edited by a parallel slice.
+
+Bugs found and fixed:
+
+1. **Demotion took up to an hour.** The health probe ran
+   half-hourly and demotion needs two consecutive failures,
+   so after a network change (WiFi → mobile, ISP blocking a
+   router) rebuilds could re-join through the same dead
+   hostnames for up to ~60 minutes. The probe now re-runs
+   every two minutes while any router is failing (or none
+   has answered yet) and only relaxes to half-hourly when
+   every router's last probe succeeded
+   (`bootstrap_probe_interval_millis`).
+2. **Stale success headed windows forever.** The healthy
+   tier only required a past success with no consecutive
+   failures, however old. After a long background freeze on
+   a possibly different network, yesterday's answering
+   router outranked unexplored ones. Tier 0 now requires a
+   success inside two hours (`tier_at`); older successes
+   rank as unknown, still ahead of known-failing.
+3. **Client rebuild blocked a runtime worker.** The pkarr
+   supervisor's rebuild resolved bootstrap DNS (1.5 s
+   deadline, twice on window expansion) and built the
+   client synchronously on the async task — parking a
+   worker from the pool that also drives message/call
+   signalling, exactly while the DHT was failing. Resolve +
+   build now run via `spawn_blocking`; only the client swap
+   lands on the async side. A panicked/failed blocking task
+   keeps the current client and closes the single-flight
+   flag honestly.
+
+Verified: `cargo fmt --all` clean; bootstrap tests 9/9
+(`-D warnings`), including new
+`bootstrap_probe_reprobes_soon_while_any_router_fails` and
+`stale_bootstrap_success_is_not_healthy_tier`.
+
+Honest limits unchanged: live public-router join is not
+provable from the build VM (UDP egress blocked). Device
+proof owed: network switch with a router hostname blocked
+recovers/demotes within minutes; message/call during a
+forced rebuild shows no signalling stall.
