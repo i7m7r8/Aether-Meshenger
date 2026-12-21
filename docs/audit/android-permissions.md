@@ -90,3 +90,56 @@ location permission is declared or needed.
 `crates/aether-app/android/java/org/aether/CallService.java`,
 `crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java`,
 `docs/audit/android-permissions.md`.
+
+## 2026-12-21 re-audit (device: "camera/gallery permission not working, mic maybe")
+
+Root causes found in tree, all fixed in this slice (no push):
+
+1. **Video note never requested CAMERA at all** — first use died
+   in `create_camera_back` with no dialog. Now request-and-wait
+   (`wait_for_camera_permission`) then start the same recording.
+2. **Voice note fired the async mic request and opened the
+   capture device immediately** — first use always failed before
+   the dialog could be answered, grant never retried. Now
+   request-and-wait (`wait_for_mic_permission`), auto-start.
+3. **QR scan** requested camera then demanded a second tap (and
+   its comment falsely said "requested at startup"). Now
+   request-and-wait, auto-start scan on grant.
+4. **Location**: fine-only grant check looped Android 12+
+   approximate-only (coarse) users through the dialog forever;
+   now fine OR coarse counts (network fix, labelled honestly),
+   and grant auto-runs the same fix.
+5. **Manifest drift**: `FOREGROUND_SERVICE_DATA_SYNC` and
+   `FOREGROUND_SERVICE_SPECIAL_USE` were in AndroidManifest.xml
+   + Cargo metadata but missing from `MANIFEST_PERMISSIONS` /
+   `INSTALL_TIME_PERMISSIONS`, invisible to every sync test.
+   Added, plus a test parsing XML + Cargo and asserting exact
+   set equality with the Rust list.
+
+Verified consistent, no change needed:
+
+- Notifications: POST_NOTIFICATIONS startup (API 33+ only),
+  re-requested when the Settings toggle turns on, repair
+  buttons for permanent denial + full-screen intent. Toggle is
+  real (register/unregister + endpoint clear).
+- Gallery/media/storage: no READ_MEDIA_*/READ_EXTERNAL_STORAGE
+  by design — photo picker/SAF grants the chosen files;
+  save-to-Downloads via MediaStore (API 29+) / app external dir.
+  A gallery failure is a picker bug, not a permission bug.
+- Bluetooth/nearby: no BLUETOOTH_*/NEARBY_* declared and none
+  needed — no BT device picker (speaker/earpiece via
+  MODIFY_AUDIO_SETTINGS, system default keeps BT routing), LAN
+  discovery removed so no NEARBY_WIFI_DEVICES/local-network.
+- Calls (1:1, group, answer) already request-and-wait
+  mic/camera; screen share = MediaProjection consent;
+  VPN = VpnService.prepare consent; biometric = prompt;
+  install = REQUEST_INSTALL_PACKAGES + system confirmation.
+- Settings UI: no dummy permission toggles; the only
+  permission controls are the real notifications toggle and
+  the system-Settings repair buttons (EN/BN).
+
+Honest limits: Android-cfg paths compile-verdict is CI APK job;
+device proof owed — fresh install, first tap on Voice / Note /
+Scan QR / Use my location each shows the system dialog and
+granting starts the action without a second tap; approximate
+location grant produces a network-labelled fix.

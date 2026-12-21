@@ -150,8 +150,10 @@ blocked-note
 brand-note
 buffering-video
 call-back
+call-busy
 call-connected
 call-connecting
+call-declined
 call-ended
 call-export-note
 call-failed
@@ -428,6 +430,7 @@ groups
 groups-intro
 help-intro
 hide
+hold-call
 identity-passphrase
 identity-passphrase-protected-note
 import-backup
@@ -648,6 +651,7 @@ reply
 restart-aether-now
 restore-drill
 restore-drill-note
+resume-call
 roles-hint
 rule-manual
 safety-number
@@ -833,6 +837,10 @@ transcode-cancelling
 transcode-preparing
 transcode-working
 transfer
+transfer-cancel
+transfer-offers
+transfer-pause
+transfer-resume
 translate-chip-insert
 translate-compose
 translate-helper

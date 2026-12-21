@@ -8,10 +8,12 @@
 # never removes without an explicit --allow-remove +
 # --reason, recorded below).
 answered_elsewhere_sync
+call_busy_decline_hold
 call_forking
 call_history_delete_sync
 channel_history_sync
 channel_media_dht_mailbox
+channel_negotiation
 channel_poll_reaction_pin_history
 channel_view_counts
 channel_viewport_views
@@ -23,6 +25,7 @@ dht_mailbox
 direct_pq_media
 disappearing_timer_sync
 draft_sync
+first_contact_dht_deposit
 frame_padding
 group_call
 group_call_device_pinning
@@ -71,6 +74,7 @@ story_dht_mailbox
 story_draft_sync
 story_media_draft_preview
 story_video_trim
+transfer_control
 unread_reminder_sync
 username
 view_once

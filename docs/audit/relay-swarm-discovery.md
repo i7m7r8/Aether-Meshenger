@@ -60,3 +60,43 @@ public discovery at all.
   proof owed: two phones, volunteer on one, other shows
   ≥1 verified volunteer within ~2 min and a CGNAT message
   binds through it.
+
+## Tiered volunteering (2026-12-21, DIAL_FAILED first contact)
+
+Root cause of "no relay carry when dial fails": volunteering
+was gated by the single `may_help_peers` battery flag, which
+is false on every metered link. Mobile data is metered, so
+no phone on a carrier network ever volunteered, announced on
+the swarm, or published a relay capability — the swarm was
+empty exactly where CGNAT makes relay necessary.
+
+Fix: two tiers (`VolunteerTier` in `relay_forward_app`,
+`may_help_signalling` in `battery_node`).
+
+- Full: unmetered + energy to spare; messaging + call media,
+  generous default policy (unchanged).
+- Signalling: metered and/or Saver; messaging features only,
+  hard-capped policy enforced relay-side (16 sessions,
+  64 KiB/s per session, 256 KiB/s aggregate, 16 MiB / 1 h
+  per session, `allow_on_metered`). Carries identity,
+  handshake, bundle, contact request/accept and small
+  sealed messaging — a few KiB per first contact.
+- Off: consent off, explicit battery-saver, critical
+  battery, or offline. The user switch is never flipped.
+
+Also: housekeeping tick 30 s → 10 s (publish/announce keep
+300 s clocks), presence registration top-16 → top-32 and
+immediately on swarm discovery (not next tick), bind
+timeout 25 s → 12 s, relay cooldown 10 min → 2 min,
+encounter-learned candidates advertise the signalling
+floor instead of unverified full rates, and the settings
+status line names our own tier.
+
+Honest limit unchanged: relay needs a third online
+volunteer both sides can reach and have registered
+presence with. Two phones alone cannot relay for each
+other (the target is excluded as its own relay); with no
+other Aether user online, first contact still depends on
+direct dial / DHT mailbox paths. Device proof owed: three
+phones (or two + one volunteer) on mobile data, dial
+failing, contact request binds through the volunteer.
