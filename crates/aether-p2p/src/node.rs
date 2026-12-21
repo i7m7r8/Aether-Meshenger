@@ -124,8 +124,22 @@ fn relay_url_allowed(mode: &NodeMode, relay_url: &RelayUrl) -> bool {
 }
 
 /// A running aether node: an iroh endpoint + a router for the aether ALPN.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Real-dial budget. Seven seconds is dozens of mobile
+/// RTTs of QUIC Initial retransmits and past one 4 s
+/// call-offer retransmit, so a live peer that can be
+/// punched has answered; longer only delays the relay /
+/// DHT-mailbox fallback that actually reaches a CGNAT
+/// peer. Id-only DHT-lookup dials keep their own 25 s
+/// budget in `connect_from_inner`.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(7);
+/// Speculative warm-dial budget: a warm success lands in
+/// a couple of RTTs; past this the peer is offline or
+/// unpunchable and the slot must free for real sends.
+/// Enforced inside the dial (not by caller cancellation)
+/// so the failure is recorded cleanly and never poisons
+/// a queued real send (see `DialSlot`).
+pub const WARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_millis(1200);
 /// Largest frame whose send is only reported successful once
 /// the peer's handler confirms receipt (clean stream finish
 /// inside [`SEND_DRAIN_TIMEOUT`]). Call signalling, messages
@@ -145,28 +159,28 @@ pub const DRAIN_CONFIRM_MAX_BYTES: usize = 64 * 1024;
 /// exhausted stream credit and never accepts, or the path
 /// died without the connection noticing — either way the
 /// sending task must fail honestly instead of pinning
-/// forever. Three seconds, not ten: opening a stream on a
+/// forever. 1.5 s, not ten: opening a stream on a
 /// live QUIC connection is local and instant, so any wait
 /// at all means dead path or exhausted credit — and the
 /// app node loop processes sends sequentially, so every
 /// second here stalls every queued frame (call
 /// offer/answer/ICE included) behind a silently-dead
 /// pooled connection before the honest redial. A burst
-/// that cannot open a stream in 3 s fails honestly and
+/// that cannot open a stream in 1.5 s fails honestly and
 /// the outbox/retransmit retries on a fresh dial.
-pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(3);
+pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Happy-eyeballs delay before the predicted-port spray
 /// dial starts *in parallel* with the exact dial (see
 /// `connect_from`). The old serial phase burned 40% of
 /// the connect budget (4 s) waiting on exact candidates
 /// before symmetric-NAT spray even began — pure latency
-/// on exactly the CGNAT path that needs help. 700 ms is
-/// several intercontinental RTTs: a working exact path
-/// (cone/LAN/global) wins inside it and no spray traffic
-/// is sent; a dead exact path overlaps the spray instead
-/// of preceding it.
-pub const SPRAY_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(700);
+/// on exactly the CGNAT path that needs help. 300 ms is
+/// a few mobile RTTs (RFC 8305 happy-eyeballs order): a
+/// working exact path (cone/global) wins inside it and
+/// no spray traffic is sent; a dead exact path overlaps
+/// the spray instead of preceding it.
+pub const SPRAY_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(300);
 
 /// Default simultaneous outbound dials before the app's
 /// battery policy sets a tighter limit (see
@@ -236,6 +250,29 @@ impl DialGate {
     /// queueing longer than one dead dial's lifetime only
     /// delays the honest failure the caller's queue retry
     /// already handles.
+    /// Speculative (warm-pool) dial slot: take one only if
+    /// free right now, never queue. A queued warm dial
+    /// would sit ahead of the next real message/call dial
+    /// in the gate and add its whole dead-dial lifetime to
+    /// that send; warming is by definition deferrable to
+    /// the next round, a user tap is not.
+    fn try_acquire_speculative(self: &Arc<Self>) -> Result<DialPermit> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| P2pError::Transport("dial gate poisoned".to_string()))?;
+        if state.in_flight < state.limit.max(1) {
+            state.in_flight += 1;
+            Ok(DialPermit {
+                gate: Arc::clone(self),
+            })
+        } else {
+            Err(P2pError::Transport(
+                "warm dial deferred: dial slots busy with real traffic".to_string(),
+            ))
+        }
+    }
+
     async fn acquire(self: &Arc<Self>) -> Result<DialPermit> {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         loop {
@@ -290,7 +327,12 @@ struct DialSlot {
     /// carrying a fresher address (DHT refresh mid-ring) must
     /// dial its own candidates, not inherit a stale set's
     /// failure without ever trying them.
-    last_failure: Option<(std::time::Instant, String, EndpointAddr)>,
+    /// The `bool` marks a speculative (warm) failure: a
+    /// real send queued behind a warm dial must never
+    /// inherit its short-budget failure without dialing
+    /// itself — that turned every warm miss into a lost
+    /// first message/call attempt.
+    last_failure: Option<(std::time::Instant, String, EndpointAddr, bool)>,
 }
 
 /// Published STUN reflexive state (see `Node::reflexive`).
@@ -1029,7 +1071,7 @@ impl Node {
     ///
     /// Returns an error if the peer cannot be reached.
     pub async fn warm_connection(&self, addr: EndpointAddr) -> Result<()> {
-        self.pooled_connection(addr, crate::endpoints::AddrSource::Invite)
+        self.pooled_connection_inner(addr, crate::endpoints::AddrSource::Invite, true)
             .await
             .map(drop)
     }
@@ -1106,6 +1148,15 @@ impl Node {
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
     ) -> Result<Connection> {
+        self.connect_from_inner(addr, source, false).await
+    }
+
+    async fn connect_from_inner(
+        &self,
+        addr: EndpointAddr,
+        source: crate::endpoints::AddrSource,
+        speculative: bool,
+    ) -> Result<Connection> {
         if addr.id == self.id() {
             // Self-dial (own invite) would
             // pool a connection to ourselves and deliver our
@@ -1119,7 +1170,11 @@ impl Node {
         // through here, so the cap holds for all of them.
         // The permit covers the dial only, not the transfer
         // over the established connection.
-        let _dial_permit = self.dial_gate.acquire().await?;
+        let _dial_permit = if speculative {
+            self.dial_gate.try_acquire_speculative()?
+        } else {
+            self.dial_gate.acquire().await?
+        };
         // Observed (peer-connected-to-us) addresses are the
         // freshest route and win; then ranked candidates, then
         // canonical-port variants of stale ephemeral ports.
@@ -1167,7 +1222,9 @@ impl Node {
         // before they could succeed. Give the lookup its
         // budget plus handshake slack; candidate dials keep
         // the tight timeout.
-        let connect_budget = if candidates.is_empty() && self.mode == NodeMode::WithDht {
+        let connect_budget = if speculative {
+            WARM_CONNECT_TIMEOUT
+        } else if candidates.is_empty() && self.mode == NodeMode::WithDht {
             Duration::from_secs(25)
         } else {
             CONNECT_TIMEOUT
@@ -1208,7 +1265,7 @@ impl Node {
                         P2pError::Transport(format!(
                             "connect timed out after {}s incl. predicted-port spray \
                              (dead or foreign endpoint?)",
-                            CONNECT_TIMEOUT.as_secs()
+                            connect_budget.as_secs()
                         ))
                     })?
                     .map_err(|e| P2pError::Transport(e.to_string()));
@@ -1351,6 +1408,15 @@ impl Node {
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
     ) -> Result<Connection> {
+        self.pooled_connection_inner(addr, source, false).await
+    }
+
+    async fn pooled_connection_inner(
+        &self,
+        addr: EndpointAddr,
+        source: crate::endpoints::AddrSource,
+        speculative: bool,
+    ) -> Result<Connection> {
         let peer = addr.id;
         if let Some(conn) = self.pooled_live(&peer) {
             return Ok(conn);
@@ -1386,9 +1452,11 @@ impl Node {
             // connection for us.
             if let Some(conn) = self.pooled_live(&peer) {
                 Ok(conn)
-            } else if let Some((failed_at, message, failed_addr)) = &slot.last_failure
+            } else if let Some((failed_at, message, failed_addr, failed_speculative)) =
+                &slot.last_failure
                 && *failed_at >= arrived
                 && *failed_addr == addr
+                && (!*failed_speculative || speculative)
             {
                 // We queued behind that dial of the same
                 // address set; share its failure instead of
@@ -1396,7 +1464,10 @@ impl Node {
                 // (fresher) set falls through and dials.
                 Err(P2pError::Transport(message.clone()))
             } else {
-                match self.connect_from(addr.clone(), source).await {
+                match self
+                    .connect_from_inner(addr.clone(), source, speculative)
+                    .await
+                {
                     Ok(conn) => {
                         if let Ok(mut pool) = self.connections.lock() {
                             pool.retain(|_, held| held.close_reason().is_none());
@@ -1412,7 +1483,8 @@ impl Node {
                         Ok(conn)
                     }
                     Err(e) => {
-                        slot.last_failure = Some((std::time::Instant::now(), e.to_string(), addr));
+                        slot.last_failure =
+                            Some((std::time::Instant::now(), e.to_string(), addr, speculative));
                         Err(e)
                     }
                 }
@@ -1522,8 +1594,8 @@ impl Node {
             .await
             .map_err(|_| {
                 format!(
-                    "open stream timed out after {}s (peer not accepting streams?)",
-                    OPEN_STREAM_TIMEOUT.as_secs()
+                    "open stream timed out after {}ms (peer not accepting streams?)",
+                    OPEN_STREAM_TIMEOUT.as_millis()
                 )
             })?
             .map_err(|e| e.to_string())
@@ -1938,6 +2010,21 @@ mod tests {
             .unwrap();
         assert_eq!(gate.in_flight(), 1);
         drop(second);
+        assert_eq!(gate.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn speculative_dial_never_queues_behind_real_traffic() {
+        let gate = Arc::new(DialGate::new(1));
+        let _real = gate.acquire().await.unwrap();
+        // Warm dial defers instantly instead of queueing
+        // ahead of the next real send.
+        assert!(gate.try_acquire_speculative().is_err());
+        assert_eq!(gate.in_flight(), 1);
+        drop(_real);
+        let warm = gate.try_acquire_speculative().unwrap();
+        assert_eq!(gate.in_flight(), 1);
+        drop(warm);
         assert_eq!(gate.in_flight(), 0);
     }
 

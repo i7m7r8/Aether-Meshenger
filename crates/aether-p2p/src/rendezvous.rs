@@ -138,6 +138,17 @@ const LOOKUP_EARLY_EXIT_GRACE: Duration = Duration::from_millis(400);
 /// the dial then falls past.
 const LOOKUP_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(15);
 
+/// TTL for a positive answer whose query did *not* complete
+/// (the common early-exit case: grace expired after the first
+/// candidate). The candidate set may be missing the genuine
+/// announcer behind a poisoned first answer, so it must not
+/// be re-served for the full positive TTL — a dial that fails
+/// on every cached candidate would otherwise wait out 15 s
+/// before a fresh query could find the real peer. Short TTL
+/// plus background revalidation at half-life keeps repeat
+/// resolves instant while the set converges quickly.
+const LOOKUP_CACHE_PARTIAL_TTL: Duration = Duration::from_secs(4);
+
 /// How long a *completed* empty `get_peers` answer is
 /// cached. Short: a peer that just came online must be
 /// found on the next retry, but retry loops (queue flush,
@@ -145,7 +156,7 @@ const LOOKUP_CACHE_POSITIVE_TTL: Duration = Duration::from_secs(15);
 /// peer who is simply offline. An *incomplete* empty answer
 /// (no node answered / timed out) is never cached — that is
 /// "unknown", and the next caller must ask again.
-const LOOKUP_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const LOOKUP_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(2);
 
 /// Most infohashes held in the lookup cache. Rotating
 /// infohashes churn every epoch; the cap (with expiry
@@ -155,8 +166,14 @@ const LOOKUP_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Longest announce/publish PUT honoured before it is reported
 /// as failed instead of hanging the caller. The `mainline`
-/// put query has no overall deadline of its own.
-const MAX_PUT_TIMEOUT: Duration = Duration::from_mins(1);
+/// put query has no overall deadline of its own. 12 s is
+/// generous for an iterative put whose per-request timeout is
+/// 900 ms (a healthy put lands in ~1-2 s); the previous 60 s
+/// let one dead neighbourhood stall the sequential
+/// port/purpose announce chain — and every message/call
+/// waiting on our announcement being findable — for a full
+/// minute before the app's 5 s retry could even start.
+const MAX_PUT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Clock skew tolerated on a record `seq`, which by contract
 /// here is Unix millis (see `publish_record`). The same 5 min
@@ -214,7 +231,11 @@ struct LookupCacheEntry {
 /// refreshed set). Pure, for tests.
 fn lookup_cache_decision(age: Duration, lookup: &RendezvousLookup) -> (bool, bool) {
     let ttl = if !lookup.peers.is_empty() || !lookup.peers6.is_empty() {
-        LOOKUP_CACHE_POSITIVE_TTL
+        if lookup.completed {
+            LOOKUP_CACHE_POSITIVE_TTL
+        } else {
+            LOOKUP_CACHE_PARTIAL_TTL
+        }
     } else if lookup.completed {
         LOOKUP_CACHE_NEGATIVE_TTL
     } else {
@@ -1353,6 +1374,17 @@ impl RendezvousDht {
     /// concurrently under one shared `timeout`, merging candidates
     /// in the order the infohashes were given. `completed` is true
     /// only when every query completed.
+    ///
+    /// Early return: once any epoch yields candidates, only
+    /// [`LOOKUP_EARLY_EXIT_GRACE`] remains for the other epochs.
+    /// Waiting for the slowest epoch (an empty previous/next
+    /// epoch routinely burns the caller's whole 4 s timeout)
+    /// delayed every dial — message and call alike — long
+    /// after the current epoch had already answered. Epochs
+    /// still running at the grace deadline keep going in the
+    /// background via their cache store, so the next resolve
+    /// sees the full set; `completed` stays false, never a
+    /// claim the answer is exhaustive.
     pub async fn lookup_peers_many(
         &self,
         infohashes: &[[u8; 20]],
@@ -1368,20 +1400,55 @@ impl RendezvousDht {
             .collect();
         let truncated = unique.len() > MAX_LOOKUP_INFOHASHES;
         unique.truncate(MAX_LOOKUP_INFOHASHES);
-        let lookups = futures::future::join_all(
-            unique
-                .iter()
-                .map(|infohash| self.lookup_peers(*infohash, timeout)),
-        )
-        .await;
+        let total = unique.len();
+        let mut pending: futures::stream::FuturesUnordered<_> = unique
+            .into_iter()
+            .enumerate()
+            .map(|(index, infohash)| {
+                let client = self.clone();
+                Box::pin(async move { (index, client.lookup_peers(infohash, timeout).await) })
+            })
+            .collect();
+        let mut slots: Vec<Option<RendezvousLookup>> = (0..total).map(|_| None).collect();
+        let hard_deadline = tokio::time::Instant::now() + timeout.min(MAX_LOOKUP_TIMEOUT);
+        let mut deadline = hard_deadline;
+        let mut grace_armed = false;
+        while pending.len() > 0 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, pending.next()).await {
+                Ok(Some((index, lookup))) => {
+                    let positive = !lookup.peers.is_empty() || !lookup.peers6.is_empty();
+                    slots[index] = Some(lookup);
+                    if positive && !grace_armed {
+                        grace_armed = true;
+                        deadline =
+                            deadline.min(tokio::time::Instant::now() + LOOKUP_EARLY_EXIT_GRACE);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        // Epochs cut off by the grace deadline: detach them so
+        // their answers still land in the lookup cache instead
+        // of being dropped with this future.
+        for future in pending {
+            tokio::spawn(future);
+        }
         // No infohashes means no query ran: that is "unknown",
         // never a completed empty answer. A truncated fan-out
-        // likewise never reports complete.
-        let completed =
-            !truncated && !lookups.is_empty() && lookups.iter().all(|lookup| lookup.completed);
+        // or a grace-cut epoch likewise never reports complete.
+        let completed = !truncated
+            && total > 0
+            && slots
+                .iter()
+                .all(|slot| slot.as_ref().is_some_and(|lookup| lookup.completed));
         let mut peers = Vec::new();
         let mut peers6 = Vec::new();
-        for lookup in lookups {
+        for lookup in slots.into_iter().flatten() {
             peers.extend(lookup.peers);
             peers6.extend(lookup.peers6);
         }
@@ -1810,8 +1877,27 @@ mod tests {
         let positive = RendezvousLookup {
             peers: vec![addr("103.234.202.15:42420")],
             peers6: Vec::new(),
-            completed: false,
+            completed: true,
         };
+        // Partial (early-exit) positive: short TTL, so a
+        // poisoned first candidate cannot hide the genuine
+        // announcer for the full positive TTL.
+        let partial = RendezvousLookup {
+            completed: false,
+            ..positive.clone()
+        };
+        assert_eq!(
+            lookup_cache_decision(Duration::from_secs(1), &partial),
+            (true, false)
+        );
+        assert_eq!(
+            lookup_cache_decision(Duration::from_secs(3), &partial),
+            (true, true)
+        );
+        assert_eq!(
+            lookup_cache_decision(LOOKUP_CACHE_PARTIAL_TTL, &partial).0,
+            false
+        );
         // Fresh positive: served, no revalidation yet.
         assert_eq!(
             lookup_cache_decision(Duration::from_secs(1), &positive),
@@ -1835,8 +1921,14 @@ mod tests {
             completed: true,
         };
         assert_eq!(
-            lookup_cache_decision(Duration::from_secs(1), &negative),
+            lookup_cache_decision(Duration::from_millis(500), &negative),
             (true, false)
+        );
+        // Half-life: served + background revalidation, so a
+        // just-online peer appears without a caller waiting.
+        assert_eq!(
+            lookup_cache_decision(Duration::from_secs(1), &negative),
+            (true, true)
         );
         assert_eq!(
             lookup_cache_decision(LOOKUP_CACHE_NEGATIVE_TTL, &negative).0,

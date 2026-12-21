@@ -410,9 +410,13 @@ pub fn with_canonical_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 /// when every difference is a multiple of it); a single
 /// non-canonical sample assumes the common step of 1.
 /// Canonical-port-only peers are port-preserved/cone — exact
-/// dial already works, no spray. Window: 24 steps forward
-/// (mapping created after the samples) and 8 back (created
-/// just before), exact addresses first, total capped at
+/// dial already works, no spray. Window: 64 steps forward
+/// (mapping created after the samples; the allocator is
+/// device/CGNAT-wide, so other apps' allocations between
+/// the sample and the peer's dial to us consume steps too)
+/// and 16 back (created just before), nearest-first
+/// interleaved so the cap keeps the likeliest ports,
+/// exact addresses first, total capped at
 /// `MAX_DIAL_ADDRS`. Callers dial exact candidates first and
 /// only fall back to this spray, so cone/LAN peers never pay
 /// for it and CGNAT neighbours sharing the egress IP only
@@ -483,9 +487,9 @@ pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         let base = i32::from(*ports.iter().max().unwrap_or(&CANONICAL_PORT));
         // Interleave forward/back so a capped window still
         // covers both sides of the freshest sample.
-        for k in 1..=24i32 {
+        for k in 1..=64i32 {
             for cand in [base + step * k, base - step * k] {
-                if k > 8 && cand < base {
+                if k > 16 && cand < base {
                     continue;
                 }
                 if out.len() >= MAX_DIAL_ADDRS {
@@ -651,15 +655,15 @@ mod tests {
         ]);
         assert_eq!(spray[0], sa("93.184.216.7:50000"));
         assert!(spray.contains(&sa("93.184.216.7:50048")));
-        assert!(spray.contains(&sa("93.184.216.7:50416"))); // +24 steps
-        assert!(spray.contains(&sa("93.184.216.7:49904"))); // -8 steps
+        assert!(spray.contains(&sa("93.184.216.7:51056"))); // +64 steps
+        assert!(spray.contains(&sa("93.184.216.7:49776"))); // -16 steps
         assert!(!spray.contains(&sa("93.184.216.7:50001"))); // no step-1 noise
         assert!(spray.len() <= MAX_DIAL_ADDRS);
         // Single sample: step 1 window.
         let single = with_predicted_port_variants(&[sa("93.184.216.7:50000")]);
-        assert!(single.contains(&sa("93.184.216.7:50024")));
-        assert!(single.contains(&sa("93.184.216.7:49992")));
-        assert!(!single.contains(&sa("93.184.216.7:50025")));
+        assert!(single.contains(&sa("93.184.216.7:50064")));
+        assert!(single.contains(&sa("93.184.216.7:49984")));
+        assert!(!single.contains(&sa("93.184.216.7:50065")));
         // Canonical variant in the set must not destroy
         // step inference (production dial set shape).
         let mixed = with_predicted_port_variants(&[

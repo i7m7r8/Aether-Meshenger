@@ -94,7 +94,8 @@
 //! [`rotated_bootstrap_nodes`] — so no single router (or operator,
 //! or ISP block of one hostname) is load-bearing worldwide, and a
 //! background KRPC-ping health probe ([`probe_bootstrap_health`],
-//! re-run half-hourly) swaps repeatedly-failing routers out of
+//! re-run half-hourly while healthy, every
+//! two minutes while any router is failing) swaps repeatedly-failing routers out of
 //! later windows. Window hostnames are resolved concurrently
 //! under a deadline before the client is built, so a dead
 //! resolver cannot stall the join on stacked sequential DNS
@@ -217,11 +218,47 @@ const DHT_BOOTSTRAP_STRIDE: usize = 3;
 /// as soon as a probe succeeds again.
 const BOOTSTRAP_DEMOTE_AFTER_FAILURES: u64 = 2;
 
-/// How often the background bootstrap health probe may run.
-/// Bootstrap health only matters at (re)build time, so half-hourly
-/// is plenty and keeps the probe traffic negligible (nine small
-/// UDP pings).
+/// How often the background bootstrap health probe may run
+/// while routers are answering. Bootstrap health only matters
+/// at (re)build time, so half-hourly is plenty then and keeps
+/// the probe traffic negligible (nine small UDP pings).
 const BOOTSTRAP_PROBE_INTERVAL_MILLIS: u64 = 30 * 60 * 1000;
+
+/// Probe spacing while any router is failing (or none has
+/// answered yet). Demotion needs
+/// [`BOOTSTRAP_DEMOTE_AFTER_FAILURES`] consecutive failures;
+/// at the healthy half-hour spacing a network change (WiFi →
+/// mobile, new ISP blocking a router) therefore took up to an
+/// hour to demote dead routers out of rebuild windows, and
+/// every rebuild in that hour could re-join through the same
+/// blocked names. Two minutes makes demotion land inside one
+/// rebuild cooldown or two, at the cost of nine small pings —
+/// only while health is actually in doubt.
+const BOOTSTRAP_PROBE_RETRY_MILLIS: u64 = 2 * 60 * 1000;
+
+/// How long a successful probe keeps a router in the
+/// proven-healthy tier. Four healthy probe intervals: long
+/// enough that normal spacing never flaps the tier, short
+/// enough that health measured before a long background
+/// freeze / network change stops ordering windows.
+const BOOTSTRAP_HEALTH_FRESH_MILLIS: u64 = 2 * 60 * 60 * 1000;
+
+/// Next probe delay for a health snapshot: the long healthy
+/// spacing only when every router's last probe succeeded;
+/// any failure (or no success at all yet) re-probes soon so
+/// demotion/recovery is measured in minutes, not half-hours.
+/// Pure, for tests.
+fn bootstrap_probe_interval_millis(health: &[BootstrapNodeHealth]) -> u64 {
+    let all_healthy = !health.is_empty()
+        && health
+            .iter()
+            .all(|entry| entry.successes > 0 && entry.consecutive_failures == 0);
+    if all_healthy {
+        BOOTSTRAP_PROBE_INTERVAL_MILLIS
+    } else {
+        BOOTSTRAP_PROBE_RETRY_MILLIS
+    }
+}
 
 /// Per-router bootstrap health, from our own BEP 5 KRPC `ping`
 /// probes ([`probe_bootstrap_health`]). Neither `mainline` nor
@@ -265,14 +302,25 @@ impl BootstrapNodeHealth {
         }
     }
 
-    /// Ordering tier for a window: proven-healthy first, then
-    /// unknown, then known-failing. A router that has never been
-    /// probed outranks one that just failed, so fresh windows
-    /// explore instead of clinging to a dead router.
-    fn tier(&self) -> u8 {
-        if self.successes > 0 && self.consecutive_failures == 0 {
+    /// Ordering tier for a window at `now_millis`:
+    /// proven-healthy first, then unknown/stale, then
+    /// known-failing. A router that has never been probed
+    /// outranks one that just failed, so fresh windows explore
+    /// instead of clinging to a dead router. A success older
+    /// than [`BOOTSTRAP_HEALTH_FRESH_MILLIS`] is stale, not
+    /// healthy: after hours in the background (probe frozen
+    /// with the process) on what may be a different network,
+    /// yesterday's answering router must not head the window
+    /// ahead of unexplored ones.
+    fn tier_at(&self, now_millis: u64) -> u8 {
+        let fresh_success = self.successes > 0
+            && self.consecutive_failures == 0
+            && self
+                .last_success_millis
+                .is_some_and(|at| now_millis.saturating_sub(at) <= BOOTSTRAP_HEALTH_FRESH_MILLIS);
+        if fresh_success {
             0
-        } else if self.probes == 0 {
+        } else if self.consecutive_failures == 0 {
             1
         } else {
             2
@@ -314,7 +362,11 @@ pub fn bootstrap_health() -> Vec<BootstrapNodeHealth> {
 /// the window is ordered healthy, then unknown, then failing
 /// (fastest proven router first). No router is ever removed from
 /// the list — demotion only changes which window it joins.
-fn select_bootstrap_window(health: &[BootstrapNodeHealth], offset: usize) -> Vec<String> {
+fn select_bootstrap_window(
+    health: &[BootstrapNodeHealth],
+    offset: usize,
+    now_millis: u64,
+) -> Vec<String> {
     let total = DHT_BOOTSTRAP_NODES.len();
     let window_len = DHT_BOOTSTRAP_WINDOW.min(total);
     let mut window: Vec<usize> = (0..window_len).map(|i| (offset + i) % total).collect();
@@ -354,7 +406,7 @@ fn select_bootstrap_window(health: &[BootstrapNodeHealth], offset: usize) -> Vec
     // Stable sort: rotation order survives within a tier/RTT.
     window.sort_by_key(|&idx| {
         health.get(idx).map_or((1, u64::MAX), |h| {
-            (h.tier(), h.last_rtt_millis.unwrap_or(u64::MAX))
+            (h.tier_at(now_millis), h.last_rtt_millis.unwrap_or(u64::MAX))
         })
     });
     window
@@ -378,7 +430,7 @@ pub fn rotated_bootstrap_nodes() -> Vec<String> {
     let seed = usize::try_from(now_millis() ^ u64::from(std::process::id())).unwrap_or(0);
     let turn = BOOTSTRAP_ROTATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let offset = seed + turn * DHT_BOOTSTRAP_STRIDE;
-    select_bootstrap_window(&lock(&BOOTSTRAP_HEALTH)[..], offset)
+    select_bootstrap_window(&lock(&BOOTSTRAP_HEALTH)[..], offset, now_millis())
 }
 
 /// BEP 5 KRPC `ping` query for `transaction` (2 bytes) from a
@@ -566,11 +618,12 @@ static BOOTSTRAP_PROBE_RUNNING: std::sync::atomic::AtomicBool =
 /// default DHT client is built: the probe never blocks the join
 /// (the first window is rotation-only, health unknown), and its
 /// results order/demote routers for the next client or rebuild.
-/// It repeats every [`BOOTSTRAP_PROBE_INTERVAL_MILLIS`]: clients
-/// are long-lived (built once, kept for the process), so a
-/// one-shot probe at build time would leave demotion decisions
-/// based on health measured hours ago on a network the phone
-/// may have left since.
+/// It repeats on [`bootstrap_probe_interval_millis`]'s spacing
+/// (half-hourly healthy, two-minutely while any router fails):
+/// clients are long-lived (built once, kept for the process),
+/// so a one-shot probe at build time would leave demotion
+/// decisions based on health measured hours ago on a network
+/// the phone may have left since.
 pub(crate) fn spawn_bootstrap_health_probe() {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
@@ -580,8 +633,11 @@ pub(crate) fn spawn_bootstrap_health_probe() {
     }
     tokio::spawn(async {
         loop {
-            probe_bootstrap_health(Duration::from_secs(3)).await;
-            tokio::time::sleep(Duration::from_millis(BOOTSTRAP_PROBE_INTERVAL_MILLIS)).await;
+            let health = probe_bootstrap_health(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(bootstrap_probe_interval_millis(
+                &health,
+            )))
+            .await;
         }
     });
 }
@@ -715,7 +771,7 @@ const MIN_RESOLVED_BOOTSTRAP_ROUTERS: usize = 3;
 /// two addresses, and if those were UDP-blocked or down the
 /// client was isolated despite six other public routers
 /// existing — health demotion only helps a later rebuild,
-/// after two probe rounds up to 30 minutes apart. Expansion
+/// after two probe rounds. Expansion
 /// keeps the window primary (rotation still spreads load in
 /// the healthy case, where nothing extra is contacted) and
 /// only pays the extra DNS when redundancy is actually lost.
@@ -742,7 +798,10 @@ pub(crate) fn resolve_default_bootstrap_window(window: &[String]) -> Vec<String>
             .iter()
             .find(|entry| entry.node == *node)
             .map_or((1, u64::MAX), |entry| {
-                (entry.tier(), entry.last_rtt_millis.unwrap_or(u64::MAX))
+                (
+                    entry.tier_at(now_millis()),
+                    entry.last_rtt_millis.unwrap_or(u64::MAX),
+                )
             })
     });
     let outside: Vec<String> = outside.into_iter().map(str::to_string).collect();
@@ -1565,25 +1624,53 @@ impl DhtDiscovery {
     /// ephemeral fallback applies for this generation and
     /// the next rebuild reclaims the stable port.
     async fn rebuild_client(&self) {
-        let bootstrap = if self.inner.custom_bootstrap {
-            lock(&self.inner.bootstrap).clone()
-        } else {
+        // Bootstrap resolution (concurrent DNS threads joined
+        // under a 1.5 s deadline, twice when the window expands)
+        // and the client build are blocking work. Running them
+        // on the async task parked a runtime worker for seconds
+        // exactly when the DHT was already failing — the same
+        // worker pool that drives message/call signalling — so
+        // the whole resolve+build runs on a blocking thread and
+        // only the swap lands back here.
+        let custom_bootstrap = self.inner.custom_bootstrap;
+        let current_bootstrap = lock(&self.inner.bootstrap).clone();
+        let cached_bootstrap = lock(&self.inner.cached_bootstrap).clone();
+        if !custom_bootstrap {
             spawn_bootstrap_health_probe();
-            let mut cached = lock(&self.inner.cached_bootstrap).clone();
-            cached.extend(lock(&self.inner.bootstrap).iter().cloned());
-            Self::merge_bootstrap(
-                resolve_default_bootstrap_window(&Self::default_bootstrap()),
-                &cached,
-            )
-        };
-        if bootstrap.is_empty() {
-            warn!(
-                "pkarr client rebuild skipped: no bootstrap address usable; keeping current client"
-            );
-            lock(&self.inner.health).finish_rebuild(false, now_millis());
-            return;
         }
-        match Self::build_client(&bootstrap) {
+        let built = tokio::task::spawn_blocking(move || {
+            let bootstrap = if custom_bootstrap {
+                current_bootstrap
+            } else {
+                let mut cached = cached_bootstrap;
+                cached.extend(current_bootstrap);
+                Self::merge_bootstrap(
+                    resolve_default_bootstrap_window(&Self::default_bootstrap()),
+                    &cached,
+                )
+            };
+            if bootstrap.is_empty() {
+                return None;
+            }
+            Some((Self::build_client(&bootstrap), bootstrap))
+        })
+        .await;
+        let (result, bootstrap) = match built {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                warn!(
+                    "pkarr client rebuild skipped: no bootstrap address usable; keeping current client"
+                );
+                lock(&self.inner.health).finish_rebuild(false, now_millis());
+                return;
+            }
+            Err(e) => {
+                warn!("pkarr client rebuild task failed ({e}); keeping current client");
+                lock(&self.inner.health).finish_rebuild(false, now_millis());
+                return;
+            }
+        };
+        match result {
             Ok(client) => {
                 *self
                     .inner
@@ -2366,7 +2453,7 @@ mod tests {
     fn bootstrap_windows_rotate_and_cover_all_routers() {
         let health = unknown_health();
         for offset in 0..DHT_BOOTSTRAP_NODES.len() {
-            let window = select_bootstrap_window(&health, offset);
+            let window = select_bootstrap_window(&health, offset, 1_000_000);
             assert_eq!(window.len(), DHT_BOOTSTRAP_WINDOW, "offset {offset}");
             let unique: std::collections::HashSet<&String> = window.iter().collect();
             assert_eq!(unique.len(), window.len(), "offset {offset}: {window:?}");
@@ -2394,8 +2481,8 @@ mod tests {
         // Two successive default clients (stride apart) together
         // cover every router, so one process is never blind to a
         // whole operator.
-        let first = select_bootstrap_window(&health, 0);
-        let second = select_bootstrap_window(&health, DHT_BOOTSTRAP_STRIDE);
+        let first = select_bootstrap_window(&health, 0, 1_000_000);
+        let second = select_bootstrap_window(&health, DHT_BOOTSTRAP_STRIDE, 1_000_000);
         let union: std::collections::HashSet<&String> = first.iter().chain(second.iter()).collect();
         assert_eq!(union.len(), DHT_BOOTSTRAP_NODES.len());
         // Successive live calls hand out different windows.
@@ -2413,10 +2500,12 @@ mod tests {
         health[1].probes = 1;
         health[1].successes = 1;
         health[1].last_rtt_millis = Some(40);
+        health[1].last_success_millis = Some(999_000);
         health[2].probes = 1;
         health[2].successes = 1;
         health[2].last_rtt_millis = Some(400);
-        let window = select_bootstrap_window(&health, 0);
+        health[2].last_success_millis = Some(999_000);
+        let window = select_bootstrap_window(&health, 0, 1_000_000);
         assert_eq!(window.len(), DHT_BOOTSTRAP_WINDOW);
         assert!(
             !window.contains(&DHT_BOOTSTRAP_NODES[0].to_string()),
@@ -2432,11 +2521,68 @@ mod tests {
         );
         // One failure alone never demotes.
         health[0].consecutive_failures = 1;
-        let window = select_bootstrap_window(&health, 0);
+        let window = select_bootstrap_window(&health, 0, 1_000_000);
         assert!(
             window.contains(&DHT_BOOTSTRAP_NODES[0].to_string()),
             "single failure must not demote, got {window:?}"
         );
+    }
+
+    #[test]
+    fn bootstrap_probe_reprobes_soon_while_any_router_fails() {
+        // Unknown health (nothing answered yet): short spacing,
+        // so demotion evidence arrives in minutes.
+        let mut health = unknown_health();
+        assert_eq!(
+            bootstrap_probe_interval_millis(&health),
+            BOOTSTRAP_PROBE_RETRY_MILLIS
+        );
+        // Every router proven answering: long spacing.
+        for entry in &mut health {
+            entry.probes = 1;
+            entry.successes = 1;
+        }
+        assert_eq!(
+            bootstrap_probe_interval_millis(&health),
+            BOOTSTRAP_PROBE_INTERVAL_MILLIS
+        );
+        // One router failing again: back to short spacing so
+        // the second failure (demotion) is not half an hour out.
+        health[3].consecutive_failures = 1;
+        assert_eq!(
+            bootstrap_probe_interval_millis(&health),
+            BOOTSTRAP_PROBE_RETRY_MILLIS
+        );
+        assert_eq!(
+            bootstrap_probe_interval_millis(&[]),
+            BOOTSTRAP_PROBE_RETRY_MILLIS
+        );
+    }
+
+    #[test]
+    fn stale_bootstrap_success_is_not_healthy_tier() {
+        let mut health = unknown_health();
+        // Router 0 answered, but long before the freshness
+        // window (background freeze / network change since).
+        health[0].probes = 1;
+        health[0].successes = 1;
+        health[0].last_success_millis = Some(0);
+        health[0].last_rtt_millis = Some(10);
+        let now = BOOTSTRAP_HEALTH_FRESH_MILLIS + 1;
+        assert_eq!(
+            health[0].tier_at(now),
+            1,
+            "stale success must not be tier 0"
+        );
+        assert_eq!(health[0].tier_at(1_000), 0, "fresh success is tier 0");
+        // A fresh proven router heads the window ahead of the
+        // stale one despite the stale one's better old RTT.
+        health[1].probes = 1;
+        health[1].successes = 1;
+        health[1].last_success_millis = Some(now);
+        health[1].last_rtt_millis = Some(400);
+        let window = select_bootstrap_window(&health, 0, now);
+        assert_eq!(window[0], DHT_BOOTSTRAP_NODES[1], "got {window:?}");
     }
 
     #[test]
