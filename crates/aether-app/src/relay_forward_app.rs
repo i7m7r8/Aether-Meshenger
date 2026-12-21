@@ -58,15 +58,24 @@ const LEGACY_CUSTODY_KEYS: [&str; 2] = ["custody_store", "pending_deposits"];
 /// millis, message id) when this bind was ours to learn from.
 type BoundOutcome = Option<(String, u64, Option<String>)>;
 const ENCOUNTER_THROTTLE_MILLIS: u64 = 60_000;
-const TICK_INTERVAL_MILLIS: u64 = 30_000;
+/// Housekeeping cadence. 10 s (was 30 s): presence
+/// registration and swarm discovery are on the first-contact
+/// critical path — a target that has not yet registered
+/// presence with the volunteer the initiator binds through
+/// cannot be invited, so a 30 s tick added up to half a
+/// minute of dead time to every CGNAT first contact. The
+/// expensive sub-tasks keep their own longer clocks below.
+const TICK_INTERVAL_MILLIS: u64 = 10_000;
+/// Capability republish / swarm re-announce cadence.
+const PUBLISH_INTERVAL_MILLIS: u64 = 300_000;
 const CAPABILITY_TTL_SECS: u64 = 3_600;
 /// An initiated live relay bind with no `Bound`/`Reject`
 /// inside this window is a relay-route failure. There is no
 /// custody fallback.
-const RELAY_BIND_TIMEOUT_MILLIS: u64 = 25_000;
+const RELAY_BIND_TIMEOUT_MILLIS: u64 = 12_000;
 /// How long a relay that rejected/timed out a bind is skipped
 /// for new binds (failover to the next candidate meanwhile).
-const RELAY_COOLDOWN_MILLIS: u64 = 10 * 60 * 1000;
+const RELAY_COOLDOWN_MILLIS: u64 = 2 * 60 * 1000;
 /// Parallel binds per message: first `Bound` wins, the rest are
 /// cancelled locally. One dead/slow volunteer must not strand
 /// a CGNAT message for the whole online-retry window.
@@ -165,7 +174,7 @@ pub struct RelayForwardState {
     /// Invite gate in `handle_client_control`).
     last_bootstrap_invite_millis: HashMap<String, u64>,
     last_tick_millis: u64,
-    applied_volunteer: bool,
+    applied_tier: VolunteerTier,
     last_publish_millis: u64,
     /// Public-swarm discovery responder (started lazily while
     /// volunteering; advert cleared when consent pauses).
@@ -203,7 +212,7 @@ impl RelayForwardState {
             last_encounter_millis: HashMap::new(),
             last_bootstrap_invite_millis: HashMap::new(),
             last_tick_millis: 0,
-            applied_volunteer: false,
+            applied_tier: VolunteerTier::Off,
             last_publish_millis: 0,
             discovery: None,
             last_swarm_announce_millis: 0,
@@ -249,18 +258,111 @@ pub fn consent(state: &AppState) -> RelayForwardConsent {
         })
 }
 
-/// Effective volunteering: user consent AND the battery
-/// policy allows helping peers right now. On low battery /
-/// battery-saver / metered, volunteering pauses (capability
-/// unpublished, sessions closed) and resumes automatically
-/// when conditions recover; the user's switch is never
-/// silently flipped.
+/// How much this node volunteers as a relay right now.
+///
+/// `Full` (unmetered, energy to spare) relays messaging and
+/// call media under the generous default policy.
+/// `Signalling` relays first-contact bootstrap, contact
+/// request/accept and small sealed messaging under a
+/// hard-capped policy, and stays on over metered links and
+/// in Saver: gating volunteering off on mobile data (the
+/// old single `may_help_peers` gate) meant no phone on a
+/// carrier network ever volunteered, so the public relay
+/// swarm was empty exactly where CGNAT makes relay
+/// necessary and a dial-failed contact request had no
+/// carrier at all. A bootstrap exchange is a few KiB; the
+/// caps below bound the worst case a stranger can spend.
+/// Explicit battery-saver, critical battery and offline
+/// still stop all volunteering, and the user's switch is
+/// never silently flipped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum VolunteerTier {
+    #[default]
+    Off,
+    Signalling,
+    Full,
+}
+
+impl VolunteerTier {
+    fn features(self) -> RelayFeatures {
+        match self {
+            Self::Full => RelayFeatures::all(),
+            Self::Signalling | Self::Off => RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+        }
+    }
+
+    fn policy(self) -> RelayPolicy {
+        match self {
+            Self::Full | Self::Off => RelayPolicy::default(),
+            // Hard caps, enforced relay-side at bind/forward:
+            // 16 sessions, 64 KiB/s each, 256 KiB/s aggregate,
+            // 16 MiB and 1 h per session. Enough for identity
+            // + handshake + contact request + messaging;
+            // useless as a free bulk/call-media pipe on a
+            // metered plan.
+            Self::Signalling => RelayPolicy {
+                max_sessions: 16,
+                max_sessions_per_peer: 4,
+                max_pending_invites_per_peer: 4,
+                max_presence: 1024,
+                bytes_per_sec_per_session: 64 * 1024,
+                burst_bytes: 256 * 1024,
+                global_bytes_per_sec: 256 * 1024,
+                max_session_bytes: 16 * 1024 * 1024,
+                max_session_duration: std::time::Duration::from_hours(1),
+                idle_timeout: std::time::Duration::from_secs(300),
+                ..RelayPolicy::default()
+            },
+        }
+    }
+}
+
+/// Effective volunteering tier: user consent AND the battery
+/// policy tier for current conditions.
+fn volunteer_tier(state: &AppState, consent: RelayForwardConsent) -> VolunteerTier {
+    if !consent.volunteer {
+        return VolunteerTier::Off;
+    }
+    state
+        .node_schedule
+        .lock()
+        .map_or(VolunteerTier::Off, |guard| {
+            if guard.may_help_peers {
+                VolunteerTier::Full
+            } else if guard.may_help_signalling {
+                VolunteerTier::Signalling
+            } else {
+                VolunteerTier::Off
+            }
+        })
+}
+
 fn volunteer_active(state: &AppState, consent: RelayForwardConsent) -> bool {
-    consent.volunteer
-        && state
-            .node_schedule
-            .lock()
-            .is_ok_and(|guard| guard.may_help_peers)
+    volunteer_tier(state, consent) != VolunteerTier::Off
+}
+
+/// Our advertised relay capability for `tier`, or `None`
+/// when not volunteering.
+fn own_capability(
+    state: &AppState,
+    tier: VolunteerTier,
+    now_millis: u64,
+) -> Option<RelayCapability> {
+    if tier == VolunteerTier::Off {
+        return None;
+    }
+    let id = state.local_peer_id.parse::<iroh::EndpointId>().ok()?;
+    tier.policy()
+        .capability(
+            id,
+            tier.features(),
+            0,
+            now_millis / 1000 + CAPABILITY_TTL_SECS,
+        )
+        .ok()
 }
 
 /// Apply volunteer consent to the router. Returns close frames
@@ -271,8 +373,8 @@ fn volunteer_active(state: &AppState, consent: RelayForwardConsent) -> bool {
 /// every invite, and policy caps bound the cost).
 pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
     let consent = consent(state);
-    let volunteer_active = volunteer_active(state, consent);
-    let relay_consent = if volunteer_active {
+    let tier = volunteer_tier(state, consent);
+    let relay_consent = if tier != VolunteerTier::Off {
         let blocked: std::collections::HashSet<iroh::EndpointId> = state
             .store
             .list_contacts()
@@ -282,7 +384,12 @@ pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
             .filter_map(|contact| contact.peer_id.parse().ok())
             .collect();
         let mut consent =
-            RelayConsent::opt_in(RelayPolicy::default(), RelayAudience::Anyone).unwrap_or_default();
+            RelayConsent::opt_in(tier.policy(), RelayAudience::Anyone).unwrap_or_default();
+        // The signalling tier is designed for metered links;
+        // its caps are the spend bound. Full tier never runs
+        // metered (the battery policy gates it), so it keeps
+        // the metered refusal as defence in depth.
+        consent.allow_on_metered = tier == VolunteerTier::Signalling;
         consent.blocked = blocked;
         consent
     } else {
@@ -291,7 +398,7 @@ pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
     let Ok(mut guard) = state.relay_forward.lock() else {
         return Vec::new();
     };
-    guard.applied_volunteer = volunteer_active;
+    guard.applied_tier = tier;
     guard
         .router
         .set_consent(relay_consent, Instant::now())
@@ -311,6 +418,33 @@ pub fn note_candidate(state: &AppState, candidate: RelayCandidate) {
         guard
             .candidates
             .insert(candidate.capability.relay.to_string(), candidate);
+    }
+}
+
+/// Register (or refresh) our presence with one volunteer
+/// right now, fire-and-forget via the node task. Presence is
+/// what lets the volunteer invite us when a peer binds a
+/// session to us: a first-contact target that only registers
+/// on the next housekeeping tick cannot be reached through
+/// a volunteer it discovered seconds ago, however willing
+/// both sides are. Registration is one small frame; the
+/// client's refresh clock bounds repeats.
+fn register_presence_now(state: &AppState, candidate: &RelayCandidate) {
+    let frame = {
+        let Ok(mut guard) = state.relay_forward.lock() else {
+            return;
+        };
+        let relay = candidate.capability.relay;
+        let client = guard
+            .clients
+            .entry(relay.to_string())
+            .or_insert_with(|| RelayClient::new(relay, RelayFeatures::all()));
+        client
+            .presence_refresh_due(Instant::now())
+            .then(|| client.register_presence_frame())
+    };
+    if let Some(frame) = frame {
+        send_raw(state, candidate.addr.clone(), frame);
     }
 }
 
@@ -394,11 +528,21 @@ pub fn handle_relay_encounter_frame(
     if recorded_helper
         && let Ok(peer) = peer_id.parse::<iroh::EndpointId>()
         && let Some(addr) = state.peer_addr(peer_id)
+        // Encounter says only "I volunteer", not the tier:
+        // record the signalling floor every tier offers, not
+        // full call-media rates we have not verified. The
+        // signed swarm/DHT capability replaces this with the
+        // real tier when discovery reaches the peer.
         && let Ok(capability) = RelayCapability::new(
             peer,
-            RelayFeatures::all(),
-            RelayPolicy::default().bytes_per_sec_per_session,
-            RelayPolicy::default().max_session_bytes,
+            RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+            VolunteerTier::Signalling
+                .policy()
+                .bytes_per_sec_per_session,
+            VolunteerTier::Signalling.policy().max_session_bytes,
             0,
             now / 1000 + CAPABILITY_TTL_SECS,
         )
@@ -1761,7 +1905,8 @@ async fn handle_client_control(
 pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     let now = now_millis();
     let consent = consent(state);
-    let volunteer_active = volunteer_active(state, consent);
+    let tier = volunteer_tier(state, consent);
+    let volunteer_active = tier != VolunteerTier::Off;
     let (publish_due, candidates, timed_out_binds) = {
         let Ok(mut guard) = state.relay_forward.lock() else {
             return;
@@ -1793,8 +1938,8 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             };
             now.saturating_sub(session.created_millis) < limit
         });
-        let publish_due = guard.applied_volunteer != volunteer_active
-            || now.saturating_sub(guard.last_publish_millis) >= TICK_INTERVAL_MILLIS * 10;
+        let publish_due = guard.applied_tier != tier
+            || now.saturating_sub(guard.last_publish_millis) >= PUBLISH_INTERVAL_MILLIS;
         if publish_due {
             guard.last_publish_millis = now;
         }
@@ -1823,25 +1968,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
         for (peer, frame) in apply_consent(state) {
             let _ = node.send_to(addr_for(state, peer), &frame).await;
         }
-        let capability = if volunteer_active {
-            state
-                .local_peer_id
-                .parse::<iroh::EndpointId>()
-                .ok()
-                .and_then(|id| {
-                    RelayCapability::new(
-                        id,
-                        RelayFeatures::all(),
-                        RelayPolicy::default().bytes_per_sec_per_session,
-                        RelayPolicy::default().max_session_bytes,
-                        0,
-                        now / 1000 + CAPABILITY_TTL_SECS,
-                    )
-                    .ok()
-                })
-        } else {
-            None
-        };
+        let capability = own_capability(state, tier, now);
         node.publish_dht_user_data(state.push.our_endpoint().as_ref(), capability.as_ref());
     }
     // Public relay swarm (mainline DHT BEP 5): volunteers
@@ -1885,22 +2012,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                         dial_addrs.push(*addr);
                     }
                 }
-                if let Some(capability) = state
-                    .local_peer_id
-                    .parse::<iroh::EndpointId>()
-                    .ok()
-                    .and_then(|id| {
-                        RelayCapability::new(
-                            id,
-                            RelayFeatures::all(),
-                            RelayPolicy::default().bytes_per_sec_per_session,
-                            RelayPolicy::default().max_session_bytes,
-                            0,
-                            now / 1000 + CAPABILITY_TTL_SECS,
-                        )
-                        .ok()
-                    })
-                {
+                if let Some(capability) = own_capability(state, tier, now) {
                     responder.set_advert(Some(RelayAdvert {
                         capability,
                         dial_addrs,
@@ -1909,7 +2021,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                 let announce_due = state.relay_forward.lock().is_ok_and(|guard| {
                     guard.last_swarm_announce_millis == 0
                         || now.saturating_sub(guard.last_swarm_announce_millis)
-                            >= TICK_INTERVAL_MILLIS * 10
+                            >= PUBLISH_INTERVAL_MILLIS
                 });
                 if announce_due && let Some(dht) = crate::rendezvous_app::dht_client(state) {
                     if let Ok(mut guard) = state.relay_forward.lock() {
@@ -1972,6 +2084,10 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                                 );
                                 guard.persist(&state.store);
                             }
+                            // Presence at once, not next tick:
+                            // the initiator may bind through
+                            // this volunteer within seconds.
+                            register_presence_now(&state, &candidate);
                             note_candidate(&state, candidate);
                         }
                         if let Ok(mut guard) = state.relay_forward.lock() {
@@ -2049,7 +2165,12 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
         }
     }
     // Presence refresh with ranked candidates so targets can be
-    // invited through them when a peer binds to us.
+    // invited through them when a peer binds to us. Breadth
+    // matters: the initiator binds through its own top-3, so
+    // the target must already hold presence with that same
+    // volunteer; registering with the top 32 (one small frame
+    // each, refreshed at presence half-life) makes the two
+    // sides' sets overlap even when their rankings differ.
     if consent.use_help {
         let ranked = rank_relay_candidates(
             candidates,
@@ -2060,7 +2181,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             },
             1,
             None,
-            16,
+            32,
         );
         for candidate in ranked {
             let frame = {
@@ -2128,11 +2249,21 @@ pub fn status_text(state: &AppState) -> (String, String) {
         .relay_forward
         .lock()
         .map_or_default(|guard| guard.status_counts());
+    // Own tier too: "0 volunteers known" while we ourselves
+    // are paused by battery policy is a different problem
+    // from an empty swarm, and the screenshot should say so.
+    let (tier_en, tier_bn) = match volunteer_tier(state, consent(state)) {
+        VolunteerTier::Full => ("volunteering (full)", "স্বেচ্ছাসেবী (পূর্ণ)"),
+        VolunteerTier::Signalling => ("volunteering (signalling)", "স্বেচ্ছাসেবী (signalling)"),
+        VolunteerTier::Off => ("not volunteering", "স্বেচ্ছাসেবী নয়"),
+    };
     (
         format!(
-            "Public DHT relay swarm · {candidates} volunteer(s) known · {bound} live relay session(s) bound"
+            "Public DHT relay swarm · {candidates} volunteer(s) known · {bound} live relay session(s) bound · {tier_en}"
         ),
-        format!("পাবলিক DHT রিলে swarm · {candidates}জন স্বেচ্ছাসেবী জানা · {bound}টি লাইভ রিলে সেশন যুক্ত"),
+        format!(
+            "পাবলিক DHT রিলে swarm · {candidates}জন স্বেচ্ছাসেবী জানা · {bound}টি লাইভ রিলে সেশন যুক্ত · {tier_bn}"
+        ),
     )
 }
 
@@ -2194,6 +2325,19 @@ mod tests {
         assert_eq!(elapsed_millis(1_000, 2_500), 1_500);
         assert_eq!(elapsed_millis(1_000, 1_000), 1);
         assert_eq!(elapsed_millis(2_000, 1_000), 1);
+    }
+
+    #[test]
+    fn signalling_tier_policy_is_capped_and_valid() {
+        let policy = VolunteerTier::Signalling.policy();
+        assert!(policy.validate().is_ok());
+        // Metered-safe bounds: no bulk/call-media pipe.
+        assert!(policy.global_bytes_per_sec <= 256 * 1024);
+        assert!(policy.max_session_bytes <= 16 * 1024 * 1024);
+        assert!(!VolunteerTier::Signalling.features().calls);
+        assert!(VolunteerTier::Signalling.features().messaging);
+        assert!(VolunteerTier::Full.features().calls);
+        assert!(VolunteerTier::Full.policy().validate().is_ok());
     }
 
     #[test]

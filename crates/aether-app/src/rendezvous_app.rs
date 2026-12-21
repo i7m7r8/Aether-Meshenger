@@ -4,8 +4,7 @@
 //! `aether_messaging::prekey_dht`, `aether_p2p::rendezvous`) from
 //! the app: own prekey store persisted in the encrypted store,
 //! rotating-infohash rendezvous announce on a battery-aware
-//! timer (online presence only — no BEP 44 prekey advertisement
-//! is published for later fetch), bundle fetch over the direct
+//! timer (online presence), bundle fetch over the direct
 //! connection
 //! (pre-session JSON frames, like the identity exchange), and
 //! encapsulation into the session handshake so the prekey secret
@@ -16,8 +15,10 @@
 //! bundle fetch over an existing direct address still works with
 //! DHT off, because it reveals nothing new. A fetched bundle is
 //! verified (signature, expected fingerprint, freshness) before
-//! encapsulation; the bundle itself only ever travels over the
-//! live direct connection, never through DHT storage. Sessions
+//! encapsulation; a full one-time-prekey bundle only ever
+//! travels over the live direct connection. The signed-only
+//! identity record published for CGNAT first contact lives in
+//! `first_contact_app`. Sessions
 //! established without
 //! a bundle are legacy long-term-KEM only and are flagged as such
 //! (`MessagingSession::peer_used_one_time_prekey`), never silent.
@@ -432,8 +433,8 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
     };
     let publish = if status.dht_enabled {
         (
-            "Online rendezvous only: no prekey advertisement is stored on the DHT; contacts fetch your bundle directly.".to_string(),
-            "শুধু অনলাইন রাঁদেভু: DHT-তে কোনো প্রিকি বিজ্ঞাপন জমা থাকে না; যোগাযোগরা সরাসরি আপনার বান্ডল নেয়।".to_string(),
+            "A signed identity record (signed prekey only, no one-time prekeys) is published on the DHT so contacts who cannot dial you can still send a sealed contact request.".to_string(),
+            "DHT-তে স্বাক্ষরিত পরিচয় রেকর্ড (শুধু স্বাক্ষরিত প্রিকি, একবারের প্রিকি নয়) প্রকাশিত হয়, যাতে যারা সরাসরি ডায়াল করতে পারে না তারাও সিল করা যোগাযোগের অনুরোধ পাঠাতে পারে।".to_string(),
         )
     } else {
         (
@@ -2011,15 +2012,15 @@ mod tests {
         assert!(en.contains("fetch your bundle directly"));
         assert!(bn.contains("স্বাক্ষরিত প্রিকি #42"));
         assert!(bn.contains("একবারের প্রিকি শেষ"));
-        // DHT on: still no stored advertisement claim.
+        // DHT on: signed identity record claim, honestly scoped.
         let online = PrekeyStatus {
             dht_enabled: true,
             one_time_unallocated: 17,
             ..status
         };
         let (en, bn) = format_status(&online, now);
-        assert!(en.contains("no prekey advertisement is stored"));
-        assert!(bn.contains("কোনো প্রিকি বিজ্ঞাপন জমা থাকে না"));
+        assert!(en.contains("signed identity record"));
+        assert!(bn.contains("স্বাক্ষরিত পরিচয় রেকর্ড"));
         assert!(!en.contains("no one-time"));
     }
 

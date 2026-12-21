@@ -98,8 +98,8 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
         // under copy that read as if the DHT copy existed.
         return pick(
             bn,
-            "Queued — retrying · mailbox deposit pending",
-            "অপেক্ষমাণ — আবার চেষ্টা চলছে · mailbox deposit বাকি",
+            "Queued · mailbox deposit pending",
+            "অপেক্ষমাণ · mailbox deposit বাকি",
         )
         .to_string();
     }
@@ -161,8 +161,8 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
     if dht_mailbox_app::any_published(state, &queued_ids) {
         return pick(
             is_bn(state),
-            "On DHT mailbox — delivers when peer is online",
-            "DHT mailbox-এ আছে — peer online হলেই পৌঁছবে",
+            "On DHT mailbox · delivers when online",
+            "DHT mailbox-এ আছে · online হলেই পৌঁছবে",
         )
         .to_string();
     }
@@ -183,8 +183,8 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
             "{} · {}",
             pick(
                 bn,
-                "Waiting for secure session — contact request retrying",
-                "নিরাপদ সংযোগের অপেক্ষায় — যোগাযোগের অনুরোধ আবার যাচ্ছে",
+                "Waiting for session · request retrying",
+                "সংযোগের অপেক্ষায় · অনুরোধ আবার যাচ্ছে",
             ),
             session_blocker_app::chip_suffix(others[0], bn)
         );
@@ -379,12 +379,9 @@ mod tests {
     fn no_gate_never_invents_a_deadline() {
         assert_eq!(
             chip_label(1, &[], false),
-            "Queued — retrying · mailbox deposit pending"
+            "Queued · mailbox deposit pending"
         );
-        assert_eq!(
-            chip_label(3, &[], true),
-            "অপেক্ষমাণ — আবার চেষ্টা চলছে · mailbox deposit বাকি"
-        );
+        assert_eq!(chip_label(3, &[], true), "অপেক্ষমাণ · mailbox deposit বাকি");
         assert_eq!(chip_label(0, &[(5_000, 2)], false), "");
     }
 
