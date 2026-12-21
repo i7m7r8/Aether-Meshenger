@@ -63,10 +63,12 @@ mod fcm;
 mod gms;
 mod notifier;
 mod ringtone;
+mod rotation; // slice10
 mod sender;
 mod state;
 mod unifiedpush;
 pub mod update;
+mod watch; // slice10
 
 pub use embedded::{
     EMBEDDED_DISTRIBUTOR, EMBEDDED_PUSH_BASE, EmbeddedEvent, embedded_endpoint,
@@ -99,7 +101,12 @@ pub use sender::{
 pub use state::{PUSH_STATE_FILE_NAME, PushState, load_push_state, save_push_state};
 pub use unifiedpush::{
     PUSH_MESSAGE_MAX_BYTES, RegistrationFailureReason, UnifiedPushSender, WAKE_PING_TTL_SECS,
-    WAKE_PING_URGENCY, WakeKind, WakePing,
+    WAKE_PING_URGENCY, WakeKind, WakeKindMode, WakePing,
+};
+// slice10: volunteer key-watch + endpoint rotation.
+pub use rotation::{
+    ENDPOINT_EXCHANGE_KIND, ENDPOINT_REEXCHANGE_MILLIS, EndpointExchange, ExchangeBook,
+    ExchangeTransport, RotationReport, drive_rotation, is_rotation,
 };
 pub use unifiedpush::{
     UP_ACTION_MESSAGE, UP_ACTION_MESSAGE_ACK, UP_ACTION_NEW_ENDPOINT,
@@ -111,6 +118,12 @@ pub use update::{
     DELTA_MAGIC, DeltaAsset, GITHUB_API_BASE, InstalledApp, MAX_APK_BYTES, MAX_MANIFEST_BYTES,
     UPDATE_MANIFEST_NAME, UpdateAsset, UpdateClient, UpdateError, UpdateManifest, UpdateOffer,
     apk_cert_sha256_fingerprints, apply_delta, sha256_hex, verify_apk,
+};
+pub use watch::{
+    KEY_WATCH_LEASE_TTL_MILLIS, KEY_WATCH_MAX_LEASES, KEY_WATCH_MAX_REVOKED,
+    KEY_WATCH_MAX_SEEN_DEPOSITS, KEY_WATCH_POLL_MILLIS, KEY_WATCH_REFRESH_MILLIS,
+    KEY_WATCH_WAKE_MIN_INTERVAL_MILLIS, KeyWatchLease, KeyWatchRevoke, KeyWatcher, WatchAction,
+    deposit_hash,
 };
 
 /// Errors from the push layer.

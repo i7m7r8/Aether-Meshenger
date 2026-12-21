@@ -63,6 +63,12 @@ pub struct PushState {
     /// `REGISTRATION` broadcast answers.
     #[serde(default)]
     pub gms_token: Option<SecretString>,
+    /// slice10: monotonic push-endpoint generation, bumped on
+    /// every endpoint rotation and carried in the sealed
+    /// endpoint-exchange frame so contacts never roll back to
+    /// a dead token (see `rotation`).
+    #[serde(default)]
+    pub endpoint_generation: u64,
 }
 
 impl std::fmt::Debug for PushState {

@@ -379,7 +379,7 @@ impl GmsSender {
         &self,
         keys: &GmsWakeKeys,
         ping: &[u8],
-        call: bool,
+        kind: crate::WakeKind,
     ) -> Result<(), PushError> {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -400,9 +400,14 @@ impl GmsSender {
             .header("Urgency", WAKE_PING_URGENCY)
             // RFC 8030 Topic: GMS surfaces it to the receiver as
             // collapse_key, which is how the Java layer knows a
-            // cold-process push is a call wake (payload is
-            // encrypted) and must raise the app to ring.
-            .header("Topic", if call { "aether-call" } else { "aether-msg" })
+            // cold-process push's kind (payload is encrypted)
+            // and must raise the app: call to ring, and
+            // first-contact / transfer to fetch (slice10
+            // completion — previously both degraded to the
+            // message topic and a killed app never fetched).
+            // Opaque mode arrives here already collapsed to
+            // Message, so it leaks no kind.
+            .header("Topic", gms_topic(kind))
             .body(body)
             .send()
             .await?;
@@ -421,6 +426,21 @@ impl GmsSender {
             status: status.as_u16(),
             body: body_text,
         })
+    }
+}
+
+/// RFC 8030 `Topic` for a wake kind, surfaced to
+/// `GmsPushReceiver.java` as `collapse_key` — keep the two
+/// in sync. Distinct topics are the metadata cost of the
+/// Distinct wake-kind mode; Opaque never reaches here with
+/// a non-message kind (the sender collapses it first).
+#[must_use]
+pub const fn gms_topic(kind: crate::WakeKind) -> &'static str {
+    match kind {
+        crate::WakeKind::Message => "aether-msg",
+        crate::WakeKind::Call => "aether-call",
+        crate::WakeKind::FirstContact => "aether-fc",
+        crate::WakeKind::Transfer => "aether-transfer",
     }
 }
 
@@ -464,6 +484,17 @@ mod tests {
         // A different subscription cannot read it either.
         let other = GmsKeys::generate().unwrap();
         assert_eq!(other.decrypt(&body), None);
+    }
+
+    #[test]
+    fn gms_topic_per_wake_kind() {
+        // slice10 completion: FC/transfer get their own
+        // topics so Java can raise a killed app for them;
+        // message/call values are unchanged for old builds.
+        assert_eq!(gms_topic(crate::WakeKind::Message), "aether-msg");
+        assert_eq!(gms_topic(crate::WakeKind::Call), "aether-call");
+        assert_eq!(gms_topic(crate::WakeKind::FirstContact), "aether-fc");
+        assert_eq!(gms_topic(crate::WakeKind::Transfer), "aether-transfer");
     }
 
     #[test]

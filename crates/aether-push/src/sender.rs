@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::notifier::{IncomingCallRequest, LocalNotifier, MissedCallRequest, NotificationRequest};
 use crate::ringtone::{RingtoneController, RingtonePlayer};
 use crate::state::{PushState, load_push_state, save_push_state};
-use crate::unifiedpush::{UnifiedPushSender, WakeKind, WakePing};
+use crate::unifiedpush::{UnifiedPushSender, WakeKind, WakeKindMode, WakePing};
 use crate::{PushEndpoint, PushError};
 
 /// Minimum time between two wake pings to the same peer. A ping
@@ -190,6 +190,9 @@ pub struct PushManager {
     /// thread applies operations in call order.
     notify_tx: mpsc::Sender<NotifyOp>,
     ringtone: RingtoneController,
+    /// slice10: wake-kind metadata mode (Settings). Distinct
+    /// by default; opaque collapses every wake to one kind.
+    wake_kind_mode: Mutex<WakeKindMode>,
 }
 
 impl PushManager {
@@ -279,6 +282,7 @@ impl PushManager {
             http,
             notify_tx,
             ringtone: RingtoneController::new(ringtone_player),
+            wake_kind_mode: Mutex::new(WakeKindMode::Distinct),
         }
     }
 
@@ -403,6 +407,56 @@ impl PushManager {
             .lock()
             .ok()
             .and_then(|guard| guard.our_gms_endpoint())
+    }
+
+    /// slice10: set the wake-kind metadata mode from
+    /// Settings (applies to the next ping; in-flight pings
+    /// keep the kind they were encoded with).
+    pub fn set_wake_kind_mode(&self, mode: WakeKindMode) {
+        if let Ok(mut guard) = self.wake_kind_mode.lock() {
+            *guard = mode;
+        }
+    }
+
+    /// slice10: current wake-kind metadata mode.
+    #[must_use]
+    pub fn wake_kind_mode(&self) -> WakeKindMode {
+        self.wake_kind_mode
+            .lock()
+            .map_or(WakeKindMode::Distinct, |guard| *guard)
+    }
+
+    /// slice10: current endpoint generation (rotation
+    /// counter carried in exchange frames).
+    #[must_use]
+    pub fn endpoint_generation(&self) -> u64 {
+        // Floor of 1 (slice10 completion): generation 0 meant
+        // both "never exchanged" and a real first exchange,
+        // so a peer holding generation 0 dropped every later
+        // generation-0 frame. The first real exchange is 1.
+        self.state
+            .lock()
+            .map_or(1, |guard| guard.endpoint_generation.max(1))
+    }
+
+    /// slice10: bump + persist the endpoint generation after
+    /// a rotation; returns the new generation for the
+    /// re-exchange frame.
+    ///
+    /// # Errors
+    /// When persistence fails (the in-memory generation has
+    /// still moved; the periodic re-exchange retries).
+    pub fn bump_endpoint_generation(&self) -> Result<u64, PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.endpoint_generation = guard.endpoint_generation.max(1).saturating_add(1);
+        let generation = guard.endpoint_generation;
+        let state = guard.clone();
+        drop(guard);
+        (self.persist)(&state)?;
+        Ok(generation)
     }
 
     /// Decrypt a GMS-delivered `rawData` body into a wake ping
@@ -684,6 +738,38 @@ impl PushManager {
             .await
     }
 
+    /// slice10 (for slice9): wake a peer for a pending file
+    /// transfer (accept/resume/fetch could not reach the
+    /// author live). Transfer-kind ping: opaque, names only
+    /// this device, throttled separately from message/call
+    /// wakes so a transfer retry cannot starve — or be
+    /// starved by — message wakes.
+    pub async fn wake_peer_for_transfer(
+        &self,
+        peer_id: &str,
+        local_endpoint_id_hex: &str,
+    ) -> WakeOutcome {
+        self.wake_peer_kind(peer_id, local_endpoint_id_hex, WakeKind::Transfer)
+            .await
+    }
+
+    /// slice10: wake a specific endpoint (key-watch: the
+    /// lease endpoint, which may not be a stored peer
+    /// endpoint) with an explicit kind. Same throttle,
+    /// opaque-mode encoding and never-log-the-token rules as
+    /// [`Self::wake_peer`]; `throttle_key` scopes the rate
+    /// limit (owner fingerprint for key-watch).
+    pub async fn wake_endpoint(
+        &self,
+        throttle_key: &str,
+        endpoint: &PushEndpoint,
+        local_endpoint_id_hex: &str,
+        kind: WakeKind,
+    ) -> WakeOutcome {
+        self.wake_endpoint_kind(throttle_key, endpoint, local_endpoint_id_hex, kind)
+            .await
+    }
+
     async fn wake_peer_kind(
         &self,
         peer_id: &str,
@@ -693,6 +779,17 @@ impl PushManager {
         let Some(endpoint) = self.peer_endpoint(peer_id) else {
             return WakeOutcome::NoEndpoint;
         };
+        self.wake_endpoint_kind(peer_id, &endpoint, local_endpoint_id_hex, kind)
+            .await
+    }
+
+    async fn wake_endpoint_kind(
+        &self,
+        peer_id: &str,
+        endpoint: &PushEndpoint,
+        local_endpoint_id_hex: &str,
+        kind: WakeKind,
+    ) -> WakeOutcome {
         // FCM project endpoints are never woken automatically
         // and never throttled: if the peer later shares a
         // UnifiedPush/GMS endpoint, the first ping must go out
@@ -705,9 +802,13 @@ impl PushManager {
         let throttle_key = match kind {
             WakeKind::Message => peer_id.to_string(),
             WakeKind::Call => format!("{peer_id}#call"),
+            WakeKind::FirstContact => format!("{peer_id}#fc"),
+            WakeKind::Transfer => format!("{peer_id}#transfer"),
         };
         let (min_interval, retry_interval) = match kind {
-            WakeKind::Message => (WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL),
+            WakeKind::Message | WakeKind::FirstContact | WakeKind::Transfer => {
+                (WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL)
+            }
             WakeKind::Call => (CALL_WAKE_PING_MIN_INTERVAL, CALL_WAKE_PING_RETRY_INTERVAL),
         };
         if let Ok(guard) = self.last_ping.lock()
@@ -722,9 +823,13 @@ impl PushManager {
                 return WakeOutcome::Throttled;
             }
         }
-        let outcome = match WakePing::encode_kind(local_endpoint_id_hex, kind) {
+        // slice10: opaque mode collapses the wire kind; the
+        // throttle above still keys on the real kind so a
+        // call wake is never swallowed by a message throttle.
+        let wire_kind = self.wake_kind_mode().wire_kind(kind);
+        let outcome = match WakePing::encode_kind(local_endpoint_id_hex, wire_kind) {
             Some(ping) => {
-                let result = match &endpoint {
+                let result = match endpoint {
                     PushEndpoint::UnifiedPush { url } => {
                         UnifiedPushSender::new(self.http.clone())
                             .send_wake_ping(url, &ping)
@@ -745,7 +850,7 @@ impl PushManager {
                                     auth_secret: auth_secret.clone(),
                                 },
                                 &ping,
-                                kind == WakeKind::Call,
+                                wire_kind,
                             )
                             .await
                     }

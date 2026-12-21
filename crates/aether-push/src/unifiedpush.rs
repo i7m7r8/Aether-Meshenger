@@ -170,6 +170,64 @@ pub enum WakeKind {
     Message,
     /// Live call offer/answer deposited; fetch urgently.
     Call,
+    /// slice10: a volunteer key-watcher saw a new sealed
+    /// deposit in the owner's first-contact inbox slots.
+    /// Wake-only: the ping names the *watcher* (an accepted
+    /// contact), carries no deposit bytes and no requester
+    /// identity; the owner polls their own inbox and
+    /// unseals/verifies as usual, so a forged ping can cause
+    /// at most one rate-limited poll.
+    FirstContact,
+    /// slice10 (for slice9): a file-transfer accept / resume
+    /// / fetch could not reach the author device live, so
+    /// wake exactly that peer. Wake-only and opaque: the
+    /// ping names only the waker's endpoint id — no file
+    /// name, size, hash, offer id or content — and the
+    /// receiver just runs the usual WakeFetch; the transfer
+    /// itself still moves over the sealed P2P session after
+    /// the usual offer/accept gates, so a forged ping can
+    /// cause at most one rate-limited fetch.
+    Transfer,
+}
+
+/// slice10: wake-kind metadata mode (Settings choice).
+///
+/// # Documented decision
+///
+/// The default is [`WakeKindMode::Distinct`]: call wakes use
+/// their own prefix because the receiver's Java layer must
+/// raise a frozen/killed callee *before* any Rust runs, or
+/// the 45 s ring window expires — collapsing call into the
+/// message kind would silently break killed-app ringing.
+/// The cost is metadata: the distributor (and GMS) learns
+/// that a wake was a call vs a message vs a first-contact
+/// deposit, though never content or names.
+///
+/// [`WakeKindMode::Opaque`] is the opt-in single-kind mode:
+/// every wake is encoded as the plain message kind, so the
+/// distributor sees one opaque kind only. The trade-off is
+/// stated in Settings (EN/BN): a killed app may not ring in
+/// time for calls, and first-contact wakes fetch like
+/// message wakes (the fetch polls the inbox either way).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WakeKindMode {
+    /// Distinct wire kinds (message / call / first-contact /
+    /// transfer).
+    #[default]
+    Distinct,
+    /// One opaque kind for every wake.
+    Opaque,
+}
+
+impl WakeKindMode {
+    /// The kind actually put on the wire for `kind`.
+    #[must_use]
+    pub const fn wire_kind(self, kind: WakeKind) -> WakeKind {
+        match self {
+            Self::Distinct => kind,
+            Self::Opaque => WakeKind::Message,
+        }
+    }
 }
 
 impl WakePing {
@@ -179,6 +237,17 @@ impl WakePing {
     /// prefix check in `PushReceiver.java`, which must
     /// recognise it without loading the native library.
     pub const CALL_PREFIX: &'static str = "aether-call-wake-v1:";
+    /// Prefix of a first-contact key-watch wake ping
+    /// (slice10). Distinct so Java can raise a killed app
+    /// to poll the inbox; under [`WakeKindMode::Opaque`] it is
+    /// never sent (the message prefix is used instead).
+    pub const FIRST_CONTACT_PREFIX: &'static str = "aether-fc-wake-v1:";
+    /// Prefix of a transfer wake ping (slice10 for slice9).
+    /// Java raises a killed app for it as a fetch wake
+    /// (generic notice, never rings); under
+    /// [`WakeKindMode::Opaque`] it collapses to the message
+    /// prefix like every other non-call kind.
+    pub const TRANSFER_PREFIX: &'static str = "aether-transfer-wake-v1:";
 
     /// Encode a message wake ping for `sender_endpoint_id_hex`.
     #[must_use]
@@ -207,8 +276,21 @@ impl WakePing {
         let prefix = match kind {
             WakeKind::Message => Self::PREFIX,
             WakeKind::Call => Self::CALL_PREFIX,
+            WakeKind::FirstContact => Self::FIRST_CONTACT_PREFIX,
+            WakeKind::Transfer => Self::TRANSFER_PREFIX,
         };
         Some(format!("{prefix}{sender_endpoint_id_hex}").into_bytes())
+    }
+
+    /// slice10: encode under a [`WakeKindMode`]: opaque mode
+    /// collapses every kind to the single message kind.
+    #[must_use]
+    pub fn encode_mode(
+        sender_endpoint_id_hex: &str,
+        kind: WakeKind,
+        mode: WakeKindMode,
+    ) -> Option<Vec<u8>> {
+        Self::encode_kind(sender_endpoint_id_hex, mode.wire_kind(kind))
     }
 
     /// Decode a received push message: returns the sender's
@@ -231,6 +313,10 @@ impl WakePing {
         let text = std::str::from_utf8(bytes).ok()?;
         let (id, kind) = if let Some(id) = text.strip_prefix(Self::CALL_PREFIX) {
             (id, WakeKind::Call)
+        } else if let Some(id) = text.strip_prefix(Self::FIRST_CONTACT_PREFIX) {
+            (id, WakeKind::FirstContact)
+        } else if let Some(id) = text.strip_prefix(Self::TRANSFER_PREFIX) {
+            (id, WakeKind::Transfer)
         } else {
             (text.strip_prefix(Self::PREFIX)?, WakeKind::Message)
         };
@@ -364,6 +450,41 @@ mod tests {
         let upper = SENDER_ID.to_ascii_uppercase();
         let ping = WakePing::encode(&upper).unwrap();
         assert_eq!(WakePing::decode(&ping).unwrap(), SENDER_ID);
+    }
+
+    #[test]
+    fn first_contact_wake_and_opaque_mode() {
+        // slice10: transfer kind round-trips distinctly and
+        // carries nothing but prefix + waker id (no file
+        // name/size/hash/offer id can fit the format).
+        let ping = WakePing::encode_kind(SENDER_ID, WakeKind::Transfer).unwrap();
+        assert_eq!(
+            ping,
+            format!("aether-transfer-wake-v1:{SENDER_ID}").into_bytes()
+        );
+        assert_eq!(
+            WakePing::decode_kind(&ping),
+            Some((SENDER_ID.to_string(), WakeKind::Transfer))
+        );
+        // slice10: distinct first-contact kind round-trips;
+        // opaque mode collapses call + first-contact to the
+        // single message kind on the wire.
+        let ping = WakePing::encode_kind(SENDER_ID, WakeKind::FirstContact).unwrap();
+        assert_eq!(
+            WakePing::decode_kind(&ping).unwrap(),
+            (SENDER_ID.to_string(), WakeKind::FirstContact)
+        );
+        for kind in [
+            WakeKind::Call,
+            WakeKind::FirstContact,
+            WakeKind::Transfer,
+            WakeKind::Message,
+        ] {
+            let opaque = WakePing::encode_mode(SENDER_ID, kind, WakeKindMode::Opaque).unwrap();
+            assert_eq!(WakePing::decode_kind(&opaque).unwrap().1, WakeKind::Message);
+            let distinct = WakePing::encode_mode(SENDER_ID, kind, WakeKindMode::Distinct).unwrap();
+            assert_eq!(WakePing::decode_kind(&distinct).unwrap().1, kind);
+        }
     }
 
     #[test]
