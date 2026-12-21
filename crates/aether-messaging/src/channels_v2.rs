@@ -14,8 +14,10 @@
 //! discovery record. This module adds exactly that layer.
 //!
 //! Serverless honesty (must stay in UI copy):
-//! - "Public" = a signed DHT record (pkarr, like peer records) +
-//!   anyone with the link may *request* to join; there is no server
+//! - "Public" = a hybrid-signed descriptor published as a
+//!   chunked BEP 44 record under slots derived from the channel
+//!   id (`crate::channel_dht`) + anyone with the link may
+//!   *request* to join; there is no server
 //!   directory, no global search index; late-joiner history
 //!   syncs from an admin peer (`channel_history` text pages +
 //!   media DHT backfill), so it needs an admin online at some
@@ -204,6 +206,43 @@ impl ChannelState {
             && self.meta.as_ref().is_some_and(|m| m.comments_enabled)
             && self.subscribers.contains(peer)
             && !self.banned.contains(peer)
+    }
+
+    /// Commenting as a checked decision for senders, and the
+    /// receiver-side rule for incoming channel comments: a
+    /// comment is a reply to an admin post from a current,
+    /// non-banned subscriber while comments are on. Anything
+    /// else from a non-admin is a post, and posts stay
+    /// admin-only ([`ChannelState::check_post`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming why `peer` may not comment.
+    pub fn check_comment(&self, peer: &str) -> Result<()> {
+        if self.banned.contains(peer) {
+            return Err(MessagingError::Invalid(
+                "banned peers cannot comment in this channel".into(),
+            ));
+        }
+        if !self.subscribers.contains(peer) {
+            return Err(MessagingError::Invalid(
+                "only subscribers can comment in this channel".into(),
+            ));
+        }
+        if !self.meta.as_ref().is_some_and(|m| m.comments_enabled) {
+            return Err(MessagingError::Invalid(
+                "comments are off in this channel".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether an incoming channel comment from `peer` is
+    /// honoured (the caller also checks it replies to a known
+    /// post in this channel).
+    #[must_use]
+    pub fn accept_remote_comment(&self, peer: &str) -> bool {
+        self.check_comment(peer).is_ok()
     }
 
     /// Shareable link (QR-encode this exact string, reuse `invite_qr`).
@@ -1056,8 +1095,20 @@ pub fn signing_bytes(meta: &ChannelMeta) -> Vec<u8> {
     out
 }
 
-/// Wire version of a [`SignedChannelDescriptor`].
-pub const CHANNEL_DESCRIPTOR_VERSION: u8 = 1;
+/// Wire version of a [`SignedChannelDescriptor`]. Version 2
+/// adds the signed publish/expiry stamps: the DHT slot seed is
+/// publicly derivable from the channel id, so without signed
+/// freshness a squatter could replay a stale descriptor (old
+/// title, comments since turned off, channel since made
+/// private) under a fresh chunk manifest forever. Version 1
+/// was never published, so it is not accepted on decode.
+pub const CHANNEL_DESCRIPTOR_VERSION: u8 = 2;
+/// Descriptor lifetime cap; the owner republishes while online
+/// (see `crate::channel_dht`), and fetch also tries the
+/// previous epoch. Going private cannot recall copies already
+/// on the DHT — they stop verifying at expiry, at most this
+/// long after the last publish.
+pub const CHANNEL_DESCRIPTOR_TTL_MILLIS: u64 = 2 * 24 * 60 * 60 * 1000;
 const CHANNEL_DESCRIPTOR_MAGIC: &[u8; 6] = b"AECH01";
 /// Serialised hybrid verifying key length (Ed25519 + ML-DSA-65).
 const DESCRIPTOR_SIGNING_PUBLIC_LEN: usize = 1_984;
@@ -1071,12 +1122,20 @@ const DESCRIPTOR_SIGNATURE_LEN: usize = 3_373;
 /// record-shape bound, not a product cap on channel text.
 const DESCRIPTOR_MAX_FIELD_BYTES: usize = 64 * 1024;
 
-fn descriptor_signing_bytes(meta: &ChannelMeta, owner: &PublicIdentity) -> Vec<u8> {
+fn descriptor_signing_bytes(
+    meta: &ChannelMeta,
+    owner: &PublicIdentity,
+    published_millis: u64,
+    expires_millis: u64,
+) -> Vec<u8> {
     // signing_bytes() covers the meta; bind the owner identity
-    // keys in too, so a descriptor cannot be re-pointed at a
-    // different owner keypair while keeping the signature.
-    let mut out = b"aether channel descriptor v1".to_vec();
+    // keys and the publish/expiry stamps in too, so a
+    // descriptor cannot be re-pointed at a different owner
+    // keypair or re-dated while keeping the signature.
+    let mut out = b"aether channel descriptor v2".to_vec();
     out.extend_from_slice(&signing_bytes(meta));
+    out.extend_from_slice(&published_millis.to_be_bytes());
+    out.extend_from_slice(&expires_millis.to_be_bytes());
     for field in [&owner.signing_public, &owner.kem_public] {
         out.extend_from_slice(&(field.len() as u64).to_be_bytes());
         out.extend_from_slice(field);
@@ -1100,31 +1159,45 @@ fn descriptor_signing_bytes(meta: &ChannelMeta, owner: &PublicIdentity) -> Vec<u
 ///
 /// Size honesty: keys + signature alone are ~6.5 KiB, far past
 /// the 1000-byte BEP 44 value cap, so this record cannot be one
-/// DHT mutable item — publishing it needs a chunked deposit
-/// (like the mailbox segment manifests) with this record as the
-/// payload, and the outer BEP 44 Ed25519 slot signature would
-/// remain protocol-forced classical while this inner hybrid
-/// signature is the authentication that counts. Until that
-/// publish/fetch wiring lands, no descriptor is on the DHT and
-/// "public" discovery is link/QR only.
+/// DHT mutable item — `crate::channel_dht` publishes it as a
+/// chunked record (manifest + ≤1000-byte chunks) under slots
+/// derived from the channel id, and the outer BEP 44 Ed25519
+/// slot signature remains protocol-forced classical while this
+/// inner hybrid signature is the authentication that counts.
+/// Anyone who knows the channel id can fetch it and learn the
+/// title/description/owner endpoint id — that is what "public"
+/// means here; there is still no directory or global search,
+/// so discovery starts from the link/QR (or a known id).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedChannelDescriptor {
     /// Channel metadata, `join_secret` always empty.
     pub meta: ChannelMeta,
     /// Owner public identity the signature verifies against.
     pub owner: PublicIdentity,
+    /// When this descriptor was signed for publish, Unix millis.
+    pub published_millis: u64,
+    /// When it stops verifying, Unix millis (signed).
+    pub expires_millis: u64,
     /// Owner hybrid signature over the canonical descriptor bytes.
     pub signature: Vec<u8>,
 }
 
 impl SignedChannelDescriptor {
     /// Sign a public channel's descriptor with the owner identity,
-    /// stripping the join secret from the carried meta.
+    /// stripping the join secret from the carried meta. The
+    /// descriptor expires [`CHANNEL_DESCRIPTOR_TTL_MILLIS`]
+    /// after `now_millis`; the owner republishes while online.
     ///
     /// # Errors
     /// Private channels (they publish nothing), empty
-    /// channel/owner ids, or oversized string fields.
-    pub fn sign(meta: &ChannelMeta, owner: &Identity) -> Result<Self> {
+    /// channel/owner ids, a zero publish stamp, or oversized
+    /// string fields.
+    pub fn sign(meta: &ChannelMeta, owner: &Identity, now_millis: u64) -> Result<Self> {
+        if now_millis == 0 {
+            return Err(MessagingError::Invalid(
+                "channel descriptor needs a publish time".into(),
+            ));
+        }
         if meta.visibility != ChannelVisibility::Public {
             return Err(MessagingError::Invalid(
                 "private channels publish no descriptor".into(),
@@ -1150,12 +1223,20 @@ impl SignedChannelDescriptor {
         let mut meta = meta.clone();
         meta.join_secret = SecretString::default();
         let owner_public = owner.to_public_identity();
+        let expires_millis = now_millis.saturating_add(CHANNEL_DESCRIPTOR_TTL_MILLIS);
         let signature = owner
-            .sign(&descriptor_signing_bytes(&meta, &owner_public))
+            .sign(&descriptor_signing_bytes(
+                &meta,
+                &owner_public,
+                now_millis,
+                expires_millis,
+            ))
             .to_bytes();
         Ok(Self {
             meta,
             owner: owner_public,
+            published_millis: now_millis,
+            expires_millis,
             signature,
         })
     }
@@ -1166,14 +1247,28 @@ impl SignedChannelDescriptor {
         self.owner.fingerprint()
     }
 
-    /// Verify the descriptor: public visibility, exact key /
-    /// signature shapes, the hybrid signature (both Ed25519 and
-    /// ML-DSA-65 halves), and — when given — that the owner
-    /// fingerprint is the contact the joiner meant.
+    /// Verify the descriptor at `now_millis`: public
+    /// visibility, signed freshness (not expired, not
+    /// future-dated past skew, lifetime within the TTL cap),
+    /// exact key / signature shapes, the hybrid signature
+    /// (both Ed25519 and ML-DSA-65 halves), and — when given —
+    /// that the owner fingerprint is the contact the joiner
+    /// meant.
     ///
     /// # Errors
-    /// On any malformed, private, mismatched or forged descriptor.
-    pub fn verify(&self, expected_owner_fingerprint: Option<&str>) -> Result<()> {
+    /// On any malformed, private, stale, mismatched or forged
+    /// descriptor.
+    pub fn verify(&self, expected_owner_fingerprint: Option<&str>, now_millis: u64) -> Result<()> {
+        if self.published_millis == 0
+            || self.expires_millis <= self.published_millis
+            || self.expires_millis - self.published_millis > CHANNEL_DESCRIPTOR_TTL_MILLIS
+            || self.expires_millis <= now_millis
+            || self.published_millis > now_millis.saturating_add(CHANNEL_FRAME_MAX_SKEW_MILLIS)
+        {
+            return Err(MessagingError::Invalid(
+                "channel descriptor is expired or future-dated".into(),
+            ));
+        }
         if self.meta.visibility != ChannelVisibility::Public {
             return Err(MessagingError::Invalid(
                 "private channel descriptor must not exist".into(),
@@ -1206,7 +1301,12 @@ impl SignedChannelDescriptor {
             HybridSignature::from_bytes(&self.signature).map_err(MessagingError::Crypto)?;
         HybridSigningKeypair::verify(
             &verifying,
-            &descriptor_signing_bytes(&self.meta, &self.owner),
+            &descriptor_signing_bytes(
+                &self.meta,
+                &self.owner,
+                self.published_millis,
+                self.expires_millis,
+            ),
             &signature,
         )
         .map_err(MessagingError::Crypto)
@@ -1236,6 +1336,8 @@ impl SignedChannelDescriptor {
         });
         out.push(u8::from(self.meta.comments_enabled));
         out.extend_from_slice(&self.meta.created_millis.to_be_bytes());
+        out.extend_from_slice(&self.published_millis.to_be_bytes());
+        out.extend_from_slice(&self.expires_millis.to_be_bytes());
         field(&mut out, &self.owner.signing_public);
         field(&mut out, &self.owner.kem_public);
         field(&mut out, &self.signature);
@@ -1317,6 +1419,18 @@ impl SignedChannelDescriptor {
                 .try_into()
                 .map_err(|_| invalid("bad channel creation time"))?,
         );
+        let published_millis = u64::from_be_bytes(
+            reader
+                .take(8)?
+                .try_into()
+                .map_err(|_| invalid("bad channel descriptor publish time"))?,
+        );
+        let expires_millis = u64::from_be_bytes(
+            reader
+                .take(8)?
+                .try_into()
+                .map_err(|_| invalid("bad channel descriptor expiry"))?,
+        );
         let owner = PublicIdentity {
             signing_public: reader.field(DESCRIPTOR_SIGNING_PUBLIC_LEN)?,
             kem_public: reader.field(DESCRIPTOR_KEM_PUBLIC_LEN)?,
@@ -1346,6 +1460,8 @@ impl SignedChannelDescriptor {
                 created_millis,
             },
             owner,
+            published_millis,
+            expires_millis,
             signature,
         })
     }
@@ -1377,6 +1493,10 @@ mod tests {
         assert_eq!(s.request_join("alice", &secret), JoinOutcome::Joined);
         assert!(!s.can_post("alice")); // subscriber reads/comments only
         assert!(s.can_comment("alice"));
+        assert!(s.check_comment("alice").is_ok());
+        assert!(s.accept_remote_comment("alice"));
+        assert!(s.check_comment("outsider").is_err());
+        assert!(!s.accept_remote_comment("outsider"));
         // Owner cannot strand the channel while alice remains.
         assert!(!s.leave("owner"));
         assert!(s.leave("alice"));
@@ -1684,10 +1804,17 @@ mod tests {
         let meta = state(ChannelVisibility::Public, JoinPolicy::Approval)
             .meta
             .unwrap();
-        let descriptor = SignedChannelDescriptor::sign(&meta, &owner).unwrap();
+        let descriptor = SignedChannelDescriptor::sign(&meta, &owner, 10_000).unwrap();
         assert!(descriptor.meta.join_secret.is_empty());
         assert_eq!(descriptor.owner_fingerprint(), owner.fingerprint());
-        descriptor.verify(Some(&owner.fingerprint())).unwrap();
+        descriptor
+            .verify(Some(&owner.fingerprint()), 11_000)
+            .unwrap();
+        assert_eq!(descriptor.published_millis, 10_000);
+        assert_eq!(
+            descriptor.expires_millis,
+            10_000 + CHANNEL_DESCRIPTOR_TTL_MILLIS
+        );
         // Keys + hybrid signature cannot fit one BEP 44 value;
         // publishing needs a chunked deposit (type docs).
         let bytes = descriptor.to_bytes();
@@ -1700,26 +1827,41 @@ mod tests {
         );
         let parsed = SignedChannelDescriptor::from_bytes(&bytes).unwrap();
         assert_eq!(parsed, descriptor);
-        parsed.verify(None).unwrap();
+        parsed.verify(None, 11_000).unwrap();
 
         // Tampered title breaks the hybrid signature.
         let mut tampered = parsed.clone();
         tampered.meta.title = "Forged".into();
-        assert!(tampered.verify(None).is_err());
+        assert!(tampered.verify(None, 11_000).is_err());
         // Flipping a byte in the ML-DSA half (past the 64-byte
         // Ed25519 half) also breaks it: not classical-only.
         let mut pq_tampered = parsed.clone();
         pq_tampered.signature[100] ^= 1;
-        assert!(pq_tampered.verify(None).is_err());
+        assert!(pq_tampered.verify(None, 11_000).is_err());
         // A descriptor minted by a stranger is self-consistent
         // but fails the expected-owner check.
         let stranger = Identity::generate();
-        assert!(parsed.verify(Some(&stranger.fingerprint())).is_err());
+        assert!(
+            parsed
+                .verify(Some(&stranger.fingerprint()), 11_000)
+                .is_err()
+        );
         // Private channels sign nothing.
         let private = state(ChannelVisibility::Private, JoinPolicy::Open)
             .meta
             .unwrap();
-        assert!(SignedChannelDescriptor::sign(&private, &owner).is_err());
+        assert!(SignedChannelDescriptor::sign(&private, &owner, 10_000).is_err());
+        // Signed freshness: expired and re-dated descriptors
+        // never verify, so a squatter replaying stale bytes
+        // under a fresh manifest gains nothing.
+        assert!(
+            parsed
+                .verify(None, 10_000 + CHANNEL_DESCRIPTOR_TTL_MILLIS)
+                .is_err()
+        );
+        let mut redated = parsed.clone();
+        redated.expires_millis += CHANNEL_DESCRIPTOR_TTL_MILLIS;
+        assert!(redated.verify(None, 11_000).is_err());
         // Trailing bytes are refused.
         let mut trailing = bytes;
         trailing.push(0);

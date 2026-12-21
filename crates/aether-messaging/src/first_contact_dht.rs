@@ -95,7 +95,7 @@ use aether_crypto::kem::HybridKemPublicKey;
 use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 use aether_crypto::{Identity, PublicIdentity};
 use aether_p2p::{
-    HandshakeFrame, MAX_RECORD_VALUE_BYTES, RecordLookup, RecordReceipt, RendezvousDht,
+    DhtRecordStore, HandshakeFrame, MAX_RECORD_VALUE_BYTES, RecordLookup, RecordReceipt,
 };
 use ed25519_dalek::SigningKey;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -186,6 +186,19 @@ pub fn first_contact_epoch(now_millis: u64) -> u64 {
     now_millis / FIRST_CONTACT_EPOCH_MILLIS
 }
 
+/// Publish stamp for a chunked record: never older than the
+/// real clock at publish time. Callers capture `now` at round
+/// start and may await minutes of chunk puts; a stale seq
+/// loses BEP 44 seq comparison on nodes holding a newer
+/// version of the same slot keys, mixing manifest/chunks from
+/// two payloads into a permanently Invalid slot. The epoch is
+/// derived from the same stamp, so a round straddling midnight
+/// publishes into the epoch the recipient actually polls.
+#[must_use]
+pub fn publish_stamp(caller_now_millis: u64, real_now_millis: u64) -> u64 {
+    caller_now_millis.max(real_now_millis)
+}
+
 /// Parse a 64-hex identity fingerprint into its 32 bytes.
 fn fingerprint_bytes(fingerprint_hex: &str) -> Result<[u8; 32]> {
     let hex = fingerprint_hex.trim().to_ascii_lowercase();
@@ -213,6 +226,12 @@ pub enum FirstContactRecordKind {
     /// announce / revocation-list mechanism). See
     /// [`crate::device_membership_dht`].
     Devices,
+    /// Owner-published signed public-channel descriptor
+    /// (slot 0), keyed by a hash of the channel id instead of
+    /// an identity fingerprint — a joiner knows the id from
+    /// the link before knowing the owner. See
+    /// [`crate::channel_dht`].
+    ChannelDescriptor,
 }
 
 impl FirstContactRecordKind {
@@ -221,6 +240,7 @@ impl FirstContactRecordKind {
             Self::Identity => 1,
             Self::Inbox => 2,
             Self::Devices => 3,
+            Self::ChannelDescriptor => 4,
         }
     }
     fn from_byte(byte: u8) -> Result<Self> {
@@ -228,6 +248,7 @@ impl FirstContactRecordKind {
             1 => Ok(Self::Identity),
             2 => Ok(Self::Inbox),
             3 => Ok(Self::Devices),
+            4 => Ok(Self::ChannelDescriptor),
             other => Err(invalid(format!(
                 "unknown first-contact record kind {other}"
             ))),
@@ -415,7 +436,7 @@ fn decode_chunk_values(manifest: &ChunkManifest, chunks: &[Vec<u8>]) -> Result<V
 /// points at chunks this attempt never stored).
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_chunked(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     fingerprint_hex: &str,
     kind: FirstContactRecordKind,
     slot: u8,
@@ -430,11 +451,14 @@ pub async fn publish_chunked(
         encode_chunk_values(kind, slot, epoch, payload, created_millis, expires_millis)?;
     let seq = i64::try_from(seq_millis).map_err(|_| invalid("seq out of range"))?;
     let mut weakest: Option<RecordReceipt> = None;
-    let mut note = |receipt: RecordReceipt| {
-        if weakest.is_none_or(|w| receipt.stored_at < w.stored_at) {
-            weakest = Some(receipt);
+    fn note(weakest: &mut Option<RecordReceipt>, receipt: RecordReceipt) {
+        if weakest
+            .as_ref()
+            .is_none_or(|w| receipt.stored_at < w.stored_at)
+        {
+            *weakest = Some(receipt);
         }
-    };
+    }
     // Chunks in a sliding window: one slow storing node must not
     // serialise the whole record behind it.
     let mut pending = FuturesUnordered::new();
@@ -454,16 +478,28 @@ pub async fn publish_chunked(
             pending.push(async move { dht.publish_record(&seed, None, &value, seq).await });
         }
         match pending.next().await {
-            Some(Ok(receipt)) => note(receipt),
+            Some(Ok(receipt)) => note(&mut weakest, receipt),
             Some(Err(e)) => return Err(e.into()),
             None => break,
         }
+    }
+    // P0: a chunk that stored nowhere must not leave a
+    // dangling manifest pointing at missing chunks (the
+    // receiver then reads Invalid forever and the sender
+    // believes it published). Report the honest weakest
+    // receipt (stored_at == 0) and publish no manifest;
+    // the caller's faster republish retry re-puts chunks.
+    if weakest
+        .as_ref()
+        .is_none_or(|receipt| receipt.stored_at == 0)
+    {
+        return Ok(weakest.expect("at least one chunk receipt"));
     }
     let manifest_seed = slot_seed(&fingerprint, kind, epoch, slot, 0);
     let receipt = dht
         .publish_record(&manifest_seed, None, &manifest_value, seq)
         .await?;
-    note(receipt);
+    note(&mut weakest, receipt);
     Ok(weakest.expect("at least the manifest receipt"))
 }
 
@@ -481,8 +517,11 @@ pub enum ChunkedFetch {
     /// DHT answered: no record in this slot/epoch.
     NotFound,
     /// Bytes present but failed validation (squatter garbage,
-    /// expired, incomplete chunks) — distinct from absent.
-    Invalid,
+    /// expired, hash mismatch) — distinct from absent.
+    /// urgent-rx: carries a static diagnostic reason so the
+    /// receiver log names *why* a slot is Invalid instead of
+    /// silently swallowing the BEP44 outcome.
+    Invalid(&'static str),
     /// No answer in time; says nothing about existence.
     TimedOut,
 }
@@ -492,7 +531,7 @@ pub enum ChunkedFetch {
 /// # Errors
 /// Only a malformed fingerprint; DHT outcomes are values.
 pub async fn fetch_chunked(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     fingerprint_hex: &str,
     kind: FirstContactRecordKind,
     slot: u8,
@@ -512,7 +551,11 @@ pub async fn fetch_chunked(
             {
                 manifest
             }
-            _ => return Ok(ChunkedFetch::Invalid),
+            _ => {
+                return Ok(ChunkedFetch::Invalid(
+                    "manifest decode/kind/slot/epoch/expiry",
+                ));
+            } // urgent-rx
         },
         RecordLookup::NotFound => return Ok(ChunkedFetch::NotFound),
         RecordLookup::TimedOut => return Ok(ChunkedFetch::TimedOut),
@@ -529,7 +572,12 @@ pub async fn fetch_chunked(
     while let Some((index, outcome)) = pending.next().await {
         match outcome {
             RecordLookup::Found(record) => chunks[index as usize] = Some(record.value),
-            RecordLookup::NotFound => return Ok(ChunkedFetch::Invalid),
+            // Manifest found but a chunk absent: incomplete
+            // propagation (or a chunk put that stored
+            // nowhere), not proof of forgery. Report
+            // TimedOut (unknown) so callers retry instead
+            // of recording a definitive Invalid/processed.
+            RecordLookup::NotFound => return Ok(ChunkedFetch::TimedOut),
             RecordLookup::TimedOut => timed_out = true,
         }
     }
@@ -542,7 +590,7 @@ pub async fn fetch_chunked(
         .unwrap_or_default();
     match decode_chunk_values(&manifest, &chunks) {
         Ok(payload) => Ok(ChunkedFetch::Found { manifest, payload }),
-        Err(_) => Ok(ChunkedFetch::Invalid),
+        Err(_) => Ok(ChunkedFetch::Invalid("chunk geometry/hash mismatch")), // urgent-rx
     }
 }
 
@@ -735,7 +783,7 @@ pub fn parse_identity_record(
 /// # Errors
 /// As [`build_identity_record`] / [`publish_chunked`].
 pub async fn publish_identity_record(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     identity: &Identity,
     bundle: &PrekeyBundle,
     endpoint_id: &str,
@@ -745,16 +793,17 @@ pub async fn publish_identity_record(
     let expires_millis = now_millis
         .saturating_add(IDENTITY_RECORD_TTL_MILLIS)
         .min(bundle.signed_prekey.expires_at_millis);
+    let stamp = publish_stamp(now_millis, crate::now_millis());
     publish_chunked(
         dht,
         &identity.fingerprint(),
         FirstContactRecordKind::Identity,
         0,
-        first_contact_epoch(now_millis),
+        first_contact_epoch(stamp),
         &payload,
         now_millis,
         expires_millis,
-        now_millis,
+        stamp,
     )
     .await
 }
@@ -781,7 +830,7 @@ pub enum IdentityRecordFetch {
 /// # Errors
 /// Only a malformed fingerprint.
 pub async fn fetch_identity_record(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     fingerprint_hex: &str,
     now_millis: u64,
     timeout: Duration,
@@ -808,7 +857,7 @@ pub async fn fetch_identity_record(
                 }
             }
             ChunkedFetch::NotFound => {}
-            ChunkedFetch::Invalid => saw_invalid = true,
+            ChunkedFetch::Invalid(_) => saw_invalid = true, // urgent-rx
             ChunkedFetch::TimedOut => saw_timeout = true,
         }
         if candidate == 0 {
@@ -1124,6 +1173,53 @@ pub fn seal_respond_deposit(
     )
 }
 
+/// Seal an Initiate deposit to the recipient's identity KEM
+/// key (glare back-deposit): we won simultaneous initiation,
+/// the peer's identity keys arrived inside its own deposit,
+/// and our winning Initiate must reach it with no dial and
+/// no identity-record fetch. Same plaintext/signature as
+/// [`seal_initiate_deposit`]; only the seal differs, and the
+/// recipient unseals via its identity decapsulation.
+///
+/// # Errors
+/// Bad recipient identity keys or inputs.
+pub fn seal_initiate_deposit_to_identity(
+    sender: &Identity,
+    sender_endpoint_id: &str,
+    recipient_identity: &PublicIdentity,
+    handshake_frame: &[u8],
+    // urgent-rx: contact frame optional — a glare winner who
+    // never added the peer must not fabricate a request
+    // (crossed-request auto-accept would bypass consent);
+    // the handshake alone converges the session.
+    contact_frame_json: Option<&str>,
+    now_millis: u64,
+) -> Result<SealedDeposit> {
+    let recipient_fingerprint = recipient_identity.fingerprint();
+    let kem_public = HybridKemPublicKey::from_bytes(&recipient_identity.kem_public)?;
+    let (secret, kem_ciphertext) = Identity::encapsulate_to(&kem_public)?;
+    let expires_millis = now_millis.saturating_add(DEPOSIT_TTL_MILLIS);
+    let plaintext = deposit_plaintext(
+        sender,
+        sender_endpoint_id,
+        &recipient_fingerprint,
+        DepositKind::Initiate,
+        handshake_frame,
+        contact_frame_json,
+        now_millis,
+        expires_millis,
+    )?;
+    seal_deposit_payload(
+        DepositKind::Initiate,
+        &DepositSeal::IdentityKem(kem_ciphertext),
+        &secret,
+        &recipient_fingerprint,
+        &plaintext,
+        now_millis,
+        expires_millis,
+    )
+}
+
 /// Parse a sealed deposit's outer header (no unsealing). The
 /// recipient uses `header.seal` to derive the unseal secret:
 /// `SignedPrekey` via its prekey store `decapsulate`, or
@@ -1159,6 +1255,11 @@ fn parse_deposit_outer(payload: &[u8]) -> Result<(DepositHeader, Vec<u8>)> {
     // crafted deposit trying the other unseal path.
     match (kind, &seal) {
         (DepositKind::Initiate, DepositSeal::SignedPrekey(_))
+        // Glare back-deposit: the winner re-deposits its own
+        // Initiate to the loser's identity KEM key, learned
+        // from the loser's deposit — no bundle fetch, so it
+        // works exactly when dial + record fetch cannot.
+        | (DepositKind::Initiate, DepositSeal::IdentityKem(_))
         | (DepositKind::Respond, DepositSeal::IdentityKem(_)) => {}
         _ => return Err(invalid("deposit seal mode does not match kind")),
     }
@@ -1242,7 +1343,13 @@ pub fn unseal_deposit(
         | (DepositKind::Respond, Ok(HandshakeFrame::Respond(_))) => {}
         _ => return Err(invalid("handshake frame kind does not match deposit kind")),
     }
-    if kind == DepositKind::Initiate && contact_frame_json.is_none() {
+    // urgent-rx: a contact-frame-less Initiate is only the
+    // glare back-deposit (identity-KEM sealed); a signed-
+    // prekey Initiate must still carry its request.
+    if kind == DepositKind::Initiate
+        && contact_frame_json.is_none()
+        && !matches!(header.seal, DepositSeal::IdentityKem(_))
+    {
         return Err(invalid("initiate deposit carries no contact frame"));
     }
     if kind == DepositKind::Respond && contact_frame_json.is_some() {
@@ -1276,22 +1383,23 @@ pub fn unseal_deposit(
 /// # Errors
 /// Bad recipient fingerprint or DHT transport failure.
 pub async fn publish_deposit(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     recipient_fingerprint: &str,
     slot: u8,
     deposit: &SealedDeposit,
     now_millis: u64,
 ) -> Result<RecordReceipt> {
+    let stamp = publish_stamp(now_millis, crate::now_millis());
     publish_chunked(
         dht,
         recipient_fingerprint,
         FirstContactRecordKind::Inbox,
         slot,
-        first_contact_epoch(now_millis),
+        first_contact_epoch(stamp),
         &deposit.payload,
         deposit.created_millis,
         deposit.expires_millis,
-        now_millis,
+        stamp,
     )
     .await
 }
@@ -1307,6 +1415,27 @@ pub struct InboxSlotFetch {
     pub fetch: ChunkedFetch,
 }
 
+/// Epochs an inbox poll covers, newest first. The routine
+/// poll covers current + previous (the sender keeper
+/// republishes into the current epoch while online). The
+/// archive poll additionally covers every epoch a still-live
+/// deposit can sit in: a deposit sealed late in epoch E is
+/// valid until late in E+7, so a sender who stored once and
+/// went offline must remain reachable for the deposit's whole
+/// TTL, not just the current+previous window.
+#[must_use]
+pub fn inbox_poll_epochs(now_millis: u64, archive: bool) -> Vec<u64> {
+    let epoch = first_contact_epoch(now_millis);
+    let back = if archive {
+        DEPOSIT_TTL_MILLIS / FIRST_CONTACT_EPOCH_MILLIS
+    } else {
+        1
+    };
+    (0..=back)
+        .filter_map(|offset| epoch.checked_sub(offset))
+        .collect()
+}
+
 /// Poll every inbox slot for the current and previous epoch in
 /// parallel. Found payloads are hash-verified chunk assemblies;
 /// unsealing/verification is [`parse_deposit_header`] +
@@ -1315,19 +1444,41 @@ pub struct InboxSlotFetch {
 /// # Errors
 /// Only a malformed fingerprint.
 pub async fn poll_inbox(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     own_fingerprint: &str,
     now_millis: u64,
     timeout: Duration,
 ) -> Result<Vec<InboxSlotFetch>> {
+    poll_inbox_epochs(dht, own_fingerprint, now_millis, timeout, false).await
+}
+
+/// Archive inbox poll: every epoch a live deposit can occupy
+/// (see [`inbox_poll_epochs`]). Eight epochs of manifest
+/// lookups — callers run this on a slow cadence (hourly / on
+/// boot), never on the foreground poll cadence.
+///
+/// # Errors
+/// Only a malformed fingerprint.
+pub async fn poll_inbox_archive(
+    dht: &dyn DhtRecordStore,
+    own_fingerprint: &str,
+    now_millis: u64,
+    timeout: Duration,
+) -> Result<Vec<InboxSlotFetch>> {
+    poll_inbox_epochs(dht, own_fingerprint, now_millis, timeout, true).await
+}
+
+async fn poll_inbox_epochs(
+    dht: &dyn DhtRecordStore,
+    own_fingerprint: &str,
+    now_millis: u64,
+    timeout: Duration,
+    archive: bool,
+) -> Result<Vec<InboxSlotFetch>> {
     // Validate once up front so a bad fingerprint is an error,
     // not sixteen slot failures.
     fingerprint_bytes(own_fingerprint)?;
-    let epoch = first_contact_epoch(now_millis);
-    let mut epochs = vec![epoch];
-    if epoch > 0 {
-        epochs.push(epoch - 1);
-    }
+    let epochs = inbox_poll_epochs(now_millis, archive);
     let mut pending = FuturesUnordered::new();
     for epoch in epochs {
         for slot in 0..INBOX_SLOTS {
@@ -1342,7 +1493,7 @@ pub async fn poll_inbox(
                     timeout,
                 )
                 .await
-                .unwrap_or(ChunkedFetch::Invalid);
+                .unwrap_or(ChunkedFetch::Invalid("fingerprint")); // urgent-rx
                 InboxSlotFetch { slot, epoch, fetch }
             });
         }
@@ -1351,7 +1502,10 @@ pub async fn poll_inbox(
     while let Some(fetch) = pending.next().await {
         out.push(fetch);
     }
-    out.sort_by_key(|fetch| (fetch.epoch, fetch.slot));
+    // urgent-rx: current epoch first — previous-epoch
+    // garbage/stale deposits must not consume the ingest
+    // cap ahead of a fresh current-epoch request.
+    out.sort_by_key(|fetch| (std::cmp::Reverse(fetch.epoch), fetch.slot));
     Ok(out)
 }
 
@@ -1513,6 +1667,37 @@ mod tests {
         assert!(deposit.contact_frame_json.is_none());
     }
 
+    /// urgent-rx glare deposit-back, dial off: the glare
+    /// winner's Initiate sealed to the loser's identity KEM
+    /// (no contact frame fabricated) unseals as an Initiate
+    /// the loser can accept + Respond to.
+    #[test]
+    fn glare_initiate_deposit_to_identity_unseals_without_contact_frame() {
+        let winner = Identity::generate();
+        let loser = Identity::generate();
+        let initiate = HandshakeFrame::Initiate(vec![5u8; 64]).to_bytes();
+        let sealed = seal_initiate_deposit_to_identity(
+            &winner,
+            "winner-endpoint",
+            &loser.to_public_identity(),
+            &initiate,
+            None,
+            NOW,
+        )
+        .unwrap();
+        let header = parse_deposit_header(&sealed.payload, NOW).unwrap();
+        assert_eq!(header.kind, DepositKind::Initiate);
+        let DepositSeal::IdentityKem(ciphertext) = &header.seal else {
+            panic!("glare deposit must seal to the identity KEM key");
+        };
+        let secret = loser.decapsulate(ciphertext).unwrap();
+        let deposit = unseal_deposit(&sealed.payload, &secret, &loser.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.kind, DepositKind::Initiate);
+        assert_eq!(deposit.handshake_frame, initiate);
+        assert!(deposit.contact_frame_json.is_none());
+        assert_eq!(deposit.sender_fingerprint(), winner.fingerprint());
+    }
+
     #[test]
     fn deposit_kind_frame_mismatch_refused() {
         let sender = Identity::generate();
@@ -1670,6 +1855,75 @@ mod tests {
     }
 
     #[test]
+    fn glare_initiate_deposit_to_identity_round_trips() {
+        // Dial-off glare: winner deposits its Initiate to
+        // the loser's identity KEM key; loser unseals via
+        // identity decapsulation, kind stays Initiate.
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let frame = HandshakeFrame::Initiate(vec![9u8; 64]);
+        let sealed = seal_initiate_deposit_to_identity(
+            &alice,
+            "alice-ep",
+            &bob.to_public_identity(),
+            &frame.to_bytes(),
+            Some("{\"action\":\"request\"}"), // urgent-rx Option contact
+            NOW,
+        )
+        .unwrap();
+        let header = parse_deposit_header(&sealed.payload, NOW).unwrap();
+        assert_eq!(header.kind, DepositKind::Initiate);
+        let DepositSeal::IdentityKem(ciphertext) = &header.seal else {
+            panic!("identity-KEM seal expected");
+        };
+        let secret = bob.decapsulate(ciphertext).unwrap();
+        let deposit = unseal_deposit(&sealed.payload, &secret, &bob.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.kind, DepositKind::Initiate);
+        assert_eq!(deposit.sender_fingerprint(), alice.fingerprint());
+        assert!(deposit.contact_frame_json.is_some());
+        // Rotation: a fresh seal is a fresh payload/id, so a
+        // receiver that processed the old copy cannot
+        // dedupe-block the recreated deposit.
+        let rotated = seal_initiate_deposit_to_identity(
+            &alice,
+            "alice-ep",
+            &bob.to_public_identity(),
+            &frame.to_bytes(),
+            Some("{\"action\":\"request\"}"), // urgent-rx Option contact
+            NOW + 1,
+        )
+        .unwrap();
+        assert_ne!(sealed.deposit_id, rotated.deposit_id);
+        assert_ne!(sealed.payload, rotated.payload);
+    }
+
+    #[test]
+    fn glare_initiate_without_contact_frame_round_trips() {
+        // No outgoing consent: handshake-only Initiate, no
+        // fabricated request.
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let frame = HandshakeFrame::Initiate(vec![7u8; 64]);
+        let sealed = seal_initiate_deposit_to_identity(
+            &alice,
+            "alice-ep",
+            &bob.to_public_identity(),
+            &frame.to_bytes(),
+            None,
+            NOW,
+        )
+        .unwrap();
+        let header = parse_deposit_header(&sealed.payload, NOW).unwrap();
+        let DepositSeal::IdentityKem(ciphertext) = &header.seal else {
+            panic!("identity-KEM seal expected");
+        };
+        let secret = bob.decapsulate(ciphertext).unwrap();
+        let deposit = unseal_deposit(&sealed.payload, &secret, &bob.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.kind, DepositKind::Initiate);
+        assert!(deposit.contact_frame_json.is_none());
+    }
+
+    #[test]
     fn slot_keys_are_epoch_and_kind_bound() {
         let fingerprint = fingerprint_bytes(&Identity::generate().fingerprint()).unwrap();
         let base = slot_public_key(&fingerprint, FirstContactRecordKind::Inbox, 10, 2, 0);
@@ -1689,5 +1943,37 @@ mod tests {
             base,
             slot_public_key(&fingerprint, FirstContactRecordKind::Inbox, 10, 2, 1)
         );
+    }
+
+    #[test]
+    fn archive_poll_epochs_cover_whole_deposit_ttl() {
+        // Deposit sealed in the last millisecond of epoch E
+        // expires in the last millisecond of E+7; a poll then
+        // must still reach epoch E. Routine poll is exactly
+        // current + previous.
+        let epoch = 20_000u64;
+        let now = (epoch + 7) * FIRST_CONTACT_EPOCH_MILLIS + FIRST_CONTACT_EPOCH_MILLIS - 1;
+        assert_eq!(inbox_poll_epochs(now, false), vec![epoch + 7, epoch + 6]);
+        assert_eq!(
+            inbox_poll_epochs(now, true),
+            (0..=7).map(|offset| epoch + 7 - offset).collect::<Vec<_>>()
+        );
+        assert_eq!(inbox_poll_epochs(now, true).len(), 8);
+        // Epoch 0/1 never underflow.
+        assert_eq!(inbox_poll_epochs(0, false), vec![0]);
+        assert_eq!(inbox_poll_epochs(0, true), vec![0]);
+        assert_eq!(
+            inbox_poll_epochs(FIRST_CONTACT_EPOCH_MILLIS, true),
+            vec![1, 0]
+        );
+    }
+
+    #[test]
+    fn publish_stamp_never_goes_backwards_from_round_start() {
+        // Stale round-start now: real clock wins (seq + epoch).
+        assert_eq!(publish_stamp(1_000, 2_000), 2_000);
+        // Caller ahead (skew / explicit future stamp): kept.
+        assert_eq!(publish_stamp(2_000, 1_000), 2_000);
+        assert_eq!(publish_stamp(1_500, 1_500), 1_500);
     }
 }

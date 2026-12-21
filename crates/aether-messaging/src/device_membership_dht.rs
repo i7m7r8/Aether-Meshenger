@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use aether_crypto::Identity;
 use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
-use aether_p2p::{RecordReceipt, RendezvousDht};
+use aether_p2p::{DhtRecordStore, RecordReceipt};
 
 use crate::first_contact_dht::{
     ChunkedFetch, FIRST_CONTACT_MAX_SKEW_MILLIS, FirstContactError, FirstContactRecordKind, Result,
@@ -343,7 +343,7 @@ pub fn parse_membership(
 /// # Errors
 /// Build failure or DHT transport failure.
 pub async fn publish_membership(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     identity: &Identity,
     list: &SignedDeviceList,
     now_millis: u64,
@@ -384,15 +384,22 @@ pub enum MembershipFetch {
 /// # Errors
 /// Only a malformed fingerprint.
 pub async fn fetch_membership(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     fingerprint: &str,
     public: &HybridVerifyingKey,
     now_millis: u64,
     timeout: Duration,
 ) -> Result<MembershipFetch> {
+    // slice4: fetch BOTH epochs and take the highest seq,
+    // exactly like the revocation list. Returning the
+    // first (current-epoch) copy let a replayed older
+    // membership — anyone can re-put signed bytes into the
+    // publicly derivable slot — shadow a newer revocation
+    // still living in the previous epoch.
     let epoch = first_contact_epoch(now_millis);
     let mut saw_invalid = false;
     let mut saw_timeout = false;
+    let mut found: Vec<DeviceMembership> = Vec::new();
     for candidate in [epoch, epoch.saturating_sub(1)] {
         match fetch_chunked(
             dht,
@@ -407,25 +414,48 @@ pub async fn fetch_membership(
         {
             ChunkedFetch::Found { payload, .. } => {
                 match parse_membership(&payload, fingerprint, public, now_millis) {
-                    Ok(membership) => return Ok(MembershipFetch::Found(membership)),
+                    Ok(membership) => found.push(membership),
                     Err(_) => saw_invalid = true,
                 }
             }
             ChunkedFetch::NotFound => {}
-            ChunkedFetch::Invalid => saw_invalid = true,
+            ChunkedFetch::Invalid(_) => saw_invalid = true, // urgent-rx
             ChunkedFetch::TimedOut => saw_timeout = true,
         }
         if candidate == 0 {
             break;
         }
     }
-    Ok(if saw_invalid {
-        MembershipFetch::Invalid
-    } else if saw_timeout {
-        MembershipFetch::TimedOut
-    } else {
-        MembershipFetch::NotFound
-    })
+    Ok(membership_fetch_outcome(found, saw_invalid, saw_timeout))
+}
+
+/// slice4: pure membership fetch-outcome choice: highest
+/// seq wins; equal seq with different membership is
+/// equivocation (`Invalid`, neither copy applied — a
+/// membership union would resurrect revoked devices);
+/// garbage/timeout in one epoch does not invalidate a
+/// verified record from the other.
+#[must_use]
+pub fn membership_fetch_outcome(
+    found: Vec<DeviceMembership>,
+    saw_invalid: bool,
+    saw_timeout: bool,
+) -> MembershipFetch {
+    let Some(best_seq) = found.iter().map(|m| m.seq).max() else {
+        return if saw_invalid {
+            MembershipFetch::Invalid
+        } else if saw_timeout {
+            MembershipFetch::TimedOut
+        } else {
+            MembershipFetch::NotFound
+        };
+    };
+    let mut best: Vec<&DeviceMembership> = found.iter().filter(|m| m.seq == best_seq).collect();
+    let first = best.remove(0);
+    if best.iter().any(|m| m.devices != first.devices) {
+        return MembershipFetch::Invalid;
+    }
+    MembershipFetch::Found(first.clone())
 }
 
 #[cfg(test)]
@@ -496,6 +526,49 @@ mod tests {
                 10_000 + DEVICE_MEMBERSHIP_TTL_MILLIS + 1,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn slice4_membership_choice_highest_seq_and_equal_seq_conflict() {
+        let identity = Identity::generate();
+        let list = |seq: u64, ids: &[&str]| {
+            let devices = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| record(id, i == 0))
+                .collect();
+            let signed = SignedDeviceList::sign(&identity, seq, devices);
+            let payload = build_membership(&identity, &signed, 10_000).unwrap();
+            parse_membership(
+                &payload,
+                &identity.fingerprint(),
+                &identity.signing_public(),
+                10_500,
+            )
+            .unwrap()
+        };
+        // Older current-epoch replay must not beat the newer
+        // previous-epoch record (revocation fetch parity).
+        let older = list(3, &["primary-id", "tablet-id"]);
+        let newer = list(4, &["primary-id"]);
+        assert_eq!(
+            membership_fetch_outcome(vec![older.clone(), newer.clone()], false, false),
+            MembershipFetch::Found(newer)
+        );
+        // Equal seq, different membership: equivocation.
+        let conflict = list(3, &["primary-id"]);
+        assert_eq!(
+            membership_fetch_outcome(vec![older, conflict], false, false),
+            MembershipFetch::Invalid
+        );
+        assert_eq!(
+            membership_fetch_outcome(Vec::new(), false, true),
+            MembershipFetch::TimedOut
+        );
+        assert_eq!(
+            membership_fetch_outcome(Vec::new(), false, false),
+            MembershipFetch::NotFound
         );
     }
 }

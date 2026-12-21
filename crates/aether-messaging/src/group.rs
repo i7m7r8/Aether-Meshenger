@@ -12,6 +12,26 @@
 //! is distributed to each remaining member encrypted under that
 //! member's 1:1 Double Ratchet.
 //!
+//! DAG epoch-key binding (live path): when the app supplies
+//! the conversation DAG's membership-ancestry binding at
+//! creation/rotation time, the distributed random secret is
+//! *not* the usable key — the usable key is
+//! `conversation_dag::derive_epoch_key(secret, dag_id,
+//! binding)`, pinned for that epoch (later DAG sync never
+//! re-derives mid-epoch, so replicas at different sync
+//! points still share the epoch key; the next rotation
+//! picks up the then-current binding). Distribution is
+//! mixed-version honest: a recipient advertising the
+//! `dag_epoch_key` capability receives
+//! `magic || secret || binding || dag_id` inside the same
+//! ratchet payload and derives the usable key itself; a
+//! legacy/unknown recipient receives the usable key raw in
+//! the original 32-byte payload, so old builds keep reading
+//! and posting in the same group at the same epoch — they
+//! hold the usable key, never the secret. With no DAG
+//! binding available (genesis not cloned yet) the epoch
+//! stays legacy raw-key, exactly as before.
+//!
 //! # Larger groups: what is (and is not) supported
 //!
 //! There is no server fan-out — ever. Every group message and every
@@ -57,6 +77,10 @@ use crate::{MessagingError, Result, now_millis};
 /// a sealed group message (see
 /// [`group_message_signing_bytes`]).
 const GROUP_MESSAGE_SIGNATURE_DOMAIN: &[u8] = b"aether group message authorship v1";
+/// Domain tag for the v2 authorship signature, which also
+/// binds the channel-comment target (see
+/// [`group_message_signing_bytes_v2`]).
+const GROUP_MESSAGE_SIGNATURE_DOMAIN_V2: &[u8] = b"aether group message authorship v2";
 
 /// Canonical bytes the sender hybrid-signs (Ed25519 +
 /// ML-DSA-65, `aether-crypto` identity scheme) inside a
@@ -100,6 +124,47 @@ pub fn group_message_signing_bytes(
     field(&mut out, message_id.as_bytes());
     field(&mut out, &sent_millis.to_be_bytes());
     field(&mut out, text.as_bytes());
+    out
+}
+
+/// V2 canonical authorship bytes: everything
+/// [`group_message_signing_bytes`] binds, plus `comment_on`
+/// (the channel post a subscriber comment replies to, `None`
+/// for an ordinary post/group message). Senders sign v2
+/// exactly when `comment_on` is present and v1 otherwise, so
+/// older receivers keep verifying ordinary posts; a comment
+/// flipped onto an admin post (or stripped off a comment)
+/// fails verification instead of changing classification.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // mirrors the v1 field list plus the comment target
+pub fn group_message_signing_bytes_v2(
+    group_id: Uuid,
+    epoch: u32,
+    sender_id: &str,
+    message_id: Uuid,
+    sent_millis: u64,
+    text: &str,
+    comment_on: Option<Uuid>,
+) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = Vec::new();
+    field(&mut out, GROUP_MESSAGE_SIGNATURE_DOMAIN_V2);
+    field(&mut out, group_id.as_bytes());
+    field(&mut out, &epoch.to_be_bytes());
+    field(&mut out, sender_id.as_bytes());
+    field(&mut out, message_id.as_bytes());
+    field(&mut out, &sent_millis.to_be_bytes());
+    field(&mut out, text.as_bytes());
+    match comment_on {
+        Some(post_id) => {
+            out.push(1);
+            field(&mut out, post_id.as_bytes());
+        }
+        None => out.push(0),
+    }
     out
 }
 
@@ -168,6 +233,92 @@ pub fn page_of_member(members: &[String], peer: &str, page_size: usize) -> Optio
         .map(|index| index / page_size)
 }
 
+/// Magic prefix of a DAG-bound epoch-key distribution
+/// payload: `magic || secret(32) || binding(32) ||
+/// dag_conversation_id(64 hex)`, ratchet-encrypted like the
+/// legacy bare 32-byte key. Length + magic make the forms
+/// unambiguous; an older build refuses the longer payload
+/// on its exact-32 length check rather than installing a
+/// wrong key, which is why senders gate this form on the
+/// recipient's advertised `dag_epoch_key` capability.
+const EPOCH_KEY_PAYLOAD_MAGIC: &[u8; 5] = b"AEDK1";
+/// Exact length of a DAG-bound distribution payload.
+const EPOCH_KEY_PAYLOAD_LEN: usize = 5 + 32 + 32 + 64;
+
+/// The DAG membership-ancestry binding one epoch key was
+/// derived under (see module docs). The binding hash is
+/// not secret — it chains membership commit ids — but it
+/// only ever travels inside the ratchet-encrypted key
+/// payload, never in a plaintext frame field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EpochKeyBinding {
+    /// DAG conversation id (genesis commit id, 64 hex).
+    pub dag_conversation_id: String,
+    /// Membership-ancestry binding hash at rotation time.
+    pub binding: [u8; 32],
+}
+
+impl EpochKeyBinding {
+    /// Validated binding, or `None` for a malformed DAG id
+    /// (not 64 lowercase hex) or an all-zero binding hash
+    /// (never a real `epoch_binding` output).
+    #[must_use]
+    pub fn new(dag_conversation_id: String, binding: [u8; 32]) -> Option<Self> {
+        let valid_id = dag_conversation_id.len() == 64
+            && dag_conversation_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid_id || binding == [0u8; 32] {
+            return None;
+        }
+        Some(Self {
+            dag_conversation_id,
+            binding,
+        })
+    }
+}
+
+/// A distributed epoch key as received: the usable key
+/// every build encrypts under, plus — for the DAG-bound
+/// form — the secret and binding it was derived from, so
+/// this device can redistribute the bound form onward.
+/// Legacy form: `epoch_secret`/`binding` are `None` and
+/// the usable key is the distributed key itself.
+#[derive(Clone)]
+pub struct ReceivedEpochKey {
+    /// Usable group key for this epoch.
+    pub usable_key: Zeroizing<[u8; 32]>,
+    /// Distributed secret the usable key was derived from.
+    pub epoch_secret: Option<Zeroizing<[u8; 32]>>,
+    /// Binding the usable key was derived under.
+    pub binding: Option<EpochKeyBinding>,
+}
+
+impl ReceivedEpochKey {
+    /// Legacy raw-key form.
+    #[must_use]
+    pub fn legacy(usable_key: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            usable_key,
+            epoch_secret: None,
+            binding: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ReceivedEpochKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceivedEpochKey")
+            .field("usable_key", &"[redacted]")
+            .field(
+                "epoch_secret",
+                &self.epoch_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("binding", &self.binding.is_some())
+            .finish()
+    }
+}
+
 /// A group session: shared key + membership + epoch.
 ///
 /// `epoch` increments on every key rotation, so receivers can tell
@@ -182,8 +333,21 @@ pub struct GroupSession {
     pub epoch: u32,
     /// Member peer ids.
     pub members: Vec<String>,
-    /// Current shared group key.
+    /// Current usable shared group key: the distributed
+    /// secret itself in legacy epochs, or
+    /// `derive_epoch_key(secret, dag_id, binding)` in
+    /// DAG-bound epochs. Every encrypt/decrypt/media path
+    /// uses this key unchanged either way.
     pub group_key: Zeroizing<[u8; 32]>,
+    /// Distributed secret of a DAG-bound epoch (`None` in
+    /// legacy epochs, where `group_key` is the secret).
+    /// Retained only so bound redistribution can hand the
+    /// secret + binding to capable members; legacy members
+    /// are handed `group_key` raw instead.
+    pub epoch_secret: Option<Zeroizing<[u8; 32]>>,
+    /// Binding this epoch's usable key was derived under,
+    /// pinned at creation/rotation/install time.
+    pub epoch_binding: Option<EpochKeyBinding>,
 }
 
 impl std::fmt::Debug for GroupSession {
@@ -193,6 +357,7 @@ impl std::fmt::Debug for GroupSession {
             .field("epoch", &self.epoch)
             .field("members", &self.members.len())
             .field("group_key", &"[redacted]")
+            .field("epoch_bound", &self.epoch_binding.is_some())
             .finish()
     }
 }
@@ -200,6 +365,9 @@ impl std::fmt::Debug for GroupSession {
 impl Drop for GroupSession {
     fn drop(&mut self) {
         self.group_key.zeroize();
+        if let Some(secret) = &mut self.epoch_secret {
+            secret.zeroize();
+        }
     }
 }
 
@@ -228,20 +396,86 @@ impl GroupSession {
             epoch: 0,
             members,
             group_key,
+            epoch_secret: None,
+            epoch_binding: None,
+        }
+    }
+
+    /// Bind the current (epoch-0, not yet distributed)
+    /// secret to a DAG membership ancestry: the usable key
+    /// becomes `derive_epoch_key(secret, dag_id, binding)`
+    /// and the secret is retained for bound distribution.
+    /// Returns `false` without changing anything when this
+    /// epoch is already bound differently — re-binding
+    /// mid-epoch would fork the usable key away from
+    /// members who already received it; a rotation is the
+    /// way to a new binding. Re-binding identically is a
+    /// no-op success.
+    pub fn bind_epoch_key(&mut self, binding: EpochKeyBinding) -> bool {
+        match &self.epoch_binding {
+            Some(existing) => *existing == binding,
+            None => {
+                let secret = self.group_key.clone();
+                self.group_key = Zeroizing::new(crate::conversation_dag::derive_epoch_key(
+                    &secret,
+                    &binding.dag_conversation_id,
+                    &binding.binding,
+                ));
+                self.epoch_secret = Some(secret);
+                self.epoch_binding = Some(binding);
+                true
+            }
         }
     }
 
     /// Rotate to a fresh random group key and bump the epoch.
+    /// An existing DAG binding is preserved (the new secret
+    /// derives under the same ancestry); callers rotating
+    /// for a membership change should prefer
+    /// [`Self::rotate_key_bound`] with the post-change
+    /// binding so the epoch is bound to the new ancestry.
     ///
     /// # Panics
     /// Panics if the OS random source is unavailable.
     pub fn rotate_key(&mut self) {
-        let mut key = Zeroizing::new([0u8; 32]);
+        self.rotate_key_bound(None);
+    }
+
+    /// Rotate to a fresh random secret and bump the epoch,
+    /// deriving the usable key under `binding` when given,
+    /// else under the existing binding when there is one,
+    /// else legacy raw-key. The binding is pinned for the
+    /// new epoch and distributed with the secret to capable
+    /// members (see module docs).
+    ///
+    /// # Panics
+    /// Panics if the OS random source is unavailable.
+    pub fn rotate_key_bound(&mut self, binding: Option<EpochKeyBinding>) {
+        let mut secret = Zeroizing::new([0u8; 32]);
         SysRng
-            .try_fill_bytes(&mut *key)
+            .try_fill_bytes(&mut *secret)
             .expect("OS random source unavailable");
+        let binding = binding.or_else(|| self.epoch_binding.clone());
         self.group_key.zeroize();
-        self.group_key = key;
+        if let Some(old_secret) = &mut self.epoch_secret {
+            old_secret.zeroize();
+        }
+        match binding {
+            Some(binding) => {
+                self.group_key = Zeroizing::new(crate::conversation_dag::derive_epoch_key(
+                    &secret,
+                    &binding.dag_conversation_id,
+                    &binding.binding,
+                ));
+                self.epoch_secret = Some(secret);
+                self.epoch_binding = Some(binding);
+            }
+            None => {
+                self.group_key = secret;
+                self.epoch_secret = None;
+                self.epoch_binding = None;
+            }
+        }
         // Saturate, never wrap/panic: epoch is peer-influenced
         // state, and wrapping to a previously used epoch would
         // make receivers accept a replayed old-epoch key frame.
@@ -280,8 +514,49 @@ impl GroupSession {
         member_ratchet: &mut Ratchet,
         aad: &[u8],
     ) -> Result<RatchetMessage> {
+        self.distribute_key_for_bound(member_ratchet, aad, false)
+    }
+
+    /// The distribution payload for one recipient: bound
+    /// form (`magic || secret || binding || dag_id`) only
+    /// when this epoch is DAG-bound *and* the recipient
+    /// advertised `dag_epoch_key`; otherwise the usable
+    /// key raw (legacy 32-byte form every build accepts,
+    /// including in a bound epoch — mixed-version groups
+    /// share the usable key, old builds just never see the
+    /// secret).
+    #[must_use]
+    pub fn distribution_payload(&self, recipient_bound_capable: bool) -> Zeroizing<Vec<u8>> {
+        if recipient_bound_capable
+            && let (Some(secret), Some(binding)) = (&self.epoch_secret, &self.epoch_binding)
+        {
+            let mut payload = Zeroizing::new(Vec::with_capacity(EPOCH_KEY_PAYLOAD_LEN));
+            payload.extend_from_slice(EPOCH_KEY_PAYLOAD_MAGIC);
+            payload.extend_from_slice(&**secret);
+            payload.extend_from_slice(&binding.binding);
+            payload.extend_from_slice(binding.dag_conversation_id.as_bytes());
+            return payload;
+        }
+        Zeroizing::new(self.group_key.to_vec())
+    }
+
+    /// [`Self::distribute_key_for`] with the recipient's
+    /// `dag_epoch_key` capability: capable recipients of a
+    /// bound epoch get secret + binding and derive the
+    /// usable key; everyone else gets the usable key raw.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if ratchet encryption fails.
+    pub fn distribute_key_for_bound(
+        &self,
+        member_ratchet: &mut Ratchet,
+        aad: &[u8],
+        recipient_bound_capable: bool,
+    ) -> Result<RatchetMessage> {
+        let payload = self.distribution_payload(recipient_bound_capable);
         member_ratchet
-            .encrypt(&*self.group_key, aad)
+            .encrypt(&payload, aad)
             .map_err(MessagingError::Crypto)
     }
 
@@ -311,11 +586,28 @@ impl GroupSession {
         member_ratchets: &mut [Ratchet],
         aad: &[u8],
     ) -> Result<Vec<RatchetMessage>> {
+        self.distribute_key_to_all_bound(member_ratchets, aad, &[])
+    }
+
+    /// [`Self::distribute_key_to_all`] with per-member
+    /// `dag_epoch_key` capability (`capable[i]` for member
+    /// `i`; missing entries are legacy — the safe form).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any member's ratchet encryption fails.
+    pub fn distribute_key_to_all_bound(
+        &self,
+        member_ratchets: &mut [Ratchet],
+        aad: &[u8],
+        capable: &[bool],
+    ) -> Result<Vec<RatchetMessage>> {
         let mut out = Vec::with_capacity(member_ratchets.len());
-        for ratchet in member_ratchets.iter_mut() {
+        for (index, ratchet) in member_ratchets.iter_mut().enumerate() {
+            let payload = self.distribution_payload(capable.get(index).copied().unwrap_or(false));
             out.push(
                 ratchet
-                    .encrypt(&*self.group_key, aad)
+                    .encrypt(&payload, aad)
                     .map_err(MessagingError::Crypto)?,
             );
         }
@@ -349,17 +641,37 @@ impl GroupSession {
         aad: &[u8],
         batch_size: usize,
     ) -> Vec<KeyDistributionBatch> {
+        self.distribute_key_in_batches_bound(member_ratchets, aad, batch_size, &[])
+    }
+
+    /// [`Self::distribute_key_in_batches`] with per-member
+    /// `dag_epoch_key` capability, indexed like
+    /// `member_ratchets` (missing entries are legacy).
+    #[must_use]
+    pub fn distribute_key_in_batches_bound(
+        &self,
+        member_ratchets: &mut [Ratchet],
+        aad: &[u8],
+        batch_size: usize,
+        capable: &[bool],
+    ) -> Vec<KeyDistributionBatch> {
         let batch_size = if batch_size == 0 {
             KEY_DISTRIBUTION_BATCH_SIZE
         } else {
             batch_size
         };
         let mut results = Vec::new();
-        for chunk in member_ratchets.chunks_mut(batch_size) {
+        for (batch_index, chunk) in member_ratchets.chunks_mut(batch_size).enumerate() {
             let mut messages = Vec::with_capacity(chunk.len());
             let mut error = None;
-            for ratchet in chunk.iter_mut() {
-                match ratchet.encrypt(&*self.group_key, aad) {
+            for (offset, ratchet) in chunk.iter_mut().enumerate() {
+                let payload = self.distribution_payload(
+                    capable
+                        .get(batch_index * batch_size + offset)
+                        .copied()
+                        .unwrap_or(false),
+                );
+                match ratchet.encrypt(&payload, aad) {
                     Ok(message) => messages.push(message),
                     Err(crypto_error) => {
                         error = Some(MessagingError::Crypto(crypto_error));
@@ -390,27 +702,92 @@ impl GroupSession {
         ratchet: &mut Ratchet,
         aad: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>> {
-        let key_bytes =
+        Ok(Self::receive_distributed_epoch_key(msg, ratchet, aad)?.usable_key)
+    }
+
+    /// Decrypt a distributed epoch key, either form: legacy
+    /// bare 32-byte usable key, or DAG-bound
+    /// `magic || secret || binding || dag_id`, in which
+    /// case the usable key is derived via
+    /// `conversation_dag::derive_epoch_key` and the secret
+    /// + binding are kept for onward bound redistribution.
+    /// Any other shape is refused exactly (never truncated
+    /// or guessed), as are all-zero keys/secrets/bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if decryption fails or the payload
+    /// is neither distribution form.
+    pub fn receive_distributed_epoch_key(
+        msg: &RatchetMessage,
+        ratchet: &mut Ratchet,
+        aad: &[u8],
+    ) -> Result<ReceivedEpochKey> {
+        let payload =
             zeroize::Zeroizing::new(ratchet.decrypt(msg, aad).map_err(MessagingError::Crypto)?);
         // Length-check before copying: never clone an
         // attacker-sized payload, and never leave an
         // un-zeroized copy of the key behind.
-        if key_bytes.len() != 32 {
+        if payload.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&payload);
+            // An all-zero key is known to everyone: accepting one
+            // (buggy or malicious distributor) would make every
+            // later group message readable by any outsider.
+            if key == [0u8; 32] {
+                return Err(MessagingError::Invalid(
+                    "distributed group key must not be all zero".into(),
+                ));
+            }
+            return Ok(ReceivedEpochKey::legacy(Zeroizing::new(key)));
+        }
+        if payload.len() != EPOCH_KEY_PAYLOAD_LEN || !payload.starts_with(EPOCH_KEY_PAYLOAD_MAGIC) {
             return Err(MessagingError::Invalid(
-                "distributed group key must be 32 bytes".into(),
+                "distributed group key must be 32 bytes or a DAG-bound epoch-key payload".into(),
             ));
         }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&key_bytes);
-        // An all-zero key is known to everyone: accepting one
-        // (buggy or malicious distributor) would make every
-        // later group message readable by any outsider.
-        if key == [0u8; 32] {
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&payload[5..37]);
+        let mut binding_hash = [0u8; 32];
+        binding_hash.copy_from_slice(&payload[37..69]);
+        let dag_id = std::str::from_utf8(&payload[69..EPOCH_KEY_PAYLOAD_LEN])
+            .map_err(|_| MessagingError::Invalid("epoch-key DAG id is not UTF-8".into()))?
+            .to_string();
+        if secret == [0u8; 32] {
             return Err(MessagingError::Invalid(
-                "distributed group key must not be all zero".into(),
+                "distributed epoch secret must not be all zero".into(),
             ));
         }
-        Ok(Zeroizing::new(key))
+        let binding = EpochKeyBinding::new(dag_id, binding_hash)
+            .ok_or_else(|| MessagingError::Invalid("epoch-key binding is malformed".into()))?;
+        let usable = crate::conversation_dag::derive_epoch_key(
+            &secret,
+            &binding.dag_conversation_id,
+            &binding.binding,
+        );
+        if usable == [0u8; 32] {
+            return Err(MessagingError::Invalid(
+                "derived epoch key must not be all zero".into(),
+            ));
+        }
+        Ok(ReceivedEpochKey {
+            usable_key: Zeroizing::new(usable),
+            epoch_secret: Some(Zeroizing::new(secret)),
+            binding: Some(binding),
+        })
+    }
+
+    /// Install a received epoch key (either form) as this
+    /// session's current key, zeroizing what it replaces.
+    /// Epoch/roster handling stays the caller's job.
+    pub fn install_received(&mut self, received: ReceivedEpochKey) {
+        self.group_key.zeroize();
+        if let Some(secret) = &mut self.epoch_secret {
+            secret.zeroize();
+        }
+        self.group_key = received.usable_key;
+        self.epoch_secret = received.epoch_secret;
+        self.epoch_binding = received.binding;
     }
 
     /// Remove a member and rotate the key, so the removed member
@@ -419,11 +796,17 @@ impl GroupSession {
     /// stale removal must not fork the epoch/key away from the
     /// rest of the group.
     pub fn remove_member(&mut self, peer_id: &str) -> bool {
+        self.remove_member_bound(peer_id, None)
+    }
+
+    /// [`Self::remove_member`] rotating under the
+    /// post-removal DAG `binding` when supplied.
+    pub fn remove_member_bound(&mut self, peer_id: &str, binding: Option<EpochKeyBinding>) -> bool {
         if !self.members.iter().any(|m| m == peer_id) {
             return false;
         }
         self.members.retain(|m| m != peer_id);
-        self.rotate_key();
+        self.rotate_key_bound(binding);
         true
     }
 
@@ -444,11 +827,17 @@ impl GroupSession {
     /// for an empty id or an existing member: a replayed add
     /// must not fork the epoch/key.
     pub fn add_member(&mut self, peer_id: &str) -> bool {
+        self.add_member_bound(peer_id, None)
+    }
+
+    /// [`Self::add_member`] rotating under the post-add
+    /// DAG `binding` when supplied.
+    pub fn add_member_bound(&mut self, peer_id: &str, binding: Option<EpochKeyBinding>) -> bool {
         if !crate::roles::valid_peer_id(peer_id) || self.members.iter().any(|m| m == peer_id) {
             return false;
         }
         self.members.push(peer_id.to_string());
-        self.rotate_key();
+        self.rotate_key_bound(binding);
         true
     }
 
@@ -460,6 +849,19 @@ impl GroupSession {
     /// When both are already members the predecessor is
     /// simply removed, still with one rotation.
     pub fn replace_member(&mut self, old_peer_id: &str, new_peer_id: &str) -> bool {
+        self.replace_member_bound(old_peer_id, new_peer_id, None)
+    }
+
+    /// [`Self::replace_member`] rotating under `binding`
+    /// when supplied (identity succession usually leaves
+    /// the DAG ancestry unchanged, so the existing binding
+    /// is preserved when none is supplied).
+    pub fn replace_member_bound(
+        &mut self,
+        old_peer_id: &str,
+        new_peer_id: &str,
+        binding: Option<EpochKeyBinding>,
+    ) -> bool {
         if old_peer_id == new_peer_id
             || !crate::roles::valid_peer_id(new_peer_id)
             || !self.members.iter().any(|m| m == old_peer_id)
@@ -484,7 +886,7 @@ impl GroupSession {
             }
         }
         self.members = members;
-        self.rotate_key();
+        self.rotate_key_bound(binding);
         true
     }
 }
@@ -603,6 +1005,29 @@ mod tests {
         assert_ne!(
             group_message_signing_bytes(group, 3, "al", message, 1, "icehi"),
             group_message_signing_bytes(group, 3, "alice", message, 1, "hi")
+        );
+        // V2 binds the comment target and never aliases v1:
+        // flipping a post into a comment (or onto another
+        // post) changes the signed bytes.
+        let post = Uuid::now_v7();
+        let comment =
+            group_message_signing_bytes_v2(group, 3, "alice", message, 1, "hi", Some(post));
+        assert_ne!(comment, base);
+        assert_ne!(
+            comment,
+            group_message_signing_bytes_v2(group, 3, "alice", message, 1, "hi", None)
+        );
+        assert_ne!(
+            comment,
+            group_message_signing_bytes_v2(
+                group,
+                3,
+                "alice",
+                message,
+                1,
+                "hi",
+                Some(Uuid::now_v7())
+            )
         );
     }
 
@@ -923,6 +1348,180 @@ mod tests {
         assert!(
             GroupSession::receive_distributed_key(&msg, &mut bob_ratchet, b"group key").is_err()
         );
+    }
+
+    fn binding(byte: u8) -> EpochKeyBinding {
+        EpochKeyBinding::new("ab".repeat(32), [byte; 32]).unwrap()
+    }
+
+    #[test]
+    fn bound_epoch_derives_usable_key_and_mixed_distribution_shares_it() {
+        let mut group = GroupSession::new(Uuid::now_v7(), vec!["alice".into(), "bob".into()]);
+        let secret = *group.group_key;
+        assert!(group.bind_epoch_key(binding(1)));
+        // Usable key is the DAG derivation, not the secret.
+        assert_eq!(
+            *group.group_key,
+            crate::conversation_dag::derive_epoch_key(&secret, &"ab".repeat(32), &[1u8; 32])
+        );
+        assert_ne!(*group.group_key, secret);
+        // Re-binding identically is a no-op; differently is
+        // refused without forking the usable key.
+        assert!(group.bind_epoch_key(binding(1)));
+        assert!(!group.bind_epoch_key(binding(2)));
+        assert_eq!(group.epoch_binding, Some(binding(1)));
+
+        // Capable recipient: secret+binding payload, derives
+        // the same usable key, keeps both for redistribution.
+        let (mut send, mut recv) = ratchet_pair();
+        let msg = group
+            .distribute_key_for_bound(&mut send, b"group key", true)
+            .unwrap();
+        let received =
+            GroupSession::receive_distributed_epoch_key(&msg, &mut recv, b"group key").unwrap();
+        assert_eq!(received.usable_key, group.group_key);
+        assert_eq!(received.epoch_secret.as_deref(), Some(&secret));
+        assert_eq!(received.binding, Some(binding(1)));
+        let ct = group.encrypt_message(b"bound hello", b"aad").unwrap();
+        assert_eq!(
+            decrypt(&received.usable_key, &ct, b"aad").unwrap(),
+            b"bound hello"
+        );
+
+        // Legacy recipient of the same bound epoch: usable
+        // key raw in the original 32-byte form, same key,
+        // no secret/binding — old builds share the epoch.
+        let (mut send, mut recv) = ratchet_pair();
+        let msg = group
+            .distribute_key_for_bound(&mut send, b"group key", false)
+            .unwrap();
+        let legacy =
+            GroupSession::receive_distributed_epoch_key(&msg, &mut recv, b"group key").unwrap();
+        assert_eq!(legacy.usable_key, group.group_key);
+        assert!(legacy.epoch_secret.is_none() && legacy.binding.is_none());
+        assert_eq!(group.distribution_payload(false).len(), 32);
+        assert_eq!(
+            group.distribution_payload(true).len(),
+            EPOCH_KEY_PAYLOAD_LEN
+        );
+    }
+
+    #[test]
+    fn bound_rotation_changes_binding_and_locks_out_removed_member() {
+        let mut group = GroupSession::new(
+            Uuid::now_v7(),
+            vec!["alice".into(), "bob".into(), "carol".into()],
+        );
+        assert!(group.bind_epoch_key(binding(1)));
+        let old_usable = group.group_key.clone();
+        let old_secret = group.epoch_secret.clone().unwrap();
+        // Removal rotates under the post-removal binding:
+        // new secret, new derivation; neither the old
+        // usable key nor old secret+binding derives it.
+        assert!(group.remove_member_bound("carol", Some(binding(2))));
+        assert_eq!(group.epoch, 1);
+        assert_eq!(group.epoch_binding, Some(binding(2)));
+        assert_ne!(group.group_key, old_usable);
+        assert_ne!(group.epoch_secret.as_deref(), Some(&*old_secret));
+        let after = group.encrypt_message(b"after", b"aad").unwrap();
+        assert!(decrypt(&old_usable, &after, b"aad").is_err());
+        // Replayed removal does not rotate or rebind.
+        assert!(!group.remove_member_bound("carol", Some(binding(3))));
+        assert_eq!(group.epoch, 1);
+        assert_eq!(group.epoch_binding, Some(binding(2)));
+        // Plain rotation preserves the binding, new secret.
+        let secret_before = group.epoch_secret.clone().unwrap();
+        group.rotate_key();
+        assert_eq!(group.epoch_binding, Some(binding(2)));
+        assert_ne!(group.epoch_secret.as_deref(), Some(&*secret_before));
+        assert_eq!(
+            *group.group_key,
+            crate::conversation_dag::derive_epoch_key(
+                group.epoch_secret.as_ref().unwrap(),
+                &"ab".repeat(32),
+                &[2u8; 32]
+            )
+        );
+        // Add under a fresh binding.
+        assert!(group.add_member_bound("dave", Some(binding(4))));
+        assert_eq!(group.epoch_binding, Some(binding(4)));
+    }
+
+    #[test]
+    fn malformed_bound_payloads_are_refused_exactly() {
+        // Binding validation.
+        assert!(EpochKeyBinding::new("xyz".into(), [1u8; 32]).is_none());
+        assert!(EpochKeyBinding::new("AB".repeat(32), [1u8; 32]).is_none());
+        assert!(EpochKeyBinding::new("ab".repeat(32), [0u8; 32]).is_none());
+
+        let mut group = GroupSession::new(Uuid::now_v7(), vec!["alice".into()]);
+        assert!(group.bind_epoch_key(binding(1)));
+        let good = group.distribution_payload(true).to_vec();
+        for (name, payload) in [
+            ("truncated", good[..100].to_vec()),
+            ("extended", [good.clone(), vec![0]].concat()),
+            ("bad magic", {
+                let mut p = good.clone();
+                p[0] = b'X';
+                p
+            }),
+            ("zero secret", {
+                let mut p = good.clone();
+                p[5..37].fill(0);
+                p
+            }),
+            ("zero binding", {
+                let mut p = good.clone();
+                p[37..69].fill(0);
+                p
+            }),
+            ("bad dag id", {
+                let mut p = good.clone();
+                p[69..].fill(b'Z');
+                p
+            }),
+            ("33 bytes", vec![7u8; 33]),
+        ] {
+            let (mut send, mut recv) = ratchet_pair();
+            let msg = send.encrypt(&payload, b"group key").unwrap();
+            assert!(
+                GroupSession::receive_distributed_epoch_key(&msg, &mut recv, b"group key").is_err(),
+                "{name} must be refused"
+            );
+        }
+        // Debug never prints secret or usable key.
+        let shown = format!("{group:?}");
+        assert!(shown.contains("epoch_bound: true"), "{shown}");
+        assert!(
+            !shown.contains(&format!("{:?}", group.epoch_secret)),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn bound_batched_distribution_mixes_forms_per_member() {
+        let mut group = GroupSession::new(Uuid::now_v7(), member_names(4));
+        assert!(group.bind_epoch_key(binding(9)));
+        let (mut senders, mut receivers) = ratchet_pairs(4);
+        let capable = [true, false, true, false];
+        let batches =
+            group.distribute_key_in_batches_bound(&mut senders, b"group key", 3, &capable);
+        assert_eq!(batches.len(), 2);
+        let mut index = 0;
+        for batch in &batches {
+            for msg in &batch.messages {
+                let received = GroupSession::receive_distributed_epoch_key(
+                    msg,
+                    &mut receivers[index],
+                    b"group key",
+                )
+                .unwrap();
+                assert_eq!(received.usable_key, group.group_key, "member {index}");
+                assert_eq!(received.binding.is_some(), capable[index], "member {index}");
+                index += 1;
+            }
+        }
+        assert_eq!(index, 4);
     }
 
     #[test]

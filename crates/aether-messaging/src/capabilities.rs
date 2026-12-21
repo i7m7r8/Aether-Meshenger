@@ -76,6 +76,12 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "linked_devices",
     "call_forking",
     "call_busy_decline_hold",
+    // slice6: add-video consent, group moderation orders,
+    // stepped-away presence, 1:1<->group escalation.
+    "call_media_change_consent",
+    "group_call_moderation",
+    "call_stepped_away",
+    "call_escalation",
     "group_call_forking",
     "group_call_device_pinning",
     "answered_elsewhere_sync",
@@ -128,8 +134,22 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "sframe_authorship",
     "direct_pq_media",
     "group_message_hybrid_auth",
+    // DAG epoch-key binding: recipient can receive
+    // secret+binding and derive the usable group key;
+    // everyone else gets the usable key raw (legacy form).
+    "dag_epoch_key",
     "transfer_control",
+    // wire-gate: slice9 holder ops (AlreadyHave /
+    // HolderAdvertise / Fetch / FetchFailed). Freeze
+    // builds advertise transfer_control without these
+    // ops, so that id alone cannot gate them.
+    "transfer_holder_fetch",
     "channel_negotiation",
+    // Public-channel signed DHT descriptor publish/fetch +
+    // join-by-link, and subscriber comments (reply to an
+    // admin post, can_comment-gated both sides).
+    "channel_dht_descriptor",
+    "channel_comments",
 ];
 
 /// Whether `id` is a well-formed capability id.

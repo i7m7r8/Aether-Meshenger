@@ -59,9 +59,9 @@ use crate::envelope::{
     CustomFrame, DeleteFrame, EditFrame, Envelope, PinStateFrame, PollCloseFrame, PollCreateFrame,
     PollVoteFrame, ReactionFrame,
 };
-use crate::group::GroupSession;
+use crate::group::{EpochKeyBinding, GroupSession, ReceivedEpochKey};
 use crate::polls::PollOutcome;
-use crate::prekeys::{PrekeyEncapsulation, PrekeyStore};
+use crate::prekeys::{PrekeyEncapsulation, PrekeyError, PrekeyStore};
 use crate::queue::OnlineRetryQueue;
 use crate::types::{
     Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt, TypingIndicator,
@@ -152,7 +152,11 @@ fn status_str(status: DeliveryStatus) -> &'static str {
 }
 
 fn lock_error<T>(err: &std::sync::PoisonError<T>) -> crate::MessagingError {
-    crate::MessagingError::Invalid(format!("session lock poisoned: {err}"))
+    // urgent-rx-p13: a poisoned lock is a local condition,
+    // not a property of the peer's frame — typed Transient
+    // so a deposited frame is re-ingested, not dropped as
+    // permanently invalid.
+    crate::MessagingError::Transient(format!("session lock poisoned: {err}"))
 }
 
 /// Split an Initiate payload into `(msg1_bytes, prekey trailer)`.
@@ -245,6 +249,18 @@ struct PeerSessionKeys {
     used_one_time_prekey: Option<bool>,
 }
 
+/// urgent-rx: pending-initiation lifetime. Long enough for
+/// a DHT deposit Respond to return while the receiver was
+/// briefly offline; past it the initiation is re-driven
+/// fresh instead of wedging glare/completion forever.
+pub const PENDING_HANDSHAKE_TTL_MILLIS: u64 = 30 * 60 * 1000;
+
+/// urgent-rx: pure stale check (unit-tested).
+#[must_use]
+pub fn pending_handshake_stale(created_millis: u64, now_millis: u64) -> bool {
+    now_millis.saturating_sub(created_millis) >= PENDING_HANDSHAKE_TTL_MILLIS
+}
+
 /// A handshake this side initiated: the Noise/KEM state, the exact
 /// msg1 bytes sent (to pre-verify the responder's signature over
 /// them before the pending state is consumed), the exact Initiate
@@ -256,6 +272,12 @@ struct PendingHandshake {
     state: InitiatorSessionHandshake,
     msg1_bytes: Vec<u8>,
     initiate_payload: Vec<u8>,
+    /// urgent-rx: when this initiation began. A pending
+    /// handshake older than [`PENDING_HANDSHAKE_TTL_MILLIS`]
+    /// is stale: it must not win glare forever against a
+    /// live Initiate that actually arrived, nor complete
+    /// from a Respond to a long-dead initiation.
+    created_millis: u64,
     prekey_secret: Option<Zeroizing<[u8; 32]>>,
     used_one_time_prekey: bool,
 }
@@ -388,6 +410,16 @@ pub struct MessagingSession {
     /// replays, but a legacy Initiate replay is only stopped
     /// once it has been accepted again in this process.
     accepted_initiates: Mutex<AcceptedInitiatesByPeer>,
+    /// BLAKE3 hashes of Initiate payloads refused in glare
+    /// this side won, per peer. Kept apart from
+    /// `accepted_initiates`: a retransmission of a refused
+    /// Initiate (the winning Initiate back-deposit/dial was
+    /// lost) must re-elicit the winning Initiate after the
+    /// initiator re-authenticates, not Err as a replay —
+    /// that Err livelocked first contact. Only once a
+    /// session has converged (or the payload is actually
+    /// accepted) does it become replay-refused.
+    glare_refused_initiates: Mutex<AcceptedInitiatesByPeer>,
     /// Serialises handshake state transitions (establish /
     /// accept / complete) so two concurrent copies of one
     /// Initiate cannot both pass the replay check and install
@@ -545,12 +577,25 @@ impl MessagingSession {
         Ok(ratchets.get(peer_id).cloned())
     }
 
-    /// Remember an Initiate payload hash from `peer_id` as dealt
-    /// with — accepted, or refused in glare this side won — so
-    /// the same payload can never (re)install a ratchet later.
-    /// Bounded, oldest evicted first.
+    /// Remember an Initiate payload hash from `peer_id` as
+    /// accepted, so the same payload can never reinstall a
+    /// ratchet later. Bounded, oldest evicted first.
     fn record_accepted_initiate(&self, peer_id: &str, payload_hash: [u8; 32]) -> Result<()> {
-        let mut accepted = self.accepted_initiates.lock().map_err(|e| lock_error(&e))?;
+        Self::record_initiate_hash(&self.accepted_initiates, peer_id, payload_hash)
+    }
+
+    /// Remember an Initiate payload hash refused in glare
+    /// this side won (see `glare_refused_initiates`).
+    fn record_glare_refused_initiate(&self, peer_id: &str, payload_hash: [u8; 32]) -> Result<()> {
+        Self::record_initiate_hash(&self.glare_refused_initiates, peer_id, payload_hash)
+    }
+
+    fn record_initiate_hash(
+        map: &Mutex<AcceptedInitiatesByPeer>,
+        peer_id: &str,
+        payload_hash: [u8; 32],
+    ) -> Result<()> {
+        let mut accepted = map.lock().map_err(|e| lock_error(&e))?;
         let (hashes, order) = accepted.entry(peer_id.to_string()).or_default();
         if hashes.insert(payload_hash) {
             order.push_back(payload_hash);
@@ -559,6 +604,29 @@ impl MessagingSession {
                     hashes.remove(&oldest);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn initiate_hash_recorded(
+        map: &Mutex<AcceptedInitiatesByPeer>,
+        peer_id: &str,
+        payload_hash: &[u8; 32],
+    ) -> Result<bool> {
+        let recorded = map.lock().map_err(|e| lock_error(&e))?;
+        Ok(recorded
+            .get(peer_id)
+            .is_some_and(|(hashes, _)| hashes.contains(payload_hash)))
+    }
+
+    fn forget_glare_refused_initiate(&self, peer_id: &str, payload_hash: &[u8; 32]) -> Result<()> {
+        let mut refused = self
+            .glare_refused_initiates
+            .lock()
+            .map_err(|e| lock_error(&e))?;
+        if let Some((hashes, order)) = refused.get_mut(peer_id) {
+            hashes.remove(payload_hash);
+            order.retain(|hash| hash != payload_hash);
         }
         Ok(())
     }
@@ -595,6 +663,7 @@ impl MessagingSession {
             prekey_store: Mutex::new(None),
             prekey_persist: Mutex::new(None),
             accepted_initiates: Mutex::new(HashMap::new()),
+            glare_refused_initiates: Mutex::new(HashMap::new()),
             handshake_lock: Mutex::new(()),
             ingest_lock: Mutex::new(()),
             pin_watermarks: Mutex::new(HashMap::new()),
@@ -776,7 +845,11 @@ impl MessagingSession {
     fn with_local_keys<T>(&self, f: impl FnOnce(&LocalKeys) -> Result<T>) -> Result<T> {
         let keys = self.local_keys.lock().map_err(|e| lock_error(&e))?;
         let Some(keys) = keys.as_ref() else {
-            return Err(crate::MessagingError::Invalid(
+            // urgent-rx-p13: identity not installed yet is a
+            // local startup-ordering condition — transient,
+            // so a deposited frame is re-ingested after
+            // `set_local_identity`, not dropped as invalid.
+            return Err(crate::MessagingError::Transient(
                 "no local identity set; call set_local_identity before handshaking".into(),
             ));
         };
@@ -906,6 +979,7 @@ impl MessagingSession {
                     state,
                     msg1_bytes,
                     initiate_payload: payload.clone(),
+                    created_millis: now_millis(), // urgent-rx
                     prekey_secret,
                     used_one_time_prekey,
                 },
@@ -959,7 +1033,12 @@ impl MessagingSession {
     /// Replay: an Initiate payload already accepted from this
     /// peer never reinstalls a ratchet. A retransmission of the
     /// most recent one gets the same Respond frame back; an older
-    /// replay is an error.
+    /// replay is an error. A retransmission of an Initiate
+    /// refused in glare this side won is not a replay while
+    /// our winning initiation is still pending: it
+    /// re-authenticates and re-elicits the winning Initiate
+    /// (the back-deposit/dial carrying it may have been
+    /// lost); after convergence it is refused.
     ///
     /// Glare (both sides initiated at once — first contact from
     /// both phones, or both restarting with queued mail): exactly
@@ -990,6 +1069,19 @@ impl MessagingSession {
     /// not an initiate frame, or the signature, decapsulation, or
     /// Noise handshake fails. On error the installed session (if
     /// any) and the one-time prekey pool are untouched.
+    ///
+    /// urgent-rx-p13: failures are typed for deposit
+    /// processed/retry decisions — an older accepted replay
+    /// is [`crate::MessagingError::ReplayedInitiate`], a
+    /// glare-refused frame re-delivered after convergence is
+    /// [`crate::MessagingError::GlareConverged`], a missing
+    /// prekey store / missing prekey secret / missing local
+    /// identity / poisoned lock is
+    /// [`crate::MessagingError::Transient`], and malformed
+    /// or unauthenticated frames stay `Invalid`/`Crypto`.
+    /// Classify with
+    /// [`crate::MessagingError::handshake_failure_class`];
+    /// never match the Display string.
     #[expect(clippy::too_many_lines)]
     pub fn accept_session(
         &self,
@@ -1016,17 +1108,22 @@ impl MessagingSession {
                 return Ok(HandshakeFrame::Respond(respond.clone()));
             }
         }
-        {
-            let accepted = self.accepted_initiates.lock().map_err(|e| lock_error(&e))?;
-            if accepted
-                .get(peer_id)
-                .is_some_and(|(hashes, _)| hashes.contains(&payload_hash))
-            {
-                return Err(crate::MessagingError::Invalid(format!(
-                    "replayed initiate handshake frame from peer {peer_id} refused"
-                )));
-            }
+        if Self::initiate_hash_recorded(&self.accepted_initiates, peer_id, &payload_hash)? {
+            // urgent-rx-p13: older accepted replay (the most
+            // recent retransmission returned the cached
+            // Respond above) — typed, permanently converged.
+            return Err(crate::MessagingError::ReplayedInitiate {
+                peer_id: peer_id.to_string(),
+            });
         }
+        // A glare-refused retransmission is not a replay:
+        // it proceeds through initiator authentication
+        // below, then either re-elicits our winning
+        // Initiate (still pending), is accepted (our
+        // pending expired / we now lose), or — session
+        // already converged — is refused there.
+        let glare_refused_retransmission =
+            Self::initiate_hash_recorded(&self.glare_refused_initiates, peer_id, &payload_hash)?;
         let (msg1_bytes, trailer) = parse_initiate_payload(payload)?;
         // Verify the initiator's signature over the trailer
         // before decapsulating anything: a swapped trailer must
@@ -1058,14 +1155,36 @@ impl MessagingSession {
         let (prekey_secret, used_one_time_prekey, consume_id) = match &encapsulation {
             Some(encapsulation) => {
                 let Some(store) = prekey_guard.as_ref().and_then(|guard| guard.as_ref()) else {
-                    return Err(crate::MessagingError::Invalid(
+                    // urgent-rx-p13: the store may simply not
+                    // be installed yet (startup ordering) —
+                    // transient; the identical frame must be
+                    // re-ingested, never dropped as invalid.
+                    return Err(crate::MessagingError::Transient(
                         "initiate frame carries a prekey trailer but no prekey store is installed"
                             .into(),
                     ));
                 };
+                // urgent-rx-p13: classify trial-decapsulation
+                // exactly by PrekeyError variant. A secret
+                // this store does not currently hold
+                // (UnknownPrekey: consumed/pruned/not yet
+                // restored) is transient for deposit
+                // re-ingest; malformed encapsulation data
+                // and crypto failure are properties of the
+                // frame and stay permanent-invalid.
                 let secret = store
                     .decapsulate_trial(encapsulation, now_millis(), false)
-                    .map_err(crate::MessagingError::from)?;
+                    .map_err(|error| match error {
+                        PrekeyError::UnknownPrekey(_) => {
+                            crate::MessagingError::Transient(error.to_string())
+                        }
+                        PrekeyError::Crypto(crypto) => crate::MessagingError::Crypto(crypto),
+                        other @ (PrekeyError::Invalid(_)
+                        | PrekeyError::ExpiredBundle
+                        | PrekeyError::OneTimePrekeyRequired) => {
+                            crate::MessagingError::Invalid(other.to_string())
+                        }
+                    })?;
                 (
                     Some(secret),
                     encapsulation.used_one_time_prekey(),
@@ -1090,12 +1209,22 @@ impl MessagingSession {
         // Resolved only now, after the initiator authenticated
         // (see the method docs): the lexicographically-first
         // peer id's initiation survives.
+        // urgent-rx: a stale pending initiation does not
+        // participate in glare — the Initiate that actually
+        // arrived is re-driven (accepted) instead of being
+        // refused forever by a dead initiation.
         let own_initiate = {
-            let pending = self.pending_handshakes.lock().map_err(|e| lock_error(&e))?;
-            pending
-                .get(peer_id)
-                .map(|pending| pending.initiate_payload.clone())
+            let mut pending = self.pending_handshakes.lock().map_err(|e| lock_error(&e))?;
+            match pending.get(peer_id) {
+                Some(entry) if pending_handshake_stale(entry.created_millis, now_millis()) => {
+                    pending.remove(peer_id);
+                    None
+                }
+                Some(entry) => Some(entry.initiate_payload.clone()),
+                None => None,
+            }
         };
+        let had_own_initiate = own_initiate.is_some();
         if let Some(own_initiate) = own_initiate {
             if self.local_peer_id.as_str() < peer_id {
                 // We win: discard the responder session just
@@ -1107,7 +1236,7 @@ impl MessagingSession {
                 // and answers ours.
                 drop(prekey_guard);
                 drop(established);
-                self.record_accepted_initiate(peer_id, payload_hash)?;
+                self.record_glare_refused_initiate(peer_id, payload_hash)?;
                 return Ok(HandshakeFrame::Initiate(own_initiate));
             }
             // We lose: abandon our pending initiation so its
@@ -1118,6 +1247,23 @@ impl MessagingSession {
                 .map_err(|e| lock_error(&e))?
                 .remove(peer_id);
         }
+        if glare_refused_retransmission && !had_own_initiate && self.has_session(peer_id) {
+            // Converged since the refusal (our Initiate won
+            // and completed): the refused payload must not
+            // reinstall the loser's ratchet now.
+            drop(prekey_guard);
+            drop(established);
+            // urgent-rx-p13: glare-refused frame re-delivered
+            // after convergence — typed GlareConverged,
+            // distinct from an older accepted replay.
+            return Err(crate::MessagingError::GlareConverged {
+                peer_id: peer_id.to_string(),
+            });
+        }
+        // Accepting it for real (pending expired, or we
+        // lost): it leaves the refused set and joins the
+        // accepted set below.
+        self.forget_glare_refused_initiate(peer_id, &payload_hash)?;
         // Initiator authenticated: now burn the one-time secret
         // and persist, so consumption survives restart.
         if let Some(store) = prekey_guard.as_mut().and_then(|guard| guard.as_mut()) {
@@ -1200,7 +1346,18 @@ impl MessagingSession {
             }
         }
         let msg1_bytes = {
-            let pending = self.pending_handshakes.lock().map_err(|e| lock_error(&e))?;
+            let mut pending = self.pending_handshakes.lock().map_err(|e| lock_error(&e))?;
+            // urgent-rx: stale pending expires here; the
+            // caller re-initiates/deposits fresh.
+            if pending
+                .get(peer_id)
+                .is_some_and(|entry| pending_handshake_stale(entry.created_millis, now_millis()))
+            {
+                pending.remove(peer_id);
+                return Err(crate::MessagingError::Invalid(format!(
+                    "pending handshake for peer {peer_id} expired; re-initiate"
+                )));
+            }
             let Some(pending) = pending.get(peer_id) else {
                 return Err(crate::MessagingError::Invalid(format!(
                     "no pending handshake for peer {peer_id}; establish a session before completing one"
@@ -1302,6 +1459,26 @@ impl MessagingSession {
             .ok_or_else(|| {
                 crate::MessagingError::Invalid(format!("no session keys for peer {peer_id}"))
             })
+    }
+
+    /// urgent-rx: drop every stale pending initiation and
+    /// return the peer ids, so the app can re-drive them
+    /// (fresh deposit/dial) instead of a dead pending
+    /// handshake suppressing initiation forever.
+    pub fn expire_stale_pending_handshakes(&self) -> Vec<String> {
+        let now = now_millis();
+        let Ok(mut pending) = self.pending_handshakes.lock() else {
+            return Vec::new();
+        };
+        let stale: Vec<String> = pending
+            .iter()
+            .filter(|(_, entry)| pending_handshake_stale(entry.created_millis, now))
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in &stale {
+            pending.remove(peer);
+        }
+        stale
     }
 
     /// Whether a ratchet session exists for `peer_id`.
@@ -1584,6 +1761,32 @@ impl MessagingSession {
             .and_then(|groups| groups.get(&group_id).map(|group| group.epoch))
     }
 
+    /// DAG binding the group's current epoch key was
+    /// derived under, if this epoch is DAG-bound.
+    #[must_use]
+    pub fn group_epoch_binding(&self, group_id: Uuid) -> Option<EpochKeyBinding> {
+        self.groups
+            .lock()
+            .ok()
+            .and_then(|groups| groups.get(&group_id).and_then(|g| g.epoch_binding.clone()))
+    }
+
+    /// Bind a freshly created group's epoch-0 secret to
+    /// the DAG membership ancestry (genesis + invites)
+    /// before first distribution, so the usable key is
+    /// `derive_epoch_key(secret, dag_id, binding)`.
+    /// Returns `false` for an unknown group or an epoch
+    /// already bound differently (never forks mid-epoch).
+    ///
+    /// # Errors
+    /// Returns an error only on lock poisoning.
+    pub fn bind_group_epoch_key(&self, group_id: Uuid, binding: EpochKeyBinding) -> Result<bool> {
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        Ok(groups
+            .get_mut(&group_id)
+            .is_some_and(|group| group.bind_epoch_key(binding)))
+    }
+
     /// Encrypt a group message under the group's current key.
     /// Returns `(epoch, ciphertext)`; the AAD binds the group id
     /// and epoch (v2), so a ciphertext cannot be replayed under a
@@ -1648,6 +1851,25 @@ impl MessagingSession {
     /// Returns an error when the group or the member's ratchet
     /// session is unknown, or encryption fails.
     pub fn distribute_group_key(&self, group_id: Uuid, member_id: &str) -> Result<(u32, Vec<u8>)> {
+        self.distribute_group_key_bound(group_id, member_id, false)
+    }
+
+    /// [`Self::distribute_group_key`] with the recipient's
+    /// `dag_epoch_key` capability: a capable recipient of
+    /// a DAG-bound epoch receives secret + binding and
+    /// derives the usable key; a legacy/unknown recipient
+    /// receives the usable key raw in the original form,
+    /// so mixed-version groups share the epoch key and old
+    /// builds never see the secret.
+    ///
+    /// # Errors
+    /// As [`Self::distribute_group_key`].
+    pub fn distribute_group_key_bound(
+        &self,
+        group_id: Uuid,
+        member_id: &str,
+        recipient_bound_capable: bool,
+    ) -> Result<(u32, Vec<u8>)> {
         let (epoch, group) = {
             let groups = self.groups.lock().map_err(|e| lock_error(&e))?;
             let Some(group) = groups.get(&group_id) else {
@@ -1680,7 +1902,11 @@ impl MessagingSession {
         // learns which group this is only from the group-key-sealed
         // metadata, never from a plaintext frame field.
         let mut ratchet = ratchet.lock().map_err(|e| lock_error(&e))?;
-        let message = group.distribute_key_for(&mut ratchet, b"aether group-key v2")?;
+        let message = group.distribute_key_for_bound(
+            &mut ratchet,
+            b"aether group-key v2",
+            recipient_bound_capable,
+        )?;
         Ok((epoch, message.to_bytes()))
     }
 
@@ -1724,27 +1950,54 @@ impl MessagingSession {
                 "no ratchet session established for peer {sender_id}; cannot receive their group key"
             )));
         };
-        let key = {
+        let received = {
             let mut ratchet = ratchet.lock().map_err(|e| lock_error(&e))?;
-            GroupSession::receive_distributed_key(&message, &mut ratchet, b"aether group-key v2")?
+            GroupSession::receive_distributed_epoch_key(
+                &message,
+                &mut ratchet,
+                b"aether group-key v2",
+            )?
         };
+        self.install_received_group_key(group_id, epoch, sender_id, received)
+    }
+
+    /// Shared install for both distribution forms: never
+    /// downgrades the epoch, and never lets a same-epoch
+    /// re-distribution fork a DAG-bound epoch onto a
+    /// different (or legacy) binding — the installed bound
+    /// key is already held, so a differing same-epoch
+    /// frame can only be a fork attempt or a stale
+    /// redistributor; the next owner/admin rotation is
+    /// the way to a new binding.
+    fn install_received_group_key(
+        &self,
+        group_id: Uuid,
+        epoch: u32,
+        sender_id: &str,
+        received: ReceivedEpochKey,
+    ) -> Result<()> {
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        if let Some(existing) = groups.get(&group_id) {
+            if epoch < existing.epoch {
+                return Err(crate::MessagingError::Invalid(format!(
+                    "group key epoch {epoch} is older than the installed epoch"
+                )));
+            }
+            if epoch == existing.epoch
+                && existing.epoch_binding.is_some()
+                && received.binding != existing.epoch_binding
+            {
+                return Err(crate::MessagingError::Invalid(
+                    "same-epoch group key frame would fork the DAG-bound epoch key".into(),
+                ));
+            }
+        }
         let mut group = GroupSession::new(
             group_id,
             vec![self.local_peer_id.clone(), sender_id.to_string()],
         );
         group.epoch = epoch;
-        group.group_key = key;
-        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
-        // Re-check under the lock: a newer epoch may have been
-        // installed while the ratchet decrypt ran.
-        if groups
-            .get(&group_id)
-            .is_some_and(|existing| epoch < existing.epoch)
-        {
-            return Err(crate::MessagingError::Invalid(format!(
-                "group key epoch {epoch} is older than the installed epoch"
-            )));
-        }
+        group.install_received(received);
         // Preserve the known member list on re-distribution
         // instead of collapsing it to [us, sender].
         if let Some(existing) = groups.get(&group_id) {
@@ -1814,6 +2067,26 @@ impl MessagingSession {
         ratchet_bytes: &[u8],
         metadata_ciphertext: &[u8],
     ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
+        let (received, metadata) =
+            self.open_group_key_frame_bound(sender_id, ratchet_bytes, metadata_ciphertext)?;
+        Ok((received.usable_key, metadata))
+    }
+
+    /// [`Self::open_group_key_frame`] keeping the full
+    /// received form: for a DAG-bound epoch the metadata
+    /// is sealed under the *derived usable key*, and the
+    /// returned secret + binding are what
+    /// [`Self::install_group_key_bound`] installs so this
+    /// device can redistribute the bound form onward.
+    ///
+    /// # Errors
+    /// As [`Self::open_group_key_frame`].
+    pub fn open_group_key_frame_bound(
+        &self,
+        sender_id: &str,
+        ratchet_bytes: &[u8],
+        metadata_ciphertext: &[u8],
+    ) -> Result<(ReceivedEpochKey, Vec<u8>)> {
         self.reject_self_peer(sender_id)?;
         let message =
             RatchetMessage::from_bytes(ratchet_bytes).map_err(crate::MessagingError::Crypto)?;
@@ -1822,14 +2095,21 @@ impl MessagingSession {
                 "no ratchet session established for peer {sender_id}; cannot receive their group key"
             )));
         };
-        let key = {
+        let received = {
             let mut ratchet = ratchet.lock().map_err(|e| lock_error(&e))?;
-            GroupSession::receive_distributed_key(&message, &mut ratchet, b"aether group-key v2")?
+            GroupSession::receive_distributed_epoch_key(
+                &message,
+                &mut ratchet,
+                b"aether group-key v2",
+            )?
         };
-        let metadata =
-            aether_crypto::aead::decrypt(&key, metadata_ciphertext, b"aether group metadata v2")
-                .map_err(crate::MessagingError::Crypto)?;
-        Ok((key, metadata))
+        let metadata = aether_crypto::aead::decrypt(
+            &received.usable_key,
+            metadata_ciphertext,
+            b"aether group metadata v2",
+        )
+        .map_err(crate::MessagingError::Crypto)?;
+        Ok((received, metadata))
     }
 
     /// Install a group key opened by [`Self::open_group_key_frame`]
@@ -1845,32 +2125,32 @@ impl MessagingSession {
         sender_id: &str,
         key: Zeroizing<[u8; 32]>,
     ) -> Result<()> {
+        self.install_group_key_bound(group_id, epoch, sender_id, ReceivedEpochKey::legacy(key))
+    }
+
+    /// Install a received epoch key (either form) opened
+    /// by [`Self::open_group_key_frame_bound`] after the
+    /// caller validated its sealed metadata. Never
+    /// downgrades the epoch and never forks a bound epoch
+    /// at the same epoch (see
+    /// `install_received_group_key`); same-epoch
+    /// re-distribution of the same binding is the normal
+    /// recovery path and stays allowed, and the app layer
+    /// gates *who* may distribute at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the epoch would downgrade/fork
+    /// or the group table lock is poisoned.
+    pub fn install_group_key_bound(
+        &self,
+        group_id: Uuid,
+        epoch: u32,
+        sender_id: &str,
+        received: ReceivedEpochKey,
+    ) -> Result<()> {
         self.reject_self_peer(sender_id)?;
-        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
-        // Never downgrade: a replayed key frame from an older
-        // epoch (e.g. from a since-removed member) must not
-        // replace the current key. Same-epoch re-distribution
-        // is the normal recovery path and stays allowed; the
-        // app layer gates *who* may distribute at all.
-        if groups
-            .get(&group_id)
-            .is_some_and(|existing| epoch < existing.epoch)
-        {
-            return Err(crate::MessagingError::Invalid(format!(
-                "group key epoch {epoch} is older than the installed epoch"
-            )));
-        }
-        let mut group = GroupSession::new(
-            group_id,
-            vec![self.local_peer_id.clone(), sender_id.to_string()],
-        );
-        group.epoch = epoch;
-        group.group_key = key;
-        if let Some(existing) = groups.get(&group_id) {
-            group.members.clone_from(&existing.members);
-        }
-        groups.insert(group_id, group);
-        Ok(())
+        self.install_received_group_key(group_id, epoch, sender_id, received)
     }
 
     /// Decrypt a group message without knowing its group in
@@ -1913,13 +2193,28 @@ impl MessagingSession {
     ///
     /// Returns an error when the group is unknown.
     pub fn add_group_member(&self, group_id: Uuid, member_id: &str) -> Result<u32> {
+        self.add_group_member_bound(group_id, member_id, None)
+    }
+
+    /// [`Self::add_group_member`] rotating under the
+    /// post-add DAG `binding` (the caller appends the DAG
+    /// invite first, then rotates, then distributes).
+    ///
+    /// # Errors
+    /// Returns an error when the group is unknown.
+    pub fn add_group_member_bound(
+        &self,
+        group_id: Uuid,
+        member_id: &str,
+        binding: Option<EpochKeyBinding>,
+    ) -> Result<u32> {
         let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
         let Some(group) = groups.get_mut(&group_id) else {
             return Err(crate::MessagingError::Invalid(format!(
                 "unknown group {group_id}"
             )));
         };
-        group.add_member(member_id);
+        group.add_member_bound(member_id, binding);
         Ok(group.epoch)
     }
 
@@ -1931,13 +2226,29 @@ impl MessagingSession {
     ///
     /// Returns an error when the group is unknown.
     pub fn remove_group_member(&self, group_id: Uuid, member_id: &str) -> Result<u32> {
+        self.remove_group_member_bound(group_id, member_id, None)
+    }
+
+    /// [`Self::remove_group_member`] rotating under the
+    /// post-removal DAG `binding` (the caller appends the
+    /// DAG ban first, then rotates, then distributes to
+    /// the remaining members only).
+    ///
+    /// # Errors
+    /// Returns an error when the group is unknown.
+    pub fn remove_group_member_bound(
+        &self,
+        group_id: Uuid,
+        member_id: &str,
+        binding: Option<EpochKeyBinding>,
+    ) -> Result<u32> {
         let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
         let Some(group) = groups.get_mut(&group_id) else {
             return Err(crate::MessagingError::Invalid(format!(
                 "unknown group {group_id}"
             )));
         };
-        group.remove_member(member_id);
+        group.remove_member_bound(member_id, binding);
         Ok(group.epoch)
     }
 
@@ -1985,11 +2296,27 @@ impl MessagingSession {
         old_member_id: &str,
         new_member_id: &str,
     ) -> Result<Option<u32>> {
+        self.replace_group_member_bound(group_id, old_member_id, new_member_id, None)
+    }
+
+    /// [`Self::replace_group_member`] rotating under
+    /// `binding` when supplied; identity succession with
+    /// no new DAG ancestry preserves the existing binding.
+    ///
+    /// # Errors
+    /// Returns an error only on lock poisoning.
+    pub fn replace_group_member_bound(
+        &self,
+        group_id: Uuid,
+        old_member_id: &str,
+        new_member_id: &str,
+        binding: Option<EpochKeyBinding>,
+    ) -> Result<Option<u32>> {
         let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
         let Some(group) = groups.get_mut(&group_id) else {
             return Ok(None);
         };
-        if group.replace_member(old_member_id, new_member_id) {
+        if group.replace_member_bound(old_member_id, new_member_id, binding) {
             Ok(Some(group.epoch))
         } else {
             Ok(None)
@@ -3088,6 +3415,32 @@ impl MessagingSession {
         conversation_id: Uuid,
         frame: CustomFrame,
     ) -> Result<()> {
+        self.send_custom_frame_via_node_with(
+            node,
+            addr,
+            conversation_id,
+            frame,
+            aether_p2p::ChannelPurpose::Messaging,
+            aether_p2p::DialIntent::Background,
+        )
+        .await
+    }
+
+    /// slice2: custom frame with explicit stream purpose
+    /// and dial intent (own-device sync = DeviceSync).
+    ///
+    /// # Errors
+    /// Returns an error when `frame.kind` is blank, there is no
+    /// ratchet session for the peer, or the transport fails.
+    pub async fn send_custom_frame_via_node_with(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        frame: CustomFrame,
+        purpose: aether_p2p::ChannelPurpose,
+        intent: aether_p2p::DialIntent,
+    ) -> Result<()> {
         if frame.kind.trim().is_empty() {
             return Err(crate::MessagingError::Invalid(
                 "custom frame kind must not be empty".to_string(),
@@ -3096,7 +3449,7 @@ impl MessagingSession {
         let peer_id = addr.id.to_string();
         let envelope = Envelope::for_custom(self.local_peer_id.clone(), conversation_id, frame);
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
-        node.send_to(addr, &bytes).await?;
+        node.send_to_with(addr, &bytes, purpose, intent).await?; // slice2
         Ok(())
     }
 
@@ -3650,6 +4003,7 @@ mod tests {
         let incoming1 = IncomingFrame {
             peer: alice_endpoint,
             payload: frame1.to_bytes(),
+            purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
         };
         // handle_frame rejects handshake frames outright.
         assert!(session_b.handle_frame(incoming1.clone()).is_err());
@@ -3668,6 +4022,7 @@ mod tests {
         let incoming2 = IncomingFrame {
             peer: bob_endpoint,
             payload: reply.to_bytes(),
+            purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
         };
         assert!(
             session_a
@@ -3734,6 +4089,88 @@ mod tests {
         assert!(
             session_b
                 .decrypt_group_message(group.id, epoch2, &ciphertext2)
+                .is_err()
+        );
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn dag_bound_epoch_key_live_distribution_and_rotation() {
+        let (store_a, path_a) = temp_store("group-bound-a");
+        let (store_b, path_b) = temp_store("group-bound-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let group = session_a.create_group("Team", vec!["bob".into()]).unwrap();
+        let binding1 = EpochKeyBinding::new("ab".repeat(32), [1u8; 32]).unwrap();
+        assert!(
+            session_a
+                .bind_group_epoch_key(group.id, binding1.clone())
+                .unwrap()
+        );
+        assert_eq!(session_a.group_epoch_binding(group.id), Some(binding1));
+
+        // Capable recipient gets secret+binding, derives the
+        // usable key, and reads group messages + metadata
+        // sealed under the derived key.
+        let (epoch, key_bytes) = session_a
+            .distribute_group_key_bound(group.id, "bob", true)
+            .unwrap();
+        let (meta_epoch, metadata_ct) = session_a
+            .seal_group_metadata(group.id, b"metadata")
+            .unwrap();
+        assert_eq!(meta_epoch, epoch);
+        let (received, metadata) = session_b
+            .open_group_key_frame_bound("alice", &key_bytes, &metadata_ct)
+            .unwrap();
+        assert_eq!(metadata, b"metadata");
+        assert!(received.binding.is_some() && received.epoch_secret.is_some());
+        session_b
+            .install_group_key_bound(group.id, epoch, "alice", received)
+            .unwrap();
+        let (epoch, ciphertext) = session_a
+            .encrypt_group_message(group.id, b"bound hello")
+            .unwrap();
+        assert_eq!(
+            session_b
+                .decrypt_group_message(group.id, epoch, &ciphertext)
+                .unwrap()
+                .as_slice(),
+            b"bound hello"
+        );
+
+        // Rotation under a new binding (membership change):
+        // bob installs epoch+1 bound to the new ancestry.
+        let binding2 = EpochKeyBinding::new("ab".repeat(32), [2u8; 32]).unwrap();
+        let new_epoch = session_a
+            .add_group_member_bound(group.id, "carol", Some(binding2.clone()))
+            .unwrap();
+        assert_eq!(new_epoch, epoch + 1);
+        let (epoch2, key_bytes2) = session_a
+            .distribute_group_key_bound(group.id, "bob", true)
+            .unwrap();
+        session_b
+            .receive_group_key(group.id, epoch2, "alice", &key_bytes2)
+            .unwrap();
+        assert_eq!(session_b.group_epoch_binding(group.id), Some(binding2));
+        let (epoch2, ciphertext2) = session_a
+            .encrypt_group_message(group.id, b"after rotation")
+            .unwrap();
+        assert_eq!(
+            session_b
+                .decrypt_group_message(group.id, epoch2, &ciphertext2)
+                .unwrap()
+                .as_slice(),
+            b"after rotation"
+        );
+
+        // Same-epoch legacy re-distribution cannot fork the
+        // bound epoch onto the raw form.
+        let (epoch3, legacy_bytes) = session_a.distribute_group_key(group.id, "bob").unwrap();
+        assert_eq!(epoch3, epoch2);
+        assert!(
+            session_b
+                .receive_group_key(group.id, epoch3, "alice", &legacy_bytes)
                 .is_err()
         );
         cleanup(&path_a);
@@ -4125,6 +4562,7 @@ mod tests {
             let incoming = IncomingFrame {
                 peer: node_a.id(),
                 payload: frame1.to_bytes(),
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             };
             session_b
                 .handle_handshake_frame(
@@ -4141,6 +4579,7 @@ mod tests {
         let incoming2 = IncomingFrame {
             peer: node_b.id(),
             payload: frame2.to_bytes(),
+            purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
         };
         assert!(
             session_a
@@ -4201,6 +4640,7 @@ mod tests {
                     IncomingFrame {
                         peer: node_a.id(),
                         payload: frame1.to_bytes(),
+                        purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
                     },
                     &identity_a.kem_public(),
                     &identity_a.signing_public(),
@@ -4212,6 +4652,7 @@ mod tests {
                     IncomingFrame {
                         peer: node_b.id(),
                         payload: frame2.to_bytes(),
+                        purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
                     },
                     &identity_b.kem_public(),
                     &identity_b.signing_public(),
@@ -4221,6 +4662,7 @@ mod tests {
             let frame = IncomingFrame {
                 peer: node_a.id(),
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             };
             (
                 session_b
@@ -4271,6 +4713,7 @@ mod tests {
             let frame = IncomingFrame {
                 peer: node_b.id(),
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             };
             let handled = session_a.handle_frame(frame).unwrap();
             assert!(handled.message.is_none());
@@ -4308,6 +4751,7 @@ mod tests {
                 let frame = IncomingFrame {
                     peer: node_b.id(),
                     payload: bytes,
+                    purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
                 };
                 session_a.handle_frame(frame).unwrap()
             };
@@ -4416,6 +4860,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         let message = handled.message.expect("message");
@@ -4431,6 +4876,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4464,6 +4910,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: bob_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4502,6 +4949,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         let message = handled.message.expect("message");
@@ -4518,6 +4966,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4558,6 +5007,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         let message = handled.message.expect("message");
@@ -4576,6 +5026,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: bob_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4603,6 +5054,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert!(matches!(
@@ -4661,6 +5113,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4721,6 +5174,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: pair.bob_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4759,6 +5213,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: pair.bob_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4795,6 +5250,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: pair.alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4834,6 +5290,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: pair.bob_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(
@@ -4873,6 +5330,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         let message = handled.message.expect("message");
@@ -4887,6 +5345,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert!(handled.message.is_none());
@@ -4912,6 +5371,7 @@ mod tests {
             .handle_frame(IncomingFrame {
                 peer: alice_endpoint,
                 payload: bytes,
+                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
             })
             .unwrap();
         assert_eq!(handled.custom, Some(custom));
@@ -5293,6 +5753,166 @@ mod tests {
     }
 
     #[test]
+    fn glare_refused_initiate_retransmission_resends_winning_initiate() {
+        // The winning Initiate back-deposit/dial is lost, so
+        // the loser retransmits its (refused) Initiate. That
+        // retransmission must re-elicit the winning Initiate,
+        // not Err as a replay — otherwise neither side ever
+        // re-sends and first contact livelocks.
+        let (store_a, path_a) = temp_store("glare-retransmit-a");
+        let (store_b, path_b) = temp_store("glare-retransmit-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let initiate_a = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let initiate_b = session_b
+            .establish_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap();
+        let resent = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap();
+        assert_eq!(resent.payload(), initiate_a.payload());
+        // Winning Initiate lost in transit; Bob retransmits.
+        let resent_again = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .expect("glare-refused retransmission must re-send the winning Initiate");
+        assert_eq!(resent_again.payload(), initiate_a.payload());
+        assert!(!session_a.has_session("bob"));
+        // Convergence from the re-sent Initiate still works,
+        // and only then is Bob's refused Initiate a replay.
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &resent_again,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .unwrap();
+        assert!(session_a.has_session("bob") && session_b.has_session("alice"));
+        assert!(
+            session_a
+                .accept_session(
+                    "bob",
+                    &identity_b.kem_public(),
+                    &identity_b.signing_public(),
+                    &initiate_b,
+                )
+                .is_err(),
+            "refused Initiate after convergence must not reinstall"
+        );
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    /// urgent-rx: a stale pending initiation must not win
+    /// glare forever — the Initiate that actually arrived
+    /// is accepted (re-driven), and expire API drops stale
+    /// pendings for app re-drive.
+    #[test]
+    fn stale_pending_handshake_expires_and_loses_glare() {
+        assert!(!pending_handshake_stale(
+            1_000,
+            1_000 + PENDING_HANDSHAKE_TTL_MILLIS - 1
+        ));
+        assert!(pending_handshake_stale(
+            1_000,
+            1_000 + PENDING_HANDSHAKE_TTL_MILLIS
+        ));
+        let (store_a, path_a) = temp_store("glare-stale-a");
+        let (store_b, path_b) = temp_store("glare-stale-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        // Alice (glare winner by id) initiated long ago; her
+        // pending handshake is stale when Bob's Initiate lands.
+        let _initiate_a = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        session_a
+            .pending_handshakes
+            .lock()
+            .unwrap()
+            .get_mut("bob")
+            .unwrap()
+            .created_millis = now_millis().saturating_sub(PENDING_HANDSHAKE_TTL_MILLIS + 1);
+        let initiate_b = session_b
+            .establish_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap();
+        let reply = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap();
+        assert!(
+            matches!(reply, HandshakeFrame::Respond(_)),
+            "stale pending must yield: arrived Initiate accepted, not refused"
+        );
+        assert!(session_a.has_session("bob"));
+        session_b
+            .complete_session("alice", &identity_a.signing_public(), &reply)
+            .unwrap();
+        assert_eq!(
+            session_a.session_handshake_hash("bob").unwrap(),
+            session_b.session_handshake_hash("alice").unwrap()
+        );
+        // Expire API: a fresh pending survives, a backdated
+        // one is dropped and reported for re-drive.
+        let _again = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        assert!(session_a.expire_stale_pending_handshakes().is_empty());
+        session_a
+            .pending_handshakes
+            .lock()
+            .unwrap()
+            .get_mut("bob")
+            .unwrap()
+            .created_millis = now_millis().saturating_sub(PENDING_HANDSHAKE_TTL_MILLIS + 1);
+        assert_eq!(
+            session_a.expire_stale_pending_handshakes(),
+            vec!["bob".to_string()]
+        );
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
     fn simultaneous_rekey_glare_converges_and_messages_continue() {
         let (store_a, path_a) = temp_store("glare-rekey-a");
         let (store_b, path_b) = temp_store("glare-rekey-b");
@@ -5342,6 +5962,300 @@ mod tests {
             session_b.session_handshake_hash("alice").unwrap()
         );
         assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    // urgent-rx-p13: typed handshake outcome. A deposit
+    // re-ingest loop must be breakable by matching the
+    // error variant / failure class, never by matching
+    // the Display string.
+    #[test]
+    fn urgent_rx_p13_most_recent_initiate_retransmission_returns_cached_respond() {
+        let (store_a, path_a) = temp_store("p13-retransmit-a");
+        let (store_b, path_b) = temp_store("p13-retransmit-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let frame1 = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        let resent = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .expect("most-recent retransmission gets the cached Respond, not an error");
+        assert!(matches!(resent, HandshakeFrame::Respond(_)));
+        assert_eq!(resent.payload(), respond.payload());
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn urgent_rx_p13_older_replayed_initiate_is_typed_replayed_initiate() {
+        let (store_a, path_a) = temp_store("p13-replay-a");
+        let (store_b, path_b) = temp_store("p13-replay-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let frame1_old = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let respond_old = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1_old,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond_old)
+            .unwrap();
+        // A fresh handshake supersedes; the old Initiate is
+        // now an older replay, not the most recent one.
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let err = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1_old,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::MessagingError::ReplayedInitiate { peer_id } if peer_id == "alice"
+            ),
+            "older replay must be typed ReplayedInitiate, got: {err:?}"
+        );
+        assert_eq!(
+            err.handshake_failure_class(),
+            crate::HandshakeFailureClass::ReplayConverged
+        );
+        assert!(session_b.has_session("alice"));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn urgent_rx_p13_glare_refused_after_convergence_is_typed_glare_converged() {
+        let (store_a, path_a) = temp_store("p13-glare-a");
+        let (store_b, path_b) = temp_store("p13-glare-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        // "alice" < "bob": Alice's initiation survives glare.
+        let initiate_a = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let initiate_b = session_b
+            .establish_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap();
+        let resent = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap();
+        assert_eq!(resent.payload(), initiate_a.payload());
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &resent,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .unwrap();
+        assert!(session_a.has_session("bob") && session_b.has_session("alice"));
+        // Converged: Bob's refused Initiate re-delivered is
+        // typed GlareConverged, distinct from an accepted
+        // replay, and must not reinstall his ratchet.
+        let err = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::MessagingError::GlareConverged { peer_id } if peer_id == "bob"
+            ),
+            "glare-refused after convergence must be typed GlareConverged, got: {err:?}"
+        );
+        assert_eq!(
+            err.handshake_failure_class(),
+            crate::HandshakeFailureClass::ReplayConverged
+        );
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn urgent_rx_p13_prekey_trailer_without_store_is_transient() {
+        use crate::prekeys::{PrekeyStore, encapsulate_to_bundle};
+        let (store_a, path_a) = temp_store("p13-prekey-nostore-a");
+        let (store_b, path_b) = temp_store("p13-prekey-nostore-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let now = now_millis();
+        let mut prekeys = PrekeyStore::new(&identity_b, now);
+        let bundle = prekeys.bundle(&identity_b, now, 3).unwrap();
+        let prekey = encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
+        let frame1 = session_a
+            .establish_session_with_prekey(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                Some(prekey),
+            )
+            .unwrap();
+        // No store installed on Bob yet (e.g. deposit ingested
+        // before startup finished installing it): transient,
+        // the same frame must succeed once the store lands.
+        let err = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::MessagingError::Transient(_)),
+            "prekey trailer with no store must be typed Transient, got: {err:?}"
+        );
+        assert_eq!(
+            err.handshake_failure_class(),
+            crate::HandshakeFailureClass::Transient
+        );
+        assert!(!session_b.has_session("alice"));
+        session_b.set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}));
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .expect("same Initiate accepts once the prekey store is installed");
+        assert!(matches!(respond, HandshakeFrame::Respond(_)));
+        assert!(session_b.has_session("alice"));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn urgent_rx_p13_prekey_trial_decap_unknown_prekey_is_transient() {
+        use crate::prekeys::{PrekeyStore, encapsulate_to_bundle};
+        let (store_a, path_a) = temp_store("p13-prekey-unknown-a");
+        let (store_b, path_b) = temp_store("p13-prekey-unknown-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let now = now_millis();
+        let mut prekeys = PrekeyStore::new(&identity_b, now);
+        let bundle = prekeys.bundle(&identity_b, now, 3).unwrap();
+        session_b.set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}));
+        // Two distinct Initiates encapsulating to the same
+        // one-time prekey: the first accept consumes it, the
+        // second trial-decapsulates against a missing secret.
+        let prekey1 = encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
+        let frame1 = session_a
+            .establish_session_with_prekey(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                Some(prekey1),
+            )
+            .unwrap();
+        session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        let prekey2 = encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
+        let frame2 = session_a
+            .establish_session_with_prekey(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                Some(prekey2),
+            )
+            .unwrap();
+        let err = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::MessagingError::Transient(_)),
+            "trial-decap against a missing prekey must be typed Transient, got: {err:?}"
+        );
+        assert_eq!(
+            err.handshake_failure_class(),
+            crate::HandshakeFailureClass::Transient
+        );
+        assert!(session_b.has_session("alice"));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn urgent_rx_p13_forged_initiate_is_permanent_invalid() {
+        let (store_a, path_a) = temp_store("p13-forged-a");
+        let (store_b, path_b) = temp_store("p13-forged-b");
+        let (_session_a, identity_a, session_b, _identity_b) = two_sessions(&store_a, &store_b);
+        let forged = HandshakeFrame::Initiate(vec![7u8; 512]);
+        let err = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &forged,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.handshake_failure_class(),
+            crate::HandshakeFailureClass::PermanentInvalid,
+            "forged Initiate must classify permanent-invalid, got: {err:?}"
+        );
+        assert!(!session_b.has_session("alice"));
         cleanup(&path_a);
         cleanup(&path_b);
     }

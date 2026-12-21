@@ -28,6 +28,14 @@
 //!   device that dialled.
 //! - A call that could not even be set up (no address, no
 //!   permission, media setup failure) is `Failed`.
+//! - slice6: a connected call that dies of a media error
+//!   (MERROR) or transport loss is also `Failed` (duration
+//!   kept), never a clean `Completed`. Subcall decline
+//!   model (forgiving, kept): one device declining never
+//!   ends a fork while another device still rings; only
+//!   when every leg settles unanswered does the call end,
+//!   and an explicit decline among the legs surfaces as
+//!   `Declined` in history even if other legs failed.
 //!
 //! The whole book is identity-level, not per-device: a
 //! finished incoming call syncs to our own linked devices
@@ -138,17 +146,41 @@ pub enum CallEndReason {
     /// cancelled by that fact (own-device sync), not by
     /// the caller giving up.
     AnsweredElsewhere,
+    // slice6: connected call died of a media error
+    /// (MERROR) — Failed outcome, never Completed.
+    /// Media pipeline/codec failure.
+    MediaError,
+    // slice6: transport died / reconnect window expired.
+    /// Transport lost after connect (or while connecting).
+    TransportLost,
+    // slice6: subcall (multi-device fork) decline surface:
+    /// at least one device explicitly declined and no leg
+    /// answered — recorded Declined even when other legs
+    /// merely failed (forgiving aggregation, see below).
+    /// Every subcall leg settled; a decline was among them.
+    SubcallDeclined,
 }
 
 /// Derive the recorded outcome from direction, whether media
 /// ever connected, and why it ended. A connected call is
-/// always `Completed`, however it ended.
+/// `Completed` — except slice6 media-error / transport-lost
+/// endings, which are honestly `Failed` with their real
+/// duration kept on the record.
 #[must_use]
 pub fn derive_outcome(
     direction: HistoryDirection,
     connected: bool,
     reason: CallEndReason,
 ) -> CallOutcome {
+    // slice6: MERROR / transport death is Failed even
+    // after media connected; a clean hangup after connect
+    // stays Completed.
+    if matches!(
+        reason,
+        CallEndReason::MediaError | CallEndReason::TransportLost
+    ) {
+        return CallOutcome::Failed;
+    }
     if connected {
         return CallOutcome::Completed;
     }
@@ -161,6 +193,8 @@ pub fn derive_outcome(
         ) => CallOutcome::Declined,
         (HistoryDirection::Incoming, _) => CallOutcome::Missed,
         (HistoryDirection::Outgoing, CallEndReason::PeerDeclined) => CallOutcome::Declined,
+        // slice6: subcall decline surfaces as Declined.
+        (HistoryDirection::Outgoing, CallEndReason::SubcallDeclined) => CallOutcome::Declined,
         (HistoryDirection::Outgoing, CallEndReason::PeerBusy) => CallOutcome::Busy,
         (HistoryDirection::Outgoing, _) => CallOutcome::NoAnswer,
     }
@@ -1213,6 +1247,22 @@ mod tests {
             CallOutcome::AnsweredElsewhere
         );
         assert!(!CallOutcome::AnsweredElsewhere.is_missed());
+        // slice6: MERROR / transport loss after connect is
+        // Failed, not Completed; subcall decline surfaces.
+        for reason in [R::MediaError, R::TransportLost] {
+            assert_eq!(
+                derive_outcome(D::Outgoing, true, reason),
+                CallOutcome::Failed
+            );
+            assert_eq!(
+                derive_outcome(D::Incoming, true, reason),
+                CallOutcome::Failed
+            );
+        }
+        assert_eq!(
+            derive_outcome(D::Outgoing, false, R::SubcallDeclined),
+            CallOutcome::Declined
+        );
     }
 
     fn elsewhere_event(id: u128, started: u64) -> AnsweredElsewhereEvent {

@@ -28,14 +28,17 @@
 
 pub mod call_history;
 pub mod capabilities;
+pub mod channel_dht;
 pub mod channel_history;
 pub mod channels;
 pub mod channels_v2;
 pub mod chat_export;
 pub mod chat_organization;
 pub mod contact;
+pub mod content_index;
 pub mod conversation_dag;
 pub mod cover;
+pub mod dag_checkpoint;
 pub mod delete;
 pub mod delivery_planner;
 pub mod device_membership_dht;
@@ -72,6 +75,7 @@ pub mod prekeys;
 pub mod presence;
 pub mod queue;
 pub mod read_state;
+pub mod revocation_dht; // slice4:
 pub mod roles;
 pub mod route_hops;
 pub mod saved;
@@ -144,7 +148,10 @@ pub use folders::{
     remove_from_folder, rename_folder, reorder_folder, save_folder_table, set_folder_pinned,
     set_folder_rules, validate_folder_name,
 };
-pub use group::{GroupSession, group_message_signing_bytes};
+pub use group::{
+    EpochKeyBinding, GroupSession, ReceivedEpochKey, group_message_signing_bytes,
+    group_message_signing_bytes_v2,
+};
 pub use key_rotation::{
     AppliedKeyRotation, DEFAULT_ROTATION_TTL_MILLIS, KEY_ROTATION_GOSSIP_KIND,
     KEY_ROTATION_MAILBOX_KIND, KEY_ROTATION_REQUEST_PREFIX, KEY_ROTATION_STATEMENT_PREFIX,
@@ -199,6 +206,12 @@ pub use presence::{
     PresenceHeartbeat, PresencePrivacy, PresenceState, PresenceStatus, PresenceTracker,
 };
 pub use queue::{ONLINE_RETRY_WINDOW_MILLIS, OnlineRetryQueue};
+pub use revocation_dht::{
+    CachedRevocation, FanoutDecision, MAX_REVOKED_ENTRIES, REVOCATION_CACHE_TTL_MILLIS,
+    REVOCATION_LIST_TTL_MILLIS, REVOCATION_SLOT, RevocationCache, RevocationFetch, RevocationList,
+    RevokedEntry, build_revocation_list, fetch_revocation_list, parse_revocation_list,
+    publish_revocation_list,
+};
 pub use route_hops::{
     HOP_RETENTION_MILLIS, HopOutcome, HopScope, MAX_HOPS_PER_MESSAGE, MAX_TRACKED_MESSAGES,
     MessageHops, RouteHop, RouteHopBook,
@@ -233,10 +246,15 @@ pub use transfer::{
     TransferProgress, chunk_media, reassemble_media, reassemble_media_to_writer,
 };
 pub use trust::{
-    DeviceDecision, DeviceListOutcome, DiscardReason, MAX_REVOKED_DEVICES_PER_IDENTITY,
+    CredentialStatus, DEVICE_CREDENTIAL_MAX_SKEW_MILLIS, DEVICE_CREDENTIAL_MAX_TTL_MILLIS,
+    DEVICE_CREDENTIAL_RENEWAL_WINDOW_MILLIS, DEVICE_CREDENTIAL_TTL_MILLIS, DeviceCredential,
+    DeviceCredentialWindow, DeviceDecision, DeviceListOutcome, DiscardReason, GroupMemberGate,
+    MAX_AUTHORIZED_DEVICES_PER_IDENTITY, MAX_BANNED_DEVICES_PER_IDENTITY,
+    MAX_DEVICE_CREDENTIALS_PER_IDENTITY, MAX_REVOKED_DEVICES_PER_IDENTITY,
     MAX_TRUST_FINGERPRINT_LEN, MAX_TRUST_ID_LEN, MAX_TRUST_RECORDS, ObserveOutcome,
-    RequestAdmission, RevokedDevice, TRUST_REQUEST_MAX_FUTURE_SKEW_MILLIS, TrustBook, TrustLevel,
-    TrustRecord,
+    RequestAdmission, RevocationOutcome, RevokedDevice, TRUST_REQUEST_MAX_FUTURE_SKEW_MILLIS,
+    TrustBook, TrustLevel, TrustRecord, TrustSyncSnapshot, credential_status,
+    revocation_content_hash,
 };
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,
@@ -296,6 +314,44 @@ pub enum MessagingError {
     /// The envelope or message was malformed.
     #[error("invalid message: {0}")]
     Invalid(String),
+    // urgent-rx-p13: typed handshake outcomes, classified
+    // exactly at the `accept_session` source sites so a
+    // first-contact deposit consumer can decide
+    // processed/retry by matching the variant (or
+    // [`MessagingError::handshake_failure_class`]), never by
+    // matching the Display string. No wire change.
+    /// An Initiate already accepted from this peer was
+    /// re-delivered after a newer handshake superseded it
+    /// (a retransmission of the most recent Initiate is
+    /// not an error: it returns the cached Respond). The
+    /// installed session already converged past this
+    /// frame; re-delivering it can never succeed.
+    #[error("replayed initiate handshake frame from peer {peer_id} refused")]
+    ReplayedInitiate {
+        /// Peer whose older Initiate was replayed.
+        peer_id: String,
+    },
+    /// An Initiate refused in glare (this side's
+    /// initiation won) was re-delivered after the winning
+    /// handshake converged. The installed session is the
+    /// converged one; re-delivering the refused frame can
+    /// never succeed and must not reinstall the loser's
+    /// ratchet.
+    #[error("glare-refused initiate handshake frame from peer {peer_id} refused after convergence")]
+    GlareConverged {
+        /// Peer whose glare-refused Initiate was re-delivered.
+        peer_id: String,
+    },
+    /// The operation failed for a local, potentially
+    /// temporary reason — no prekey store installed yet,
+    /// trial-decapsulation against a prekey secret this
+    /// store does not currently hold, no local identity
+    /// installed yet, or a poisoned session lock — so
+    /// retrying the identical frame later may succeed
+    /// without the peer changing anything. Never use for
+    /// a frame that is itself malformed or unauthenticated.
+    #[error("transient error: {0}")]
+    Transient(String),
     /// Crypto failed (decryption / verification).
     #[error("crypto error: {0}")]
     Crypto(#[from] aether_crypto::CryptoError),
@@ -308,6 +364,63 @@ pub enum MessagingError {
     /// JSON failed.
     #[error("serialisation error: {0}")]
     Serde(#[from] serde_json::Error),
+}
+
+/// urgent-rx-p13: retry classification of a handshake
+/// failure (`accept_session` / `complete_session` /
+/// `handle_handshake_frame`), for consumers deciding
+/// whether a deposited handshake frame is processed,
+/// must be re-ingested later, or is permanently dead.
+/// Derived only from the typed [`MessagingError`]
+/// variant, which is set exactly at the failure site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeFailureClass {
+    /// The frame belongs to a handshake this side already
+    /// converged past (older accepted replay, or
+    /// glare-refused after convergence). No reply is owed
+    /// for this frame; whether the deposit counts as
+    /// processed additionally depends on the consumer
+    /// holding a live session / surfaced contact.
+    ReplayConverged,
+    /// A local temporary condition (see
+    /// [`MessagingError::Transient`]); re-ingesting the
+    /// identical frame later may succeed, so it must not
+    /// be marked processed yet.
+    Transient,
+    /// The frame itself is malformed, unauthenticated, or
+    /// otherwise can never succeed as-is (bad signature /
+    /// Noise failure, malformed trailer, wrong frame
+    /// kind, self-peer, no/expired pending handshake for
+    /// a Respond).
+    PermanentInvalid,
+}
+
+impl MessagingError {
+    /// urgent-rx-p13: classify a handshake failure for
+    /// deposit processed/retry decisions. Exact by
+    /// variant; never inspects the message string.
+    #[must_use]
+    pub fn handshake_failure_class(&self) -> HandshakeFailureClass {
+        match self {
+            Self::ReplayedInitiate { .. } | Self::GlareConverged { .. } => {
+                HandshakeFailureClass::ReplayConverged
+            }
+            Self::Transient(_) | Self::Store(_) => HandshakeFailureClass::Transient,
+            // A malformed handshake frame surfaces as
+            // `Transport(P2pError::Frame(..))` from
+            // `HandshakeFrame::from_bytes`; that frame can
+            // never parse, unlike a live transport failure.
+            Self::Transport(
+                aether_p2p::P2pError::Frame(_)
+                | aether_p2p::P2pError::InvalidAddress(_)
+                | aether_p2p::P2pError::UnsupportedOperation(_),
+            ) => HandshakeFailureClass::PermanentInvalid,
+            Self::Transport(aether_p2p::P2pError::Transport(_)) => HandshakeFailureClass::Transient,
+            Self::Invalid(_) | Self::Crypto(_) | Self::Serde(_) => {
+                HandshakeFailureClass::PermanentInvalid
+            }
+        }
+    }
 }
 
 /// Result type for this crate.

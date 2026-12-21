@@ -83,11 +83,20 @@ pub enum SyncDomain {
     SearchHistory,
     /// The signed device list itself (link / revoke).
     DeviceList,
+    // slice5:
+    /// Group/channel roster, title, invite state.
+    ConversationInfo,
+    /// Profile/settings LWW metadata registers.
+    Metadata,
+    /// Contact deletion tombstones.
+    ContactTombstones,
+    /// Trust book (verified/blocked/changed, revocations).
+    Trust,
 }
 
 impl SyncDomain {
     /// Every domain, in declaration order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::Contacts,
         Self::ChatOrganization,
         Self::ReadState,
@@ -97,6 +106,11 @@ impl SyncDomain {
         Self::NotificationProfiles,
         Self::SearchHistory,
         Self::DeviceList,
+        // slice5:
+        Self::ConversationInfo,
+        Self::Metadata,
+        Self::ContactTombstones,
+        Self::Trust,
     ];
 
     /// Stable wire/log name (never localised).
@@ -112,7 +126,144 @@ impl SyncDomain {
             Self::NotificationProfiles => "notification_profiles",
             Self::SearchHistory => "search_history",
             Self::DeviceList => "device_list",
+            // slice5:
+            Self::ConversationInfo => "conversation_info",
+            Self::Metadata => "metadata",
+            Self::ContactTombstones => "contact_tombstones",
+            Self::Trust => "trust",
         }
+    }
+
+    // slice5: sync trigger discipline.
+
+    /// Trigger class of this domain (see [`SyncClass`]).
+    #[must_use]
+    pub const fn class(self) -> SyncClass {
+        match self {
+            // Membership/roster changes: a sibling acting
+            // on a stale list can message a revoked device
+            // or miss a group, so these push immediately
+            // to connected siblings.
+            Self::DeviceList
+            | Self::Contacts
+            | Self::ContactTombstones
+            | Self::Trust
+            | Self::ConversationInfo => SyncClass::List,
+            // Everything else is metadata: it must never
+            // wake or dial a sibling by itself. It rides
+            // an already-connected sibling after a short
+            // debounce, or the next connection's catch-up.
+            Self::ChatOrganization
+            | Self::ReadState
+            | Self::Drafts
+            | Self::CallHistory
+            | Self::PrivacySettings
+            | Self::NotificationProfiles
+            | Self::SearchHistory
+            | Self::Metadata => SyncClass::Metadata,
+        }
+    }
+}
+
+/// How a sync domain may trigger network activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncClass {
+    /// Push immediately to connected siblings; offline
+    /// siblings stay watermark-owed for catch-up.
+    List,
+    /// Never wakes/dials: debounce, then send only to
+    /// siblings already connected; the rest catch up on
+    /// their next connection.
+    Metadata,
+}
+
+/// Metadata debounce window: bursts (typing a draft,
+/// flipping settings) coalesce into one snapshot send.
+pub const METADATA_DEBOUNCE_MILLIS: u64 = 5_000;
+
+/// What the caller should do after a domain changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TriggerDecision {
+    /// Send now to these connected siblings.
+    PushNow(Vec<String>),
+    /// Metadata: send at/after this time, and only to
+    /// siblings connected then. Do not dial for this.
+    DebouncedUntil(u64),
+    /// Nobody connected / nothing owed: watermark only.
+    WaitForConnection,
+}
+
+/// Pure trigger policy, so the discipline is testable
+/// without a network: list-class pushes immediately to
+/// connected siblings; metadata-class never pushes
+/// immediately and never justifies dialling — it becomes
+/// due after the debounce and still only rides existing
+/// connections (the caller re-checks connectedness then).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncTriggerBook {
+    /// domain -> earliest send time (metadata debounce).
+    #[serde(default)]
+    due_millis: BTreeMap<SyncDomain, u64>,
+}
+
+impl SyncTriggerBook {
+    /// Empty book.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A domain changed at `now_millis`;
+    /// `connected_siblings` are own devices with a live
+    /// session right now (not merely a known address).
+    pub fn on_change(
+        &mut self,
+        domain: SyncDomain,
+        now_millis: u64,
+        connected_siblings: &[String],
+    ) -> TriggerDecision {
+        match domain.class() {
+            SyncClass::List => {
+                if connected_siblings.is_empty() {
+                    TriggerDecision::WaitForConnection
+                } else {
+                    TriggerDecision::PushNow(connected_siblings.to_vec())
+                }
+            }
+            SyncClass::Metadata => {
+                // Each change pushes the deadline out, so a
+                // burst sends once, after it settles.
+                let due = now_millis.saturating_add(METADATA_DEBOUNCE_MILLIS);
+                self.due_millis.insert(domain, due);
+                TriggerDecision::DebouncedUntil(due)
+            }
+        }
+    }
+
+    /// Metadata domains due at `now_millis`. The caller
+    /// sends their snapshots only to connected siblings;
+    /// with none connected the domain stays due (it must
+    /// not dial), so call [`Self::mark_sent`] only after
+    /// an actual send to at least the connected set, and
+    /// rely on watermarks for the rest.
+    #[must_use]
+    pub fn due_domains(&self, now_millis: u64) -> Vec<SyncDomain> {
+        self.due_millis
+            .iter()
+            .filter(|(_, due)| **due <= now_millis)
+            .map(|(domain, _)| *domain)
+            .collect()
+    }
+
+    /// Clear a domain's debounce after sending.
+    pub fn mark_sent(&mut self, domain: SyncDomain) {
+        self.due_millis.remove(&domain);
+    }
+
+    /// Next debounce deadline, for tick scheduling.
+    #[must_use]
+    pub fn next_due_millis(&self) -> Option<u64> {
+        self.due_millis.values().min().copied()
     }
 }
 
@@ -479,5 +630,87 @@ mod tests {
         let back: SyncWatermarkBook = serde_json::from_str(&json).expect("parses");
         assert_eq!(back, book);
         assert!(back.is_up_to_date("tablet"));
+    }
+
+    // slice5: trigger discipline.
+    #[test]
+    fn list_class_pushes_now_metadata_never_wakes() {
+        let mut triggers = SyncTriggerBook::new();
+        let connected = vec!["tablet".to_string()];
+        assert_eq!(
+            triggers.on_change(SyncDomain::DeviceList, 1_000, &connected),
+            TriggerDecision::PushNow(connected.clone())
+        );
+        assert_eq!(
+            triggers.on_change(SyncDomain::Contacts, 1_000, &[]),
+            TriggerDecision::WaitForConnection
+        );
+        // Metadata: debounced even with a connected sibling,
+        // and a burst extends the deadline (one send).
+        assert_eq!(
+            triggers.on_change(SyncDomain::Metadata, 1_000, &connected),
+            TriggerDecision::DebouncedUntil(1_000 + METADATA_DEBOUNCE_MILLIS)
+        );
+        assert_eq!(
+            triggers.on_change(SyncDomain::Metadata, 3_000, &connected),
+            TriggerDecision::DebouncedUntil(3_000 + METADATA_DEBOUNCE_MILLIS)
+        );
+        assert!(triggers.due_domains(7_999).is_empty());
+        assert_eq!(triggers.due_domains(8_000), vec![SyncDomain::Metadata]);
+        triggers.mark_sent(SyncDomain::Metadata);
+        assert!(triggers.due_domains(u64::MAX).is_empty());
+        for domain in SyncDomain::ALL {
+            let _ = domain.class();
+        }
+        assert_eq!(SyncDomain::ConversationInfo.class(), SyncClass::List);
+        assert_eq!(SyncDomain::ReadState.class(), SyncClass::Metadata);
+    }
+
+    // slice5 completion: Trust is a list-class domain in
+    // bundle/catch-up accounting — a sibling behind on
+    // trust is owed exactly that snapshot, and marking it
+    // synced does not clear other owed domains.
+    #[test]
+    fn slice5_trust_domain_list_class_and_catchup_owed() {
+        assert!(SyncDomain::ALL.contains(&SyncDomain::Trust));
+        assert_eq!(SyncDomain::Trust.class(), SyncClass::List);
+        assert_eq!(SyncDomain::Trust.as_str(), "trust");
+        let mut book = SyncWatermarkBook::new();
+        book.bump(SyncDomain::Trust);
+        book.bump(SyncDomain::Contacts);
+        assert_eq!(
+            book.needs_sync("tablet"),
+            vec![SyncDomain::Contacts, SyncDomain::Trust]
+        );
+        assert_eq!(book.pending_devices(["tablet"]), vec!["tablet"]);
+        let mut plan = book.plan("tablet");
+        plan.versions.retain(|d, _| *d == SyncDomain::Trust);
+        assert!(book.mark_synced(&plan));
+        assert_eq!(book.needs_sync("tablet"), vec![SyncDomain::Contacts]);
+        // A later trust change re-owes trust (catch-up), and
+        // a current sibling is not woken for it.
+        let plan = book.plan("tablet");
+        assert!(book.mark_synced(&plan));
+        assert!(book.is_up_to_date("tablet"));
+        book.bump(SyncDomain::Trust);
+        assert_eq!(book.needs_sync("tablet"), vec![SyncDomain::Trust]);
+        assert!(book.needs_sync("desktop").contains(&SyncDomain::Trust));
+    }
+
+    #[test]
+    fn scoped_plan_mark_does_not_clear_other_owed_domains() {
+        // slice5 regression: broadcast/learned/send paths
+        // mark only the domain actually sent.
+        let mut book = SyncWatermarkBook::new();
+        book.bump(SyncDomain::DeviceList);
+        book.bump(SyncDomain::Contacts);
+        book.bump(SyncDomain::Trust);
+        let mut plan = book.plan("tablet");
+        plan.versions.retain(|d, _| *d == SyncDomain::DeviceList);
+        assert!(book.mark_synced(&plan));
+        assert_eq!(
+            book.needs_sync("tablet"),
+            vec![SyncDomain::Contacts, SyncDomain::Trust]
+        );
     }
 }

@@ -72,14 +72,14 @@
 //! record): unlimited means no artificial refusal, not
 //! instant/free at any size, and one missing chunk retries
 //! next poll, never a partial payload.
-//! Nothing runs unless the caller builds a [`RendezvousDht`]
+//! Nothing runs unless the caller builds a DHT record store
 //! (DHT discovery off in Settings = no mailbox).
 
 use std::io::{Read, Write};
 use std::time::Duration;
 
 use aether_crypto::aead::{decrypt, encrypt};
-use aether_p2p::{MAX_RECORD_VALUE_BYTES, RecordLookup, RecordReceipt, RendezvousDht};
+use aether_p2p::{DhtRecordStore, MAX_RECORD_VALUE_BYTES, RecordLookup, RecordReceipt};
 use ed25519_dalek::SigningKey;
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -148,6 +148,15 @@ const STATE_MANIFEST: u8 = 1;
 const STATE_TOMBSTONE: u8 = 2;
 const STATE_SEGMENT: u8 = 3;
 const SLOT_PLAINTEXT_BYTES: usize = 128;
+/// slice9 residual: offset of the manifest media-kind
+/// extension in the slot plaintext. Bytes 98..128 are
+/// padding (zero) in both the legacy (fields end at 80)
+/// and chained (fields end at 98) layouts, so an old
+/// manifest decodes with `media_kind: None` and a new one
+/// carries `len || utf8 kind` there, zero-padded after.
+/// Fixed size is kept: manifest/tombstone stay
+/// length-indistinguishable.
+const MEDIA_KIND_EXTENSION_OFFSET: usize = 98;
 /// Concurrent BEP 44 record operations (publish, fetch,
 /// link probe) in flight at once. A sliding window, not
 /// batch barriers: each completed operation immediately
@@ -306,6 +315,16 @@ pub struct MailboxManifest {
     pub payload_len: u64,
     /// Chained segment manifests; 0 = legacy single-seal.
     pub segment_count: u32,
+    /// slice9 residual: media kind (`file`/`image`/…,
+    /// exactly [`crate::media_mailbox::MEDIA_MAILBOX_KINDS`])
+    /// declared by a direct `MediaBytes` deposit so the
+    /// recipient can skip downloading a held file before
+    /// Accept. `None` on every non-media deposit and on
+    /// legacy manifests sealed before this field existed
+    /// (serde default + zero extension tail); those keep
+    /// the download-once-then-park ingest path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
 }
 
 /// One link of the chained manifest: covers
@@ -427,6 +446,16 @@ impl MailboxManifest {
         // the promised maximum (replayable long after the
         // recipient's dedupe retention), is not a deposit
         // this build ever seals and must not be fetched.
+        // slice9 residual: a declared media kind is only
+        // meaningful on a direct media deposit and only
+        // with an exact allowlisted value; anything else
+        // is not a manifest this build seals.
+        if self.media_kind.as_deref().is_some_and(|media_kind| {
+            self.kind != MailboxPayloadKind::MediaBytes
+                || !crate::media_mailbox::MEDIA_MAILBOX_KINDS.contains(&media_kind)
+        }) {
+            return false;
+        }
         if self.message_id.is_nil()
             || self.payload_len == 0
             || self.chunk_count == 0
@@ -1078,6 +1107,7 @@ pub fn seal_payload(
     payload: &[u8],
     now_millis: u64,
     ttl_millis: u64,
+    media_kind: Option<&str>,
 ) -> Result<SealedPayload> {
     check_parties(sender, recipient)?;
     check_slot(slot)?;
@@ -1089,6 +1119,15 @@ pub fn seal_payload(
     }
     if ttl_millis == 0 || ttl_millis > MAX_MAILBOX_TTL_MILLIS {
         return Err(invalid("mailbox TTL out of range"));
+    }
+    // slice9 residual: same media-kind shape the manifest
+    // validity check enforces, refused at seal time so a
+    // caller bug never deposits an unreadable manifest.
+    if media_kind.is_some_and(|media_kind| {
+        kind != MailboxPayloadKind::MediaBytes
+            || !crate::media_mailbox::MEDIA_MAILBOX_KINDS.contains(&media_kind)
+    }) {
+        return Err(invalid("mailbox media kind out of shape"));
     }
     let _ = epoch;
     let expires_millis = now_millis.saturating_add(ttl_millis);
@@ -1118,6 +1157,7 @@ pub fn seal_payload(
                 sealed_hash: *blake3::hash(&sealed).as_bytes(),
                 payload_len: payload.len() as u64,
                 segment_count: 0,
+                media_kind: media_kind.map(str::to_string),
             },
             chunks,
             segments: Vec::new(),
@@ -1137,6 +1177,7 @@ pub fn seal_payload(
         sealed_hash: [0u8; 32],
         payload_len: payload.len() as u64,
         segment_count,
+        media_kind: media_kind.map(str::to_string),
     };
     let mut chunks = Vec::new();
     let mut segments = Vec::with_capacity(segment_count as usize);
@@ -1262,6 +1303,22 @@ fn encode_slot_plaintext(
             out[44..48].copy_from_slice(&sealed_len.to_be_bytes());
             out[48..80].copy_from_slice(&manifest.sealed_hash);
         }
+        // slice9 residual: media-kind extension in the
+        // common zero tail (see MEDIA_KIND_EXTENSION_OFFSET).
+        // Validity (allowlist, MediaBytes-only) is enforced
+        // by is_structurally_valid on both seal and decode;
+        // an overlong/invalid kind simply does not encode,
+        // and decode then yields None (legacy behaviour)
+        // rather than a manifest no peer can parse.
+        if let Some(media_kind) = manifest.media_kind.as_deref()
+            && manifest.kind == MailboxPayloadKind::MediaBytes
+            && crate::media_mailbox::MEDIA_MAILBOX_KINDS.contains(&media_kind)
+        {
+            out[MEDIA_KIND_EXTENSION_OFFSET] = u8::try_from(media_kind.len()).unwrap_or(0);
+            out[MEDIA_KIND_EXTENSION_OFFSET + 1
+                ..MEDIA_KIND_EXTENSION_OFFSET + 1 + media_kind.len()]
+                .copy_from_slice(media_kind.as_bytes());
+        }
     }
     out
 }
@@ -1355,6 +1412,29 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
                 buf.copy_from_slice(&bytes[range]);
                 u32::from_be_bytes(buf)
             };
+            // slice9 residual: media-kind extension in the
+            // common tail. All-zero (every legacy manifest)
+            // is None; a present kind must be exact-length
+            // UTF-8 with zero padding after it, and the
+            // allowlist/MediaBytes shape is enforced by
+            // is_structurally_valid below.
+            let media_kind_len = usize::from(bytes[MEDIA_KIND_EXTENSION_OFFSET]);
+            let media_kind = if media_kind_len == 0 {
+                if !padding_zero(MEDIA_KIND_EXTENSION_OFFSET + 1) {
+                    return Err(invalid("mailbox manifest geometry inconsistent"));
+                }
+                None
+            } else {
+                let end = MEDIA_KIND_EXTENSION_OFFSET + 1 + media_kind_len;
+                if end > SLOT_PLAINTEXT_BYTES || !padding_zero(end) {
+                    return Err(invalid("mailbox manifest geometry inconsistent"));
+                }
+                Some(
+                    std::str::from_utf8(&bytes[MEDIA_KIND_EXTENSION_OFFSET + 1..end])
+                        .map_err(|_| invalid("mailbox manifest media kind not utf8"))?
+                        .to_string(),
+                )
+            };
             let manifest = if version == VERSION_CHAINED {
                 let mut sealed_hash = [0u8; 32];
                 sealed_hash.copy_from_slice(&bytes[66..98]);
@@ -1369,6 +1449,7 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
                     sealed_hash,
                     payload_len: read_u64(54..62),
                     segment_count: read_u32(62..66),
+                    media_kind,
                 }
             } else {
                 let sealed_len = u64::from(read_u32(44..48));
@@ -1385,6 +1466,7 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
                     sealed_hash,
                     payload_len: sealed_len.saturating_sub(AEAD_OVERHEAD as u64),
                     segment_count: 0,
+                    media_kind,
                 }
             };
             // Version and shape must agree (v2 is exactly
@@ -1393,8 +1475,15 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
             // fetch. No size cap: counts must exactly cover
             // the lengths, and fetch allocation never
             // follows the claimed length alone.
-            let padding_from = if version == VERSION_CHAINED { 98 } else { 80 };
-            if !padding_zero(padding_from)
+            // Legacy layout: bytes 80..98 (between the v1
+            // fields and the media-kind extension) stay
+            // zero; the extension tail itself was checked
+            // exactly above for both layouts.
+            let padding_ok = version == VERSION_CHAINED
+                || bytes[80..MEDIA_KIND_EXTENSION_OFFSET]
+                    .iter()
+                    .all(|byte| *byte == 0);
+            if !padding_ok
                 || (version == VERSION_CHAINED) != manifest.is_chained()
                 || !manifest.is_structurally_valid()
             {
@@ -1544,7 +1633,7 @@ fn receipt_of(role: MailboxRecordRole, receipt: RecordReceipt) -> MailboxRecordR
 /// means the probe timed out and says nothing.
 #[allow(clippy::too_many_arguments)]
 async fn probe_slot(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -1641,7 +1730,7 @@ fn slot_allows_ack(state: Option<&ManifestSlotState>, message_id: Uuid) -> bool 
 /// DHT transport failure.
 #[allow(clippy::too_many_arguments)]
 async fn publish_chunks(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -1690,7 +1779,7 @@ async fn publish_chunks(
 /// # Errors
 /// DHT transport failure.
 async fn publish_segments(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -1737,7 +1826,7 @@ async fn publish_segments(
 /// # Errors
 /// Invalid parties/slot/manifest geometry or DHT failure.
 pub async fn publish_payload(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -1909,6 +1998,11 @@ pub struct MailboxStreamingDeposit<'a> {
     pub ttl_millis: u64,
     /// Seq of the previous publish round (0 if none).
     pub last_seq: i64,
+    /// slice9 residual: media kind declared in the root
+    /// manifest; `Some` only for direct `MediaBytes`
+    /// deposits (exact allowlisted value), `None` for
+    /// every other deposit (legacy manifest shape).
+    pub media_kind: Option<&'a str>,
 }
 
 impl std::fmt::Debug for MailboxStreamingDeposit<'_> {
@@ -1925,6 +2019,7 @@ impl std::fmt::Debug for MailboxStreamingDeposit<'_> {
             .field("now_millis", &self.now_millis)
             .field("ttl_millis", &self.ttl_millis)
             .field("last_seq", &self.last_seq)
+            .field("media_kind", &self.media_kind)
             .finish()
     }
 }
@@ -1973,7 +2068,7 @@ fn read_up_to(reader: &mut impl Read, limit: usize) -> std::io::Result<Option<Ve
 /// past the `u32` chunk-index bound, crypto/DHT failure.
 #[expect(clippy::too_many_lines)]
 pub async fn publish_payload_streaming(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     deposit: MailboxStreamingDeposit<'_>,
     reader: &mut impl Read,
 ) -> Result<(MailboxPublishReceipt, i64, Option<MailboxManifest>)> {
@@ -1984,6 +2079,14 @@ pub async fn publish_payload_streaming(
     }
     if deposit.ttl_millis == 0 || deposit.ttl_millis > MAX_MAILBOX_TTL_MILLIS {
         return Err(invalid("mailbox TTL out of range"));
+    }
+    // slice9 residual: refuse a media kind this build
+    // would reject on decode, before any record publishes.
+    if deposit.media_kind.is_some_and(|media_kind| {
+        deposit.kind != MailboxPayloadKind::MediaBytes
+            || !crate::media_mailbox::MEDIA_MAILBOX_KINDS.contains(&media_kind)
+    }) {
+        return Err(invalid("mailbox media kind out of shape"));
     }
     let epoch = mailbox_epoch(deposit.now_millis);
     let slot_seed = manifest_signing_seed(
@@ -2033,6 +2136,7 @@ pub async fn publish_payload_streaming(
             &first,
             deposit.now_millis,
             deposit.ttl_millis,
+            deposit.media_kind,
         )?;
         let manifest = sealed.manifest.clone();
         let ((seq, existing_seq, occupant), chunks_stored) = futures::join!(
@@ -2122,6 +2226,7 @@ pub async fn publish_payload_streaming(
             sealed_hash: [0u8; 32],
             payload_len: 0,
             segment_count: segment_index.saturating_add(if is_last { 1 } else { 2 }),
+            media_kind: deposit.media_kind.map(str::to_string),
         };
         let (sealed_segment, segment) = seal_segment(
             deposit.secret,
@@ -2265,6 +2370,7 @@ pub async fn publish_payload_streaming(
         sealed_hash: *sealed_hasher.finalize().as_bytes(),
         payload_len,
         segment_count: segment_index.saturating_add(1),
+        media_kind: deposit.media_kind.map(str::to_string),
     };
     let value = manifest_slot_value(
         deposit.secret,
@@ -2285,7 +2391,7 @@ pub async fn publish_payload_streaming(
 /// → `Invalid`; neither reaches the fetch path as live.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_manifest_slot(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -2339,7 +2445,7 @@ pub async fn read_manifest_slot(
 /// root chain. `Ok(None)` = link missing/timed out.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_segment_manifest(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -2374,7 +2480,7 @@ async fn fetch_segment_manifest(
 /// covers missing, timed-out and tampered alike — the
 /// keeper re-seeds, which is safe in all three cases.
 pub(crate) async fn deposit_links_present(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -2485,7 +2591,7 @@ pub(crate) async fn deposit_links_present(
 #[allow(clippy::too_many_arguments)]
 #[expect(clippy::too_many_lines)]
 pub async fn fetch_payload_to_writer(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -2698,7 +2804,7 @@ pub async fn fetch_payload_to_writer(
 /// Invalid parties/slot/geometry, payload past the
 /// in-memory bound, or unseal failure.
 pub async fn fetch_payload(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -2741,7 +2847,7 @@ pub async fn fetch_payload(
 /// Invalid parties/slot or DHT transport failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn ack_manifest_slot(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,
@@ -2804,6 +2910,7 @@ mod tests {
             payload,
             NOW,
             DEFAULT_MAILBOX_TTL_MILLIS,
+            None,
         )
         .unwrap()
     }
@@ -2836,7 +2943,9 @@ mod tests {
         let id = Uuid::from_u128(1);
         let epoch = mailbox_epoch(NOW);
         let kind = MailboxPayloadKind::Envelope;
-        assert!(seal_payload(&SECRET, "a", "a", 0, epoch, id, kind, b"x", NOW, 1000).is_err());
+        assert!(
+            seal_payload(&SECRET, "a", "a", 0, epoch, id, kind, b"x", NOW, 1000, None).is_err()
+        );
         assert!(
             seal_payload(
                 &SECRET,
@@ -2848,12 +2957,13 @@ mod tests {
                 kind,
                 b"x",
                 NOW,
-                1000
+                1000,
+                None
             )
             .is_err()
         );
-        assert!(seal_payload(&SECRET, "a", "b", 0, epoch, id, kind, b"", NOW, 1000).is_err());
-        assert!(seal_payload(&SECRET, "a", "b", 0, epoch, id, kind, b"x", NOW, 0).is_err());
+        assert!(seal_payload(&SECRET, "a", "b", 0, epoch, id, kind, b"", NOW, 1000, None).is_err());
+        assert!(seal_payload(&SECRET, "a", "b", 0, epoch, id, kind, b"x", NOW, 0, None).is_err());
         assert!(
             seal_payload(
                 &SECRET,
@@ -2865,14 +2975,15 @@ mod tests {
                 kind,
                 b"x",
                 NOW,
-                MAX_MAILBOX_TTL_MILLIS + 1
+                MAX_MAILBOX_TTL_MILLIS + 1,
+                None
             )
             .is_err()
         );
         // Past the legacy 64 KiB shape is not refused: it
         // chains segment manifests instead (see below).
         let big = vec![0u8; 64 * 1024 + 1];
-        assert!(seal_payload(&SECRET, "a", "b", 0, epoch, id, kind, &big, NOW, 1000).is_ok());
+        assert!(seal_payload(&SECRET, "a", "b", 0, epoch, id, kind, &big, NOW, 1000, None).is_ok());
     }
 
     #[test]
@@ -2998,6 +3109,7 @@ mod tests {
             sealed_hash: [7u8; 32],
             payload_len,
             segment_count,
+            media_kind: None,
         };
         assert!(manifest.is_structurally_valid());
         let last = MailboxSegmentManifest::expected(&manifest, segment_count - 1).expect("last");
@@ -3370,9 +3482,114 @@ mod tests {
                 b"x",
                 NOW,
                 DEFAULT_MAILBOX_TTL_MILLIS,
+                None
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn slice9_residual_manifest_media_kind_serde_and_slot_round_trip() {
+        // Old manifest JSON (sealed/persisted before the
+        // field existed) parses with media_kind None.
+        let old_json = format!(
+            "{{\"message_id\":\"00000000-0000-0000-0000-00000000002a\",             \"kind\":\"media_bytes\",\"slot\":1,             \"created_millis\":{NOW},             \"expires_millis\":{},             \"chunk_count\":1,\"sealed_len\":29,             \"sealed_hash\":[{}],\"payload_len\":1,             \"segment_count\":0}}",
+            NOW + DEFAULT_MAILBOX_TTL_MILLIS,
+            vec!["0"; 32].join(",")
+        );
+        let legacy: MailboxManifest = serde_json::from_str(&old_json).unwrap();
+        assert_eq!(legacy.media_kind, None);
+        assert!(legacy.is_structurally_valid());
+        // Legacy slot plaintext (zero extension tail)
+        // decodes back to exactly that manifest.
+        let legacy_plain = encode_slot_plaintext(STATE_MANIFEST, Some(&legacy), legacy.message_id);
+        assert_eq!(
+            decode_slot_plaintext(&legacy_plain, 1).unwrap(),
+            ManifestSlotState::Manifest(legacy.clone())
+        );
+
+        // New manifest: JSON round-trip keeps the kind, and
+        // the slot plaintext carries it in the extension
+        // tail for both legacy-shape and chained roots.
+        for (payload_len, segment_count, chunk_count, sealed_len) in [
+            (1u64, 0u32, 1u32, 29u64),
+            (
+                SEGMENT_PLAINTEXT_BYTES as u64 + 1,
+                2,
+                u32::try_from(mailbox_chunk_count(
+                    SEGMENT_PLAINTEXT_BYTES as u64 + 1 + 2 * AEAD_OVERHEAD as u64,
+                ))
+                .unwrap(),
+                SEGMENT_PLAINTEXT_BYTES as u64 + 1 + 2 * AEAD_OVERHEAD as u64,
+            ),
+        ] {
+            let manifest = MailboxManifest {
+                message_id: Uuid::from_u128(42),
+                kind: MailboxPayloadKind::MediaBytes,
+                slot: 1,
+                created_millis: NOW,
+                expires_millis: NOW + DEFAULT_MAILBOX_TTL_MILLIS,
+                chunk_count,
+                sealed_len,
+                sealed_hash: [7u8; 32],
+                payload_len,
+                segment_count,
+                media_kind: Some("file".to_string()),
+            };
+            assert!(manifest.is_structurally_valid());
+            let json = serde_json::to_string(&manifest).unwrap();
+            assert!(json.contains("\"media_kind\":\"file\""));
+            assert_eq!(
+                serde_json::from_str::<MailboxManifest>(&json).unwrap(),
+                manifest
+            );
+            let plain = encode_slot_plaintext(STATE_MANIFEST, Some(&manifest), manifest.message_id);
+            assert_eq!(plain.len(), SLOT_PLAINTEXT_BYTES);
+            assert_eq!(
+                decode_slot_plaintext(&plain, 1).unwrap(),
+                ManifestSlotState::Manifest(manifest)
+            );
+        }
+
+        // Non-file kinds round-trip too (download-park path
+        // keys off the exact value, not mere presence).
+        let mut image = legacy.clone();
+        image.media_kind = Some("image".to_string());
+        let plain = encode_slot_plaintext(STATE_MANIFEST, Some(&image), image.message_id);
+        assert_eq!(
+            decode_slot_plaintext(&plain, 1).unwrap(),
+            ManifestSlotState::Manifest(image)
+        );
+
+        // A declared kind that is not allowlisted, or sits
+        // on a non-media manifest, is structurally invalid
+        // and never decodes as a live manifest.
+        for (kind, media_kind) in [
+            (MailboxPayloadKind::MediaBytes, "executable"),
+            (MailboxPayloadKind::Envelope, "file"),
+        ] {
+            let mut bad = legacy.clone();
+            bad.kind = kind;
+            bad.media_kind = Some(media_kind.to_string());
+            assert!(!bad.is_structurally_valid());
+            // Hand-forge the extension tail the encoder
+            // refuses to write.
+            let mut plain = encode_slot_plaintext(STATE_MANIFEST, Some(&legacy), legacy.message_id);
+            plain[24] = kind.to_byte();
+            plain[MEDIA_KIND_EXTENSION_OFFSET] = u8::try_from(media_kind.len()).unwrap();
+            plain[MEDIA_KIND_EXTENSION_OFFSET + 1
+                ..MEDIA_KIND_EXTENSION_OFFSET + 1 + media_kind.len()]
+                .copy_from_slice(media_kind.as_bytes());
+            assert!(decode_slot_plaintext(&plain, 1).is_err());
+        }
+        // Trailing nonzero padding after a valid kind is
+        // not a second encoding: refused.
+        let mut plain = encode_slot_plaintext(STATE_MANIFEST, Some(&legacy), legacy.message_id);
+        plain[MEDIA_KIND_EXTENSION_OFFSET] = 4;
+        plain[MEDIA_KIND_EXTENSION_OFFSET + 1..MEDIA_KIND_EXTENSION_OFFSET + 5]
+            .copy_from_slice(b"file");
+        plain[SLOT_PLAINTEXT_BYTES - 1] = 1;
+        assert!(decode_slot_plaintext(&plain, 1).is_err());
     }
 
     #[test]

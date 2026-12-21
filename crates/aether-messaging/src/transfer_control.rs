@@ -114,15 +114,36 @@ pub fn validate_ranges(ranges: &[ChunkRange], total_chunks: u32) -> Result<()> {
     Ok(())
 }
 
-/// Expand validated ranges into chunk indexes (sender resend
-/// list). Caller must [`validate_ranges`] first.
-#[must_use]
-pub fn expand_ranges(ranges: &[ChunkRange]) -> Vec<u32> {
-    let mut out = Vec::new();
+/// Most chunk indexes one expansion may materialise
+/// (4M indexes = 256 GiB of 64 KiB chunks; larger resends
+/// must stay in range form, as the app sender does).
+pub const MAX_EXPANDED_INDEXES: u64 = 4_000_000;
+
+/// Expand ranges into chunk indexes (sender resend list),
+/// bounded: the shape is validated here, not trusted from
+/// the caller, and an expansion over
+/// [`MAX_EXPANDED_INDEXES`] is refused instead of
+/// materialising a hostile `0..=u32::MAX` vector.
+///
+/// # Errors
+/// On inverted/overlapping/unsorted ranges, too many
+/// ranges, or an over-cap expansion.
+pub fn expand_ranges(ranges: &[ChunkRange]) -> Result<Vec<u32>> {
+    validate_range_shape(ranges)?;
+    let total: u64 = ranges
+        .iter()
+        .map(|range| u64::from(range.end - range.start) + 1)
+        .sum();
+    if total > MAX_EXPANDED_INDEXES {
+        return Err(MessagingError::Invalid(format!(
+            "range expansion of {total} indexes exceeds cap {MAX_EXPANDED_INDEXES}"
+        )));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
     for range in ranges {
         out.extend(range.start..=range.end);
     }
-    out
+    Ok(out)
 }
 
 /// A file-transfer offer: everything the receiver needs to
@@ -282,6 +303,56 @@ pub enum TransferControl {
         /// Transfer id.
         transfer_id: Uuid,
     },
+    // slice9: receiver already holds verified identical
+    // content (BLAKE3 + size match): zero chunks move.
+    /// Already-have short-circuit reply to an offer.
+    AlreadyHave {
+        /// Transfer id.
+        transfer_id: Uuid,
+        /// BLAKE3 hex the receiver verified locally.
+        blake3_hex: String,
+    },
+    // slice9: group holder advertisement — a member that
+    // holds (part of) a file tells the group which chunk
+    // ranges it can serve, so a downloader can split its
+    // missing ranges across holders instead of only the
+    // author. Sent as a ratchet custom frame per member
+    // (the group frame path), never broadcast in clear.
+    /// Holder advertisement for multi-source serving.
+    HolderAdvertise {
+        /// Transfer id.
+        transfer_id: Uuid,
+        /// BLAKE3 hex of the whole file.
+        blake3_hex: String,
+        /// Conversation (group) the file belongs to.
+        conversation_id: String,
+        /// Chunk ranges this holder can serve.
+        held: Vec<ChunkRange>,
+    },
+    // slice9: request ranges from a holder (not the
+    // author). The holder re-verifies before serving.
+    /// Fetch ranges from an advertised holder.
+    Fetch {
+        /// Transfer id.
+        transfer_id: Uuid,
+        /// BLAKE3 hex expected by the requester.
+        blake3_hex: String,
+        /// Conversation (group) the file belongs to.
+        conversation_id: String,
+        /// Ranges requested from this holder.
+        missing: Vec<ChunkRange>,
+    },
+    // slice9: holder cannot serve (content gone or failed
+    // re-verification). Honest failure so the requester
+    // re-plans those ranges to another holder/author
+    // instead of waiting forever.
+    /// Holder fetch failed honestly.
+    FetchFailed {
+        /// Transfer id.
+        transfer_id: Uuid,
+        /// Why serving failed.
+        reason: TransferEndReason,
+    },
 }
 
 impl TransferControl {
@@ -294,7 +365,12 @@ impl TransferControl {
             | Self::Pause { transfer_id }
             | Self::Resume { transfer_id, .. }
             | Self::End { transfer_id, .. }
-            | Self::Complete { transfer_id } => *transfer_id,
+            | Self::Complete { transfer_id }
+            // slice9:
+            | Self::AlreadyHave { transfer_id, .. }
+            | Self::HolderAdvertise { transfer_id, .. }
+            | Self::Fetch { transfer_id, .. }
+            | Self::FetchFailed { transfer_id, .. } => *transfer_id,
         }
     }
 
@@ -334,6 +410,37 @@ impl TransferControl {
             }
             offer.validate()?;
         }
+        // slice9 R3: Fetch/Advertise/AlreadyHave shape checks.
+        match &control {
+            Self::AlreadyHave { blake3_hex, .. } if !valid_blake3_hex(blake3_hex) => {
+                return Err(MessagingError::Invalid(
+                    "already-have hash malformed".into(),
+                ));
+            }
+            Self::HolderAdvertise {
+                blake3_hex,
+                conversation_id,
+                held,
+                ..
+            } => {
+                if !valid_blake3_hex(blake3_hex) || Uuid::parse_str(conversation_id).is_err() {
+                    return Err(MessagingError::Invalid("holder advertise malformed".into()));
+                }
+                validate_range_shape(held)?;
+            }
+            Self::Fetch {
+                blake3_hex,
+                conversation_id,
+                missing,
+                ..
+            } => {
+                if !valid_blake3_hex(blake3_hex) || Uuid::parse_str(conversation_id).is_err() {
+                    return Err(MessagingError::Invalid("fetch malformed".into()));
+                }
+                validate_range_shape(missing)?;
+            }
+            _ => {}
+        }
         Ok(control)
     }
 }
@@ -356,8 +463,48 @@ pub enum TransferPhase {
 impl TransferPhase {
     /// Terminal phases never transition again.
     #[must_use]
-    pub fn is_terminal(self) -> bool {
+    pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Complete | Self::Ended)
+    }
+}
+
+/// Which side of a transfer the local device is on, for
+/// control-op direction checks. The peer is the other
+/// side (for group holder ops, the peer is a holder or a
+/// downloader in the same conversation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferParty {
+    /// We authored/offered the file; the peer receives it.
+    Sender,
+    /// The peer authored/offered the file; we receive it
+    /// (or hold it for other downloaders).
+    Receiver,
+}
+
+impl TransferControl {
+    /// Whether this op may arrive from the peer when the
+    /// local device is `local`. Direction is part of the
+    /// protocol, not app folklore: an `Accept` is only
+    /// meaningful from the receiver, an `Offer` only from
+    /// the sender, and so on. `End` is legitimate from
+    /// either side (decline/cancel), and `Fetch` from
+    /// either side (any group member may download from a
+    /// holder; conversation/hash binding gates it at serve
+    /// time). Everything else from the wrong side is
+    /// refused, never applied.
+    #[must_use]
+    pub fn allowed_from_peer(&self, local: TransferParty) -> bool {
+        match self {
+            Self::Offer { .. } | Self::HolderAdvertise { .. } | Self::FetchFailed { .. } => {
+                local == TransferParty::Receiver
+            }
+            Self::Accept { .. }
+            | Self::Pause { .. }
+            | Self::Resume { .. }
+            | Self::Complete { .. }
+            | Self::AlreadyHave { .. } => local == TransferParty::Sender,
+            Self::End { .. } | Self::Fetch { .. } => true,
+        }
     }
 }
 
@@ -415,7 +562,7 @@ impl TransferControlState {
                 }
                 validate_ranges(missing, self.offer.total_chunks)?;
                 self.phase = TransferPhase::Active;
-                Ok(expand_ranges(missing))
+                expand_ranges(missing)
             }
             TransferControl::Pause { .. } => {
                 if self.phase == TransferPhase::Active {
@@ -439,7 +586,81 @@ impl TransferControlState {
                 self.phase = TransferPhase::Complete;
                 Ok(Vec::new())
             }
+            // slice9: already-have completes with zero
+            // transfer, but only for the exact offered hash.
+            TransferControl::AlreadyHave { blake3_hex, .. } => {
+                if self.phase == TransferPhase::Ended {
+                    return Err(MessagingError::Invalid(
+                        "already-have after transfer ended".into(),
+                    ));
+                }
+                if !blake3_hex.eq_ignore_ascii_case(&self.offer.blake3_hex) {
+                    return Err(MessagingError::Invalid(
+                        "already-have hash does not match offer".into(),
+                    ));
+                }
+                self.phase = TransferPhase::Complete;
+                Ok(Vec::new())
+            }
+            // slice9: holder advertisement / fetch failure
+            // never move the author-side phase; a fetch
+            // returns the ranges the holder should serve.
+            TransferControl::HolderAdvertise {
+                held, blake3_hex, ..
+            } => {
+                // slice9 falsify: an advertisement for other
+                // content must not attach holders to this
+                // transfer.
+                if !blake3_hex.eq_ignore_ascii_case(&self.offer.blake3_hex) {
+                    return Err(MessagingError::Invalid(
+                        "holder advertise hash does not match offer".into(),
+                    ));
+                }
+                validate_ranges(held, self.offer.total_chunks)?;
+                Ok(Vec::new())
+            }
+            TransferControl::Fetch {
+                missing,
+                blake3_hex,
+                ..
+            } => {
+                // slice9 falsify: a fetch against a terminal
+                // transfer serves nothing.
+                if self.phase.is_terminal() {
+                    return Err(MessagingError::Invalid("fetch after transfer ended".into()));
+                }
+                if !blake3_hex.eq_ignore_ascii_case(&self.offer.blake3_hex) {
+                    return Err(MessagingError::Invalid(
+                        "fetch hash does not match offer".into(),
+                    ));
+                }
+                validate_ranges(missing, self.offer.total_chunks)?;
+                expand_ranges(missing)
+            }
+            TransferControl::FetchFailed { .. } => Ok(Vec::new()),
         }
+    }
+}
+
+impl TransferControlState {
+    /// Apply a control frame received from the peer,
+    /// refusing ops from the wrong direction for the local
+    /// party before any state change (see
+    /// [`TransferControl::allowed_from_peer`]).
+    ///
+    /// # Errors
+    /// On wrong direction, or as [`Self::apply`].
+    pub fn apply_as(
+        &mut self,
+        local: TransferParty,
+        control: &TransferControl,
+    ) -> Result<Vec<u32>> {
+        if !control.allowed_from_peer(local) {
+            return Err(MessagingError::Invalid(
+                "control op from the wrong direction".into(),
+            ));
+        }
+        self.apply(control)
     }
 }
 
@@ -490,21 +711,19 @@ impl RateEstimator {
     }
 }
 
-/// Purpose of a negotiated data channel. New purposes are
-/// additive; unknown purposes from newer peers are refused
-/// honestly instead of being treated as a known channel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChannelPurpose {
-    /// File-transfer chunks/control.
-    FileTransfer,
-    /// Call signalling/media companion data.
-    CallData,
-    /// Device-sync payloads.
-    DeviceSync,
-    /// Plugin-scoped channel (capability-gated separately).
-    Plugin,
-}
+// slice2: one canonical purpose enum for the workspace.
+// The transport definition in `aether-p2p` is authoritative
+// (it owns the stream-header wire byte and the per-purpose
+// stream caps); this module re-exports it so channel
+// negotiation and stream admission can never disagree
+// about what a purpose is. Wire break, documented: legacy
+// names `file_transfer` / `call_data` still parse (serde
+// aliases on the canonical enum), but new serialisation
+// emits `bulk_transfer` / `call_signalling`, which older
+// builds refuse as an unknown purpose — shipped with the
+// stream purpose header + `aether/2` ALPN bump, so mixed
+// versions fail at connect, never mid-conversation.
+pub use aether_p2p::ChannelPurpose;
 
 /// Data-channel request: name + supported version range.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,8 +761,38 @@ pub fn valid_channel_name(name: &str) -> bool {
         })
 }
 
+/// Canonical channel name for a purpose. The name is
+/// bound to the purpose: a request naming another
+/// purpose's channel is refused, so a bulk-transfer
+/// stream cannot be negotiated under a messaging name
+/// (or vice versa) to dodge per-purpose caps/gates.
+#[must_use]
+pub const fn channel_name_for_purpose(purpose: ChannelPurpose) -> &'static str {
+    match purpose {
+        ChannelPurpose::Messaging => "aether/messaging",
+        ChannelPurpose::CallSignalling => "aether/call-signalling",
+        // The deployed bulk name; `aether/bulk-transfer`
+        // is accepted as its alias in negotiation.
+        ChannelPurpose::BulkTransfer => "aether/file-transfer",
+        ChannelPurpose::SwarmSync => "aether/swarm-sync",
+        ChannelPurpose::DeviceSync => "aether/device-sync",
+        ChannelPurpose::Relay => "aether/relay",
+        ChannelPurpose::Plugin => "aether/plugin",
+    }
+}
+
+/// Whether `name` is the canonical (or accepted alias)
+/// channel name for `purpose`.
+#[must_use]
+pub fn channel_name_matches_purpose(name: &str, purpose: ChannelPurpose) -> bool {
+    name == channel_name_for_purpose(purpose)
+        || (purpose == ChannelPurpose::BulkTransfer && name == "aether/bulk-transfer")
+}
+
 /// Negotiate a channel against locally supported versions:
-/// deterministic highest-common-version pick.
+/// deterministic highest-common-version pick. The name
+/// must match the purpose (see
+/// [`channel_name_matches_purpose`]).
 #[must_use]
 pub fn negotiate_channel(
     request: &ChannelRequest,
@@ -551,6 +800,7 @@ pub fn negotiate_channel(
     local_max: u32,
 ) -> ChannelDecision {
     if !valid_channel_name(&request.name)
+        || !channel_name_matches_purpose(&request.name, request.purpose)
         || request.min_version > request.max_version
         || local_min > local_max
     {
@@ -748,6 +998,460 @@ impl PluginGrantBook {
     }
 }
 
+// slice9: ---- hold-until-accept, content index,
+// multi-source planning, conflict naming, auto-accept ----
+
+/// How an outgoing file send proceeds. Capable peers get
+/// true hold-until-accept: the offer goes first and no
+/// chunk (and no spool on either side) moves until the
+/// receiver accepts. Legacy peers keep the labelled push
+/// path, because they cannot answer an offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendMode {
+    /// Offer first; chunks parked until Accept.
+    HoldUntilAccept,
+    /// Legacy push: header + chunks immediately.
+    LegacyPush,
+}
+
+impl SendMode {
+    /// Stable label for UI/logs (legacy is never silent).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HoldUntilAccept => "hold_until_accept",
+            Self::LegacyPush => "legacy_push",
+        }
+    }
+}
+
+/// Decide the send mode from peer capability. Unknown
+/// capability is legacy (push), never a guessed hold that
+/// would strand the file waiting for an answer that
+/// cannot come.
+#[must_use]
+pub const fn decide_send_mode(peer_supports_transfer_control: bool) -> SendMode {
+    if peer_supports_transfer_control {
+        SendMode::HoldUntilAccept
+    } else {
+        SendMode::LegacyPush
+    }
+}
+
+/// wire-gate: reply to an offer whose content we already
+/// hold verified. `AlreadyHave` is a slice9 op a freeze
+/// sender cannot parse (its receiver warns and drops the
+/// frame, leaving the outgoing entry Offered and retrying
+/// forever), and freeze builds advertise `transfer_control`
+/// without it — so the reply is gated on the separate
+/// `transfer_holder_fetch` capability. Peers not known to
+/// support it (old or unknown) get the legacy `Complete`,
+/// which every build parses and which settles the send
+/// identically; only the hash binding is lost.
+#[must_use]
+pub fn already_have_reply(
+    peer_supports_holder_fetch: bool,
+    transfer_id: Uuid,
+    blake3_hex: &str,
+) -> TransferControl {
+    if peer_supports_holder_fetch {
+        TransferControl::AlreadyHave {
+            transfer_id,
+            blake3_hex: blake3_hex.to_string(),
+        }
+    } else {
+        TransferControl::Complete { transfer_id }
+    }
+}
+
+/// wire-gate: whether a `HolderAdvertise` may be sent to
+/// one group member. A member known to lack
+/// `transfer_holder_fetch` (advertised set without it)
+/// would only warn-and-drop it, so it is suppressed.
+/// Unknown capability still receives it: the advertisement
+/// is sent once at finalize, and suppressing it for a new
+/// peer whose advertisement we have not learned yet would
+/// silently lose holder discovery, while an unknown old
+/// peer drops it harmlessly.
+#[must_use]
+pub const fn holder_advertise_allowed(peer_known_unsupported: bool) -> bool {
+    !peer_known_unsupported
+}
+
+/// slice9 R3: outcome of registering an outgoing file
+/// send. `Refused` (purpose gate said no) must never fall
+/// through to the legacy push path: the caller sends
+/// nothing at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationDecision {
+    /// Capable peer: offer first, chunks parked.
+    Held,
+    /// Legacy peer: labelled push, as before.
+    Legacy,
+    /// Not authorised: send nothing, no legacy fallback.
+    Refused,
+}
+
+/// slice9 R3: registration decision from peer capability
+/// and the purpose-gate verdict. Authorisation is checked
+/// first, so a refused capable *or* legacy send is
+/// `Refused`, never `Legacy`.
+#[must_use]
+pub const fn registration_decision(capable: bool, authorized: bool) -> RegistrationDecision {
+    if !authorized {
+        RegistrationDecision::Refused
+    } else if capable {
+        RegistrationDecision::Held
+    } else {
+        RegistrationDecision::Legacy
+    }
+}
+
+/// slice9 R3: a BLAKE3 hex string is exactly 64 hex chars.
+#[must_use]
+pub fn valid_blake3_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// slice9 R3: shape-only range validation for frames that
+/// carry no agreed total yet (holder advertise / fetch):
+/// bounded count, each `start <= end`, sorted and
+/// non-overlapping. Bounds against the offer total are
+/// [`validate_ranges`] at apply/serve time.
+///
+/// # Errors
+/// On any malformed range set.
+pub fn validate_range_shape(ranges: &[ChunkRange]) -> Result<()> {
+    if ranges.len() > MAX_MISSING_RANGES {
+        return Err(MessagingError::Invalid(format!(
+            "too many ranges: {}",
+            ranges.len()
+        )));
+    }
+    let mut previous_end: Option<u32> = None;
+    for range in ranges {
+        if range.start > range.end {
+            return Err(MessagingError::Invalid(format!(
+                "range {}..={} inverted",
+                range.start, range.end
+            )));
+        }
+        if let Some(prev) = previous_end
+            && range.start <= prev
+        {
+            return Err(MessagingError::Invalid(
+                "ranges overlap or are unsorted".into(),
+            ));
+        }
+        previous_end = Some(range.end);
+    }
+    Ok(())
+}
+
+/// Whether chunks/headers for a transfer with *no* offer
+/// on record may spool. Fail-closed for capable and
+/// unknown-capability senders: they must offer first, so
+/// hold-until-accept is receiver-enforced, not merely
+/// sender-cooperative. Only a peer that advertised
+/// *without* transfer control (legacy push, which cannot
+/// answer an offer) and our own other devices (self-sync
+/// copy) are admitted unknown.
+#[must_use]
+pub fn unknown_transfer_spool_allowed(
+    gate: crate::capabilities::CapabilityGate,
+    own_device: bool,
+) -> bool {
+    own_device || gate == crate::capabilities::CapabilityGate::Unsupported
+}
+
+/// Whether incoming chunks may spool for a transfer in
+/// `phase` under `mode`. On the hold path only `Active`
+/// (accepted) spools: `Offered`/`Paused`/terminal chunks
+/// are dropped, so nothing lands on disk before Accept
+/// and a Decline leaves no spool behind. Legacy push has
+/// no offer phase, so its chunks spool as before.
+#[must_use]
+pub const fn chunk_spool_allowed(mode: SendMode, phase: TransferPhase) -> bool {
+    match mode {
+        SendMode::HoldUntilAccept => matches!(phase, TransferPhase::Active),
+        SendMode::LegacyPush => !phase.is_terminal(),
+    }
+}
+
+/// Whether an offer auto-accepts under the user's size
+/// setting: `None` = never auto-accept, `Some(limit)` =
+/// auto-accept at or below `limit` bytes (`u64::MAX` =
+/// unlimited). Manual Accept/Decline is unaffected.
+#[must_use]
+pub const fn auto_accept(size_bytes: u64, limit: Option<u64>) -> bool {
+    match limit {
+        Some(limit) => size_bytes <= limit,
+        None => false,
+    }
+}
+
+/// One verified local copy in the BLAKE3 content index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentEntry {
+    /// BLAKE3 hex of the whole file (index key).
+    pub blake3_hex: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Local reference (path) of the verified copy.
+    pub local_ref: String,
+    /// Per-chunk BLAKE3 hex, index-aligned, when computed.
+    /// Holders re-verify each chunk against these before
+    /// resending; empty means whole-file verify only.
+    #[serde(default)]
+    pub chunk_blake3_hex: Vec<String>,
+}
+
+/// BLAKE3 content index: dedupe for re-share/forward and
+/// the already-have short-circuit. Keyed by whole-file
+/// hash; an entry only counts when size also matches, so
+/// a hash-prefix or size collision can never alias two
+/// different files. Callers must verify the local bytes
+/// (whole-file BLAKE3) before trusting an entry — the
+/// index is a lookup, not proof.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ContentIndex {
+    entries: std::collections::BTreeMap<String, ContentEntry>,
+}
+
+impl ContentIndex {
+    /// Empty index.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register (or refresh) a verified local copy.
+    pub fn register(&mut self, entry: ContentEntry) {
+        self.entries
+            .insert(entry.blake3_hex.to_ascii_lowercase(), entry);
+    }
+
+    /// Look up by hash + exact size.
+    #[must_use]
+    pub fn lookup(&self, blake3_hex: &str, size_bytes: u64) -> Option<&ContentEntry> {
+        self.entries
+            .get(&blake3_hex.to_ascii_lowercase())
+            .filter(|entry| entry.size_bytes == size_bytes)
+    }
+
+    /// Whether `offer` is already held (hash + size).
+    #[must_use]
+    pub fn already_have(&self, offer: &TransferOffer) -> bool {
+        self.lookup(&offer.blake3_hex, offer.size_bytes).is_some()
+    }
+
+    /// Drop an entry (file deleted / failed re-verify).
+    pub fn remove(&mut self, blake3_hex: &str) {
+        self.entries.remove(&blake3_hex.to_ascii_lowercase());
+    }
+
+    /// Number of indexed copies.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the index is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// BLAKE3 hex of one chunk's bytes.
+#[must_use]
+pub fn chunk_blake3_hex(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
+/// Verify one chunk against its indexed per-chunk hash.
+/// `None`/missing hash means no per-chunk proof exists:
+/// returns `false` so a holder never claims a verification
+/// it did not perform (whole-file verify is separate).
+#[must_use]
+pub fn verify_chunk(entry: &ContentEntry, index: u32, data: &[u8]) -> bool {
+    entry
+        .chunk_blake3_hex
+        .get(usize::try_from(index).unwrap_or(usize::MAX))
+        .is_some_and(|expected| expected.eq_ignore_ascii_case(&chunk_blake3_hex(data)))
+}
+
+/// Compute per-chunk BLAKE3 hexes streaming from `reader`
+/// (64 KiB chunks, one in RAM at a time), also returning
+/// the whole-file hash and size so a holder can register
+/// + verify in one pass.
+///
+/// # Errors
+/// On read failure.
+pub fn hash_chunks_reader<R: std::io::Read>(mut reader: R) -> Result<(String, u64, Vec<String>)> {
+    let mut whole = blake3::Hasher::new();
+    let mut size: u64 = 0;
+    let mut chunks = Vec::new();
+    loop {
+        let mut buf = vec![0u8; crate::transfer::CHUNK_SIZE];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
+                    return Err(MessagingError::Invalid(format!(
+                        "failed hashing file chunks: {e}"
+                    )));
+                }
+            }
+        }
+        if filled == 0 {
+            if chunks.is_empty() {
+                // Empty file: one empty chunk, matching
+                // the transfer shape.
+                chunks.push(chunk_blake3_hex(&[]));
+            }
+            break;
+        }
+        buf.truncate(filled);
+        whole.update(&buf);
+        size += filled as u64;
+        chunks.push(chunk_blake3_hex(&buf));
+        if filled < crate::transfer::CHUNK_SIZE {
+            break;
+        }
+    }
+    Ok((whole.finalize().to_hex().to_string(), size, chunks))
+}
+
+/// One holder's advertised ranges for multi-source
+/// planning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HolderRanges {
+    /// Holder peer id.
+    pub holder: String,
+    /// Ranges the holder can serve.
+    pub held: Vec<ChunkRange>,
+}
+
+/// Ranges assigned to one holder by the planner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HolderAssignment {
+    /// Holder peer id.
+    pub holder: String,
+    /// Ranges to fetch from this holder (coalesced).
+    pub ranges: Vec<ChunkRange>,
+}
+
+/// Split `missing` ranges across `holders` by their
+/// advertised bitmaps: every missing chunk is assigned to
+/// exactly one holder that holds it, least-loaded first
+/// (deterministic tie-break by holder order), so sources
+/// share the work instead of the first holder taking all.
+/// Returns `(assignments, uncovered)` — uncovered chunks
+/// no holder advertised stay for the author. Assignments
+/// with no ranges are omitted.
+#[must_use]
+pub fn plan_multi_source(
+    missing: &[ChunkRange],
+    holders: &[HolderRanges],
+) -> (Vec<HolderAssignment>, Vec<ChunkRange>) {
+    // slice9: hostile/huge range sets must not expand
+    // unboundedly; over the cap everything is uncovered
+    // (author path) rather than an OOM.
+    let total_missing: u64 = missing
+        .iter()
+        .map(|r| u64::from(r.end.saturating_sub(r.start)) + 1)
+        .sum();
+    if total_missing > 4_000_000 {
+        return (Vec::new(), missing.to_vec());
+    }
+    let mut loads: Vec<usize> = vec![0; holders.len()];
+    let mut per_holder: Vec<Vec<u32>> = vec![Vec::new(); holders.len()];
+    let mut uncovered: Vec<u32> = Vec::new();
+    // Over-cap sets returned above; expansion is bounded.
+    for index in expand_ranges(missing).unwrap_or_default() {
+        let mut best: Option<usize> = None;
+        for (at, holder) in holders.iter().enumerate() {
+            let holds = holder
+                .held
+                .iter()
+                .any(|range| range.start <= index && index <= range.end);
+            if holds && best.is_none_or(|b| loads[at] < loads[b]) {
+                best = Some(at);
+            }
+        }
+        match best {
+            Some(at) => {
+                loads[at] += 1;
+                per_holder[at].push(index);
+            }
+            None => uncovered.push(index),
+        }
+    }
+    let assignments = holders
+        .iter()
+        .zip(per_holder)
+        .filter(|(_, indexes)| !indexes.is_empty())
+        .map(|(holder, indexes)| HolderAssignment {
+            holder: holder.holder.clone(),
+            ranges: coalesce_indexes(&indexes),
+        })
+        .collect();
+    (assignments, coalesce_indexes(&uncovered))
+}
+
+/// Coalesce sorted chunk indexes into inclusive ranges.
+#[must_use]
+pub fn coalesce_indexes(indexes: &[u32]) -> Vec<ChunkRange> {
+    let mut ranges: Vec<ChunkRange> = Vec::new();
+    for &index in indexes {
+        match ranges.last_mut() {
+            // slice9: checked — end == u32::MAX must not wrap.
+            Some(last) if last.end.checked_add(1) == Some(index) => last.end = index,
+            _ => ranges.push(ChunkRange {
+                start: index,
+                end: index,
+            }),
+        }
+    }
+    ranges
+}
+
+/// Destination conflict rename: `name.ext`, then
+/// `name (1).ext`, `name (2).ext`, … — the first form
+/// `taken` rejects. Extension is the final `.ext` (a
+/// leading dot is not an extension). Never overwrites.
+#[must_use]
+pub fn conflict_free_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(at) if at > 0 && at + 1 < name.len() => (&name[..at], &name[at..]),
+        _ => (name, ""),
+    };
+    let mut n: u64 = 1;
+    loop {
+        let candidate = format!("{stem} ({n}){ext}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Whether a waiting transfer should retry now: it is
+/// still offered/active/paused-by-network (not terminal,
+/// not user-paused) and the peer just came online or a
+/// session was established. User-paused and terminal
+/// entries never auto-retry.
+#[must_use]
+pub const fn waiting_retry_due(phase: TransferPhase, peer_online_or_session: bool) -> bool {
+    peer_online_or_session && matches!(phase, TransferPhase::Offered | TransferPhase::Active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,7 +1488,7 @@ mod tests {
                 ChunkRange { start: 2, end: 3 }
             ]
         );
-        assert_eq!(expand_ranges(&ranges), vec![0, 2, 3]);
+        assert_eq!(expand_ranges(&ranges).unwrap(), vec![0, 2, 3]);
         assert!(validate_ranges(&ranges, 4).is_ok());
         assert!(validate_ranges(&[ChunkRange { start: 3, end: 9 }], 4).is_err());
         assert!(
@@ -851,7 +1555,7 @@ mod tests {
     fn channel_negotiation_picks_highest_common() {
         let request = ChannelRequest {
             name: "aether/file-transfer".into(),
-            purpose: ChannelPurpose::FileTransfer,
+            purpose: ChannelPurpose::BulkTransfer,
             min_version: 1,
             max_version: 3,
         };
@@ -865,6 +1569,23 @@ mod tests {
             ..request
         };
         assert_eq!(negotiate_channel(&bad, 1, 3), ChannelDecision::Refused);
+        // slice2: legacy purpose names from older builds
+        // still parse into the canonical enum; new output
+        // uses the canonical name (documented wire break).
+        let legacy: ChannelRequest = serde_json::from_str(
+            r#"{"name":"aether/file-transfer","purpose":"file_transfer","min_version":1,"max_version":3}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.purpose, ChannelPurpose::BulkTransfer);
+        let legacy_call: ChannelPurpose = serde_json::from_str(r#""call_data""#).unwrap();
+        assert_eq!(legacy_call, ChannelPurpose::CallSignalling);
+        assert_eq!(
+            serde_json::to_string(&ChannelPurpose::BulkTransfer).unwrap(),
+            r#""bulk_transfer""#
+        );
+        // The re-export is the transport type, not a copy:
+        // wire byte and caps come from aether-p2p.
+        assert_eq!(ChannelPurpose::BulkTransfer.to_wire_byte(), 3);
     }
 
     #[test]
@@ -903,5 +1624,233 @@ mod tests {
         assert!(manifest.allows_upgrade_to(&next));
         next.author_fingerprint_hex = "ef".repeat(32);
         assert!(!manifest.allows_upgrade_to(&next));
+    }
+    // slice9 tests
+    #[test]
+    fn wire_gate_already_have_falls_back_to_complete_for_old_peers() {
+        // wire-gate: a freeze sender parses Complete and
+        // settles; AlreadyHave would be warn-and-dropped
+        // there, stranding its outgoing entry Offered.
+        let transfer_id = Uuid::new_v4();
+        assert_eq!(
+            already_have_reply(false, transfer_id, "ab"),
+            TransferControl::Complete { transfer_id }
+        );
+        assert_eq!(
+            already_have_reply(true, transfer_id, "ab"),
+            TransferControl::AlreadyHave {
+                transfer_id,
+                blake3_hex: "ab".to_string(),
+            }
+        );
+        // HolderAdvertise: suppressed only for a member
+        // known to lack the holder ops.
+        assert!(!holder_advertise_allowed(true));
+        assert!(holder_advertise_allowed(false));
+    }
+
+    #[test]
+    fn hold_until_accept_never_spools_before_accept() {
+        assert_eq!(decide_send_mode(true), SendMode::HoldUntilAccept);
+        assert_eq!(decide_send_mode(false), SendMode::LegacyPush);
+        assert_eq!(SendMode::LegacyPush.label(), "legacy_push");
+        // Chunks before Accept / after Decline(Ended) /
+        // while Paused must not spool on the new path.
+        assert!(!chunk_spool_allowed(
+            SendMode::HoldUntilAccept,
+            TransferPhase::Offered
+        ));
+        assert!(chunk_spool_allowed(
+            SendMode::HoldUntilAccept,
+            TransferPhase::Active
+        ));
+        assert!(!chunk_spool_allowed(
+            SendMode::HoldUntilAccept,
+            TransferPhase::Paused
+        ));
+        assert!(!chunk_spool_allowed(
+            SendMode::HoldUntilAccept,
+            TransferPhase::Ended
+        ));
+        assert!(chunk_spool_allowed(
+            SendMode::LegacyPush,
+            TransferPhase::Offered
+        ));
+        assert!(!chunk_spool_allowed(
+            SendMode::LegacyPush,
+            TransferPhase::Complete
+        ));
+    }
+
+    #[test]
+    fn content_index_already_have_and_chunk_verify() {
+        let data = vec![9u8; crate::transfer::CHUNK_SIZE + 5];
+        let (hash, size, chunks) = hash_chunks_reader(std::io::Cursor::new(data.clone())).unwrap();
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(chunks.len(), 2);
+        let mut index = ContentIndex::new();
+        index.register(ContentEntry {
+            blake3_hex: hash.clone(),
+            size_bytes: size,
+            local_ref: "/tmp/x".into(),
+            chunk_blake3_hex: chunks,
+        });
+        let offer = TransferOffer::new(Uuid::now_v7(), "x.bin", size, &hash, None).unwrap();
+        assert!(index.already_have(&offer));
+        // Size mismatch never aliases.
+        assert!(index.lookup(&hash, size + 1).is_none());
+        let entry = index.lookup(&hash, size).unwrap().clone();
+        assert!(verify_chunk(
+            &entry,
+            1,
+            &data[crate::transfer::CHUNK_SIZE..]
+        ));
+        assert!(!verify_chunk(&entry, 1, b"tampered"));
+        assert!(!verify_chunk(&entry, 99, b"x"));
+        // Empty file hashes as one empty chunk.
+        let (_, size, chunks) = hash_chunks_reader(std::io::Cursor::new(Vec::new())).unwrap();
+        assert_eq!((size, chunks.len()), (0, 1));
+        index.remove(&hash);
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn multi_source_split_covers_once_and_reports_uncovered() {
+        let missing = vec![ChunkRange { start: 0, end: 5 }];
+        let holders = vec![
+            HolderRanges {
+                holder: "a".into(),
+                held: vec![ChunkRange { start: 0, end: 3 }],
+            },
+            HolderRanges {
+                holder: "b".into(),
+                held: vec![ChunkRange { start: 2, end: 4 }],
+            },
+        ];
+        let (assignments, uncovered) = plan_multi_source(&missing, &holders);
+        assert_eq!(uncovered, vec![ChunkRange { start: 5, end: 5 }]);
+        let mut all: Vec<u32> = assignments
+            .iter()
+            .flat_map(|a| expand_ranges(&a.ranges).unwrap())
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 1, 2, 3, 4]); // exactly once each
+        // Both holders share work (least-loaded), not a-only.
+        assert!(assignments.iter().all(|a| !a.ranges.is_empty()));
+        assert_eq!(assignments.len(), 2);
+    }
+
+    #[test]
+    fn conflict_name_and_auto_accept_and_retry() {
+        let taken = ["report.pdf", "report (1).pdf", "archive"];
+        assert_eq!(
+            conflict_free_name("report.pdf", &|n| taken.contains(&n)),
+            "report (2).pdf"
+        );
+        assert_eq!(
+            conflict_free_name("archive", &|n| taken.contains(&n)),
+            "archive (1)"
+        );
+        assert_eq!(conflict_free_name("new.txt", &|_| false), "new.txt");
+        assert!(auto_accept(10, Some(10)));
+        assert!(!auto_accept(11, Some(10)));
+        assert!(!auto_accept(0, None));
+        assert!(auto_accept(u64::MAX, Some(u64::MAX)));
+        assert!(waiting_retry_due(TransferPhase::Offered, true));
+        assert!(waiting_retry_due(TransferPhase::Active, true));
+        assert!(!waiting_retry_due(TransferPhase::Paused, true));
+        assert!(!waiting_retry_due(TransferPhase::Offered, false));
+    }
+
+    #[test]
+    fn already_have_and_holder_frames_round_trip() {
+        let o = offer();
+        let mut state = TransferControlState::new(o.clone());
+        let frame = TransferControl::AlreadyHave {
+            transfer_id: o.transfer_id,
+            blake3_hex: o.blake3_hex.clone(),
+        };
+        let wire = frame.to_custom_frame().unwrap();
+        assert_eq!(TransferControl::from_custom_frame(&wire).unwrap(), frame);
+        state.apply(&frame).unwrap();
+        assert_eq!(state.phase, TransferPhase::Complete);
+        // Wrong-hash already-have is refused.
+        let mut state = TransferControlState::new(o.clone());
+        assert!(
+            state
+                .apply(&TransferControl::AlreadyHave {
+                    transfer_id: o.transfer_id,
+                    blake3_hex: "cd".repeat(32),
+                })
+                .is_err()
+        );
+        let fetch = TransferControl::Fetch {
+            transfer_id: o.transfer_id,
+            blake3_hex: o.blake3_hex.clone(),
+            conversation_id: "g".into(),
+            missing: vec![ChunkRange { start: 1, end: 2 }],
+        };
+        assert_eq!(state.apply(&fetch).unwrap(), vec![1, 2]);
+    }
+    #[test]
+    fn slice9_r3_refused_never_falls_through_to_legacy() {
+        assert_eq!(
+            registration_decision(true, true),
+            RegistrationDecision::Held
+        );
+        assert_eq!(
+            registration_decision(false, true),
+            RegistrationDecision::Legacy
+        );
+        assert_eq!(
+            registration_decision(true, false),
+            RegistrationDecision::Refused
+        );
+        assert_eq!(
+            registration_decision(false, false),
+            RegistrationDecision::Refused
+        );
+    }
+
+    #[test]
+    fn slice9_r3_coalesce_overflow_and_range_shape_and_planner_cap() {
+        assert_eq!(
+            coalesce_indexes(&[u32::MAX - 1, u32::MAX]),
+            vec![ChunkRange {
+                start: u32::MAX - 1,
+                end: u32::MAX
+            }]
+        );
+        assert!(validate_range_shape(&[ChunkRange { start: 2, end: 1 }]).is_err());
+        assert!(
+            validate_range_shape(&[
+                ChunkRange { start: 0, end: 2 },
+                ChunkRange { start: 2, end: 3 },
+            ])
+            .is_err()
+        );
+        let (assignments, uncovered) = plan_multi_source(
+            &[ChunkRange {
+                start: 0,
+                end: u32::MAX,
+            }],
+            &[HolderRanges {
+                holder: "a".into(),
+                held: vec![ChunkRange {
+                    start: 0,
+                    end: u32::MAX,
+                }],
+            }],
+        );
+        assert!(assignments.is_empty());
+        assert_eq!(uncovered.len(), 1);
+        // Malformed fetch frame is refused at parse.
+        let bad = TransferControl::Fetch {
+            transfer_id: Uuid::now_v7(),
+            blake3_hex: "zz".into(),
+            conversation_id: "not-a-uuid".into(),
+            missing: vec![],
+        };
+        assert!(TransferControl::from_custom_frame(&bad.to_custom_frame().unwrap()).is_err());
     }
 }

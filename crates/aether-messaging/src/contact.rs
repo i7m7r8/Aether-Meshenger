@@ -92,6 +92,19 @@ pub struct ContactFrame {
     pub greeting: Option<String>,
     /// Unix millis when the frame was created.
     pub created_millis: u64,
+    /// Crossed-request accept binding: the recipient's own
+    /// request id this accept answers, when the agreed
+    /// `request_id`/`conversation_id` pair is the *sender's*
+    /// crossed request (convergence kept the smaller pair).
+    /// Without it the recipient stale-ignored the accept
+    /// forever whenever only one direction's request had
+    /// arrived. Absent on every other frame; old peers
+    /// ignore the unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossed_request_id: Option<Uuid>,
+    /// Conversation id paired with `crossed_request_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossed_conversation_id: Option<Uuid>,
 }
 
 impl ContactFrame {
@@ -172,6 +185,16 @@ pub struct ContactEntry {
     pub greeting: Option<String>,
     /// Unix millis of the last transition.
     pub updated_millis: u64,
+    /// The peer's own crossed request id, when crossed
+    /// convergence kept our pair as the agreed one. The
+    /// accept we (re-)send binds to this pair via
+    /// `ContactFrame::crossed_request_id`, including on
+    /// retransmission after the first accept was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_request_id: Option<Uuid>,
+    /// Conversation id paired with `peer_request_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_conversation_id: Option<Uuid>,
 }
 
 /// What applying a remote contact frame did.
@@ -286,6 +309,8 @@ impl ContactBook {
             display_name: None,
             greeting: None,
             created_millis: now_millis(),
+            crossed_request_id: entry.peer_request_id,
+            crossed_conversation_id: entry.peer_conversation_id,
         })
     }
 
@@ -347,6 +372,8 @@ impl ContactBook {
                         display_name: clean(display_name, MAX_CONTACT_NAME_CHARS),
                         greeting: clean(greeting, MAX_CONTACT_GREETING_CHARS),
                         created_millis: now_millis(),
+                        crossed_request_id: None,
+                        crossed_conversation_id: None,
                     });
                 }
                 // They already asked us: our "request" is an
@@ -363,6 +390,8 @@ impl ContactBook {
             display_name: None,
             greeting: None,
             updated_millis: now_millis(),
+            peer_request_id: None,
+            peer_conversation_id: None,
         };
         let frame = ContactFrame {
             action: ContactAction::Request,
@@ -372,6 +401,8 @@ impl ContactBook {
             display_name: clean(display_name, MAX_CONTACT_NAME_CHARS),
             greeting: clean(greeting, MAX_CONTACT_GREETING_CHARS),
             created_millis: entry.updated_millis,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
         };
         self.entries.insert(peer_id.to_string(), entry);
         Ok(frame)
@@ -408,6 +439,8 @@ impl ContactBook {
             display_name: None,
             greeting: None,
             created_millis: entry.updated_millis,
+            crossed_request_id: entry.peer_request_id,
+            crossed_conversation_id: entry.peer_conversation_id,
         })
     }
 
@@ -438,6 +471,8 @@ impl ContactBook {
             display_name: None,
             greeting: None,
             created_millis: entry.updated_millis,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
         })
     }
 
@@ -455,6 +490,8 @@ impl ContactBook {
                 display_name: None,
                 greeting: None,
                 updated_millis: now_millis(),
+                peer_request_id: None,
+                peer_conversation_id: None,
             });
         entry.state = ContactState::Blocked;
         entry.updated_millis = now_millis();
@@ -466,6 +503,8 @@ impl ContactBook {
             display_name: None,
             greeting: None,
             created_millis: entry.updated_millis,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
         }
     }
 
@@ -500,6 +539,8 @@ impl ContactBook {
                 display_name: clean(display_name, MAX_CONTACT_NAME_CHARS),
                 greeting: None,
                 updated_millis: now_millis(),
+                peer_request_id: None,
+                peer_conversation_id: None,
             });
         entry.state = ContactState::Accepted;
         entry.conversation_id = conversation_id;
@@ -550,20 +591,52 @@ impl ContactBook {
     /// Apply a frame received from `envelope_sender` (the
     /// authenticated ratchet peer). A frame claiming a different
     /// `peer_id` is ignored, never trusted.
-    #[expect(clippy::too_many_lines)]
     pub fn apply_remote_frame(
         &mut self,
         envelope_sender: &str,
         frame: &ContactFrame,
     ) -> ContactOutcome {
-        let peer_id = envelope_sender.to_string();
+        self.apply_remote_frame_canonical(envelope_sender, envelope_sender, frame)
+    }
+
+    /// urgent-rx-p13-surface-fix: canonical-aware variant.
+    /// `envelope_sender` is the authenticated device that
+    /// sent the frame (the frame must name it exactly);
+    /// `canonical_peer_id` is the identity that device
+    /// belongs to (from the verified signed device list)
+    /// and is the book key transitioned. A sibling-device
+    /// request therefore crosses/declines/heals against the
+    /// identity entry instead of creating a spurious device
+    /// entry that re-notifies, losing a canonical crossed
+    /// accept, or resurrecting a canonical decline. A
+    /// legacy entry keyed by the device alone migrates to
+    /// the identity first, so the relationship never splits.
+    #[expect(clippy::too_many_lines)]
+    pub fn apply_remote_frame_canonical(
+        &mut self,
+        envelope_sender: &str,
+        canonical_peer_id: &str,
+        frame: &ContactFrame,
+    ) -> ContactOutcome {
+        let peer_id = if canonical_peer_id.is_empty() {
+            envelope_sender.to_string()
+        } else {
+            canonical_peer_id.to_string()
+        };
         if frame.peer_id != envelope_sender {
             return ContactOutcome::Ignored {
                 peer_id,
                 reason: "frame peer does not match authenticated sender",
             };
         }
-        if self.state(envelope_sender) == Some(ContactState::Blocked)
+        if peer_id != envelope_sender
+            && !self.entries.contains_key(&peer_id)
+            && let Some(mut entry) = self.entries.remove(envelope_sender)
+        {
+            entry.peer_id.clone_from(&peer_id);
+            self.entries.insert(peer_id.clone(), entry);
+        }
+        if self.state(&peer_id) == Some(ContactState::Blocked)
             && frame.action != ContactAction::Block
         {
             return ContactOutcome::Ignored {
@@ -572,9 +645,9 @@ impl ContactBook {
             };
         }
         match frame.action {
-            ContactAction::Request => self.apply_remote_request(frame),
+            ContactAction::Request => self.apply_remote_request(frame, &peer_id),
             ContactAction::Accept => {
-                let Some(entry) = self.entries.get_mut(envelope_sender) else {
+                let Some(entry) = self.entries.get_mut(&peer_id) else {
                     return ContactOutcome::Ignored {
                         peer_id,
                         reason: "accept for unknown peer",
@@ -582,21 +655,9 @@ impl ContactBook {
                 };
                 match entry.state {
                     ContactState::PendingOutgoing
-                        if frame.request_id != entry.request_id
-                            || frame.conversation_id != entry.conversation_id =>
+                        if frame.request_id == entry.request_id
+                            && frame.conversation_id == entry.conversation_id =>
                     {
-                        // The accept must echo the request it
-                        // accepts, conversation included: adopting
-                        // a substituted conversation id would
-                        // unlock messaging into a conversation the
-                        // requester never proposed (cross-
-                        // conversation injection).
-                        ContactOutcome::Ignored {
-                            peer_id,
-                            reason: "stale accept for a superseded request",
-                        }
-                    }
-                    ContactState::PendingOutgoing => {
                         // Accept is enough: unlock now. The
                         // conversation is the one we proposed.
                         entry.state = ContactState::Accepted;
@@ -604,6 +665,48 @@ impl ContactBook {
                         ContactOutcome::Accepted {
                             peer_id,
                             conversation_id: entry.conversation_id,
+                        }
+                    }
+                    ContactState::PendingOutgoing
+                        if frame.crossed_request_id == Some(entry.request_id)
+                            && frame.crossed_conversation_id == Some(entry.conversation_id) =>
+                    {
+                        // Crossed-request accept: the peer
+                        // crossed-accepted our request, but
+                        // convergence kept *their* request /
+                        // conversation pair as the agreed one
+                        // (our own request to them may never
+                        // have arrived — both invite-added).
+                        // The crossed binding proves this
+                        // accept answers the exact request we
+                        // are waiting on, so adopting the
+                        // agreed pair is not a substitution:
+                        // a stale crossed accept binds to a
+                        // superseded pair and falls through
+                        // to stale-ignored below.
+                        entry.peer_request_id = Some(entry.request_id);
+                        entry.peer_conversation_id = Some(entry.conversation_id);
+                        entry.request_id = frame.request_id;
+                        entry.conversation_id = frame.conversation_id;
+                        entry.state = ContactState::Accepted;
+                        entry.updated_millis = now_millis();
+                        ContactOutcome::Accepted {
+                            peer_id,
+                            conversation_id: entry.conversation_id,
+                        }
+                    }
+                    ContactState::PendingOutgoing => {
+                        // The accept must echo the request it
+                        // accepts, conversation included (or
+                        // bind to it via the crossed pair):
+                        // adopting a substituted conversation
+                        // id would unlock messaging into a
+                        // conversation the requester never
+                        // proposed (cross-conversation
+                        // injection).
+                        ContactOutcome::Ignored {
+                            peer_id,
+                            reason: "stale accept for a superseded request",
                         }
                     }
                     ContactState::Accepted => ContactOutcome::Ignored {
@@ -617,7 +720,7 @@ impl ContactBook {
                 }
             }
             ContactAction::Decline => {
-                let Some(entry) = self.entries.get_mut(envelope_sender) else {
+                let Some(entry) = self.entries.get_mut(&peer_id) else {
                     return ContactOutcome::Ignored {
                         peer_id,
                         reason: "decline for unknown peer",
@@ -649,7 +752,7 @@ impl ContactBook {
                 // contact, and a block from a peer we have no
                 // relationship with creates no entry (unbounded
                 // spam entries from strangers).
-                let Some(entry) = self.entries.get_mut(envelope_sender) else {
+                let Some(entry) = self.entries.get_mut(&peer_id) else {
                     return ContactOutcome::Ignored {
                         peer_id,
                         reason: "block for unknown peer",
@@ -675,8 +778,11 @@ impl ContactBook {
         }
     }
 
-    fn apply_remote_request(&mut self, frame: &ContactFrame) -> ContactOutcome {
-        let peer_id = frame.peer_id.clone();
+    /// `book_peer_id` is the canonical identity key (see
+    /// `apply_remote_frame_canonical`); the frame itself
+    /// names the sending device, already authenticated.
+    fn apply_remote_request(&mut self, frame: &ContactFrame, book_peer_id: &str) -> ContactOutcome {
+        let peer_id = book_peer_id.to_string();
         // A replay of the exact request we already declined
         // (mailbox re-delivery, captured frame) must not
         // resurrect it as pending; a genuine re-request carries
@@ -693,10 +799,23 @@ impl ContactBook {
             };
         }
         match self.state(&peer_id) {
-            Some(ContactState::Accepted) => ContactOutcome::Ignored {
-                peer_id,
-                reason: "already accepted",
-            },
+            Some(ContactState::Accepted) => {
+                // Retransmitted request from a peer still
+                // waiting on our accept: remember the exact
+                // pair they are waiting on so the re-sent
+                // accept binds to it (crossed pair), even if
+                // it is newer than the pair we crossed on.
+                if let Some(entry) = self.entries.get_mut(&peer_id)
+                    && entry.request_id != frame.request_id
+                {
+                    entry.peer_request_id = Some(frame.request_id);
+                    entry.peer_conversation_id = Some(frame.conversation_id);
+                }
+                ContactOutcome::Ignored {
+                    peer_id,
+                    reason: "already accepted",
+                }
+            }
             Some(ContactState::PendingIncoming) => {
                 // Duplicate / re-sent request: adopt its ids so
                 // our accept echoes the request the peer is
@@ -721,6 +840,12 @@ impl ContactBook {
                 // smaller request id so both devices converge on
                 // the same conversation deterministically.
                 let entry = self.entries.get_mut(&peer_id).expect("entry exists");
+                // Remember the peer's pair: if convergence
+                // keeps ours, our accept must bind to theirs
+                // or they stale-ignore it forever (their
+                // copy of our request may never arrive).
+                entry.peer_request_id = Some(frame.request_id);
+                entry.peer_conversation_id = Some(frame.conversation_id);
                 if frame.request_id < entry.request_id {
                     entry.conversation_id = frame.conversation_id;
                     entry.request_id = frame.request_id;
@@ -744,6 +869,8 @@ impl ContactBook {
                         display_name: clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS),
                         greeting: clean(frame.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS),
                         updated_millis: now_millis(),
+                        peer_request_id: None,
+                        peer_conversation_id: None,
                     },
                 );
                 ContactOutcome::RequestReceived { peer_id }
@@ -766,6 +893,8 @@ mod tests {
             display_name: None,
             greeting: None,
             updated_millis,
+            peer_request_id: None,
+            peer_conversation_id: None,
         };
         let mut book = ContactBook::new();
         assert!(book.apply_synced_entry(entry(ContactState::PendingIncoming, 10)));
@@ -863,6 +992,61 @@ mod tests {
     }
 
     #[test]
+    fn crossed_accept_reaches_invite_add_peer_whose_request_never_arrived() {
+        // Both invite-add each other. Only Bob's request
+        // reaches Alice; Alice's own request is lost. Alice
+        // crossed-accepts (keeping her smaller request /
+        // conversation ids) and answers with an accept —
+        // Bob must unlock on it, not stale-ignore it forever
+        // while his retransmitted request re-elicits the
+        // same mismatched accept.
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        alice.request("alice", "bob", None, None).unwrap();
+        bob.request("bob", "alice", None, None).unwrap();
+        // Deterministic ids: Alice's request sorts first, so
+        // crossed convergence keeps Alice's pair.
+        alice.entries.get_mut("bob").unwrap().request_id = Uuid::from_u128(1);
+        alice.entries.get_mut("bob").unwrap().conversation_id = Uuid::from_u128(10);
+        bob.entries.get_mut("alice").unwrap().request_id = Uuid::from_u128(2);
+        bob.entries.get_mut("alice").unwrap().conversation_id = Uuid::from_u128(20);
+        let req_b = bob.request("bob", "alice", None, None).unwrap();
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &req_b),
+            ContactOutcome::Accepted { .. }
+        ));
+        // The app's crossed-accept reply (and its re-send on
+        // Bob's retransmitted request) is accept_frame_for.
+        for _ in 0..2 {
+            let accept = alice.accept_frame_for("alice", "bob").unwrap();
+            bob.apply_remote_frame("alice", &accept);
+            if bob.can_message("alice") {
+                break;
+            }
+            // Bob retransmits his request; Alice (already
+            // accepted) ignores it and re-sends the accept.
+            let again = bob.request("bob", "alice", None, None).unwrap();
+            assert!(matches!(
+                alice.apply_remote_frame("bob", &again),
+                ContactOutcome::Ignored { .. }
+            ));
+        }
+        assert!(
+            bob.can_message("alice"),
+            "crossed accept must unlock the invite-add peer"
+        );
+        assert_eq!(
+            bob.get("alice").unwrap().conversation_id,
+            Uuid::from_u128(10),
+            "both sides converge on the crossed conversation"
+        );
+        assert_eq!(
+            alice.get("bob").unwrap().conversation_id,
+            bob.get("alice").unwrap().conversation_id
+        );
+    }
+
+    #[test]
     fn forged_peer_id_and_stale_accept_are_ignored() {
         let mut bob = ContactBook::new();
         let mut alice = ContactBook::new();
@@ -882,6 +1066,8 @@ mod tests {
             display_name: None,
             greeting: None,
             created_millis: 1,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
         };
         assert!(matches!(
             bob.apply_remote_frame("mallory", &fake_accept),
@@ -909,6 +1095,8 @@ mod tests {
             display_name: None,
             greeting: None,
             created_millis: 1,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
         };
         assert!(matches!(
             alice.apply_remote_frame("bob", &stale_accept),
@@ -954,6 +1142,8 @@ mod tests {
             display_name: None,
             greeting: None,
             created_millis: 1,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
         };
         assert!(matches!(
             alice.apply_remote_frame("bob", &stale_block),
@@ -1009,6 +1199,151 @@ mod tests {
             ContactOutcome::Accepted { .. }
         ));
         assert!(alice.pending_outgoing().is_empty());
+    }
+
+    /// urgent-rx-p13-surface-fix: a request deposit/frame
+    /// from a sibling device (`alice-tablet`) of a known
+    /// identity (`alice`) must transition the canonical
+    /// entry only — never create a spurious device entry
+    /// (which re-notified), never lose a canonical crossed
+    /// accept, and never resurrect a canonical decline.
+    #[test]
+    fn canonical_sibling_request_transitions_identity_entry_only() {
+        let seed = |state: ContactState, request_id: Uuid, conversation_id: Uuid| {
+            let mut book = ContactBook::new();
+            assert!(book.apply_synced_entry(ContactEntry {
+                peer_id: "alice".into(),
+                state,
+                request_id,
+                conversation_id,
+                display_name: None,
+                greeting: None,
+                updated_millis: 1,
+                peer_request_id: None,
+                peer_conversation_id: None,
+            }));
+            book
+        };
+        let sibling_request = |request_id: Uuid, conversation_id: Uuid| ContactFrame {
+            action: ContactAction::Request,
+            request_id,
+            peer_id: "alice-tablet".into(),
+            conversation_id,
+            display_name: Some("Alice".into()),
+            greeting: None,
+            created_millis: 1,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
+        };
+        let (req, conv) = (Uuid::now_v7(), Uuid::now_v7());
+
+        // Canonical Accepted: Ignored heal (caller re-sends
+        // the lost accept), no device entry, and a newer
+        // request pair is remembered for the accept binding.
+        let mut book = seed(ContactState::Accepted, req, conv);
+        let outcome =
+            book.apply_remote_frame_canonical("alice-tablet", "alice", &sibling_request(req, conv));
+        assert!(matches!(outcome, ContactOutcome::Ignored { peer_id, .. } if peer_id == "alice"));
+        assert!(
+            book.get("alice-tablet").is_none(),
+            "no spurious device entry"
+        );
+        assert_eq!(book.state("alice"), Some(ContactState::Accepted));
+        let (req2, conv2) = (Uuid::now_v7(), Uuid::now_v7());
+        let outcome = book.apply_remote_frame_canonical(
+            "alice-tablet",
+            "alice",
+            &sibling_request(req2, conv2),
+        );
+        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert!(book.get("alice-tablet").is_none());
+        assert_eq!(
+            book.get("alice").and_then(|e| e.peer_request_id),
+            Some(req2),
+            "heal accept binds to the pair the sibling waits on"
+        );
+
+        // Canonical PendingIncoming, same request: Ignored,
+        // no device entry (surface layer dedupes notify).
+        let mut book = seed(ContactState::PendingIncoming, req, conv);
+        let outcome =
+            book.apply_remote_frame_canonical("alice-tablet", "alice", &sibling_request(req, conv));
+        assert!(matches!(outcome, ContactOutcome::Ignored { peer_id, .. } if peer_id == "alice"));
+        assert!(book.get("alice-tablet").is_none());
+        assert_eq!(book.state("alice"), Some(ContactState::PendingIncoming));
+        assert_eq!(book.pending_incoming().len(), 1);
+
+        // Canonical PendingOutgoing: crossed accept lands
+        // on the identity, not lost to a device entry.
+        let mut book = seed(ContactState::PendingOutgoing, req, conv);
+        let outcome = book.apply_remote_frame_canonical(
+            "alice-tablet",
+            "alice",
+            &sibling_request(req2, conv2),
+        );
+        assert!(
+            matches!(outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"),
+            "crossed accept must land, got {outcome:?}"
+        );
+        assert!(book.get("alice-tablet").is_none());
+        assert_eq!(book.state("alice"), Some(ContactState::Accepted));
+
+        // Canonical Declined, same request: no resurrection.
+        // A fresh request id is a genuine re-request and
+        // lands on the identity.
+        let mut book = seed(ContactState::Declined, req, conv);
+        let outcome =
+            book.apply_remote_frame_canonical("alice-tablet", "alice", &sibling_request(req, conv));
+        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert!(book.get("alice-tablet").is_none());
+        assert_eq!(book.state("alice"), Some(ContactState::Declined));
+        let outcome = book.apply_remote_frame_canonical(
+            "alice-tablet",
+            "alice",
+            &sibling_request(req2, conv2),
+        );
+        assert!(
+            matches!(outcome, ContactOutcome::RequestReceived { peer_id } if peer_id == "alice")
+        );
+        assert!(book.get("alice-tablet").is_none());
+        assert_eq!(book.state("alice"), Some(ContactState::PendingIncoming));
+
+        // Canonical Blocked: dropped, no device entry.
+        let mut book = seed(ContactState::Blocked, req, conv);
+        let outcome = book.apply_remote_frame_canonical(
+            "alice-tablet",
+            "alice",
+            &sibling_request(req2, conv2),
+        );
+        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert!(book.get("alice-tablet").is_none());
+        assert_eq!(book.state("alice"), Some(ContactState::Blocked));
+
+        // Frame naming someone else is never re-attributed
+        // to the canonical identity.
+        let mut book = seed(ContactState::PendingOutgoing, req, conv);
+        let mut forged = sibling_request(req2, conv2);
+        forged.peer_id = "mallory".into();
+        let outcome = book.apply_remote_frame_canonical("alice-tablet", "alice", &forged);
+        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert_eq!(book.state("alice"), Some(ContactState::PendingOutgoing));
+        assert!(book.get("alice-tablet").is_none());
+        assert!(book.get("mallory").is_none());
+
+        // Legacy book keyed by the sibling device only:
+        // the entry migrates to the identity so the crossed
+        // accept still lands instead of splitting in two.
+        let mut book = ContactBook::new();
+        book.request("me", "alice-tablet", Some("Alice"), None)
+            .unwrap();
+        let outcome = book.apply_remote_frame_canonical(
+            "alice-tablet",
+            "alice",
+            &sibling_request(req2, conv2),
+        );
+        assert!(matches!(outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"));
+        assert!(book.get("alice-tablet").is_none(), "device entry migrated");
+        assert_eq!(book.state("alice"), Some(ContactState::Accepted));
     }
 
     #[test]

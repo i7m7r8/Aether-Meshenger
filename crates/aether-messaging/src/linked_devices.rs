@@ -58,9 +58,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use aether_crypto::Identity;
 use aether_crypto::hash::blake3_hex;
 use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
+use aether_crypto::{Identity, PublicIdentity};
 
 use crate::call_history::{CallHistoryTombstone, CallRecord, HistoryMedia};
 use crate::drafts::StoryDraftMedia;
@@ -666,6 +666,100 @@ pub enum LinkedDeviceFrame {
         #[serde(default)]
         request_reply: bool,
     },
+    // slice5: conversation-info / tombstone / metadata /
+    // rename / leave / bundle frames. All own-device only.
+    /// Own device -> own devices: group/channel roster,
+    /// title and invite state (see [`ConversationInfoSync`]).
+    /// A device linked after the group was created learns
+    /// the conversation from this, not from re-invites.
+    SyncConversationInfo {
+        /// One entry per group/channel conversation.
+        infos: Vec<ConversationInfoSync>,
+        /// Snapshot time (Unix millis).
+        updated_millis: u64,
+    },
+    /// Own device -> own devices: a contact was deleted
+    /// here. Tombstone (not mere absence) so a stale
+    /// `SyncContact` from a third device cannot resurrect
+    /// it; a strictly newer contact entry (fresh request)
+    /// revives the peer.
+    SyncContactTombstone {
+        /// Deleted peer id.
+        peer_id: String,
+        /// Delete time (Unix millis).
+        deleted_millis: u64,
+    },
+    /// Own device -> own devices: profile/settings LWW
+    /// registers (allowlisted keys only, see
+    /// [`MetadataBook`]). Credentials never ride this.
+    SyncMetadata {
+        /// Registers changed / snapshot at link time.
+        registers: Vec<MetadataRegister>,
+    },
+    /// Secondary -> primary: rename a device (usually
+    /// itself). Names are primary-signed, so only the
+    /// primary can apply this, by re-signing the list.
+    SyncDeviceRename {
+        /// Device to rename.
+        device_id: String,
+        /// New display name.
+        name: String,
+        /// Request time (Unix millis).
+        updated_millis: u64,
+    },
+    /// Secondary -> primary: this device removes itself.
+    /// The primary unlinks it and broadcasts the new list;
+    /// the leaving device resets to standalone locally
+    /// whether or not the primary is reachable (honest
+    /// limit: peers keep fanning out to it until they see
+    /// the primary's newer list).
+    SyncDeviceLeave {
+        /// Leaving device (must equal the sender).
+        device_id: String,
+        /// Leave time (Unix millis).
+        left_millis: u64,
+    },
+    /// Full-state bundle framing after approve/join: the
+    /// sender emits begin, then ordered domain frames
+    /// (device list, contacts + tombstones, conversation
+    /// infos, prefs/metadata, read state, then the rest),
+    /// then end, so the receiver can show real progress
+    /// and know when the initial sync is complete.
+    SyncBundle {
+        /// Bundle id (unique per send).
+        bundle_id: String,
+        /// True = begin, false = end.
+        begin: bool,
+        /// Frames between begin and end (begin only).
+        frame_count: u32,
+    },
+    /// Own device -> own devices: trust book snapshot
+    /// (JSON `TrustSyncSnapshot`, slice4 CRDT). Verified/
+    /// blocked/changed facts and device revocations must
+    /// agree on every own device, or a tablet would trust
+    /// what the phone already distrusts. Replay-guarded
+    /// per sender by `version_millis` on receipt.
+    SyncTrust {
+        /// Serialised trust snapshot.
+        snapshot_json: String,
+        /// Snapshot version (Unix millis).
+        version_millis: u64,
+    },
+    /// slice5: one frame of a full-state bundle, tagged
+    /// with the bundle id and its index. Progress counting
+    /// must only count these: untagged domain frames are
+    /// ordinary sync traffic, and counting them inflated
+    /// (or prematurely completed) initial-sync progress.
+    /// The index makes duplicate delivery count once.
+    SyncBundleFrame {
+        /// Bundle this frame belongs to.
+        bundle_id: String,
+        /// Position within the bundle (0-based).
+        index: u32,
+        /// The bundled domain frame (never itself a
+        /// bundle frame).
+        frame: Box<LinkedDeviceFrame>,
+    },
 }
 
 // Sync frames carry plaintext bodies: Debug shows variant + byte
@@ -698,6 +792,21 @@ impl fmt::Debug for LinkedDeviceFrame {
                 ("SyncNotificationProfiles", book_json.len())
             }
             Self::SyncUnreadReminders { book_json, .. } => ("SyncUnreadReminders", book_json.len()),
+            // slice5:
+            Self::SyncConversationInfo { infos, .. } => (
+                "SyncConversationInfo",
+                infos.iter().map(|i| i.title.len()).sum(),
+            ),
+            Self::SyncContactTombstone { .. } => ("SyncContactTombstone", 0),
+            Self::SyncMetadata { registers } => (
+                "SyncMetadata",
+                registers.iter().map(|r| r.value.len()).sum(),
+            ),
+            Self::SyncDeviceRename { .. } => ("SyncDeviceRename", 0),
+            Self::SyncDeviceLeave { .. } => ("SyncDeviceLeave", 0),
+            Self::SyncBundle { .. } => ("SyncBundle", 0),
+            Self::SyncTrust { snapshot_json, .. } => ("SyncTrust", snapshot_json.len()),
+            Self::SyncBundleFrame { .. } => ("SyncBundleFrame", 0),
         };
         write!(f, "LinkedDeviceFrame::{name}([{bytes} bytes redacted])")
     }
@@ -714,6 +823,7 @@ impl Drop for LinkedDeviceFrame {
             | Self::SyncReadState { book_json, .. }
             | Self::SyncNotificationProfiles { book_json, .. }
             | Self::SyncUnreadReminders { book_json, .. } => book_json.zeroize(),
+            Self::SyncTrust { snapshot_json, .. } => snapshot_json.zeroize(),
             _ => {}
         }
     }
@@ -739,6 +849,288 @@ impl LinkedDeviceFrame {
         }
         serde_json::from_str(&frame.payload_json).ok()
     }
+}
+
+// slice5: secondary adoption, conversation-info sync,
+// contact tombstones, metadata LWW registers, archive
+// never-export filter.
+
+/// This device's role in its identity. A fresh install is
+/// its own primary; joining another device as a secondary
+/// must suppress that auto-primary state, otherwise the
+/// secondary holds a self-signed seq-1 list and can never
+/// adopt the primary's signed list (it would verify the
+/// primary's signature against its own, different,
+/// identity key and refuse it forever).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum DeviceRole {
+    /// This device holds the identity that signs the list.
+    #[default]
+    Primary,
+    /// Linked under another device's identity. The
+    /// primary's public identity is pinned at join when
+    /// already exchanged, else pinned from the first
+    /// verified list; afterwards a list signed by any
+    /// other key is refused, so the primary identity
+    /// cannot be silently swapped.
+    Secondary {
+        /// Primary device endpoint id.
+        primary_id: String,
+        /// Pinned primary public identity, once known.
+        #[serde(default)]
+        primary_public: Option<PublicIdentity>,
+        /// When the join was started (Unix millis).
+        joined_millis: u64,
+    },
+}
+
+/// One group/channel conversation's identity-level info,
+/// synced so a newly linked device converges on the same
+/// roster/title/invite state without a fresh invite.
+/// Membership changes made by peers still arrive through
+/// the group protocol; this is the own-device snapshot
+/// that seeds a new device, merged last-writer-wins.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationInfoSync {
+    /// Shared conversation id (UUID string).
+    pub conversation_id: String,
+    /// "group" or "channel".
+    pub kind: String,
+    /// Display title.
+    pub title: String,
+    /// Member identity ids (canonical).
+    pub members: Vec<String>,
+    /// Admin identity ids.
+    pub admins: Vec<String>,
+    /// Owner identity id, when known.
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    /// Invite link/token for the conversation, when this
+    /// device holds one. Own devices only, ratchet-sealed
+    /// like every sync frame; never sent to peers here.
+    #[serde(default)]
+    pub invite: Option<String>,
+    /// Last change time (Unix millis); newer wins.
+    pub updated_millis: u64,
+    /// Tombstone: conversation deleted/left everywhere.
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl ConversationInfoSync {
+    /// Bounded-shape check before applying a synced entry.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self.conversation_id.is_empty()
+            && self.conversation_id.len() <= 128
+            && matches!(self.kind.as_str(), "group" | "channel")
+            && self.title.len() <= 256
+            && self.members.len() <= 10_000
+            && self.admins.len() <= 10_000
+            && self
+                .members
+                .iter()
+                .chain(self.admins.iter())
+                .all(|id| !id.is_empty() && id.len() <= 512)
+            && self.invite.as_ref().is_none_or(|i| i.len() <= 2_048)
+            && self.updated_millis > 0
+    }
+}
+
+/// Merge rule for conversation infos: per conversation,
+/// strictly newer `updated_millis` wins; equal stamps
+/// keep the held entry (echoes terminate). Returns the
+/// entries that changed the held map.
+#[must_use]
+pub fn merge_conversation_infos(
+    held: &mut std::collections::BTreeMap<String, ConversationInfoSync>,
+    incoming: Vec<ConversationInfoSync>,
+) -> Vec<ConversationInfoSync> {
+    let mut changed = Vec::new();
+    for info in incoming {
+        if !info.is_valid() {
+            continue;
+        }
+        let wins = held
+            .get(&info.conversation_id)
+            .is_none_or(|old| info.updated_millis > old.updated_millis);
+        if wins {
+            held.insert(info.conversation_id.clone(), info.clone());
+            changed.push(info);
+        }
+    }
+    changed
+}
+
+/// Contact deletion tombstones, merged with contact
+/// entries by time: a tombstone at/after an entry's
+/// update deletes it; a strictly newer entry (fresh
+/// request after deletion) revives the peer and drops
+/// the tombstone. Coordinate: the contact-book CRDT
+/// itself is slice4's; this is the own-sync frame side.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactTombstones {
+    /// peer_id -> deleted_millis.
+    pub deleted: std::collections::BTreeMap<String, u64>,
+}
+
+impl ContactTombstones {
+    /// Record/merge a tombstone. True when it advanced.
+    pub fn apply(&mut self, peer_id: &str, deleted_millis: u64) -> bool {
+        if peer_id.is_empty() || peer_id.len() > 512 || deleted_millis == 0 {
+            return false;
+        }
+        let entry = self.deleted.entry(peer_id.to_string()).or_insert(0);
+        if deleted_millis > *entry {
+            *entry = deleted_millis;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a contact entry with this update time is
+    /// suppressed by a tombstone.
+    #[must_use]
+    pub fn suppresses(&self, peer_id: &str, entry_updated_millis: u64) -> bool {
+        self.deleted
+            .get(peer_id)
+            .is_some_and(|deleted| *deleted >= entry_updated_millis)
+    }
+
+    /// A strictly newer entry revives the peer.
+    pub fn revive_if_newer(&mut self, peer_id: &str, entry_updated_millis: u64) -> bool {
+        if self
+            .deleted
+            .get(peer_id)
+            .is_some_and(|deleted| entry_updated_millis > *deleted)
+        {
+            self.deleted.remove(peer_id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Profile/settings keys allowed to sync between own
+/// devices. Allowlist, not denylist: a new settings field
+/// does not sync (and cannot leak) until added here.
+/// Credentials, endpoints, paths and device-local consent
+/// are deliberately absent.
+pub const METADATA_SYNC_KEYS: &[&str] = &[
+    "profile.display_name",
+    "settings.theme",
+    "settings.accent",
+    "settings.max_video_quality",
+    "settings.active_emoji_set_id",
+    // Deliberately absent: profile.about (no such field
+    // exists in the store) and settings.language
+    // (per-device locale choice, not identity state).
+];
+
+/// One LWW metadata register.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetadataRegister {
+    /// Allowlisted key (see [`METADATA_SYNC_KEYS`]).
+    pub key: String,
+    /// Value (empty clears profile text).
+    pub value: String,
+    /// Change time (Unix millis); newer wins.
+    pub updated_millis: u64,
+    /// Origin device id; deterministic tie-break so two
+    /// devices editing in the same millisecond converge
+    /// on the same winner everywhere.
+    pub origin_device: String,
+}
+
+/// LWW register book for profile/settings metadata.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetadataBook {
+    /// key -> register.
+    pub registers: std::collections::BTreeMap<String, MetadataRegister>,
+}
+
+impl MetadataBook {
+    /// Set locally (allowlisted keys only). True when the
+    /// register advanced and should be synced.
+    pub fn set_local(
+        &mut self,
+        key: &str,
+        value: &str,
+        updated_millis: u64,
+        origin_device: &str,
+    ) -> bool {
+        self.apply(MetadataRegister {
+            key: key.to_string(),
+            value: value.to_string(),
+            updated_millis,
+            origin_device: origin_device.to_string(),
+        })
+    }
+
+    /// Merge one register. True when it won.
+    pub fn apply(&mut self, register: MetadataRegister) -> bool {
+        if !METADATA_SYNC_KEYS.contains(&register.key.as_str())
+            || register.value.len() > 1_024
+            || register.updated_millis == 0
+            || register.origin_device.is_empty()
+            || register.origin_device.len() > 128
+        {
+            return false;
+        }
+        let wins = self.registers.get(&register.key).is_none_or(|old| {
+            (register.updated_millis, register.origin_device.as_str())
+                > (old.updated_millis, old.origin_device.as_str())
+        });
+        if wins {
+            self.registers.insert(register.key.clone(), register);
+        }
+        wins
+    }
+
+    /// Current value for a key.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.registers.get(key).map(|r| r.value.as_str())
+    }
+
+    /// All registers, for the link-time snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<MetadataRegister> {
+        self.registers.values().cloned().collect()
+    }
+}
+
+/// Archive (backup) never-export filter: canonical table in
+/// `aether_store::archive_filter`, applied by the store on
+/// every backup export AND import path. Re-exported here for
+/// the slice5 callers; do not fork the lists — a second table
+/// is how the app-layer-only filter left the store API and
+/// imports leaking.
+pub use aether_store::archive_filter::{
+    ARCHIVE_NEVER_EXPORT_APP_STATE_KEYS, ARCHIVE_NEVER_EXPORT_FIELDS, archive_row_allowed,
+    scrub_archive_row,
+};
+
+/// Link QR payload: primary id + code, scanned/pasted on
+/// the new device. The code inside is the same short-
+/// lived approval-gated code; the QR is only transport.
+#[must_use]
+pub fn link_qr_payload(primary_id: &str, code: &str) -> String {
+    format!("aether-link:v1:{primary_id}:{code}")
+}
+
+/// Parse a link QR payload. `None` for anything else.
+#[must_use]
+pub fn parse_link_qr_payload(text: &str) -> Option<(String, String)> {
+    let rest = text.trim().strip_prefix("aether-link:v1:")?;
+    let (primary_id, code) = rest.rsplit_once(':')?;
+    if primary_id.is_empty() || code.len() != 8 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((primary_id.to_string(), code.to_string()))
 }
 
 /// A pending link awaiting primary approval.
@@ -782,6 +1174,20 @@ pub enum LinkRefusal {
     /// Link code shorter than 8 characters: too little
     /// entropy for the online-guessing budget.
     WeakCode,
+    // slice5:
+    /// Only the primary may begin/approve/unlink/rename.
+    /// A secondary attempting it is refused, never
+    /// silently re-signed with its own identity.
+    NotPrimary,
+    /// Rename target name empty/oversized.
+    InvalidName,
+    /// Frame could not be queued to the primary (offline /
+    /// no known address); nothing was applied or claimed.
+    NotQueued,
+    /// Left locally, but the primary was not notified; it
+    /// still lists this device until it revokes or the
+    /// leave frame is delivered by another path.
+    LeaveNotNotified,
 }
 
 /// Our own device book: current signed list + pending link.
@@ -793,6 +1199,16 @@ pub struct LinkedDeviceBook {
     pub list: SignedDeviceList,
     /// In-progress link, primary side only.
     pub pending: Option<PendingLink>,
+    // slice5:
+    /// Primary vs linked-secondary role. Legacy books
+    /// (pre-role) deserialize as primary, which is what
+    /// they were: every install auto-created self-primary.
+    #[serde(default)]
+    pub role: DeviceRole,
+    /// This device's endpoint id. Legacy books leave it
+    /// empty; the app backfills it on load.
+    #[serde(default)]
+    pub own_device_id: String,
 }
 
 impl LinkedDeviceBook {
@@ -801,10 +1217,425 @@ impl LinkedDeviceBook {
     pub fn new_primary(identity: &Identity, own: DeviceRecord) -> Self {
         let mut own = own;
         own.primary = true;
+        // slice5: the primary record always binds the
+        // signing identity's fingerprint exactly.
+        own.fingerprint = identity.fingerprint();
+        let own_device_id = own.device_id.clone();
         Self {
             list: SignedDeviceList::sign(identity, 1, vec![own]),
             pending: None,
+            // slice5:
+            role: DeviceRole::Primary,
+            own_device_id,
         }
+    }
+
+    // slice5: secondary join/adoption + primary-only guards.
+
+    /// Fresh book for a device joining as a secondary.
+    /// Deliberately NOT a self-signed primary list: the
+    /// held list is an unsigned seq-0 placeholder naming
+    /// only ourselves until the primary's signed list is
+    /// adopted, so adoption is never blocked by a seq or
+    /// signature of our own making.
+    #[must_use]
+    pub fn new_secondary(
+        own: DeviceRecord,
+        primary_id: &str,
+        primary_public: Option<PublicIdentity>,
+        joined_millis: u64,
+    ) -> Self {
+        let mut own = own;
+        own.primary = false;
+        let own_device_id = own.device_id.clone();
+        Self {
+            list: SignedDeviceList {
+                seq: 0,
+                devices: vec![own],
+                signature_hex: String::new(),
+            },
+            pending: None,
+            role: DeviceRole::Secondary {
+                primary_id: primary_id.to_string(),
+                primary_public,
+                joined_millis,
+            },
+            own_device_id,
+        }
+    }
+
+    /// True when this device signs the list.
+    #[must_use]
+    pub fn is_primary(&self) -> bool {
+        matches!(self.role, DeviceRole::Primary)
+    }
+
+    /// Primary endpoint id when secondary.
+    #[must_use]
+    pub fn primary_id(&self) -> Option<&str> {
+        match &self.role {
+            DeviceRole::Primary => None,
+            DeviceRole::Secondary { primary_id, .. } => Some(primary_id),
+        }
+    }
+
+    /// True once a primary-signed list naming us has been
+    /// adopted (secondary), or always on the primary.
+    #[must_use]
+    pub fn is_linked(&self) -> bool {
+        self.is_primary()
+            || (self.list.seq > 0
+                && self
+                    .list
+                    .devices
+                    .iter()
+                    .any(|d| d.device_id == self.own_device_id && !d.primary))
+    }
+
+    /// Secondary whose adopted list no longer names us:
+    /// the primary revoked (or another secondary left and
+    /// the list moved on). Sync trust ends here.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        !self.is_primary()
+            && self.list.seq > 0
+            && !self
+                .list
+                .devices
+                .iter()
+                .any(|d| d.device_id == self.own_device_id)
+    }
+
+    /// Own other devices, for sync fan-out and sync-frame
+    /// trust. Empty unless we are in the held list: a
+    /// pending/revoked secondary trusts nobody for sync,
+    /// and a primary trusts its listed secondaries.
+    #[must_use]
+    pub fn own_other_device_ids(&self) -> Vec<String> {
+        if !self
+            .list
+            .devices
+            .iter()
+            .any(|d| d.device_id == self.own_device_id)
+        {
+            return Vec::new();
+        }
+        self.list
+            .devices
+            .iter()
+            .map(|d| d.device_id.clone())
+            .filter(|id| id != &self.own_device_id)
+            .collect()
+    }
+
+    /// Adopt the primary's signed list as a secondary.
+    /// `sender_id` is the authenticated endpoint the list
+    /// arrived from; `exchanged_public` is that endpoint's
+    /// public identity from the session handshake, used
+    /// (and then pinned) only when no key is pinned yet.
+    /// Refuses: wrong sender, list whose primary is not
+    /// our primary, stale seq, insane shape, bad signature
+    /// under the pinned/exchanged key. A newer verified
+    /// list that no longer names us is adopted too — that
+    /// is how revocation reaches us — and [`Self::is_revoked`]
+    /// then reports it. The very first adoption must name
+    /// us (approval actually happened).
+    pub fn adopt_primary_list(
+        &mut self,
+        list: SignedDeviceList,
+        sender_id: &str,
+        exchanged_public: Option<&PublicIdentity>,
+    ) -> bool {
+        let DeviceRole::Secondary {
+            primary_id,
+            primary_public,
+            ..
+        } = &mut self.role
+        else {
+            return false;
+        };
+        if sender_id != primary_id.as_str()
+            || !list.is_sane()
+            || list.seq <= self.list.seq
+            || list
+                .devices
+                .iter()
+                .find(|d| d.primary)
+                .is_none_or(|d| d.device_id != *primary_id)
+        {
+            return false;
+        }
+        let first_adoption = self.list.seq == 0;
+        if first_adoption
+            && !list
+                .devices
+                .iter()
+                .any(|d| d.device_id == self.own_device_id && !d.primary)
+        {
+            return false;
+        }
+        let public = match (&*primary_public, exchanged_public) {
+            (Some(pinned), _) => pinned.clone(),
+            (None, Some(exchanged)) => exchanged.clone(),
+            (None, None) => return false,
+        };
+        let Ok(verifying) = HybridVerifyingKey::from_bytes(&public.signing_public) else {
+            return false;
+        };
+        if list.verify(&verifying).is_err() {
+            return false;
+        }
+        // slice5: fingerprint binding, exact. The primary
+        // record must name the fingerprint of the key that
+        // signed the list — an empty (stripped) binding is
+        // refused, not treated as legacy, because current
+        // primaries always bind it (approve/rename/unlink
+        // backfill it before re-signing). Our own record
+        // must name the fingerprint we presented at join
+        // (held in the placeholder/held list); a stripped
+        // or swapped own binding is refused too.
+        let primary_record = list.devices.iter().find(|d| d.primary);
+        if primary_record.is_none_or(|record| record.fingerprint != public.fingerprint()) {
+            return false;
+        }
+        let presented_fingerprint = self
+            .list
+            .devices
+            .iter()
+            .find(|d| d.device_id == self.own_device_id)
+            .map(|d| d.fingerprint.clone())
+            .unwrap_or_default();
+        if !presented_fingerprint.is_empty()
+            && let Some(record) = list
+                .devices
+                .iter()
+                .find(|d| d.device_id == self.own_device_id)
+            && record.fingerprint != presented_fingerprint
+        {
+            return false;
+        }
+        // Pin on first verified adoption; never re-pin.
+        if primary_public.is_none() {
+            *primary_public = Some(public);
+        }
+        self.list = list;
+        self.pending = None;
+        true
+    }
+
+    /// Structural consistency for the device holding this
+    /// book. A book that fails this is corrupt or restored
+    /// from another device: callers must fail closed
+    /// (no sync, no silent re-primary), never repair it
+    /// into a fresh primary list.
+    #[must_use]
+    pub fn is_consistent_for(&self, own_device_id: &str) -> bool {
+        if own_device_id.is_empty()
+            || (!self.own_device_id.is_empty() && self.own_device_id != own_device_id)
+        {
+            return false;
+        }
+        match &self.role {
+            DeviceRole::Primary => {
+                self.list.seq > 0
+                    && self.list.is_sane()
+                    && self
+                        .list
+                        .devices
+                        .iter()
+                        .find(|d| d.primary)
+                        .is_some_and(|d| d.device_id == own_device_id)
+                    && self.pending.as_ref().is_none_or(|pending| {
+                        pending.code_hash.len() == 64
+                            && pending.code_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                            && pending.attempts <= LINK_CODE_MAX_ATTEMPTS
+                            && pending.requesting.as_ref().is_none_or(|device| {
+                                !device.device_id.is_empty()
+                                    && device.device_id.len() <= 128
+                                    && !self
+                                        .list
+                                        .devices
+                                        .iter()
+                                        .any(|d| d.device_id == device.device_id)
+                            })
+                    })
+            }
+            DeviceRole::Secondary { primary_id, .. } => {
+                if primary_id.is_empty() || primary_id == own_device_id || self.pending.is_some() {
+                    return false;
+                }
+                if self.list.seq == 0 {
+                    // slice5: pending placeholder — exactly
+                    // ourselves, not primary, unsigned. The
+                    // old check ran `is_sane` (exactly one
+                    // primary) over this list, so every
+                    // legitimate pending join loaded as
+                    // "corrupt" and adoption could never
+                    // proceed after a restart.
+                    self.list.signature_hex.is_empty()
+                        && self.list.devices.len() == 1
+                        && self.list.devices[0].device_id == own_device_id
+                        && !self.list.devices[0].primary
+                        && self.list.devices[0].name.len() <= 128
+                        && self.list.devices[0].platform.len() <= 64
+                        && (self.list.devices[0].fingerprint.is_empty()
+                            || (self.list.devices[0].fingerprint.len() == 64
+                                && self.list.devices[0]
+                                    .fingerprint
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit())))
+                } else {
+                    self.list.is_sane()
+                        && self
+                            .list
+                            .devices
+                            .iter()
+                            .find(|d| d.primary)
+                            .is_some_and(|d| &d.device_id == primary_id)
+                }
+            }
+        }
+    }
+
+    /// slice5: full persisted-book verification for the
+    /// fail-closed load path. Structural consistency plus
+    /// signature verification of the held list: a primary
+    /// book must verify under this device's own identity,
+    /// an adopted secondary book under its pinned primary
+    /// key (a seq>0 secondary with no pin is corrupt —
+    /// adoption always pins). Fingerprint bindings are
+    /// checked where present (empty is a legacy record);
+    /// a non-empty own-record fingerprint must be ours.
+    /// A parseable-but-tampered book (inserted device,
+    /// swapped role, bad signature) fails here instead of
+    /// being trusted by `is_linked`/`own_other_device_ids`.
+    #[must_use]
+    pub fn verify_persisted(
+        &self,
+        own_device_id: &str,
+        own_fingerprint: &str,
+        own_public: Option<&PublicIdentity>,
+    ) -> bool {
+        if !self.is_consistent_for(own_device_id) {
+            return false;
+        }
+        let own_record_fp_ok = self
+            .list
+            .devices
+            .iter()
+            .find(|d| d.device_id == own_device_id)
+            .is_none_or(|d| {
+                d.fingerprint.is_empty()
+                    || own_fingerprint.is_empty()
+                    || d.fingerprint == own_fingerprint
+            });
+        if !own_record_fp_ok {
+            return false;
+        }
+        match &self.role {
+            DeviceRole::Primary => {
+                let Some(public) = own_public else {
+                    return false;
+                };
+                if !own_fingerprint.is_empty() && public.fingerprint() != own_fingerprint {
+                    return false;
+                }
+                let Ok(verifying) = HybridVerifyingKey::from_bytes(&public.signing_public) else {
+                    return false;
+                };
+                self.list.verify(&verifying).is_ok()
+                    && self
+                        .list
+                        .devices
+                        .iter()
+                        .find(|d| d.primary)
+                        .is_some_and(|d| {
+                            d.fingerprint.is_empty() || d.fingerprint == public.fingerprint()
+                        })
+            }
+            DeviceRole::Secondary { primary_public, .. } => {
+                if self.list.seq == 0 {
+                    // Pending: pin, if held, must at least be
+                    // a well-formed verifying key.
+                    return primary_public.as_ref().is_none_or(|public| {
+                        HybridVerifyingKey::from_bytes(&public.signing_public).is_ok()
+                    });
+                }
+                let Some(public) = primary_public else {
+                    return false;
+                };
+                let Ok(verifying) = HybridVerifyingKey::from_bytes(&public.signing_public) else {
+                    return false;
+                };
+                self.list.verify(&verifying).is_ok()
+                    && self
+                        .list
+                        .devices
+                        .iter()
+                        .find(|d| d.primary)
+                        .is_some_and(|d| {
+                            d.fingerprint.is_empty() || d.fingerprint == public.fingerprint()
+                        })
+            }
+        }
+    }
+
+    /// Guard for primary-only actions. Also verifies the
+    /// supplied identity actually signed the held list,
+    /// so a secondary (or a restored book under a
+    /// different identity) cannot re-sign membership.
+    fn require_primary(&self, identity: Option<&Identity>) -> std::result::Result<(), LinkRefusal> {
+        if !self.is_primary() {
+            return Err(LinkRefusal::NotPrimary);
+        }
+        if let Some(identity) = identity
+            && self.list.seq > 0
+            && self.list.verify(&identity.signing_public()).is_err()
+        {
+            return Err(LinkRefusal::NotPrimary);
+        }
+        Ok(())
+    }
+
+    /// Re-sign membership, binding the primary record to
+    /// the signing identity's fingerprint exactly (legacy
+    /// lists with an empty/stale primary fingerprint are
+    /// healed here, at the moment the primary signs).
+    fn resign(&mut self, identity: &Identity, mut devices: Vec<DeviceRecord>) -> SignedDeviceList {
+        for device in &mut devices {
+            if device.primary {
+                device.fingerprint = identity.fingerprint();
+            }
+        }
+        self.list = SignedDeviceList::sign(identity, self.list.seq + 1, devices);
+        self.list.clone()
+    }
+
+    /// Primary renames a device: re-signed list, seq+1.
+    ///
+    /// # Errors
+    /// Not primary, unknown device, invalid name.
+    pub fn rename_device(
+        &mut self,
+        identity: &Identity,
+        device_id: &str,
+        name: &str,
+    ) -> std::result::Result<SignedDeviceList, LinkRefusal> {
+        self.require_primary(Some(identity))?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(LinkRefusal::InvalidName);
+        }
+        if !self.list.devices.iter().any(|d| d.device_id == device_id) {
+            return Err(LinkRefusal::UnknownDevice);
+        }
+        let mut devices = self.list.devices.clone();
+        for device in &mut devices {
+            if device.device_id == device_id {
+                device.name = name.to_string();
+            }
+        }
+        Ok(self.resign(identity, devices))
     }
 
     /// Start linking: returns the code to display (the book
@@ -817,6 +1648,8 @@ impl LinkedDeviceBook {
         code: &str,
         now_millis: u64,
     ) -> std::result::Result<(), LinkRefusal> {
+        // slice5: primary-only.
+        self.require_primary(None)?;
         if code.chars().count() < 8 {
             return Err(LinkRefusal::WeakCode);
         }
@@ -841,6 +1674,8 @@ impl LinkedDeviceBook {
         code_hash: &str,
         now_millis: u64,
     ) -> std::result::Result<(), LinkRefusal> {
+        // slice5: only a primary parks link requests.
+        self.require_primary(None)?;
         let Some(pending) = &mut self.pending else {
             return Err(LinkRefusal::NoPendingLink);
         };
@@ -897,6 +1732,9 @@ impl LinkedDeviceBook {
         identity: &Identity,
         now_millis: u64,
     ) -> std::result::Result<SignedDeviceList, LinkRefusal> {
+        // slice5: primary-only (checked before consuming
+        // the pending link, so a refused call loses nothing).
+        self.require_primary(Some(identity))?;
         let Some(pending) = self.pending.take() else {
             return Err(LinkRefusal::NothingToApprove);
         };
@@ -911,8 +1749,7 @@ impl LinkedDeviceBook {
         device.last_active_millis = now_millis;
         let mut devices = self.list.devices.clone();
         devices.push(device);
-        self.list = SignedDeviceList::sign(identity, self.list.seq + 1, devices);
-        Ok(self.list.clone())
+        Ok(self.resign(identity, devices))
     }
 
     /// Primary revokes a device: new signed list without it.
@@ -925,6 +1762,9 @@ impl LinkedDeviceBook {
         identity: &Identity,
         device_id: &str,
     ) -> std::result::Result<SignedDeviceList, LinkRefusal> {
+        // slice5: primary-only; a secondary leaves via
+        // SyncDeviceLeave instead of revoking siblings.
+        self.require_primary(Some(identity))?;
         let Some(record) = self.list.devices.iter().find(|d| d.device_id == device_id) else {
             return Err(LinkRefusal::UnknownDevice);
         };
@@ -938,8 +1778,7 @@ impl LinkedDeviceBook {
             .filter(|d| d.device_id != device_id)
             .cloned()
             .collect();
-        self.list = SignedDeviceList::sign(identity, self.list.seq + 1, devices);
-        Ok(self.list.clone())
+        Ok(self.resign(identity, devices))
     }
 
     /// Apply a received list (peer telling us their devices, or
@@ -1277,5 +2116,350 @@ mod tests {
         let mut dedupe = SyncDedupe::default();
         assert!(dedupe.first_time("m1"));
         assert!(!dedupe.first_time("m1"));
+    }
+
+    // slice5: fresh secondary adoption with two distinct
+    // identities — the regression this slice fixes.
+    #[test]
+    fn fresh_secondary_adopts_primary_list_and_sync_trust_follows() {
+        let primary_identity = Identity::generate();
+        let secondary_identity = Identity::generate();
+        assert_ne!(
+            primary_identity.fingerprint(),
+            secondary_identity.fingerprint()
+        );
+        let mut primary = LinkedDeviceBook::new_primary(&primary_identity, device("phone"));
+        // Fresh secondary: no self-primary seq-1 list.
+        let mut secondary = LinkedDeviceBook::new_secondary(
+            device("tablet"),
+            "phone",
+            Some(primary_identity.to_public_identity()),
+            10,
+        );
+        assert!(!secondary.is_primary());
+        assert!(!secondary.is_linked());
+        assert!(secondary.own_other_device_ids().is_empty());
+        // Primary-only guards on the secondary.
+        assert_eq!(
+            secondary.begin_link("12345678", 11),
+            Err(LinkRefusal::NotPrimary)
+        );
+        assert_eq!(
+            secondary.approve_link(&secondary_identity, 11),
+            Err(LinkRefusal::NotPrimary)
+        );
+        assert_eq!(
+            secondary.unlink(&secondary_identity, "phone"),
+            Err(LinkRefusal::NotPrimary)
+        );
+        assert_eq!(
+            secondary.rename_device(&secondary_identity, "tablet", "Tab"),
+            Err(LinkRefusal::NotPrimary)
+        );
+        // Link flow on the primary.
+        primary.begin_link("12345678", 12).unwrap();
+        primary
+            .present_code(device("tablet"), &blake3_hex(b"12345678"), 13)
+            .unwrap();
+        let list = primary.approve_link(&primary_identity, 14).unwrap();
+        // Wrong sender / forged signer / stale seq refused.
+        assert!(!secondary.adopt_primary_list(list.clone(), "evil", None));
+        let forged = SignedDeviceList::sign(
+            &secondary_identity,
+            99,
+            vec![
+                DeviceRecord {
+                    primary: true,
+                    ..device("phone")
+                },
+                device("tablet"),
+            ],
+        );
+        assert!(!secondary.adopt_primary_list(forged, "phone", None));
+        // Adoption verifies against the PRIMARY public key,
+        // not the secondary's own identity.
+        assert!(secondary.adopt_primary_list(list.clone(), "phone", None));
+        assert!(secondary.is_linked());
+        assert_eq!(secondary.own_other_device_ids(), vec!["phone".to_string()]);
+        assert_eq!(primary.own_other_device_ids(), vec!["tablet".to_string()]);
+        // Replay refused.
+        assert!(!secondary.adopt_primary_list(list, "phone", None));
+        // Sync frame acceptance predicate: sender must be
+        // in own_other_device_ids on both sides.
+        let frame = LinkedDeviceFrame::SyncContactTombstone {
+            peer_id: "bob".into(),
+            deleted_millis: 20,
+        };
+        let custom = frame.to_custom_frame().unwrap();
+        assert_eq!(LinkedDeviceFrame::from_custom_frame(&custom), Some(frame));
+        assert!(
+            secondary
+                .own_other_device_ids()
+                .iter()
+                .any(|id| id == "phone")
+        );
+        assert!(
+            !secondary
+                .own_other_device_ids()
+                .iter()
+                .any(|id| id == "evil")
+        );
+        // Rename by primary re-signs; secondary adopts.
+        let renamed = primary
+            .rename_device(&primary_identity, "tablet", "Kitchen tablet")
+            .unwrap();
+        assert!(secondary.adopt_primary_list(renamed, "phone", None));
+        assert_eq!(secondary.list.devices[1].name, "Kitchen tablet");
+        // Revocation: newer list without us is adopted and
+        // sync trust ends.
+        let revoked = primary.unlink(&primary_identity, "tablet").unwrap();
+        assert!(secondary.adopt_primary_list(revoked, "phone", None));
+        assert!(secondary.is_revoked());
+        assert!(secondary.own_other_device_ids().is_empty());
+    }
+
+    // slice5 completion: pending secondary book must be
+    // consistent (load_book fail-closed gate must not brick
+    // a legitimate pending join), and a primary-signed list
+    // that strips fingerprint binding must be refused.
+    #[test]
+    fn slice5_pending_book_consistent_and_stripped_fingerprints_refused() {
+        let primary_identity = Identity::generate();
+        let secondary_identity = Identity::generate();
+        let mut primary_record = device("phone");
+        primary_record.fingerprint = primary_identity.fingerprint();
+        let mut primary = LinkedDeviceBook::new_primary(&primary_identity, primary_record);
+        let mut tablet = device("tablet");
+        tablet.fingerprint = secondary_identity.fingerprint();
+        let mut secondary = LinkedDeviceBook::new_secondary(
+            tablet.clone(),
+            "phone",
+            Some(primary_identity.to_public_identity()),
+            10,
+        );
+        assert!(secondary.is_consistent_for("tablet"));
+        primary.begin_link("12345678", 11).unwrap();
+        primary
+            .present_code(tablet, &blake3_hex(b"12345678"), 12)
+            .unwrap();
+        let list = primary.approve_link(&primary_identity, 13).unwrap();
+        // Genuinely signed, but primary fingerprint stripped.
+        let mut stripped_primary = list.devices.clone();
+        stripped_primary[0].fingerprint.clear();
+        let stripped_primary =
+            SignedDeviceList::sign(&primary_identity, list.seq + 1, stripped_primary);
+        assert!(!secondary.adopt_primary_list(stripped_primary, "phone", None));
+        // Genuinely signed, but our own fingerprint stripped.
+        let mut stripped_own = list.devices.clone();
+        stripped_own[1].fingerprint.clear();
+        let stripped_own = SignedDeviceList::sign(&primary_identity, list.seq + 2, stripped_own);
+        assert!(!secondary.adopt_primary_list(stripped_own, "phone", None));
+        assert!(!secondary.is_linked());
+        // Untouched list still adopts.
+        assert!(secondary.adopt_primary_list(list, "phone", None));
+        assert!(secondary.is_consistent_for("tablet"));
+    }
+
+    // slice5 completion: corrupt-but-parseable persisted
+    // books fail verification; bundle frames round-trip.
+    #[test]
+    fn slice5_verify_persisted_rejects_tampered_books() {
+        let primary_identity = Identity::generate();
+        let secondary_identity = Identity::generate();
+        let attacker = Identity::generate();
+        let mut tablet = device("tablet");
+        tablet.fingerprint = secondary_identity.fingerprint();
+        let mut primary = LinkedDeviceBook::new_primary(&primary_identity, device("phone"));
+        primary.begin_link("12345678", 10).unwrap();
+        primary
+            .present_code(tablet.clone(), &blake3_hex(b"12345678"), 11)
+            .unwrap();
+        let list = primary.approve_link(&primary_identity, 12).unwrap();
+        // Primary book verifies under its own identity only.
+        assert!(primary.verify_persisted(
+            "phone",
+            &primary_identity.fingerprint(),
+            Some(&primary_identity.to_public_identity())
+        ));
+        assert!(!primary.verify_persisted(
+            "phone",
+            &attacker.fingerprint(),
+            Some(&attacker.to_public_identity())
+        ));
+        assert!(!primary.verify_persisted("tablet", "", None));
+        // Tampered primary book: inserted device, old signature.
+        let mut tampered = primary.clone();
+        tampered.list.devices.push(device("evil"));
+        assert!(!tampered.verify_persisted(
+            "phone",
+            &primary_identity.fingerprint(),
+            Some(&primary_identity.to_public_identity())
+        ));
+        // Adopted secondary verifies under the pinned key.
+        let mut secondary = LinkedDeviceBook::new_secondary(
+            tablet,
+            "phone",
+            Some(primary_identity.to_public_identity()),
+            10,
+        );
+        assert!(secondary.verify_persisted(
+            "tablet",
+            &secondary_identity.fingerprint(),
+            Some(&secondary_identity.to_public_identity())
+        ));
+        assert!(secondary.adopt_primary_list(list, "phone", None));
+        assert!(secondary.verify_persisted(
+            "tablet",
+            &secondary_identity.fingerprint(),
+            Some(&secondary_identity.to_public_identity())
+        ));
+        // Tampered adopted list (extra device) fails.
+        let mut tampered = secondary.clone();
+        tampered.list.devices.push(device("evil"));
+        assert!(!tampered.verify_persisted("tablet", &secondary_identity.fingerprint(), None));
+        // Adopted seq>0 with the pin stripped is corrupt.
+        let mut unpinned = secondary.clone();
+        if let DeviceRole::Secondary { primary_public, .. } = &mut unpinned.role {
+            *primary_public = None;
+        }
+        assert!(!unpinned.verify_persisted("tablet", &secondary_identity.fingerprint(), None));
+        // Role/list mismatch: secondary book on the primary.
+        assert!(!secondary.verify_persisted("phone", "", None));
+        // Bundle frame wrapper round-trips with its index.
+        let frame = LinkedDeviceFrame::SyncBundleFrame {
+            bundle_id: "b1".into(),
+            index: 3,
+            frame: Box::new(LinkedDeviceFrame::SyncContactTombstone {
+                peer_id: "bob".into(),
+                deleted_millis: 42,
+            }),
+        };
+        let custom = frame.to_custom_frame().unwrap();
+        assert_eq!(LinkedDeviceFrame::from_custom_frame(&custom), Some(frame));
+    }
+
+    #[test]
+    fn secondary_pins_primary_key_on_first_adoption() {
+        let primary_identity = Identity::generate();
+        let mut primary = LinkedDeviceBook::new_primary(&primary_identity, device("phone"));
+        primary.begin_link("12345678", 0).unwrap();
+        primary
+            .present_code(device("tablet"), &blake3_hex(b"12345678"), 1)
+            .unwrap();
+        let list = primary.approve_link(&primary_identity, 2).unwrap();
+        // No key pinned and none exchanged: cannot verify.
+        let mut secondary = LinkedDeviceBook::new_secondary(device("tablet"), "phone", None, 0);
+        assert!(!secondary.adopt_primary_list(list.clone(), "phone", None));
+        // Exchanged key verifies and pins.
+        assert!(secondary.adopt_primary_list(
+            list,
+            "phone",
+            Some(&primary_identity.to_public_identity())
+        ));
+        // A different identity can no longer take over.
+        let impostor = Identity::generate();
+        let forged = SignedDeviceList::sign(
+            &impostor,
+            50,
+            vec![
+                DeviceRecord {
+                    primary: true,
+                    ..device("phone")
+                },
+                device("tablet"),
+            ],
+        );
+        assert!(!secondary.adopt_primary_list(
+            forged,
+            "phone",
+            Some(&impostor.to_public_identity())
+        ));
+        // Legacy book JSON (no role) still loads as primary.
+        let legacy = serde_json::json!({
+            "list": primary.list,
+            "pending": null,
+        });
+        let book: LinkedDeviceBook = serde_json::from_value(legacy).unwrap();
+        assert!(book.is_primary());
+    }
+
+    #[test]
+    fn conversation_info_tombstone_and_metadata_merge() {
+        let mut held = std::collections::BTreeMap::new();
+        let info = |title: &str, updated: u64| ConversationInfoSync {
+            conversation_id: "g1".into(),
+            kind: "group".into(),
+            title: title.into(),
+            members: vec!["a".into(), "b".into()],
+            admins: vec!["a".into()],
+            owner_id: Some("a".into()),
+            invite: Some("aether-group:g1".into()),
+            updated_millis: updated,
+            deleted: false,
+        };
+        assert_eq!(
+            merge_conversation_infos(&mut held, vec![info("Old", 10)]).len(),
+            1
+        );
+        assert!(merge_conversation_infos(&mut held, vec![info("Stale", 5)]).is_empty());
+        assert_eq!(
+            merge_conversation_infos(&mut held, vec![info("New", 20)]).len(),
+            1
+        );
+        assert_eq!(held["g1"].title, "New");
+
+        let mut tombstones = ContactTombstones::default();
+        assert!(tombstones.apply("bob", 100));
+        assert!(tombstones.suppresses("bob", 100));
+        assert!(tombstones.suppresses("bob", 50));
+        assert!(!tombstones.suppresses("bob", 101));
+        assert!(tombstones.revive_if_newer("bob", 101));
+        assert!(!tombstones.suppresses("bob", 50));
+
+        let mut meta = MetadataBook::default();
+        assert!(meta.set_local("profile.display_name", "Imran", 10, "phone"));
+        assert!(!meta.set_local("profile.display_name", "Stale", 9, "tablet"));
+        // Same-millisecond tie breaks by origin, everywhere.
+        assert!(meta.set_local("profile.display_name", "Tablet name", 10, "tablet"));
+        assert!(!meta.set_local("profile.display_name", "Phone name", 10, "phone"));
+        assert_eq!(meta.get("profile.display_name"), Some("Tablet name"));
+        // Non-allowlisted keys never sync.
+        assert!(!meta.set_local("turn_credential", "secret", 99, "phone"));
+        assert_eq!(meta.get("turn_credential"), None);
+    }
+
+    #[test]
+    fn archive_never_export_filter_table() {
+        for key in ARCHIVE_NEVER_EXPORT_APP_STATE_KEYS {
+            assert!(!archive_row_allowed("app_state", key), "{key}");
+        }
+        assert!(!archive_row_allowed("app_state", "push_anything"));
+        assert!(!archive_row_allowed("app_state", "my_passphrase_blob"));
+        assert!(archive_row_allowed(
+            "app_state",
+            "privacy_settings_updated_millis"
+        ));
+        assert!(archive_row_allowed("messages", "m1"));
+        let mut row = serde_json::json!({
+            "peer_id": "bob",
+            "push_endpoint": "https://push.example/x",
+            "device_id": "phone",
+            "nested": [{"local_path": "/data/x.jpg", "passphrase": "hunter2", "body": "hi"}],
+            "turn_credential": "secret",
+        });
+        assert_eq!(scrub_archive_row(&mut row), 4);
+        let text = row.to_string();
+        for banned in ["push.example", "/data/x.jpg", "hunter2", "secret"] {
+            assert!(!text.contains(banned), "{banned} leaked: {text}");
+        }
+        assert!(text.contains("bob") && text.contains("hi") && text.contains("\"phone\""));
+        // Link QR payload round-trips and rejects junk.
+        let payload = link_qr_payload("phone-id", "12345678");
+        assert_eq!(
+            parse_link_qr_payload(&payload),
+            Some(("phone-id".to_string(), "12345678".to_string()))
+        );
+        assert_eq!(parse_link_qr_payload("aether-link:v1:phone:123"), None);
+        assert_eq!(parse_link_qr_payload("hello"), None);
     }
 }

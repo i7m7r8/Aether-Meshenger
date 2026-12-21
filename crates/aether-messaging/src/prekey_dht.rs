@@ -101,6 +101,29 @@ pub async fn announce_rendezvous(
     port: u16,
     now_millis: u64,
 ) -> Result<Vec<u64>> {
+    // dial-p0: bound port only, no proven v6 listener
+    // on this path; see candidates variant.
+    announce_rendezvous_candidates(dht, fingerprint_hex, purpose, port, None, None, now_millis)
+        .await
+}
+
+/// dial-p0: announce bound/canonical + mapped candidates
+/// only (never a STUN sample port). IPv6 announces only
+/// a proven v6 listener port, never an assumed one.
+///
+/// # Errors
+///
+/// [`PrekeyError::Invalid`] on a bad fingerprint;
+/// [`PrekeyDhtError::Transport`] if an announce query fails.
+pub async fn announce_rendezvous_candidates(
+    dht: &RendezvousDht,
+    fingerprint_hex: &str,
+    purpose: RendezvousPurpose,
+    bound_port: u16,
+    mapped_port: Option<u16>,
+    v6_bound_port: Option<u16>,
+    now_millis: u64,
+) -> Result<Vec<u64>> {
     let mut epochs = Vec::new();
     for (epoch, infohash) in announce_infohashes(fingerprint_hex, now_millis, purpose)? {
         // The current epoch (first) must store; a next-epoch
@@ -110,7 +133,11 @@ pub async fn announce_rendezvous(
         // us — the boundary-forced cycle re-announces the new
         // epoch as current minutes later. The returned epoch
         // list stays honest about what actually stored.
-        match dht.announce(infohash, Some(port)).await {
+        match dht
+            .announce_candidates(infohash, bound_port, mapped_port, v6_bound_port)
+            .await
+        {
+            // dial-p0
             Ok(()) => epochs.push(epoch),
             Err(e) if epochs.is_empty() => return Err(e.into()),
             Err(_) => break,

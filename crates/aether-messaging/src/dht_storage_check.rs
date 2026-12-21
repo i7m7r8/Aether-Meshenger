@@ -40,7 +40,7 @@
 
 use std::time::Duration;
 
-use aether_p2p::RendezvousDht;
+use aether_p2p::DhtRecordStore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -440,7 +440,7 @@ pub fn health_summary(summary: &StorageHealthSummary, bn: bool) -> String {
 /// transport failure during republication.
 #[allow(clippy::too_many_arguments)] // deposit identity + the three books it updates
 pub async fn ensure_seeded(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     outbox: &mut MailboxOutboxEntry,
@@ -550,7 +550,7 @@ enum VerifyOutcome {
 
 /// Classify the manifest slot alone (no payload traffic).
 async fn slot_outcome(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     outbox: &MailboxOutboxEntry,
@@ -588,7 +588,7 @@ async fn slot_outcome(
 /// record anyway, which repairs anything the probe
 /// cannot see.
 async fn verify_deposit(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     outbox: &MailboxOutboxEntry,
@@ -652,7 +652,7 @@ async fn verify_deposit(
 }
 
 async fn reseed(
-    dht: &RendezvousDht,
+    dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
     sender: &str,
     outbox: &mut MailboxOutboxEntry,
@@ -701,6 +701,13 @@ async fn reseed(
             now_millis,
             ttl_millis: ttl,
             last_seq: outbox.last_seq,
+            // slice9 residual: a re-seed declares the same
+            // media kind as the first deposit (from the
+            // outbox media header); non-media stays None.
+            media_kind: outbox
+                .media
+                .as_ref()
+                .map(|source| source.header.media_kind.as_str()),
         },
         &mut reader,
     )

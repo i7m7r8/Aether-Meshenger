@@ -214,6 +214,9 @@ pub async fn publish_story_deposit(
             now_millis: deposit.now_millis,
             ttl_millis: deposit.ttl_millis,
             last_seq: deposit.last_seq,
+            // slice9 residual: story deposits are not direct
+            // media; legacy manifest shape (None).
+            media_kind: None,
         },
         reader,
     )
@@ -378,6 +381,7 @@ mod tests {
             b"story payload",
             now,
             24 * 60 * 60 * 1000,
+            None,
         )
         .unwrap();
         assert_eq!(sealed.manifest.kind, MailboxPayloadKind::StoryFrame);
@@ -414,6 +418,7 @@ mod tests {
             sealed_hash: [0; 32],
             payload_len: 1,
             segment_count: 0,
+            media_kind: None,
         };
         assert!(story_manifest_lifetime_ok(&manifest));
         manifest.expires_millis = now + 30 * 24 * 60 * 60 * 1000;
