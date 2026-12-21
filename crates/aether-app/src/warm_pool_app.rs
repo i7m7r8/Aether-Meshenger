@@ -77,14 +77,17 @@ struct WarmTarget {
 }
 
 impl WarmTarget {
-    /// Lower sorts earlier: session-less first (they block
-    /// messaging outright), then presence-online (a warm
-    /// dial there will actually land), then the rest.
+    /// Lower sorts earlier. Presence-online first either
+    /// way: a warm dial/session there will actually land
+    /// and be the next message/call path. Session-less
+    /// offline peers used to outrank online session peers,
+    /// so a few dead contacts' DHT-lookup timeouts held
+    /// all workers while reachable contacts stayed cold.
     fn priority(&self) -> u8 {
         match (self.has_session, self.online) {
             (false, true) => 0,
-            (false, false) => 1,
-            (true, true) => 2,
+            (true, true) => 1,
+            (false, false) => 2,
             (true, false) => 3,
         }
     }
@@ -310,7 +313,7 @@ mod tests {
         ];
         let (batch, _) = select_batch(targets, 0, 4);
         let order: Vec<&str> = batch.iter().map(|t| t.peer_id.as_str()).collect();
-        assert_eq!(order, ["a", "b", "c", "d"]);
+        assert_eq!(order, ["a", "c", "b", "d"]);
     }
 
     #[test]

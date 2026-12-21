@@ -32,7 +32,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use aether_crypto::{
-    HybridKemPublicKey, HybridVerifyingKey, Identity, PublicIdentity, SecretString, safety_number,
+    HybridKemPublicKey, HybridSignature, HybridSigningKeypair, HybridVerifyingKey, Identity,
+    PublicIdentity, SecretString, safety_number,
 };
 #[cfg(target_os = "android")]
 use aether_media::ChannelScreenCapture;
@@ -3462,7 +3463,7 @@ fn decrypt_backup_payload(data: &[u8], passphrase: &str) -> anyhow::Result<Backu
 ///
 /// As `decrypt_backup_payload`.
 pub fn inspect_backup_bytes(data: &[u8], passphrase: &str) -> anyhow::Result<BackupSummary> {
-    if data.starts_with(backup_stream_app::MAGIC) {
+    if data.starts_with(backup_stream_app::MAGIC) || data.starts_with(backup_stream_app::MAGIC_V5) {
         let (summary, _) =
             backup_stream_app::inspect_streaming(std::io::Cursor::new(data), passphrase)?;
         return Ok(summary);
@@ -5153,6 +5154,15 @@ struct GroupMessageInner {
     /// Sender's send time (Unix millis).
     #[serde(default)]
     sent_millis: Option<u64>,
+    /// Sender's hybrid (Ed25519 + ML-DSA-65) authorship
+    /// signature, hex, over
+    /// `aether_messaging::group_message_signing_bytes`.
+    /// Inside the group-key AEAD, so it leaks nothing;
+    /// older receivers ignore the unknown field, newer
+    /// receivers verify it and require it from senders
+    /// known to sign (see `handle_group_message_frame`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature_hex: Option<String>,
 }
 
 /// App-layer group-message frame (sealed sender, v2): only the
@@ -5176,20 +5186,48 @@ fn sealed_group_message_frame(
     text: &str,
     message_id: Uuid,
 ) -> anyhow::Result<GroupMessageFrame> {
-    let inner = GroupMessageInner {
-        sender: state.local_peer_id.clone(),
-        text: text.to_string(),
-        message_id: Some(message_id.to_string()),
-        sent_millis: Some(now_millis()),
-    };
-    let (epoch, ciphertext) = state
-        .session
-        .encrypt_group_message(conversation_id, &serde_json::to_vec(&inner)?)?;
-    Ok(GroupMessageFrame {
-        kind: "aether-group-message-v2".to_string(),
-        epoch,
-        ciphertext_hex: hex_encode(&ciphertext),
-    })
+    // The authorship signature binds the key epoch, so the
+    // epoch must be known before sealing; a membership
+    // rotation landing between the epoch read and the
+    // encrypt would seal under a newer epoch than signed.
+    // Retry against the fresh epoch (bounded: rotations
+    // are membership events, not a hot loop) and fail
+    // rather than ever send a signature receivers would
+    // rightly refuse.
+    let identity = state.identity.identity()?;
+    for _ in 0..4 {
+        let epoch = state
+            .session
+            .group_epoch(conversation_id)
+            .ok_or_else(|| anyhow::anyhow!("no group key for conversation {conversation_id}"))?;
+        let sent_millis = now_millis();
+        let signature = identity.sign(&aether_messaging::group_message_signing_bytes(
+            conversation_id,
+            epoch,
+            &state.local_peer_id,
+            message_id,
+            sent_millis,
+            text,
+        ));
+        let inner = GroupMessageInner {
+            sender: state.local_peer_id.clone(),
+            text: text.to_string(),
+            message_id: Some(message_id.to_string()),
+            sent_millis: Some(sent_millis),
+            signature_hex: Some(hex_encode(&signature.to_bytes())),
+        };
+        let (sealed_epoch, ciphertext) = state
+            .session
+            .encrypt_group_message(conversation_id, &serde_json::to_vec(&inner)?)?;
+        if sealed_epoch == epoch {
+            return Ok(GroupMessageFrame {
+                kind: "aether-group-message-v2".to_string(),
+                epoch,
+                ciphertext_hex: hex_encode(&ciphertext),
+            });
+        }
+    }
+    anyhow::bail!("group key kept rotating while sealing message {message_id}")
 }
 
 /// Serialised bytes of a public identity, in the same format as
@@ -7255,6 +7293,71 @@ fn handle_group_message_frame(
                 sender, group_id
             );
             return None;
+        }
+    }
+    // Hybrid authorship: the shared group key proves
+    // membership and the transport endpoint proves the
+    // sender only classically, so a quantum-capable member
+    // could post as another member. A present signature is
+    // always verified when the sender's signing key is
+    // known (an invalid one is a forgery attempt, never a
+    // downgrade), and a signature is required exactly when
+    // this sender device is known to sign — advertised
+    // capability plus known key — so an older member still
+    // posts while an unsigned forgery claiming a signing
+    // member is refused. A sender whose key we do not hold
+    // (no 1:1 session yet) stays membership-authenticated,
+    // as before; that window closes when their key and
+    // capability arrive.
+    {
+        let signing_public = if sender == state.local_peer_id {
+            state
+                .identity
+                .identity()
+                .ok()
+                .map(|identity| identity.signing_public())
+        } else {
+            state.session.peer_signing_public(&sender).ok()
+        };
+        let required = signing_public.is_some()
+            && capabilities_app::gate(state, &sender, "group_message_hybrid_auth")
+                == aether_messaging::capabilities::CapabilityGate::Supported;
+        match (&inner.signature_hex, &signing_public) {
+            (Some(signature_hex), Some(public)) => {
+                let verified = inner
+                    .message_id
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .zip(inner.sent_millis)
+                    .zip(hex_decode(signature_hex).ok())
+                    .and_then(|((message_id, sent_millis), signature)| {
+                        HybridSignature::from_bytes(&signature)
+                            .ok()
+                            .map(|signature| {
+                                HybridSigningKeypair::verify(
+                                    public,
+                                    &aether_messaging::group_message_signing_bytes(
+                                        group_id,
+                                        frame.epoch,
+                                        &sender,
+                                        message_id,
+                                        sent_millis,
+                                        &text,
+                                    ),
+                                    &signature,
+                                )
+                            })
+                    });
+                if !matches!(verified, Some(Ok(()))) {
+                    warn!("group message hybrid authorship signature invalid; dropped");
+                    return None;
+                }
+            }
+            (None, _) if required => {
+                warn!("unsigned group message from signing member {sender} dropped");
+                return None;
+            }
+            _ => {}
         }
     }
     // Same message id on every device copy: a copy we
@@ -11682,6 +11785,7 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
             call_security_app::CallSecurityPhase::Pending,
             call_security_app::CallSecurityKind::Direct {
                 verified: peer_safety_verified(state, &offer),
+                pq_media: false,
             },
         );
         if app.get_current_page() != "call" {
@@ -11747,7 +11851,10 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
             app,
             state,
             call_security_app::CallSecurityPhase::None,
-            call_security_app::CallSecurityKind::Direct { verified: false },
+            call_security_app::CallSecurityKind::Direct {
+                verified: false,
+                pq_media: false,
+            },
         );
         // Readiness pill is pre-connect only: clear it when
         // nothing is live (a live group call keeps its pill
@@ -11799,6 +11906,16 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         } else {
             CallSecurityKind::Direct {
                 verified: peer_safety_verified(state, &call.peer_id),
+                pq_media: state
+                    .media_pipeline
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .map(|pipeline| pipeline.direct_sframe_armed())
+                    })
+                    .unwrap_or(false),
             }
         };
         set_call_security(app, state, phase, kind);
@@ -17300,6 +17417,22 @@ async fn answer_call_offer(
     // first send landed. Only a seal failure (no session)
     // is definite; a dial failure retries with address
     // refresh and the connect timeout bounds it.
+    // Direct post-quantum media: the offer's attribute
+    // (inside the hybrid-signed SDP) is the negotiation.
+    // Arm before the answer goes out and echo the
+    // attribute only when arming succeeded, so the caller
+    // arms exactly when this side did; an offer without
+    // it (older caller) answers plain DTLS-SRTP.
+    let answer = if aether_media::sdp_advertises_direct_pq_media(&offer.sdp)
+        && arm_direct_pq_media(state, peer_id)
+    {
+        aether_media::SdpOffer {
+            sdp_type: answer.sdp_type.clone(),
+            sdp: aether_media::sdp_with_direct_pq_media(&answer.sdp),
+        }
+    } else {
+        answer
+    };
     let Some(answer_bytes) = seal_signaling_bytes(state, addr, &CallSignaling::Answer(answer))
     else {
         warn!("could not seal call answer to {peer_id}: no session");
@@ -17346,6 +17479,15 @@ async fn apply_call_answer(
         warn!("call answer received with no peer connection");
         return false;
     };
+    // Initial answer vs renegotiation answer: only the
+    // first may arm direct post-quantum media, so an ICE
+    // restart can never switch media mode mid-call.
+    let was_answered = state
+        .call
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|call| call.answered))
+        .unwrap_or(false);
     match handle_answer(&pc, answer).await {
         Ok(()) => {
             if let Ok(mut guard) = state.call.lock()
@@ -17353,6 +17495,17 @@ async fn apply_call_answer(
             {
                 let _ = call.connect();
                 call.mark_answered();
+            }
+            if !was_answered && aether_media::sdp_advertises_direct_pq_media(&answer.sdp) {
+                // The callee armed before echoing the
+                // attribute; failing to arm here means its
+                // sealed media will drop, so say so loudly
+                // instead of claiming a protected call.
+                if !arm_direct_pq_media(state, peer_id) {
+                    warn!(
+                        "peer negotiated post-quantum media but local arming failed for {peer_id}; sealed media will not open"
+                    );
+                }
             }
             // History is keyed by the dialled identity; a
             // fork winner is one of its devices.
@@ -30490,6 +30643,72 @@ fn send_call_offer(
     Ok(())
 }
 
+/// Whether `peer_id` (this device, or its canonical
+/// identity — capability advertisements are exchanged per
+/// device but a linked device of a supporting identity is
+/// the same app) is known to support direct post-quantum
+/// media sealing. Unknown/unsupported means the offer
+/// carries no attribute and the call stays plain
+/// DTLS-SRTP.
+fn direct_pq_media_supported(state: &AppState, peer_id: &str) -> bool {
+    use aether_messaging::capabilities::CapabilityGate;
+    capabilities_app::gate(state, peer_id, "direct_pq_media") == CapabilityGate::Supported
+        || capabilities_app::gate(
+            state,
+            &state.session.canonical_identity(peer_id),
+            "direct_pq_media",
+        ) == CapabilityGate::Supported
+}
+
+/// Arm direct post-quantum media sealing for the current
+/// 1:1 call with `peer_id`: derive the per-call secret
+/// from the hybrid session handshake hash and the
+/// signalling call id both sides hold (nothing secret
+/// travels), and install it on the live pipeline. Called
+/// exactly once per call, when the peer's SDP proves
+/// negotiation (callee: the offer; caller: the initial
+/// answer) — never on renegotiation, so media mode cannot
+/// switch mid-call. `false` leaves the call on plain
+/// DTLS-SRTP and must not be reported as post-quantum.
+fn arm_direct_pq_media(state: &AppState, peer_id: &str) -> bool {
+    let Some(call_id) = state
+        .call_signaling
+        .lock()
+        .ok()
+        .and_then(|book| book.current_call_id(peer_id))
+    else {
+        warn!("direct PQ media not armed for {peer_id}: no signalling call id");
+        return false;
+    };
+    let Ok(handshake_hash) = state.session.session_handshake_hash(peer_id) else {
+        warn!("direct PQ media not armed for {peer_id}: no session handshake hash");
+        return false;
+    };
+    let Some(secret) = aether_media::derive_direct_call_secret(
+        &*handshake_hash,
+        *call_id.as_bytes(),
+        &state.local_peer_id,
+        peer_id,
+    ) else {
+        warn!("direct PQ media not armed for {peer_id}: secret derivation refused");
+        return false;
+    };
+    let armed = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .is_some_and(|pipeline| {
+            pipeline.arm_direct_sframe(&state.local_peer_id, peer_id, *call_id.as_bytes(), secret)
+        });
+    if armed {
+        info!("direct post-quantum media sealing armed for call with {peer_id}");
+    } else {
+        warn!("direct PQ media not armed for {peer_id}: pipeline refused");
+    }
+    armed
+}
+
 /// Seal one call-signalling message into its hybrid-signed
 /// authenticated envelope JSON (the plaintext that then goes
 /// inside the ratchet-sealed frame). `None` — and nothing is
@@ -30505,6 +30724,26 @@ fn seal_signaling_envelope(
     let secret = state.session.session_handshake_hash(peer_id).ok()?;
     let identity = state.identity.identity().ok()?;
     let signer = call_signaling_app::HybridSignalingSigner::new(identity);
+    // Direct post-quantum media negotiation: an offer to a
+    // peer known to support it carries the attribute inside
+    // the signed SDP (see
+    // `aether_media::DIRECT_PQ_MEDIA_SDP_ATTRIBUTE`). An
+    // older or unknown peer never sees it and the call
+    // stays plain DTLS-SRTP — the attribute is only ever
+    // added here, and the answer echo is added by
+    // `answer_call_offer`, never by this generic sealer, so
+    // a renegotiation answer cannot switch media mode
+    // mid-call.
+    let signal = match signal {
+        CallSignaling::Offer(offer) if direct_pq_media_supported(state, peer_id) => {
+            CallSignaling::Offer(aether_media::SdpOffer {
+                sdp_type: offer.sdp_type.clone(),
+                sdp: aether_media::sdp_with_direct_pq_media(&offer.sdp),
+            })
+        }
+        other => other.clone(),
+    };
+    let signal = &signal;
     let envelope = {
         let mut book = state.call_signaling.lock().ok()?;
         match book.seal(
