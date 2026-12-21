@@ -17,6 +17,12 @@ export component Avatar inherits Rectangle {
     in property <int> color-index: 0;
     in property <bool> online: false;
     in property <bool> show-presence: false;
+    // slice1: tri-state presence: "online" | "away" |
+    // "offline" (empty = derive from `online`, story rows).
+    // `presence-label` is the localised a11y text incl.
+    // last-seen — never colour/shape alone.
+    in property <string> presence-state: "";
+    in property <string> presence-label: "";
     in property <length> size: 48px;
     // Off by default so a chat-row avatar does not swallow
     // the row's own tap; header/story avatars opt in.
@@ -24,8 +30,11 @@ export component Avatar inherits Rectangle {
     callback clicked();
     width: size; height: size;
     accessible-role: image;
+    // slice15: shape + words, never colour alone.
     accessible-label: S.a11y-avatar + " " + initial
-        + (show-presence ? ", " + (online ? S.online : S.offline) : "");
+        + (show-presence ? ", " + (presence-label != "" ? presence-label
+            : presence-state == "away" ? "◐ " + S.away
+            : (online || presence-state == "online") ? "● " + S.online : "○ " + S.offline) : "");
     accessible-action-default => { if (clickable) { root.clicked(); } }
     border-radius: size / 2;
     background: Theme.avatar-colors[Math.mod(color-index, 8)];
@@ -40,10 +49,31 @@ export component Avatar inherits Rectangle {
         x: parent.width - self.width - 1px;
         y: parent.height - self.height - 1px;
         border-radius: self.width / 2;
-        background: online ? (Theme.dark ? #00A651 : Theme.teal-deep) : Theme.muted;
-        border-width: 2px; border-color: Theme.window;
+        // slice15+slice1: online = filled disc, away =
+        // amber half-disc (inner cut-out below), offline =
+        // hollow ring — distinguishable without colour.
+        background: presence-state == "away" ? #E8A33D
+            : (online || presence-state == "online")
+                ? (Theme.dark ? #00A651 : Theme.teal-deep) : Theme.window;
+        border-width: 2px;
+        border-color: (online || (presence-state != "offline" && presence-state != ""))
+            ? Theme.window : Theme.muted;
+        if presence-state == "away": Rectangle {
+            width: parent.width / 2; height: parent.height;
+            x: parent.width / 2; y: 0px;
+            background: Theme.window;
+            border-top-right-radius: parent.width / 2;
+            border-bottom-right-radius: parent.width / 2;
+        }
     }
-    TouchArea { enabled: clickable; clicked => { root.clicked(); } }
+    TouchArea {
+        enabled: clickable;
+        x: (parent.width - self.width) / 2;
+        width: clickable ? Math.max(parent.width, 48px) : parent.width;
+        y: (parent.height - self.height) / 2;
+        height: clickable ? Math.max(parent.height, 48px) : parent.height;
+        clicked => { root.clicked(); }
+    }
 }
 
 export component VerifiedBadge inherits Rectangle {
@@ -72,26 +102,116 @@ export component NodePill inherits Rectangle {
     accessible-role: button;
     accessible-label: label + ". " + S.set-network;
     accessible-action-default => { root.clicked(); }
-    height: 36px; border-radius: 18px;
-    background: state == "ready" ? Theme.cobalt-soft
-              : state == "searching" ? Theme.amber-bg : Theme.raised;
-    border-width: 1px; border-color: Theme.hairline;
-    HorizontalLayout {
-        padding-left: 10px; padding-right: 10px; spacing: 6px;
-        Rectangle {
-            width: 8px; height: 8px; border-radius: 4px;
-            y: (parent.height - self.height) / 2;
-            background: state == "ready" ? (Theme.dark ? #00A651 : Theme.teal-deep)
+    // slice15: 48px hit area around the 36px visual pill
+    // (touch-target floor; width unchanged, 360px preserved).
+    height: 48px;
+    Rectangle {
+        height: 36px; y: (parent.height - self.height) / 2;
+        border-radius: 18px;
+        background: state == "ready" ? Theme.cobalt-soft
+                  : state == "searching" ? Theme.amber-bg : Theme.raised;
+        border-width: 1px; border-color: Theme.hairline;
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px; spacing: 6px;
+            // slice15: shape glyph (● ready / ▲ searching /
+            // ■ off) + label text — never colour alone.
+            Text {
+                accessible-role: none;
+                text: state == "ready" ? "●" : state == "searching" ? "▲" : "■";
+                font-size: 10px * Theme.font-scale;
+                color: state == "ready" ? (Theme.dark ? #00A651 : Theme.teal-deep)
                       : state == "searching" ? Theme.amber : Theme.muted;
-        }
-        Text {
-            accessible-role: none;
-            text: label; font-size: 12px * Theme.font-scale; font-weight: 600;
-            color: state == "ready" ? Theme.text : Theme.text2;
-            vertical-alignment: center; overflow: elide;
+                vertical-alignment: center;
+            }
+            Text {
+                accessible-role: none;
+                text: label; font-size: 12px * Theme.font-scale; font-weight: 600;
+                color: state == "ready" ? Theme.text : Theme.text2;
+                vertical-alignment: center; overflow: elide;
+            }
         }
     }
+    TouchArea { x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px); clicked => { root.clicked(); } }
+}
+
+// slice15: icon button with a guaranteed 48x48 hit area.
+// The visual stays compact (optional raised disc); the hit
+// area never shrinks below the Android guidance floor.
+// The one documented exemption from the floor is the
+// 8-column emoji grid cell width (41px at 360px; expanding
+// would steal neighbour taps). Chips, segmented tabs and
+// story reactions all carry expanded 48px hit areas.
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> disc: false;
+    callback clicked();
+    width: 48px; height: 48px;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    if disc: Rectangle {
+        width: 36px; height: 36px; border-radius: 18px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.raised;
+    }
+    Icon {
+        name: icon; size: 22px; tint: Theme.text;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
     TouchArea { clicked => { root.clicked(); } }
+}
+
+// slice15: three-state connectivity banner. State is derived
+// and debounced in Rust (ui_error_app::ConnectivityDebouncer);
+// the text is shape + words from S, announced politely via
+// the TalkBack live region only when the debounced state
+// actually changes. Hidden while online.
+export component ConnectivityBanner inherits Rectangle {
+    in property <string> state: "online";
+    visible: state != "online";
+    height: state != "online" ? 40px * Theme.layout-scale : 0px;
+    border-radius: 12px;
+    background: state == "device-offline" ? Theme.amber-bg : Theme.raised;
+    border-width: 1px; border-color: Theme.hairline;
+    Text {
+        accessible-role: text;
+        accessible-live-region: polite;
+        text: state == "device-offline" ? S.conn-device-offline
+            : state == "dht-unreachable" ? S.conn-dht-unreachable
+            : state == "peer-offline" ? S.conn-peer-offline
+            : S.conn-online;
+        font-size: 12px * Theme.font-scale; font-weight: 600;
+        color: Theme.text;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        x: 12px; width: parent.width - 24px;
+    }
+}
+
+// slice15: global queued/waiting surface. Rust renders the
+// stage-distinguishing summary (local queue vs DHT mailbox
+// deposit vs peer-relay pending, BN digits/plurals in
+// ui_error_app::QueueCounts); empty hides the surface.
+export component QueueSummary inherits Rectangle {
+    in property <string> label: "";
+    visible: label != "";
+    height: label != "" ? 36px * Theme.layout-scale : 0px;
+    border-radius: 12px;
+    background: Theme.cobalt-soft;
+    border-width: 1px; border-color: Theme.hairline;
+    Text {
+        accessible-role: text;
+        accessible-live-region: polite;
+        text: label;
+        font-size: 12px * Theme.font-scale; font-weight: 600;
+        color: Theme.text;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        x: 12px; width: parent.width - 24px;
+    }
 }
 
 // Delivery ticks, Signal style: queued clock, sent single check,
@@ -148,7 +268,7 @@ export component ReactionChip inherits Rectangle {
     in property <string> label; // e.g. "❤ 2  👍 1"
     accessible-role: text;
     accessible-label: label;
-    height: 24px; border-radius: 12px;
+    min-height: 24px; border-radius: 12px; // slice11: wrap long labels
     background: Theme.surface;
     border-width: 1px; border-color: Theme.border;
     drop-shadow-blur: 6px; drop-shadow-offset-y: 1px;
@@ -157,7 +277,7 @@ export component ReactionChip inherits Rectangle {
         padding-left: 8px; padding-right: 8px;
         Text { accessible-role: none;
                text: label; font-size: 12px * Theme.font-scale; color: Theme.text;
-               vertical-alignment: center; }
+               vertical-alignment: center; wrap: word-wrap; }
     }
 }
 
@@ -186,7 +306,7 @@ export component ActionRow inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    TouchArea {
+    TouchArea { x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px);
         pointer-event(event) => {
             root.pressed-state = event.kind == PointerEventKind.down;
         }
@@ -231,7 +351,7 @@ export component CallButton inherits VerticalLayout {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
             }
-            TouchArea {
+            TouchArea { x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px); y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                 pointer-event(event) => {
                     root.pressed-state = event.kind == PointerEventKind.down;
                 }
@@ -286,7 +406,7 @@ export component VolumeSlider inherits Rectangle {
         background: white;
         border-width: 2px; border-color: #7AA7F0;
     }
-    TouchArea {
+    TouchArea { x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px);
         moved => {
             if (self.pressed) {
                 root.value = Math.clamp(self.mouse-x / self.width * 2, 0, 2);
@@ -348,7 +468,7 @@ export component NavItem inherits Rectangle {
             horizontal-alignment: center;
         }
     }
-    TouchArea { clicked => { root.clicked(); } }
+    TouchArea { x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px); clicked => { root.clicked(); } }
 }
 
 export component SectionHeader inherits Text {
@@ -447,7 +567,10 @@ export component BottomSheet inherits Rectangle {
     // or landscape display pushed the sheet top off-screen
     // with the handle unreachable. Cap centrally so every
     // caller is safe; scrollable content shrinks inside.
-    property <length> effective-height: Math.min(root.sheet-height, root.height * 0.92);
+    // +20px: the grab handle below is a full 48px touch
+    // target (was 28px); growing the sheet at the top keeps
+    // every content row at its previous position.
+    property <length> effective-height: Math.min(root.sheet-height + 20px, root.height * 0.92);
     callback closed();
     property <float> progress: 0;
     property <length> drag-y: 0px;
@@ -477,7 +600,7 @@ export component BottomSheet inherits Rectangle {
         accessible-role: button;
         accessible-label: S.close;
         accessible-action-default => { root.close(); }
-        TouchArea { clicked => { root.close(); } }
+        TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); clicked => { root.close(); } }
     }
     Rectangle {
         x: 0px;
@@ -494,11 +617,11 @@ export component BottomSheet inherits Rectangle {
                 accessible-role: button;
                 accessible-label: S.close;
                 accessible-action-default => { root.close(); }
-                height: 28px;
+                height: 48px;
                 Rectangle {
                     width: 36px; height: 4px; border-radius: 2px;
                     x: (parent.width - self.width) / 2;
-                    y: 10px;
+                    y: 22px;
                     background: Theme.muted; // full strength: 0.55 opacity was 2.32 on light surface
                 }
                 TouchArea {

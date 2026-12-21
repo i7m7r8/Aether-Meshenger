@@ -58,7 +58,7 @@ public class WakeService extends Service {
     private static final String TAG = "aether-wake";
 
     /** Notification channel id for the wake notice. */
-    public static final String CHANNEL_ID = "aether-wake";
+    public static final String CHANNEL_ID = "aether-wake-v3";
 
     private static final int NOTIFICATION_ID = 7;
 
@@ -69,9 +69,24 @@ public class WakeService extends Service {
     private final Runnable stop = () -> stopSelf();
     private PowerManager.WakeLock wakeLock;
 
-    /** Start the wake hold; safe to call from the receiver. */
+    /** Intent extra: true = call wake, false = fetch wake. */
+    static final String EXTRA_CALL_WAKE = "aether_call_wake";
+
+    /** Start the wake hold for a call; safe from a receiver. */
     public static void start(Context context) {
+        start(context, true);
+    }
+
+    /**
+     * Start the wake hold. slice10 completion: first-contact
+     * and transfer wakes also raise a killed app (to fetch,
+     * not to ring) — {@code callWake=false} shows a generic
+     * checking notice with no full-screen intent, so a
+     * fetch wake never looks or behaves like a call.
+     */
+    public static void start(Context context, boolean callWake) {
         Intent intent = new Intent(context, WakeService.class);
+        intent.putExtra(EXTRA_CALL_WAKE, callWake);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent);
@@ -105,7 +120,9 @@ public class WakeService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         // startForeground FIRST: ~5 s deadline, nothing may
         // throw before it.
-        Notification notification = buildNotification();
+        boolean callWake = intent == null
+                || intent.getBooleanExtra(EXTRA_CALL_WAKE, true);
+        Notification notification = buildNotification(callWake);
         if (!promote(notification)) {
             stopSelf(startId);
             return START_NOT_STICKY;
@@ -147,7 +164,7 @@ public class WakeService extends Service {
         }
     }
 
-    private Notification buildNotification() {
+    private Notification buildNotification(boolean callWake) {
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         PendingIntent contentIntent = launch == null ? null : PendingIntent.getActivity(
                 this, NOTIFICATION_ID,
@@ -156,9 +173,15 @@ public class WakeService extends Service {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("AetherMesh")
-                .setContentText("Checking for an incoming call…")
-                .setSmallIcon(android.R.drawable.ic_menu_call)
-                .setCategory(Notification.CATEGORY_CALL)
+                .setContentText(callWake
+                        ? "Checking for an incoming call…"
+                        : "Checking for new activity…")
+                .setSmallIcon(callWake
+                        ? android.R.drawable.ic_menu_call
+                        : android.R.drawable.ic_dialog_email)
+                .setCategory(callWake
+                        ? Notification.CATEGORY_CALL
+                        : Notification.CATEGORY_STATUS)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
@@ -170,7 +193,9 @@ public class WakeService extends Service {
             // needs the verified offer. Where the permission
             // is not granted (Android 14+ calling-app policy)
             // this degrades to a heads-up notification.
-            builder.setFullScreenIntent(contentIntent, true);
+            if (callWake) {
+                builder.setFullScreenIntent(contentIntent, true);
+            }
         }
         return builder.build();
     }
@@ -233,6 +258,7 @@ public class WakeService extends Service {
         NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID, "Call wake", NotificationManager.IMPORTANCE_HIGH);
         channel.setDescription("Waking AetherMesh for an incoming call");
+        channel.setGroup(CallPlatform.GROUP_CALLS);
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) {
             manager.createNotificationChannel(channel);

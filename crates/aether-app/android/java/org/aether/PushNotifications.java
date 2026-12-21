@@ -63,18 +63,18 @@ public class PushNotifications {
     /** Legacy message channel (IMPORTANCE_DEFAULT: no heads-up). */
     public static final String MESSAGE_CHANNEL_ID = "aether-messages";
     /** Heads-up message channel; see {@link #messageChannelId}. */
-    public static final String MESSAGE_CHANNEL_ID_V2 = "aether-messages-v2";
+    public static final String MESSAGE_CHANNEL_ID_V2 = "aether-messages-v3";
     /** Legacy contact-request channel (IMPORTANCE_DEFAULT: no heads-up). */
     public static final String CONTACT_CHANNEL_ID = "aether-contact-requests";
     /** Heads-up contact-request channel; see {@link #contactChannelId}. */
-    public static final String CONTACT_CHANNEL_ID_V2 = "aether-contact-requests-v2";
+    public static final String CONTACT_CHANNEL_ID_V2 = "aether-contact-requests-v3";
     /** SOS channel: high importance, its own user control. */
-    public static final String SOS_CHANNEL_ID = "aether-sos";
+    public static final String SOS_CHANNEL_ID = "aether-sos-v3";
     /** Geofence arrival/departure channel. */
-    public static final String GEOFENCE_CHANNEL_ID = "aether-location-alerts";
+    public static final String GEOFENCE_CHANNEL_ID = "aether-location-alerts-v3";
     /** Unread-chat reminder channel: its own user control,
      * so silencing reminders never silences messages. */
-    public static final String REMINDER_CHANNEL_ID = "aether-reminders";
+    public static final String REMINDER_CHANNEL_ID = "aether-reminders-v3";
 
     // Notification kinds, mirroring aether-push NotificationKind.
     public static final int KIND_MESSAGE = 0;
@@ -87,12 +87,12 @@ public class PushNotifications {
     public static final String MESSAGE_GROUP_KEY = "aether-messages-group";
 
     /** Ringing incoming-call channel (CallStyle / full-screen). */
-    public static final String INCOMING_CALL_CHANNEL_ID = "aether-incoming-calls";
+    public static final String INCOMING_CALL_CHANNEL_ID = "aether-incoming-calls-v3";
 
     /** Legacy missed-call channel (IMPORTANCE_DEFAULT). */
     public static final String CALL_CHANNEL_ID = "aether-calls";
     /** Heads-up missed-call channel; see {@link #callChannelId}. */
-    public static final String CALL_CHANNEL_ID_V2 = "aether-calls-v2";
+    public static final String CALL_CHANNEL_ID_V2 = "aether-calls-v3";
 
     /** Intent extra carrying the conversation id to open. */
     public static final String EXTRA_CONVERSATION_ID = "org.aether.CONVERSATION_ID";
@@ -132,6 +132,8 @@ public class PushNotifications {
     private static final long PENDING_ACTION_MAX_AGE_MILLIS = 24L * 60L * 60L * 1000L;
 
     private static MediaPlayer ringtonePlayer;
+    /** App context of the last ring, for focus abandon. */
+    private static Context ringtoneContext;
     private static Vibrator ringtoneVibrator;
     private static final Object RINGTONE_LOCK = new Object();
 
@@ -183,18 +185,26 @@ public class PushNotifications {
         return "peer:" + (peerId == null ? "" : peerId);
     }
 
+    /** EN/BN channel name by device locale (slice12). */
+    static String channelName(Context context, String english, String bengali) {
+        String language = context.getResources().getConfiguration()
+                .getLocales().get(0).getLanguage();
+        return "bn".equals(language) ? bengali : english;
+    }
+
     /**
-     * Heads-up channel migration: the legacy channels were
-     * created IMPORTANCE_DEFAULT, so message/missed-call
-     * notifications never peeked. Android ignores importance
-     * changes on an existing channel, so a v2 channel is
-     * needed — but only when the legacy channel still sits at
-     * the app-chosen default. A user who deliberately changed
-     * it (silenced, minimised, or already raised it) keeps
-     * their channel and their setting.
+     * Channel migration to the grouped v3 ids (slice12):
+     * Android ignores group/importance changes on an
+     * existing channel, so regrouping in place is a no-op —
+     * a new id is the only way. The predecessor's user
+     * settings (importance, sound, vibration, badge,
+     * lockscreen visibility) are copied verbatim, except a
+     * legacy channel still at the app-chosen DEFAULT
+     * importance gets the heads-up HIGH upgrade the v2
+     * migration introduced. Predecessors are deleted after.
      */
     private static String migratedChannelId(
-            Context context, String legacyId, String v2Id, String name, String description) {
+            Context context, String legacyId, String v3Id, String name, String description) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return legacyId;
         }
@@ -202,39 +212,60 @@ public class PushNotifications {
         if (manager == null) {
             return legacyId;
         }
-        NotificationChannel legacy = manager.getNotificationChannel(legacyId);
-        if (legacy != null
-                && legacy.getImportance() != NotificationManager.IMPORTANCE_DEFAULT) {
-            return legacyId;
+        String v2Id = v3Id.replace("-v3", "-v2");
+        NotificationChannel predecessor = manager.getNotificationChannel(v2Id);
+        boolean fromV2 = predecessor != null;
+        if (predecessor == null) {
+            predecessor = manager.getNotificationChannel(legacyId);
         }
-        NotificationChannel channel = new NotificationChannel(
-                v2Id, name, NotificationManager.IMPORTANCE_HIGH);
+        int importance = NotificationManager.IMPORTANCE_HIGH;
+        if (predecessor != null
+                && (fromV2
+                        || predecessor.getImportance()
+                                != NotificationManager.IMPORTANCE_DEFAULT)) {
+            importance = predecessor.getImportance();
+        }
+        NotificationChannel channel = new NotificationChannel(v3Id, name, importance);
         channel.setDescription(description);
         channel.setShowBadge(true);
-        manager.createNotificationChannel(channel);
-        if (legacy != null) {
-            manager.deleteNotificationChannel(legacyId);
+        channel.setGroup(CALL_CHANNEL_ID_V2.equals(v3Id)
+                ? CallPlatform.GROUP_CALLS : CallPlatform.GROUP_MESSAGES);
+        if (predecessor != null
+                && manager.getNotificationChannel(v3Id) == null) {
+            // First migration only: copy user settings. On
+            // later runs the v3 channel's own settings win.
+            channel.setShowBadge(predecessor.canShowBadge());
+            channel.setLockscreenVisibility(predecessor.getLockscreenVisibility());
+            channel.setSound(predecessor.getSound(),
+                    predecessor.getAudioAttributes());
+            channel.enableVibration(predecessor.shouldVibrate());
+            if (predecessor.getVibrationPattern() != null) {
+                channel.setVibrationPattern(predecessor.getVibrationPattern());
+            }
+            channel.enableLights(predecessor.shouldShowLights());
         }
-        return v2Id;
+        manager.createNotificationChannel(channel);
+        manager.deleteNotificationChannel(v2Id);
+        manager.deleteNotificationChannel(legacyId);
+        return v3Id;
     }
 
     private static String callChannelId(Context context) {
         return migratedChannelId(context, CALL_CHANNEL_ID, CALL_CHANNEL_ID_V2,
-                "Missed calls", "Missed aether calls");
+                channelName(context, "Missed calls", "মিসড কল"),
+                "Missed aether calls");
     }
 
     private static String contactChannelId(Context context) {
-        // Contact requests were DEFAULT importance: they landed
-        // silently in the shade with no heads-up, so requests
-        // were missed entirely. Migrate like messages/calls,
-        // respecting a user-changed legacy channel.
         return migratedChannelId(context, CONTACT_CHANNEL_ID, CONTACT_CHANNEL_ID_V2,
-                "Contact requests", "New aether contact requests");
+                channelName(context, "Contact requests", "যোগাযোগের অনুরোধ"),
+                "New aether contact requests");
     }
 
     private static String messageChannelId(Context context) {
         return migratedChannelId(context, MESSAGE_CHANNEL_ID, MESSAGE_CHANNEL_ID_V2,
-                "Messages", "New aether messages");
+                channelName(context, "Messages", "বার্তা"),
+                "New aether messages");
     }
 
     private static void createKindChannel(
@@ -245,6 +276,7 @@ public class PushNotifications {
         NotificationChannel channel = new NotificationChannel(id, name, importance);
         channel.setDescription(description);
         channel.setShowBadge(true);
+        channel.setGroup(CallPlatform.GROUP_MESSAGES);
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager != null) {
             manager.createNotificationChannel(channel);
@@ -256,17 +288,20 @@ public class PushNotifications {
             case KIND_CONTACT_REQUEST:
                 return contactChannelId(context);
             case KIND_SOS:
-                createKindChannel(context, SOS_CHANNEL_ID, "SOS alerts",
+                createKindChannel(context, SOS_CHANNEL_ID,
+                        channelName(context, "SOS alerts", "SOS সতর্কতা"),
                         "Emergency SOS alerts from your trusted circle",
                         NotificationManager.IMPORTANCE_HIGH);
                 return SOS_CHANNEL_ID;
             case KIND_GEOFENCE:
-                createKindChannel(context, GEOFENCE_CHANNEL_ID, "Location alerts",
+                createKindChannel(context, GEOFENCE_CHANNEL_ID,
+                        channelName(context, "Location alerts", "অবস্থান সতর্কতা"),
                         "Live-location arrival and departure alerts",
                         NotificationManager.IMPORTANCE_DEFAULT);
                 return GEOFENCE_CHANNEL_ID;
             case KIND_REMINDER:
-                createKindChannel(context, REMINDER_CHANNEL_ID, "Reminders",
+                createKindChannel(context, REMINDER_CHANNEL_ID,
+                        channelName(context, "Reminders", "রিমাইন্ডার"),
                         "Unread-chat reminder timers",
                         NotificationManager.IMPORTANCE_HIGH);
                 return REMINDER_CHANNEL_ID;
@@ -832,7 +867,8 @@ public class PushNotifications {
     private static String incomingCallChannelId(Context context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
-                    INCOMING_CALL_CHANNEL_ID, "Incoming calls",
+                    INCOMING_CALL_CHANNEL_ID,
+                    channelName(context, "Incoming calls", "আগত কল"),
                     NotificationManager.IMPORTANCE_HIGH);
             channel.setDescription("Ringing aether calls");
             // The ringtone / vibration is played by
@@ -842,6 +878,7 @@ public class PushNotifications {
             channel.setSound(null, null);
             channel.enableVibration(false);
             channel.setShowBadge(false);
+            channel.setGroup(CallPlatform.GROUP_CALLS);
             NotificationManager manager =
                     context.getSystemService(NotificationManager.class);
             if (manager != null) {
@@ -1267,6 +1304,12 @@ public class PushNotifications {
         if (context == null) {
             return false;
         }
+        // slice12: transient may-duck focus while ringing
+        // (requested in each ringing branch below, after the
+        // stopRingtoneLocked that abandons any prior ring), so
+        // other apps' media ducks under the ring instead of
+        // competing with it. Answering upgrades to call focus.
+        ringtoneContext = context.getApplicationContext();
         AudioManager audio =
                 (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (audio != null && audio.getRingerMode() == AudioManager.RINGER_MODE_SILENT) {
@@ -1278,6 +1321,7 @@ public class PushNotifications {
             // background incoming call was silently missed.
             synchronized (RINGTONE_LOCK) {
                 stopRingtoneLocked();
+                CallPlatform.requestRingtoneAudioFocus(context);
                 try {
                     Vibrator vibrator;
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1289,6 +1333,7 @@ public class PushNotifications {
                                 .getSystemService(Context.VIBRATOR_SERVICE);
                     }
                     if (vibrator == null || !vibrator.hasVibrator()) {
+                        CallPlatform.abandonRingtoneAudioFocus(context);
                         return false;
                     }
                     long[] pattern = {0, 700, 500, 700, 1000};
@@ -1298,6 +1343,7 @@ public class PushNotifications {
                     return true;
                 } catch (Exception e) {
                     Log.w(TAG, "starting ring vibration failed", e);
+                    CallPlatform.abandonRingtoneAudioFocus(context);
                     return false;
                 }
             }
@@ -1311,6 +1357,7 @@ public class PushNotifications {
         }
         synchronized (RINGTONE_LOCK) {
             stopRingtoneLocked();
+            CallPlatform.requestRingtoneAudioFocus(context);
             try {
                 MediaPlayer player = new MediaPlayer();
                 player.setDataSource(context, uri);
@@ -1325,6 +1372,9 @@ public class PushNotifications {
                 return true;
             } catch (Exception e) {
                 Log.w(TAG, "starting ringtone failed", e);
+                // Focus was requested above: a failed play
+                // must not leak it (music stays ducked).
+                CallPlatform.abandonRingtoneAudioFocus(context);
                 return false;
             }
         }
@@ -1338,6 +1388,10 @@ public class PushNotifications {
     }
 
     private static void stopRingtoneLocked() {
+        // Abandon via the stored application context;
+        // CallAudioFocus also falls back to its last manager
+        // if this is null, so the request never leaks.
+        CallPlatform.abandonRingtoneAudioFocus(ringtoneContext);
         if (ringtoneVibrator != null) {
             try {
                 ringtoneVibrator.cancel();

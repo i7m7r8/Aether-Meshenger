@@ -24,6 +24,16 @@ public class RaiseToForegroundService extends Service {
 
     @Override
     public IBinder onBind(Intent intent) {
+        // Exported is spec-required (any UnifiedPush
+        // distributor must bind), so at least refuse binds
+        // that do not carry the UnifiedPush action. The
+        // binder grants nothing beyond foreground importance
+        // while bound; no app state is exposed.
+        if (intent == null
+                || !"org.unifiedpush.android.connector.RAISE_TO_FOREGROUND"
+                        .equals(intent.getAction())) {
+            return null;
+        }
         return binder;
     }
 }

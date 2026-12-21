@@ -123,6 +123,7 @@ fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
         reminder_label: SharedString::from(""),
         pinned: false,
         section: SharedString::from(""),
+        trust_label: SharedString::from("Accepted · unverified"), // slice4
     }
 }
 
@@ -212,6 +213,12 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     )))
     .expect("platform already initialized");
     let app = AppWindow::new().unwrap();
+    // white-default: a fresh window is light before any
+    // settings restore; dark is opt-in only.
+    assert!(
+        !app.get_theme_dark(),
+        "white-default: theme-dark must default false"
+    );
     app.window().set_size(slint::PhysicalSize::new(360, 800));
     app.show().unwrap();
 

@@ -40,7 +40,7 @@ import java.util.Locale;
  */
 public class PushWatchService extends Service {
     private static final String TAG = "aether-push";
-    private static final String CHANNEL_ID = "aether_push_watch";
+    private static final String CHANNEL_ID = "aether-push-watch-v3";
     private static final int NOTIFICATION_ID = 0xAEE7;
 
     /** Start the hold. Safe to call when already running. */
@@ -81,6 +81,7 @@ public class PushWatchService extends Service {
                     bengali ? "বার্তার সংযোগ" : "Message connection",
                     NotificationManager.IMPORTANCE_LOW);
             channel.setShowBadge(false);
+            channel.setGroup(CallPlatform.GROUP_SYNC);
             manager.createNotificationChannel(channel);
         }
         Intent open = new Intent(this, NotificationOpenActivity.class);

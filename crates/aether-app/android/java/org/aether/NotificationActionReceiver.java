@@ -47,6 +47,14 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     public static final String ACTION_DISMISSED = "org.aether.NOTIFICATION_DISMISSED";
     public static final String ACTION_SUMMARY_DISMISSED =
             "org.aether.NOTIFICATION_SUMMARY_DISMISSED";
+    // Ongoing-call shade / PiP actions (slice12): forwarded to
+    // Rust through CallPlatform.emit, which owns the live call.
+    public static final String ACTION_CALL_MUTE_TOGGLE =
+            "org.aether.CALL_MUTE_TOGGLE";
+    public static final String ACTION_CALL_HANGUP =
+            "org.aether.CALL_HANGUP";
+    /** Call id a shade/PiP action was posted for (verified in Rust). */
+    public static final String EXTRA_CALL_ID = "org.aether.CALL_ID";
     public static final String KEY_REPLY_TEXT = "org.aether.REPLY_TEXT";
 
     private static native void nativeOnNotificationReply(
@@ -68,6 +76,16 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) {
+            return;
+        }
+        if (ACTION_CALL_MUTE_TOGGLE.equals(intent.getAction())) {
+            String callId = intent.getStringExtra(EXTRA_CALL_ID);
+            CallPlatform.emit("mute-toggle", callId == null ? "" : callId);
+            return;
+        }
+        if (ACTION_CALL_HANGUP.equals(intent.getAction())) {
+            String callId = intent.getStringExtra(EXTRA_CALL_ID);
+            CallPlatform.emit("hangup", callId == null ? "" : callId);
             return;
         }
         if (ACTION_DISMISSED.equals(intent.getAction())) {

@@ -2,12 +2,19 @@
 //
 // Drop-in: copy to crates/aether-app/ui/strings.slint and
 //   import { S } from "strings.slint";
-// Rust: S.lang = settings.language ("en" | "bn", default "en";
-// follow system locale on first run). Every literal in
+// Rust: S.lang = settings.language ("en" | "bn"). slice15:
+// first run seeds language from the Android Locale and font
+// scale from Configuration.fontScale (android::system_locale_seed
+// + ui_error_app::resolve_seed); an in-app choice is stored
+// with a *_chosen marker and is never overridden by the
+// system afterwards. Every literal in
 // app.slint (BN sweep done: no user-visible English literals left in app.slint) is
 // replaced by S.<key>. Strings Rust generates (status-text,
-// typing-text, errors, dht-status) must be localised in
-// Rust with the same keys — list in REPORT.md §5.
+// typing-text, errors, dht-status) are localised in Rust:
+// typed UiError/StatusCause arms and the key->locale table in
+// ui_error_app.rs for migrated surfaces (parity-tested against
+// this file), the legacy string-match table only for surfaces
+// not yet migrated.
 // Bengali needs a Bengali-capable font bundled on desktop;
 // Android system font covers it. Test at 360px: BN labels run
 // ~15% longer — nav/composer use short forms below.
@@ -71,6 +78,8 @@ export global S {
     // Presence / node status (Jami identity strip)
     out property <string> online: bn ? "অনলাইন" : "Online";
     out property <string> offline: bn ? "অফলাইন" : "Offline";
+    // slice1: tri-state presence (online/away/offline).
+    out property <string> away: bn ? "দূরে" : "Away";
     out property <string> typing: bn ? "লিখছেন…" : "typing…";
     out property <string> verified: bn ? "যাচাইকৃত" : "Verified";
     out property <string> unverified: bn ? "যাচাই হয়নি" : "Unverified";
@@ -232,6 +241,10 @@ export global S {
     out property <string> transfer-pause: bn ? "বিরতি" : "Pause";
     out property <string> transfer-resume: bn ? "আবার শুরু" : "Resume";
     out property <string> transfer-cancel: bn ? "বাতিল" : "Cancel";
+    // slice9: auto-accept size setting EN/BN.
+    out property <string> auto-accept-transfer: bn ? "ফাইল নিজে থেকে গ্রহণ (সর্বোচ্চ আকার)" : "Auto-accept files up to";
+    out property <string> auto-accept-off: bn ? "বন্ধ" : "Off";
+    out property <string> auto-accept-unlimited: bn ? "সীমাহীন" : "Unlimited";
     out property <string> decline: bn ? "প্রত্যাখ্যান" : "Decline";
     out property <string> end-call: bn ? "কল শেষ করুন" : "End call";
     out property <string> call-busy: bn ? "ব্যস্ত" : "Busy";
@@ -246,6 +259,12 @@ export global S {
     out property <string> stop-share: bn ? "শেয়ার বন্ধ" : "Stop share";
     out property <string> speaker: bn ? "স্পিকার" : "Speaker";
     out property <string> earpiece: bn ? "ইয়ারপিস" : "Earpiece";
+    // slice12: audio-route list + Bluetooth permission row.
+    out property <string> audio-output: bn ? "অডিও আউটপুট" : "Audio output";
+    out property <string> route-wired: bn ? "তারযুক্ত হেডসেট" : "Wired headset";
+    out property <string> route-bluetooth: bn ? "ব্লুটুথ" : "Bluetooth";
+    out property <string> allow-bluetooth: bn ? "ব্লুটুথ অনুমতি দিন" : "Allow Bluetooth";
+    out property <string> allow-bluetooth-note: bn ? "ব্লুটুথ হেডসেটে কল শুনতে এই অনুমতি লাগবে। না দিলে ইয়ারপিস, স্পিকার ও তারযুক্ত হেডসেট ঠিকই চলবে।" : "Needed to hear calls on a Bluetooth headset. Without it, earpiece, speaker and wired headsets still work.";
     out property <string> volume: bn ? "ভলিউম" : "Volume";
     out property <string> participant-volume: bn ? "অংশগ্রহণকারীর ভলিউম" : "Participant volume";
     out property <string> spatial-audio: bn ? "স্পেশাল অডিও রুম" : "Spatial audio room";
@@ -437,6 +456,32 @@ export global S {
     out property <string> call-ringing: bn ? "রিং হচ্ছে" : "Ringing";
     out property <string> call-connecting: bn ? "সংযোগ হচ্ছে" : "Connecting";
     out property <string> call-connected: bn ? "সংযুক্ত" : "Connected";
+    // slice6: reconnecting transport axis + add-video consent + stepped away.
+    out property <string> call-reconnecting: bn ? "আবার সংযোগ হচ্ছে…" : "Reconnecting…";
+    out property <string> add-video: bn ? "ভিডিও যোগ করুন" : "Add video";
+    out property <string> add-video-request: bn ? "তাঁরা এই কলে ভিডিও যোগ করতে চান" : "They want to add video to this call";
+    out property <string> add-video-accept: bn ? "ভিডিও চালু করুন" : "Turn on video";
+    out property <string> add-video-refuse: bn ? "অডিওই থাকুক" : "Keep audio only";
+    out property <string> add-video-waiting: bn ? "ভিডিওর অনুমতির অপেক্ষায়…" : "Waiting for video permission…";
+    out property <string> stepped-away: bn ? "সরে যান" : "Step away";
+    out property <string> stepped-away-return: bn ? "ফিরে আসুন" : "Return";
+    out property <string> you-stepped-away: bn ? "আপনি সরে গেছেন — মিডিয়া বন্ধ" : "You stepped away — media paused";
+    out property <string> peer-stepped-away: bn ? "তাঁরা সরে গেছেন" : "They stepped away";
+    out property <string> add-people: bn ? "লোক যোগ করুন" : "Add people";
+    out property <string> detach-call: bn ? "একক কলে ফিরুন" : "Back to 1:1 call";
+    out property <string> moderation-mute-request: bn ? "নিঃশব্দ করতে বলুন" : "Ask to mute";
+    out property <string> moderation-kick: bn ? "সরিয়ে দিন" : "Remove";
+    out property <string> moderation-lower-hand: bn ? "হাত নামান" : "Lower hand";
+    out property <string> moderation-pin: bn ? "পিন করুন" : "Pin";
+    // slice6 completion: tile badges (pinned/hand/moderator/
+    // presence/transport were populated but never rendered).
+    out property <string> tile-pinned: bn ? "পিন করা" : "Pinned";
+    out property <string> tile-hand-raised: bn ? "হাত তুলেছেন" : "Hand raised";
+    out property <string> tile-moderator: bn ? "মডারেটর" : "Moderator";
+    out property <string> tile-stepped-away: bn ? "সরে গেছেন" : "Stepped away";
+    out property <string> tile-detached: bn ? "বিচ্ছিন্ন" : "Detached";
+    out property <string> tile-reconnecting: bn ? "আবার সংযোগ হচ্ছে" : "Reconnecting";
+    out property <string> tile-connection-lost: bn ? "সংযোগ হারিয়েছে" : "Connection lost";
     out property <string> call-ended: bn ? "কল শেষ" : "Ended";
     out property <string> call-failed: bn ? "কল ব্যর্থ" : "Failed";
     out property <string> incoming-hint: bn ? "উত্তর দিতে গ্রহণ করুন, অথবা কেটে দিতে প্রত্যাখ্যান করুন। আপনি বেছে না নেওয়া পর্যন্ত কল ধরা হবে না।" : "Accept to answer, or decline to hang up. The call is not answered until you choose.";
@@ -610,8 +655,8 @@ export global S {
     // Channels: all types (public/private/broadcast), admin, subscribers
     out property <string> channel-public: bn ? "পাবলিক চ্যানেল" : "Public channel";
     out property <string> channel-private: bn ? "প্রাইভেট চ্যানেল" : "Private channel";
-    out property <string> channel-broadcast-note: bn ? "ব্রডকাস্ট চ্যানেল: শুধু মালিক ও অ্যাডমিন পোস্ট করতে পারেন; সাবস্ক্রাইবাররা পড়তে ও মন্তব্য (চালু থাকলে) করতে পারেন।" : "Broadcast channel: only the owner and admins can post; subscribers read and comment when comments are on.";
-    out property <string> channel-serverless-note: bn ? "কোনো সার্ভার নেই: পাবলিক মানে লিংক/QR দিয়ে যোগদান, কোনো গ্লোবাল সার্চ বা ডিরেক্টরি নেই। সাবস্ক্রাইবারের কোনো নির্দিষ্ট সীমা নেই — চ্যানেল মেশের সঙ্গেই বাড়ে, পৌঁছানো নির্ভর করে সদস্যদের ডিভাইস ও নেটওয়ার্কের ওপর।" : "No server: public means join by link/QR, there is no global search or directory. No fixed subscriber limit — the channel grows with the mesh, and reach depends on members’ devices and networks.";
+    out property <string> channel-broadcast-note: bn ? "ব্রডকাস্ট চ্যানেল: শুধু মালিক ও অ্যাডমিন পোস্ট করতে পারেন; সাবস্ক্রাইবাররা পড়তে পারেন এবং মন্তব্য চালু থাকলে পোস্টে reply দিয়ে মন্তব্য করতে পারেন।" : "Broadcast channel: only the owner and admins can post; subscribers read, and comment by replying to a post when comments are on.";
+    out property <string> channel-serverless-note: bn ? "কোনো সার্ভার নেই: পাবলিক মানে মালিকের স্বাক্ষরিত বর্ণনা DHT-তে প্রকাশিত থাকে — লিংক/QR থাকলে যে কেউ চ্যানেলটি খুঁজে যোগদানের অনুরোধ পাঠাতে পারেন, তবে কোনো ডিরেক্টরি বা গ্লোবাল সার্চ নেই। প্রাইভেট চ্যানেল DHT-তে কিছুই প্রকাশ করে না। সাবস্ক্রাইবারের কোনো নির্দিষ্ট সীমা নেই — পৌঁছানো নির্ভর করে সদস্যদের ডিভাইস ও নেটওয়ার্কের ওপর।" : "No server: public means the owner's signed descriptor is published on the DHT — anyone with the link/QR can find the channel and request to join, but there is no directory or global search. Private channels publish nothing to the DHT. No fixed subscriber limit — reach depends on members’ devices and networks.";
     out property <string> channel-subscribers: bn ? "সাবস্ক্রাইবার" : "Subscribers";
     out property <string> channel-admins: bn ? "অ্যাডমিন" : "Admins";
     out property <string> channel-join-link: bn ? "যোগদানের লিংক" : "Join link";
@@ -724,6 +769,10 @@ export global S {
     out property <string> register-push: bn ? "পুশ নিবন্ধন করুন" : "Register push";
     out property <string> open-notification-settings: bn ? "নোটিফিকেশন সেটিংস খুলুন" : "Open notification settings";
     out property <string> open-full-screen-settings: bn ? "ফুল-স্ক্রিন কল অনুমতি দিন" : "Allow full-screen calls";
+    // slice12: one-time background/battery repair row.
+    out property <string> battery-repair-note: bn ? "ব্যাটারি অপ্টিমাইজেশন চালু থাকলে Android ব্যাকগ্রাউন্ডে কল জাগানো আটকে দিতে পারে, ফলে কল মিস হতে পারে। AetherMesh-কে অপ্টিমাইজেশন থেকে বাদ দিলে কল নির্ভরযোগ্যভাবে আসবে।" : "Battery optimisation can stop Android waking AetherMesh for calls in the background, so calls can be missed. Exempting AetherMesh makes call wake-ups reliable.";
+    out property <string> open-battery-settings: bn ? "ব্যাটারি সেটিংস খুলুন" : "Open battery settings";
+    out property <string> battery-repair-dismiss: bn ? "এখন নয়" : "Not now";
     out property <string> open-app-permissions: bn ? "অ্যাপ অনুমতি (ক্যামেরা, মাইক, লোকেশন)" : "App permissions (camera, mic, location)";
     out property <string> open-app-permissions-note: bn ? "কোনো অনুমতি স্থায়ীভাবে বন্ধ থাকলে সিস্টেম আর জিজ্ঞেস করবে না — এখান থেকে Android সেটিংসে গিয়ে চালু করুন।" : "If a permission was permanently denied, Android will not ask again — turn it back on in system Settings from here.";
     out property <string> unregister: bn ? "নিবন্ধন বাতিল করুন" : "Unregister";
@@ -736,14 +785,57 @@ export global S {
     out property <string> peer-relay-volunteer: bn ? "অন্যদের জন্য রিলে হোন" : "Relay for others";
     out property <string> peer-relay-volunteer-note: bn ? "ডিফল্টভাবে চালু (ব্যাটারি/মিটারড নেটওয়ার্কে নিজে থেকে থামে)। চালু থাকলে কঠোর NAT-এর পেছনে আটকে থাকা আপনার যোগাযোগরা এই ডিভাইস দিয়ে এনক্রিপ্ট করা ট্রাফিক পাঠাতে পারবে — গতি ও পরিমাণ ব্যাটারি ও নেটওয়ার্ক অনুযায়ী মানিয়ে নেয়, শুধু যোগাযোগদের জন্য। আপনি বিষয়বস্তু দেখতে পারবেন না, কিন্তু দুই পাশের এন্ডপয়েন্ট আইডি, আকার ও সময় দেখবেন। ব্যাটারি ও ডেটা খরচ হবে। সঙ্গে সঙ্গে বন্ধ করা যায়।" : "On by default (pauses itself on battery-saver/metered networks). When on, your contacts stuck behind strict NAT can route encrypted traffic through this device — with speed and volume adapting to battery and network, contacts only. You cannot see content, but you do see both endpoint IDs, sizes and timing. It costs battery and data. Revocable instantly.";
     out property <string> use-peer-help: bn ? "আমার বার্তায় লাইভ পিয়ার রিলে ব্যবহার করুন" : "Use live peer relay for my messages";
-    out property <string> use-peer-help-note: bn ? "ডিফল্টভাবে চালু। চালু থাকলে সরাসরি পাঠানো ব্যর্থ হলে বার্তা সম্মত লাইভ পিয়ার রিলে দিয়ে যাবে, শুধু প্রাপক তখন অনলাইন থাকলে। অফলাইন থাকলে সংক্ষিপ্ত অনলাইন retry-র পর বার্তা ব্যর্থ দেখাবে — পরে পৌঁছানোর জন্য জমা থাকবে না।" : "On by default. When on, a message whose direct send fails goes through a consenting live peer relay, only while the recipient is online now. If they are offline, it shows failed after a short online retry — it is never deposited for later delivery.";
+    out property <string> use-peer-help-note: bn ? "ডিফল্টভাবে চালু। চালু থাকলে সরাসরি পাঠানো ব্যর্থ হলে বার্তা সম্মত লাইভ পিয়ার রিলে দিয়ে যাবে, শুধু প্রাপক তখন অনলাইন থাকলে। অফলাইন থাকলে লাইভ রিলে পৌঁছাতে পারবে না; বার্তা তখন এনক্রিপ্ট করা DHT মেইলবক্সে জমা হয় (রিলে নিজে কিছু জমা রাখে না)।" : "On by default. When on, a message whose direct send fails goes through a consenting live peer relay, only while the recipient is online now. If they are offline, the live relay cannot reach them; the message then goes to the encrypted DHT mailbox (the relay itself stores nothing).";
+    // slice8: Network consolidation + diagnostics + route.
+    out property <string> upnp-label: bn ? "রাউটার পোর্ট ম্যাপিং (UPnP/NAT-PMP/PCP)" : "Router port mapping (UPnP/NAT-PMP/PCP)";
+    out property <string> upnp-note: bn ? "চালু থাকলে হোম Wi-Fi-তে রাউটারকে একটি স্থায়ী পাবলিক পোর্ট খুলতে বলা হয়, যাতে সরাসরি সংযোগ সহজ হয়। ডাবল NAT/CGNAT-এ রাউটারের বাইরের ঠিকানা পাবলিক না হলে তা প্রথমে ব্যবহার করা হয় না। সঙ্গে সঙ্গে কার্যকর হয়।" : "When on, on home Wi-Fi the router is asked to open a stable public port so direct connections are easier. Behind double NAT/CGNAT, a non-public router address is never ranked first. Takes effect immediately.";
+    out property <string> custom-stun-label: bn ? "কাস্টম STUN সার্ভার (host:port, কমা দিয়ে; খালি = ডিফল্ট):" : "Custom STUN servers (host:port, comma-separated; empty = defaults):";
+    out property <string> custom-stun-note: bn ? "দিলে ডিফল্ট STUN-এর বদলে শুধু এগুলোই জিজ্ঞেস করা হবে; তারা আপনার পাবলিক ঠিকানা জানবে। সঙ্গে সঙ্গে কার্যকর হয়।" : "When set, only these are asked instead of the default STUN servers; they learn your public address. Takes effect immediately.";
+    out property <string> custom-bootstrap-label: bn ? "কাস্টম DHT বুটস্ট্র্যাপ নোড (host:port, কমা দিয়ে; খালি = শুধু পাবলিক):" : "Custom DHT bootstrap nodes (host:port, comma-separated; empty = public only):";
+    out property <string> custom-bootstrap-note: bn ? "পাবলিক বুটস্ট্র্যাপের সঙ্গে যোগ হয়, বদলে নয়। রিস্টার্টের পর কার্যকর হয়।" : "Added to the public bootstrap nodes, never replacing them. Takes effect after a restart.";
+    out property <string> network-restart-badge: bn ? "রিস্টার্ট দরকার" : "Restart needed";
+    out property <string> manual-reconnect: bn ? "এখনই আবার সংযোগ করুন" : "Reconnect now";
+    out property <string> manual-reconnect-note: bn ? "নেটওয়ার্ক বদলের মতো করে পথ, ঠিকানা ও রিলে ক্যাশ এখনই হালনাগাদ করে।" : "Refreshes paths, addresses and the relay cache now, like a network change.";
+    // Mesh VPN settings entry (Settings -> Network). The
+    // note states the exit-forwarding limit plainly: peer
+    // mesh addresses only, never an internet-exit VPN.
+    out property <string> mesh-vpn-heading: bn ? "মেশ VPN (শুধু পিয়ার ঠিকানা)" : "MESH VPN (PEER ADDRESSES ONLY)";
+    out property <string> mesh-vpn-note: bn ? "Android-এ গৃহীত যোগাযোগদের তাঁদের মেশ ঠিকানায় (100.64.0.0/10) পৌঁছানোর জন্য, সিস্টেমের VPN অনুমতি লাগবে এবং দুই ফোনেই চালু করতে হবে। এটি ইন্টারনেট VPN নয়: ইন্টারনেট এক্সিট ফরওয়ার্ডিং যুক্ত নেই ও বন্ধ, তাই শুধু পিয়ারদের মেশ ঠিকানাই রুট হয়; অন্য সব ট্রাফিক VPN-এর বাইরে দিয়ে যায়। শুধু IPv4। কোনো যোগাযোগের সেশন রিকি হলে তাঁর রুট নিজে থেকেই ফিরে আসে।" : "Reach accepted contacts at their mesh addresses (100.64.0.0/10) on Android; needs the system VPN consent and both phones must turn it on. This is not an internet VPN: internet exit forwarding is not wired and stays off, so only peer mesh addresses are routed and all other traffic bypasses the VPN. IPv4 only. If a contact session rekeys, their route recovers automatically.";
+    out property <string> mesh-vpn-start: bn ? "মেশ VPN চালু করুন" : "Start Mesh VPN";
+    out property <string> mesh-vpn-stop: bn ? "মেশ VPN বন্ধ করুন" : "Stop Mesh VPN";
+    out property <string> mesh-vpn-peers-heading: bn ? "পিয়ারদের মেশ ঠিকানা" : "Peer mesh addresses";
+    out property <string> always-relay-consequence: bn ? "চালু থাকলে কল সরাসরি যাবে না; রিলে না থাকলে কল যুক্ত হবে না।" : "When on, calls never go direct; with no relay available they will not connect.";
+    out property <string> peer-help-consequence: bn ? "স্বেচ্ছাসেবী হলে অন্যরা এই ডিভাইস দিয়ে এনক্রিপ্ট করা ট্রাফিক পাঠাতে পারবে (ব্যাটারি/ডেটা খরচ হবে); লুকানো উপস্থিতিতে স্বেচ্ছাসেবা ও ব্যাকগ্রাউন্ড রিলে-উপস্থিতি নিবন্ধন বিরত থাকে। সাহায্য নিলে সরাসরি ব্যর্থ হলে লাইভ পিয়ার রিলে ব্যবহার হবে।" : "Volunteering lets others route encrypted traffic through this device (battery/data cost); volunteering and background relay-presence registration pause while your presence is hidden. Using help routes via a live peer relay when direct fails.";
+    out property <string> call-diagnostics-title: bn ? "কল ডায়াগনস্টিকস" : "Call diagnostics";
+    out property <string> group-leg-diagnostics-title: bn ? "গ্রুপ কলের লেগ ডায়াগনস্টিকস" : "Group-call leg diagnostics";
+    out property <string> copy-diagnostics: bn ? "ডায়াগনস্টিকস কপি করুন" : "Copy diagnostics";
+    out property <string> call-again: bn ? "আবার কল করুন" : "Call again";
     out property <string> typing-indicators: bn ? "টাইপিং নির্দেশক" : "Typing indicators";
     out property <string> typing-indicators-note: bn ? "চালু থাকলে অন্যরা দেখতে পারবে আপনি লিখছেন কিনা — এমনকি ভয়েস/ভিডিও নোট রেকর্ড করছেন বা ছবি, ভিডিও, ফাইল, স্টিকার, GIF পাঠাচ্ছেন কিনা তাও। গ্রুপে এটি সব সদস্যের কাছে যায়। বন্ধ করলে কেউ কিছুই দেখতে পারবে না। সঙ্গে সঙ্গে কার্যকর হয়।" : "When on, others can see when you are typing — and also when you are recording a voice/video note or sending a photo, video, file, sticker or GIF. In groups this goes to every member. Turn it off and nobody sees any of it either way. Takes effect immediately.";
     out property <string> presence-privacy: bn ? "অনলাইন অবস্থা কে দেখতে পারবে" : "Who can see my online status";
     out property <string> presence-everyone: bn ? "সবাই" : "Everyone";
     out property <string> presence-contacts: bn ? "শুধু যোগাযোগ" : "Contacts only";
+    // slice2: only-accepted-contacts inbound gate.
+    out property <string> only-accepted-contacts: bn ? "শুধু গৃহীত যোগাযোগরা সংযোগ করতে পারবে" : "Only accepted contacts can connect";
+    out property <string> only-accepted-contacts-note: bn ? "বন্ধ (ডিফল্ট): যে কেউ সরাসরি সংযোগ করে যোগাযোগ অনুরোধ পাঠাতে পারে, তবে অজানা পিয়ারদের কঠোর সীমা থাকে। চালু থাকলে অজানা পিয়ারদের সরাসরি সংযোগ গ্রহণের মুহূর্তেই বন্ধ করে দেওয়া হয়; নতুন যোগাযোগ অনুরোধ তখন পাবলিক DHT ডিপোজিট/মেইলবক্স দিয়ে আসে, তাই নতুন অনুরোধ পেতে DHT আবিষ্কার চালু থাকতে হবে। গৃহীত যোগাযোগ ও আপনার নিজের ডিভাইস সবসময় সংযোগ করতে পারে। নতুন ডিভাইস লিংক করতে সাময়িকভাবে এটি বন্ধ করতে হতে পারে। সঙ্গে সঙ্গে কার্যকর হয়।" : "Off (default): anyone may connect directly to send a contact request, under tight limits for unknown peers. On: direct connections from unknown peers are closed at accept; new contact requests then arrive through the public DHT deposit/mailbox, so DHT discovery must be on to receive new requests. Accepted contacts and your own devices can always connect. Linking a brand-new device may need this turned off briefly. Takes effect immediately.";
     out property <string> presence-nobody: bn ? "কেউ না" : "Nobody";
-    out property <string> presence-privacy-note: bn ? "আপনার অনলাইন/শেষ দেখা অবস্থা কে দেখতে পারবে তা বেছে নিন। কেউ না বেছে নিলে আপনিও কারো অবস্থা দেখতে পারবেন না। সঙ্গে সঙ্গে কার্যকর হয়।" : "Choose who can see when you are online or were last seen. If you choose Nobody, you will not see anyone else's status either. Takes effect immediately.";
+    // slice10: Everyone is real via the public DHT announcement
+    // layer; Nobody stops announcing (listen-only).
+    out property <string> presence-privacy-note: bn ? "সবাই: আপনার fingerprint জানা যে কেউ পাবলিক DHT ঘোষণা থেকে দেখতে পারবে আপনি সম্প্রতি সক্রিয় ছিলেন কিনা, আর আপনিও তাদেরটা দেখতে পারবেন — কোনো সার্ভার ছাড়াই। শুধু যোগাযোগ: শুধু গৃহীত যোগাযোগরাই দেখবে। কেউ না: অ্যাপ আপনার উপস্থিতি ঘোষণা বন্ধ করে দেয় (শুধু শোনে: endpoint, rendezvous, identity বা username প্রকাশ হয় না, relay volunteering বা encounter frame-ও নয়), আর আপনিও কারো অবস্থা দেখতে পারবেন না। মেসেজ ও lookup চলতে থাকে। আগে প্রকাশিত রেকর্ড নিজে নিজে মেয়াদোত্তীর্ণ হয় (identity/membership/revocation প্রায় ২ দিন পর্যন্ত); ডিভাইস link/revoke পরিবর্তন তবু প্রকাশ হয় যাতে revoked ডিভাইসে কেউ আস্থা না রাখে। সঙ্গে সঙ্গে কার্যকর হয়।" : "Everyone: anyone who knows your fingerprint can see from the public DHT announcement that you were active recently, and you can see theirs — no server involved. Contacts only: only accepted contacts see it. Nobody: the app stops announcing your presence (listen-only: no endpoint, rendezvous, identity or username publish, no relay volunteering or encounter frames) and you will not see anyone else's status either. Messaging and lookups still work. Records published before expire on their own (identity/membership/revocation up to about 2 days); a device link/revoke change still publishes so a revoked device is never trusted. Takes effect immediately.";
+    // slice10: key-watch / wake-kind / presence-note / username pins.
+    out property <string> key-watch-owner: bn ? "যোগাযোগ অনুরোধের জন্য জাগানো (key-watch)" : "Wake me for contact requests (key-watch)";
+    out property <string> key-watch-owner-note: bn ? "চালু থাকলে আপনার গৃহীত যোগাযোগদের মধ্যে স্বেচ্ছাসেবীরা আপনার প্রথম-যোগাযোগ inbox-এর দিকে নজর রাখবে এবং নতুন অনুরোধ এলে শুধু একটি জাগানোর পিং পাঠাবে — বার্তার বিষয়বস্তু কখনো নয়, আর তারা অনুরোধ পড়তে পারবে না। তবে পর্যবেক্ষক জানতে পারবে কখন আপনার inbox-এ অনুরোধ এলো এবং কোন push endpoint-এ পিং পাঠাতে হবে (slot ও endpoint-এর সময়ের সম্পর্ক)। অনুমতি ১২ ঘণ্টায় শেষ হয়, নবায়ন হয়, আর বন্ধ করলেই বাতিল হয়ে যায়।" : "When on, volunteers among your accepted contacts watch your first-contact inbox slots and send only a wake-up ping when a new request lands — never message content, and they cannot read the request. But the watcher does learn when a request reached your inbox and which push endpoint to ping (slot-to-endpoint timing). Leases expire in 12 hours, rotate on refresh, and turning this off revokes them.";
+    out property <string> key-watch-volunteer: bn ? "যোগাযোগদের জন্য key-watch স্বেচ্ছাসেবী হোন" : "Volunteer as key-watch for contacts";
+    out property <string> key-watch-volunteer-note: bn ? "চালু থাকলে, ব্যাটারি নীতি অনুমতি দিলে, এই ডিভাইস যোগাযোগদের প্রথম-যোগাযোগ inbox পর্যবেক্ষণ করে নতুন অনুরোধে তাদের জাগাবে। আপনি জানতে পারবেন কখন তাদের inbox-এ অনুরোধ এলো, কিন্তু অনুরোধ পড়তে পারবেন না।" : "When on and the battery policy allows, this device watches contacts' first-contact inboxes and wakes them for new requests. You learn when a request reached their inbox, but you cannot read it.";
+    out property <string> wake-kind-opaque: bn ? "একই ধরনের অস্বচ্ছ wake পিং" : "Single opaque wake ping kind";
+    out property <string> wake-kind-opaque-note: bn ? "ডিফল্টে কল, বার্তা, ফাইল স্থানান্তর ও যোগাযোগ-অনুরোধের wake আলাদা ধরনের, যাতে বন্ধ অ্যাপ কল পেলে সময়মতো রিং করতে পারে — push পরিবেশক ধরনটা জানতে পারে, বিষয়বস্তু কখনো নয়। এটি চালু করলে সব wake একই অস্বচ্ছ ধরনের হবে, কিন্তু বন্ধ অ্যাপে কল সময়মতো রিং নাও করতে পারে।" : "By default call, message, file-transfer and contact-request wakes use distinct kinds so a killed app can ring in time — the push distributor learns the kind, never content. Turning this on makes every wake one opaque kind, but a killed app may not ring in time for calls.";
+    out property <string> presence-note-label: bn ? "অবস্থার নোট" : "Status note";
+    out property <string> presence-note-placeholder: bn ? "যেমন: ব্যস্ত আছি" : "e.g. busy today";
+    out property <string> presence-note-share: bn ? "যোগাযোগদের সঙ্গে নোট শেয়ার করুন" : "Share note with contacts";
+    out property <string> presence-note-note: bn ? "নোট শুধু এনক্রিপ্ট করা সেশনে গৃহীত যোগাযোগদের কাছে যায় এবং উপরের উপস্থিতি পছন্দ মেনে চলে; কেউ না বেছে নিলে কিছুই শেয়ার হয় না।" : "The note travels only inside the encrypted session to accepted contacts and follows the presence choice above; with Nobody, nothing is shared.";
+    out property <string> endpoint-exchange-share: bn ? "যোগাযোগদের সঙ্গে push endpoint শেয়ার করুন" : "Share push endpoint with contacts";
+    out property <string> endpoint-exchange-note: bn ? "চালু থাকলে আপনার push endpoint (GMS wake keyসহ) শুধু এনক্রিপ্ট করা সেশনে গৃহীত যোগাযোগদের কাছে যায়, যাতে token বদলালে তারা নতুন endpoint পায় এবং বন্ধ অ্যাপ জাগাতে পারে। কখনো পাবলিক DHT বা invite-এ যায় না। বন্ধ করলে token বদলের পর যোগাযোগরা পুরনো endpoint-এই পিং করবে।" : "When on, your push endpoint (including GMS wake keys) goes only inside the encrypted session to accepted contacts, so a rotated token heals and they can wake the killed app. It never goes to the public DHT or an invite. Turning it off means contacts keep pinging the old endpoint after a rotation.";
+    out property <string> username-pins-reset: bn ? "ব্যবহারকারীর নামের পিন রিসেট করুন" : "Reset username pins";
     // Screen lock (Signal style PIN + biometric)
     out property <string> screenshot-block: bn ? "স্ক্রিনশট ব্লক করুন" : "Block screenshots";
     out property <string> qr-copy-warning-off: bn ? "সতর্কতা: স্ক্রিনশট ব্লক বন্ধ — স্ক্রিনশট, রেকর্ডিং বা অন্য ক্যামেরা এই QR হুবহু কপি করতে পারে। কপি করা invite QR দেখানোর মতোই কাজ করে: স্থায়ী invite পরে আবার ব্যবহার করা যায়, একবারের রুম মেয়াদ শেষ বা বাতিল না হওয়া পর্যন্ত কাজ করে। শুধু বিশ্বস্ত মানুষকে দেখান।" : "Warning: screenshot blocking is off — a screenshot, recording, or another camera can copy this QR exactly. A copied invite works just like showing it: a permanent invite can be reused later, and a one-time room works until it expires or you revoke it. Show it only to someone you trust.";
@@ -839,7 +931,7 @@ export global S {
     out property <string> username-current: bn ? "আপনার ব্যবহারকারীর নাম:" : "Your username:";
     out property <string> prekeys-heading: bn ? "প্রিকি" : "PREKEYS";
     out property <string> prekeys-title: bn ? "স্বাক্ষরিত ও একবারের প্রিকি" : "Signed & one-time prekeys";
-    out property <string> prekeys-note: bn ? "প্রিকি অনলাইন থাকা যোগাযোগের সঙ্গে এনক্রিপ্ট করা সেশন শুরু করতে সাহায্য করে। কোনো সার্ভার বা অফলাইন মেইলবক্স নেই। একবারের প্রিকি ব্যবহার হলেই মুছে যায়।" : "Prekeys help start an encrypted session with a contact who is online now. There is no server and no offline mailbox. A one-time prekey is deleted as soon as it is used.";
+    out property <string> prekeys-note: bn ? "প্রিকি অনলাইন থাকা যোগাযোগের সঙ্গে এনক্রিপ্ট করা সেশন শুরু করতে সাহায্য করে। কোনো সার্ভার নেই; অফলাইন ডেলিভারি এনক্রিপ্ট করা DHT মেইলবক্সে হয়, কারো হেফাজতে নয়। একবারের প্রিকি ব্যবহার হলেই মুছে যায়।" : "Prekeys help start an encrypted session with a contact who is online now. There is no server; offline delivery uses the encrypted DHT mailbox, never peer custody. A one-time prekey is deleted as soon as it is used.";
     out property <string> linked-devices-heading: bn ? "লিংক করা ডিভাইস" : "LINKED DEVICES";
     out property <string> linked-devices-title: bn ? "আপনার ডিভাইসসমূহ" : "Your devices";
     out property <string> link-device: bn ? "ডিভাইস লিংক করুন" : "Link a device";
@@ -849,6 +941,11 @@ export global S {
     out property <string> link-primary-id: bn ? "প্রধান ডিভাইসের আইডি" : "Primary device id";
     out property <string> link-code: bn ? "৮-সংখ্যার কোড" : "8-digit code";
     out property <string> link-join-note: bn ? "প্রধান ডিভাইসে দেখানো কোডটি এখানে দিন, তারপর প্রধান ডিভাইসে অনুমোদন করুন। অনুমোদনের আগে এই ডিভাইস লিংক হবে না।" : "Enter the code shown on the primary device, then approve there. This device is not linked until you approve.";
+    // slice5:
+    out property <string> rename-device: bn ? "নাম বদলান" : "Rename";
+    out property <string> rename-device-hint: bn ? "নতুন ডিভাইসের নাম লিখে Rename চাপুন" : "Type a new device name, then tap Rename";
+    out property <string> leave-device: bn ? "এই ডিভাইসটি আলাদা করুন" : "Leave / remove this device";
+    out property <string> link-qr-note: bn ? "নতুন ডিভাইসে এই QR স্ক্যান করুন অথবা কোডটি দিন, তারপর এখানে অনুমোদন করুন।" : "Scan this QR on the new device or enter the code, then approve here.";
     out property <string> your-invite-heading: bn ? "আপনার ইনভাইট" : "YOUR INVITE";
     out property <string> your-invite-label: bn ? "আপনার ইনভাইট (পিয়ার যাতে আপনাকে যোগ করতে পারে সেজন্য এই লেখা শেয়ার করুন):" : "Your invite (share this text with a peer so they can add you):";
     out property <string> show-safety-number: bn ? "সেফটি নম্বর দেখান" : "Show safety number";
@@ -898,6 +995,17 @@ export global S {
     out property <string> unmark-verified: bn ? "যাচাই তুলে নিন" : "Unmark verified";
     out property <string> safety-verified-note: bn ? "যাচাইকৃত — আপনি অন্য মাধ্যমে এই নম্বর মিলিয়েছেন।" : "Verified — you compared this number out of band.";
     out property <string> safety-unavailable: bn ? "এখনো সেফটি নম্বর নেই — পিয়ার এখনো তার পরিচয়ের ফিঙ্গারপ্রিন্ট পাঠায়নি।" : "No safety number yet — this peer has not shared its identity fingerprint.";
+    // slice4: trust overview / blocked / revoked / acknowledge (EN/BN parity)
+    out property <string> trust-overview: bn ? "বিশ্বাসের সারসংক্ষেপ" : "Trust overview";
+    out property <string> trust-overview-note: bn ? "প্রতিটি যোগাযোগের বিশ্বাসের স্তর, ব্লক করা যোগাযোগ ও বাতিল ডিভাইস — সবই এই ডিভাইসের আসল রেকর্ড থেকে। গ্রহণই যথেষ্ট: যাচাই না করলেও বার্তা ও কল চলবে; পরিচয় বদলালে আবার যাচাই বা স্বীকার না করা পর্যন্ত বন্ধ থাকবে।" : "Every contact's trust level, blocked contacts and revoked devices — from this device's real records. Accept is enough: messaging and calls work unverified; an identity change gates shut until you re-verify or acknowledge it.";
+    out property <string> trust-blocked-list: bn ? "ব্লক করা যোগাযোগ" : "Blocked contacts";
+    out property <string> trust-revoked-devices: bn ? "বাতিল / ব্যান করা ডিভাইস" : "Revoked / banned devices";
+    out property <string> trust-none-blocked: bn ? "কেউ ব্লক করা নেই।" : "Nobody is blocked.";
+    out property <string> trust-none-revoked: bn ? "কোনো ডিভাইস বাতিল বা ব্যান করা নেই।" : "No device is revoked or banned.";
+    out property <string> ban-this-device: bn ? "এই ডিভাইস ব্যান করুন (শুধু এই ফোনে)" : "Ban this device (this phone only)";
+    out property <string> ban-this-device-note: bn ? "ব্যান শুধু এই ডিভাইসে প্রযোজ্য: এই ডিভাইসের বার্তা এখানে বাদ যাবে, কিন্তু যোগাযোগের অন্য ডিভাইস চলবে। অন্য ফোনে এটি পাঠানো হয় না।" : "A ban applies only on this phone: frames from this device are dropped here, the contact's other devices still work. It is not sent to anyone else.";
+    out property <string> acknowledge-identity-change: bn ? "নতুন পরিচয় স্বীকার করুন" : "Acknowledge new identity";
+    out property <string> acknowledge-identity-note: bn ? "সেফটি নম্বর না মিলিয়ে নতুন পরিচয় গ্রহণ করলে এই যোগাযোগ আবার বার্তা পাঠাতে পারবে, কিন্তু যাচাইকৃত হবে না। নিশ্চিত না হলে আগে অন্য মাধ্যমে নম্বর মেলান।" : "Accepting the new identity without comparing the safety number unblocks messaging, but it will not be verified. If unsure, compare the number out of band first.";
     out property <string> unverified-compare-note: bn ? "যাচাই হয়নি — অন্য মাধ্যমে সেফটি নম্বর মেলান" : "Unverified — compare safety numbers out of band";
     out property <string> call-verb: bn ? "কল" : "Call";
     out property <string> video-label: bn ? "ভিডিও" : "Video";
@@ -971,4 +1079,151 @@ export global S {
     out property <string> gallery-not-downloaded: bn ? "ডাউনলোড হয়নি" : "Not downloaded";
     out property <string> gallery-show-more: bn ? "আরও দেখান" : "Show more";
     out property <string> gallery-copy-hint: bn ? "কপি করতে লিংকে ট্যাপ করুন" : "Tap a link to copy it";
+
+    // slice15: three-state connectivity banner + global queued
+    // surface + stories empty state + captions honesty. Shape
+    // glyph + words, never colour alone. Mirrored key-for-key
+    // in ui_error_app::localized (parity test).
+    out property <string> conn-device-offline: bn ? "■ ডিভাইস অফলাইন — বার্তা এই ফোনেই অপেক্ষমাণ থাকবে" : "■ Device offline — messages stay queued on this phone";
+    out property <string> conn-dht-unreachable: bn ? "▲ DHT পাওয়া যাচ্ছে না — সরাসরি পাঠানো তবু চলতে পারে" : "▲ DHT unreachable — direct delivery may still work";
+    out property <string> conn-peer-offline: bn ? "○ পিয়ার অফলাইন — অপেক্ষমাণ বার্তা তারা ফিরলেই পৌঁছবে" : "○ Peer offline — queued messages deliver when they return";
+    out property <string> conn-online: bn ? "● অনলাইন" : "● Online";
+    out property <string> queue-local: bn ? "{n}টি এই ডিভাইসে অপেক্ষমাণ" : "{n} waiting on this device";
+    out property <string> queue-mailbox: bn ? "{n}টি DHT mailbox-এ" : "{n} on DHT mailbox";
+    out property <string> queue-relay: bn ? "{n}টি পিয়ার রিলের অপেক্ষায়" : "{n} waiting for peer relay";
+    out property <string> queue-waiting-title: bn ? "পাঠানোর অপেক্ষায়" : "Waiting to send";
+    out property <string> empty-stories: bn ? "এখনো কোনো স্টোরি নেই" : "No stories yet";
+    out property <string> empty-stories-hint: bn ? "যোগাযোগদের স্টোরি এখানে ২৪ ঘণ্টা দেখা যাবে। নিজেরটা যোগ করে শুরু করুন।" : "Stories from your contacts will show here for 24 hours. Add your own to start.";
+    out property <string> empty-calls-action: bn ? "কল শুরু করুন" : "Start a call";
+    out property <string> captions-unavailable: bn ? "ক্যাপশন উপলব্ধ নয় — এই ডিভাইস কথা লেখায় বদলায় না" : "Captions are not available — this device does not transcribe speech";
+
+    // slice11: navigation / chat bottom states, two-pane
+    // welcome, pending route, search-or-add, deep-link and
+    // share previews, filter empty states, row previews.
+    out property <string> mode-unknown-title: bn ? "অজানা পিয়ার" : "Unknown peer";
+    out property <string> mode-unknown-note: bn ? "এই পিয়ার আপনার যোগাযোগে নেই। বার্তা পাঠানোর আগে তাঁর ইনভাইট যোগ করে সেফটি নম্বর মেলান।" : "This peer is not in your contacts. Add their invite and compare safety numbers before messaging.";
+    out property <string> mode-trust-title: bn ? "যোগাযোগের অনুরোধ" : "Contact request";
+    out property <string> mode-trust-note: bn ? "তাঁরা যোগাযোগ করতে চান। গ্রহণ করলেই বার্তা চালু হবে — আলাদা যাচাই লাগবে না।" : "They want to connect. Accepting unlocks messaging — no extra verification step.";
+    out property <string> mode-syncing-title: bn ? "অনুরোধ পাঠানো হয়েছে" : "Request sent";
+    out property <string> mode-syncing-note: bn ? "তাঁদের গ্রহণের অপেক্ষা। গ্রহণ না করা পর্যন্ত বার্তা বা কল যাবে না।" : "Waiting for them to accept. Messages and calls stay off until they do.";
+    out property <string> mode-blocked-title: bn ? "ব্লক করা হয়েছে" : "Blocked";
+    out property <string> mode-blocked-note: bn ? "এই পিয়ারের আসা বার্তা বাদ দেওয়া হয়। আবার পেতে আনব্লক করুন।" : "Incoming messages from this peer are dropped. Unblock to receive from them again.";
+    out property <string> mode-ended-title: bn ? "আপনি আর সদস্য নন" : "You are no longer a member";
+    out property <string> mode-ended-note: bn ? "এই কথোপকথন শুধু পড়া যাবে। নতুন বার্তা পাঠানো যাবে না।" : "This conversation is read-only. New messages cannot be sent here.";
+    out property <string> welcome-title: bn ? "Aether-এ স্বাগতম" : "Welcome to Aether";
+    out property <string> welcome-note: bn ? "বাম থেকে একটি চ্যাট বেছে নিন, অথবা আপনার আইডি শেয়ার করে কাউকে যোগ করুন। কোনো সার্ভার নেই — পরিচয়ই আপনার পাবলিক কী।" : "Pick a chat on the left, or share your ID to add someone. No server — your identity is your public key.";
+    out property <string> welcome-your-id: bn ? "আপনার আইডি" : "Your ID";
+    out property <string> pending-route-title: bn ? "বার্তার অনুরোধ" : "Message requests";
+    out property <string> pending-show-all: bn ? "সব অনুরোধ দেখুন" : "Show all requests";
+    out property <string> pending-show-fewer: bn ? "কম দেখুন" : "Show fewer";
+    out property <string> pending-more-waiting: bn ? "আরও অনুরোধ অপেক্ষমাণ" : "more requests waiting";
+    out property <string> pending-none: bn ? "কোনো অনুরোধ অপেক্ষমাণ নেই" : "No requests waiting";
+    out property <string> pending-none-hint: bn ? "কেউ যোগাযোগের অনুরোধ পাঠালে তা এখানে আসবে। গ্রহণ করলেই বার্তা চালু হবে।" : "Contact requests will appear here. Accepting one unlocks messaging.";
+    out property <string> search-section-conversations: bn ? "কথোপকথন" : "CONVERSATIONS";
+    out property <string> search-section-add: bn ? "আইডি বা ইনভাইট দিয়ে যোগ করুন" : "ADD BY ID OR INVITE";
+    out property <string> search-add-note: bn ? "কোনো ডিরেক্টরি নেই: শুধু আপনার দেওয়া এন্ডপয়েন্ট আইডি বা ইনভাইট দিয়েই কাউকে পাওয়া যায়।" : "There is no directory: people are found only by an endpoint ID or invite you supply.";
+    out property <string> search-no-results: bn ? "কিছু মিলল না" : "No results";
+    out property <string> search-no-results-hint: bn ? "আপনার চ্যাট বা যোগাযোগে এই নাম নেই। আইডি জানা থাকলে নিচে দিয়ে খুঁজুন।" : "No chat or contact matches. If you know their ID, look it up below.";
+    out property <string> search-offline: bn ? "অফলাইন — আইডি খোঁজা যাচ্ছে না" : "Offline — ID lookup unavailable";
+    out property <string> search-offline-hint: bn ? "DHT বন্ধ বা পাওয়া যাচ্ছে না। এর মানে এই নয় যে পিয়ার নেই; সংযোগ ফিরলে আবার চেষ্টা করুন।" : "The DHT is off or unreachable. That does not mean the peer does not exist; try again when connected.";
+    out property <string> search-lookup-failed: bn ? "খোঁজ ব্যর্থ হয়েছে" : "Lookup failed";
+    out property <string> search-lookup-failed-hint: bn ? "খোঁজ শেষ হয়নি। আইডিটি মিলিয়ে আবার চেষ্টা করুন।" : "The lookup did not finish. Check the ID and try again.";
+    out property <string> filter-empty-direct: bn ? "কোনো সরাসরি চ্যাট নেই। যোগাযোগ যোগ করে শুরু করুন।" : "No direct chats yet. Add a contact to start one.";
+    out property <string> filter-empty-groups: bn ? "কোনো গ্রুপ নেই। নতুন গ্রুপ তৈরি করে শুরু করুন।" : "No groups yet. Create a group to start one.";
+    out property <string> filter-empty-unread: bn ? "সব পড়া শেষ। অপঠিত চ্যাট এখানে আসবে।" : "All caught up. Unread chats will appear here.";
+    out property <string> filter-empty-archived: bn ? "আর্কাইভ খালি। আর্কাইভ করা চ্যাট এখানে থাকবে।" : "Archive is empty. Archived chats will live here.";
+    out property <string> filter-empty-other: bn ? "এই ফিল্টারে কোনো চ্যাট নেই।" : "No chats in this filter.";
+    out property <string> row-draft: bn ? "খসড়া" : "Draft";
+    out property <string> row-failed: bn ? "পাঠানো যায়নি" : "Failed to send";
+    out property <string> deep-link-title: bn ? "ইনভাইট লিংক" : "Invite link";
+    out property <string> deep-link-note: bn ? "এই লিংক থেকে যোগাযোগের অনুরোধ পাঠানো হয়নি। যোগ করতে চাইলে নিজে নিশ্চিত করুন; তারপর সেফটি নম্বর মেলান।" : "No contact request has been sent from this link. Confirm yourself to add them, then compare safety numbers.";
+    out property <string> deep-link-add: bn ? "যোগাযোগ যোগ করুন" : "Add contact";
+    out property <string> share-preview-title: bn ? "শেয়ার করা লেখা" : "Shared text";
+    out property <string> share-preview-note: bn ? "এখনো কিছু পাঠানো হয়নি। খোলা চ্যাটে পাঠাতে পাঠান চাপুন।" : "Nothing has been sent yet. Tap Send to send it to the open chat.";
+    out property <string> share-preview-truncated: bn ? "লেখাটি ছোট করা হয়েছে।" : "The text was shortened.";
+    out property <string> share-preview-stripped: bn ? "লুকানো নিয়ন্ত্রণ অক্ষর সরানো হয়েছে।" : "Hidden control characters were removed.";
+    out property <string> diagnostics-copy: bn ? "ডায়াগনস্টিক কপি করুন" : "Copy diagnostics";
+    out property <string> peer-on-hold: bn ? "তাঁরা কল ধরে রেখেছেন" : "They put the call on hold";
+    // slice13 Settings/account/profile
+    out property <string> profile-bio-label: bn ? "বায়ো" : "Bio";
+    out property <string> profile-bio-placeholder: bn ? "নিজের সম্পর্কে ছোট করে লিখুন" : "A short line about you";
+    out property <string> profile-save: bn ? "প্রোফাইল সংরক্ষণ করুন" : "Save profile";
+    out property <string> profile-avatar-pick: bn ? "অবতার বাছুন" : "Choose avatar";
+    out property <string> profile-avatar-remove: bn ? "অবতার সরান" : "Remove avatar";
+    out property <string> profile-note: bn ? "নাম, বায়ো ও অবতার শুধু গৃহীত যোগাযোগদের এনক্রিপ্ট করে পাঠানো হয় — পাবলিক DHT-তে কখনো নয়। অবতার ২৫৬px-এ ছোট করে ছবির তথ্য (EXIF) মুছে পাঠানো হয়।" : "Name, bio and avatar go only to accepted contacts, encrypted — never to the public DHT. The avatar is shrunk to 256px and stripped of photo metadata (EXIF) first.";
+    out property <string> account-pause: bn ? "অ্যাকাউন্ট বিরত রাখুন" : "Pause account";
+    out property <string> account-pause-note: bn ? "বিরত থাকলে আপনি অফলাইন দেখাবেন, কল প্রত্যাখ্যান হবে এবং প্রোফাইল হালনাগাদ যাবে না। বার্তা তবু আসতে পারে।" : "While paused you appear offline, calls are refused and profile updates stop. Messages can still arrive.";
+    out property <string> identity-export: bn ? "শুধু পরিচয় রপ্তানি করুন" : "Export identity only";
+    out property <string> identity-export-note: bn ? "শুধু আপনার পরিচয়, প্রোফাইল ও ইউজারনেম — কোনো বার্তা, যোগাযোগ, মিডিয়া বা অবতার নয়। পাসফ্রেজ দিয়ে এনক্রিপ্ট করা ফাইল। পুনরুদ্ধারের জন্য ফাইলটি রাখুন।" : "Only your identity, profile and username — no messages, contacts, media or avatar. A passphrase-encrypted file. Keep the file for recovery.";
+    out property <string> identity-export-passphrase: bn ? "রপ্তানির পাসফ্রেজ (কমপক্ষে ৮ অক্ষর)" : "Export passphrase (at least 8 characters)";
+    out property <string> identity-import: bn ? "শুধু পরিচয় আমদানি করুন" : "Import identity only";
+    out property <string> identity-import-confirm: bn ? "ফাইল বাছুন — এই ডিভাইসের পরিচয় বদলে যাবে" : "Choose file — this replaces this device's identity";
+    out property <string> identity-import-passphrase: bn ? "আমদানির পাসফ্রেজ" : "Import passphrase";
+    out property <string> identity-import-note: bn ? "একই পরিচয় হলে প্রোফাইল ও ইউজারনেম ফিরে আসবে। অন্য পরিচয় শুধু খালি ডিভাইসে (কোনো চ্যাট নেই) আমদানি হবে এবং পুনরায় চালু লাগবে — বিদ্যমান চ্যাট থাকলে পূর্ণ ব্যাকআপ পুনরুদ্ধার করুন।" : "The same identity restores your profile and username. A different identity imports only on an empty device (no chats) and needs a restart — with existing chats, restore a full backup instead.";
+    out property <string> account-delete: bn ? "অ্যাকাউন্ট মুছে ফেলুন" : "Delete account";
+    out property <string> account-delete-confirm: bn ? "সত্যিই মুছুন — ফেরানো যাবে না" : "Really delete — this cannot be undone";
+    out property <string> account-delete-note: bn ? "গৃহীত যোগাযোগদের জানানো হবে, ইউজারনেম প্রত্যাহার হবে, লিংক করা ডিভাইস বাতিল হবে এবং এই ডিভাইসের সব ডেটা মুছে যাবে। তারপর অ্যাপ পুনরায় চালু করতে হবে।" : "Accepted contacts are notified, the username is withdrawn, linked devices are revoked and all data on this device is wiped. You must restart the app afterwards.";
+    out property <string> restart-required: bn ? "পুনরায় চালু দরকার" : "Restart required";
+    out property <string> restart-required-note: bn ? "রিলে ও DHT পরিবর্তন অ্যাপ পুনরায় চালু করলে কার্যকর হবে।" : "Relay and DHT changes take effect after an app restart.";
+    out property <string> call-devices-heading: bn ? "ডিভাইস" : "DEVICES";
+    out property <string> device-microphone: bn ? "মাইক্রোফোন" : "Microphone";
+    out property <string> device-speaker: bn ? "স্পিকার" : "Speaker";
+    out property <string> device-camera: bn ? "ক্যামেরা" : "Camera";
+    out property <string> mic-test: bn ? "মাইক পরীক্ষা" : "Test mic";
+    out property <string> mic-test-stop: bn ? "পরীক্ষা থামান" : "Stop test";
+    out property <string> voice-processing-heading: bn ? "কণ্ঠ প্রক্রিয়াকরণ" : "VOICE PROCESSING";
+    out property <string> voice-ns: bn ? "শব্দ কমানো (নয়েজ গেট)" : "Noise suppression (gate)";
+    out property <string> voice-agc: bn ? "স্বয়ংক্রিয় গেইন (AGC)" : "Automatic gain (AGC)";
+    out property <string> voice-vad: bn ? "কণ্ঠ শনাক্তকরণ (VAD)" : "Voice detection (VAD)";
+    out property <string> voice-aec: bn ? "প্রতিধ্বনি বাতিল (AEC)" : "Echo cancellation (AEC)";
+    out property <string> ring-timeout: bn ? "রিংয়ের সময়" : "Ring timeout";
+    out property <string> ringtone-label: bn ? "রিংটোন" : "Ringtone";
+    out property <string> ringtone-system: bn ? "সিস্টেম" : "System";
+    out property <string> ringtone-silent: bn ? "নীরব" : "Silent";
+    out property <string> deny-second-call: bn ? "ব্যস্ত থাকলে দ্বিতীয় কল প্রত্যাখ্যান করুন" : "Deny second call while busy";
+    out property <string> video-default: bn ? "ভিডিও কলে উত্তর দিলে ক্যামেরা চালু" : "Camera on when answering video calls";
+    out property <string> auto-answer: bn ? "গৃহীত যোগাযোগদের কল স্বয়ংক্রিয়ভাবে ধরুন" : "Auto-answer accepted contacts";
+    out property <string> auto-answer-warning: bn ? "সতর্কতা: গৃহীত যোগাযোগ কল করলেই মাইক (ভিডিও হলে ক্যামেরা) চালু হয়ে যাবে, আপনি না ধরলেও।" : "Warning: an accepted contact's call will turn on your mic (and camera for video) without you answering.";
+    out property <string> call-settings-note: bn ? "রিংয়ের সময়, রিংটোন, দ্বিতীয় কল ও স্বয়ংক্রিয় উত্তর সঙ্গে সঙ্গে কার্যকর হয়। ডিভাইস ও কণ্ঠ প্রক্রিয়াকরণ পরের কল থেকে কার্যকর হয়; Android-এ মাইক/স্পিকার সিস্টেম রাউটিং অনুসরণ করে।" : "Ring timeout, ringtone, second-call and auto-answer apply at once. Device and voice-processing choices apply from the next call; on Android mic/speaker follow system routing.";
+    out property <string> story-dht-health-label: bn ? "স্টোরি DHT অবস্থা" : "Story DHT health";
+    // slice14: Settings -> Plugins (sandboxed WASM only).
+    out property <string> set-plugins: bn ? "প্লাগইন" : "Plugins";
+    out property <string> plugins-heading: bn ? "প্লাগইন (স্যান্ডবক্সড WebAssembly)" : "PLUGINS (SANDBOXED WEBASSEMBLY)";
+    out property <string> plugins-note: bn ? "প্লাগইন শুধু স্যান্ডবক্সড WebAssembly হিসেবে চলে — নেটওয়ার্ক, ফাইল বা অ্যাকাউন্ট অ্যাক্সেস দেওয়ার কোনো উপায় নেই। ইনস্টল হয় বন্ধ অবস্থায়, কোনো অনুমতি ছাড়া; চালু করা ও প্রতিটি চ্যাটে অনুমতি দেওয়া আলাদা সিদ্ধান্ত। লেখকের ফিঙ্গারপ্রিন্ট যাচাই করে তবেই নিশ্চিত করুন।" : "Plugins run only as sandboxed WebAssembly — there is no network, file or account access to grant. Installs land disabled with no grants; enabling and granting each chat are separate decisions. Check the author fingerprint before confirming.";
+    out property <string> plugin-pick-package: bn ? "প্লাগইন প্যাকেজ বাছুন" : "Choose plugin package";
+    out property <string> plugin-confirm-install: bn ? "বন্ধ অবস্থায় ইনস্টল নিশ্চিত করুন" : "Confirm install (disabled)";
+    out property <string> plugin-cancel-install: bn ? "ইনস্টল বাতিল" : "Cancel install";
+    out property <string> plugin-refresh: bn ? "তালিকা হালনাগাদ করুন" : "Refresh list";
+    out property <string> plugin-id-label: bn ? "প্লাগইন আইডি (তালিকা থেকে)" : "Plugin id (from the list)";
+    out property <string> plugin-capability-label: bn ? "অনুমতির নাম (যেমন chat_send)" : "Capability name (e.g. chat_send)";
+    out property <string> plugin-conversation-label: bn ? "কথোপকথনের আইডি (চ্যাট-ভিত্তিক অনুমতির জন্য)" : "Conversation id (for per-chat capabilities)";
+    out property <string> plugin-enable: bn ? "চালু করুন" : "Enable";
+    out property <string> plugin-disable: bn ? "বন্ধ করুন" : "Disable";
+    out property <string> plugin-grant: bn ? "অনুমতি দিন" : "Grant";
+    out property <string> plugin-revoke: bn ? "অনুমতি বাতিল" : "Revoke";
+    out property <string> plugin-uninstall: bn ? "আনইনস্টল (সব ডেটা মুছবে)" : "Uninstall (deletes all its data)";
+    out property <string> plugin-expiry-days-label: bn ? "মেয়াদ (দিন, ০ = বাতিল না করা পর্যন্ত)" : "Grant expiry (days, 0 = until revoked)";
+    out property <string> plugin-transform-draft: bn ? "প্লাগইন দিয়ে খসড়া বদলান" : "Transform draft with plugins";
+    out property <string> plugin-uninstall-confirm: bn ? "নিশ্চিত করতে আবার ট্যাপ করুন" : "Tap again to confirm uninstall";
+
+    // slice3: conversation DAG / swarm status (Rust status
+    // line mirrors these wordings; EN/BN parity).
+    out property <string> dag-syncing: bn ? "ইতিহাস সিঙ্ক হচ্ছে…" : "Syncing history…";
+    out property <string> dag-cloning: bn ? "ক্লোন" : "Cloning";
+    out property <string> dag-history: bn ? "ইতিহাস" : "History";
+    out property <string> dag-invited: bn ? "আমন্ত্রিত" : "Invited";
+    out property <string> dag-banned: bn ? "নিষিদ্ধ" : "Banned";
+    out property <string> dag-left: bn ? "ছেড়েছেন" : "Left";
+    out property <string> dag-ban-vote: bn ? "নিষেধ ভোট" : "Ban vote";
+    out property <string> dag-unban-vote: bn ? "নিষেধ-তোলা ভোট" : "Unban vote";
+    out property <string> dag-fork: bn ? "⚠ ফর্ক — পরের বার্তায় মিলবে" : "⚠ Fork — merges on next message";
+    out property <string> dag-mode-admin-invites: bn ? "অ্যাডমিন-আমন্ত্রণ" : "Admin invites";
+    out property <string> dag-mode-member-invites: bn ? "সদস্য-আমন্ত্রণ" : "Member invites";
+    out property <string> dag-mode-public: bn ? "পাবলিক" : "Public";
+    out property <string> dag-mode-feed: bn ? "ফিড" : "Feed";
+    out property <string> dag-mode-document: bn ? "ডকুমেন্ট" : "Document";
+    out property <string> dag-mode-one-to-one: bn ? "১-১" : "1:1";
+    out property <string> dag-vote-ban-action: bn ? "নিষেধে ভোট" : "Vote ban";
+    out property <string> dag-vote-unban-action: bn ? "নিষেধ তুলতে ভোট" : "Vote unban";
+
 }

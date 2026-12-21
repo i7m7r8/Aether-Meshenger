@@ -52,9 +52,21 @@ public class PushReceiver extends BroadcastReceiver {
      * frozen/killed callee can be raised before Rust runs.
      */
     static final String CALL_WAKE_PREFIX = "aether-call-wake-v1:";
+    /**
+     * First-contact / transfer wake prefixes (slice10),
+     * kept in sync with {@code WakePing.FIRST_CONTACT_PREFIX}
+     * / {@code TRANSFER_PREFIX}. A killed app must be raised
+     * for these too or the queued ping only replays on the
+     * next manual open and the deposit/transfer stalls.
+     */
+    static final String FIRST_CONTACT_WAKE_PREFIX = "aether-fc-wake-v1:";
+    static final String TRANSFER_WAKE_PREFIX = "aether-transfer-wake-v1:";
 
     private static final String WAKE_PREFS = "aether-wake";
     private static final String PREF_LAST_CALL_WAKE = "last_call_wake_millis";
+    private static final String PREF_LAST_FETCH_WAKE = "last_fetch_wake_millis";
+    /** Fetch raises are cheaper to forge-flood: 1/minute. */
+    private static final long FETCH_WAKE_MIN_INTERVAL_MILLIS = 60_000L;
     /** One app-raise per ring burst; forged pings stay cheap. */
     private static final long CALL_WAKE_MIN_INTERVAL_MILLIS = 15_000L;
 
@@ -118,6 +130,7 @@ public class PushReceiver extends BroadcastReceiver {
                     PushConnector.sendAck(context, token, id);
                 }
                 boolean callWake = isCallWake(bytes);
+                boolean fetchWake = !callWake && isFetchWake(bytes);
                 try {
                     nativeOnMessage(token, bytes, id);
                 } catch (UnsatisfiedLinkError e) {
@@ -135,6 +148,14 @@ public class PushReceiver extends BroadcastReceiver {
                     // when the process was alive, so it cannot
                     // refreeze mid-fetch.
                     raiseForCallWake(context);
+                } else if (fetchWake) {
+                    // slice10 completion: killed-app
+                    // first-contact / transfer wake: raise
+                    // (generic notice, no ring) so Rust
+                    // replays the ping and fetches now.
+                    // Separate rate limit: a fetch-wake flood
+                    // can never consume the call raise.
+                    raiseForFetchWake(context);
                 }
                 break;
             }
@@ -180,14 +201,24 @@ public class PushReceiver extends BroadcastReceiver {
      * (message ping, spam POST) never raises the app.
      */
     static boolean isCallWake(byte[] bytes) {
-        if (bytes == null || bytes.length != CALL_WAKE_PREFIX.length() + 64) {
+        return isWakeWithPrefix(bytes, CALL_WAKE_PREFIX);
+    }
+
+    /** True for a well-formed first-contact/transfer ping. */
+    static boolean isFetchWake(byte[] bytes) {
+        return isWakeWithPrefix(bytes, FIRST_CONTACT_WAKE_PREFIX)
+                || isWakeWithPrefix(bytes, TRANSFER_WAKE_PREFIX);
+    }
+
+    private static boolean isWakeWithPrefix(byte[] bytes, String prefix) {
+        if (bytes == null || bytes.length != prefix.length() + 64) {
             return false;
         }
         String text = new String(bytes, java.nio.charset.StandardCharsets.US_ASCII);
-        if (!text.startsWith(CALL_WAKE_PREFIX)) {
+        if (!text.startsWith(prefix)) {
             return false;
         }
-        for (int i = CALL_WAKE_PREFIX.length(); i < text.length(); i++) {
+        for (int i = prefix.length(); i < text.length(); i++) {
             char c = text.charAt(i);
             boolean hex = (c >= '0' && c <= '9')
                     || (c >= 'a' && c <= 'f')
@@ -216,5 +247,18 @@ public class PushReceiver extends BroadcastReceiver {
         }
         prefs.edit().putLong(PREF_LAST_CALL_WAKE, now).apply();
         WakeService.start(context);
+    }
+
+    /** Raise for a fetch wake, rate-limited separately. */
+    private static void raiseForFetchWake(Context context) {
+        long now = System.currentTimeMillis();
+        SharedPreferences prefs =
+                context.getSharedPreferences(WAKE_PREFS, Context.MODE_PRIVATE);
+        long last = prefs.getLong(PREF_LAST_FETCH_WAKE, 0L);
+        if (now - last < FETCH_WAKE_MIN_INTERVAL_MILLIS) {
+            return;
+        }
+        prefs.edit().putLong(PREF_LAST_FETCH_WAKE, now).apply();
+        WakeService.start(context, false);
     }
 }

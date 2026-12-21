@@ -104,6 +104,18 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Bluetooth call-audio routing (slice12): BLUETOOTH_CONNECT
+         is runtime (dangerous) on API 31+ and is requested on
+         demand from Rust only when a Bluetooth route exists /
+         is picked, never at startup; a denial only removes the
+         Bluetooth route, earpiece/speaker/wired keep working.
+         Below API 31 the install-time BLUETOOTH permission
+         covers SCO routing, capped at API 30 so it is never
+         requested where BLUETOOTH_CONNECT replaces it. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
     <!-- No READ_MEDIA_* / READ_EXTERNAL_STORAGE: picking uses the
          system document picker (SAF), which grants access to the
          one file the user chose and needs no library permission.
@@ -157,10 +169,14 @@
         <package android:name="com.google.android.gms" />
     </queries>
 
+    <!-- white-default: Light application theme so the splash /
+         first frame is white with dark bar icons regardless of
+         the system theme; explicit in-app Dark repaints bars
+         at runtime (set_light_system_bars). -->
     <application
         android:label="AetherMesh"
         android:icon="@mipmap/ic_launcher"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
         android:debuggable="false"
         android:extractNativeLibs="true"
         android:allowBackup="false"
@@ -171,6 +187,8 @@
             android:label="AetherMesh"
             android:exported="true"
             android:launchMode="singleTask"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode|fontScale|locale|touchscreen|navigation|colorMode|mcc|mnc">
             <!-- `adjustResize`: on Android 14 and below the window
@@ -191,6 +209,34 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- slice11 deep-link / share trampoline (see
+             DeepLinkActivity.java): the singleTask
+             NativeActivity never surfaces warm onNewIntent
+             to Rust, so VIEW aether://chat|invite and SEND
+             text/plain land here, are staged in a one-slot
+             queue Rust polls, and the main activity is
+             brought forward. An invite link only previews
+             (explicit Add in-app; never auto-sends), shared
+             text only previews sanitised (explicit Send).
+             Exported because other apps send these. -->
+        <activity
+            android:name="org.aether.DeepLinkActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="aether" android:host="chat" />
+                <data android:scheme="aether" android:host="invite" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
 
@@ -222,6 +268,24 @@
             android:name="org.aether.CallService"
             android:foregroundServiceType="phoneCall|microphone|camera|mediaProjection|shortService"
             android:exported="false" />
+
+        <!-- Self-managed Telecom connection service (slice12,
+             see AetherConnectionService.java): registering a
+             CAPABILITY_SELF_MANAGED PhoneAccount is what makes
+             MANAGE_OWN_CALLS real — system call arbitration,
+             CallAudioState route callbacks (earpiece / speaker
+             / wired / Bluetooth) and a legitimate phoneCall
+             foreground type. Exported with
+             BIND_TELECOM_CONNECTION_SERVICE as Android requires;
+             only the system Telecom service can bind. -->
+        <service
+            android:name="org.aether.AetherConnectionService"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
 
         <!-- Transparent activity for the MediaProjection permission
              flow. It shows only the system capture dialog, then

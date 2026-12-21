@@ -51,13 +51,18 @@ public class GmsPushReceiver extends BroadcastReceiver {
     /** WebPush Topic values the Rust sender sets (see gms.rs). */
     static final String TOPIC_CALL = "aether-call";
     static final String TOPIC_MESSAGE = "aether-msg";
+    /** slice10 completion: fetch-wake topics (gms.rs). */
+    static final String TOPIC_FIRST_CONTACT = "aether-fc";
+    static final String TOPIC_TRANSFER = "aether-transfer";
 
-    private static final String CHANNEL_ID = "aether-gms-wake";
+    private static final String CHANNEL_ID = "aether-gms-wake-v3";
     private static final int NOTIFICATION_ID = 8;
 
     private static final String WAKE_PREFS = "aether-wake";
     private static final String PREF_LAST_GMS_CALL_WAKE = "last_gms_call_wake_millis";
     private static final long CALL_WAKE_MIN_INTERVAL_MILLIS = 15_000L;
+    private static final String PREF_LAST_GMS_FETCH_WAKE = "last_gms_fetch_wake_millis";
+    private static final long FETCH_WAKE_MIN_INTERVAL_MILLIS = 60_000L;
 
     private static native void nativeOnGmsToken(String token);
     private static native void nativeOnGmsError(String error);
@@ -99,6 +104,7 @@ public class GmsPushReceiver extends BroadcastReceiver {
                 return;
             }
             boolean callWake = isCallWake(intent);
+            boolean fetchWake = !callWake && isFetchWake(intent);
             boolean deliveredToRust = false;
             try {
                 nativeOnGmsMessage(rawData);
@@ -118,6 +124,13 @@ public class GmsPushReceiver extends BroadcastReceiver {
                 // most once per interval and never rings by itself
                 // (the payload still has to decrypt in Rust).
                 raiseForCallWake(context);
+            } else if (fetchWake) {
+                // slice10 completion: killed-app
+                // first-contact / transfer wake: raise
+                // (generic notice, no ring) so Rust starts,
+                // decrypts, replays and fetches now.
+                // Separate rate limit from the call raise.
+                raiseForFetchWake(context);
             } else if (!deliveredToRust) {
                 // Cold process, message wake: nothing fetches
                 // until the user opens the app, so say so with a
@@ -139,6 +152,28 @@ public class GmsPushReceiver extends BroadcastReceiver {
     private static boolean isCallWake(Intent intent) {
         return TOPIC_CALL.equals(intent.getStringExtra("collapse_key"))
                 || TOPIC_CALL.equals(intent.getStringExtra("topic"));
+    }
+
+    /** True for a first-contact / transfer fetch wake. */
+    private static boolean isFetchWake(Intent intent) {
+        String collapse = intent.getStringExtra("collapse_key");
+        String topic = intent.getStringExtra("topic");
+        return TOPIC_FIRST_CONTACT.equals(collapse)
+                || TOPIC_FIRST_CONTACT.equals(topic)
+                || TOPIC_TRANSFER.equals(collapse)
+                || TOPIC_TRANSFER.equals(topic);
+    }
+
+    private static void raiseForFetchWake(Context context) {
+        long now = System.currentTimeMillis();
+        SharedPreferences prefs =
+                context.getSharedPreferences(WAKE_PREFS, Context.MODE_PRIVATE);
+        long last = prefs.getLong(PREF_LAST_GMS_FETCH_WAKE, 0L);
+        if (now - last < FETCH_WAKE_MIN_INTERVAL_MILLIS) {
+            return;
+        }
+        prefs.edit().putLong(PREF_LAST_GMS_FETCH_WAKE, now).apply();
+        WakeService.start(context, false);
     }
 
     private static void raiseForCallWake(Context context) {
@@ -163,6 +198,7 @@ public class GmsPushReceiver extends BroadcastReceiver {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID, "Messages", NotificationManager.IMPORTANCE_HIGH);
             channel.setDescription("New AetherMesh messages");
+            channel.setGroup(CallPlatform.GROUP_SYNC);
             manager.createNotificationChannel(channel);
         }
         Intent launch = context.getPackageManager()

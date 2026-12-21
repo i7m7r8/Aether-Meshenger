@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
@@ -67,7 +68,7 @@ public class CallService extends Service {
     private static final String TAG = "aether-call";
 
     /** Notification channel id for the ongoing-call notification. */
-    public static final String CHANNEL_ID = "aether-call";
+    public static final String CHANNEL_ID = "aether-call-v3";
 
     /** Start-intent extra: true when the call uses the camera. */
     public static final String EXTRA_VIDEO = "org.aether.CALL_VIDEO";
@@ -126,6 +127,50 @@ public class CallService extends Service {
 
     private PowerManager.WakeLock wakeLock;
 
+    // slice12: ongoing-call shade actions. Labels arrive
+    // localised (EN/BN) from Rust with the mute state; the
+    // defaults only cover the first start before Rust syncs.
+    private static volatile CallService instance;
+    private static volatile boolean callMuted;
+    private static volatile String muteLabel = "Mute";
+    private static volatile String unmuteLabel = "Unmute";
+    private static volatile String hangupLabel = "End call";
+    private static volatile String currentCallId = "";
+    private boolean lastRinging;
+
+    /**
+     * Refresh the ongoing-call notification's mute/hangup
+     * actions from Rust (mute state + localised labels).
+     * Reposts in place when the service is running.
+     */
+    public static void updateCallNotification(Context context, boolean muted,
+            String mute, String unmute, String hangup, String callId) {
+        callMuted = muted;
+        currentCallId = callId == null ? "" : callId;
+        if (mute != null && !mute.isEmpty()) {
+            muteLabel = mute;
+        }
+        if (unmute != null && !unmute.isEmpty()) {
+            unmuteLabel = unmute;
+        }
+        if (hangup != null && !hangup.isEmpty()) {
+            hangupLabel = hangup;
+        }
+        CallService service = instance;
+        if (service != null && context != null) {
+            NotificationManager manager =
+                    context.getSystemService(NotificationManager.class);
+            if (manager != null) {
+                try {
+                    manager.notify(NOTIFICATION_ID,
+                            service.buildNotification(service.lastRinging));
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "updating call notification failed", e);
+                }
+            }
+        }
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Notification pendingNotification;
     private boolean pendingVideo;
@@ -144,6 +189,8 @@ public class CallService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
+        CallPlatform.ensureChannelGroups(this);
         createNotificationChannel();
         PowerManager powerManager =
                 (PowerManager) getSystemService(POWER_SERVICE);
@@ -215,7 +262,20 @@ public class CallService extends Service {
         return ringing ? START_STICKY : START_NOT_STICKY;
     }
 
+    private PendingIntent actionPendingIntent(String action, int requestCode) {
+        Intent intent = new Intent(this, NotificationActionReceiver.class)
+                .setAction(action)
+                .putExtra(NotificationActionReceiver.EXTRA_CALL_ID, currentCallId);
+        return PendingIntent.getBroadcast(this, requestCode, intent,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    // Notification.Action.Builder(int,...) deprecated for
+    // Icon overload (API 23+ type differs); int-resource form
+    // is valid across minSdk 26+ and keeps action icons.
+    @SuppressWarnings("deprecation")
     private Notification buildNotification(boolean ringing) {
+        lastRinging = ringing;
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         PendingIntent contentIntent = launch == null ? null : PendingIntent.getActivity(
                 this, NOTIFICATION_ID,
@@ -232,6 +292,24 @@ public class CallService extends Service {
                 .setOnlyAlertOnce(true);
         if (contentIntent != null) {
             builder.setContentIntent(contentIntent);
+        }
+        if (!ringing) {
+            // slice12: mute / hangup from the shade, wired to
+            // the live call in Rust (NotificationActionReceiver
+            // -> CallPlatform.emit). Ringing keeps Answer /
+            // Decline on the incoming-call notification only.
+            builder.addAction(new Notification.Action.Builder(
+                    android.R.drawable.ic_lock_silent_mode,
+                    callMuted ? unmuteLabel : muteLabel,
+                    actionPendingIntent(
+                            NotificationActionReceiver.ACTION_CALL_MUTE_TOGGLE, 51))
+                    .build());
+            builder.addAction(new Notification.Action.Builder(
+                    android.R.drawable.ic_menu_call,
+                    hangupLabel,
+                    actionPendingIntent(
+                            NotificationActionReceiver.ACTION_CALL_HANGUP, 52))
+                    .build());
         }
         return builder.build();
     }
@@ -473,6 +551,9 @@ public class CallService extends Service {
 
     @Override
     public void onDestroy() {
+        if (instance == this) {
+            instance = null;
+        }
         handler.removeCallbacks(promoteRetry);
         handler.removeCallbacks(ringingDeadlineStop);
         pendingNotification = null;
@@ -502,6 +583,7 @@ public class CallService extends Service {
         NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID, "Calls", NotificationManager.IMPORTANCE_LOW);
         channel.setDescription("Ongoing aether calls");
+        channel.setGroup(CallPlatform.GROUP_CALLS);
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) {
             manager.createNotificationChannel(channel);

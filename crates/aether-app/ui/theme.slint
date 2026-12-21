@@ -13,6 +13,10 @@
 // only; it is never chrome, badges, ticks or buttons.
 
 export global Theme {
+    // white-default: light is the first-run/implicit default;
+    // Rust only sets this true for an explicit saved Dark
+    // choice (SettingsRecord.theme_dark). Dark stays a
+    // Settings -> Appearance option.
     in-out property <bool> dark: false;
     // Accessibility (Settings -> Appearance, persisted in
     // ExtraSettings): font-scale multiplies every font-size

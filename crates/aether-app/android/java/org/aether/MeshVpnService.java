@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Mesh VPN platform glue (slice 9): Android {@link VpnService}
@@ -19,16 +20,24 @@ import java.io.IOException;
  * is a per-peer opt-in in the Rust core and is never enabled
  * here silently.
  *
- * Start flow: Rust/UI must first call
+ * Start flow (Settings -> Network -> Start Mesh VPN, wired
+ * in {@code mesh_vpn_app::wire}): Rust first calls
  * {@code VpnService.prepare(context)}; if it returns an intent,
- * launch it for user consent, then start this service with
- * extras {@code virtual_ip} (String, e.g. "100.64.1.2").
+ * it launches it for user consent, polls until granted, then
+ * starts this service with extras {@code virtual_ip}
+ * (String, e.g. "100.64.1.2"). Before starting, Rust stops
+ * any previous instance and waits for {@link #tunFd()} to
+ * read -1, so the fd it then polls for is the new TUN, never
+ * a stale fd from the previous run (whose number the OS may
+ * already have reused for an unrelated file). Stop stops the
+ * Rust loop and this service.
  * The established TUN fd is exposed via {@link #tunFd()} for the
  * Rust packet loop (read packet -> route_outbound -> P2P
  * datagram; incoming datagram -> receive -> write packet).
- * Rust reads the fd via JNI (`mesh_vpn_tun_fd`) and runs the
- * packet loop (`mesh_vpn_app::MeshVpnLoop`); starting this
- * service alone, without that loop, moves no traffic.
+ * Rust reads the fd via JNI (`mesh_vpn_tun_fd`), duplicates
+ * it, and runs the packet loop (`mesh_vpn_app::MeshVpnLoop`);
+ * starting this service alone, without that loop, moves no
+ * traffic.
  *
  * The app itself is excluded via
  * {@code addDisallowedApplication} so its own P2P sockets never
@@ -36,15 +45,39 @@ import java.io.IOException;
  */
 public class MeshVpnService extends VpnService {
     private static final String TAG = "AetherMeshVpn";
-    /** TUN MTU; must match TUN_MTU in the Rust core. */
+    /** TUN MTU; must match VPN_MTU in the Rust core. */
     public static final int TUN_MTU = 1280;
 
-    private static volatile ParcelFileDescriptor tun;
+    /**
+     * Guards every read/write of {@link #tun}: onStartCommand,
+     * onRevoke and onDestroy run on different threads, and a
+     * torn read could hand Rust an fd that is being closed
+     * (and whose number is then reused) in the same instant.
+     */
+    private static final Object TUN_LOCK = new Object();
+    private static ParcelFileDescriptor tun;
+    /**
+     * Bumped on every establish and every close, so a caller
+     * that can read it can tell "the TUN I polled" from "a
+     * TUN established after a revoke/restart" even when the
+     * fd number is reused.
+     */
+    private static final AtomicLong TUN_GENERATION = new AtomicLong(0);
 
     /** Raw TUN fd for the Rust packet loop, or -1 if not up. */
     public static int tunFd() {
-        ParcelFileDescriptor t = tun;
-        return t == null ? -1 : t.getFd();
+        synchronized (TUN_LOCK) {
+            ParcelFileDescriptor t = tun;
+            if (t == null || !t.getFileDescriptor().valid()) {
+                return -1;
+            }
+            return t.getFd();
+        }
+    }
+
+    /** Establish/close generation of the current TUN. */
+    public static long tunGeneration() {
+        return TUN_GENERATION.get();
     }
 
     @Override
@@ -56,34 +89,43 @@ public class MeshVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
-        closeTun();
-        try {
-            Builder builder = new Builder()
-                    .setSession("Aether Mesh")
-                    .setMtu(TUN_MTU)
-                    .addAddress(virtualIp, 32)
-                    .addRoute("100.64.0.0", 10)
-                    .setBlocking(true);
+        synchronized (TUN_LOCK) {
+            closeTunLocked();
             try {
-                builder.addDisallowedApplication(getPackageName());
-            } catch (PackageManager.NameNotFoundException e) {
-                // Own package always exists; if this ever throws,
-                // starting without the exclusion would loop our
-                // P2P sockets into the TUN, so refuse to start.
-                Log.e(TAG, "cannot exclude own app; not starting", e);
+                Builder builder = new Builder()
+                        .setSession("Aether Mesh")
+                        .setMtu(TUN_MTU)
+                        .addAddress(virtualIp, 32)
+                        .addRoute("100.64.0.0", 10)
+                        // The Rust loop polls with a bounded
+                        // timeout and must never block in read
+                        // or write; it also sets O_NONBLOCK on
+                        // its duplicate, but declaring it here
+                        // keeps the fd non-blocking from the
+                        // first instant, before Rust dups it.
+                        .setBlocking(false);
+                try {
+                    builder.addDisallowedApplication(getPackageName());
+                } catch (PackageManager.NameNotFoundException e) {
+                    // Own package always exists; if this ever throws,
+                    // starting without the exclusion would loop our
+                    // P2P sockets into the TUN, so refuse to start.
+                    Log.e(TAG, "cannot exclude own app; not starting", e);
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+                tun = builder.establish();
+                if (tun == null) {
+                    Log.e(TAG, "establish() returned null (consent revoked?)");
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+                TUN_GENERATION.incrementAndGet();
+            } catch (IllegalArgumentException | SecurityException e) {
+                Log.e(TAG, "failed to establish TUN", e);
                 stopSelf();
                 return START_NOT_STICKY;
             }
-            tun = builder.establish();
-            if (tun == null) {
-                Log.e(TAG, "establish() returned null (consent revoked?)");
-                stopSelf();
-                return START_NOT_STICKY;
-            }
-        } catch (IllegalArgumentException | SecurityException e) {
-            Log.e(TAG, "failed to establish TUN", e);
-            stopSelf();
-            return START_NOT_STICKY;
         }
         return START_STICKY;
     }
@@ -102,9 +144,17 @@ public class MeshVpnService extends VpnService {
     }
 
     private static void closeTun() {
+        synchronized (TUN_LOCK) {
+            closeTunLocked();
+        }
+    }
+
+    /** Caller must hold {@link #TUN_LOCK}. */
+    private static void closeTunLocked() {
         ParcelFileDescriptor t = tun;
         tun = null;
         if (t != null) {
+            TUN_GENERATION.incrementAndGet();
             try {
                 t.close();
             } catch (IOException ignored) {
