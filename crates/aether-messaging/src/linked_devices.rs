@@ -73,7 +73,20 @@ pub const LINKED_DEVICE_KIND: &str = "linked_device";
 pub const LINK_CODE_TTL_MILLIS: u64 = 5 * 60 * 1_000;
 /// Wrong-code attempts before the pending link is burned.
 pub const LINK_CODE_MAX_ATTEMPTS: u32 = 5;
-const DEVICE_LIST_DOMAIN: &[u8] = b"aether linked-device list v1";
+/// Current signing domain. V2 excludes `last_active_millis`
+/// from the signed bytes: activity is a local annotation the
+/// holder updates without re-signing ([`LinkedDeviceBook::note_active`]),
+/// and under v1 every such update silently invalidated the
+/// list signature. Membership, names, platforms, link times
+/// and the primary flag stay signed.
+const DEVICE_LIST_DOMAIN: &[u8] = b"aether linked-device list v2";
+/// Pre-v2 signing domain (bound `last_active_millis` too).
+/// Verify-only, so lists signed by older builds still
+/// verify; new signatures are always v2. Accepting both is
+/// safe: each form still requires the identity's hybrid
+/// signature, and the monotonic `seq` rule stops an old
+/// v1 list replaying over a newer one.
+const DEVICE_LIST_DOMAIN_V1: &[u8] = b"aether linked-device list v1";
 
 /// One device belonging to an identity.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,10 +117,20 @@ pub struct SignedDeviceList {
 }
 
 impl SignedDeviceList {
-    /// Canonical bytes the signature covers.
+    /// Canonical bytes the signature covers (v2: everything
+    /// except the unsigned `last_active_millis` annotation).
     #[must_use]
     pub fn signing_bytes(seq: u64, devices: &[DeviceRecord]) -> Vec<u8> {
-        let mut out = DEVICE_LIST_DOMAIN.to_vec();
+        Self::signing_bytes_domain(DEVICE_LIST_DOMAIN, seq, devices, false)
+    }
+
+    fn signing_bytes_domain(
+        domain: &[u8],
+        seq: u64,
+        devices: &[DeviceRecord],
+        bind_last_active: bool,
+    ) -> Vec<u8> {
+        let mut out = domain.to_vec();
         out.extend_from_slice(&seq.to_be_bytes());
         for d in devices {
             for field in [&d.device_id, &d.name, &d.platform] {
@@ -117,7 +140,9 @@ impl SignedDeviceList {
                 out.extend_from_slice(field.as_bytes());
             }
             out.extend_from_slice(&d.linked_at_millis.to_be_bytes());
-            out.extend_from_slice(&d.last_active_millis.to_be_bytes());
+            if bind_last_active {
+                out.extend_from_slice(&d.last_active_millis.to_be_bytes());
+            }
             out.push(u8::from(d.primary));
         }
         out
@@ -148,18 +173,36 @@ impl SignedDeviceList {
             &Self::signing_bytes(self.seq, &self.devices),
             &signature,
         )
+        .or_else(|_| {
+            // Legacy v1 form (see DEVICE_LIST_DOMAIN_V1).
+            HybridSigningKeypair::verify(
+                public,
+                &Self::signing_bytes_domain(DEVICE_LIST_DOMAIN_V1, self.seq, &self.devices, true),
+                &signature,
+            )
+        })
         .map_err(|e| MessagingError::Invalid(format!("device list verification failed: {e}")))
     }
 
     /// Structural sanity: at least one device (no fixed count
-    /// limit), exactly one primary,
-    /// no duplicate ids. Checked before any list is applied.
+    /// limit), exactly one primary, no duplicate ids, and
+    /// bounded field lengths so a signed-but-hostile list
+    /// cannot plant megabyte names in the store/UI. Checked
+    /// before any list is applied.
     #[must_use]
     pub fn is_sane(&self) -> bool {
-        !self.devices.is_empty() && self.devices.iter().filter(|d| d.primary).count() == 1 && {
-            let mut seen = BTreeSet::new();
-            self.devices.iter().all(|d| seen.insert(&d.device_id))
-        }
+        !self.devices.is_empty()
+            && self.devices.iter().filter(|d| d.primary).count() == 1
+            && self.devices.iter().all(|d| {
+                !d.device_id.is_empty()
+                    && d.device_id.len() <= 128
+                    && d.name.len() <= 128
+                    && d.platform.len() <= 64
+            })
+            && {
+                let mut seen = BTreeSet::new();
+                self.devices.iter().all(|d| seen.insert(&d.device_id))
+            }
     }
 }
 
@@ -681,6 +724,16 @@ pub enum LinkRefusal {
     CannotUnlinkPrimary,
     /// No such device.
     UnknownDevice,
+    /// Another device already presented the correct code and
+    /// is parked for approval; it cannot be silently swapped
+    /// for a different device before the user approves.
+    ApprovalPending,
+    /// The requesting device record is malformed (empty or
+    /// oversized id/name/platform).
+    InvalidDevice,
+    /// Link code shorter than 8 characters: too little
+    /// entropy for the online-guessing budget.
+    WeakCode,
 }
 
 /// Our own device book: current signed list + pending link.
@@ -716,6 +769,9 @@ impl LinkedDeviceBook {
         code: &str,
         now_millis: u64,
     ) -> std::result::Result<(), LinkRefusal> {
+        if code.chars().count() < 8 {
+            return Err(LinkRefusal::WeakCode);
+        }
         self.pending = Some(PendingLink {
             code_hash: blake3_hex(code.as_bytes()),
             expires_at_millis: now_millis + LINK_CODE_TTL_MILLIS,
@@ -744,12 +800,19 @@ impl LinkedDeviceBook {
             self.pending = None;
             return Err(LinkRefusal::NoPendingLink);
         }
-        if code_hash != pending.code_hash {
+        if !constant_time_eq(code_hash.as_bytes(), pending.code_hash.as_bytes()) {
             pending.attempts += 1;
             if pending.attempts >= LINK_CODE_MAX_ATTEMPTS {
                 self.pending = None;
             }
             return Err(LinkRefusal::WrongCode);
+        }
+        if device.device_id.is_empty()
+            || device.device_id.len() > 128
+            || device.name.len() > 128
+            || device.platform.len() > 64
+        {
+            return Err(LinkRefusal::InvalidDevice);
         }
         if self
             .list
@@ -758,6 +821,17 @@ impl LinkedDeviceBook {
             .any(|d| d.device_id == device.device_id)
         {
             return Err(LinkRefusal::AlreadyLinked);
+        }
+        // First device to present the correct code parks for
+        // approval and cannot be swapped: a second presenter
+        // (shoulder-surfed code, race against the user's
+        // approval tap) must not silently replace the device
+        // the user is about to approve. The parked device
+        // itself may re-present (retry) idempotently.
+        if let Some(parked) = &pending.requesting
+            && parked.device_id != device.device_id
+        {
+            return Err(LinkRefusal::ApprovalPending);
         }
         pending.requesting = Some(device);
         Ok(())
@@ -833,6 +907,9 @@ impl LinkedDeviceBook {
     }
 
     /// Note authenticated activity from a linked device.
+    /// `last_active_millis` is an unsigned annotation (v2
+    /// signing bytes exclude it), so this never invalidates
+    /// the list signature and needs no re-sign or `seq` bump.
     pub fn note_active(&mut self, device_id: &str, now_millis: u64) {
         if let Some(d) = self
             .list
@@ -859,6 +936,19 @@ impl SyncDedupe {
         }
         self.seen.insert(message_id.to_string())
     }
+}
+
+/// Constant-time byte equality for the link-code hash
+/// comparison (lengths are public: hex BLAKE3 is 64 chars).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -962,6 +1052,58 @@ mod tests {
             ),
             Err(LinkRefusal::NoPendingLink)
         );
+    }
+
+    #[test]
+    fn parked_device_cannot_be_swapped_and_weak_code_refused() {
+        let identity = Identity::generate();
+        let mut book = LinkedDeviceBook::new_primary(&identity, device("aa"));
+        assert_eq!(book.begin_link("1234567", 0), Err(LinkRefusal::WeakCode));
+        book.begin_link("12345678", 0).unwrap();
+        book.present_code(device("bb"), &blake3_hex(b"12345678"), 1)
+            .unwrap();
+        // A second device with the same code cannot replace
+        // the parked one; the parked device may retry.
+        assert_eq!(
+            book.present_code(device("cc"), &blake3_hex(b"12345678"), 2),
+            Err(LinkRefusal::ApprovalPending)
+        );
+        book.present_code(device("bb"), &blake3_hex(b"12345678"), 3)
+            .unwrap();
+        let list = book.approve_link(&identity, 4).unwrap();
+        assert!(list.devices.iter().any(|d| d.device_id == "bb"));
+        assert!(!list.devices.iter().any(|d| d.device_id == "cc"));
+    }
+
+    #[test]
+    fn note_active_keeps_signature_and_legacy_v1_list_verifies() {
+        let identity = Identity::generate();
+        let mut book = LinkedDeviceBook::new_primary(&identity, device("aa"));
+        book.note_active("aa", 999_999);
+        book.list.verify(&identity.signing_public()).unwrap();
+        // A list signed in the legacy v1 form (last_active
+        // bound) still verifies; tampering with membership
+        // under either form does not.
+        let devices = vec![device("aa"), device("bb")];
+        let legacy_sig = identity.sign(&SignedDeviceList::signing_bytes_domain(
+            DEVICE_LIST_DOMAIN_V1,
+            7,
+            &devices,
+            true,
+        ));
+        let legacy = SignedDeviceList {
+            seq: 7,
+            devices,
+            signature_hex: hex_encode(&legacy_sig.to_bytes()),
+        };
+        legacy.verify(&identity.signing_public()).unwrap();
+        let mut tampered = legacy.clone();
+        tampered.devices[1].device_id = "evil".into();
+        assert!(tampered.verify(&identity.signing_public()).is_err());
+        // Insane field lengths are refused structurally.
+        let mut insane = legacy;
+        insane.devices[0].name = "x".repeat(129);
+        assert!(!insane.is_sane());
     }
 
     #[test]

@@ -1,7 +1,12 @@
 //! Group sessions: one shared group key, fanned out per member.
 //!
-//! A group has a single symmetric group key shared by all members.
-//! Messages are AEAD-encrypted under that key. Membership changes
+//! A group has a single symmetric group key shared by all members
+//! (there are no per-sender sender keys). Messages are
+//! AEAD-encrypted under that key, and the inner plaintext
+//! carries the sender's hybrid (Ed25519 + ML-DSA-65)
+//! authorship signature over [`group_message_signing_bytes`]:
+//! the shared key proves membership, the signature proves
+//! *which* member wrote it, post-quantum. Membership changes
 //! rotate the key (forward secrecy for removed members: the old key
 //! cannot decrypt messages sent after the rotation), and the new key
 //! is distributed to each remaining member encrypted under that
@@ -47,6 +52,56 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{MessagingError, Result, now_millis};
+
+/// Domain tag for the hybrid authorship signature inside
+/// a sealed group message (see
+/// [`group_message_signing_bytes`]).
+const GROUP_MESSAGE_SIGNATURE_DOMAIN: &[u8] = b"aether group message authorship v1";
+
+/// Canonical bytes the sender hybrid-signs (Ed25519 +
+/// ML-DSA-65, `aether-crypto` identity scheme) inside a
+/// sealed group message: domain, group id, key epoch,
+/// sender id, message id, send time and text, every field
+/// length-prefixed so no field split can alias another.
+///
+/// Why: the shared group key authenticates *membership*,
+/// and the transport endpoint id authenticates the sender
+/// only classically (Ed25519) — a quantum-capable member
+/// holding the group key could derive another member's
+/// endpoint secret from its public id, dial as them, and
+/// post as them. The hybrid signature binds authorship to
+/// the sender's post-quantum identity instead. It rides
+/// inside the group-key AEAD (a text message can carry
+/// the 3373-byte signature; a media packet cannot, which
+/// is why group-call authorship differs), and older
+/// receivers ignore the extra inner field. Receivers
+/// require it exactly when the sender is known to sign
+/// (advertised capability + known signing key), so an
+/// unsigned forgery claiming a signing member is refused
+/// while a genuinely older member still posts.
+#[must_use]
+pub fn group_message_signing_bytes(
+    group_id: Uuid,
+    epoch: u32,
+    sender_id: &str,
+    message_id: Uuid,
+    sent_millis: u64,
+    text: &str,
+) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = Vec::new();
+    field(&mut out, GROUP_MESSAGE_SIGNATURE_DOMAIN);
+    field(&mut out, group_id.as_bytes());
+    field(&mut out, &epoch.to_be_bytes());
+    field(&mut out, sender_id.as_bytes());
+    field(&mut out, message_id.as_bytes());
+    field(&mut out, &sent_millis.to_be_bytes());
+    field(&mut out, text.as_bytes());
+    out
+}
 
 /// How many members one key-distribution batch covers. A batch is
 /// one unit of work for the caller: encrypt the group key for each
@@ -498,6 +553,57 @@ mod tests {
             Ratchet::new_initiator(&shared, a_secret, b_pub).unwrap(),
             Ratchet::new_responder(&shared, b_secret, a_pub).unwrap(),
         )
+    }
+
+    #[test]
+    fn group_message_signing_bytes_bind_every_field() {
+        let group = Uuid::now_v7();
+        let message = Uuid::now_v7();
+        let base = group_message_signing_bytes(group, 3, "alice", message, 1_700_000_000_000, "hi");
+        // Deterministic, and every field is bound: a
+        // signature cannot be spliced onto another group,
+        // epoch, sender, message, time or text.
+        assert_eq!(
+            base,
+            group_message_signing_bytes(group, 3, "alice", message, 1_700_000_000_000, "hi")
+        );
+        assert_ne!(
+            base,
+            group_message_signing_bytes(
+                Uuid::now_v7(),
+                3,
+                "alice",
+                message,
+                1_700_000_000_000,
+                "hi"
+            )
+        );
+        assert_ne!(
+            base,
+            group_message_signing_bytes(group, 4, "alice", message, 1_700_000_000_000, "hi")
+        );
+        assert_ne!(
+            base,
+            group_message_signing_bytes(group, 3, "mallory", message, 1_700_000_000_000, "hi")
+        );
+        assert_ne!(
+            base,
+            group_message_signing_bytes(group, 3, "alice", Uuid::now_v7(), 1_700_000_000_000, "hi")
+        );
+        assert_ne!(
+            base,
+            group_message_signing_bytes(group, 3, "alice", message, 1_700_000_000_001, "hi")
+        );
+        assert_ne!(
+            base,
+            group_message_signing_bytes(group, 3, "alice", message, 1_700_000_000_000, "bye")
+        );
+        // Length prefixes: field-boundary aliasing
+        // ("al"+"icehi" vs "alice"+"hi") cannot collide.
+        assert_ne!(
+            group_message_signing_bytes(group, 3, "al", message, 1, "icehi"),
+            group_message_signing_bytes(group, 3, "alice", message, 1, "hi")
+        );
     }
 
     #[test]

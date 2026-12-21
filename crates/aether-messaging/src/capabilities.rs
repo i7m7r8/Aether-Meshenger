@@ -124,6 +124,8 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "sos_location_update_dht_mailbox",
     "sframe_media",
     "sframe_authorship",
+    "direct_pq_media",
+    "group_message_hybrid_auth",
 ];
 
 /// Whether `id` is a well-formed capability id.

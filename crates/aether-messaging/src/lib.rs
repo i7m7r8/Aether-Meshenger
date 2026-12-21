@@ -137,7 +137,7 @@ pub use folders::{
     remove_from_folder, rename_folder, reorder_folder, save_folder_table, set_folder_pinned,
     set_folder_rules, validate_folder_name,
 };
-pub use group::GroupSession;
+pub use group::{GroupSession, group_message_signing_bytes};
 pub use key_rotation::{
     AppliedKeyRotation, DEFAULT_ROTATION_TTL_MILLIS, KEY_ROTATION_GOSSIP_KIND,
     KEY_ROTATION_MAILBOX_KIND, KEY_ROTATION_REQUEST_PREFIX, KEY_ROTATION_STATEMENT_PREFIX,

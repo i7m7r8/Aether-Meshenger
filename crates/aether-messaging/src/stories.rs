@@ -27,7 +27,12 @@
 //! - Blocked / non-contact senders are dropped by the app
 //!   before a frame reaches this book.
 //!
-//! Frames are honoured only when `frame.peer_id` equals the
+//! PQ audit note: there is no standalone story signature
+//! (classical or otherwise) to downgrade — authentication is
+//! the ratchet envelope itself, whose session root mixes the
+//! hybrid-KEM handshake secret and whose establishment is
+//! hybrid-signed; the DHT story deposit inherits the mailbox
+//! manifest properties (see `crate::dht_mailbox`). Frames are honoured only when `frame.peer_id` equals the
 //! authenticated envelope sender, posts stamped too far in the
 //! future or already expired drop, and a delete only removes
 //! the deleter's own story. State is a serialisable

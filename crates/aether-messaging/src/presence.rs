@@ -17,7 +17,11 @@
 //! accepted contacts only — the caller passes the contact
 //! check, this crate owns the rule.
 //!
-//! Frames are honoured only when `frame.peer_id` equals the
+//! PQ audit note: there is no standalone presence signature
+//! (classical or otherwise) to downgrade — authentication is
+//! the ratchet envelope itself, whose session root mixes the
+//! hybrid-KEM handshake secret and whose establishment is
+//! hybrid-signed. Frames are honoured only when `frame.peer_id` equals the
 //! authenticated envelope sender, are dropped when stamped too
 //! far in the future, and an explicit offline frame wins over
 //! an earlier online one. State is a serialisable
@@ -453,11 +457,11 @@ impl PresenceHeartbeat {
 
     /// The beat [`Self::should_send_with_interval`] approved
     /// could not actually be queued. Schedule a retry soon
-    /// (a quarter of the cadence, 5-60 s) instead of treating
+    /// (a quarter of the cadence, 2-30 s) instead of treating
     /// the peer as beaten for the whole interval; a state
     /// change still sends immediately, retry or not.
     pub fn note_failed(&mut self, now_millis: u64, interval_millis: u64) {
-        let retry_delay = (interval_millis / 4).clamp(5_000, 60_000);
+        let retry_delay = (interval_millis / 4).clamp(2_000, 30_000);
         self.retry_after_millis = Some(now_millis.saturating_add(retry_delay));
     }
 }
@@ -627,13 +631,13 @@ mod tests {
         };
         assert!(send(&mut beat, PresenceState::Online, 0));
         beat.note_failed(0, 300_000);
-        // Not spinning on the 1 s tick, but retrying at 60 s,
+        // Not spinning on the 1 s tick, but retrying at 30 s,
         // not after the full 5-minute saver cadence.
         assert!(!send(&mut beat, PresenceState::Online, 1_000));
-        assert!(send(&mut beat, PresenceState::Online, 60_000));
+        assert!(send(&mut beat, PresenceState::Online, 30_000));
         // A state change ignores the retry gate.
-        beat.note_failed(60_000, 300_000);
-        assert!(send(&mut beat, PresenceState::Offline, 61_000));
+        beat.note_failed(30_000, 300_000);
+        assert!(send(&mut beat, PresenceState::Offline, 31_000));
     }
 
     #[test]

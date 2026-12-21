@@ -132,6 +132,14 @@ struct PqSessionState {
 /// Incoming text has no fixed size limit (Jami-style):
 /// transport frame/fragment bounds and device storage are
 /// the only limits, never an artificial product cap.
+/// AAD for group/channel ciphertext: domain + group id + epoch.
+fn group_message_aad(group_id: Uuid, epoch: u32) -> Vec<u8> {
+    let mut aad = b"aether group message v2".to_vec();
+    aad.extend_from_slice(group_id.as_bytes());
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
 fn status_str(status: DeliveryStatus) -> &'static str {
     match status {
         DeliveryStatus::Queued => "queued",
@@ -1577,7 +1585,10 @@ impl MessagingSession {
     }
 
     /// Encrypt a group message under the group's current key.
-    /// Returns `(epoch, ciphertext)`; the AAD binds the group id.
+    /// Returns `(epoch, ciphertext)`; the AAD binds the group id
+    /// and epoch (v2), so a ciphertext cannot be replayed under a
+    /// different epoch label. Wire break: old builds cannot read
+    /// v2 group ciphertext — both phones must update.
     ///
     /// # Errors
     ///
@@ -1593,7 +1604,8 @@ impl MessagingSession {
                 "unknown group {group_id}"
             )));
         };
-        let ciphertext = group.encrypt_message(plaintext, group_id.as_bytes())?;
+        let ciphertext =
+            group.encrypt_message(plaintext, &group_message_aad(group_id, group.epoch))?;
         Ok((group.epoch, ciphertext))
     }
 
@@ -1623,7 +1635,7 @@ impl MessagingSession {
             )));
         }
         group
-            .decrypt_message(ciphertext, group_id.as_bytes())
+            .decrypt_message(ciphertext, &group_message_aad(group_id, epoch))
             .map(zeroize::Zeroizing::new)
     }
 
@@ -1881,7 +1893,9 @@ impl MessagingSession {
             if group.epoch != epoch {
                 continue;
             }
-            if let Ok(plaintext) = group.decrypt_message(ciphertext, group.group_id.as_bytes()) {
+            if let Ok(plaintext) =
+                group.decrypt_message(ciphertext, &group_message_aad(group.group_id, epoch))
+            {
                 return Ok((group.group_id, zeroize::Zeroizing::new(plaintext)));
             }
         }
@@ -3668,6 +3682,16 @@ mod tests {
         assert!(session_a.has_session(&bob_id));
         cleanup(&path_a);
         cleanup(&path_b);
+    }
+
+    #[test]
+    fn group_message_aad_binds_epoch_and_group() {
+        let group = Uuid::now_v7();
+        assert_ne!(group_message_aad(group, 1), group_message_aad(group, 2));
+        assert_ne!(
+            group_message_aad(group, 1),
+            group_message_aad(Uuid::now_v7(), 1)
+        );
     }
 
     #[test]

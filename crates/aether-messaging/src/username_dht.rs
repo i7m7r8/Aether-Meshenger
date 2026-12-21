@@ -17,6 +17,20 @@
 //!   claimer is who you meant. Callers must keep the contact
 //!   unverified and surface the safety number for checking,
 //!   exactly as with a first invite.
+//! - PQ audit note: the inner claim signature is Ed25519-only
+//!   (classical), and the outer BEP 44 slot signature is
+//!   protocol-forced Ed25519 under a publicly derivable key, so
+//!   neither authenticates against a quantum adversary — nor,
+//!   for the slot, against anyone at all (squatting above). An
+//!   inner hybrid signature cannot fix this inside one record:
+//!   ML-DSA-65 signature (3309 B) + verifying key (1952 B) alone
+//!   exceed the 1000-byte BEP 44 value cap, so PQ claim
+//!   authentication would need a chunked multi-record claim.
+//!   The claim is therefore only a discovery hint, exactly as
+//!   documented: the authentication that counts is the hybrid
+//!   (ML-DSA-65 + Ed25519) handshake signature and the safety
+//!   number, and forging the endpoint signature quantumly still
+//!   does not yield the identity keys needed to complete it.
 //! - Publishing reveals the endpoint id, fingerprint and
 //!   announcing IP:port to anyone who knows (or guesses) the
 //!   exact username. That is what `Everyone` means; the other

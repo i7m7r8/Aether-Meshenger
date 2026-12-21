@@ -48,7 +48,18 @@
 //! manifest or ack tombstone; only the sealed payload's
 //! inner session envelope authenticates the sender, and an
 //! ack is trusted because forging one only harms the
-//! forger's own delivery bookkeeping. A TTL past roughly
+//! forger's own delivery bookkeeping. PQ audit note: the outer
+//! BEP 44 slot signature is protocol-forced Ed25519, but its
+//! seed and the manifest/payload AEAD keys all derive from the
+//! handshake hash, which mixes in the hybrid-KEM (ML-KEM-768 +
+//! X25519) secret — so a quantum adversary who recovers a slot
+//! Ed25519 key from its public half can overwrite a slot with
+//! garbage (availability) but cannot seal a manifest or payload
+//! the recipient will accept (integrity/confidentiality stay
+//! PQ). An inner hybrid signature cannot be added to the
+//! manifest record itself: ML-DSA-65 (3309 B) exceeds the
+//! 1000-byte BEP 44 value cap and would break the fixed-size
+//! manifest/tombstone indistinguishability. A TTL past roughly
 //! two epochs ([`MAX_MAILBOX_TTL_MILLIS`] is 30 days, an
 //! epoch 7) stays findable only while the sender keeps
 //! republishing into the current epoch; a sender who goes
@@ -73,6 +84,7 @@ use ed25519_dalek::SigningKey;
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// Manifest slots per direction per epoch: max mailbox
 /// messages per contact in flight; more stay queued locally.
@@ -807,8 +819,8 @@ fn key_material(
     epoch: u64,
     slot: u8,
     extra: &[u8],
-) -> Vec<u8> {
-    let mut material = Vec::with_capacity(32 + sender.len() + recipient.len() + 32);
+) -> Zeroizing<Vec<u8>> {
+    let mut material = Zeroizing::new(Vec::with_capacity(32 + sender.len() + recipient.len() + 32));
     material.extend_from_slice(secret);
     for party in [sender, recipient] {
         material.extend_from_slice(&u32::try_from(party.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -828,11 +840,11 @@ fn derive(
     epoch: u64,
     slot: u8,
     extra: &[u8],
-) -> [u8; 32] {
-    blake3::derive_key(
+) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(blake3::derive_key(
         context,
         &key_material(secret, sender, recipient, epoch, slot, extra),
-    )
+    ))
 }
 
 pub(crate) fn manifest_signing_seed(
@@ -841,7 +853,7 @@ pub(crate) fn manifest_signing_seed(
     recipient: &str,
     epoch: u64,
     slot: u8,
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     derive(
         "aether dht mailbox manifest signing v1",
         secret,
@@ -859,7 +871,7 @@ fn manifest_aead_key(
     recipient: &str,
     epoch: u64,
     slot: u8,
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     derive(
         "aether dht mailbox manifest seal v1",
         secret,
@@ -886,7 +898,7 @@ fn payload_aead_key(
     sender: &str,
     recipient: &str,
     message_id: Uuid,
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     // Epoch/slot excluded: message-bound, so republication in
     // a later epoch/slot unseals with the same key.
     derive(
@@ -921,7 +933,7 @@ fn chunk_signing_seed(
     recipient: &str,
     message_id: Uuid,
     index: u32,
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     let mut extra = message_id.as_bytes().to_vec();
     // Indexes fitting u16 keep the legacy derivation, so
     // deposits at/under the old cap stay fetchable by older
@@ -959,7 +971,7 @@ fn segment_signing_seed(
     recipient: &str,
     message_id: Uuid,
     segment_index: u32,
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     let mut extra = message_id.as_bytes().to_vec();
     extra.extend_from_slice(&segment_index.to_be_bytes());
     derive(
@@ -981,7 +993,7 @@ fn segment_payload_key(
     recipient: &str,
     message_id: Uuid,
     segment_index: u32,
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     let mut extra = message_id.as_bytes().to_vec();
     extra.extend_from_slice(&segment_index.to_be_bytes());
     derive(
@@ -1015,7 +1027,7 @@ fn segment_manifest_key(
     recipient: &str,
     message_id: Uuid,
     segment_index: u32,
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     let mut extra = message_id.as_bytes().to_vec();
     extra.extend_from_slice(&segment_index.to_be_bytes());
     derive(

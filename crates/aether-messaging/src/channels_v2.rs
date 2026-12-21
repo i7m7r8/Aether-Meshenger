@@ -36,7 +36,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use aether_crypto::SecretString;
+use aether_crypto::kem::HybridKemPublicKey;
+use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
+use aether_crypto::{Identity, PublicIdentity, SecretString};
 
 use crate::envelope::CustomFrame;
 use crate::{MessagingError, Result};
@@ -1030,10 +1032,9 @@ impl ChannelState {
     }
 }
 
-/// Signed descriptor published to DHT for public channels only.
-/// Sign `signing_bytes()` with the owner hybrid key (aether-crypto);
-/// joiners verify against `owner_id` before trusting title/policy.
-/// Private channels publish NOTHING.
+/// Canonical bytes a [`SignedChannelDescriptor`] owner signature
+/// covers (plus the owner identity keys, bound in by the
+/// descriptor itself). Private channels publish NOTHING.
 #[must_use]
 pub fn signing_bytes(meta: &ChannelMeta) -> Vec<u8> {
     // Length-prefixed fields: a plain `|` join is ambiguous
@@ -1053,6 +1054,301 @@ pub fn signing_bytes(meta: &ChannelMeta) -> Vec<u8> {
     field(&[u8::from(meta.comments_enabled)]);
     field(&meta.created_millis.to_be_bytes());
     out
+}
+
+/// Wire version of a [`SignedChannelDescriptor`].
+pub const CHANNEL_DESCRIPTOR_VERSION: u8 = 1;
+const CHANNEL_DESCRIPTOR_MAGIC: &[u8; 6] = b"AECH01";
+/// Serialised hybrid verifying key length (Ed25519 + ML-DSA-65).
+const DESCRIPTOR_SIGNING_PUBLIC_LEN: usize = 1_984;
+/// Serialised hybrid KEM public key length (X25519 + ML-KEM-768).
+const DESCRIPTOR_KEM_PUBLIC_LEN: usize = 1_216;
+/// Serialised hybrid signature length (Ed25519 + ML-DSA-65).
+const DESCRIPTOR_SIGNATURE_LEN: usize = 3_373;
+/// Per-string-field cap on decode: a descriptor is peer-supplied
+/// DHT data, so a hostile record must not make the verifier
+/// allocate/hash unbounded title/description bytes. This is a
+/// record-shape bound, not a product cap on channel text.
+const DESCRIPTOR_MAX_FIELD_BYTES: usize = 64 * 1024;
+
+fn descriptor_signing_bytes(meta: &ChannelMeta, owner: &PublicIdentity) -> Vec<u8> {
+    // signing_bytes() covers the meta; bind the owner identity
+    // keys in too, so a descriptor cannot be re-pointed at a
+    // different owner keypair while keeping the signature.
+    let mut out = b"aether channel descriptor v1".to_vec();
+    out.extend_from_slice(&signing_bytes(meta));
+    for field in [&owner.signing_public, &owner.kem_public] {
+        out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+/// A public channel's discovery descriptor, hybrid-signed by the
+/// owner identity (Ed25519 + ML-DSA-65 — the PQ audit found the
+/// descriptor previously existed only as unsigned
+/// [`signing_bytes`] with no record carrying a signature at all).
+///
+/// The carried [`ChannelMeta`] always has an empty `join_secret`:
+/// the secret is a join credential and must never be published;
+/// [`Self::sign`] strips it and [`Self::from_bytes`] can never
+/// produce one. The signature binds the meta *and* the owner
+/// public identity. Without an expected fingerprint a descriptor
+/// is only self-consistent (anyone can mint a channel); joiners
+/// who know the owner must pass it to [`Self::verify`], exactly
+/// as with prekey bundles.
+///
+/// Size honesty: keys + signature alone are ~6.5 KiB, far past
+/// the 1000-byte BEP 44 value cap, so this record cannot be one
+/// DHT mutable item — publishing it needs a chunked deposit
+/// (like the mailbox segment manifests) with this record as the
+/// payload, and the outer BEP 44 Ed25519 slot signature would
+/// remain protocol-forced classical while this inner hybrid
+/// signature is the authentication that counts. Until that
+/// publish/fetch wiring lands, no descriptor is on the DHT and
+/// "public" discovery is link/QR only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedChannelDescriptor {
+    /// Channel metadata, `join_secret` always empty.
+    pub meta: ChannelMeta,
+    /// Owner public identity the signature verifies against.
+    pub owner: PublicIdentity,
+    /// Owner hybrid signature over the canonical descriptor bytes.
+    pub signature: Vec<u8>,
+}
+
+impl SignedChannelDescriptor {
+    /// Sign a public channel's descriptor with the owner identity,
+    /// stripping the join secret from the carried meta.
+    ///
+    /// # Errors
+    /// Private channels (they publish nothing), empty
+    /// channel/owner ids, or oversized string fields.
+    pub fn sign(meta: &ChannelMeta, owner: &Identity) -> Result<Self> {
+        if meta.visibility != ChannelVisibility::Public {
+            return Err(MessagingError::Invalid(
+                "private channels publish no descriptor".into(),
+            ));
+        }
+        if meta.channel_id.is_empty() || meta.owner_id.is_empty() {
+            return Err(MessagingError::Invalid(
+                "channel descriptor needs channel and owner ids".into(),
+            ));
+        }
+        for field in [
+            &meta.channel_id,
+            &meta.title,
+            &meta.description,
+            &meta.owner_id,
+        ] {
+            if field.len() > DESCRIPTOR_MAX_FIELD_BYTES {
+                return Err(MessagingError::Invalid(
+                    "channel descriptor field too large".into(),
+                ));
+            }
+        }
+        let mut meta = meta.clone();
+        meta.join_secret = SecretString::default();
+        let owner_public = owner.to_public_identity();
+        let signature = owner
+            .sign(&descriptor_signing_bytes(&meta, &owner_public))
+            .to_bytes();
+        Ok(Self {
+            meta,
+            owner: owner_public,
+            signature,
+        })
+    }
+
+    /// Fingerprint of the owner identity this descriptor binds.
+    #[must_use]
+    pub fn owner_fingerprint(&self) -> String {
+        self.owner.fingerprint()
+    }
+
+    /// Verify the descriptor: public visibility, exact key /
+    /// signature shapes, the hybrid signature (both Ed25519 and
+    /// ML-DSA-65 halves), and — when given — that the owner
+    /// fingerprint is the contact the joiner meant.
+    ///
+    /// # Errors
+    /// On any malformed, private, mismatched or forged descriptor.
+    pub fn verify(&self, expected_owner_fingerprint: Option<&str>) -> Result<()> {
+        if self.meta.visibility != ChannelVisibility::Public {
+            return Err(MessagingError::Invalid(
+                "private channel descriptor must not exist".into(),
+            ));
+        }
+        if !self.meta.join_secret.is_empty() {
+            return Err(MessagingError::Invalid(
+                "channel descriptor carries a join secret".into(),
+            ));
+        }
+        if self.owner.signing_public.len() != DESCRIPTOR_SIGNING_PUBLIC_LEN
+            || self.owner.kem_public.len() != DESCRIPTOR_KEM_PUBLIC_LEN
+            || self.signature.len() != DESCRIPTOR_SIGNATURE_LEN
+        {
+            return Err(MessagingError::Invalid(
+                "channel descriptor field has the wrong length".into(),
+            ));
+        }
+        if let Some(expected) = expected_owner_fingerprint
+            && self.owner_fingerprint() != expected
+        {
+            return Err(MessagingError::Invalid(
+                "channel descriptor owner fingerprint mismatch".into(),
+            ));
+        }
+        let verifying = HybridVerifyingKey::from_bytes(&self.owner.signing_public)
+            .map_err(MessagingError::Crypto)?;
+        HybridKemPublicKey::from_bytes(&self.owner.kem_public).map_err(MessagingError::Crypto)?;
+        let signature =
+            HybridSignature::from_bytes(&self.signature).map_err(MessagingError::Crypto)?;
+        HybridSigningKeypair::verify(
+            &verifying,
+            &descriptor_signing_bytes(&self.meta, &self.owner),
+            &signature,
+        )
+        .map_err(MessagingError::Crypto)
+    }
+
+    /// Serialise the descriptor record (chunked-deposit payload;
+    /// see the size honesty note on the type).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let mut out = CHANNEL_DESCRIPTOR_MAGIC.to_vec();
+        out.push(CHANNEL_DESCRIPTOR_VERSION);
+        field(&mut out, self.meta.channel_id.as_bytes());
+        field(&mut out, self.meta.title.as_bytes());
+        field(&mut out, self.meta.description.as_bytes());
+        field(&mut out, self.meta.owner_id.as_bytes());
+        out.push(match self.meta.visibility {
+            ChannelVisibility::Private => 0,
+            ChannelVisibility::Public => 1,
+        });
+        out.push(match self.meta.join_policy {
+            JoinPolicy::Open => 0,
+            JoinPolicy::Approval => 1,
+        });
+        out.push(u8::from(self.meta.comments_enabled));
+        out.extend_from_slice(&self.meta.created_millis.to_be_bytes());
+        field(&mut out, &self.owner.signing_public);
+        field(&mut out, &self.owner.kem_public);
+        field(&mut out, &self.signature);
+        out
+    }
+
+    /// Parse bytes from [`Self::to_bytes`], strictly. Structural
+    /// only — call [`Self::verify`] before trusting the meta.
+    ///
+    /// # Errors
+    /// On malformed, truncated, oversized or trailing input.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        fn invalid(message: &str) -> MessagingError {
+            MessagingError::Invalid(message.into())
+        }
+        struct Reader<'a> {
+            bytes: &'a [u8],
+            offset: usize,
+        }
+        impl Reader<'_> {
+            fn take(&mut self, len: usize) -> Result<&[u8]> {
+                let end = self
+                    .offset
+                    .checked_add(len)
+                    .filter(|end| *end <= self.bytes.len())
+                    .ok_or_else(|| invalid("truncated channel descriptor"))?;
+                let slice = &self.bytes[self.offset..end];
+                self.offset = end;
+                Ok(slice)
+            }
+            fn u8(&mut self) -> Result<u8> {
+                Ok(self.take(1)?[0])
+            }
+            fn field(&mut self, max: usize) -> Result<Vec<u8>> {
+                let len = u32::from_be_bytes(
+                    self.take(4)?
+                        .try_into()
+                        .map_err(|_| invalid("bad descriptor field length"))?,
+                ) as usize;
+                if len > max {
+                    return Err(invalid("channel descriptor field too large"));
+                }
+                Ok(self.take(len)?.to_vec())
+            }
+            fn text(&mut self) -> Result<String> {
+                String::from_utf8(self.field(DESCRIPTOR_MAX_FIELD_BYTES)?)
+                    .map_err(|_| invalid("channel descriptor field is not UTF-8"))
+            }
+        }
+        let mut reader = Reader { bytes, offset: 0 };
+        if reader.take(6)? != CHANNEL_DESCRIPTOR_MAGIC {
+            return Err(invalid("bad channel descriptor magic"));
+        }
+        if reader.u8()? != CHANNEL_DESCRIPTOR_VERSION {
+            return Err(invalid("unsupported channel descriptor version"));
+        }
+        let channel_id = reader.text()?;
+        let title = reader.text()?;
+        let description = reader.text()?;
+        let owner_id = reader.text()?;
+        let visibility = match reader.u8()? {
+            0 => ChannelVisibility::Private,
+            1 => ChannelVisibility::Public,
+            _ => return Err(invalid("bad channel visibility byte")),
+        };
+        let join_policy = match reader.u8()? {
+            0 => JoinPolicy::Open,
+            1 => JoinPolicy::Approval,
+            _ => return Err(invalid("bad channel join policy byte")),
+        };
+        let comments_enabled = match reader.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("bad channel comments byte")),
+        };
+        let created_millis = u64::from_be_bytes(
+            reader
+                .take(8)?
+                .try_into()
+                .map_err(|_| invalid("bad channel creation time"))?,
+        );
+        let owner = PublicIdentity {
+            signing_public: reader.field(DESCRIPTOR_SIGNING_PUBLIC_LEN)?,
+            kem_public: reader.field(DESCRIPTOR_KEM_PUBLIC_LEN)?,
+        };
+        if owner.signing_public.len() != DESCRIPTOR_SIGNING_PUBLIC_LEN
+            || owner.kem_public.len() != DESCRIPTOR_KEM_PUBLIC_LEN
+        {
+            return Err(invalid("channel descriptor key has the wrong length"));
+        }
+        let signature = reader.field(DESCRIPTOR_SIGNATURE_LEN)?;
+        if signature.len() != DESCRIPTOR_SIGNATURE_LEN {
+            return Err(invalid("channel descriptor signature has the wrong length"));
+        }
+        if reader.offset != bytes.len() {
+            return Err(invalid("trailing bytes after channel descriptor"));
+        }
+        Ok(Self {
+            meta: ChannelMeta {
+                channel_id,
+                title,
+                description,
+                owner_id,
+                visibility,
+                join_policy,
+                comments_enabled,
+                join_secret: SecretString::default(),
+                created_millis,
+            },
+            owner,
+            signature,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1380,5 +1676,53 @@ mod tests {
         let mut bad = ChannelFrame::view("chan-1".into(), "alice".into(), post);
         bad.post_id = Some("not-a-uuid".into());
         assert!(ChannelFrame::from_custom_frame(&bad.to_custom_frame().unwrap()).is_err());
+    }
+
+    #[test]
+    fn signed_descriptor_is_hybrid_and_never_carries_join_secret() {
+        let owner = Identity::generate();
+        let meta = state(ChannelVisibility::Public, JoinPolicy::Approval)
+            .meta
+            .unwrap();
+        let descriptor = SignedChannelDescriptor::sign(&meta, &owner).unwrap();
+        assert!(descriptor.meta.join_secret.is_empty());
+        assert_eq!(descriptor.owner_fingerprint(), owner.fingerprint());
+        descriptor.verify(Some(&owner.fingerprint())).unwrap();
+        // Keys + hybrid signature cannot fit one BEP 44 value;
+        // publishing needs a chunked deposit (type docs).
+        let bytes = descriptor.to_bytes();
+        assert!(bytes.len() > 1000);
+        assert!(
+            !bytes
+                .windows(b"s3cret".len())
+                .any(|window| window == b"s3cret"),
+            "join secret must never appear in a published descriptor"
+        );
+        let parsed = SignedChannelDescriptor::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, descriptor);
+        parsed.verify(None).unwrap();
+
+        // Tampered title breaks the hybrid signature.
+        let mut tampered = parsed.clone();
+        tampered.meta.title = "Forged".into();
+        assert!(tampered.verify(None).is_err());
+        // Flipping a byte in the ML-DSA half (past the 64-byte
+        // Ed25519 half) also breaks it: not classical-only.
+        let mut pq_tampered = parsed.clone();
+        pq_tampered.signature[100] ^= 1;
+        assert!(pq_tampered.verify(None).is_err());
+        // A descriptor minted by a stranger is self-consistent
+        // but fails the expected-owner check.
+        let stranger = Identity::generate();
+        assert!(parsed.verify(Some(&stranger.fingerprint())).is_err());
+        // Private channels sign nothing.
+        let private = state(ChannelVisibility::Private, JoinPolicy::Open)
+            .meta
+            .unwrap();
+        assert!(SignedChannelDescriptor::sign(&private, &owner).is_err());
+        // Trailing bytes are refused.
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(SignedChannelDescriptor::from_bytes(&trailing).is_err());
     }
 }
