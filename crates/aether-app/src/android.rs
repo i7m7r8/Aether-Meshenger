@@ -147,6 +147,11 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.USE_FULL_SCREEN_INTENT",
     "android.permission.MODIFY_AUDIO_SETTINGS",
     "android.permission.USE_BIOMETRIC",
+    // slice12 Bluetooth call-audio routing: CONNECT is
+    // runtime on API 31+ (on demand only, never startup);
+    // legacy BLUETOOTH is install-time, capped at API 30.
+    "android.permission.BLUETOOTH_CONNECT",
+    "android.permission.BLUETOOTH",
 ];
 /// Fine location: the precise GPS fix live location sharing uses.
 /// Declared in the manifest, but deliberately NOT in
@@ -220,6 +225,9 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.MODIFY_AUDIO_SETTINGS",
     // Screen-lock biometric prompt; the prompt is the consent.
     "android.permission.USE_BIOMETRIC",
+    // Legacy Bluetooth (API <= 30 SCO routing); the API 31+
+    // BLUETOOTH_CONNECT is runtime/on-demand, not install-time.
+    "android.permission.BLUETOOTH",
 ];
 /// File name of the encrypted-file fallback for the store key, as used
 /// by `obtain_store_key` in `src/lib.rs`.
@@ -656,6 +664,17 @@ fn sdk_int_via_vm(vm: &jni::JavaVM) -> i32 {
     outcome.unwrap_or(TARGET_SDK_VERSION)
 }
 
+/// Cached device SDK level for slice12 gates.
+#[cfg(target_os = "android")]
+fn sdk_int() -> i32 {
+    static SDK: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SDK.get_or_init(|| {
+        android_app()
+            .and_then(|app| java_vm(&app))
+            .map_or(TARGET_SDK_VERSION, |vm| sdk_int_via_vm(&vm))
+    })
+}
+
 /// Device local UTC offset in minutes (east positive, DST
 /// included) right now, from `java.util.TimeZone.getDefault()`
 /// — the timezone Android itself is using at this moment.
@@ -720,6 +739,90 @@ pub fn local_utc_offset_minutes() -> Option<i32> {
 #[cfg(not(target_os = "android"))]
 #[must_use]
 pub fn local_utc_offset_minutes_at(_millis: u64) -> Option<i32> {
+    None
+}
+
+/// slice15 first-run seed: system language from
+/// `java.util.Locale.getDefault().getLanguage()` and font
+/// scale from `Configuration.fontScale`
+/// (`activity.getResources().getConfiguration().fontScale`),
+/// read over JNI. `None` before `android_main` publishes the
+/// activity or if any JNI step fails — the caller then keeps
+/// the stored/default values, never a guessed seed. The seed
+/// is only applied where the user has made no in-app choice
+/// (`ui_error_app::resolve_seed`).
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn system_locale_seed() -> Option<crate::ui_error_app::SystemSeed> {
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(
+        |env| -> jni::errors::Result<crate::ui_error_app::SystemSeed> {
+            // Safety: live activity reference, non-owning
+            // borrow tied to this JNI frame (as elsewhere).
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let locale_class = env.find_class(jni::jni_str!("java/util/Locale"))?;
+            let locale = env
+                .call_static_method(
+                    locale_class,
+                    jni::jni_str!("getDefault"),
+                    jni::jni_sig!("()Ljava/util/Locale;"),
+                    &[],
+                )?
+                .l()?;
+            let language_obj = env
+                .call_method(
+                    &locale,
+                    jni::jni_str!("getLanguage"),
+                    jni::jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            let language_tag: String = env
+                .cast_local::<jni::objects::JString>(language_obj)?
+                .try_to_string(env)?;
+            let resources = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getResources"),
+                    jni::jni_sig!("()Landroid/content/res/Resources;"),
+                    &[],
+                )?
+                .l()?;
+            let configuration = env
+                .call_method(
+                    &resources,
+                    jni::jni_str!("getConfiguration"),
+                    jni::jni_sig!("()Landroid/content/res/Configuration;"),
+                    &[],
+                )?
+                .l()?;
+            // Safety: signature "F" and the Float type agree
+            // (Configuration.fontScale is a float field).
+            let sig = unsafe {
+                jni::signature::FieldSignature::from_raw_parts(
+                    jni::jni_str!("F"),
+                    jni::signature::JavaType::Primitive(jni::signature::Primitive::Float),
+                )
+            };
+            let font_scale = env
+                .get_field(&configuration, jni::jni_str!("fontScale"), sig)?
+                .f()?;
+            Ok(crate::ui_error_app::SystemSeed {
+                language_tag,
+                font_scale,
+            })
+        },
+    );
+    outcome.ok()
+}
+
+/// Desktop: no Android Locale/Configuration; first run keeps
+/// the defaults until the user chooses in Settings.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn system_locale_seed() -> Option<crate::ui_error_app::SystemSeed> {
     None
 }
 
@@ -2416,6 +2519,148 @@ fn set_screen_security_via_vm(
     }
 }
 
+/// // white-default: `WindowInsetsController`
+/// `APPEARANCE_LIGHT_STATUS_BARS` (API 30+).
+pub const APPEARANCE_LIGHT_STATUS_BARS: i32 = 0x0000_0008;
+/// // white-default: `WindowInsetsController`
+/// `APPEARANCE_LIGHT_NAVIGATION_BARS` (API 30+).
+pub const APPEARANCE_LIGHT_NAVIGATION_BARS: i32 = 0x0000_0010;
+/// // white-default: `View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR`
+/// (API 23+, pre-30 fallback).
+pub const SYSTEM_UI_FLAG_LIGHT_STATUS_BAR: i32 = 0x0000_2000;
+/// // white-default: `View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR`
+/// (API 26+ = minSdk, pre-30 fallback).
+pub const SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR: i32 = 0x0000_0010;
+
+/// // white-default: bar appearance bits for a light (white)
+/// surface — dark status/navigation icons. Pure so the
+/// constants are host-testable.
+#[must_use]
+pub fn light_system_bars_appearance(light: bool) -> i32 {
+    if light {
+        APPEARANCE_LIGHT_STATUS_BARS | APPEARANCE_LIGHT_NAVIGATION_BARS
+    } else {
+        0
+    }
+}
+
+/// // white-default: match status/navigation bar icon
+/// contrast (and, pre-edge-to-edge, bar colour) to the app
+/// theme instead of the system theme: `light = true` paints
+/// dark icons for the white default, `false` light icons
+/// for explicit dark / the black call surface. Returns
+/// `false` when the activity is not published yet or JNI
+/// fails; re-applied at next launch / theme change. UI
+/// thread only.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn set_light_system_bars(light: bool) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    set_light_system_bars_via_vm(&vm, activity_raw, light, sdk_int())
+}
+
+/// [`set_light_system_bars`] over JNI, split out so the
+/// calls can be type-checked without an activity.
+#[cfg(target_os = "android")]
+fn set_light_system_bars_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    light: bool,
+    sdk: i32,
+) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity
+        // reference, non-owning borrow tied to this frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let window = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getWindow"),
+                jni::jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )?
+            .l()?;
+        // Bar colour for pre-API-35 (not yet enforced
+        // edge-to-edge); ignored where bars are transparent.
+        // White = 0xFFFFFFFF, black = 0xFF000000 as i32.
+        let bar_color: i32 = if light { -1 } else { -16_777_216 };
+        env.call_method(
+            &window,
+            jni::jni_str!("setStatusBarColor"),
+            jni::jni_sig!("(I)V"),
+            &[jni::objects::JValue::Int(bar_color)],
+        )?
+        .v()?;
+        env.call_method(
+            &window,
+            jni::jni_str!("setNavigationBarColor"),
+            jni::jni_sig!("(I)V"),
+            &[jni::objects::JValue::Int(bar_color)],
+        )?
+        .v()?;
+        if sdk >= 30 {
+            let controller = env
+                .call_method(
+                    &window,
+                    jni::jni_str!("getInsetsController"),
+                    jni::jni_sig!("()Landroid/view/WindowInsetsController;"),
+                    &[],
+                )?
+                .l()?;
+            let mask = APPEARANCE_LIGHT_STATUS_BARS | APPEARANCE_LIGHT_NAVIGATION_BARS;
+            env.call_method(
+                &controller,
+                jni::jni_str!("setSystemBarsAppearance"),
+                jni::jni_sig!("(II)V"),
+                &[
+                    jni::objects::JValue::Int(light_system_bars_appearance(light)),
+                    jni::objects::JValue::Int(mask),
+                ],
+            )?
+            .v()
+        } else {
+            let decor = env
+                .call_method(
+                    &window,
+                    jni::jni_str!("getDecorView"),
+                    jni::jni_sig!("()Landroid/view/View;"),
+                    &[],
+                )?
+                .l()?;
+            let flags = env
+                .call_method(
+                    &decor,
+                    jni::jni_str!("getSystemUiVisibility"),
+                    jni::jni_sig!("()I"),
+                    &[],
+                )?
+                .i()?;
+            let bits = SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            let flags = if light { flags | bits } else { flags & !bits };
+            env.call_method(
+                &decor,
+                jni::jni_str!("setSystemUiVisibility"),
+                jni::jni_sig!("(I)V"),
+                &[jni::objects::JValue::Int(flags)],
+            )?
+            .v()
+        }
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("aether: light system bars failed: {error}");
+            false
+        }
+    }
+}
+
 /// `EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING`: asks the
 /// keyboard not to learn from what is typed in this app.
 /// This is Signal's "Incognito keyboard" toggle. The flag
@@ -3019,7 +3264,13 @@ pub fn on_android_lifecycle_event(event: &slint::android::android_activity::Poll
         _ => LifecycleEvent::Other,
     };
     match event {
-        LifecycleEvent::Pause | LifecycleEvent::Stop | LifecycleEvent::Destroy => {
+        LifecycleEvent::Pause => {
+            APP_IN_FOREGROUND.store(false, Ordering::SeqCst);
+            // slice12: Home during a video call enters PiP
+            // (API 31+ auto-enter makes this a no-op there).
+            enter_pip_on_pause();
+        }
+        LifecycleEvent::Stop | LifecycleEvent::Destroy => {
             APP_IN_FOREGROUND.store(false, Ordering::SeqCst);
         }
         LifecycleEvent::Resume => APP_IN_FOREGROUND.store(true, Ordering::SeqCst),
@@ -3174,24 +3425,40 @@ fn call_service_via_vm(
     }
 }
 
+/// Outcome of [`start_mesh_vpn_service`]. Consent and
+/// failure used to share one `false`, so the settings UI
+/// could not tell "approve the system dialog" from
+/// "service unavailable" — they are distinct now.
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshVpnServiceStart {
+    /// Service start requested; poll [`mesh_vpn_tun_fd`].
+    Started,
+    /// System consent dialog launched; poll
+    /// [`mesh_vpn_consent_granted`], then call start again.
+    ConsentRequested,
+    /// Activity not published yet or the JNI call failed.
+    Unavailable,
+}
+
 /// Start `org.aether.MeshVpnService` with the mesh virtual IP.
 /// Requests `VpnService.prepare` consent first when needed:
-/// returns `false` while the system consent dialog is up, and
-/// the caller retries once the user approves. Returns `false` when the activity is
-/// not published yet or the JNI call fails. Poll
-/// [`mesh_vpn_tun_fd`] for the established fd, then hand it to
-/// `crate::start_mesh_vpn`.
+/// [`MeshVpnServiceStart::ConsentRequested`] while the system
+/// consent dialog is up; the caller polls
+/// [`mesh_vpn_consent_granted`] and retries once the user
+/// approves. Poll [`mesh_vpn_tun_fd`] for the established fd,
+/// then hand it to `crate::start_mesh_vpn`.
 #[cfg(target_os = "android")]
 #[must_use]
-pub fn start_mesh_vpn_service(virtual_ip: &str) -> bool {
+pub fn start_mesh_vpn_service(virtual_ip: &str) -> MeshVpnServiceStart {
     let Some(app) = android_app() else {
-        return false;
+        return MeshVpnServiceStart::Unavailable;
     };
     let Some(vm) = java_vm(&app) else {
-        return false;
+        return MeshVpnServiceStart::Unavailable;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<MeshVpnServiceStart> {
         // Safety: live activity reference, non-owning borrow
         // tied to this JNI frame (see `call_service_via_vm`).
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
@@ -3217,7 +3484,7 @@ pub fn start_mesh_vpn_service(virtual_ip: &str) -> bool {
                 &[jni::objects::JValue::Object(consent.as_ref())],
             )?
             .v()?;
-            return Ok(false);
+            return Ok(MeshVpnServiceStart::ConsentRequested);
         }
         let service_class = load_app_class_current(env, "org.aether.MeshVpnService")?;
         let intent = env.new_object(
@@ -3247,13 +3514,13 @@ pub fn start_mesh_vpn_service(virtual_ip: &str) -> bool {
             &[jni::objects::JValue::Object(intent.as_ref())],
         )?
         .l()?;
-        Ok(true)
+        Ok(MeshVpnServiceStart::Started)
     });
     match outcome {
         Ok(done) => done,
         Err(error) => {
             eprintln!("aether: starting mesh VPN service failed: {error}");
-            false
+            MeshVpnServiceStart::Unavailable
         }
     }
 }
@@ -3283,15 +3550,97 @@ pub fn mesh_vpn_tun_fd() -> i32 {
     outcome.unwrap_or(-1)
 }
 
-/// `AudioManager` mode for an active voice/video call, and the
-/// idle mode to restore when the call ends. Values from
-/// `android.media.AudioManager` (`MODE_IN_COMMUNICATION` = 3,
-/// `MODE_NORMAL` = 2); stable since API 1 / 11, so they are
-/// written out rather than read over JNI.
+/// Whether `VpnService.prepare` consent is already granted
+/// (`prepare` returns null), without launching the dialog.
+/// `None` when the activity/JNI bridge is unavailable —
+/// never read as consent. The settings start flow polls
+/// this while the consent dialog from
+/// [`start_mesh_vpn_service`] is up.
 #[cfg(target_os = "android")]
-const AUDIO_MODE_IN_COMMUNICATION: i32 = 3;
+#[must_use]
+pub fn mesh_vpn_consent_granted() -> Option<bool> {
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, non-owning borrow
+        // tied to this JNI frame (see `call_service_via_vm`).
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let vpn_class = env.find_class(jni::jni_str!("android/net/VpnService"))?;
+        let consent = env
+            .call_static_method(
+                &vpn_class,
+                jni::jni_str!("prepare"),
+                jni::jni_sig!("(Landroid/content/Context;)Landroid/content/Intent;"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .l()?;
+        Ok(consent.is_null())
+    })
+    .ok()
+}
+
+/// Stop `org.aether.MeshVpnService` (closes its TUN
+/// descriptor in `onDestroy`). The Rust packet loop must be
+/// stopped separately (`crate::stop_mesh_vpn`); stopping
+/// only one side leaves the other holding a dead fd.
+/// Returns `false` when the service was not running or the
+/// JNI call failed.
 #[cfg(target_os = "android")]
-const AUDIO_MODE_NORMAL: i32 = 2;
+#[must_use]
+pub fn stop_mesh_vpn_service() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, non-owning borrow
+        // tied to this JNI frame (see `call_service_via_vm`).
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_class = load_app_class_current(env, "org.aether.MeshVpnService")?;
+        let intent = env.new_object(
+            jni::jni_str!("android/content/Intent"),
+            jni::jni_sig!("(Landroid/content/Context;Ljava/lang/Class;)V"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Object(service_class.as_ref()),
+            ],
+        )?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("stopService"),
+            jni::jni_sig!("(Landroid/content/Intent;)Z"),
+            &[jni::objects::JValue::Object(intent.as_ref())],
+        )?
+        .z()
+    });
+    match outcome {
+        Ok(stopped) => stopped,
+        Err(error) => {
+            eprintln!("aether: stopping mesh VPN service failed: {error}");
+            false
+        }
+    }
+}
+
+/// `AudioManager` modes (slice12): MODE_NORMAL = 0,
+/// MODE_IN_COMMUNICATION = 3. The previous mode and
+/// speakerphone state are saved on call start and restored
+/// verbatim on call end — restoring a hardcoded mode left
+/// the device in MODE_IN_CALL (2) after every call.
+#[cfg(target_os = "android")]
+const AUDIO_MODE_IN_COMMUNICATION: i32 = slice12::AUDIO_MODE_IN_COMMUNICATION;
+#[cfg(target_os = "android")]
+const AUDIO_MODE_NORMAL: i32 = slice12::AUDIO_MODE_NORMAL;
+
+/// `(mode, speakerphone)` from before the call, saved by
+/// the first `set_call_audio_mode` of a call and consumed
+/// by `restore_audio_mode`.
+#[cfg(target_os = "android")]
+static SAVED_AUDIO_STATE: std::sync::Mutex<Option<(i32, bool)>> = std::sync::Mutex::new(None);
 
 /// `AudioDeviceInfo` types for the built-in earpiece and
 /// loudspeaker (`TYPE_BUILTIN_EARPIECE` = 1,
@@ -3330,7 +3679,74 @@ pub fn set_call_audio_mode() -> bool {
         return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    // slice12: save the pre-call mode + speakerphone state
+    // (first call-mode set only; a re-set mid-call must not
+    // overwrite the saved state with call state), then call
+    // audio focus (GAIN) with call mode.
+    save_audio_state_via_vm(&vm, activity_raw);
+    // Honour the focus verdict in the log: a refusal (another
+    // call holds focus permanently) means our audio may be
+    // ducked/muted by the system — the call still proceeds,
+    // but never silently pretend focus was granted. A delayed
+    // grant counts as success and arrives as a GAIN event.
+    if !set_call_audio_focus(true) {
+        eprintln!("aether: call audio focus refused; continuing without it");
+    }
     set_audio_mode_via_vm(&vm, activity_raw, AUDIO_MODE_IN_COMMUNICATION)
+}
+
+/// Read `AudioManager.getMode` + `isSpeakerphoneOn` into
+/// `SAVED_AUDIO_STATE` if nothing is saved yet.
+#[cfg(target_os = "android")]
+fn save_audio_state_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject) {
+    if SAVED_AUDIO_STATE.lock().is_ok_and(|guard| guard.is_some()) {
+        return;
+    }
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<(i32, bool)> {
+        // Safety: live activity reference, non-owning borrow.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("audio")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        let mode = env
+            .call_method(
+                &manager,
+                jni::jni_str!("getMode"),
+                jni::jni_sig!("()I"),
+                &[],
+            )?
+            .i()?;
+        #[allow(deprecated)]
+        let speaker = env
+            .call_method(
+                &manager,
+                jni::jni_str!("isSpeakerphoneOn"),
+                jni::jni_sig!("()Z"),
+                &[],
+            )?
+            .z()?;
+        Ok((mode, speaker))
+    });
+    match outcome {
+        Ok(saved) => {
+            if let Ok(mut guard) = SAVED_AUDIO_STATE.lock()
+                && guard.is_none()
+            {
+                *guard = Some(saved);
+                AUDIO_SAVE_FAILED.store(false, Ordering::SeqCst);
+            }
+        }
+        Err(error) => {
+            AUDIO_SAVE_FAILED.store(true, Ordering::SeqCst);
+            eprintln!("aether: saving pre-call audio state failed: {error}");
+        }
+    }
 }
 
 /// Restore normal audio mode (`MODE_NORMAL`) when a call ends,
@@ -3351,7 +3767,64 @@ pub fn restore_audio_mode() -> bool {
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
     let sdk = android_sdk_int(&app);
-    restore_audio_mode_via_vm(&vm, activity_raw, sdk)
+    // slice12: abandon call focus, restore the saved
+    // pre-call mode + speakerphone (MODE_NORMAL only when
+    // nothing was saved).
+    set_call_audio_focus(false);
+    // slice7: route preference belongs to the call only.
+    aether_media::set_preferred_output_device_id(None);
+    aether_media::set_preferred_input_device_id(None);
+    // Peek, do not take: if the JNI restore fails the saved
+    // pre-call state is retained so a later restore retries
+    // with the real values instead of defaults.
+    let saved = SAVED_AUDIO_STATE.lock().ok().and_then(|guard| *guard);
+    let done = restore_audio_mode_via_vm(&vm, activity_raw, sdk, saved);
+    if done {
+        if let Ok(mut guard) = SAVED_AUDIO_STATE.lock()
+            && *guard == saved
+        {
+            *guard = None;
+        }
+        AUDIO_SAVE_FAILED.store(false, Ordering::SeqCst);
+    } else {
+        // Bounded retry: saved state is retained above, so
+        // retries restore the real pre-call values.
+        std::thread::spawn(|| {
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if restore_audio_mode_inner() {
+                    break;
+                }
+            }
+        });
+    }
+    done
+}
+
+/// Restore without spawning another retry thread.
+#[cfg(target_os = "android")]
+fn restore_audio_mode_inner() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let saved = SAVED_AUDIO_STATE.lock().ok().and_then(|guard| *guard);
+    let done = restore_audio_mode_via_vm(
+        &vm,
+        app.activity_as_ptr() as jni::sys::jobject,
+        android_sdk_int(&app),
+        saved,
+    );
+    if done
+        && let Ok(mut guard) = SAVED_AUDIO_STATE.lock()
+        && *guard == saved
+    {
+        *guard = None;
+        AUDIO_SAVE_FAILED.store(false, Ordering::SeqCst);
+    }
+    done
 }
 
 /// Turn the loudspeaker route for the live call on or off. On
@@ -3376,7 +3849,24 @@ pub fn set_speakerphone(on: bool) -> bool {
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
     let sdk = android_sdk_int(&app);
-    set_speakerphone_via_vm(&vm, activity_raw, sdk, on)
+    // slice12 ONE-OWNER routing: a live Telecom connection
+    // owns the route (setAudioRoute); only with no Telecom
+    // connection does setCommunicationDevice/legacy own it.
+    // Driving both fights Telecom's route arbitration.
+    let done = if telecom_connection_live() {
+        set_telecom_audio_route(on)
+    } else {
+        set_speakerphone_via_vm(&vm, activity_raw, sdk, on)
+    };
+    if done {
+        // slice7: AAudio preferred device follows the
+        // speaker/earpiece selection; streams reopen.
+        let kind = if on { "speaker" } else { "earpiece" };
+        if let Some(route) = audio_routes().into_iter().find(|route| route.kind == kind) {
+            note_preferred_output_device(route.id);
+        }
+    }
+    done
 }
 
 /// Set the `AudioManager` mode over JNI (see
@@ -3418,14 +3908,18 @@ fn set_audio_mode_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, mode
 /// Restore normal audio mode over JNI, clearing the explicit
 /// communication device on API 31+ (see
 /// [`copy_text_to_clipboard_via_vm`] for why this is split out).
-/// The mode is restored first, so a failure clearing the
-/// device cannot lose the mode restore.
+/// slice7: the communication device is cleared first
+/// (see below); a failure clearing it is logged, not
+/// fatal, so the mode restore still runs.
 #[cfg(target_os = "android")]
-fn restore_audio_mode_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, sdk: i32) -> bool {
-    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        // Safety: `activity_raw` is the live activity reference,
-        // and the wrapper is a non-owning borrow tied to this JNI
-        // frame.
+fn restore_audio_mode_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    sdk: i32,
+    saved: Option<(i32, bool)>,
+) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, non-owning borrow.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
         let service_name = env.new_string("audio")?;
         let manager = env
@@ -3436,32 +3930,134 @@ fn restore_audio_mode_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, 
                 &[jni::objects::JValue::Object(service_name.as_ref())],
             )?
             .l()?;
-        env.call_method(
-            &manager,
-            jni::jni_str!("setMode"),
-            jni::jni_sig!("(I)V"),
-            &[jni::objects::JValue::Int(AUDIO_MODE_NORMAL)],
-        )?
-        .v()?;
-        if sdk >= COMMUNICATION_DEVICE_MIN_SDK {
-            // Best effort after the mode restore: a failure here
-            // is logged, not fatal.
-            match env.call_method(
+        let current_mode = env
+            .call_method(
                 &manager,
-                jni::jni_str!("clearCommunicationDevice"),
-                jni::jni_sig!("()Z"),
+                jni::jni_str!("getMode"),
+                jni::jni_sig!("()I"),
                 &[],
-            ) {
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("aether: clearing Android communication device failed: {error}");
-                }
-            }
+            )?
+            .i()?;
+        let plan = slice12::audio_restore_plan(
+            saved,
+            AUDIO_SAVE_FAILED.load(Ordering::SeqCst),
+            current_mode,
+        );
+        if plan.mode.is_none() {
+            return Ok(true);
         }
-        Ok(())
+        let mut ok = true;
+        if sdk < COMMUNICATION_DEVICE_MIN_SDK {
+            // Stop SCO and verify it actually stopped.
+            env.call_method(
+                &manager,
+                jni::jni_str!("setBluetoothScoOn"),
+                jni::jni_sig!("(Z)V"),
+                &[jni::objects::JValue::Bool(false)],
+            )?
+            .v()?;
+            env.call_method(
+                &manager,
+                jni::jni_str!("stopBluetoothSco"),
+                jni::jni_sig!("()V"),
+                &[],
+            )?
+            .v()?;
+            let sco_on = env
+                .call_method(
+                    &manager,
+                    jni::jni_str!("isBluetoothScoOn"),
+                    jni::jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?;
+            ok &= !sco_on;
+        }
+        // Clear explicit device before leaving comm mode
+        // (slice7 latch concern); verdict propagates now —
+        // a refused clear is a failed restore, retried with
+        // saved state retained, never reported done.
+        if plan.clear_device && sdk >= COMMUNICATION_DEVICE_MIN_SDK {
+            let cleared = env
+                .call_method(
+                    &manager,
+                    jni::jni_str!("clearCommunicationDevice"),
+                    jni::jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?;
+            ok &= cleared;
+        }
+        // Speaker restore BEFORE setMode on API 31+:
+        // HYPOTHESIS (device-proof owed): setCommunicationDevice
+        // outside MODE_IN_COMMUNICATION may be ignored by
+        // some HALs, so select the saved speaker while still
+        // in comm mode, then leave the mode. Verdict
+        // propagates either way.
+        if sdk >= COMMUNICATION_DEVICE_MIN_SDK && plan.speaker == Some(true) {
+            drop(manager);
+            ok &= set_speakerphone_via_vm(
+                // SAFETY: same VM/activity; helper attaches
+                // its own thread guard.
+                unsafe { &*(&raw const *vm) },
+                activity_raw,
+                sdk,
+                true,
+            );
+            // Re-acquire manager for setMode below.
+            let service_name = env.new_string("audio")?;
+            let manager = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getSystemService"),
+                    jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                    &[jni::objects::JValue::Object(service_name.as_ref())],
+                )?
+                .l()?;
+            if let Some(mode) = plan.mode {
+                env.call_method(
+                    &manager,
+                    jni::jni_str!("setMode"),
+                    jni::jni_sig!("(I)V"),
+                    &[jni::objects::JValue::Int(mode)],
+                )?
+                .v()?;
+            }
+            return Ok(ok);
+        }
+        if let Some(mode) = plan.mode {
+            env.call_method(
+                &manager,
+                jni::jni_str!("setMode"),
+                jni::jni_sig!("(I)V"),
+                &[jni::objects::JValue::Int(mode)],
+            )?
+            .v()?;
+        }
+        if sdk < COMMUNICATION_DEVICE_MIN_SDK
+            && let Some(speaker) = plan.speaker
+        {
+            env.call_method(
+                &manager,
+                jni::jni_str!("setSpeakerphoneOn"),
+                jni::jni_sig!("(Z)V"),
+                &[jni::objects::JValue::Bool(speaker)],
+            )?
+            .v()?;
+            let actual = env
+                .call_method(
+                    &manager,
+                    jni::jni_str!("isSpeakerphoneOn"),
+                    jni::jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?;
+            ok &= actual == speaker;
+        }
+        Ok(ok)
     });
     match outcome {
-        Ok(()) => true,
+        Ok(done) => done,
         Err(error) => {
             eprintln!("aether: restoring Android audio mode failed: {error}");
             false
@@ -3575,6 +4171,1273 @@ fn set_speakerphone_via_vm(
             false
         }
     }
+}
+
+/// slice12: Android call platform — self-managed Telecom,
+/// picture-in-picture, proximity screen-off, audio focus,
+/// audio-route selection (wired/Bluetooth), notification
+/// channel groups and the battery-repair row.
+///
+/// Decisions are pure Rust in this section (state/cause/route
+/// mapping, proximity/PiP/focus policy, event parsing — all
+/// host-tested below); the Java side
+/// (`org.aether.CallPlatform` + `org.aether.
+/// AetherConnectionService`) is only the platform subclasses
+/// and listener objects Android requires, driven over JNI.
+/// Desktop stubs keep `lib.rs` marker hooks unconditional.
+pub mod slice12 {
+    use aether_media::{CallCause, CallDirection, CallState};
+
+    /// Telecom snapshot state codes, mirroring
+    /// `AetherConnectionService.SNAP_*`.
+    pub const TELECOM_NONE: i32 = 0;
+    /// Outgoing, not yet answered (dialing / peer ringing).
+    pub const TELECOM_DIALING: i32 = 1;
+    /// Incoming, ringing.
+    pub const TELECOM_RINGING: i32 = 2;
+    /// Answered / connected.
+    pub const TELECOM_ACTIVE: i32 = 3;
+    /// Connected but on hold.
+    pub const TELECOM_HOLD: i32 = 4;
+    /// Terminal; the cause code says why.
+    pub const TELECOM_DISCONNECTED: i32 = 5;
+
+    /// `android.telecom.DisconnectCause` code for a call
+    /// cause: LOCAL=1, CANCELED=3, MISSED=4, REJECTED=5,
+    /// BUSY=6, ERROR=7. The system call UI / Bluetooth
+    /// headset shows the real outcome, never a generic one
+    /// when the state machine knows better.
+    #[must_use]
+    pub fn disconnect_cause_code(cause: Option<CallCause>) -> i32 {
+        match cause {
+            Some(CallCause::Normal) | None => 1,
+            Some(CallCause::Cancelled) => 3,
+            Some(CallCause::NoAnswer) => 4,
+            Some(CallCause::Declined) => 5,
+            Some(CallCause::Busy) => 6,
+            // slice6-compile-fix: MediaError/TransportLost
+            // are ERROR (7), never a clean LOCAL hangup.
+            Some(
+                CallCause::Unavailable
+                | CallCause::NotAcceptable
+                | CallCause::Error
+                | CallCause::MediaError
+                | CallCause::TransportLost,
+            ) => 7,
+        }
+    }
+
+    /// Map the real call state machine onto a Telecom
+    /// snapshot `(state_code, cause_code)`. Outgoing ringing
+    /// stays DIALING (Telecom has no outgoing-ringing state;
+    /// the peer-ringing ack is an in-app fact), an answered
+    /// Connecting call is ACTIVE (the user answered; ICE
+    /// finishing is not a Telecom state), hold only applies
+    /// once connected, and terminal states disconnect with
+    /// the exact cause.
+    #[must_use]
+    pub fn telecom_state_for(
+        state: CallState,
+        direction: CallDirection,
+        answered: bool,
+        on_hold: bool,
+        cause: Option<CallCause>,
+    ) -> (i32, i32) {
+        match state {
+            CallState::Idle => (TELECOM_NONE, 0),
+            CallState::Ringing => match direction {
+                CallDirection::Incoming => (TELECOM_RINGING, 0),
+                CallDirection::Outgoing => (TELECOM_DIALING, 0),
+            },
+            CallState::Connecting => {
+                if answered {
+                    (TELECOM_ACTIVE, 0)
+                } else {
+                    (TELECOM_DIALING, 0)
+                }
+            }
+            CallState::Connected => {
+                if on_hold {
+                    (TELECOM_HOLD, 0)
+                } else {
+                    (TELECOM_ACTIVE, 0)
+                }
+            }
+            CallState::Ended | CallState::Failed => {
+                (TELECOM_DISCONNECTED, disconnect_cause_code(cause))
+            }
+        }
+    }
+
+    /// One selectable call-audio route, as listed by
+    /// `CallPlatform.listAudioRoutes`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AudioRoute {
+        /// `AudioDeviceInfo` id (selection handle).
+        pub id: i32,
+        /// Route kind code: `earpiece` | `speaker` | `wired`
+        /// | `bluetooth` | `other`. Logic keys off this,
+        /// never the localised label.
+        pub kind: &'static str,
+        /// System device name (Bluetooth/wired product name),
+        /// empty for built-ins.
+        pub device_name: String,
+        /// Whether this is the live communication device.
+        pub selected: bool,
+    }
+
+    /// `AudioDeviceInfo` type -> route kind code. Types:
+    /// earpiece 1, speaker 2, wired headset 3, wired
+    /// headphones 4, Bluetooth SCO 7, USB headset 22,
+    /// BLE headset 26, BLE speaker 27.
+    #[must_use]
+    pub fn route_kind_code(device_type: i32) -> &'static str {
+        match device_type {
+            1 => "earpiece",
+            2 => "speaker",
+            3 | 4 | 22 => "wired",
+            7 | 26 | 27 => "bluetooth",
+            _ => "other",
+        }
+    }
+
+    /// Parse one `id|type|selected|name` route line from
+    /// Java. Malformed lines are dropped, never guessed.
+    #[must_use]
+    pub fn parse_audio_route_line(line: &str) -> Option<AudioRoute> {
+        let mut parts = line.splitn(4, '|');
+        let id: i32 = parts.next()?.parse().ok()?;
+        let device_type: i32 = parts.next()?.parse().ok()?;
+        let selected = parts.next()? == "1";
+        let device_name = parts.next().unwrap_or_default().trim().to_string();
+        Some(AudioRoute {
+            id,
+            kind: route_kind_code(device_type),
+            device_name,
+            selected,
+        })
+    }
+
+    /// Whether the proximity screen-off lock should be held:
+    /// a live audio call at the earpiece only. Speaker,
+    /// wired, Bluetooth and video calls keep the screen —
+    /// blanking it there would hide controls the user is
+    /// looking at. `selected_kind` empty (route list not
+    /// readable) falls back to the speakerphone flag alone.
+    #[must_use]
+    pub fn proximity_wanted(
+        video: bool,
+        live: bool,
+        speakerphone: bool,
+        selected_kind: &str,
+    ) -> bool {
+        live && !video && !speakerphone && matches!(selected_kind, "" | "earpiece")
+    }
+
+    /// `AudioManager.MODE_NORMAL`. (MODE_RINGTONE=1,
+    /// MODE_IN_CALL=2, MODE_IN_COMMUNICATION=3 — restoring
+    /// "normal" as 2 put the device in cellular-call mode
+    /// after every aether call.)
+    pub const AUDIO_MODE_NORMAL: i32 = 0;
+    /// `AudioManager.MODE_IN_COMMUNICATION`.
+    pub const AUDIO_MODE_IN_COMMUNICATION: i32 = 3;
+
+    /// Audio-restore plan (pure, host-tested).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AudioRestorePlan {
+        /// Mode to set, or None to leave mode alone.
+        pub mode: Option<i32>,
+        /// Speaker to restore, or None to leave it (unknown
+        /// pre-call state must not be stomped by a default).
+        pub speaker: Option<bool>,
+        /// Clear explicit communication device.
+        pub clear_device: bool,
+    }
+
+    #[must_use]
+    pub fn audio_restore_plan(
+        saved: Option<(i32, bool)>,
+        save_failed: bool,
+        current_mode: i32,
+    ) -> AudioRestorePlan {
+        match saved {
+            Some((mode, speaker)) => AudioRestorePlan {
+                mode: Some(mode),
+                speaker: Some(speaker),
+                clear_device: true,
+            },
+            None if current_mode != AUDIO_MODE_IN_COMMUNICATION => AudioRestorePlan {
+                mode: None,
+                speaker: None,
+                clear_device: false,
+            },
+            None => AudioRestorePlan {
+                mode: Some(AUDIO_MODE_NORMAL),
+                speaker: if save_failed { None } else { Some(false) },
+                clear_device: true,
+            },
+        }
+    }
+
+    /// Default call route kind: a connected Bluetooth or
+    /// wired headset wins (the user plugged/paired it to
+    /// hear through it), else video calls use the speaker
+    /// (screen is being watched) and audio calls the
+    /// earpiece (held to the ear; also what makes the
+    /// proximity screen-off lock correct). Forcing the
+    /// loudspeaker for audio calls defeated proximity and
+    /// blasted private calls aloud.
+    #[must_use]
+    pub fn default_route_kind(video: bool, present_kinds: &[&str]) -> &'static str {
+        if present_kinds.contains(&"bluetooth") {
+            "bluetooth"
+        } else if present_kinds.contains(&"wired") {
+            "wired"
+        } else if video {
+            "speaker"
+        } else {
+            "earpiece"
+        }
+    }
+
+    /// Whether PiP auto-enter should be armed: a live video
+    /// call only (audio calls have nothing to show in PiP;
+    /// the ongoing-call notification is their surface).
+    #[must_use]
+    pub fn pip_wanted(video: bool, live: bool) -> bool {
+        video && live
+    }
+
+    /// Notification channel group for a channel id
+    /// (`calls` | `messages` | `sync`), mirroring
+    /// `CallPlatform.CHANNEL_GROUPS`. `None` for unknown ids:
+    /// an unlisted channel is left ungrouped rather than
+    /// filed under a guess.
+    #[must_use]
+    pub fn channel_group_for(channel_id: &str) -> Option<&'static str> {
+        match channel_id {
+            "aether-call-v3"
+            | "aether-incoming-calls-v3"
+            | "aether-calls-v3"
+            | "aether-wake-v3" => Some("calls"),
+            "aether-messages-v3"
+            | "aether-contact-requests-v3"
+            | "aether-sos-v3"
+            | "aether-location-alerts-v3"
+            | "aether-reminders-v3" => Some("messages"),
+            "aether-push-watch-v3" | "aether-gms-wake-v3" => Some("sync"),
+            _ => None,
+        }
+    }
+
+    /// A platform event forwarded from Java (Telecom system
+    /// action, shade/PiP action, route/focus/device change).
+    /// Action events carry the call id they were posted for;
+    /// `lib.rs` verifies it against the current call before
+    /// acting, so a stale shade/PiP/Telecom tap can never
+    /// answer/hang up a different, later call.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CallPlatformEvent {
+        /// Answer the ringing call with this id.
+        Answer {
+            /// Call id the action was posted for.
+            call_id: String,
+        },
+        /// Decline the ringing call with this id.
+        Decline {
+            /// Call id the action was posted for.
+            call_id: String,
+        },
+        /// Hang up the live call with this id.
+        Hangup {
+            /// Call id the action was posted for.
+            call_id: String,
+        },
+        /// Toggle mute for the call with this id.
+        MuteToggle {
+            /// Call id the action was posted for.
+            call_id: String,
+        },
+        /// Put the call with this id on hold (Telecom).
+        Hold {
+            /// Call id the action was posted for.
+            call_id: String,
+        },
+        /// Resume the held call with this id (Telecom).
+        Unhold {
+            /// Call id the action was posted for.
+            call_id: String,
+        },
+        /// Telecom connection creation failed for this id;
+        /// the snapshot dedup is cleared so the next sync
+        /// retries creation.
+        TelecomCreationFailed {
+            /// Call id whose creation failed.
+            call_id: String,
+        },
+        /// System changed the call audio route
+        /// (`CallAudioState` ROUTE_* mask + mute flag).
+        AudioRouteChanged {
+            /// ROUTE_EARPIECE=1, BLUETOOTH=2, WIRED=4, SPEAKER=8.
+            route_mask: i32,
+            /// System mute state.
+            muted: bool,
+        },
+        /// Audio-focus change, kind-tagged (1=call,
+        /// 2=ringtone) so a ringtone duck never ducks call
+        /// audio and vice versa.
+        AudioFocusChanged {
+            /// Focus kind: 1 call, 2 ringtone.
+            kind: i32,
+            /// `AUDIOFOCUS_*` change constant.
+            change: i32,
+        },
+        /// Explicit duck on/off from the focus owner.
+        AudioDuckChanged {
+            /// Focus kind: 1 call, 2 ringtone.
+            kind: i32,
+            /// True: duck now. False: restore.
+            ducked: bool,
+        },
+        /// Wired/Bluetooth devices added or removed, or the
+        /// selected communication device changed; re-read
+        /// the route list.
+        RoutesChanged,
+    }
+
+    impl CallPlatformEvent {
+        /// User/system action events are never dropped from
+        /// the queue; only flap events (route/focus) may be.
+        #[must_use]
+        pub fn is_action(&self) -> bool {
+            matches!(
+                self,
+                Self::Answer { .. }
+                    | Self::Decline { .. }
+                    | Self::Hangup { .. }
+                    | Self::MuteToggle { .. }
+                    | Self::Hold { .. }
+                    | Self::Unhold { .. }
+                    | Self::TelecomCreationFailed { .. }
+            )
+        }
+
+        /// The call id an action was posted for, if any.
+        #[must_use]
+        pub fn call_id(&self) -> Option<&str> {
+            match self {
+                Self::Answer { call_id }
+                | Self::Decline { call_id }
+                | Self::Hangup { call_id }
+                | Self::MuteToggle { call_id }
+                | Self::Hold { call_id }
+                | Self::Unhold { call_id }
+                | Self::TelecomCreationFailed { call_id } => Some(call_id),
+                _ => None,
+            }
+        }
+    }
+
+    /// Parse one `(kind, arg)` event from Java. Action args
+    /// are the call id (empty id parses but `lib.rs` drops
+    /// unverified actions). Unknown kinds are dropped.
+    #[must_use]
+    pub fn parse_call_platform_event(kind: &str, arg: &str) -> Option<CallPlatformEvent> {
+        let call_id = || arg.trim().to_string();
+        match kind {
+            "answer" => Some(CallPlatformEvent::Answer { call_id: call_id() }),
+            "decline" => Some(CallPlatformEvent::Decline { call_id: call_id() }),
+            "hangup" => Some(CallPlatformEvent::Hangup { call_id: call_id() }),
+            "mute-toggle" => Some(CallPlatformEvent::MuteToggle { call_id: call_id() }),
+            "hold" => Some(CallPlatformEvent::Hold { call_id: call_id() }),
+            "unhold" => Some(CallPlatformEvent::Unhold { call_id: call_id() }),
+            "telecom-failed" => {
+                Some(CallPlatformEvent::TelecomCreationFailed { call_id: call_id() })
+            }
+            "routes-changed" => Some(CallPlatformEvent::RoutesChanged),
+            "audio-focus" => {
+                // "kind:change"; bare change = call kind.
+                let (kind, change) = match arg.split_once(':') {
+                    Some((kind, change)) => (kind.parse().ok()?, change.parse().ok()?),
+                    None => (1, arg.parse().ok()?),
+                };
+                Some(CallPlatformEvent::AudioFocusChanged { kind, change })
+            }
+            "audio-duck" => {
+                let (kind, ducked) = arg.split_once(':')?;
+                Some(CallPlatformEvent::AudioDuckChanged {
+                    kind: kind.parse().ok()?,
+                    ducked: ducked == "1",
+                })
+            }
+            "audio-route" => {
+                let (mask, muted) = arg.split_once(':')?;
+                Some(CallPlatformEvent::AudioRouteChanged {
+                    route_mask: mask.parse().ok()?,
+                    muted: muted == "1",
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Push one event onto the queue: actions are never
+    /// dropped. When full, the oldest non-action flap is
+    /// evicted; a queue of only actions grows (taps are
+    /// finite) rather than losing a hangup.
+    pub fn push_call_platform_event(queue: &mut Vec<CallPlatformEvent>, event: CallPlatformEvent) {
+        const CAP: usize = 64;
+        if queue.len() >= CAP
+            && let Some(pos) = queue.iter().position(|queued| !queued.is_action())
+        {
+            queue.remove(pos);
+        }
+        // Coalesce route-list flaps: one pending is enough.
+        if matches!(event, CallPlatformEvent::RoutesChanged)
+            && queue
+                .iter()
+                .any(|queued| matches!(queued, CallPlatformEvent::RoutesChanged))
+        {
+            return;
+        }
+        queue.push(event);
+    }
+
+    /// The full call-platform snapshot `lib.rs` computes from
+    /// live call state on every sync; `sync_call_platform`
+    /// dedups it, so only real changes cross JNI.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct CallPlatformSnapshot {
+        /// Opaque per-call id (Telecom address; never the
+        /// peer fingerprint).
+        pub call_id: String,
+        /// Caller/callee display label.
+        pub label: String,
+        /// `TELECOM_*` state code.
+        pub state_code: i32,
+        /// `DisconnectCause` code when disconnected.
+        pub cause_code: i32,
+        /// Video call.
+        pub video: bool,
+        /// Incoming direction (ringing snapshot).
+        pub incoming: bool,
+        /// Our mic is muted.
+        pub muted: bool,
+        /// Hold the proximity screen-off lock.
+        pub proximity: bool,
+        /// Arm PiP auto-enter (live video call).
+        pub pip_video: bool,
+        /// Localised mute label (PiP/shade actions).
+        pub mute_label: String,
+        /// Localised unmute label.
+        pub unmute_label: String,
+        /// Localised hangup label.
+        pub hangup_label: String,
+        /// Remote video width for the PiP aspect (0 unknown).
+        pub pip_aspect_width: i32,
+        /// Remote video height for the PiP aspect (0 unknown).
+        pub pip_aspect_height: i32,
+    }
+}
+
+pub use slice12::{AudioRoute, CallPlatformEvent, CallPlatformSnapshot};
+
+/// Bluetooth call-routing runtime permission (API 31+).
+/// Requested on demand only, when a Bluetooth route exists
+/// or is picked — never at startup.
+pub const BLUETOOTH_CONNECT_PERMISSION: &str = "android.permission.BLUETOOTH_CONNECT";
+/// Legacy Bluetooth permission, install-time, capped at
+/// API 30 in the manifest (SCO routing below API 31).
+pub const BLUETOOTH_PERMISSION: &str = "android.permission.BLUETOOTH";
+/// First API level with the Bluetooth runtime permission.
+pub const BLUETOOTH_CONNECT_PERMISSION_SDK: i32 = 31;
+
+/// The Bluetooth runtime permission to request at this SDK
+/// level, if any: `BLUETOOTH_CONNECT` on API 31+, nothing
+/// below (install-time `BLUETOOTH` already covers it).
+#[must_use]
+pub fn bluetooth_runtime_permission(sdk_int: i32) -> Option<&'static str> {
+    (sdk_int >= BLUETOOTH_CONNECT_PERMISSION_SDK).then_some(BLUETOOTH_CONNECT_PERMISSION)
+}
+
+/// Queued platform events from Java, drained by `lib.rs`.
+static CALL_PLATFORM_EVENTS: std::sync::Mutex<Vec<CallPlatformEvent>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Drain queued call-platform events (Telecom/shade/PiP
+/// actions, route/focus/device changes).
+#[must_use]
+pub fn take_call_platform_events() -> Vec<CallPlatformEvent> {
+    let events = CALL_PLATFORM_EVENTS
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    if events
+        .iter()
+        .any(|event| matches!(event, CallPlatformEvent::RoutesChanged))
+    {
+        invalidate_audio_route_cache();
+    }
+    events
+}
+
+/// Route-list cache: `sync_call_ui` runs at video-refresh
+/// cadence; the JNI route read is throttled to 1s and
+/// invalidated immediately on a device/selected-route event.
+static AUDIO_ROUTE_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<AudioRoute>)>> =
+    std::sync::Mutex::new(None);
+
+fn invalidate_audio_route_cache() {
+    if let Ok(mut guard) = AUDIO_ROUTE_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+/// Whether platform events are waiting. The lib.rs wake
+/// thread polls this so shade/PiP/Telecom actions act
+/// promptly in the background, independent of the call-UI
+/// repaint cadence.
+#[must_use]
+pub fn call_platform_events_pending() -> bool {
+    CALL_PLATFORM_EVENTS
+        .lock()
+        .is_ok_and(|guard| !guard.is_empty())
+}
+
+/// Queue one platform event from the JNI callback. Actions
+/// are never dropped (see `push_call_platform_event`).
+#[cfg(target_os = "android")]
+fn queue_call_platform_event(event: CallPlatformEvent) {
+    if let Ok(mut guard) = CALL_PLATFORM_EVENTS.lock() {
+        slice12::push_call_platform_event(&mut guard, event);
+    }
+}
+
+/// A snapshot push failed / Telecom creation failed: the
+/// next sync must retry even if the snapshot is unchanged.
+static CALL_PLATFORM_RETRY: AtomicBool = AtomicBool::new(false);
+
+/// Whether a snapshot retry is owed (wake thread checks).
+#[must_use]
+pub fn call_platform_retry_needed() -> bool {
+    CALL_PLATFORM_RETRY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Clear the committed snapshot dedup (Telecom creation
+/// failed for the committed call): next sync re-pushes.
+pub fn invalidate_call_platform_snapshot(call_id: &str) {
+    if let Ok(mut guard) = LAST_CALL_PLATFORM_SNAPSHOT.lock()
+        && guard
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.call_id == call_id)
+    {
+        *guard = None;
+    }
+    CALL_PLATFORM_RETRY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Last snapshot pushed to Java, for dedup: `sync_call_ui`
+/// runs on every UI tick and only real changes may cross
+/// JNI (a Telecom state re-assert per tick would fight the
+/// system call UI).
+static LAST_CALL_PLATFORM_SNAPSHOT: std::sync::Mutex<Option<CallPlatformSnapshot>> =
+    std::sync::Mutex::new(None);
+
+/// Whether the one-time platform setup (channel groups,
+/// phone account, native registration, device callback)
+/// already ran this process.
+#[cfg(target_os = "android")]
+static CALL_PLATFORM_READY: AtomicBool = AtomicBool::new(false);
+
+/// Run a closure with the JNI env + live activity, the same
+/// shape as the other helpers in this module.
+#[cfg(target_os = "android")]
+fn with_call_platform<T>(
+    f: impl FnOnce(&mut jni::Env<'_>, &jni::objects::JObject<'_>) -> jni::errors::Result<T>,
+) -> Option<T> {
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| {
+        // Safety: `activity_raw` is the live activity
+        // reference; the wrapper is a non-owning borrow tied
+        // to this JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        f(env, &activity)
+    })
+    .ok()
+}
+
+/// One-time call-platform setup: notification channel
+/// groups, self-managed phone account registration, native
+/// event registration and the audio-device callback. Called
+/// from `android_main` and lazily from the first snapshot
+/// sync, so a ringing call that woke the process still gets
+/// Telecom before it rings. Desktop: nothing to set up.
+#[cfg(target_os = "android")]
+pub fn ensure_call_platform() {
+    if CALL_PLATFORM_READY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let outcome = with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        // Safety: the signature matches the Java declaration
+        // `nativeOnCallPlatformEvent(String, String)` exactly.
+        let methods = [unsafe {
+            jni::NativeMethod::from_raw_parts(
+                jni::jni_str!("nativeOnCallPlatformEvent"),
+                jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                call_platform_event_native as *mut std::ffi::c_void,
+            )
+        }];
+        unsafe {
+            env.register_native_methods(platform, &methods)?;
+        }
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        let groups_ok = env
+            .call_static_method(
+                platform,
+                jni::jni_str!("ensureChannelGroups"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()?;
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        let routes_ok = env
+            .call_static_method(
+                platform,
+                jni::jni_str!("registerAudioDeviceCallback"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()?;
+        let telecom = load_app_class_current(env, "org.aether.AetherConnectionService")?;
+        let account_ok = env
+            .call_static_method(
+                telecom,
+                jni::jni_str!("ensurePhoneAccount"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()?;
+        Ok(groups_ok && account_ok && routes_ok)
+    });
+    if outcome != Some(true) {
+        // Activity not published yet / JNI failure / phone
+        // account refused: allow a later sync to retry
+        // instead of latching "ready" on a failure.
+        CALL_PLATFORM_READY.store(false, Ordering::SeqCst);
+        CALL_PLATFORM_RETRY.store(true, Ordering::SeqCst);
+        eprintln!("aether: call-platform setup deferred (will retry)");
+    }
+}
+
+/// Desktop: no Telecom/PiP/channel-group platform.
+#[cfg(not(target_os = "android"))]
+pub fn ensure_call_platform() {}
+
+/// Native callback for
+/// `CallPlatform.nativeOnCallPlatformEvent`.
+#[cfg(target_os = "android")]
+extern "system" fn call_platform_event_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    kind: jni::objects::JString<'_>,
+    arg: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let kind: String = env
+            .cast_local::<jni::objects::JString>(kind)?
+            .try_to_string(env)?;
+        let arg: String = env
+            .cast_local::<jni::objects::JString>(arg)?
+            .try_to_string(env)?;
+        if let Some(event) = slice12::parse_call_platform_event(&kind, &arg) {
+            queue_call_platform_event(event);
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Push one call-platform snapshot to Android: Telecom
+/// connection state, proximity lock, PiP params and the
+/// ongoing-call notification actions. `None` means no call
+/// at all: a remembered live connection is disconnected
+/// (local cause), proximity/PiP are released. Dedup is
+/// committed only after Java reports success, so a failed
+/// push (Telecom creation refused, JNI error) retries on
+/// the next sync instead of being remembered as delivered.
+/// A call-id change (ringing `incoming-<hash>` -> answered
+/// session UUID, group invite -> group session) disconnects
+/// the old connection first: no orphan ringing connection.
+/// Desktop: no-op bookkeeping.
+pub fn sync_call_platform(snapshot: Option<&CallPlatformSnapshot>) {
+    let previous = LAST_CALL_PLATFORM_SNAPSHOT
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    if previous.as_ref() == snapshot
+        && !CALL_PLATFORM_RETRY.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    {
+        ensure_call_platform();
+        // ID transition: disconnect the previous call's
+        // connection before creating the new one.
+        if let (Some(prev), Some(next)) = (previous.as_ref(), snapshot)
+            && prev.call_id != next.call_id
+            && prev.state_code != slice12::TELECOM_DISCONNECTED
+            && prev.state_code != slice12::TELECOM_NONE
+        {
+            let ended = CallPlatformSnapshot {
+                state_code: slice12::TELECOM_DISCONNECTED,
+                cause_code: slice12::disconnect_cause_code(None),
+                proximity: false,
+                pip_video: false,
+                ..prev.clone()
+            };
+            let _ = push_call_platform_snapshot(&ended);
+        }
+        let effective;
+        let target = match snapshot {
+            Some(snapshot) => Some(snapshot),
+            None => match previous.as_ref() {
+                Some(prev) if prev.state_code != slice12::TELECOM_NONE => {
+                    effective = CallPlatformSnapshot {
+                        state_code: slice12::TELECOM_DISCONNECTED,
+                        cause_code: slice12::disconnect_cause_code(None),
+                        proximity: false,
+                        pip_video: false,
+                        ..prev.clone()
+                    };
+                    Some(&effective)
+                }
+                _ => None,
+            },
+        };
+        let delivered = target.is_none_or(push_call_platform_snapshot);
+        if delivered {
+            if let Ok(mut guard) = LAST_CALL_PLATFORM_SNAPSHOT.lock() {
+                *guard = snapshot.cloned();
+            }
+            CALL_PLATFORM_RETRY.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            CALL_PLATFORM_RETRY.store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("aether: call-platform snapshot not delivered; will retry");
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(mut guard) = LAST_CALL_PLATFORM_SNAPSHOT.lock() {
+            *guard = snapshot.cloned();
+        }
+        let _ = previous;
+    }
+}
+
+/// The JNI half of [`sync_call_platform`]. Returns the
+/// Telecom verdict (the part that can refuse creation);
+/// proximity/PiP/notification updates are best-effort.
+#[cfg(target_os = "android")]
+fn push_call_platform_snapshot(snapshot: &CallPlatformSnapshot) -> bool {
+    let outcome = with_call_platform(|env, activity| {
+        let telecom = load_app_class_current(env, "org.aether.AetherConnectionService")?;
+        let call_id = env.new_string(&snapshot.call_id)?;
+        let label = env.new_string(&snapshot.label)?;
+        let telecom_ok = env
+            .call_static_method(
+                telecom,
+                jni::jni_str!("sync"),
+                jni::jni_sig!(
+                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;IIZZ)Z"
+                ),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(call_id.as_ref()),
+                    jni::objects::JValue::Object(label.as_ref()),
+                    jni::objects::JValue::Int(snapshot.state_code),
+                    jni::objects::JValue::Int(snapshot.cause_code),
+                    jni::objects::JValue::Bool(snapshot.video),
+                    jni::objects::JValue::Bool(snapshot.incoming),
+                ],
+            )?
+            .z()?;
+        // Verdicts: 0 unsupported (never retry), 1 ok,
+        // 2 transient (snapshot retry re-pushes). Only a
+        // transient proximity/PiP failure blocks dedup
+        // commit; unsupported hardware must not retry-loop.
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        let proximity_verdict = env
+            .call_static_method(
+                platform,
+                jni::jni_str!("setProximityWakeLock"),
+                jni::jni_sig!("(Landroid/content/Context;Z)I"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Bool(snapshot.proximity),
+                ],
+            )?
+            .i()?;
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        let mute = env.new_string(&snapshot.mute_label)?;
+        let unmute = env.new_string(&snapshot.unmute_label)?;
+        let hangup = env.new_string(&snapshot.hangup_label)?;
+        let pip_call_id = env.new_string(&snapshot.call_id)?;
+        let pip_verdict = env
+            .call_static_method(
+                platform,
+                jni::jni_str!("updatePictureInPicture"),
+                jni::jni_sig!(
+                    "(Landroid/app/Activity;ZZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;)I"
+                ),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Bool(snapshot.pip_video),
+                jni::objects::JValue::Bool(snapshot.muted),
+                jni::objects::JValue::Object(mute.as_ref()),
+                jni::objects::JValue::Object(unmute.as_ref()),
+                jni::objects::JValue::Object(hangup.as_ref()),
+                jni::objects::JValue::Int(snapshot.pip_aspect_width),
+                jni::objects::JValue::Int(snapshot.pip_aspect_height),
+                    jni::objects::JValue::Object(pip_call_id.as_ref()),
+                ],
+            )?
+            .i()?;
+        let service = load_app_class_current(env, "org.aether.CallService")?;
+        let mute = env.new_string(&snapshot.mute_label)?;
+        let unmute = env.new_string(&snapshot.unmute_label)?;
+        let hangup = env.new_string(&snapshot.hangup_label)?;
+        let shade_call_id = env.new_string(&snapshot.call_id)?;
+        env.call_static_method(
+            service,
+            jni::jni_str!("updateCallNotification"),
+            jni::jni_sig!(
+                "(Landroid/content/Context;ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
+            ),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Bool(snapshot.muted),
+                jni::objects::JValue::Object(mute.as_ref()),
+                jni::objects::JValue::Object(unmute.as_ref()),
+                jni::objects::JValue::Object(hangup.as_ref()),
+                jni::objects::JValue::Object(shade_call_id.as_ref()),
+            ],
+        )?
+        .v()?;
+        Ok(telecom_ok && proximity_verdict != 2 && pip_verdict != 2)
+    });
+    outcome.unwrap_or(false)
+}
+
+/// Enter PiP for a live video call when the activity
+/// pauses (Home press) on API < 31, which has no
+/// auto-enter. NativeActivity/android-activity exposes no
+/// user-leave-hint event, so pause is the available signal;
+/// gated to SDK < 31 + live video so dialogs on modern
+/// Android never trigger it (auto-enter owns 31+).
+#[cfg(target_os = "android")]
+fn enter_pip_on_pause() {
+    if sdk_int() >= 31 {
+        return;
+    }
+    let snapshot = LAST_CALL_PLATFORM_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some(snapshot) = snapshot.filter(|snapshot| snapshot.pip_video) else {
+        return;
+    };
+    let _ = with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        let mute = env.new_string(&snapshot.mute_label)?;
+        let unmute = env.new_string(&snapshot.unmute_label)?;
+        let hangup = env.new_string(&snapshot.hangup_label)?;
+        let call_id = env.new_string(&snapshot.call_id)?;
+        env.call_static_method(
+            platform,
+            jni::jni_str!("enterPictureInPicture"),
+            jni::jni_sig!(
+                "(Landroid/app/Activity;ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;)Z"
+            ),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Bool(snapshot.muted),
+                jni::objects::JValue::Object(mute.as_ref()),
+                jni::objects::JValue::Object(unmute.as_ref()),
+                jni::objects::JValue::Object(hangup.as_ref()),
+                jni::objects::JValue::Int(snapshot.pip_aspect_width),
+                jni::objects::JValue::Int(snapshot.pip_aspect_height),
+                jni::objects::JValue::Object(call_id.as_ref()),
+            ],
+        )?
+        .z()
+    });
+}
+
+/// The selectable call-audio routes right now (earpiece /
+/// speaker / wired / Bluetooth), for the call-screen route
+/// list. Empty on desktop or when Android cannot list them.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn audio_routes() -> Vec<AudioRoute> {
+    if let Ok(guard) = AUDIO_ROUTE_CACHE.lock()
+        && let Some((at, routes)) = guard.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(1)
+    {
+        return routes.clone();
+    }
+    let lines = with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        let result = env
+            .call_static_method(
+                platform,
+                jni::jni_str!("listAudioRoutes"),
+                jni::jni_sig!("(Landroid/content/Context;)[Ljava/lang/String;"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .l()?;
+        let array: jni::objects::JObjectArray<'_, jni::objects::JString<'_>> =
+            env.cast_local::<jni::objects::JObjectArray<'_, jni::objects::JString<'_>>>(result)?;
+        let len = array.len(env)?;
+        let mut lines = Vec::with_capacity(len);
+        for index in 0..len {
+            let element = array.get_element(env, index)?;
+            if !element.is_null() {
+                lines.push(element.try_to_string(env)?);
+            }
+        }
+        Ok(lines)
+    })
+    .unwrap_or_default();
+    let routes: Vec<AudioRoute> = lines
+        .iter()
+        .filter_map(|line| slice12::parse_audio_route_line(line))
+        .collect();
+    if let Ok(mut guard) = AUDIO_ROUTE_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), routes.clone()));
+    }
+    routes
+}
+
+/// Desktop: no Android audio routes.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn audio_routes() -> Vec<AudioRoute> {
+    Vec::new()
+}
+
+/// Select one audio route by device id (call-screen route
+/// list). ONE-OWNER rule: with a live Telecom connection
+/// the route goes through Telecom `setAudioRoute` (mask by
+/// kind, scoped to the current call); without one,
+/// `setCommunicationDevice`/legacy owns it. Never both.
+/// slice7: tell AAudio which device the route layer just
+/// selected, so live streams reopen onto it (earpiece /
+/// speaker / wired / Bluetooth). Output only: the route
+/// list names communication (sink) devices; the mic keeps
+/// system-default input routing rather than guessing a
+/// source id from a sink id.
+#[cfg(target_os = "android")]
+fn note_preferred_output_device(device_id: i32) {
+    aether_media::set_preferred_output_device_id(Some(device_id));
+    aether_media::set_preferred_input_device_id(None);
+}
+
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn select_audio_route(device_id: i32) -> bool {
+    if telecom_connection_live()
+        && let Some(route) = audio_routes()
+            .into_iter()
+            .find(|route| route.id == device_id)
+    {
+        let mask = match route.kind {
+            "earpiece" => 1,
+            "bluetooth" => 2,
+            "wired" => 4,
+            "speaker" => 8,
+            _ => 0,
+        };
+        if mask != 0 {
+            let done = set_telecom_route_mask(mask);
+            if done {
+                invalidate_audio_route_cache();
+                note_preferred_output_device(device_id); // slice7:
+            }
+            return done;
+        }
+    }
+    let done = with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        env.call_static_method(
+            platform,
+            jni::jni_str!("selectAudioRoute"),
+            jni::jni_sig!("(Landroid/content/Context;I)Z"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Int(device_id),
+            ],
+        )?
+        .z()
+    })
+    .unwrap_or(false);
+    if done {
+        invalidate_audio_route_cache();
+        note_preferred_output_device(device_id); // slice7:
+    }
+    done
+}
+
+/// Desktop: no Android audio routes to select.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn select_audio_route(_device_id: i32) -> bool {
+    false
+}
+
+/// Apply the default route for a starting call (slice12):
+/// Bluetooth/wired headset if present, else speaker for
+/// video and earpiece for audio
+/// (`slice12::default_route_kind`). Returns the kind
+/// actually selected, so the UI speakerphone flag mirrors
+/// reality. Falls back to the speakerphone toggle when the
+/// route list is unreadable.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn apply_default_call_route(video: bool) -> Option<&'static str> {
+    let routes = audio_routes();
+    // Bluetooth is never auto-selected without the runtime
+    // permission: skip it honestly instead of failing the
+    // selection (the route row offers the grant).
+    let bt_allowed = bluetooth_connect_granted();
+    let present: Vec<&str> = routes
+        .iter()
+        .map(|route| route.kind)
+        .filter(|kind| *kind != "bluetooth" || bt_allowed)
+        .collect();
+    let wanted = slice12::default_route_kind(video, &present);
+    if let Some(route) = routes.iter().find(|route| route.kind == wanted)
+        && select_audio_route(route.id)
+    {
+        return Some(wanted);
+    }
+    // Route list empty/refused: speakerphone toggle fallback,
+    // reported only if it actually succeeded.
+    if set_speakerphone(video) {
+        Some(if video { "speaker" } else { "earpiece" })
+    } else {
+        eprintln!("aether: default call route could not be applied");
+        None
+    }
+}
+
+/// Desktop: no Android route to apply.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn apply_default_call_route(video: bool) -> Option<&'static str> {
+    Some(if video { "speaker" } else { "earpiece" })
+}
+
+/// Whether Bluetooth call routing is permitted right now
+/// (`BLUETOOTH_CONNECT` on API 31+; always true below and
+/// on desktop, where no such gate exists).
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn bluetooth_connect_granted() -> bool {
+    with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        env.call_static_method(
+            platform,
+            jni::jni_str!("bluetoothConnectGranted"),
+            jni::jni_sig!("(Landroid/content/Context;)Z"),
+            &[jni::objects::JValue::Object(activity.as_ref())],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+
+/// Desktop: no Bluetooth permission gate.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn bluetooth_connect_granted() -> bool {
+    true
+}
+
+/// Request `BLUETOOTH_CONNECT` on demand (route list shows
+/// a Bluetooth device / the user picked one). The dialog is
+/// asynchronous; the route list re-reads on the next sync.
+#[cfg(target_os = "android")]
+pub fn request_bluetooth_permission() {
+    let Some(app) = android_app() else {
+        return;
+    };
+    if let Some(permission) = bluetooth_runtime_permission(android_sdk_int(&app)) {
+        request_permissions_on_demand(&[permission]);
+    }
+}
+
+/// Desktop: nothing to request.
+#[cfg(not(target_os = "android"))]
+pub fn request_bluetooth_permission() {}
+
+/// Whether the one-time battery-optimisation repair row
+/// should show: optimisation is on for this app and the
+/// user has not dismissed the row. Desktop: never.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn battery_repair_needed() -> bool {
+    with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        env.call_static_method(
+            platform,
+            jni::jni_str!("batteryRepairState"),
+            jni::jni_sig!("(Landroid/content/Context;)I"),
+            &[jni::objects::JValue::Object(activity.as_ref())],
+        )?
+        .i()
+    })
+    .is_some_and(|state| state == 1)
+}
+
+/// Desktop: no battery optimisation to repair.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn battery_repair_needed() -> bool {
+    false
+}
+
+/// Open the system battery-optimisation list (repair row).
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn open_battery_optimization_settings() -> bool {
+    with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        env.call_static_method(
+            platform,
+            jni::jni_str!("openBatteryOptimizationSettings"),
+            jni::jni_sig!("(Landroid/content/Context;)Z"),
+            &[jni::objects::JValue::Object(activity.as_ref())],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+
+/// Desktop: nothing to open.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn open_battery_optimization_settings() -> bool {
+    false
+}
+
+/// Dismiss the battery repair row for good.
+#[cfg(target_os = "android")]
+pub fn dismiss_battery_repair() {
+    let _ = with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        env.call_static_method(
+            platform,
+            jni::jni_str!("dismissBatteryRepair"),
+            jni::jni_sig!("(Landroid/content/Context;)V"),
+            &[jni::objects::JValue::Object(activity.as_ref())],
+        )?
+        .v()
+    });
+}
+
+/// Desktop: no repair row to dismiss.
+#[cfg(not(target_os = "android"))]
+pub fn dismiss_battery_repair() {}
+
+/// Request/abandon call audio focus (GAIN, voice-
+/// communication) around the call audio mode. Ringtone
+/// focus (transient may-duck) is requested by
+/// `PushNotifications.playRingtone` itself.
+#[cfg(target_os = "android")]
+fn set_call_audio_focus(request: bool) -> bool {
+    let method = if request {
+        jni::jni_str!("requestCallAudioFocus")
+    } else {
+        jni::jni_str!("abandonCallAudioFocus")
+    };
+    with_call_platform(|env, activity| {
+        let platform = load_app_class_current(env, "org.aether.CallPlatform")?;
+        if request {
+            env.call_static_method(
+                platform,
+                method,
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        } else {
+            env.call_static_method(
+                platform,
+                method,
+                jni::jni_sig!("(Landroid/content/Context;)V"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .v()?;
+            Ok(true)
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a Telecom connection is live (route owner).
+#[cfg(target_os = "android")]
+fn telecom_connection_live() -> bool {
+    with_call_platform(|env, _activity| {
+        let telecom = load_app_class_current(env, "org.aether.AetherConnectionService")?;
+        env.call_static_method(
+            telecom,
+            jni::jni_str!("hasConnection"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+
+/// Route the current call through Telecom
+/// (ROUTE_SPEAKER=8 / ROUTE_EARPIECE=1), scoped to the
+/// committed snapshot's call id — never an arbitrary
+/// connection from the registry.
+#[cfg(target_os = "android")]
+fn set_telecom_audio_route(speaker: bool) -> bool {
+    set_telecom_route_mask(if speaker { 8 } else { 1 })
+}
+
+/// Telecom route by `CallAudioState` mask, current call only.
+#[cfg(target_os = "android")]
+fn set_telecom_route_mask(mask: i32) -> bool {
+    let call_id = LAST_CALL_PLATFORM_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|snapshot| snapshot.call_id.clone()));
+    let Some(call_id) = call_id else {
+        return false;
+    };
+    with_call_platform(|env, _activity| {
+        let telecom = load_app_class_current(env, "org.aether.AetherConnectionService")?;
+        let call_id = env.new_string(&call_id)?;
+        env.call_static_method(
+            telecom,
+            jni::jni_str!("setAudioRoute"),
+            jni::jni_sig!("(Ljava/lang/String;I)Z"),
+            &[
+                jni::objects::JValue::Object(call_id.as_ref()),
+                jni::objects::JValue::Int(mask),
+            ],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
 }
 
 /// Frames arriving from the MediaProjection screen capture
@@ -4187,6 +6050,9 @@ pub fn android_main(app: slint::android::AndroidApp) {
     // Publish the activity handle first: asset reads (sticker/GIF
     // pickers) run after startup, from the UI thread.
     set_android_app(app.clone());
+    // slice12: channel groups + self-managed phone account +
+    // platform event natives, before any call can ring.
+    ensure_call_platform();
     match resolve_android_data_dir(&app) {
         Some(data_dir) => {
             // Safety: android_main runs before run_app spawns
@@ -4487,6 +6353,30 @@ mod tests {
     }
 
     #[test]
+    fn white_default_light_bar_constants_match_android() {
+        // white-default: wrong bits = light icons on white.
+        assert_eq!(APPEARANCE_LIGHT_STATUS_BARS, 8);
+        assert_eq!(APPEARANCE_LIGHT_NAVIGATION_BARS, 16);
+        assert_eq!(SYSTEM_UI_FLAG_LIGHT_STATUS_BAR, 8192);
+        assert_eq!(SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR, 16);
+        assert_eq!(light_system_bars_appearance(true), 24);
+        assert_eq!(light_system_bars_appearance(false), 0);
+        // Splash/first frame: application theme is the Light
+        // variant (white window background, dark bar icons),
+        // not system-following DeviceDefault.
+        let manifest = std::fs::read_to_string(format!(
+            "{}/android/AndroidManifest.xml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("AndroidManifest.xml must exist next to the crate");
+        assert!(
+            manifest
+                .contains("android:theme=\"@android:style/Theme.DeviceDefault.Light.NoActionBar\""),
+            "white-default: application theme must be DeviceDefault.Light"
+        );
+    }
+
+    #[test]
     fn flag_secure_matches_android_constant() {
         // WindowManager.LayoutParams.FLAG_SECURE = 0x2000; a
         // wrong bit would silently fail to block screenshots.
@@ -4583,6 +6473,433 @@ mod tests {
             manifest.contains("org.unifiedpush.android.distributor.REGISTER"),
             "AndroidManifest.xml must declare the UnifiedPush distributor query"
         );
+    }
+
+    #[test]
+    fn slice12_telecom_state_mapping_is_exact() {
+        use aether_media::{CallCause, CallDirection, CallState};
+        use slice12::*;
+        // Incoming ring vs outgoing dialing (peer ringing is
+        // still dialing to Telecom).
+        assert_eq!(
+            telecom_state_for(
+                CallState::Ringing,
+                CallDirection::Incoming,
+                false,
+                false,
+                None
+            ),
+            (TELECOM_RINGING, 0)
+        );
+        assert_eq!(
+            telecom_state_for(
+                CallState::Ringing,
+                CallDirection::Outgoing,
+                false,
+                false,
+                None
+            ),
+            (TELECOM_DIALING, 0)
+        );
+        assert_eq!(
+            telecom_state_for(
+                CallState::Connecting,
+                CallDirection::Outgoing,
+                false,
+                false,
+                None
+            ),
+            (TELECOM_DIALING, 0)
+        );
+        // Answered but ICE still connecting: active.
+        assert_eq!(
+            telecom_state_for(
+                CallState::Connecting,
+                CallDirection::Incoming,
+                true,
+                false,
+                None
+            ),
+            (TELECOM_ACTIVE, 0)
+        );
+        assert_eq!(
+            telecom_state_for(
+                CallState::Connected,
+                CallDirection::Outgoing,
+                true,
+                false,
+                None
+            ),
+            (TELECOM_ACTIVE, 0)
+        );
+        assert_eq!(
+            telecom_state_for(
+                CallState::Connected,
+                CallDirection::Outgoing,
+                true,
+                true,
+                None
+            ),
+            (TELECOM_HOLD, 0)
+        );
+        // Terminal causes stay exact (DisconnectCause codes).
+        for (cause, code) in [
+            (CallCause::Normal, 1),
+            (CallCause::Cancelled, 3),
+            (CallCause::NoAnswer, 4),
+            (CallCause::Declined, 5),
+            (CallCause::Busy, 6),
+            (CallCause::Unavailable, 7),
+            (CallCause::NotAcceptable, 7),
+            (CallCause::Error, 7),
+            // slice6-compile-fix: exhaustive cause table.
+            (CallCause::MediaError, 7),
+            (CallCause::TransportLost, 7),
+        ] {
+            assert_eq!(
+                telecom_state_for(
+                    CallState::Failed,
+                    CallDirection::Outgoing,
+                    false,
+                    false,
+                    Some(cause)
+                ),
+                (TELECOM_DISCONNECTED, code),
+                "cause {cause:?}"
+            );
+        }
+        assert_eq!(
+            telecom_state_for(CallState::Idle, CallDirection::Outgoing, false, false, None),
+            (TELECOM_NONE, 0)
+        );
+    }
+
+    #[test]
+    fn slice12_route_parsing_and_kinds() {
+        use slice12::*;
+        let route = parse_audio_route_line("7|7|1|Pixel Buds Pro").expect("bt route");
+        assert_eq!(route.id, 7);
+        assert_eq!(route.kind, "bluetooth");
+        assert!(route.selected);
+        assert_eq!(route.device_name, "Pixel Buds Pro");
+        assert_eq!(
+            parse_audio_route_line("1|1|0|").map(|r| r.kind),
+            Some("earpiece")
+        );
+        assert_eq!(
+            parse_audio_route_line("2|2|0|").map(|r| r.kind),
+            Some("speaker")
+        );
+        assert_eq!(
+            parse_audio_route_line("3|3|0|").map(|r| r.kind),
+            Some("wired")
+        );
+        assert_eq!(
+            parse_audio_route_line("9|26|0|Buds").map(|r| r.kind),
+            Some("bluetooth")
+        );
+        // Malformed lines drop, never guess a route.
+        assert!(parse_audio_route_line("").is_none());
+        assert!(parse_audio_route_line("x|1|0|").is_none());
+        assert!(parse_audio_route_line("1|x|0|").is_none());
+    }
+
+    #[test]
+    fn slice12_audio_mode_and_default_route() {
+        use slice12::*;
+        // MODE_NORMAL is 0; 2 is MODE_IN_CALL (the old bug).
+        assert_eq!(AUDIO_MODE_NORMAL, 0);
+        assert_eq!(AUDIO_MODE_IN_COMMUNICATION, 3);
+        // Headsets win, then video=speaker, audio=earpiece.
+        assert_eq!(
+            default_route_kind(false, &["earpiece", "speaker"]),
+            "earpiece"
+        );
+        assert_eq!(
+            default_route_kind(true, &["earpiece", "speaker"]),
+            "speaker"
+        );
+        assert_eq!(
+            default_route_kind(false, &["earpiece", "speaker", "wired"]),
+            "wired"
+        );
+        assert_eq!(
+            default_route_kind(true, &["speaker", "wired", "bluetooth"]),
+            "bluetooth"
+        );
+        assert_eq!(default_route_kind(false, &[]), "earpiece");
+    }
+
+    #[test]
+    fn slice12_proximity_and_pip_policy() {
+        use slice12::*;
+        // Proximity: live audio at the earpiece only.
+        assert!(proximity_wanted(false, true, false, "earpiece"));
+        assert!(proximity_wanted(false, true, false, ""));
+        assert!(!proximity_wanted(false, true, true, "speaker"));
+        assert!(!proximity_wanted(false, true, false, "bluetooth"));
+        assert!(!proximity_wanted(false, true, false, "wired"));
+        assert!(!proximity_wanted(true, true, false, "earpiece"));
+        assert!(!proximity_wanted(false, false, false, "earpiece"));
+        // PiP: live video only.
+        assert!(pip_wanted(true, true));
+        assert!(!pip_wanted(false, true));
+        assert!(!pip_wanted(true, false));
+    }
+
+    #[test]
+    fn slice12_event_parsing() {
+        use slice12::*;
+        // Actions carry call identity for stale verification.
+        assert_eq!(
+            parse_call_platform_event("answer", "call-1"),
+            Some(CallPlatformEvent::Answer {
+                call_id: "call-1".to_string()
+            })
+        );
+        assert_eq!(
+            parse_call_platform_event("hangup", "call-1")
+                .and_then(|event| event.call_id().map(str::to_string)),
+            Some("call-1".to_string())
+        );
+        assert_eq!(
+            parse_call_platform_event("telecom-failed", "call-1"),
+            Some(CallPlatformEvent::TelecomCreationFailed {
+                call_id: "call-1".to_string()
+            })
+        );
+        assert_eq!(
+            parse_call_platform_event("audio-route", "8:1"),
+            Some(CallPlatformEvent::AudioRouteChanged {
+                route_mask: 8,
+                muted: true
+            })
+        );
+        // Kind-tagged focus + explicit duck.
+        assert_eq!(
+            parse_call_platform_event("audio-focus", "1:-3"),
+            Some(CallPlatformEvent::AudioFocusChanged {
+                kind: 1,
+                change: -3
+            })
+        );
+        assert_eq!(
+            parse_call_platform_event("audio-focus", "2:1"),
+            Some(CallPlatformEvent::AudioFocusChanged { kind: 2, change: 1 })
+        );
+        assert_eq!(
+            parse_call_platform_event("audio-duck", "1:1"),
+            Some(CallPlatformEvent::AudioDuckChanged {
+                kind: 1,
+                ducked: true
+            })
+        );
+        assert_eq!(
+            parse_call_platform_event("audio-duck", "2:0"),
+            Some(CallPlatformEvent::AudioDuckChanged {
+                kind: 2,
+                ducked: false
+            })
+        );
+        assert!(parse_call_platform_event("bogus", "").is_none());
+        assert!(parse_call_platform_event("audio-route", "x").is_none());
+        assert!(parse_call_platform_event("audio-focus", "x").is_none());
+        assert!(parse_call_platform_event("audio-duck", "x").is_none());
+    }
+
+    #[test]
+    fn slice12_event_queue_never_drops_actions() {
+        use slice12::*;
+        let mut queue = Vec::new();
+        for _ in 0..80 {
+            push_call_platform_event(&mut queue, CallPlatformEvent::RoutesChanged);
+        }
+        // RoutesChanged coalesces to one pending flap.
+        assert_eq!(queue.len(), 1);
+        for index in 0..80 {
+            push_call_platform_event(
+                &mut queue,
+                CallPlatformEvent::AudioFocusChanged {
+                    kind: 1,
+                    change: index,
+                },
+            );
+        }
+        push_call_platform_event(
+            &mut queue,
+            CallPlatformEvent::Hangup {
+                call_id: "call-1".to_string(),
+            },
+        );
+        assert!(
+            queue.iter().any(|event| matches!(
+                event,
+                CallPlatformEvent::Hangup { call_id } if call_id == "call-1"
+            )),
+            "hangup action must survive a flap flood"
+        );
+    }
+
+    #[test]
+    fn slice12_audio_restore_plan_never_stomps_unknown() {
+        use slice12::*;
+        // Saved state restores verbatim.
+        assert_eq!(
+            audio_restore_plan(Some((0, true)), false, 3),
+            AudioRestorePlan {
+                mode: Some(0),
+                speaker: Some(true),
+                clear_device: true
+            }
+        );
+        // Save failed + our mode: leave call mode, clear
+        // device, do NOT stomp speaker with a default.
+        assert_eq!(
+            audio_restore_plan(None, true, AUDIO_MODE_IN_COMMUNICATION),
+            AudioRestorePlan {
+                mode: Some(AUDIO_MODE_NORMAL),
+                speaker: None,
+                clear_device: true
+            }
+        );
+        // Another app owns mode: touch nothing.
+        assert_eq!(
+            audio_restore_plan(None, false, 2),
+            AudioRestorePlan {
+                mode: None,
+                speaker: None,
+                clear_device: false
+            }
+        );
+    }
+
+    #[test]
+    fn slice12_jni_contract_matches_java() {
+        // Every Java method Rust calls by name+signature
+        // exists with that exact declaration (a mismatch is
+        // a runtime NoSuchMethodError, invisible to host
+        // compile). Signatures are the JNI strings in this
+        // file; declarations are checked in the Java sources.
+        let platform = include_str!("../android/java/org/aether/CallPlatform.java");
+        let telecom = include_str!("../android/java/org/aether/AetherConnectionService.java");
+        let service = include_str!("../android/java/org/aether/CallService.java");
+        for declaration in [
+            "boolean ensureChannelGroups(Context",
+            "boolean registerAudioDeviceCallback(Context",
+            "boolean requestCallAudioFocus(Context",
+            "void abandonCallAudioFocus(Context",
+            "boolean requestRingtoneAudioFocus(Context",
+            "void abandonRingtoneAudioFocus(Context",
+            "int setProximityWakeLock(Context context, boolean",
+            "String[] listAudioRoutes(Context",
+            "boolean selectAudioRoute(Context context, int",
+            "boolean bluetoothConnectGranted(Context",
+            "int updatePictureInPicture(Activity activity, boolean videoActive,",
+            "boolean enterPictureInPicture(Activity activity, boolean muted,",
+            "int aspectWidth, int aspectHeight, String callId",
+            "int batteryRepairState(Context",
+            "void dismissBatteryRepair(Context",
+            "boolean openBatteryOptimizationSettings(Context",
+            "nativeOnCallPlatformEvent(String kind, String arg)",
+            "CallAudioFocus.requestCallAudioFocus",
+            "CallAudioFocus.registerRouteListener",
+        ] {
+            assert!(
+                platform.contains(declaration),
+                "CallPlatform: {declaration}"
+            );
+        }
+        for declaration in [
+            "boolean ensurePhoneAccount(Context",
+            "boolean sync(Context context, String callId, String label,",
+            "boolean setAudioRoute(String callId, int routeMask)",
+            "boolean hasConnection()",
+            "ConcurrentHashMap",
+            "telecom-failed",
+        ] {
+            assert!(telecom.contains(declaration), "Telecom: {declaration}");
+        }
+        assert!(service.contains("void updateCallNotification(Context context, boolean muted,"));
+        assert!(service.contains("String hangup, String callId"));
+        // One focus owner: no direct focus requests outside
+        // CallAudioFocus.
+        assert!(!platform.contains("requestAudioFocus("));
+        assert!(!platform.contains("abandonAudioFocusRequest"));
+    }
+
+    #[test]
+    fn slice12_bluetooth_permission_is_on_demand_and_declared() {
+        // Declared in manifest list (exact-set test above
+        // pins XML + Cargo), never requested at startup, and
+        // CONNECT is not install-time (runtime on API 31+).
+        assert!(MANIFEST_PERMISSIONS.contains(&BLUETOOTH_CONNECT_PERMISSION));
+        assert!(MANIFEST_PERMISSIONS.contains(&BLUETOOTH_PERMISSION));
+        assert!(!RUNTIME_PERMISSIONS.contains(&BLUETOOTH_CONNECT_PERMISSION));
+        assert!(!INSTALL_TIME_PERMISSIONS.contains(&BLUETOOTH_CONNECT_PERMISSION));
+        assert!(INSTALL_TIME_PERMISSIONS.contains(&BLUETOOTH_PERMISSION));
+        assert_eq!(bluetooth_runtime_permission(30), None);
+        assert_eq!(
+            bluetooth_runtime_permission(31),
+            Some(BLUETOOTH_CONNECT_PERMISSION)
+        );
+        assert_eq!(
+            bluetooth_runtime_permission(37),
+            Some(BLUETOOTH_CONNECT_PERMISSION)
+        );
+        let manifest = include_str!("../android/AndroidManifest.xml");
+        assert!(
+            manifest.contains("android:maxSdkVersion=\"30\""),
+            "legacy BLUETOOTH must be capped at API 30"
+        );
+        // PiP + self-managed Telecom declarations.
+        assert!(manifest.contains("android:supportsPictureInPicture=\"true\""));
+        assert!(manifest.contains("org.aether.AetherConnectionService"));
+        assert!(manifest.contains("android.telecom.ConnectionService"));
+        assert!(manifest.contains("android.permission.BIND_TELECOM_CONNECTION_SERVICE"));
+    }
+
+    #[test]
+    fn slice12_channel_groups_match_java() {
+        // v3 grouped ids: Rust table and Java migration
+        // targets agree on family.
+        let java = include_str!("../android/java/org/aether/CallPlatform.java");
+        for (channel, group) in [
+            ("aether-call-v3", "calls"),
+            ("aether-incoming-calls-v3", "calls"),
+            ("aether-calls-v3", "calls"),
+            ("aether-wake-v3", "calls"),
+            ("aether-messages-v3", "messages"),
+            ("aether-contact-requests-v3", "messages"),
+            ("aether-sos-v3", "messages"),
+            ("aether-location-alerts-v3", "messages"),
+            ("aether-reminders-v3", "messages"),
+            ("aether-push-watch-v3", "sync"),
+            ("aether-gms-wake-v3", "sync"),
+        ] {
+            assert_eq!(
+                slice12::channel_group_for(channel),
+                Some(group),
+                "{channel}"
+            );
+        }
+        for migrated in [
+            "aether-call-v3",
+            "aether-incoming-calls-v3",
+            "aether-wake-v3",
+            "aether-sos-v3",
+            "aether-push-watch-v3",
+            "aether-gms-wake-v3",
+        ] {
+            assert!(java.contains(migrated), "migration target {migrated}");
+        }
+        assert_eq!(slice12::channel_group_for("aether-call"), None);
+        assert_eq!(slice12::channel_group_for("unknown"), None);
+        for group in ["GROUP_CALLS", "GROUP_MESSAGES", "GROUP_SYNC"] {
+            assert!(
+                java.contains(group),
+                "CallPlatform.java must define {group}"
+            );
+        }
     }
 
     #[test]

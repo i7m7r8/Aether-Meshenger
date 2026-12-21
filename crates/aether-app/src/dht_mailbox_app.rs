@@ -131,7 +131,7 @@ use crate::{
     ensure_conversation, ensure_download_placeholder, finalize_partial_inner, handle_custom_frame,
     inbound_envelope_allowed, is_blocked, key_rotation_app, leave_app, now_millis,
     peer_may_use_mailbox, refresh_messages_from_event_loop, rendezvous_app, sos_app,
-    touch_conversation, unarchive_on_message, view_once_app,
+    touch_conversation, transfer_offer_app, unarchive_on_message, view_once_app,
 };
 
 /// Encrypted-store keys. All sender books go through
@@ -213,8 +213,8 @@ const ACK_CONCURRENCY: usize = 16;
 /// (peer, epoch, slot, message id). Memory-only by
 /// design: process death mid-ack leaves the manifest
 /// live and the next poll's dedupe branch re-acks.
-fn acks_in_flight() -> &'static Mutex<HashSet<(String, u64, u8, Uuid)>> {
-    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<(String, u64, u8, Uuid)>>> =
+fn acks_in_flight() -> &'static Mutex<HashSet<(String, String, u64, u8, Uuid)>> {
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<(String, String, u64, u8, Uuid)>>> =
         std::sync::OnceLock::new();
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -225,7 +225,7 @@ fn acks_in_flight() -> &'static Mutex<HashSet<(String, u64, u8, Uuid)>> {
 /// concurrent one would only CAS-race it.
 #[allow(clippy::too_many_arguments)]
 fn spawn_ack(
-    dht: aether_p2p::RendezvousDht,
+    dht: aether_p2p::SharedDhtStore,
     secret: [u8; 32],
     peer: String,
     local: String,
@@ -234,7 +234,7 @@ fn spawn_ack(
     message_id: Uuid,
     now: u64,
 ) {
-    let claim = (peer.clone(), epoch, slot, message_id);
+    let claim = (peer.clone(), local.clone(), epoch, slot, message_id);
     let claimed = acks_in_flight()
         .lock()
         .is_ok_and(|mut guard| guard.insert(claim.clone()));
@@ -248,7 +248,8 @@ fn spawn_ack(
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(ACK_CONCURRENCY)))
             .clone();
         let _permit = semaphore.acquire_owned().await.ok();
-        let _ = ack_manifest_slot(&dht, &secret, &peer, &local, epoch, slot, message_id, now).await;
+        let _ =
+            ack_manifest_slot(&*dht, &secret, &peer, &local, epoch, slot, message_id, now).await;
         if let Ok(mut guard) = acks_in_flight().lock() {
             guard.remove(&claim);
         }
@@ -454,6 +455,29 @@ pub(crate) fn is_published(state: &AppState, message_id: Uuid) -> bool {
         .any(|entry| entry.message_id == message_id && !entry.is_expired(now))
 }
 
+/// slice15: the subset of `message_ids` with a live DHT
+/// mailbox deposit, one outbox load for the whole set
+/// (global queued surface counts stages without N loads).
+pub(crate) fn published_ids(
+    state: &AppState,
+    message_ids: &[Uuid],
+) -> std::collections::HashSet<Uuid> {
+    if message_ids.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let now = now_millis();
+    let book = load_outbox(state);
+    message_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            book.entries
+                .iter()
+                .any(|entry| entry.message_id == *id && !entry.is_expired(now))
+        })
+        .collect()
+}
+
 /// Whether any of `message_ids` already has a live DHT
 /// mailbox deposit (one outbox load for the whole set —
 /// the retry chip asks once per refresh, not per row).
@@ -493,12 +517,59 @@ fn keeper_env(state: &AppState) -> StorageCheckEnv {
 /// item. No-op (false) with DHT off, without a session
 /// secret, for non-direct conversations, or when all
 /// manifest slots for this contact are in flight.
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) async fn publish_queued(
     state: &Arc<AppState>,
     message: &Message,
     peer_id: &str,
 ) -> bool {
+    publish_queued_inner(state, message, peer_id, None).await
+}
+
+/// Synchronous publish against an explicit store: the
+/// simulation gate's send path. Same choke point, same
+/// keeper registration; only the store differs. Must not
+/// be called from inside `state`'s runtime.
+pub(crate) fn publish_queued_once(
+    state: &Arc<AppState>,
+    message: &Message,
+    peer_id: &str,
+    store: &aether_p2p::SharedDhtStore,
+) -> bool {
+    state.runtime.block_on(publish_queued_inner(
+        state,
+        message,
+        peer_id,
+        Some(store.clone()),
+    ))
+}
+
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
+async fn publish_queued_inner(
+    state: &Arc<AppState>,
+    message: &Message,
+    peer_id: &str,
+    injected_store: Option<aether_p2p::SharedDhtStore>,
+) -> bool {
+    // slice9 R3: single choke point — held/paused outgoing
+    // files never deposit to the DHT before Accept, on any
+    // caller path.
+    let record_kind = state
+        .store
+        .get_message(&message.id.to_string())
+        .ok()
+        .flatten()
+        .map(|record| record.kind.clone())
+        .unwrap_or_default();
+    if transfer_offer_app::any_held(state, message.id)
+        || transfer_offer_app::outgoing_paused(state, message.id)
+        || !transfer_offer_app::outgoing_bytes_allowed(state, peer_id, message.id, &record_kind)
+    {
+        info!(
+            "dht mailbox deposit {} held until accept; not depositing",
+            message.id
+        );
+        return false;
+    }
     if !state.dht_enabled() || is_blocked(state, peer_id) {
         // Named, never silent: a queued row whose deposit
         // cannot start must say why in diagnostics instead
@@ -595,12 +666,18 @@ pub(crate) async fn publish_queued(
     if ttl == 0 {
         return false;
     }
-    let Some(dht) = rendezvous_app::dht_client(state) else {
-        warn!(
-            "dht mailbox deposit {} for {peer_id} not started: rendezvous DHT client unavailable",
-            message.id
-        );
-        return false;
+    let dht: aether_p2p::SharedDhtStore = match injected_store {
+        Some(store) => store,
+        None => match rendezvous_app::dht_client(state) {
+            Some(client) => Arc::new(client),
+            None => {
+                warn!(
+                    "dht mailbox deposit {} for {peer_id} not started: rendezvous DHT client unavailable",
+                    message.id
+                );
+                return false;
+            }
+        },
     };
     // Wake in parallel with the deposit, not only after
     // it: push delivery (GMS/distributor) is often slower
@@ -628,7 +705,7 @@ pub(crate) async fn publish_queued(
         None => Box::new(std::io::Cursor::new(payload.clone())),
     };
     match publish_payload_streaming(
-        &dht,
+        &*dht,
         MailboxStreamingDeposit {
             secret: &*secret,
             from_peer: &state.local_peer_id,
@@ -639,6 +716,13 @@ pub(crate) async fn publish_queued(
             now_millis: now,
             ttl_millis: ttl,
             last_seq,
+            // slice9 residual: direct media deposits declare
+            // the exact media kind in the manifest so the
+            // recipient can skip a held file pre-Accept;
+            // envelope deposits stay legacy (None).
+            media_kind: media
+                .as_ref()
+                .map(|source| source.header.media_kind.as_str()),
         },
         &mut reader,
     )
@@ -916,6 +1000,7 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
     tokio::spawn(async move {
         loop {
             if let Some(dht) = rendezvous_app::dht_client(&state) {
+                let dht: aether_p2p::SharedDhtStore = Arc::new(dht);
                 // Fetch FIRST: a wake ping / foreground
                 // return means a message is waiting, and
                 // housekeeping (drain, ack retire, keeper
@@ -939,10 +1024,10 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
                     };
                 if housekeeping_due {
                     LAST_HOUSEKEEPING_MILLIS.store(now, Ordering::SeqCst);
-                    drain_pending_rotation_deposits(&state, &dht).await;
-                    drain_pending_leave_deposits(&state, &dht).await;
+                    drain_pending_rotation_deposits(&state, &*dht).await;
+                    drain_pending_leave_deposits(&state, &*dht).await;
                     maintain_outbox(&state, &dht).await;
-                    keeper_tick(&state, &dht).await;
+                    keeper_tick(&state, &*dht).await;
                 }
                 if landed > 0 {
                     // A conversation is active: stay fast
@@ -965,6 +1050,36 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
     });
 }
 
+/// Synchronous single mailbox round against an explicit
+/// store: fetch first, then housekeeping (pending drains,
+/// ack retire, keeper), then wait for detached ack
+/// tombstones to land so the sender's next maintain round
+/// can retire them deterministically. The exact production
+/// poll phases, driven by the simulation gate; cadence
+/// statics are bypassed because the caller is the cadence.
+/// Returns deposits landed. Must not be called from inside
+/// `state`'s runtime.
+pub(crate) fn mailbox_round_once(
+    state: &Arc<AppState>,
+    store: &aether_p2p::SharedDhtStore,
+) -> usize {
+    state.runtime.block_on(async {
+        let landed = fetch_incoming(state, store).await;
+        drain_pending_rotation_deposits(state, &**store).await;
+        drain_pending_leave_deposits(state, &**store).await;
+        maintain_outbox(state, store).await;
+        keeper_tick(state, &**store).await;
+        // Detached acks: bounded wait for quiescence.
+        for _ in 0..500 {
+            if acks_in_flight().lock().is_ok_and(|guard| guard.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        landed
+    })
+}
+
 fn mark_message_outcome(state: &AppState, message_id: Uuid, status: &str) {
     if let Ok(Some(record)) = state.store.get_message(&message_id.to_string())
         && record.status == "queued"
@@ -977,7 +1092,7 @@ fn mark_message_outcome(state: &AppState, message_id: Uuid, status: &str) {
 /// is the keeper tick's job — this pass only reads
 /// manifest slots, so an ack is honoured before any
 /// re-seed could resurrect a delivered deposit.
-async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore) {
     let now = now_millis();
     let mut book = load_outbox(state);
     let mut seed_entries = load_seed_entries(state);
@@ -1016,7 +1131,7 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht)
         joins.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok()?;
             let slot_state = read_manifest_slot(
-                &dht,
+                &*dht,
                 &*secret,
                 &local,
                 &entry.to_peer,
@@ -1050,7 +1165,7 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht)
 /// each deposit. Runs inside the mailbox poll (once a
 /// minute); `assess` decides what is due, so a healthy
 /// deposit costs no DHT traffic most ticks.
-async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+async fn keeper_tick(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore) {
     let now = now_millis();
     let mut book = load_outbox(state);
     let mut seed_entries = load_seed_entries(state);
@@ -1155,7 +1270,7 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
 }
 
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
-async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) -> usize {
+async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore) -> usize {
     let now = now_millis();
     let epoch = mailbox_epoch(now);
     let mut inbox = load_inbox(state);
@@ -1195,7 +1310,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                 joins.spawn(async move {
                     let _permit = semaphore.acquire_owned().await.ok()?;
                     let slot_state = read_manifest_slot(
-                        &dht,
+                        &*dht,
                         &*secret,
                         &peer,
                         &local,
@@ -1346,6 +1461,24 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             }
             continue;
         }
+        if hit.manifest.kind == MailboxPayloadKind::MediaBytes
+            && !transfer_offer_app::dht_download_wanted_for(
+                state,
+                &hit.peer,
+                hit.manifest.message_id,
+                hit.manifest.media_kind.as_deref(),
+            )
+        {
+            // slice9: held file deposit (known offered/
+            // paused/declined entry, or a manifest declaring
+            // `file` with no entry yet from a capable/
+            // unknown sender): do not download or spool it
+            // before Accept; no ack, retry after the entry
+            // goes Active. Legacy manifests (no media kind)
+            // and non-file kinds download once and park at
+            // ingest instead.
+            continue;
+        }
         if hit.manifest.kind == MailboxPayloadKind::MediaBytes {
             // One spool download per message id per round:
             // the same deposit visible in two slots/epochs
@@ -1370,7 +1503,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             media_fetches.spawn(async move {
                 let _permit = media_semaphore.acquire_owned().await.ok();
                 let downloaded = download_media_deposit(
-                    &data_dir, &local, &dht, &secret, &peer, epoch, &manifest,
+                    &data_dir, &local, &*dht, &secret, &peer, epoch, &manifest,
                 )
                 .await;
                 (action_index, downloaded)
@@ -1400,7 +1533,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             .unwrap_or(1);
             let _bytes = byte_semaphore.acquire_many_owned(kib).await.ok();
             let fetched = fetch_payload(
-                &dht,
+                &*dht,
                 &secret,
                 &peer,
                 &local,
@@ -1780,7 +1913,7 @@ fn ingest(
 async fn download_media_deposit(
     data_dir: &std::path::Path,
     local_peer_id: &str,
-    dht: &aether_p2p::RendezvousDht,
+    dht: &dyn aether_p2p::DhtRecordStore,
     secret: &[u8; 32],
     peer: &str,
     epoch: u64,
@@ -1893,6 +2026,27 @@ fn ingest_media_spool(
         sent_millis: header.sent_millis,
         album: header.album.clone(),
     };
+    // slice9 falsify (DHT bypass): a deposited file is
+    // held to the live receiver gate. Capable/unknown
+    // sender with no accepted entry: park as a waiting
+    // offer and refuse finalize (spool removed by the
+    // caller, deposit unacked until Accept + re-fetch).
+    if !transfer_offer_app::dht_file_admitted(
+        state,
+        peer,
+        header.transfer_id,
+        &header.media_kind,
+        &header.file_name,
+        &header.blake3_hex,
+        header.size_bytes,
+        &header.conversation_id,
+    ) {
+        info!(
+            "dht mailbox file {} held until accept; not finalizing",
+            header.transfer_id
+        );
+        return IngestOutcome::Refused;
+    }
     // In-progress row first (id == transfer/message id),
     // exactly as the live header path, so finalize updates
     // that row and a failed finalize retries into it.
@@ -2194,59 +2348,94 @@ pub(crate) fn deposit_contact_frame(
     conversation_id: Uuid,
     frame: &CustomFrame,
 ) {
+    let state = state.clone();
+    let peer_id = peer_id.to_string();
+    let frame = frame.clone();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        deposit_contact_frame_async(&state, &peer_id, conversation_id, &frame, None).await;
+    });
+}
+
+/// Synchronous contact-frame deposit against an explicit
+/// store: the simulation gate's accept path, modelling the
+/// node task's direct-dial failure exactly (that failure is
+/// the only production trigger for this deposit). Returns
+/// whether the deposit registered. Must not be called from
+/// inside `state`'s runtime.
+pub(crate) fn deposit_contact_frame_once(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    conversation_id: Uuid,
+    frame: &CustomFrame,
+    store: &aether_p2p::SharedDhtStore,
+) -> bool {
+    state.runtime.block_on(deposit_contact_frame_async(
+        state,
+        peer_id,
+        conversation_id,
+        frame,
+        Some(store.clone()),
+    ))
+}
+
+async fn deposit_contact_frame_async(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    conversation_id: Uuid,
+    frame: &CustomFrame,
+    injected_store: Option<aether_p2p::SharedDhtStore>,
+) -> bool {
     if !state.dht_enabled()
         || peer_id == state.local_peer_id
         || is_blocked(state, peer_id)
         || !state.session.has_session(peer_id)
         || !matches!(frame.kind.as_str(), "contact_request" | "contact_accept")
     {
-        return;
+        return false;
     }
     let envelope =
         Envelope::for_custom(state.local_peer_id.clone(), conversation_id, frame.clone());
     let Ok(payload) = serde_json::to_vec(&envelope) else {
-        return;
+        return false;
     };
     let message_id = contact_deposit_id(frame, peer_id);
-    if load_outbox(state).contains(message_id) {
-        return;
+    let book = load_outbox(state);
+    if book.contains(message_id) {
+        return true;
     }
-    let state = state.clone();
-    let peer_id = peer_id.to_string();
-    let runtime = state.runtime.handle().clone();
-    runtime.spawn(async move {
-        let book = load_outbox(&state);
-        if book.contains(message_id) {
-            return;
-        }
-        let Some(slot) = book.free_slot_at(&peer_id, now_millis()) else {
-            info!("dht mailbox slots full for {peer_id}; contact frame not deposited");
-            wake_recipient(&state, &peer_id);
-            return;
-        };
-        let Some(dht) = rendezvous_app::dht_client(&state) else {
-            return;
-        };
-        let registered = publish_and_register_deposit(
-            &state,
-            &dht,
-            DepositPublish {
-                message_id,
-                recipient: &peer_id,
-                payload,
-                kind: MailboxPayloadKind::Envelope,
-                label: "contact",
-                slot,
-                last_seq: 0,
-                ttl_millis: DEFAULT_MAILBOX_TTL_MILLIS,
-                superseded_ids: &[],
-            },
-        )
-        .await;
-        if registered {
-            wake_recipient(&state, &peer_id);
-        }
-    });
+    let Some(slot) = book.free_slot_at(peer_id, now_millis()) else {
+        info!("dht mailbox slots full for {peer_id}; contact frame not deposited");
+        wake_recipient(state, peer_id);
+        return false;
+    };
+    let dht: aether_p2p::SharedDhtStore = match injected_store {
+        Some(store) => store,
+        None => match rendezvous_app::dht_client(state) {
+            Some(client) => Arc::new(client),
+            None => return false,
+        },
+    };
+    let registered = publish_and_register_deposit(
+        state,
+        &*dht,
+        DepositPublish {
+            message_id,
+            recipient: peer_id,
+            payload,
+            kind: MailboxPayloadKind::Envelope,
+            label: "contact",
+            slot,
+            last_seq: 0,
+            ttl_millis: DEFAULT_MAILBOX_TTL_MILLIS,
+            superseded_ids: &[],
+        },
+    )
+    .await;
+    if registered {
+        wake_recipient(state, peer_id);
+    }
+    registered
 }
 
 /// One frame deposit to publish + register with the keeper.
@@ -2270,7 +2459,7 @@ struct DepositPublish<'a> {
 /// `true` when registered (or already in flight).
 async fn publish_and_register_deposit(
     state: &Arc<AppState>,
-    dht: &aether_p2p::RendezvousDht,
+    dht: &dyn aether_p2p::DhtRecordStore,
     deposit: DepositPublish<'_>,
 ) -> bool {
     let DepositPublish {
@@ -2302,6 +2491,10 @@ async fn publish_and_register_deposit(
             now_millis: now,
             ttl_millis: ttl,
             last_seq,
+            // slice9 residual: frame deposits (contact/SOS/
+            // call-signal/gossip/leave) are never direct
+            // media; legacy manifest shape (None).
+            media_kind: None,
         },
         &mut reader,
     )
@@ -2476,7 +2669,10 @@ pub(crate) fn queue_key_rotation_deposit(
 /// keeper-owned) within one poll interval. Entries stay
 /// pending while slots are full or no session exists yet;
 /// expired/blocked/already-registered entries drop.
-async fn drain_pending_rotation_deposits(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+async fn drain_pending_rotation_deposits(
+    state: &Arc<AppState>,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
     let now = now_millis();
     let pending = load_pending_rotation_deposits(state);
     if pending.is_empty() {
@@ -2631,7 +2827,7 @@ pub(crate) fn queue_leave_deposit(state: &AppState, frame: &CustomFrame, recipie
 /// keeper-owned) within one poll interval. Entries stay
 /// pending while slots are full or no session exists yet;
 /// expired/blocked/already-registered entries drop.
-async fn drain_pending_leave_deposits(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+async fn drain_pending_leave_deposits(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore) {
     let now = now_millis();
     let pending = load_pending_leave_deposits(state);
     if pending.is_empty() {

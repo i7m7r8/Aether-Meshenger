@@ -38,6 +38,14 @@ static LOCK: Mutex<LockState> = Mutex::new(LockState {
     locked: false,
     backgrounded_at_millis: None,
 });
+
+/// slice12: whether the PIN lock screen is currently
+/// engaged. PiP must not arm while locked (remote video
+/// would float over the lock screen).
+#[must_use]
+pub fn is_locked() -> bool {
+    LOCK.lock().is_ok_and(|guard| guard.locked)
+}
 /// Biometric prompt already shown for this lock episode, so
 /// cancelling it falls back to the PIN pad instead of
 /// re-prompting every tick.

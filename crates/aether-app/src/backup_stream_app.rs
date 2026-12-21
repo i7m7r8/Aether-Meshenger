@@ -387,7 +387,12 @@ pub(crate) fn export_streaming<W: Write>(
         extra: extra.clone(),
     };
     let mut out = ChunkWriter::new(writer, passphrase)?;
-    write_record(&mut out, RECORD_META, &serde_json::to_vec(&meta)?)?;
+    // Scrub never-export fields (TURN URL/username/credential
+    // in the settings copy) from meta too; store rows are
+    // filtered inside `for_each_backup_row` itself.
+    let mut meta_json = serde_json::to_value(&meta)?;
+    aether_store::scrub_archive_row(&mut meta_json);
+    write_record(&mut out, RECORD_META, &serde_json::to_vec(&meta_json)?)?;
 
     // Media first (see module docs). Metadata list only; file
     // bytes stream.
@@ -461,14 +466,19 @@ pub(crate) fn export_streaming<W: Write>(
     }
 
     let (mut contacts, mut conversations, mut messages) = (0u64, 0u64, 0u64);
-    let records = store
+    let mut written_records = 0u64;
+    store
         .for_each_backup_row(|table, key, json| -> anyhow::Result<()> {
+            // Never-export rows/fields were already filtered
+            // by the store (`archive_filter`); every row seen
+            // here is written and counted.
             match table {
                 "contacts" => contacts += 1,
                 "conversations" => conversations += 1,
                 "messages" => messages += 1,
                 _ => {}
             }
+            written_records += 1;
             let mut payload = Vec::with_capacity(2 + table.len() + 4 + key.len() + json.len());
             payload.extend_from_slice(
                 &u16::try_from(table.len())
@@ -485,7 +495,8 @@ pub(crate) fn export_streaming<W: Write>(
             payload.extend_from_slice(json);
             write_record(&mut out, RECORD_ROW, &payload)
         })
-        .map_err(|e| anyhow::anyhow!("{e}"))? as u64;
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let records = written_records;
 
     let end = BackupEnd {
         records,
@@ -572,17 +583,22 @@ impl ExpectedBackup {
         Ok(())
     }
 
+    /// `observed` is the post-filter summary counts (what
+    /// restore will actually write), not the file's raw End
+    /// counts: an old archive's never-export rows are dropped
+    /// on import, so preview and confirm must agree on the
+    /// filtered totals.
     fn check_end(
         &self,
-        end: &BackupEnd,
+        observed: &BackupEnd,
         reg_lock: Option<&RegistrationLockRecord>,
     ) -> anyhow::Result<()> {
-        if end.records != self.records
-            || end.contacts != self.contacts
-            || end.conversations != self.conversations
-            || end.messages != self.messages
-            || end.media_files != self.media_files
-            || end.media_bytes != self.media_bytes
+        if observed.records != self.records
+            || observed.contacts != self.contacts
+            || observed.conversations != self.conversations
+            || observed.messages != self.messages
+            || observed.media_files != self.media_files
+            || observed.media_bytes != self.media_bytes
             || reg_lock != self.reg_lock.as_ref()
         {
             anyhow::bail!("backup file changed since it was previewed — pick it again");
@@ -993,7 +1009,12 @@ fn scan<R: Read>(
     let mut reader = ChunkReader::new(reader, passphrase)?;
     let mut meta: Option<BackupMeta> = None;
     let mut restored: HashMap<String, String> = HashMap::new();
+    // Summary counters count only rows restore will write
+    // (post never-export filter); file counters count every
+    // row in the stream for the End-record verification.
     let (mut records, mut contacts, mut conversations, mut messages) = (0u64, 0u64, 0u64, 0u64);
+    let (mut file_records, mut file_contacts, mut file_conversations, mut file_messages) =
+        (0u64, 0u64, 0u64, 0u64);
     let (mut media_files, mut media_bytes) = (0u64, 0u64);
     let mut media_bytes_to_write = 0u64;
     let mut counted_media: HashSet<String> = HashSet::new();
@@ -1007,8 +1028,14 @@ fn scan<R: Read>(
         };
         match record_type {
             RECORD_META if phase == 0 => {
-                let parsed: BackupMeta =
+                // Import-side never-export scrub: an old
+                // archive's meta settings still carry the TURN
+                // URL/username/credential; they must not be
+                // restored onto this device.
+                let mut meta_json: serde_json::Value =
                     serde_json::from_slice(&read_payload(&mut reader, payload_len)?)?;
+                aether_store::scrub_archive_row(&mut meta_json);
+                let parsed: BackupMeta = serde_json::from_value(meta_json)?;
                 if parsed.version == 0 || parsed.version > crate::BACKUP_VERSION {
                     anyhow::bail!("unsupported backup version {}", parsed.version);
                 }
@@ -1090,45 +1117,78 @@ fn scan<R: Read>(
                 let key = std::str::from_utf8(&payload[key_start..key_start + key_len])
                     .map_err(|_| anyhow::anyhow!("backup row has a non-UTF8 record key"))?;
                 let json = &payload[key_start + key_len..];
+                // Import-side never-export filter: rows from an
+                // old/hostile archive (push_state private keys,
+                // app_lock_pin, linked-device book, …) are
+                // dropped — not counted in the summary, not
+                // written. The store writer drops them too;
+                // filtering here keeps preview counts honest.
+                let allowed = aether_store::archive_row_allowed(table, key);
+                let overflow = || {
+                    anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
+                };
                 match table {
                     "contacts" => {
-                        contacts = contacts.checked_add(1).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "backup decryption failed: wrong passphrase or corrupt file"
-                            )
-                        })?;
+                        file_contacts = file_contacts.checked_add(1).ok_or_else(overflow)?;
                     }
                     "conversations" => {
-                        conversations = conversations.checked_add(1).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "backup decryption failed: wrong passphrase or corrupt file"
-                            )
-                        })?;
+                        file_conversations =
+                            file_conversations.checked_add(1).ok_or_else(overflow)?;
                     }
                     "messages" => {
-                        messages = messages.checked_add(1).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "backup decryption failed: wrong passphrase or corrupt file"
-                            )
-                        })?;
-                    }
-                    "settings" => saw_settings_row = true,
-                    "app_state" if key == registration_lock_app::APP_STATE_REGISTRATION_LOCK => {
-                        reg_lock = serde_json::from_slice::<RegistrationLockRecord>(json)
-                            .ok()
-                            .filter(RegistrationLockRecord::gates_registration);
+                        file_messages = file_messages.checked_add(1).ok_or_else(overflow)?;
                     }
                     _ => {}
                 }
-                records = records.checked_add(1).ok_or_else(|| {
-                    anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
-                })?;
-                if let Some(writer) = row_writer.as_mut() {
+                file_records = file_records.checked_add(1).ok_or_else(overflow)?;
+                if allowed {
+                    match table {
+                        "contacts" => {
+                            contacts = contacts.checked_add(1).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "backup decryption failed: wrong passphrase or corrupt file"
+                                )
+                            })?;
+                        }
+                        "conversations" => {
+                            conversations = conversations.checked_add(1).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "backup decryption failed: wrong passphrase or corrupt file"
+                                )
+                            })?;
+                        }
+                        "messages" => {
+                            messages = messages.checked_add(1).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "backup decryption failed: wrong passphrase or corrupt file"
+                                )
+                            })?;
+                        }
+                        "settings" => saw_settings_row = true,
+                        "app_state"
+                            if key == registration_lock_app::APP_STATE_REGISTRATION_LOCK =>
+                        {
+                            reg_lock = serde_json::from_slice::<RegistrationLockRecord>(json)
+                                .ok()
+                                .filter(RegistrationLockRecord::gates_registration);
+                        }
+                        _ => {}
+                    }
+                    records = records.checked_add(1).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "backup decryption failed: wrong passphrase or corrupt file"
+                        )
+                    })?;
+                }
+                if allowed && let Some(writer) = row_writer.as_mut() {
                     if table == "media" {
-                        // Repoint at the restored file, or clear
-                        // the path honestly when the bytes were
-                        // not in the backup and the old path does
-                        // not exist on this device.
+                        // Repoint at the file restored in this
+                        // pass, or clear the path: an
+                        // archive-supplied local_path is the
+                        // exporting device's filesystem layout
+                        // and is never trusted, even when a
+                        // coincidentally-existing file sits
+                        // there on this device.
                         let mut value: serde_json::Value = serde_json::from_slice(json)?;
                         if let Some(object) = value.as_object_mut() {
                             let hash = object
@@ -1141,10 +1201,7 @@ fn scan<R: Read>(
                                     "local_path".to_string(),
                                     serde_json::Value::String(path.clone()),
                                 );
-                            } else if let Some(old) =
-                                object.get("local_path").and_then(serde_json::Value::as_str)
-                                && !Path::new(old).exists()
-                            {
+                            } else {
                                 object.insert("local_path".to_string(), serde_json::Value::Null);
                             }
                         }
@@ -1157,19 +1214,27 @@ fn scan<R: Read>(
             RECORD_END if phase == 1 || phase == 2 => {
                 let end: BackupEnd =
                     serde_json::from_slice(&read_payload(&mut reader, payload_len)?)?;
-                let observed = BackupEnd {
-                    records,
-                    contacts,
-                    conversations,
-                    messages,
+                let file_observed = BackupEnd {
+                    records: file_records,
+                    contacts: file_contacts,
+                    conversations: file_conversations,
+                    messages: file_messages,
                     media_files,
                     media_bytes,
                 };
-                if end != observed {
+                if end != file_observed {
                     anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file");
                 }
                 if let Some(expected) = expected {
-                    expected.check_end(&end, reg_lock.as_ref())?;
+                    let summary_observed = BackupEnd {
+                        records,
+                        contacts,
+                        conversations,
+                        messages,
+                        media_files,
+                        media_bytes,
+                    };
+                    expected.check_end(&summary_observed, reg_lock.as_ref())?;
                 }
                 phase = 3;
                 break;
@@ -1404,6 +1469,173 @@ mod tests {
                 .as_deref(),
             Some("peer-blob")
         );
+    }
+
+    #[test]
+    fn archive_filter_export_and_old_archive_import() {
+        // Export: device-bound rows/fields never enter the
+        // stream. Import of a hand-built pre-filter archive:
+        // the same rows/fields are dropped/scrubbed on restore
+        // and preview counts are the post-filter totals.
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let mut settings = SettingsRecord {
+            display_name: "Me".to_string(),
+            turn_url: "turn:turn.example.org:3478".to_string(),
+            turn_username: "TURN-USERNAME-MARKER".to_string(),
+            ..SettingsRecord::default()
+        };
+        settings.turn_credential = "TURN-CREDENTIAL-MARKER".into();
+        store.put_settings(&settings).unwrap();
+        store
+            .put_contact(&aether_store::ContactRecord {
+                peer_id: "peer-1".to_string(),
+                display_name: "Peer One".to_string(),
+                safety_number: None,
+                verified: false,
+                blocked: false,
+                push_endpoint: Some("yzpush1;fcm=PEER-PUSH-ENDPOINT-MARKER".to_string()),
+                created_millis: 1,
+            })
+            .unwrap();
+        for (key, marker) in [
+            ("push_state", "OWN-PUSH-STATE-MARKER"),
+            ("app_lock_pin", "APP-LOCK-PIN-VERIFIER-MARKER"),
+            ("linked_devices", "LINKED-DEVICE-ID-AND-NAME-MARKER"),
+            ("known_peers", "peer-blob"),
+        ] {
+            store.put_app_state(key, &marker.to_string()).unwrap();
+        }
+        let mut bytes = Vec::new();
+        let summary = export_streaming(
+            &store,
+            &identity(),
+            &ExtraSettings::default(),
+            "correct horse battery",
+            &mut bytes,
+        )
+        .unwrap();
+        // Exact: settings + contact + known_peers.
+        assert_eq!(summary.records, 3);
+        assert_eq!(summary.contacts, 1);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = test_store(dir2.path());
+        let restored = apply_streaming(
+            &store2,
+            Cursor::new(&bytes),
+            "correct horse battery",
+            Some(dir2.path()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(restored.records, 3);
+        assert_eq!(store2.settings().unwrap().turn_url, "");
+        assert_eq!(store2.settings().unwrap().turn_username, "");
+        assert_eq!(store2.settings().unwrap().turn_credential, "");
+        assert_eq!(
+            store2.get_contact("peer-1").unwrap().unwrap().push_endpoint,
+            None
+        );
+        for key in ["push_state", "app_lock_pin", "linked_devices"] {
+            assert!(
+                store2.get_app_state::<String>(key).unwrap().is_none(),
+                "{key} must not be restored"
+            );
+        }
+        assert_eq!(
+            store2
+                .get_app_state::<String>("known_peers")
+                .unwrap()
+                .as_deref(),
+            Some("peer-blob")
+        );
+
+        // Hand-built pre-filter archive: meta carries TURN,
+        // rows carry push_state + a contact push endpoint.
+        let meta = BackupMeta {
+            version: crate::BACKUP_VERSION,
+            created_at_millis: 42,
+            identity: identity().to_hex(),
+            settings,
+            extra: ExtraSettings::default(),
+        };
+        let row = |table: &str, key: &str, json: &str| {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&u16::try_from(table.len()).unwrap().to_be_bytes());
+            payload.extend_from_slice(table.as_bytes());
+            payload.extend_from_slice(&u32::try_from(key.len()).unwrap().to_be_bytes());
+            payload.extend_from_slice(key.as_bytes());
+            payload.extend_from_slice(json.as_bytes());
+            payload
+        };
+        let mut old = Vec::new();
+        let mut out = ChunkWriter::new(&mut old, "correct horse battery").unwrap();
+        write_record(&mut out, RECORD_META, &serde_json::to_vec(&meta).unwrap()).unwrap();
+        write_record(
+            &mut out,
+            RECORD_ROW,
+            &row("app_state", "push_state", "\"OWN-PUSH-STATE-MARKER\""),
+        )
+        .unwrap();
+        write_record(
+            &mut out,
+            RECORD_ROW,
+            &row(
+                "contacts",
+                "peer-1",
+                "{\"peer_id\":\"peer-1\",\"display_name\":\"Peer One\",\"safety_number\":null,\"verified\":false,\"blocked\":false,\"push_endpoint\":\"yzpush1;fcm=PEER-PUSH-ENDPOINT-MARKER\",\"created_millis\":1}",
+            ),
+        )
+        .unwrap();
+        write_record(
+            &mut out,
+            RECORD_ROW,
+            &row("app_state", "known_peers", "\"peer-blob\""),
+        )
+        .unwrap();
+        let end = BackupEnd {
+            records: 3,
+            contacts: 1,
+            conversations: 0,
+            messages: 0,
+            media_files: 0,
+            media_bytes: 0,
+        };
+        write_record(&mut out, RECORD_END, &serde_json::to_vec(&end).unwrap()).unwrap();
+        out.finish().unwrap();
+
+        // Preview counts are post-filter: contact + known_peers.
+        let (preview, _) = inspect_streaming(Cursor::new(&old), "correct horse battery").unwrap();
+        assert_eq!(preview.records, 2);
+        assert_eq!(preview.contacts, 1);
+        let expected =
+            ExpectedBackup::from_preview(&preview, None, estimate_restore_space(0, 0, 0, 0));
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = test_store(dir3.path());
+        let restored = apply_streaming(
+            &store3,
+            Cursor::new(&old),
+            "correct horse battery",
+            Some(dir3.path()),
+            Some(&expected),
+        )
+        .unwrap();
+        assert_eq!(restored.records, 2);
+        assert!(
+            store3
+                .get_app_state::<String>("push_state")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store3.get_contact("peer-1").unwrap().unwrap().push_endpoint,
+            None
+        );
+        // Meta settings were scrubbed on import (no settings
+        // row in the old archive, so meta settings apply).
+        assert_eq!(store3.settings().unwrap().turn_credential, "");
+        assert_eq!(store3.settings().unwrap().turn_url, "");
     }
 
     #[test]

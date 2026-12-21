@@ -132,7 +132,13 @@ mod tests {
     fn local_set_covers_gated_features() {
         // Features other slices gate on must be advertised,
         // or every peer would look Unsupported to us.
-        for feature in ["view_once", "disappearing_timer_sync", "group_typing"] {
+        for feature in [
+            "view_once",
+            "disappearing_timer_sync",
+            "group_typing",
+            "dag_epoch_key",
+            "transfer_holder_fetch", // wire-gate
+        ] {
             assert!(LOCAL_CAPABILITIES.contains(&feature), "{feature}");
         }
     }

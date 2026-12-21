@@ -2,18 +2,22 @@
 //! encrypted store (`app_state` key `channels_v2`), wire-frame
 //! dispatch, and honest EN/BN summaries for the Signal-style UI.
 //!
-//! Serverless honesty: public = signed DHT descriptor + link
-//! join, no directory/search index; no fixed subscriber
-//! limit (per-subscriber fan-out, reach adapts to members'
-//! devices and networks); view counts self-reported.
+//! Serverless honesty: public = hybrid-signed descriptor
+//! published as a chunked BEP 44 record under the channel id
+//! (`channel_dht_app`) + link-secret join, no
+//! directory/search index; private = nothing published, ever;
+//! no fixed subscriber limit (per-subscriber fan-out, reach
+//! adapts to members' devices and networks); view counts
+//! self-reported.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use aether_crypto::SecretString;
+use aether_messaging::channel_dht::joiner_state;
 use aether_messaging::channels_v2::{
     ChannelAction, ChannelFrame, ChannelMeta, ChannelRole, ChannelState, ChannelVisibility,
-    JoinPolicy,
+    JoinPolicy, SignedChannelDescriptor,
 };
 use aether_messaging::envelope::CustomFrame;
 use aether_store::Store;
@@ -155,6 +159,87 @@ pub fn remove_state(store: &Store, channel_id: &str) -> bool {
         save_book(store, &book);
     }
     removed
+}
+
+/// Seed local state from a fetched public descriptor (the
+/// joiner side): real title/policy/comments/owner, joiner not
+/// yet a subscriber, empty join secret. An existing state
+/// that already carries a join secret (we administer this
+/// channel) is never overwritten by a fetched descriptor.
+/// Returns the stored state.
+pub fn seed_from_descriptor(store: &Store, descriptor: &SignedChannelDescriptor) -> ChannelState {
+    let mut book = load_book(store);
+    if let Some(existing) = book.get(&descriptor.meta.channel_id)
+        && existing
+            .meta
+            .as_ref()
+            .is_some_and(|meta| !meta.join_secret.is_empty())
+    {
+        return existing.clone();
+    }
+    let mut seeded = joiner_state(descriptor);
+    // Keep any roster facts a previous seed/approval already
+    // taught us (subscribers/admins/bans/views); only the
+    // meta is refreshed from the verified descriptor.
+    if let Some(existing) = book.get(&descriptor.meta.channel_id) {
+        seeded.admins.extend(existing.admins.iter().cloned());
+        seeded
+            .subscribers
+            .extend(existing.subscribers.iter().cloned());
+        seeded.banned.clone_from(&existing.banned);
+        seeded.views.clone_from(&existing.views);
+        seeded
+            .reported_view_counts
+            .clone_from(&existing.reported_view_counts);
+    }
+    book.insert(descriptor.meta.channel_id.clone(), seeded.clone());
+    save_book(store, &book);
+    seeded
+}
+
+/// Mark the local peer subscribed after an approved join
+/// decision lands (the group key travels separately). No-op
+/// for unknown channels or banned peers.
+pub fn note_join_approved(store: &Store, channel_id: &str, local_peer: &str) -> bool {
+    update(store, channel_id, |channel| {
+        if channel.banned.contains(local_peer) {
+            return false;
+        }
+        channel.pending_join.remove(local_peer);
+        channel.subscribers.insert(local_peer.to_string());
+        true
+    })
+}
+
+/// Honest EN/BN line for a descriptor publish outcome.
+/// `stored_at == 0` reached nobody and must never read as
+/// published; private channels publish nothing by design.
+#[must_use]
+pub fn descriptor_publish_line(public: bool, stored_at: Option<u32>, bn: bool) -> String {
+    match (public, stored_at, bn) {
+        (false, _, true) => {
+            "প্রাইভেট চ্যানেল: DHT-তে কিছুই প্রকাশ করা হয় না। আগের পাবলিক বর্ণনা থাকলে তা মেয়াদ শেষে (সর্বোচ্চ ২ দিন) অকার্যকর হবে।"
+                .to_string()
+        }
+        (false, _, false) => {
+            "Private channel: nothing is published to the DHT. Any earlier public descriptor stops working at expiry (within 2 days)."
+                .to_string()
+        }
+        (true, Some(stored_at), true) if stored_at > 0 => format!(
+            "পাবলিক বর্ণনা DHT-তে প্রকাশিত ({stored_at}টি নোডে সংরক্ষিত)। লিংক/QR থাকলে যে কেউ চ্যানেলটি খুঁজে যোগদানের অনুরোধ পাঠাতে পারবেন; কোনো ডিরেক্টরি বা গ্লোবাল সার্চ নেই।"
+        ),
+        (true, Some(stored_at), false) if stored_at > 0 => format!(
+            "Public descriptor published to the DHT (stored at {stored_at} nodes). Anyone with the link/QR can find the channel and request to join; there is no directory or global search."
+        ),
+        (true, _, true) => {
+            "পাবলিক বর্ণনা এখনো DHT-তে পৌঁছায়নি — অনলাইনে থাকলে আবার চেষ্টা হবে। ততক্ষণ লিংক/QR দিয়েই যোগদান চলবে।"
+                .to_string()
+        }
+        (true, _, false) => {
+            "Public descriptor has not reached the DHT yet — it retries while you are online. Joining by link/QR still works meanwhile."
+                .to_string()
+        }
+    }
 }
 
 /// Join-decision frame to send the requester after an
@@ -319,6 +404,22 @@ mod tests {
         assert_eq!(frame.action, ChannelAction::JoinDecision);
         assert_eq!(frame.approved, Some(true));
         assert!(frame.join_secret.is_none());
+    }
+
+    #[test]
+    fn descriptor_publish_line_is_honest_en_bn() {
+        let en = descriptor_publish_line(true, Some(4), false);
+        assert!(en.contains("stored at 4 nodes"));
+        assert!(en.contains("no directory or global search"));
+        let bn = descriptor_publish_line(true, Some(4), true);
+        assert!(bn.contains("4টি নোডে"));
+        assert!(bn.contains("গ্লোবাল সার্চ নেই"));
+        // Stored nowhere never reads as published.
+        assert!(descriptor_publish_line(true, Some(0), false).contains("not reached"));
+        assert!(descriptor_publish_line(true, None, true).contains("পৌঁছায়নি"));
+        // Private publishes nothing, expiry stated honestly.
+        assert!(descriptor_publish_line(false, None, false).contains("nothing is published"));
+        assert!(descriptor_publish_line(false, None, true).contains("কিছুই প্রকাশ করা হয় না"));
     }
 
     #[test]
