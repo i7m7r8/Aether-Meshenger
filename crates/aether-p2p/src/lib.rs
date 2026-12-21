@@ -46,6 +46,10 @@ pub mod fragment;
 pub mod identity;
 pub mod node;
 pub mod port_mapping;
+// slice1: hidden-presence publish gate (listen-only mode).
+/// BEP 44 record-store seam + fake store (simulation gate).
+pub mod dht_store;
+pub mod presence_gate;
 pub mod protocol;
 pub mod relay;
 pub mod relay_discovery;
@@ -58,13 +62,18 @@ pub mod swarm_maintainer;
 pub mod swarm_topology;
 pub mod transport;
 
+// slice2: canonical purpose enum, trust cache/gate types,
+// socket-presence fusion.
 pub use connection_manager::{
-    ChannelPurpose, ConnectionManager, DialDecision, PeerLinkState, PeerTrust, channel_allowed,
+    ChannelPurpose, ConnectionManager, DialDecision, FusedPresence, HeartbeatPresence,
+    InboundAdmission, InboundTrustCache, PeerLinkState, PeerTrust, SOCKET_PRESENCE_HINT_MILLIS,
+    channel_allowed, fuse_presence,
 };
 pub use connectivity_checks::{
-    Candidate, CandidateKind, CandidatePair, CheckSession, FallbackStage, PairState, Role,
-    SimultaneousWindow, check_delay, form_pairs, pair_priority, role_for, simultaneous_window,
-};
+    Candidate, CandidateCounts, CandidateKind, CandidatePair, CheckSession, FallbackPlan,
+    FallbackStage, LiveRouteKind, PairState, Role, SimultaneousWindow, check_delay, form_pairs,
+    pair_priority, role_for, simultaneous_window,
+}; // slice8
 pub use dht::{
     BootstrapNodeHealth, DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_BOOTSTRAP_WINDOW,
     DHT_CACHE_MAX_TTL_SECS, DHT_RECORD_TTL_SECS, DHT_REQUEST_TIMEOUT, DHT_SOCKET_PORT,
@@ -72,9 +81,11 @@ pub use dht::{
     endpoint_data_for, probe_bootstrap_health, rotated_bootstrap_nodes,
 };
 pub use dht_value_policy::{
-    DHT_VALUE_POLICIES, DhtValueClass, DhtValuePolicy, ValueFreshness, ValuePriority,
-    ValueSetChanges, ValueSetTracker, freshness,
+    DHT_VALUE_POLICIES, DhtValueClass, DhtValuePolicy, PresenceRefcount, RefreshLedger,
+    ValueFreshness, ValuePriority, ValueSetChanges, ValueSetTracker, freshness, wake_burst_allowed,
 };
+// slice1: hidden-presence gate exports.
+pub use dht_store::{DhtRecordStore, DhtStoreFuture, FakeDhtStats, FakeDhtStore, SharedDhtStore};
 pub use dht6::{
     DHT6_SOCKET_PORT, Dht6Client, Dht6FindNode, Dht6Lookup, Dht6Node, KrpcResponse, MAX_DHT6_PEERS,
     encode_compact_nodes, encode_compact_peer, filter_candidates6, is_dialable_peer6,
@@ -87,16 +98,22 @@ pub use identity::{
     safety_number_from_fingerprints, safety_number_from_public_identity,
 };
 pub use iroh::{EndpointAddr, EndpointId};
-pub use node::{DialStageRecord, Node, NodeMode};
+pub use node::{DialIntent, DialStageRecord, Node, NodeMode, USER_INTENT_WINDOW}; // slice2
 pub use port_mapping::{
-    IgdControl, ManagedMapping, MappingProtocol, PortMapping, default_gateway_ipv4, lan_client_for,
-    map_port, map_port_managed, parse_default_gateway,
-};
+    ExternalClass, IgdControl, ManagedMapping, MappingProtocol, MappingSlots, PortMapping,
+    auxiliary_mapping_ports, classify_external, default_gateway_ipv4, lan_client_for, map_port,
+    map_port_managed, map_ports_managed, parse_default_gateway,
+}; // slice8
+pub use presence_gate::{PublishGate, PublishKind, hidden_publish_allowed};
 pub use protocol::{
     ALPN, AetherProtocol, CONNECTION_IDLE_TIMEOUT, HANDSHAKE_FRAME_MAGIC, HandshakeFrame,
-    IncomingFrame, MAX_INBOUND_CONNECTIONS, MAX_INBOUND_CONNECTIONS_PER_PEER, MAX_INBOUND_STREAMS,
-    MAX_OBSERVED_PEERS, MAX_STREAMS_PER_CONNECTION,
-};
+    InboundTrustGate, IncomingFrame, MAX_INBOUND_CONNECTIONS, MAX_INBOUND_CONNECTIONS_PER_PEER,
+    MAX_INBOUND_STREAMS, MAX_OBSERVED_PEERS, MAX_STREAMS_PER_CONNECTION,
+    MAX_UNKNOWN_BUFFERED_BYTES, MAX_UNKNOWN_FRAME_BYTES, MAX_UNKNOWN_STREAMS_PER_CONNECTION,
+    PeerConnectionDirection, PeerConnectionEvent, SIGNALLING_RESERVED_STREAMS_GLOBAL,
+    SIGNALLING_RESERVED_STREAMS_PER_CONNECTION, STREAM_PURPOSE_HEADER_BYTES, STREAM_PURPOSE_MAGIC,
+    parse_purpose_header, purpose_header, write_purpose_header,
+}; // slice2
 pub use relay::{
     FallbackPlanner, MAX_RELAY_DATAGRAM_BYTES, MAX_RELAY_PLAINTEXT_BYTES, NatKind,
     RELAY_PROTOCOL_VERSION, RelayAction, RelayAudience, RelayCandidate, RelayCapability,

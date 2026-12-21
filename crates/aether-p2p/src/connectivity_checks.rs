@@ -66,6 +66,13 @@ pub enum CandidateKind {
     Reflexive,
     /// Predicted next NAT mapping (port-prediction window).
     Predicted,
+    // slice8: router mapping whose external address is
+    // private/CGNAT (double NAT): real on the parent LAN,
+    // dead from the internet. Demoted below reflexive and
+    // predicted so it is never ranked first, kept above
+    // relay because a same-parent-LAN peer can still use it
+    // without spending a volunteer's bandwidth.
+    MappedDemoted,
     /// Volunteer peer relay (the TURN-equivalent stage).
     Relay,
 }
@@ -82,6 +89,7 @@ impl CandidateKind {
             Self::Mapped => 110,
             Self::Reflexive => 100,
             Self::Predicted => 60,
+            Self::MappedDemoted => 40, // slice8
             Self::Relay => 0,
         }
     }
@@ -504,7 +512,221 @@ fn stage_allows(stage: FallbackStage, kind: CandidateKind) -> bool {
             CandidateKind::Host | CandidateKind::Mapped | CandidateKind::Reflexive
         ),
         FallbackStage::Spray => kind != CandidateKind::Relay,
+        // slice8: MappedDemoted only joins at Spray stage
+        // (stage_allows Direct excludes it by construction).
         FallbackStage::Relay | FallbackStage::Deposit => true,
+    }
+}
+
+// slice8: candidate counts, route kind, deadline-driven plan.
+/// Candidate counts by kind (diagnostics: stage + counts,
+/// never addresses).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CandidateCounts {
+    pub host: u32,
+    pub mapped: u32,
+    /// Subset of `mapped` whose external address is
+    /// private/CGNAT (double NAT, demoted). Diagnostics can
+    /// name double-NAT instead of reporting a healthy mapped
+    /// candidate; not added into `total` (already in mapped).
+    pub mapped_demoted: u32,
+    pub reflexive: u32,
+    pub predicted: u32,
+    pub relay: u32,
+}
+
+impl CandidateCounts {
+    #[must_use]
+    pub fn total(self) -> u32 {
+        self.host + self.mapped + self.reflexive + self.predicted + self.relay
+    }
+    fn note(&mut self, kind: CandidateKind) {
+        match kind {
+            CandidateKind::Host => self.host += 1,
+            CandidateKind::Mapped => self.mapped += 1,
+            CandidateKind::MappedDemoted => {
+                self.mapped += 1;
+                self.mapped_demoted += 1;
+            }
+            CandidateKind::Reflexive => self.reflexive += 1,
+            CandidateKind::Predicted => self.predicted += 1,
+            CandidateKind::Relay => self.relay += 1,
+        }
+    }
+}
+
+/// Live route actually carrying traffic (UI indicator).
+/// `Turn` is only ever a user-configured TURN server —
+/// Aether operates none; `PeerRelay` is a consenting
+/// volunteer. (slice8)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveRouteKind {
+    Direct,
+    Turn,
+    PeerRelay,
+    Deposit,
+    Unknown,
+}
+
+impl LiveRouteKind {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Turn => "turn",
+            Self::PeerRelay => "peer-relay",
+            Self::Deposit => "deposit",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl CheckSession {
+    /// Remote candidate counts by kind, deduplicated by
+    /// address (pairs multiply addresses; counts must not).
+    #[must_use]
+    pub fn remote_counts(&self) -> CandidateCounts {
+        let mut counts = CandidateCounts::default();
+        let mut seen: Vec<SocketAddr> = Vec::new();
+        for pair in &self.pairs {
+            if !seen.contains(&pair.remote.addr) {
+                seen.push(pair.remote.addr);
+                counts.note(pair.remote.kind);
+            }
+        }
+        counts
+    }
+
+    /// Route of the nominated pair, if any.
+    #[must_use]
+    pub fn route_kind(&self) -> LiveRouteKind {
+        match self.nominated() {
+            Some(pair) if pair.remote.kind == CandidateKind::Relay => LiveRouteKind::PeerRelay,
+            Some(_) => LiveRouteKind::Direct,
+            None if self.stage == FallbackStage::Deposit => LiveRouteKind::Deposit,
+            None => LiveRouteKind::Unknown,
+        }
+    }
+
+    /// Mark every live pair of the current stage failed
+    /// (the transport reported the whole stage's dial dead;
+    /// iroh probes paths inside one connect, so per-pair
+    /// outcomes are not individually observable — this is
+    /// the honest granularity). Advances the stage.
+    pub fn fail_current_stage(&mut self) -> Option<FallbackStage> {
+        let stage = self.stage;
+        for pair in &mut self.pairs {
+            if stage_allows(stage, pair.remote.kind)
+                && matches!(pair.state, PairState::Waiting | PairState::InProgress)
+            {
+                pair.state = PairState::Failed;
+            }
+        }
+        self.advance_stage_if_exhausted()
+    }
+}
+
+/// Deadline-driven fallback executor: wraps a
+/// [`CheckSession`] with per-stage deadlines on a
+/// caller-supplied monotonic clock (millis). `poll` is the
+/// single decision point the dial loop calls: it advances
+/// Direct → Spray → Relay → Deposit when a stage deadline
+/// expires or its pairs exhaust, and reports exhaustion
+/// honestly instead of hanging. This replaces ad-hoc
+/// stage bookkeeping in the dial path. (slice8)
+#[derive(Clone, Debug)]
+pub struct FallbackPlan {
+    session: CheckSession,
+    stage_started_millis: u64,
+    started_millis: u64,
+    /// Deposit stage itself failed/expired (it has no pairs,
+    /// so pair state alone cannot report its outcome).
+    deposit_exhausted: bool,
+}
+
+impl FallbackPlan {
+    #[must_use]
+    pub fn new(session: CheckSession, now_millis: u64) -> Self {
+        Self {
+            session,
+            stage_started_millis: now_millis,
+            started_millis: now_millis,
+            deposit_exhausted: false,
+        }
+    }
+    #[must_use]
+    pub const fn session(&self) -> &CheckSession {
+        &self.session
+    }
+    pub fn session_mut(&mut self) -> &mut CheckSession {
+        &mut self.session
+    }
+    #[must_use]
+    pub const fn stage(&self) -> FallbackStage {
+        self.session.stage()
+    }
+    /// Millis left in the current stage (0 = expired).
+    #[must_use]
+    pub fn stage_remaining_millis(&self, now_millis: u64) -> u64 {
+        let budget = u64::try_from(self.session.stage().deadline().as_millis()).unwrap_or(0);
+        budget.saturating_sub(now_millis.saturating_sub(self.stage_started_millis))
+    }
+    /// Advance if the stage deadline expired. Returns the
+    /// new stage, or `None` when nothing changed / plan
+    /// exhausted (check [`Self::exhausted`]).
+    pub fn poll(&mut self, now_millis: u64) -> Option<FallbackStage> {
+        if self.session.nominated().is_some() || self.stage_remaining_millis(now_millis) > 0 {
+            return None;
+        }
+        if self.session.stage() == FallbackStage::Deposit {
+            self.deposit_exhausted = true;
+            return None;
+        }
+        let next = self.session.advance_stage()?;
+        self.stage_started_millis = now_millis;
+        Some(next)
+    }
+    /// Enter the next stage in parallel (happy-eyeballs
+    /// spray joining a still-running direct dial): pairs
+    /// of the current stage are NOT marked failed, unlike
+    /// [`Self::fail_stage`]. Real clock, like every plan
+    /// transition.
+    pub fn advance_stage(&mut self, now_millis: u64) -> Option<FallbackStage> {
+        let next = self.session.advance_stage()?;
+        self.stage_started_millis = now_millis;
+        Some(next)
+    }
+    /// Record a stage failure (transport-dead) and advance.
+    /// Failing the Deposit stage marks the plan exhausted
+    /// (returns `None`: there is no next stage).
+    pub fn fail_stage(&mut self, now_millis: u64) -> Option<FallbackStage> {
+        if self.session.stage() == FallbackStage::Deposit {
+            self.session.fail_current_stage();
+            self.deposit_exhausted = true;
+            return None;
+        }
+        let next = self.session.fail_current_stage()?;
+        self.stage_started_millis = now_millis;
+        Some(next)
+    }
+    /// Checks to send now for the current stage (wires
+    /// `next_checks` into the dial path for real).
+    pub fn next_checks(&mut self, parallel: usize) -> Vec<CandidatePair> {
+        self.session.next_checks(parallel)
+    }
+    /// True only when the Deposit stage itself has failed or
+    /// expired and no nomination exists. Entering Deposit is
+    /// *not* exhaustion: it is a stage with its own deadline
+    /// and work (the DHT mailbox write), and reporting
+    /// exhausted on entry would let a caller skip it and
+    /// declare failure early.
+    #[must_use]
+    pub fn exhausted(&self) -> bool {
+        self.deposit_exhausted && self.session.nominated().is_none()
+    }
+    #[must_use]
+    pub const fn elapsed_millis(&self, now_millis: u64) -> u64 {
+        now_millis.saturating_sub(self.started_millis)
     }
 }
 
@@ -657,5 +879,85 @@ mod tests {
         let controlling = simultaneous_window(Role::Controlling);
         assert!(controlled.start_offset_millis < controlling.start_offset_millis);
         assert_eq!(controlled.window, controlling.window);
+    }
+
+    // slice8 tests
+    #[test]
+    fn demoted_mapped_never_outranks_reflexive() {
+        assert!(
+            cand(1, CandidateKind::Reflexive).priority()
+                > cand(1, CandidateKind::MappedDemoted).priority()
+        );
+        assert!(
+            cand(1, CandidateKind::MappedDemoted).priority()
+                > cand(1, CandidateKind::Relay).priority()
+        );
+        // Direct stage holds demoted pairs back.
+        let local = [cand(1000, CandidateKind::Host)];
+        let remote = [
+            cand(2000, CandidateKind::MappedDemoted),
+            cand(2001, CandidateKind::Reflexive),
+        ];
+        let mut session = CheckSession::new(
+            Role::Controlling,
+            form_pairs(Role::Controlling, &local, &remote, 8),
+        );
+        let checks = session.next_checks(8);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].remote.kind, CandidateKind::Reflexive);
+        assert_eq!(session.remote_counts().total(), 2);
+        assert_eq!(session.remote_counts().mapped, 1);
+        // Demoted is a named subset of mapped, not double-counted.
+        assert_eq!(session.remote_counts().mapped_demoted, 1);
+    }
+
+    #[test]
+    fn fallback_plan_advances_on_deadline_and_failure() {
+        let local = [cand(1000, CandidateKind::Host)];
+        let remote = [
+            cand(2000, CandidateKind::Reflexive),
+            cand(2001, CandidateKind::Predicted),
+            cand(2002, CandidateKind::Relay),
+        ];
+        let session = CheckSession::new(
+            Role::Controlling,
+            form_pairs(Role::Controlling, &local, &remote, 8),
+        );
+        let mut plan = FallbackPlan::new(session, 0);
+        assert_eq!(plan.stage(), FallbackStage::Direct);
+        assert_eq!(plan.poll(1_000), None);
+        // Direct deadline (4s) expires -> Spray.
+        assert_eq!(plan.poll(4_000), Some(FallbackStage::Spray));
+        // Spray transport-dead -> Relay.
+        assert_eq!(plan.fail_stage(5_000), Some(FallbackStage::Relay));
+        let checks = plan.next_checks(8);
+        assert!(checks.iter().any(|p| p.remote.kind == CandidateKind::Relay));
+        assert_eq!(plan.fail_stage(6_000), Some(FallbackStage::Deposit));
+        assert_eq!(plan.session().route_kind(), LiveRouteKind::Deposit);
+        // Entering Deposit is not exhaustion: the deposit
+        // itself still has to run (and can still succeed).
+        assert!(!plan.exhausted());
+        assert_eq!(plan.poll(7_000), None);
+        assert!(!plan.exhausted());
+        // Deposit deadline (30 s from entry) expires: exhausted.
+        assert_eq!(plan.poll(36_000), None);
+        assert!(plan.exhausted());
+    }
+
+    #[test]
+    fn deposit_failure_exhausts_plan() {
+        let local = [cand(1000, CandidateKind::Host)];
+        let remote = [cand(2000, CandidateKind::Reflexive)];
+        let session = CheckSession::new(
+            Role::Controlling,
+            form_pairs(Role::Controlling, &local, &remote, 8),
+        );
+        let mut plan = FallbackPlan::new(session, 0);
+        assert_eq!(plan.advance_stage(0), Some(FallbackStage::Spray));
+        assert_eq!(plan.advance_stage(0), Some(FallbackStage::Relay));
+        assert_eq!(plan.advance_stage(0), Some(FallbackStage::Deposit));
+        assert!(!plan.exhausted());
+        assert_eq!(plan.fail_stage(1_000), None);
+        assert!(plan.exhausted());
     }
 }

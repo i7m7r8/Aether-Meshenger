@@ -263,7 +263,8 @@ impl KnownPeerCache {
     ///   `<endpoint-id-hex>` or `<endpoint-id-hex>@<ip:port>,<ip:port>`.
     /// - v2 (carries the inviter's identity fingerprint, so the
     ///   recipient can compute a real safety number immediately):
-    ///   `aether2:<endpoint-id-hex>[@<ip:port>,<ip:port>]#<fingerprint-hex>`
+    ///   `aether2:<endpoint-id-hex>[@<ip:port>,<ip:port>]?fp=<fingerprint-hex>`
+    ///   (legacy `#<fingerprint-hex>` still parses)
     ///   where `<fingerprint-hex>` is the 64-hex-char BLAKE3
     ///   fingerprint of the inviter's hybrid signing + KEM public
     ///   keys (`Identity::fingerprint`). Build one with
@@ -302,11 +303,37 @@ impl KnownPeerCache {
             Some(rest) => (rest, true),
             None => (invite, false),
         };
-        let (main, fingerprint_part) = match body.split_once('#') {
+        // Fingerprint section: current form is `?fp=<hex>`
+        // (fragment-safe: a `#<hex>` tail is a URL fragment and
+        // messengers/linkifiers that URL-ify shared text can
+        // strip it, which used to make the whole v2 invite
+        // unparseable). The legacy `#<hex>` form still parses
+        // (invites already shared / persisted in known-peers).
+        // Both present must agree — a disagreement is tampering,
+        // never a choice between two pins.
+        let (before_fragment, fragment_part) = match body.split_once('#') {
             Some((main, fingerprint)) => (main, Some(fingerprint)),
             None => (body, None),
         };
-        // The `#` section is the fingerprint plus optional
+        let (main, query_part) = match before_fragment.split_once("?fp=") {
+            Some((main, fingerprint)) => (main, Some(fingerprint)),
+            None => (before_fragment, None),
+        };
+        let fingerprint_part = match (query_part, fragment_part) {
+            (Some(query), Some(fragment)) => {
+                let query_fp = query.split(';').next().unwrap_or_default();
+                let fragment_fp = fragment.split(';').next().unwrap_or_default();
+                if !query_fp.eq_ignore_ascii_case(fragment_fp) {
+                    return Err(crate::P2pError::InvalidAddress(
+                        "invite carries two different identity fingerprints".to_string(),
+                    ));
+                }
+                Some(query)
+            }
+            (Some(query), None) => Some(query),
+            (None, fragment) => fragment,
+        };
+        // The fingerprint section is the fingerprint plus optional
         // `;key=value` segments (currently only `push=` — the
         // inviter's push endpoint, base64url of the compact
         // `yzpush1` encoding, see `PushEndpoint`). Unknown
@@ -348,12 +375,12 @@ impl KnownPeerCache {
             }
             (true, None) => {
                 return Err(crate::P2pError::InvalidAddress(
-                    "v2 invite is missing its identity fingerprint after '#'".to_string(),
+                    "v2 invite is missing its identity fingerprint (?fp= or legacy #)".to_string(),
                 ));
             }
             (false, Some(_)) => {
                 return Err(crate::P2pError::InvalidAddress(
-                    "invite has a '#' fingerprint section but no 'aether2:' prefix".to_string(),
+                    "invite has a fingerprint section but no 'aether2:' prefix".to_string(),
                 ));
             }
             (false, None) => None,
@@ -399,7 +426,8 @@ impl KnownPeerCache {
     }
 
     /// Build an invite string for `addr`. With a fingerprint this
-    /// produces the v2 format (`aether2:<id>[@addrs]#<fingerprint>`);
+    /// produces the v2 format (`aether2:<id>[@addrs]?fp=<fingerprint>`,
+    /// fragment-safe; legacy `#<fingerprint>` still parses);
     /// without one it produces the v1 format (endpoint id only).
     /// The fingerprint must be 64 hex characters; any other value
     /// is ignored and a v1 invite is produced instead, so a bad
@@ -411,9 +439,9 @@ impl KnownPeerCache {
 
     /// Build an invite string for `addr`, carrying the inviter's
     /// push endpoint when one is given:
-    /// `aether2:<id>[@addrs]#<fingerprint>;push=<base64url>`.
+    /// `aether2:<id>[@addrs]?fp=<fingerprint>;push=<base64url>`.
     /// The push segment is only added to v2 invites (it hangs off
-    /// the `#` section, which v1 invites do not have) and only
+    /// the fingerprint section, which v1 invites do not have) and only
     /// when the endpoint encodes (see
     /// [`PushEndpoint::to_invite_segment`]) — an unencodable
     /// endpoint is silently omitted rather than producing a
@@ -448,8 +476,13 @@ impl KnownPeerCache {
                 let push_suffix = push
                     .and_then(PushEndpoint::to_invite_segment)
                     .map_or_else(String::new, |segment| format!(";push={segment}"));
+                // `?fp=`, never `#<fp>`: `#` starts a URL
+                // fragment, and share paths that URL-ify the
+                // invite text can strip the fragment — losing
+                // the fingerprint (and the whole v2 parse).
+                // Legacy `#` invites still parse above.
                 format!(
-                    "{INVITE_V2_PREFIX}{base}#{}{push_suffix}",
+                    "{INVITE_V2_PREFIX}{base}?fp={}{push_suffix}",
                     fingerprint.to_ascii_lowercase()
                 )
             }
@@ -513,8 +546,7 @@ mod tests {
             parsed.identity_fingerprint.as_deref(),
             Some(fingerprint.as_str())
         );
-        // Without a push endpoint the invite is byte-identical to
-        // the old v2 form, so old builds still parse it.
+        // Without a push endpoint there is no push segment.
         let plain = KnownPeerCache::format_invite(&addr, Some(&fingerprint));
         assert!(!plain.contains(";push="));
         assert_eq!(
@@ -524,7 +556,7 @@ mod tests {
             None
         );
         // A v1 invite (no fingerprint) cannot carry a push
-        // segment: the segment hangs off the `#` section.
+        // segment: the segment hangs off the fingerprint section.
         let v1 = KnownPeerCache::format_invite_with_push(&addr, None, Some(&push));
         assert!(!v1.contains(";push="));
         // A malformed push segment does not invalidate the
@@ -563,7 +595,7 @@ mod tests {
             .with_ip_addr("127.0.0.1:12345".parse().unwrap());
         let invite = KnownPeerCache::format_invite(&addr, Some(&fingerprint));
         assert!(invite.starts_with("aether2:"));
-        assert!(invite.ends_with(&format!("#{fingerprint}")));
+        assert!(invite.ends_with(&format!("?fp={fingerprint}")));
         let parsed = KnownPeerCache::parse_invite_full(&invite).unwrap();
         assert_eq!(parsed.addr.id, addr.id);
         assert_eq!(
@@ -595,6 +627,52 @@ mod tests {
         assert_eq!(
             parsed_remote.safety_number_against(&local.fingerprint()),
             Some(local.safety_number_against(&remote.fingerprint()))
+        );
+    }
+
+    #[test]
+    fn invite_fingerprint_survives_fragment_stripping_and_legacy_parses() {
+        // Regression guard: the fingerprint used to ride in a
+        // `#<hex>` URL fragment; a messenger/linkifier that
+        // URL-ifies shared invite text can strip the fragment,
+        // after which the v2 invite no longer parses at all.
+        // Emitted invites must contain no '#' and must parse
+        // identically after a fragment-stripper has run.
+        let fingerprint = "cd".repeat(32);
+        let addr = EndpointAddr::new("00".repeat(32).parse().unwrap())
+            .with_ip_addr("127.0.0.1:12345".parse().unwrap());
+        let invite = KnownPeerCache::format_invite(&addr, Some(&fingerprint));
+        assert!(!invite.contains('#'), "{invite}");
+        let stripped = invite.split('#').next().unwrap();
+        assert_eq!(
+            KnownPeerCache::parse_invite_full(stripped)
+                .unwrap()
+                .identity_fingerprint
+                .as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // Legacy `#<hex>` invites (already shared/persisted)
+        // still parse with the same fingerprint.
+        let legacy = format!("aether2:{}@127.0.0.1:12345#{fingerprint}", "00".repeat(32));
+        assert_eq!(
+            KnownPeerCache::parse_invite_full(&legacy)
+                .unwrap()
+                .identity_fingerprint
+                .as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // A fragment-stripped legacy invite fails loudly (v2
+        // without fingerprint), never silently fingerprint-less.
+        let stripped_legacy = legacy.split('#').next().unwrap();
+        assert!(KnownPeerCache::parse_invite_full(stripped_legacy).is_err());
+        // Both sections present but disagreeing = tampering.
+        let both = format!("{invite}#{}", "ab".repeat(32));
+        assert!(KnownPeerCache::parse_invite_full(&both).is_err());
+        // Fingerprint section without the v2 prefix is rejected
+        // in the new form too.
+        assert!(
+            KnownPeerCache::parse_invite_full(&format!("{}?fp={fingerprint}", "00".repeat(32)))
+                .is_err()
         );
     }
 

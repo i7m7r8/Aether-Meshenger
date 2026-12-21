@@ -17,6 +17,7 @@
 //! callers pass monotonic milliseconds.
 
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 /// First redial delay after a failed dial.
 pub const RECONNECT_BASE_MILLIS: u64 = 1_000;
@@ -33,13 +34,28 @@ pub const MAX_CHANNELS_PER_PEER: usize = 64;
 /// carry one sealed frame each, so the purpose is the
 /// authorisation unit the app checks before opening or
 /// accepting work for a peer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Canonical purpose type for the whole workspace
+/// (slice2: `aether-messaging::transfer_control` re-exports
+/// this enum instead of defining a second one). Serialised
+/// names are stable snake_case; the two legacy
+/// transfer-control names (`file_transfer`, `call_data`)
+/// still parse via serde aliases, but new serialisation
+/// emits `bulk_transfer` / `call_signalling` — a documented
+/// wire break for channel-negotiation frames read by older
+/// builds, shipped together with the stream purpose header
+/// and the `aether/2` ALPN bump (see `protocol`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChannelPurpose {
     /// Sealed message / contact / handshake frames.
     Messaging,
-    /// Call signalling frames.
+    /// Call signalling frames (legacy name `call_data`
+    /// parses via alias).
+    #[serde(alias = "call_data")]
     CallSignalling,
-    /// Bulk media / file chunks.
+    /// Bulk media / file chunks (legacy name
+    /// `file_transfer` parses via alias).
+    #[serde(alias = "file_transfer")]
     BulkTransfer,
     /// Group / swarm synchronisation.
     SwarmSync,
@@ -47,6 +63,85 @@ pub enum ChannelPurpose {
     DeviceSync,
     /// Volunteer relay forwarding.
     Relay,
+    /// Plugin-scoped channel (capability-gated separately
+    /// by the messaging plugin grant book).
+    Plugin,
+}
+
+impl ChannelPurpose {
+    /// Every purpose, for cap tables and tests.
+    pub const ALL: [Self; 7] = [
+        Self::Messaging,
+        Self::CallSignalling,
+        Self::BulkTransfer,
+        Self::SwarmSync,
+        Self::DeviceSync,
+        Self::Relay,
+        Self::Plugin,
+    ];
+
+    /// Stream-header wire byte (see `protocol`). Stable:
+    /// never renumber, only append.
+    #[must_use]
+    pub const fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::Messaging => 1,
+            Self::CallSignalling => 2,
+            Self::BulkTransfer => 3,
+            Self::SwarmSync => 4,
+            Self::DeviceSync => 5,
+            Self::Relay => 6,
+            Self::Plugin => 7,
+        }
+    }
+
+    /// Parse a stream-header wire byte. Unknown bytes are
+    /// refused, never guessed as a known purpose.
+    #[must_use]
+    pub const fn from_wire_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Messaging),
+            2 => Some(Self::CallSignalling),
+            3 => Some(Self::BulkTransfer),
+            4 => Some(Self::SwarmSync),
+            5 => Some(Self::DeviceSync),
+            6 => Some(Self::Relay),
+            7 => Some(Self::Plugin),
+            _ => None,
+        }
+    }
+
+    /// Concurrent inbound streams of this purpose allowed
+    /// on one connection. Call signalling additionally has
+    /// reserved aggregate slots (see `protocol`), so a bulk
+    /// flood can never starve a ringing call.
+    #[must_use]
+    pub const fn max_streams_per_connection(self) -> usize {
+        match self {
+            Self::Messaging => 64,
+            Self::CallSignalling => 32,
+            Self::BulkTransfer => 128,
+            Self::SwarmSync => 32,
+            Self::DeviceSync => 16,
+            Self::Relay => 32,
+            Self::Plugin => 16,
+        }
+    }
+
+    /// Concurrent inbound streams of this purpose allowed
+    /// across all connections.
+    #[must_use]
+    pub const fn max_streams_global(self) -> usize {
+        match self {
+            Self::Messaging => 4096,
+            Self::CallSignalling => 1024,
+            Self::BulkTransfer => 4096,
+            Self::SwarmSync => 1024,
+            Self::DeviceSync => 512,
+            Self::Relay => 1024,
+            Self::Plugin => 512,
+        }
+    }
 }
 
 /// Trust the app has in a peer, as the connection manager
@@ -57,6 +152,13 @@ pub enum ChannelPurpose {
 pub enum PeerTrust {
     /// Never seen / not accepted yet.
     Unknown,
+    /// Contact request pending in either direction. The
+    /// user (outgoing) or the surfaced request (incoming)
+    /// already authorised first-contact messaging, so
+    /// "only accepted contacts" must not close the punch /
+    /// identity / accept path; every other purpose and the
+    /// tight unknown budgets still apply until accept.
+    Pending,
     /// Accepted contact.
     Accepted,
     /// Own linked device.
@@ -76,8 +178,178 @@ pub const fn channel_allowed(trust: PeerTrust, purpose: ChannelPurpose) -> bool 
         PeerTrust::Accepted => !matches!(purpose, ChannelPurpose::DeviceSync),
         // First contact must be able to arrive; everything
         // else waits for acceptance.
-        PeerTrust::Unknown => matches!(purpose, ChannelPurpose::Messaging),
+        PeerTrust::Unknown | PeerTrust::Pending => {
+            matches!(purpose, ChannelPurpose::Messaging)
+        }
     }
+}
+
+impl PeerTrust {
+    /// Tight unknown-tier budgets (streams/bytes/frame
+    /// size) apply until acceptance, pending included.
+    #[must_use]
+    pub const fn is_tight(self) -> bool {
+        matches!(self, Self::Unknown | Self::Pending)
+    }
+}
+
+/// What the inbound trust gate decides for one peer at
+/// accept time (and again at first frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundAdmission {
+    /// Admit under this trust level (budgets follow it).
+    Allow(PeerTrust),
+    /// Banned/blocked: close at accept, learn no route.
+    RefuseBanned,
+    /// "Only accepted contacts can connect" is on and this
+    /// peer is not accepted: close at accept; their contact
+    /// request must arrive via the DHT deposit/mailbox.
+    RefuseOnlyAccepted,
+}
+
+/// App-supplied cached trust snapshot the protocol accept
+/// path queries. The app rebuilds it from its contact book
+/// / block list / own-device list / settings (cheap map
+/// swap); accept never touches the store, so a flood of
+/// inbound connections cannot turn into store reads. Peers
+/// absent from the map are [`PeerTrust::Unknown`].
+#[derive(Clone, Debug, Default)]
+pub struct InboundTrustCache {
+    inner: Arc<RwLock<InboundTrustState>>,
+}
+
+#[derive(Debug, Default)]
+struct InboundTrustState {
+    peers: HashMap<[u8; 32], PeerTrust>,
+    only_accepted_contacts: bool,
+}
+
+impl InboundTrustCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the whole snapshot atomically: a refresh can
+    /// never leave a half-updated map where a just-blocked
+    /// peer still reads accepted.
+    pub fn replace(&self, peers: HashMap<[u8; 32], PeerTrust>, only_accepted_contacts: bool) {
+        if let Ok(mut state) = self.inner.write() {
+            state.peers = peers;
+            state.only_accepted_contacts = only_accepted_contacts;
+        }
+    }
+
+    /// Flip only the setting (settings toggle path; the
+    /// next full refresh re-derives the map anyway).
+    pub fn set_only_accepted_contacts(&self, on: bool) {
+        if let Ok(mut state) = self.inner.write() {
+            state.only_accepted_contacts = on;
+        }
+    }
+
+    #[must_use]
+    pub fn only_accepted_contacts(&self) -> bool {
+        self.inner
+            .read()
+            .map_or(false, |state| state.only_accepted_contacts)
+    }
+
+    /// Cached trust for one peer (unknown when absent or
+    /// when the lock is poisoned — fail to the tightest
+    /// budget, never to accepted).
+    #[must_use]
+    pub fn trust_for(&self, peer: &[u8; 32]) -> PeerTrust {
+        self.inner.read().map_or(PeerTrust::Unknown, |state| {
+            state.peers.get(peer).copied().unwrap_or(PeerTrust::Unknown)
+        })
+    }
+
+    /// Admission decision for one inbound connection.
+    #[must_use]
+    pub fn admission(&self, peer: &[u8; 32]) -> InboundAdmission {
+        let Ok(state) = self.inner.read() else {
+            return InboundAdmission::Allow(PeerTrust::Unknown);
+        };
+        let trust = state.peers.get(peer).copied().unwrap_or(PeerTrust::Unknown);
+        match trust {
+            PeerTrust::Banned => InboundAdmission::RefuseBanned,
+            PeerTrust::Unknown if state.only_accepted_contacts => {
+                InboundAdmission::RefuseOnlyAccepted
+            }
+            _ => InboundAdmission::Allow(trust),
+        }
+    }
+}
+
+/// Authenticated heartbeat presence, as the app maps it
+/// from its presence tracker for fusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeartbeatPresence {
+    Online,
+    Away,
+    LastSeen(u64),
+    Unknown,
+}
+
+/// Presence after fusing the socket hint under the
+/// heartbeat. `Reachable` is deliberately weaker than
+/// `Online`: a live/recent socket proves the device is
+/// reachable now, not that the user is looking at the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FusedPresence {
+    Online,
+    Away,
+    Reachable,
+    LastSeen(u64),
+    Unknown,
+}
+
+/// How long a socket sighting stays a presence hint.
+pub const SOCKET_PRESENCE_HINT_MILLIS: u64 = 90_000;
+
+/// Fuse a socket-derived hint under heartbeat presence:
+/// a fresh authenticated heartbeat always wins (online and
+/// away are the peer's own statement); the socket only
+/// fills the gap when the heartbeat is stale/absent and
+/// the socket sighting is newer than the last heartbeat.
+/// `eligible` is the privacy/trust gate (accepted contact,
+/// presence sharing on): ineligible peers get no hint at
+/// all, so a stranger's connection can never paint a dot.
+#[must_use]
+pub fn fuse_presence(
+    heartbeat: HeartbeatPresence,
+    socket_seen_millis: Option<u64>,
+    now_millis: u64,
+    eligible: bool,
+) -> FusedPresence {
+    if !eligible {
+        return FusedPresence::Unknown;
+    }
+    match heartbeat {
+        HeartbeatPresence::Online => FusedPresence::Online,
+        HeartbeatPresence::Away => FusedPresence::Away,
+        HeartbeatPresence::LastSeen(at) => {
+            if socket_hint_fresh(socket_seen_millis, now_millis)
+                && socket_seen_millis.is_some_and(|seen| seen > at)
+            {
+                FusedPresence::Reachable
+            } else {
+                FusedPresence::LastSeen(at)
+            }
+        }
+        HeartbeatPresence::Unknown => {
+            if socket_hint_fresh(socket_seen_millis, now_millis) {
+                FusedPresence::Reachable
+            } else {
+                FusedPresence::Unknown
+            }
+        }
+    }
+}
+
+fn socket_hint_fresh(seen: Option<u64>, now_millis: u64) -> bool {
+    seen.is_some_and(|seen| seen <= now_millis && now_millis - seen <= SOCKET_PRESENCE_HINT_MILLIS)
 }
 
 /// Lifecycle of one peer connection.
@@ -245,6 +517,23 @@ impl ConnectionManager {
         link.state = PeerLinkState::Backoff;
         link.redial_not_before_millis = deadline;
         Some(deadline)
+    }
+
+    /// A dial was abandoned before it could prove anything
+    /// about the peer (dial-gate deferral, local refusal):
+    /// back to idle with no backoff penalty. Without this a
+    /// `Dialing` state would wedge the peer into
+    /// `JoinInFlight` forever.
+    pub fn dial_aborted(&mut self, peer: [u8; 32], generation: u64) {
+        if !self.is_current(generation) {
+            return;
+        }
+        if let Some(link) = self.peers.get_mut(&peer)
+            && link.generation == generation
+            && link.state == PeerLinkState::Dialing
+        {
+            link.state = PeerLinkState::Idle;
+        }
     }
 
     /// A pooled connection died. Only the current
@@ -429,5 +718,140 @@ mod tests {
         assert!(!mgr.open_channel(PEER, PeerTrust::Accepted, ChannelPurpose::Messaging));
         mgr.close_channel(PEER, ChannelPurpose::Messaging);
         assert!(mgr.open_channel(PEER, PeerTrust::Accepted, ChannelPurpose::Messaging));
+    }
+
+    #[test]
+    fn purpose_wire_bytes_and_legacy_serde_names() {
+        for purpose in ChannelPurpose::ALL {
+            assert_eq!(
+                ChannelPurpose::from_wire_byte(purpose.to_wire_byte()),
+                Some(purpose)
+            );
+        }
+        assert_eq!(ChannelPurpose::from_wire_byte(0), None);
+        assert_eq!(ChannelPurpose::from_wire_byte(255), None);
+        // Legacy serde names are covered by the messaging
+        // transfer-control tests (serde_json lives there).
+        assert!(!channel_allowed(PeerTrust::Unknown, ChannelPurpose::Plugin));
+        assert!(channel_allowed(PeerTrust::Accepted, ChannelPurpose::Plugin));
+        assert!(channel_allowed(
+            PeerTrust::OwnDevice,
+            ChannelPurpose::Plugin
+        ));
+    }
+
+    #[test]
+    fn trust_cache_admission_banned_and_only_accepted() {
+        let cache = InboundTrustCache::new();
+        let accepted = [1u8; 32];
+        let banned = [2u8; 32];
+        let stranger = [3u8; 32];
+        cache.replace(
+            HashMap::from([(accepted, PeerTrust::Accepted), (banned, PeerTrust::Banned)]),
+            false,
+        );
+        assert_eq!(
+            cache.admission(&accepted),
+            InboundAdmission::Allow(PeerTrust::Accepted)
+        );
+        assert_eq!(cache.admission(&banned), InboundAdmission::RefuseBanned);
+        assert_eq!(
+            cache.admission(&stranger),
+            InboundAdmission::Allow(PeerTrust::Unknown)
+        );
+        cache.set_only_accepted_contacts(true);
+        assert_eq!(
+            cache.admission(&stranger),
+            InboundAdmission::RefuseOnlyAccepted
+        );
+        // Banned stays banned (not relabelled) and accepted
+        // still connects with the setting on.
+        assert_eq!(cache.admission(&banned), InboundAdmission::RefuseBanned);
+        assert_eq!(
+            cache.admission(&accepted),
+            InboundAdmission::Allow(PeerTrust::Accepted)
+        );
+    }
+
+    #[test]
+    fn punch_pending_trust_admitted_under_only_accepted_messaging_only() {
+        let cache = InboundTrustCache::new();
+        let pending = [9u8; 32];
+        cache.replace(HashMap::from([(pending, PeerTrust::Pending)]), true);
+        assert_eq!(
+            cache.admission(&pending),
+            InboundAdmission::Allow(PeerTrust::Pending)
+        );
+        assert!(channel_allowed(
+            PeerTrust::Pending,
+            ChannelPurpose::Messaging
+        ));
+        assert!(!channel_allowed(
+            PeerTrust::Pending,
+            ChannelPurpose::CallSignalling
+        ));
+        assert!(!channel_allowed(PeerTrust::Pending, ChannelPurpose::Relay));
+    }
+
+    #[test]
+    fn presence_fusion_heartbeat_wins_socket_fills_gap() {
+        let now = 1_000_000;
+        // Fresh heartbeat wins over any socket hint.
+        assert_eq!(
+            fuse_presence(HeartbeatPresence::Away, Some(now), now, true),
+            FusedPresence::Away
+        );
+        assert_eq!(
+            fuse_presence(HeartbeatPresence::Online, None, now, true),
+            FusedPresence::Online
+        );
+        // Stale heartbeat + fresh socket = reachable, not online.
+        assert_eq!(
+            fuse_presence(
+                HeartbeatPresence::LastSeen(now - 600_000),
+                Some(now - 1_000),
+                now,
+                true
+            ),
+            FusedPresence::Reachable
+        );
+        // Socket older than the last heartbeat proves nothing new.
+        assert_eq!(
+            fuse_presence(
+                HeartbeatPresence::LastSeen(now - 1_000),
+                Some(now - 2_000),
+                now,
+                true
+            ),
+            FusedPresence::LastSeen(now - 1_000)
+        );
+        // Expired hint and ineligible peer: no dot.
+        assert_eq!(
+            fuse_presence(
+                HeartbeatPresence::Unknown,
+                Some(now - SOCKET_PRESENCE_HINT_MILLIS - 1),
+                now,
+                true
+            ),
+            FusedPresence::Unknown
+        );
+        assert_eq!(
+            fuse_presence(HeartbeatPresence::Online, Some(now), now, false),
+            FusedPresence::Unknown
+        );
+    }
+
+    #[test]
+    fn dial_aborted_clears_dialing_without_backoff() {
+        let mut mgr = ConnectionManager::new();
+        let DialDecision::Dial { generation } = mgr.begin_dial(PEER, 0, false) else {
+            panic!("first dial");
+        };
+        mgr.dial_aborted(PEER, generation);
+        assert_eq!(mgr.state(&PEER), PeerLinkState::Idle);
+        assert!(matches!(
+            mgr.begin_dial(PEER, 0, false),
+            DialDecision::Dial { .. }
+        ));
     }
 }

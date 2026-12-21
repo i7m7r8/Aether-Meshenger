@@ -155,6 +155,10 @@ use iroh::{
 use n0_future::boxed::BoxStream;
 use tracing::{debug, warn};
 
+// slice1: hidden-presence publish gate for the endpoint record.
+use crate::dht_value_policy::DhtValueClass;
+use crate::presence_gate::{PublishGate, PublishKind};
+
 /// The default bootstrap routers for the mainline DHT: nine
 /// public routers run by independent operators, interleaved so
 /// every rotating window (see [`rotated_bootstrap_nodes`]) mixes
@@ -413,6 +417,20 @@ fn select_bootstrap_window(
         .into_iter()
         .map(|idx| DHT_BOOTSTRAP_NODES[idx].to_string())
         .collect()
+}
+
+/// slice8: validate a user bootstrap `host:port` entry.
+#[must_use]
+pub fn is_valid_bootstrap_entry(entry: &str) -> bool {
+    let Some((host, port)) = entry.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
 }
 
 /// The bootstrap window for the next default DHT client: a
@@ -1039,7 +1057,10 @@ pub enum DhtLookup {
     /// A verified signed record was found. The address is exactly
     /// what the peer published — direct addresses (and relay URLs,
     /// if the peer uses a relay) signed by the peer's key.
-    Found(EndpointAddr),
+    /// Address plus the record's authored timestamp
+    /// (Unix millis, inside the signed bytes): claim age
+    /// for candidate ranking, not observation time.
+    Found(EndpointAddr, u64),
     /// The DHT answered and the id has no record: the peer never
     /// published, or its record expired. Never a fake address.
     NotFound,
@@ -1054,7 +1075,7 @@ impl DhtLookup {
     /// Whether this lookup found a real, verified address.
     #[must_use]
     pub fn is_found(&self) -> bool {
-        matches!(self, Self::Found(_))
+        matches!(self, Self::Found(..))
     }
 
     /// The found address, or `None` for `NotFound` / `Unavailable`.
@@ -1063,7 +1084,17 @@ impl DhtLookup {
     #[must_use]
     pub fn into_endpoint_addr(self) -> Option<EndpointAddr> {
         match self {
-            Self::Found(addr) => Some(addr),
+            Self::Found(addr, _) => Some(addr),
+            Self::NotFound | Self::Unavailable(_) => None,
+        }
+    }
+
+    /// Authored timestamp (Unix millis) of a found
+    /// record; `None` otherwise.
+    #[must_use]
+    pub fn authored_at_millis(&self) -> Option<u64> {
+        match self {
+            Self::Found(_, authored) => Some(*authored),
             Self::NotFound | Self::Unavailable(_) => None,
         }
     }
@@ -1169,6 +1200,11 @@ pub struct DhtDiagnostics {
     /// Unix millis of the last client rebuild (`None` if the
     /// original client is still in use).
     pub last_rebuild_millis: Option<u64>,
+    /// slice1: listen-only (hidden presence) right now: the
+    /// endpoint record is deliberately not being published,
+    /// lookups still work. Diagnostics must say so instead
+    /// of looking like a publish failure.
+    pub listen_only: bool,
 }
 
 impl DhtDiagnostics {
@@ -1187,9 +1223,18 @@ impl DhtDiagnostics {
     #[must_use]
     pub fn summary(&self) -> String {
         if !self.has_activity() {
-            return "No DHT lookups or publishes yet.".to_string();
+            // slice1: hidden presence is a choice, not idle.
+            return if self.listen_only {
+                "Listen-only (hidden presence): endpoint record not published; lookups still work."
+                    .to_string()
+            } else {
+                "No DHT lookups or publishes yet.".to_string()
+            };
         }
         let mut parts: Vec<String> = Vec::new();
+        if self.listen_only {
+            parts.push("listen-only (hidden presence, not publishing)".to_string());
+        }
         if self.publishes_succeeded > 0 {
             let nodes = self
                 .last_publish_nodes
@@ -1334,6 +1379,11 @@ struct Inner {
     /// takes effect from the last publish, not after the
     /// old long sleep runs out.
     republish_notify: tokio::sync::Notify,
+    /// slice1: hidden-presence gate. While hidden the
+    /// endpoint record is not published/refreshed
+    /// (listen-only); the latest data stays in
+    /// `pending_publish` so unhiding republishes at once.
+    publish_gate: PublishGate,
 }
 
 /// Lock, recovering from poisoning: the guarded state is
@@ -1360,6 +1410,8 @@ impl DhtDiscovery {
         secret_key: Option<SecretKey>,
         bootstrap: Vec<String>,
         custom_bootstrap: bool,
+        // slice1: gate born in persisted hidden state.
+        hidden_presence: bool,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -1379,6 +1431,7 @@ impl DhtDiscovery {
                     u64::try_from(REPUBLISH_DELAY.as_millis()).unwrap_or(900_000),
                 ),
                 republish_notify: tokio::sync::Notify::new(),
+                publish_gate: PublishGate::starting_hidden(hidden_presence),
             }),
         }
     }
@@ -1459,6 +1512,50 @@ impl DhtDiscovery {
         }
     }
 
+    // slice8: user custom bootstrap nodes added to the
+    /// public window (never replacing it: a single custom
+    /// node must not become a single point of eclipse).
+    /// Entries are `host:port`, validated, capped at 16.
+    /// # Errors
+    /// Returns an error if the DHT node cannot start.
+    /// slice1: production constructor. `hidden_presence`
+    /// is required (no visible default): the gate is born
+    /// via `PublishGate::starting_hidden` inside
+    /// construction, so no caller ordering can leak a first
+    /// endpoint-record publish.
+    /// # Errors
+    /// Returns an error if the DHT node cannot start.
+    pub fn with_secret_cached_and_custom(
+        secret: SecretKey,
+        cached: &[String],
+        custom: &[String],
+        hidden_presence: bool,
+    ) -> crate::Result<Self> {
+        spawn_bootstrap_health_probe();
+        let mut bootstrap: Vec<String> = Vec::new();
+        for entry in custom.iter().take(16) {
+            let entry = entry.trim();
+            if is_valid_bootstrap_entry(entry) && !bootstrap.iter().any(|b| b == entry) {
+                bootstrap.push(entry.to_string());
+            }
+        }
+        for entry in Self::default_bootstrap_with_cached(cached)? {
+            if !bootstrap.contains(&entry) {
+                bootstrap.push(entry);
+            }
+        }
+        let client = Self::build_client(&bootstrap)?;
+        // custom_bootstrap=true: rebuilds reuse this exact
+        // merged list instead of dropping custom hostnames.
+        Ok(Self::from_parts(
+            client,
+            Some(secret),
+            bootstrap,
+            true,
+            hidden_presence,
+        ))
+    }
+
     /// Build a resolve-only DHT handle on the default bootstrap
     /// list ([`DHT_BOOTSTRAP_NODES`]). It can look peers up, but
     /// without a secret key it cannot publish our own address, so
@@ -1481,8 +1578,8 @@ impl DhtDiscovery {
     ///
     /// Returns an error if the DHT node cannot start (for example
     /// when no UDP socket can be bound).
-    pub fn with_secret(secret: SecretKey) -> crate::Result<Self> {
-        Self::with_secret_and_cached(secret, &[])
+    pub fn with_secret(secret: SecretKey, hidden_presence: bool) -> crate::Result<Self> {
+        Self::with_secret_and_cached(secret, &[], hidden_presence)
     }
 
     /// Like [`Self::new`], plus cached routing nodes from a
@@ -1499,7 +1596,7 @@ impl DhtDiscovery {
         spawn_bootstrap_health_probe();
         let bootstrap = Self::default_bootstrap_with_cached(cached)?;
         let client = Self::build_client(&bootstrap)?;
-        Ok(Self::from_parts(client, None, bootstrap, false))
+        Ok(Self::from_parts(client, None, bootstrap, false, false))
     }
 
     /// Like [`Self::with_secret`], plus cached routing nodes
@@ -1512,11 +1609,21 @@ impl DhtDiscovery {
     ///
     /// Returns an error if no bootstrap address is usable or
     /// the DHT node cannot start.
-    pub fn with_secret_and_cached(secret: SecretKey, cached: &[String]) -> crate::Result<Self> {
+    pub fn with_secret_and_cached(
+        secret: SecretKey,
+        cached: &[String],
+        hidden_presence: bool,
+    ) -> crate::Result<Self> {
         spawn_bootstrap_health_probe();
         let bootstrap = Self::default_bootstrap_with_cached(cached)?;
         let client = Self::build_client(&bootstrap)?;
-        Ok(Self::from_parts(client, Some(secret), bootstrap, false))
+        Ok(Self::from_parts(
+            client,
+            Some(secret),
+            bootstrap,
+            false,
+            hidden_presence,
+        ))
     }
 
     /// Build a resolve-only DHT handle that bootstraps only from
@@ -1530,7 +1637,13 @@ impl DhtDiscovery {
     /// when no UDP socket can be bound).
     pub fn with_bootstrap(bootstrap: &[String]) -> crate::Result<Self> {
         let client = Self::build_client(bootstrap)?;
-        Ok(Self::from_parts(client, None, bootstrap.to_vec(), true))
+        Ok(Self::from_parts(
+            client,
+            None,
+            bootstrap.to_vec(),
+            true,
+            false,
+        ))
     }
 
     /// Build a publishing DHT handle that bootstraps only from
@@ -1545,6 +1658,7 @@ impl DhtDiscovery {
     pub fn with_secret_and_bootstrap(
         secret: SecretKey,
         bootstrap: &[String],
+        hidden_presence: bool,
     ) -> crate::Result<Self> {
         let client = Self::build_client(bootstrap)?;
         Ok(Self::from_parts(
@@ -1552,6 +1666,7 @@ impl DhtDiscovery {
             Some(secret),
             bootstrap.to_vec(),
             true,
+            hidden_presence,
         ))
     }
 
@@ -1712,7 +1827,40 @@ impl DhtDiscovery {
     /// publish.
     #[must_use]
     pub fn diagnostics(&self) -> DhtDiagnostics {
-        lock(&self.inner.diagnostics).clone()
+        let mut diagnostics = lock(&self.inner.diagnostics).clone();
+        diagnostics.listen_only = self.listen_only();
+        diagnostics
+    }
+
+    /// slice1: enter/leave listen-only (hidden presence)
+    /// mode. While listen-only, the signed endpoint record
+    /// is neither published nor refreshed — existing copies
+    /// expire on their TTL, which is the honest limit — but
+    /// lookups keep working and the latest endpoint data is
+    /// retained, so leaving listen-only republishes
+    /// immediately instead of waiting for an address change.
+    pub fn set_listen_only(&self, listen_only: bool) {
+        if self.inner.publish_gate.set_hidden(listen_only) {
+            // Wake the publish task either way: hiding must
+            // park a task about to PUT, unhiding must
+            // republish the retained data now.
+            self.inner.publish_notify.notify_one();
+            self.inner.republish_notify.notify_waiters();
+        }
+    }
+
+    /// slice1: whether hidden-presence listen-only is on.
+    #[must_use]
+    pub fn listen_only(&self) -> bool {
+        self.inner.publish_gate.is_hidden()
+    }
+
+    /// slice1: the shared gate, so the app's other publish
+    /// paths (rendezvous, identity, membership, username)
+    /// consult the exact same hidden decision.
+    #[must_use]
+    pub fn publish_gate(&self) -> PublishGate {
+        self.inner.publish_gate.clone()
     }
 
     fn set_status(&self, status: DhtStatus) {
@@ -1726,7 +1874,7 @@ impl DhtDiscovery {
         let mut diagnostics = lock(&self.inner.diagnostics);
         diagnostics.lookups_attempted = diagnostics.lookups_attempted.saturating_add(1);
         match outcome {
-            DhtLookup::Found(_) => {
+            DhtLookup::Found(..) => {
                 diagnostics.lookups_found = diagnostics.lookups_found.saturating_add(1);
                 diagnostics.last_lookup_error = None;
             }
@@ -1882,7 +2030,7 @@ impl DhtDiscovery {
     /// the same status for the same outcome.
     fn note_lookup(&self, outcome: &DhtLookup) {
         match outcome {
-            DhtLookup::Found(_) | DhtLookup::NotFound => {
+            DhtLookup::Found(..) | DhtLookup::NotFound => {
                 *lock(&self.inner.last_success) = Some(std::time::Instant::now());
                 self.set_status(DhtStatus::Ready);
             }
@@ -1935,7 +2083,21 @@ impl DhtDiscovery {
         peer: EndpointId,
         timeout: Duration,
     ) -> Option<EndpointInfo> {
-        self.lookup_info_inner(peer, timeout, false).await
+        self.lookup_info_inner(peer, timeout, false)
+            .await
+            .map(|(info, _)| info)
+    }
+
+    /// Like [`Self::lookup_info_with_timeout`], plus the
+    /// record's authored timestamp (Unix millis) so
+    /// candidate age is announce time, not lookup time.
+    pub async fn lookup_info_authored_with_timeout(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+        fresh: bool,
+    ) -> Option<(EndpointInfo, u64)> {
+        self.lookup_info_inner(peer, timeout, fresh).await
     }
 
     /// Like [`Self::lookup_info_with_timeout`], but bypassing
@@ -1953,7 +2115,9 @@ impl DhtDiscovery {
         peer: EndpointId,
         timeout: Duration,
     ) -> Option<EndpointInfo> {
-        self.lookup_info_inner(peer, timeout, true).await
+        self.lookup_info_inner(peer, timeout, true)
+            .await
+            .map(|(info, _)| info)
     }
 
     async fn lookup_info_inner(
@@ -1961,13 +2125,13 @@ impl DhtDiscovery {
         peer: EndpointId,
         timeout: Duration,
         network_only: bool,
-    ) -> Option<EndpointInfo> {
+    ) -> Option<(EndpointInfo, u64)> {
         let outcome = self.resolve_with_timeout(peer, timeout, network_only).await;
         let lookup = outcome_to_lookup(outcome.clone());
         self.record_lookup(&lookup);
         self.note_lookup(&lookup);
         match outcome {
-            ResolveOutcome::Found(info) => Some(info),
+            ResolveOutcome::Found(info, authored) => Some((info, authored)),
             ResolveOutcome::NotFound
             | ResolveOutcome::Unreachable(_)
             | ResolveOutcome::Invalid(_) => None,
@@ -2048,7 +2212,9 @@ impl DhtDiscovery {
                         "DHT returned a record for a different endpoint id".to_string(),
                     );
                 }
-                ResolveOutcome::Found(info)
+                // Authored time from the signed packet
+                // (microseconds), for claim-age ranking.
+                ResolveOutcome::Found(info, packet.timestamp().as_u64() / 1000)
             }
             Err(pkarr::errors::ResolveError::NotFound) => ResolveOutcome::NotFound,
             Err(e) => ResolveOutcome::Unreachable(format!("DHT lookup failed: {e}")),
@@ -2061,7 +2227,7 @@ impl DhtDiscovery {
 /// `Invalid` is permanent for this key (do not retry).
 #[derive(Clone, Debug)]
 enum ResolveOutcome {
-    Found(EndpointInfo),
+    Found(EndpointInfo, u64),
     NotFound,
     Unreachable(String),
     Invalid(String),
@@ -2076,7 +2242,7 @@ fn outcome_to_lookup(outcome: ResolveOutcome) -> DhtLookup {
         // Rank/filter for dialing: drop the peer's loopback/
         // link-local and foreign-LAN private addrs, canonical
         // port first — never hand the dialer raw record order.
-        ResolveOutcome::Found(info) => {
+        ResolveOutcome::Found(info, authored) => {
             let ranked = crate::endpoints::rank_endpoint_addr(
                 &info.to_endpoint_addr(),
                 crate::endpoints::AddrSource::Dht,
@@ -2088,7 +2254,7 @@ fn outcome_to_lookup(outcome: ResolveOutcome) -> DhtLookup {
             if ranked.ip_addrs().next().is_none() && ranked.relay_urls().next().is_none() {
                 DhtLookup::NotFound
             } else {
-                DhtLookup::Found(ranked)
+                DhtLookup::Found(ranked, authored)
             }
         }
         ResolveOutcome::NotFound => DhtLookup::NotFound,
@@ -2189,6 +2355,28 @@ impl AddressLookup for DhtDiscovery {
                         consecutive_failures = 0;
                         continue;
                     };
+                    // slice1: hidden presence = listen-only.
+                    // Checked here, immediately before the
+                    // PUT: a flip that lands before this
+                    // check parks the publish (mid-debounce /
+                    // mid-sleep toggles included). Honest
+                    // TOCTOU limit: a flip landing after this
+                    // check, while the PUT below is in
+                    // flight, cannot recall that one publish;
+                    // it expires on its TTL. Data stays pending;
+                    // unhiding wakes this task and republishes
+                    // it. Not a failure: no diagnostics, no
+                    // health accounting, no retry backoff.
+                    if !this
+                        .inner
+                        .publish_gate
+                        .may_publish(DhtValueClass::EndpointRecord, PublishKind::Refresh)
+                    {
+                        debug!("DHT publish parked: listen-only (hidden presence)");
+                        last_attempt = Some(tokio::time::Instant::now());
+                        consecutive_failures = 0;
+                        continue;
+                    }
                     let Some(secret) = this.inner.secret_key.clone() else {
                         return;
                     };
@@ -2286,7 +2474,7 @@ impl AddressLookup for DhtDiscovery {
                 .resolve_with_timeout(endpoint_id, DEFAULT_DHT_LOOKUP_TIMEOUT, false)
                 .await;
             match outcome {
-                ResolveOutcome::Found(info) => {
+                ResolveOutcome::Found(info, _) => {
                     // Same dial filtering as the direct lookup
                     // paths: never hand iroh the record's raw
                     // loopback / link-local / foreign-LAN
@@ -2414,6 +2602,29 @@ mod tests {
     use super::*;
     use iroh::SecretKey;
     use iroh::TransportAddr;
+
+    #[tokio::test]
+    async fn born_hidden_discovery_never_attempts_publish() {
+        // slice1 V4 P0-3: gate born hidden inside
+        // construction; publish() parks, zero attempts.
+        let discovery = DhtDiscovery::with_secret_and_bootstrap(SecretKey::generate(), &[], true)
+            .expect("empty-bootstrap discovery builds");
+        assert!(discovery.listen_only());
+        assert!(discovery.diagnostics().listen_only);
+        assert!(discovery.publish_gate().is_hidden());
+        let data =
+            EndpointData::from_iter(crate::endpoints::transport_addrs(&["103.234.202.15:42420"
+                .parse()
+                .unwrap()]));
+        discovery.publish(&data);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(discovery.diagnostics().publishes_attempted, 0);
+        // Unhiding releases the retained publish (attempt
+        // happens; storage may fail with no bootstrap).
+        discovery.set_listen_only(false);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(discovery.diagnostics().publishes_attempted >= 1);
+    }
 
     #[test]
     fn bootstrap_nodes_are_named_explicitly() {
@@ -2782,6 +2993,7 @@ mod tests {
             last_lookup_error: Some("DHT lookup timed out after 20s".to_string()),
             client_rebuilds: 1,
             last_rebuild_millis: Some(now_millis()),
+            listen_only: false,
         };
         let summary = diagnostics.summary();
         assert!(
@@ -2888,7 +3100,7 @@ mod tests {
             .unwrap()]));
         let info = EndpointInfo::from_parts(id, data);
         assert_eq!(
-            outcome_to_lookup(ResolveOutcome::Found(info)),
+            outcome_to_lookup(ResolveOutcome::Found(info, 123_000)),
             DhtLookup::NotFound
         );
     }
@@ -2993,14 +3205,17 @@ mod tests {
         }
         let bootstrap = testnet_bootstrap_loopback(&testnet);
         let publisher_secret = SecretKey::generate();
-        let publisher =
-            match DhtDiscovery::with_secret_and_bootstrap(publisher_secret.clone(), &bootstrap) {
-                Ok(dht) => dht,
-                Err(e) => {
-                    eprintln!("skipping DHT testnet test: publisher DHT failed to start: {e}");
-                    return;
-                }
-            };
+        let publisher = match DhtDiscovery::with_secret_and_bootstrap(
+            publisher_secret.clone(),
+            &bootstrap,
+            false,
+        ) {
+            Ok(dht) => dht,
+            Err(e) => {
+                eprintln!("skipping DHT testnet test: publisher DHT failed to start: {e}");
+                return;
+            }
+        };
         let resolver = match DhtDiscovery::with_bootstrap(&bootstrap) {
             Ok(dht) => dht,
             Err(e) => {
@@ -3018,7 +3233,10 @@ mod tests {
                     .lookup_with_timeout(peer_id, Duration::from_secs(5))
                     .await
                 {
-                    DhtLookup::Found(addr) => break Some(addr),
+                    DhtLookup::Found(addr, authored) => {
+                        assert!(authored > 0, "authored timestamp carried");
+                        break Some(addr);
+                    }
                     DhtLookup::NotFound => {
                         // The publish is fire-and-forget and the
                         // record needs a moment to propagate to the

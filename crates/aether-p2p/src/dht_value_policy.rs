@@ -57,6 +57,10 @@ pub enum DhtValueClass {
     UsernameClaim,
     /// Volunteer relay capability record.
     RelayCapability,
+    /// slice1 (R1 P0-6, coordinate slice4): signed device
+    /// revocation list. Distinct from membership: separate
+    /// DHT slot, separate publish tick.
+    DeviceRevocation,
 }
 
 /// Policy for one value class. All durations in milliseconds.
@@ -97,7 +101,7 @@ const DAY: u64 = 24 * HOUR;
 /// the owning modules; refresh/poll cadences are the cadences
 /// already shipped — this table makes them one auditable
 /// place instead of scattered literals.
-pub const DHT_VALUE_POLICIES: [DhtValuePolicy; 8] = [
+pub const DHT_VALUE_POLICIES: [DhtValuePolicy; 9] = [
     DhtValuePolicy {
         class: DhtValueClass::EndpointRecord,
         type_id: 1,
@@ -193,6 +197,22 @@ pub const DHT_VALUE_POLICIES: [DhtValuePolicy; 8] = [
         poll_foreground_millis: 30_000,
         poll_background_millis: 120_000,
         poll_burst_millis: 10_000,
+    },
+    DhtValuePolicy {
+        // slice1: revocation list TTL 2d (messaging
+        // REVOCATION_LIST_TTL_MILLIS); refresh at the trust
+        // tick's existing 6h cadence; a new revocation is a
+        // forced Change, never cadence-bound.
+        class: DhtValueClass::DeviceRevocation,
+        type_id: 9,
+        name: "device revocation",
+        ttl_millis: 2 * DAY,
+        refresh_millis: 6 * HOUR,
+        permanent: true,
+        priority: ValuePriority::Low,
+        poll_foreground_millis: 30 * MIN,
+        poll_background_millis: 30 * MIN,
+        poll_burst_millis: 30 * MIN,
     },
 ];
 
@@ -329,6 +349,17 @@ impl ValueSetTracker {
         changes
     }
 
+    /// slice1: replace one owner's live value set (demand-
+    /// subset polling feed; other owners untouched).
+    pub fn observe_owner(&mut self, owner: &str, value_ids: &[u64]) {
+        if value_ids.is_empty() {
+            self.live.remove(owner);
+        } else {
+            self.live
+                .insert(owner.to_string(), value_ids.iter().copied().collect());
+        }
+    }
+
     /// Feed an explicit expiry event for one value id (the
     /// `expired=true` listen callback): owner expires only
     /// when its last live value goes.
@@ -349,6 +380,200 @@ impl ValueSetTracker {
     pub fn is_present(&self, owner: &str) -> bool {
         self.live.get(owner).is_some_and(|ids| !ids.is_empty())
     }
+}
+
+/// slice1: anti-flap presence refcount over [`ValueSetTracker`].
+///
+/// Two independent flap sources are absorbed here, in one
+/// place, instead of every consumer inventing its own:
+/// (1) refcount — an owner with several live values (two
+/// rendezvous purposes, several devices) stays present while
+/// at least one copy is alive; (2) expiry grace — an owner
+/// missing from complete rounds is only *reported* expired
+/// after `grace_millis` of continuous absence, so one lost
+/// poll round (UDP loss, a churned storing node) never
+/// toggles presence off and back on. Reappearing inside the
+/// grace window is not an `appeared` event either: from the
+/// consumer's side nothing changed.
+#[derive(Debug)]
+pub struct PresenceRefcount {
+    tracker: ValueSetTracker,
+    reported: HashSet<String>,
+    missing_since: HashMap<String, u64>,
+    grace_millis: u64,
+}
+
+impl PresenceRefcount {
+    #[must_use]
+    pub fn new(grace_millis: u64) -> Self {
+        Self {
+            tracker: ValueSetTracker::new(),
+            reported: HashSet::new(),
+            missing_since: HashMap::new(),
+            grace_millis,
+        }
+    }
+
+    /// Feed one complete observed round at `now_millis`.
+    /// Returns owner-level changes after refcount + grace.
+    pub fn observe_complete_round_at(
+        &mut self,
+        observed: &[(String, u64)],
+        now_millis: u64,
+    ) -> ValueSetChanges {
+        self.tracker.observe_complete_round(observed);
+        let present: HashSet<&str> = observed.iter().map(|(owner, _)| owner.as_str()).collect();
+        let mut changes = ValueSetChanges::default();
+        for owner in &present {
+            self.missing_since.remove(*owner);
+            if self.reported.insert((*owner).to_string()) {
+                changes.appeared.push((*owner).to_string());
+            }
+        }
+        let mut expired = Vec::new();
+        for owner in &self.reported {
+            if present.contains(owner.as_str()) {
+                continue;
+            }
+            let since = *self
+                .missing_since
+                .entry(owner.clone())
+                .or_insert(now_millis);
+            if now_millis.saturating_sub(since) >= self.grace_millis {
+                expired.push(owner.clone());
+            }
+        }
+        for owner in expired {
+            self.reported.remove(&owner);
+            self.missing_since.remove(&owner);
+            changes.expired.push(owner);
+        }
+        changes.appeared.sort();
+        changes.expired.sort();
+        changes
+    }
+
+    /// Feed an explicit expiry for one value id. Returns true
+    /// only when the owner's last live value went *and* the
+    /// grace rule reports it gone now; with a grace window
+    /// the report lands on a later complete round instead.
+    pub fn observe_expiry_at(&mut self, owner: &str, value_id: u64, now_millis: u64) -> bool {
+        if !self.tracker.observe_expiry(owner, value_id) {
+            return false;
+        }
+        if !self.reported.contains(owner) {
+            return false;
+        }
+        let since = *self
+            .missing_since
+            .entry(owner.to_string())
+            .or_insert(now_millis);
+        if now_millis.saturating_sub(since) >= self.grace_millis {
+            self.reported.remove(owner);
+            self.missing_since.remove(owner);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// slice1: feed one owner's complete observation (the
+    /// value ids of *this* owner alive right now) without
+    /// touching any other owner. This is the correct feed
+    /// for demand-subset polling: a complete round over a
+    /// capped subset must never expire owners who simply
+    /// were not polled. Returns reported presence after
+    /// refcount + grace — the verdict badge/UI code keys
+    /// off, so the tracker is load-bearing, not decorative.
+    pub fn observe_owner_at(&mut self, owner: &str, value_ids: &[u64], now_millis: u64) -> bool {
+        self.tracker.observe_owner(owner, value_ids);
+        if value_ids.is_empty() {
+            if self.reported.contains(owner) {
+                let since = *self
+                    .missing_since
+                    .entry(owner.to_string())
+                    .or_insert(now_millis);
+                if now_millis.saturating_sub(since) >= self.grace_millis {
+                    self.reported.remove(owner);
+                    self.missing_since.remove(owner);
+                }
+            }
+        } else {
+            self.missing_since.remove(owner);
+            self.reported.insert(owner.to_string());
+        }
+        self.reported.contains(owner)
+    }
+
+    /// Reported presence (refcount + grace applied): what UI
+    /// and heartbeat triggers should key off.
+    #[must_use]
+    pub fn is_present(&self, owner: &str) -> bool {
+        self.reported.contains(owner)
+    }
+
+    /// Raw liveness this instant, before grace: at least one
+    /// value copy was in the last observed round.
+    #[must_use]
+    pub fn is_live(&self, owner: &str) -> bool {
+        self.tracker.is_present(owner)
+    }
+}
+
+/// slice1: per-class permanent-put refresh ledger — the
+/// production caller shape for [`DhtValuePolicy::refresh_due`].
+/// Each publish path records its last *stored* publish here
+/// and asks `due` instead of open-coding
+/// `now - last >= SOME_INTERVAL` with a literal that can
+/// drift from the registry (the membership publish used the
+/// identity-record interval that way). A failed/stored-nowhere
+/// publish is never recorded, so the next tick retries.
+#[derive(Debug, Default)]
+pub struct RefreshLedger {
+    last_publish: HashMap<DhtValueClass, u64>,
+}
+
+impl RefreshLedger {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Is a (re)publish of `class` due at `now_millis`?
+    /// `force` is the reconnect/change retry: always due.
+    #[must_use]
+    pub fn due(&self, class: DhtValueClass, now_millis: u64, force: bool) -> bool {
+        class
+            .policy()
+            .refresh_due(self.last_publish(class), now_millis, force)
+    }
+
+    /// Record a publish the DHT actually stored.
+    pub fn note_published(&mut self, class: DhtValueClass, now_millis: u64) {
+        self.last_publish.insert(class, now_millis);
+    }
+
+    /// Forget a class (network change / gate reopened): the
+    /// next `due` is true, so presence re-announces at once
+    /// instead of waiting out the cadence on a stale record.
+    pub fn forget(&mut self, class: DhtValueClass) {
+        self.last_publish.remove(&class);
+    }
+
+    #[must_use]
+    pub fn last_publish(&self, class: DhtValueClass) -> u64 {
+        self.last_publish.get(&class).copied().unwrap_or(0)
+    }
+}
+
+/// slice1: wake-burst admission — the production caller
+/// shape for [`DhtValuePolicy::may_wake`]. Only urgent
+/// classes (sealed deposits) may wake a peer or open a fast
+/// poll burst; a presence/membership/username refresh must
+/// never wake anyone, however it was learned about.
+#[must_use]
+pub const fn wake_burst_allowed(class: DhtValueClass) -> bool {
+    class.policy().may_wake()
 }
 
 #[cfg(test)]
@@ -414,5 +639,103 @@ mod tests {
         // Complete round without peer-b: expired change.
         let changes = tracker.observe_complete_round(&[]);
         assert_eq!(changes.expired, ["peer-b"]);
+    }
+
+    #[test]
+    fn presence_refcount_grace_absorbs_one_lost_round() {
+        // slice1: two purposes announce peer-a; losing one
+        // purpose, then one whole round, must not flap.
+        let mut presence = PresenceRefcount::new(90_000);
+        let changes = presence
+            .observe_complete_round_at(&[("peer-a".into(), 1), ("peer-a".into(), 2)], 1_000);
+        assert_eq!(changes.appeared, ["peer-a"]);
+        // One copy gone: refcount keeps it present, no event.
+        let changes = presence.observe_complete_round_at(&[("peer-a".into(), 2)], 31_000);
+        assert_eq!(changes, ValueSetChanges::default());
+        // Whole round lost: inside grace, still reported
+        // present and no expiry event.
+        let changes = presence.observe_complete_round_at(&[], 61_000);
+        assert_eq!(changes, ValueSetChanges::default());
+        assert!(presence.is_present("peer-a"));
+        assert!(!presence.is_live("peer-a"));
+        // Back inside grace: no appeared flap either.
+        let changes = presence.observe_complete_round_at(&[("peer-a".into(), 1)], 91_000);
+        assert_eq!(changes, ValueSetChanges::default());
+        // Gone for the full grace: exactly one expiry.
+        let changes = presence.observe_complete_round_at(&[], 121_000);
+        assert_eq!(changes, ValueSetChanges::default());
+        let changes = presence.observe_complete_round_at(&[], 211_000);
+        assert_eq!(changes.expired, ["peer-a"]);
+        assert!(!presence.is_present("peer-a"));
+        // Explicit expiry of the last copy honours grace too.
+        presence.observe_complete_round_at(&[("peer-b".into(), 7)], 300_000);
+        assert!(!presence.observe_expiry_at("peer-b", 7, 301_000));
+        assert!(presence.is_present("peer-b"));
+        let changes = presence.observe_complete_round_at(&[], 391_000);
+        assert_eq!(changes.expired, ["peer-b"]);
+    }
+
+    #[test]
+    fn observe_owner_subset_never_expires_unpolled_owners() {
+        // slice1: demand-capped polling feeds owners one by
+        // one; feeding peer-a empty must not expire peer-b,
+        // who was not in this round at all.
+        let mut presence = PresenceRefcount::new(30_000);
+        assert!(presence.observe_owner_at("peer-a", &[10, 11], 1_000));
+        assert!(presence.observe_owner_at("peer-b", &[10], 1_000));
+        // One epoch copy gone: refcount keeps peer-a present.
+        assert!(presence.observe_owner_at("peer-a", &[11], 16_000));
+        // Both empty: inside grace still present; peer-b
+        // untouched by peer-a's empty feed.
+        assert!(presence.observe_owner_at("peer-a", &[], 31_000));
+        assert!(presence.is_present("peer-b"));
+        // Grace elapsed on a later empty feed: expired.
+        assert!(!presence.observe_owner_at("peer-a", &[], 61_000));
+        assert!(
+            presence.is_present("peer-b"),
+            "unpolled owner never expires"
+        );
+    }
+
+    #[test]
+    fn refresh_ledger_uses_each_class_own_interval() {
+        // slice1: membership refresh is judged by the
+        // membership policy, not another class's interval.
+        let mut ledger = RefreshLedger::new();
+        assert!(ledger.due(DhtValueClass::DeviceMembership, 1_000, false));
+        ledger.note_published(DhtValueClass::DeviceMembership, 1_000);
+        let membership_refresh = DhtValueClass::DeviceMembership.policy().refresh_millis;
+        assert!(!ledger.due(
+            DhtValueClass::DeviceMembership,
+            1_000 + membership_refresh - 1,
+            false
+        ));
+        assert!(ledger.due(
+            DhtValueClass::DeviceMembership,
+            1_000 + membership_refresh,
+            false
+        ));
+        // Force (reconnect/change) is always due; other
+        // classes keep independent clocks.
+        assert!(ledger.due(DhtValueClass::DeviceMembership, 2_000, true));
+        assert!(ledger.due(DhtValueClass::IdentityRecord, 2_000, false));
+        ledger.forget(DhtValueClass::DeviceMembership);
+        assert!(ledger.due(DhtValueClass::DeviceMembership, 2_000, false));
+    }
+
+    #[test]
+    fn wake_burst_only_for_urgent_deposits() {
+        assert!(wake_burst_allowed(DhtValueClass::FirstContactDeposit));
+        assert!(wake_burst_allowed(DhtValueClass::MailboxDeposit));
+        for class in [
+            DhtValueClass::EndpointRecord,
+            DhtValueClass::RendezvousAnnounce,
+            DhtValueClass::IdentityRecord,
+            DhtValueClass::DeviceMembership,
+            DhtValueClass::UsernameClaim,
+            DhtValueClass::RelayCapability,
+        ] {
+            assert!(!wake_burst_allowed(class), "{class:?} must not wake");
+        }
     }
 }

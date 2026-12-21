@@ -32,6 +32,94 @@ use crate::endpoints::CANONICAL_PORT;
 
 /// Default public STUN servers (host:port), probed in parallel;
 /// first valid answer wins.
+// slice8: user custom STUN servers (Network settings).
+/// Process-wide custom STUN state. `None` = not configured
+/// (defaults); `Some(list)` = user configured a list, which
+/// may be empty when every entry was invalid. That case must
+/// probe *nothing*: the settings UI promises "only these are
+/// asked instead of the defaults", so silently falling back
+/// to the public defaults would ask servers the user
+/// explicitly replaced. Set from settings at startup and
+/// live on change; probes after the change use it.
+static CUSTOM_STUN_SERVERS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+// slice8: custom STUN sanitize.
+/// Validate custom STUN `host:port` entries: trim, drop
+/// invalid, deduplicate (first wins), cap 8. Pure.
+#[must_use]
+pub fn sanitize_stun_entries(entries: &[String]) -> Vec<String> {
+    let mut accepted: Vec<String> = Vec::new();
+    for entry in entries {
+        if accepted.len() >= 8 {
+            break;
+        }
+        let entry = entry.trim().to_string();
+        if crate::dht::is_valid_bootstrap_entry(&entry) && !accepted.contains(&entry) {
+            accepted.push(entry);
+        }
+    }
+    accepted
+}
+
+/// Validate + set custom STUN `host:port` entries (cap 8).
+/// Returns the accepted list; invalid entries are dropped,
+/// never probed blindly. An all-blank list clears the custom
+/// configuration back to the defaults.
+pub fn set_custom_stun_servers(entries: &[String]) -> Vec<String> {
+    let configured = entries.iter().any(|e| !e.trim().is_empty());
+    let accepted = sanitize_stun_entries(entries);
+    if let Ok(mut guard) = CUSTOM_STUN_SERVERS.lock() {
+        *guard = configured.then(|| accepted.clone());
+    }
+    accepted
+}
+
+// slice8 R2: custom list + invalid-entry surfacing.
+#[must_use]
+pub fn custom_stun_servers() -> Vec<String> {
+    CUSTOM_STUN_SERVERS
+        .lock()
+        .map_or_else(|_| Vec::new(), |g| g.clone().unwrap_or_default())
+}
+#[must_use]
+pub fn invalid_stun_entries(entries: &[String]) -> Vec<String> {
+    let mut invalid: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.trim().to_string();
+        if !entry.is_empty()
+            && !crate::dht::is_valid_bootstrap_entry(&entry)
+            && !invalid.contains(&entry)
+        {
+            invalid.push(entry);
+        }
+    }
+    invalid
+}
+
+// slice8: all-invalid custom != defaults.
+/// Effective servers for a custom state: defaults only when
+/// unconfigured; a configured list is used exactly as-is,
+/// even when empty (all entries invalid). Pure.
+#[must_use]
+pub fn effective_stun_servers_from(custom: Option<&[String]>) -> Vec<String> {
+    match custom {
+        None => DEFAULT_STUN_SERVERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        Some(list) => list.to_vec(),
+    }
+}
+
+/// Effective STUN servers: custom when configured, else defaults.
+#[must_use]
+pub fn effective_stun_servers() -> Vec<String> {
+    let custom = CUSTOM_STUN_SERVERS
+        .lock()
+        .map_or_else(|_| None, |g| g.clone());
+    effective_stun_servers_from(custom.as_deref())
+}
+
 pub const DEFAULT_STUN_SERVERS: [&str; 6] = [
     "stun.l.google.com:19302",
     "stun.cloudflare.com:3478",
@@ -470,18 +558,42 @@ pub async fn discover_reflexive_classified(
 /// port-preserved NAT) and keeps the samples for spray
 /// prediction under symmetric NAT.
 pub async fn discover_reflexive_ephemeral_classified(timeout: Duration) -> Option<Reflexive> {
-    discover_reflexive_classified(&DEFAULT_STUN_SERVERS, 0, timeout).await
+    discover_reflexive_classified(
+        &effective_stun_servers()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        0,
+        timeout,
+    )
+    .await // slice8
 }
 
 /// Probe with the default servers from the canonical port.
 /// See [`discover_reflexive`].
 pub async fn discover_reflexive_canonical(timeout: Duration) -> Option<SocketAddr> {
-    discover_reflexive(&DEFAULT_STUN_SERVERS, CANONICAL_PORT, timeout).await
+    discover_reflexive(
+        &effective_stun_servers()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        CANONICAL_PORT,
+        timeout,
+    )
+    .await // slice8
 }
 
 /// [`discover_reflexive_canonical`] with NAT classification.
 pub async fn discover_reflexive_canonical_classified(timeout: Duration) -> Option<Reflexive> {
-    discover_reflexive_classified(&DEFAULT_STUN_SERVERS, CANONICAL_PORT, timeout).await
+    discover_reflexive_classified(
+        &effective_stun_servers()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        CANONICAL_PORT,
+        timeout,
+    )
+    .await // slice8
 }
 
 #[cfg(test)]
@@ -587,5 +699,46 @@ mod tests {
         } else {
             eprintln!("skipping loopback STUN test: UDP unavailable here");
         }
+    }
+
+    #[test]
+    fn custom_stun_all_invalid_never_falls_back_to_defaults() {
+        // slice8: UI promise is "only these are asked".
+        assert_eq!(
+            effective_stun_servers_from(None).len(),
+            DEFAULT_STUN_SERVERS.len()
+        );
+        assert!(effective_stun_servers_from(Some(&[])).is_empty());
+        let one = vec!["stun.example:3478".to_string()];
+        assert_eq!(effective_stun_servers_from(Some(&one)), one);
+    }
+
+    #[test]
+    fn custom_stun_entries_sanitized_deduped_capped() {
+        let entries: Vec<String> = [
+            " stun.example:3478 ",
+            "stun.example:3478",
+            "not a host",
+            "bad:0",
+            "",
+            "a.example:3478",
+            "b.example:3478",
+            "c.example:3478",
+            "d.example:3478",
+            "e.example:3478",
+            "f.example:3478",
+            "g.example:3478",
+            "h.example:3478",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let accepted = sanitize_stun_entries(&entries);
+        assert_eq!(accepted.len(), 8);
+        assert_eq!(accepted[0], "stun.example:3478");
+        assert_eq!(
+            invalid_stun_entries(&entries),
+            vec!["not a host".to_string(), "bad:0".to_string()]
+        );
     }
 }

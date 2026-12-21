@@ -78,10 +78,29 @@ use mainline::{Id, MutableItem, SigningKey};
 /// answers are unauthenticated and a poisoned infohash can
 /// return thousands of foreign addresses; the caller dials
 /// candidates in order (dial concurrency is gated in
-/// `node.rs`) and verifies identity per dial. 1024 bounds
-/// the candidate list's memory without ever hiding a real
-/// announcer behind poisoned answers in normal conditions.
-pub const MAX_RENDEZVOUS_PEERS: usize = 1024;
+/// `node.rs`) and verifies identity per dial.
+// dial-p0: real cap. 1024 was a memory bound masquerading
+// as a candidate cap: no dial path probes anywhere near
+// that many paths (app merges 8/peer, exact dial caps at
+// `endpoints::MAX_EXACT_DIAL_PATHS`), so a poisoned answer
+// could fill the list and the merge/ranking downstream
+// spent its budget on poison. 64 still covers a relay
+// swarm lookup and every genuine announcer shape (bound +
+// mapped per peer), with per-IP/per-subnet caps below so
+// one cluster cannot fill even that.
+pub const MAX_RENDEZVOUS_PEERS: usize = 64;
+
+/// dial-p0: most candidates accepted from one IPv4
+/// address (bound + mapped + churn fallbacks) and from
+/// one /24 (a Sybil cluster's whole contribution).
+pub const MAX_CANDIDATES_PER_IP: usize = 4;
+/// See [`MAX_CANDIDATES_PER_IP`].
+pub const MAX_CANDIDATES_PER_SUBNET: usize = 8;
+/// dial-p0: most IPv6 candidates one lookup returns,
+/// and most from one /64.
+pub const MAX_RENDEZVOUS_PEERS6: usize = 32;
+/// See [`MAX_RENDEZVOUS_PEERS6`].
+pub const MAX_CANDIDATES6_PER_PREFIX: usize = 4;
 
 /// Largest BEP 44 mutable-item value the DHT stores (1000 bytes).
 /// Records larger than this are refused locally instead of being
@@ -96,7 +115,7 @@ pub const MAX_RECORD_SALT_BYTES: usize = 64;
 /// Most raw candidates one filter pass examines. Without this,
 /// an endless stream of duplicates / undialable poison would
 /// loop forever without ever filling the output cap.
-const MAX_CANDIDATES_EXAMINED: usize = MAX_RENDEZVOUS_PEERS * 8;
+const MAX_CANDIDATES_EXAMINED: usize = MAX_RENDEZVOUS_PEERS * 16; // dial-p0
 
 /// Most infohashes one `lookup_peers_many` queries. Callers ask
 /// for previous/current/next epoch (3); the cap stops a caller
@@ -124,6 +143,51 @@ const MAX_LOOKUP_TIMEOUT: Duration = Duration::from_mins(2);
 /// where a genuine announcer/record lives) to finish
 /// arriving, short enough to cut most of the tail.
 const LOOKUP_EARLY_EXIT_GRACE: Duration = Duration::from_millis(400);
+
+// dial-p0: early-exit floor. Arming the 400 ms grace on
+// the *first* dialable candidate let a stale/poisoned
+// first batch (previous-epoch announcement still stored
+// on a fast node, Sybil answer) cut the query before the
+// genuine announcer's batch arrived from the closest
+// nodes — the lookup returned only stale candidates,
+// cached them as a partial answer, and the dial burned
+// its budget on dead paths. An uncorroborated first
+// batch now keeps the query open at least this long
+// (one DHT request timeout: the first full response
+// wave); corroboration (a second contributing batch, or
+// the same candidate from two batches) arms the short
+// grace immediately, so the common genuine-first case
+// keeps its latency.
+const LOOKUP_EARLY_EXIT_FLOOR: Duration = Duration::from_millis(900);
+
+/// dial-p0: offset from query start at which an
+/// early-exit grace expires. Pure, for tests.
+fn early_exit_offset(first_candidate_elapsed: Duration, corroborated: bool) -> Duration {
+    let grace_end = first_candidate_elapsed + LOOKUP_EARLY_EXIT_GRACE;
+    if corroborated {
+        grace_end
+    } else {
+        grace_end.max(LOOKUP_EARLY_EXIT_FLOOR)
+    }
+}
+
+/// dial-p0: `lookup_peers_many` grace offset. Infohashes
+/// arrive freshest-first (current, next, previous epoch):
+/// a positive answer from a later (staler) epoch must not
+/// cut off the current epoch's query, so only the primary
+/// (index 0) positive — or any positive after the primary
+/// has resolved — arms the short grace; a stale-epoch
+/// positive alone keeps the floor. Pure, for tests.
+fn many_early_exit_offset(
+    first_positive_index: usize,
+    first_positive_elapsed: Duration,
+    primary_resolved: bool,
+) -> Duration {
+    early_exit_offset(
+        first_positive_elapsed,
+        first_positive_index == 0 || primary_resolved,
+    )
+}
 
 /// How long a `get_peers` answer with candidates is served
 /// from the in-memory lookup cache. Presence refresh, queue
@@ -187,6 +251,10 @@ const MAX_PUT_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SEQ_CLOCK_SKEW_MILLIS: i64 = 5 * 60 * 1000;
 
 /// Unix millis now, saturating (never panics, never wraps).
+fn hex_key(infohash: &[u8; 20]) -> String {
+    infohash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn now_millis_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -416,16 +484,76 @@ fn is_dialable_candidate(addr: SocketAddrV4) -> bool {
 /// [`MAX_RENDEZVOUS_PEERS`].
 #[must_use]
 pub fn filter_candidates(candidates: impl IntoIterator<Item = SocketAddrV4>) -> Vec<SocketAddrV4> {
+    // dial-p0: per-IP / per-/24 caps inside the filter, so
+    // a poison flood from one host/subnet cannot fill the
+    // whole candidate cap before a genuine announcer later
+    // in the stream is even examined.
     let mut seen = HashSet::new();
+    let mut per_ip: HashMap<Ipv4Addr, usize> = HashMap::new();
+    let mut per_subnet: HashMap<[u8; 3], usize> = HashMap::new();
     let mut out = Vec::new();
     for addr in candidates.into_iter().take(MAX_CANDIDATES_EXAMINED) {
         if out.len() >= MAX_RENDEZVOUS_PEERS {
             break;
         }
-        if !is_dialable_candidate(addr) {
+        if !is_dialable_candidate(addr) || seen.contains(&addr) {
+            continue;
+        }
+        let o = addr.ip().octets();
+        if per_ip.get(addr.ip()).copied().unwrap_or(0) >= MAX_CANDIDATES_PER_IP
+            || per_subnet.get(&[o[0], o[1], o[2]]).copied().unwrap_or(0)
+                >= MAX_CANDIDATES_PER_SUBNET
+        {
+            continue;
+        }
+        seen.insert(addr);
+        *per_ip.entry(*addr.ip()).or_insert(0) += 1;
+        *per_subnet.entry([o[0], o[1], o[2]]).or_insert(0) += 1;
+        out.push(addr);
+    }
+    out
+}
+
+/// dial-p0: order candidates by corroboration (how many
+/// independent batches/epochs named the exact address),
+/// arrival order inside one count. A candidate two DHT
+/// neighbourhoods agree on is likelier genuine than a
+/// lone first-batch claim. Pure, for tests.
+#[must_use]
+pub fn order_by_corroboration(
+    peers: Vec<SocketAddrV4>,
+    counts: &HashMap<SocketAddrV4, u8>,
+) -> Vec<SocketAddrV4> {
+    let mut indexed: Vec<(usize, SocketAddrV4)> = peers.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(index, addr)| {
+        (
+            std::cmp::Reverse(counts.get(addr).copied().unwrap_or(1)),
+            *index,
+        )
+    });
+    indexed.into_iter().map(|(_, addr)| addr).collect()
+}
+
+/// dial-p0: cap IPv6 candidates (total + per /64), order
+/// preserved. The dual-stack walk's own filter had no
+/// per-prefix cap, so one v6 cluster could fill the
+/// peers6 list the same way v4 poison filled `peers`.
+#[must_use]
+pub fn cap_candidates6(candidates: Vec<SocketAddrV6>) -> Vec<SocketAddrV6> {
+    let mut seen = HashSet::new();
+    let mut per_prefix: HashMap<[u16; 4], usize> = HashMap::new();
+    let mut out = Vec::new();
+    for addr in candidates {
+        if out.len() >= MAX_RENDEZVOUS_PEERS6 {
+            break;
+        }
+        let seg = addr.ip().segments();
+        let prefix = [seg[0], seg[1], seg[2], seg[3]];
+        if per_prefix.get(&prefix).copied().unwrap_or(0) >= MAX_CANDIDATES6_PER_PREFIX {
             continue;
         }
         if seen.insert(addr) {
+            *per_prefix.entry(prefix).or_insert(0) += 1;
             out.push(addr);
         }
     }
@@ -729,6 +857,11 @@ pub struct RendezvousDht {
     /// be dead forever, and a client built while DNS was
     /// down seeds from nothing.
     dht6_silent_walks: Arc<AtomicUsize>,
+    /// dial-p0: exact candidates that just failed a dial
+    /// (negative cache, shared by clones). Lookup answers
+    /// demote them behind untried candidates; see
+    /// [`Self::note_dial_failure`].
+    negative_candidates: Arc<Mutex<crate::endpoints::NegativeCandidateCache>>,
 }
 
 impl RendezvousDht {
@@ -997,6 +1130,9 @@ impl RendezvousDht {
             dht6: Arc::new(Mutex::new(None)),
             dht6_bootstrap_hosts: Vec::new(),
             dht6_silent_walks: Arc::new(AtomicUsize::new(0)),
+            negative_candidates: Arc::new(Mutex::new(
+                crate::endpoints::NegativeCandidateCache::default(),
+            )), // dial-p0
         })
     }
 
@@ -1018,27 +1154,77 @@ impl RendezvousDht {
     /// query completed; it is not proof any particular node stored
     /// the announcement.
     pub async fn announce(&self, infohash: [u8; 20], port: Option<u16>) -> crate::Result<()> {
-        if port == Some(0) {
+        // dial-p0: `port` is the bound endpoint port only.
+        // Callers must never pass a STUN sample port here:
+        // `announce_peer` pairs it with the DHT-observed
+        // source IP, minting a Franken-candidate (and, on
+        // the v6 side, a peers6 entry carrying a v4 sample
+        // port). See `endpoints::announce_ports`.
+        // `None` is an error, never an assumed canonical
+        // port: announcing 42420 when the endpoint bound
+        // something else (or nothing proven) stores a
+        // candidate nobody can dial. No v6 listener is
+        // proven on this path, so no v6 announce.
+        let Some(port) = port.filter(|port| *port != 0) else {
+            return Err(crate::P2pError::InvalidAddress(
+                "refusing to announce rendezvous without a proven bound port".into(),
+            ));
+        };
+        self.announce_candidates(infohash, port, None, None).await
+    }
+
+    /// dial-p0: announce bound/canonical + mapped
+    /// candidates only. IPv4 announces `bound_port` and,
+    /// when distinct, the publishable router mapping's
+    /// external port (sequentially: concurrent same-
+    /// infohash put queries overwrite each other in the
+    /// mainline client). IPv6 announces only a proven
+    /// v6 listener port (`v6_bound_port` from the
+    /// endpoint's bound sockets): assuming the v4 port
+    /// listens on v6 stored an undialable peers6 entry
+    /// whenever the optional v6 bind had failed, and a
+    /// v4 mapping/sample port on peers6 is poison.
+    /// `bound_port == 0` (unknown) still announces a
+    /// mapped/v6-only plan; nothing proven is an error.
+    /// Either family storing us is success.
+    ///
+    /// # Errors
+    ///
+    /// Explicit port 0, nothing proven to announce, or
+    /// every announce query failing outright.
+    pub async fn announce_candidates(
+        &self,
+        infohash: [u8; 20],
+        bound_port: u16,
+        mapped_port: Option<u16>,
+        v6_bound_port: Option<u16>,
+    ) -> crate::Result<()> {
+        if mapped_port == Some(0) || v6_bound_port == Some(0) {
             return Err(crate::P2pError::InvalidAddress(
                 "refusing to announce rendezvous with port 0".into(),
             ));
         }
-        // Dual-stack: the IPv4 announce (mainline client) and
-        // the BEP 32 announce (stores our peers6 entry) run
-        // concurrently; either family storing us is success,
-        // because a contact on either family can then find us.
-        // The IPv6 side is bounded well under the IPv4 put
-        // timeout so a dead IPv6 path cannot tax every
-        // presence announce.
+        let (ipv4_ports, ipv6_port) = crate::endpoints::announce_plan(
+            bound_port,
+            mapped_port
+                .map(|port| std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port))),
+            v6_bound_port,
+        );
+        if ipv4_ports.is_empty() && ipv6_port.is_none() {
+            return Err(crate::P2pError::InvalidAddress(
+                "refusing to announce rendezvous without a proven bound port".into(),
+            ));
+        }
         let announce6 = async {
+            let Some(v6_port) = ipv6_port else {
+                return Err(crate::P2pError::Transport(
+                    "no proven IPv6 listener to announce".into(),
+                ));
+            };
             match self.dht6_client().await {
                 Some(client) => {
                     let result = client
-                        .announce(
-                            infohash,
-                            port.unwrap_or(crate::endpoints::CANONICAL_PORT),
-                            Duration::from_secs(5),
-                        )
+                        .announce(infohash, v6_port, Duration::from_secs(5))
                         .await
                         .map(|_| ());
                     self.note_dht6_walk(usize::from(result.is_ok()));
@@ -1049,7 +1235,24 @@ impl RendezvousDht {
                 )),
             }
         };
-        let (ipv4, ipv6) = tokio::join!(self.announce_ipv4(infohash, port), announce6);
+        let announce4 = async {
+            let mut last_err = None;
+            let mut stored = false;
+            for port in ipv4_ports {
+                match self.announce_ipv4(infohash, Some(port)).await {
+                    Ok(()) => stored = true,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if stored {
+                Ok(())
+            } else {
+                Err(last_err.unwrap_or_else(|| {
+                    crate::P2pError::Transport("no proven IPv4 listener to announce".into())
+                }))
+            }
+        };
+        let (ipv4, ipv6) = tokio::join!(announce4, announce6);
         match (ipv4, ipv6) {
             (Ok(()), _) | (_, Ok(())) => Ok(()),
             (Err(ipv4_err), Err(ipv6_err)) => Err(crate::P2pError::Transport(format!(
@@ -1154,10 +1357,58 @@ impl RendezvousDht {
             if revalidate {
                 self.spawn_revalidation(infohash, timeout);
             }
-            return lookup;
+            return self.demote_negative(&infohash, lookup); // dial-p0 per-peer
         }
         let lookup = self.lookup_peers_uncached(infohash, timeout).await;
         self.store_lookup(infohash, &lookup);
+        self.demote_negative(&infohash, lookup)
+    }
+
+    /// dial-p0: demote dial-failed exact candidates behind
+    /// untried ones in a lookup answer (negative cache).
+    /// Demote, never drop: they may be the only route.
+    fn demote_negative(
+        &self,
+        infohash: &[u8; 20],
+        mut lookup: RendezvousLookup,
+    ) -> RendezvousLookup {
+        let peer = hex_key(infohash); // dial-p0 per-peer key
+        let now = u64::try_from(now_millis_i64()).unwrap_or(0);
+        if let Ok(mut negative) = self.negative_candidates.lock() {
+            negative.prune(now);
+            lookup.peers = negative
+                .demote(
+                    &peer,
+                    lookup
+                        .peers
+                        .iter()
+                        .map(|a| std::net::SocketAddr::V4(*a))
+                        .collect(),
+                    now,
+                )
+                .into_iter()
+                .filter_map(|a| match a {
+                    std::net::SocketAddr::V4(v4) => Some(v4),
+                    std::net::SocketAddr::V6(_) => None,
+                })
+                .collect();
+            lookup.peers6 = negative
+                .demote(
+                    &peer,
+                    lookup
+                        .peers6
+                        .iter()
+                        .map(|a| std::net::SocketAddr::V6(*a))
+                        .collect(),
+                    now,
+                )
+                .into_iter()
+                .filter_map(|a| match a {
+                    std::net::SocketAddr::V6(v6) => Some(v6),
+                    std::net::SocketAddr::V4(_) => None,
+                })
+                .collect();
+        }
         lookup
     }
 
@@ -1169,6 +1420,46 @@ impl RendezvousDht {
     pub fn invalidate_lookup(&self, infohash: &[u8; 20]) {
         if let Ok(mut cache) = self.lookup_cache.lock() {
             cache.remove(infohash);
+        }
+    }
+
+    /// dial-p0: invalidate several infohashes at once
+    /// (both purposes x epoch window for one peer).
+    pub fn invalidate_lookups(&self, infohashes: &[[u8; 20]]) {
+        if let Ok(mut cache) = self.lookup_cache.lock() {
+            for infohash in infohashes {
+                cache.remove(infohash);
+            }
+        }
+    }
+
+    /// dial-p0: a dial over `candidates` failed. Negative-
+    /// cache those exact candidates (demoted for
+    /// `endpoints::NEGATIVE_CANDIDATE_TTL_MILLIS`),
+    /// invalidate the cached lookup answers that produced
+    /// them, and immediately requery each infohash in the
+    /// background so the next resolve sees a fresh set
+    /// instead of re-serving the dead one for its TTL.
+    /// This existed only as a doc comment before: no caller
+    /// could invalidate on dial failure because the API
+    /// took one infohash and never requeries.
+    pub fn note_dial_failure(
+        &self,
+        infohashes: &[[u8; 20]],
+        candidates: &[std::net::SocketAddr],
+        timeout: Duration,
+    ) {
+        let now = u64::try_from(now_millis_i64()).unwrap_or(0);
+        if let Ok(mut negative) = self.negative_candidates.lock() {
+            for infohash in infohashes {
+                negative.note_failures(&hex_key(infohash), candidates.iter().copied(), now);
+            }
+        }
+        self.invalidate_lookups(infohashes);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            for infohash in infohashes {
+                self.spawn_revalidation(*infohash, timeout);
+            }
         }
     }
 
@@ -1267,9 +1558,15 @@ impl RendezvousDht {
         // genuine announcer out of the answer entirely.
         let mut seen = HashSet::new();
         let mut peers: Vec<SocketAddrV4> = Vec::new();
+        // dial-p0: corroboration counts + per-IP/subnet caps
+        // applied incrementally, same as `filter_candidates`.
+        let mut counts: HashMap<SocketAddrV4, u8> = HashMap::new();
+        let mut per_ip: HashMap<Ipv4Addr, usize> = HashMap::new();
+        let mut per_subnet: HashMap<[u8; 3], usize> = HashMap::new();
         let mut examined = 0usize;
         let mut saw_batch = false;
-        let hard_deadline = tokio::time::Instant::now() + timeout;
+        let query_start = tokio::time::Instant::now();
+        let hard_deadline = query_start + timeout;
         let mut deadline = hard_deadline;
         // Early exit: once a dialable candidate is in hand,
         // only a short grace remains for further batches. The
@@ -1281,7 +1578,12 @@ impl RendezvousDht {
         // the first wave. `completed` stays false on a grace
         // exit: the query did not run to completion, and the
         // caller must not read the result as exhaustive.
-        let mut grace_armed = false;
+        // dial-p0: first-candidate time + corroboration
+        // state for the early-exit floor (see
+        // `LOOKUP_EARLY_EXIT_FLOOR`).
+        let mut first_candidate_elapsed: Option<Duration> = None;
+        let mut contributing_batches = 0usize;
+        let mut corroborated = false;
         let completed = loop {
             if peers.len() >= MAX_RENDEZVOUS_PEERS || examined >= MAX_CANDIDATES_EXAMINED {
                 // Capped by poison volume: the query did not
@@ -1295,25 +1597,59 @@ impl RendezvousDht {
             match tokio::time::timeout(remaining, stream.next()).await {
                 Ok(Some(batch)) => {
                     saw_batch = true;
+                    let mut batch_contributed = false;
+                    // Corroboration is per-batch: the same
+                    // address twice in one batch is one
+                    // node's claim, not two.
+                    let mut batch_seen: HashSet<SocketAddrV4> = HashSet::new();
                     for addr in batch {
                         examined += 1;
-                        if examined > MAX_CANDIDATES_EXAMINED || peers.len() >= MAX_RENDEZVOUS_PEERS
-                        {
+                        if examined > MAX_CANDIDATES_EXAMINED {
                             break;
                         }
-                        if is_foreign_private(addr, &local_ipv4) {
+                        if is_foreign_private(addr, &local_ipv4)
+                            || !is_dialable_candidate(addr)
+                            || !batch_seen.insert(addr)
+                        {
                             continue;
                         }
-                        // Dedupe is ours so repeats never
-                        // consume output slots.
-                        if is_dialable_candidate(addr) && seen.insert(addr) {
-                            peers.push(addr);
+                        if seen.contains(&addr) {
+                            // dial-p0: second neighbourhood
+                            // naming the same candidate.
+                            corroborated = true;
+                            let count = counts.entry(addr).or_insert(1);
+                            *count = count.saturating_add(1);
+                            continue;
+                        }
+                        if peers.len() >= MAX_RENDEZVOUS_PEERS {
+                            continue;
+                        }
+                        let o = addr.ip().octets();
+                        if per_ip.get(addr.ip()).copied().unwrap_or(0) >= MAX_CANDIDATES_PER_IP
+                            || per_subnet.get(&[o[0], o[1], o[2]]).copied().unwrap_or(0)
+                                >= MAX_CANDIDATES_PER_SUBNET
+                        {
+                            continue;
+                        }
+                        seen.insert(addr);
+                        counts.insert(addr, 1);
+                        *per_ip.entry(*addr.ip()).or_insert(0) += 1;
+                        *per_subnet.entry([o[0], o[1], o[2]]).or_insert(0) += 1;
+                        peers.push(addr);
+                        batch_contributed = true;
+                    }
+                    if batch_contributed {
+                        contributing_batches += 1;
+                        if first_candidate_elapsed.is_none() {
+                            first_candidate_elapsed = Some(query_start.elapsed());
                         }
                     }
-                    if !grace_armed && !peers.is_empty() {
-                        grace_armed = true;
-                        deadline =
-                            deadline.min(tokio::time::Instant::now() + LOOKUP_EARLY_EXIT_GRACE);
+                    if let Some(first) = first_candidate_elapsed {
+                        // dial-p0: stale first batch cannot
+                        // cut the query at 400 ms; see floor.
+                        let offset =
+                            early_exit_offset(first, corroborated || contributing_batches >= 2);
+                        deadline = hard_deadline.min(query_start + offset);
                     }
                 }
                 // Stream end with no batch at all means no DHT
@@ -1342,19 +1678,36 @@ impl RendezvousDht {
         match tokio::time::timeout(dual_wait, &mut dual).await {
             Ok(Ok(Some(dual))) => {
                 completed = completed || dual.completed;
-                peers6 = crate::dht6::filter_candidates6(dual.peers6);
+                peers6 = cap_candidates6(crate::dht6::filter_candidates6(dual.peers6)); // dial-p0
                 // Bridging IPv4 claims from the dual walk get
                 // exactly the stream's filters before joining.
                 for addr in dual.peers {
+                    // dial-p0: bridging claims get the same
+                    // caps/corroboration as stream claims;
+                    // they used to bypass per-IP/subnet caps.
+                    if is_foreign_private(addr, &local_ipv4) || !is_dialable_candidate(addr) {
+                        continue;
+                    }
+                    if seen.contains(&addr) {
+                        let count = counts.entry(addr).or_insert(1);
+                        *count = count.saturating_add(1);
+                        continue;
+                    }
                     if peers.len() >= MAX_RENDEZVOUS_PEERS {
-                        break;
+                        continue;
                     }
-                    if !is_foreign_private(addr, &local_ipv4)
-                        && is_dialable_candidate(addr)
-                        && seen.insert(addr)
+                    let o = addr.ip().octets();
+                    if per_ip.get(addr.ip()).copied().unwrap_or(0) >= MAX_CANDIDATES_PER_IP
+                        || per_subnet.get(&[o[0], o[1], o[2]]).copied().unwrap_or(0)
+                            >= MAX_CANDIDATES_PER_SUBNET
                     {
-                        peers.push(addr);
+                        continue;
                     }
+                    seen.insert(addr);
+                    counts.insert(addr, 1);
+                    *per_ip.entry(*addr.ip()).or_insert(0) += 1;
+                    *per_subnet.entry([o[0], o[1], o[2]]).or_insert(0) += 1;
+                    peers.push(addr);
                 }
             }
             Ok(_) => {}
@@ -1364,7 +1717,9 @@ impl RendezvousDht {
             // Dial order spans subnets first (see
             // `diversify_candidates`): a Sybil cluster's
             // answers must not head the whole dial list.
-            peers: diversify_candidates(peers),
+            // dial-p0: corroborated candidates first, then
+            // subnet diversification.
+            peers: diversify_candidates(order_by_corroboration(peers, &counts)),
             peers6,
             completed,
         }
@@ -1410,9 +1765,12 @@ impl RendezvousDht {
             })
             .collect();
         let mut slots: Vec<Option<RendezvousLookup>> = (0..total).map(|_| None).collect();
-        let hard_deadline = tokio::time::Instant::now() + timeout.min(MAX_LOOKUP_TIMEOUT);
+        let query_start = tokio::time::Instant::now();
+        let hard_deadline = query_start + timeout.min(MAX_LOOKUP_TIMEOUT);
         let mut deadline = hard_deadline;
-        let mut grace_armed = false;
+        // dial-p0: first positive (index, elapsed); a stale
+        // epoch's positive cannot cut the primary epoch.
+        let mut first_positive: Option<(usize, Duration)> = None;
         while pending.len() > 0 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -1422,10 +1780,16 @@ impl RendezvousDht {
                 Ok(Some((index, lookup))) => {
                     let positive = !lookup.peers.is_empty() || !lookup.peers6.is_empty();
                     slots[index] = Some(lookup);
-                    if positive && !grace_armed {
-                        grace_armed = true;
-                        deadline =
-                            deadline.min(tokio::time::Instant::now() + LOOKUP_EARLY_EXIT_GRACE);
+                    if positive && first_positive.is_none() {
+                        first_positive = Some((index, query_start.elapsed()));
+                    }
+                    if let Some((first_index, first_elapsed)) = first_positive {
+                        let offset = many_early_exit_offset(
+                            first_index,
+                            first_elapsed,
+                            slots.first().is_some_and(Option::is_some),
+                        );
+                        deadline = hard_deadline.min(query_start + offset);
                     }
                 }
                 Ok(None) => break,
@@ -1448,13 +1812,30 @@ impl RendezvousDht {
                 .all(|slot| slot.as_ref().is_some_and(|lookup| lookup.completed));
         let mut peers = Vec::new();
         let mut peers6 = Vec::new();
-        for lookup in slots.into_iter().flatten() {
+        // dial-p0: cross-epoch corroboration counts before
+        // dedup erases them.
+        let mut counts: HashMap<SocketAddrV4, u8> = HashMap::new();
+        // dial-p0 epoch order: slot 0 is current epoch;
+        // corroboration/diversify must not promote a
+        // previous-epoch-only candidate above current.
+        let mut first_slot: HashMap<SocketAddrV4, usize> = HashMap::new();
+        for (slot, lookup) in slots.into_iter().enumerate() {
+            let Some(lookup) = lookup else { continue };
+            for peer in &lookup.peers {
+                let count = counts.entry(*peer).or_insert(0);
+                *count = count.saturating_add(1);
+                first_slot.entry(*peer).or_insert(slot);
+            }
             peers.extend(lookup.peers);
             peers6.extend(lookup.peers6);
         }
+        let mut ordered = order_by_corroboration(filter_candidates(peers), &counts);
+        ordered.sort_by_key(|peer| first_slot.get(peer).copied().unwrap_or(usize::MAX));
+        let peers = ordered;
+        // dial-p0: each slot already demoted per-infohash.
         RendezvousLookup {
-            peers: diversify_candidates(filter_candidates(peers)),
-            peers6: crate::dht6::filter_candidates6(peers6),
+            peers: diversify_candidates(peers),
+            peers6: cap_candidates6(crate::dht6::filter_candidates6(peers6)),
             completed,
         }
     }
@@ -2087,7 +2468,9 @@ mod tests {
             .map(|i| SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 10_000 + i))
             .collect();
         let filtered = filter_candidates(poisoned);
-        assert_eq!(filtered.len(), MAX_RENDEZVOUS_PEERS);
+        // dial-p0: one host contributes at most the per-IP
+        // cap, never the whole candidate list.
+        assert_eq!(filtered.len(), MAX_CANDIDATES_PER_IP);
         // First answers win, order preserved.
         assert_eq!(filtered[0].port(), 10_000);
     }
@@ -2404,5 +2787,130 @@ mod tests {
         assert_eq!(filtered.len(), 0);
         let filtered = filter_candidates(std::iter::repeat(addr("93.184.216.34:42420")));
         assert_eq!(filtered, vec![addr("93.184.216.34:42420")]);
+    }
+
+    // dial-p0 tests
+    #[test]
+    fn early_exit_stale_first_batch_keeps_floor() {
+        // Stale batch at 50 ms, uncorroborated: query stays
+        // open to the 900 ms floor, not 450 ms.
+        assert_eq!(
+            early_exit_offset(Duration::from_millis(50), false),
+            Duration::from_millis(900)
+        );
+        // Corroborated: short grace from first candidate.
+        assert_eq!(
+            early_exit_offset(Duration::from_millis(50), true),
+            Duration::from_millis(450)
+        );
+        // Late first candidate: grace already past floor.
+        assert_eq!(
+            early_exit_offset(Duration::from_millis(2000), false),
+            Duration::from_millis(2400)
+        );
+        // Many: stale epoch (index 2) positive first cannot
+        // cut the primary; primary positive can.
+        assert_eq!(
+            many_early_exit_offset(2, Duration::from_millis(50), false),
+            Duration::from_millis(900)
+        );
+        assert_eq!(
+            many_early_exit_offset(2, Duration::from_millis(50), true),
+            Duration::from_millis(450)
+        );
+        assert_eq!(
+            many_early_exit_offset(0, Duration::from_millis(50), false),
+            Duration::from_millis(450)
+        );
+    }
+
+    #[test]
+    fn candidate_caps_per_ip_subnet_and_prefix() {
+        // Poison flood first, genuine announcer after: the
+        // genuine candidate still fits.
+        let mut flood: Vec<SocketAddrV4> = (0..500u16)
+            .map(|i| SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 10_000 + i))
+            .collect();
+        flood.push(addr("103.234.202.15:42420"));
+        let filtered = filter_candidates(flood);
+        assert!(filtered.contains(&addr("103.234.202.15:42420")));
+        assert!(filtered.len() <= MAX_CANDIDATES_PER_IP + 1);
+        // /24 cap across distinct hosts in one subnet.
+        let subnet: Vec<SocketAddrV4> = (0..100u8)
+            .map(|i| SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, i), 42420))
+            .collect();
+        assert_eq!(filter_candidates(subnet).len(), MAX_CANDIDATES_PER_SUBNET);
+        // v6 per-/64 cap.
+        let v6: Vec<SocketAddrV6> = (0..100u16)
+            .map(|i| format!("[2606:4700:4700::{i:x}]:42420").parse().unwrap())
+            .collect();
+        assert_eq!(cap_candidates6(v6).len(), MAX_CANDIDATES6_PER_PREFIX);
+    }
+
+    #[test]
+    fn corroboration_orders_genuine_first() {
+        let peers = vec![addr("93.184.216.9:42420"), addr("103.234.202.15:42420")];
+        let counts = HashMap::from([(addr("103.234.202.15:42420"), 3u8)]);
+        assert_eq!(
+            order_by_corroboration(peers, &counts)[0],
+            addr("103.234.202.15:42420")
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_failure_invalidates_and_demotes() {
+        let dht = RendezvousDht::with_bootstrap_and_bind(&[], Ipv4Addr::LOCALHOST).unwrap();
+        let infohash = [3u8; 20];
+        let dead = addr("93.184.216.7:42420");
+        let live = addr("103.234.202.15:42420");
+        dht.store_lookup(
+            infohash,
+            &RendezvousLookup {
+                peers: vec![dead, live],
+                peers6: Vec::new(),
+                completed: true,
+            },
+        );
+        // Cached answer serves dead first before failure.
+        let before = dht.lookup_peers(infohash, Duration::from_secs(1)).await;
+        assert_eq!(before.peers[0], dead);
+        dht.note_dial_failure(
+            &[infohash],
+            &[std::net::SocketAddr::V4(dead)],
+            Duration::from_millis(50),
+        );
+        // Cache invalidated (requery spawned); negative
+        // cache demotes the dead candidate in any answer.
+        assert!(dht.cached_lookup(&infohash).is_none());
+        let demoted = dht.demote_negative(
+            &infohash,
+            RendezvousLookup {
+                peers: vec![dead, live],
+                peers6: Vec::new(),
+                completed: true,
+            },
+        );
+        assert_eq!(demoted.peers, vec![live, dead]);
+        // Announce validation: explicit port 0 / nothing
+        // proven refused locally, no network touched.
+        // Bound 0 alone is not a panic and not an assumed
+        // canonical port.
+        assert!(
+            dht.announce_candidates(infohash, 0, None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            dht.announce_candidates(infohash, 42420, Some(0), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            dht.announce_candidates(infohash, 42420, None, Some(0))
+                .await
+                .is_err()
+        );
+        assert!(dht.announce(infohash, None).await.is_err());
+        assert!(dht.announce(infohash, Some(0)).await.is_err());
     }
 }

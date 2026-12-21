@@ -12,7 +12,8 @@
 //!   No key material, so no safety number is available from the
 //!   invite; `safety_number_for_invite` returns `None` until the
 //!   fingerprint is exchanged, and a number is never invented.
-//! - v2: `aether2:<endpoint-id-hex>[@<ip:port>,...]#<fingerprint>`,
+//! - v2: `aether2:<endpoint-id-hex>[@<ip:port>,...]?fp=<fingerprint>`
+//!   (legacy `#<fingerprint>` still parses),
 //!   where `<fingerprint>` is the 64-hex-char BLAKE3 fingerprint of
 //!   the inviter's hybrid signing public key concatenated with their
 //!   hybrid KEM public key. The fingerprint *is* the key material in

@@ -319,7 +319,7 @@ mod tests {
         // fails the test instead of passing vacuously, because an
         // ignored test that always passes proves nothing.
         let secret = SecretKey::generate();
-        let publisher = DhtDiscovery::with_secret(secret.clone()).unwrap();
+        let publisher = DhtDiscovery::with_secret(secret.clone(), false).unwrap();
         let searcher = DhtDiscovery::new().unwrap();
         let socket: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
         let data = iroh::address_lookup::EndpointData::from_iter([iroh::TransportAddr::Ip(socket)]);

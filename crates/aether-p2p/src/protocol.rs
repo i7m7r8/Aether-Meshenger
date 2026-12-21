@@ -1,7 +1,13 @@
 //! The aether wire protocol over iroh.
 //!
-//! One ALPN, one frame format:
+//! One ALPN, one frame format (slice2 wire break: ALPN
+//! `aether/2`, every stream opens with a purpose header —
+//! older `aether/1` builds cannot connect at all, which is
+//! the honest failure for a header they would misread as a
+//! frame length):
 //! ```text
+//! stream = purpose_header || frame*
+//! purpose_header = "AEP2" || purpose_byte (see ChannelPurpose)
 //! frame = length_u32_be (payload length, max 64 MiB) || payload
 //! payload = JSON envelope (see aether-messaging) or raw media bytes,
 //!           already end-to-end encrypted by the crypto layer
@@ -20,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh::{
@@ -31,6 +37,7 @@ use iroh::{
 use tokio::sync::mpsc;
 use tracing::warn;
 
+use crate::connection_manager::{ChannelPurpose, InboundAdmission, PeerTrust, channel_allowed};
 use crate::fragment::{Fragment, ReassemblyPool};
 use crate::{MAX_FRAME_BYTES, P2pError, Result};
 
@@ -94,8 +101,184 @@ const BUDGET_UNIT_BYTES: usize = 64 * 1024;
 /// to the handshake parser would waste its work on garbage.
 pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 1024 * 1024;
 
-/// ALPN identifying the aether protocol.
-pub const ALPN: &[u8] = b"aether/1";
+/// ALPN identifying the aether protocol. Bumped to
+/// `aether/2` with the stream purpose header (slice2):
+/// mixed-version peers fail at connect instead of
+/// misreading each other's streams.
+pub const ALPN: &[u8] = b"aether/2";
+
+/// Stream purpose header magic + one purpose byte.
+pub const STREAM_PURPOSE_MAGIC: &[u8; 4] = b"AEP2";
+/// Purpose header length on the wire.
+pub const STREAM_PURPOSE_HEADER_BYTES: usize = 5;
+/// Aggregate inbound stream slots reserved for call
+/// signalling on one connection: non-signalling purposes
+/// together may use at most
+/// `MAX_STREAMS_PER_CONNECTION - this`, so a bulk/messaging
+/// flood can never starve a ringing call's streams.
+pub const SIGNALLING_RESERVED_STREAMS_PER_CONNECTION: usize = 64;
+/// Same reserve across all connections.
+pub const SIGNALLING_RESERVED_STREAMS_GLOBAL: usize = 512;
+/// Unknown (not accepted) peers: concurrent streams per
+/// connection. First contact needs identity + handshake +
+/// contact request — a handful of streams, never a flood.
+pub const MAX_UNKNOWN_STREAMS_PER_CONNECTION: usize = 4;
+/// Unknown peers: largest single frame. Identity exchange,
+/// handshake and contact request are all far below this;
+/// anything bigger waits for acceptance (the sender's
+/// outbox retries, nothing is silently accepted).
+pub const MAX_UNKNOWN_FRAME_BYTES: usize = 1024 * 1024;
+/// Unknown peers: global buffered-byte sub-budget, a small
+/// slice of [`MAX_INBOUND_BUFFERED_BYTES`] so strangers
+/// cannot crowd accepted contacts out of the byte budget.
+pub const MAX_UNKNOWN_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum gap between new-peer-connection events for one
+/// peer (reconnect storms must not spam the app).
+pub const PEER_EVENT_DEBOUNCE: Duration = Duration::from_secs(30);
+
+/// App-supplied cached trust callback: given an endpoint
+/// id, decide admission from the app's cached snapshot
+/// (see `connection_manager::InboundTrustCache`). Called
+/// at accept and again before every frame is delivered,
+/// so a block that lands mid-connection takes effect on
+/// the next frame, not the next reconnect.
+pub type InboundTrustGate = Arc<dyn Fn(EndpointId) -> InboundAdmission + Send + Sync>;
+
+/// Direction of a [`PeerConnectionEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerConnectionDirection {
+    Inbound,
+    Outbound,
+}
+
+/// A peer connection was just established (inbound accept
+/// admitted, or outbound dial pooled). Debounced per peer
+/// in the handler; the app debounces its actions again.
+#[derive(Clone, Debug)]
+pub struct PeerConnectionEvent {
+    pub peer: EndpointId,
+    pub direction: PeerConnectionDirection,
+    /// Trust at event time (outbound: gate's current view).
+    pub trust: PeerTrust,
+    /// Observed remote socket addresses, freshest first.
+    pub observed_addrs: Vec<SocketAddr>,
+}
+
+/// Per-purpose concurrent-stream budget with a signalling
+/// reserve: each purpose has its own cap, non-signalling
+/// purposes share an aggregate cap below the total, and
+/// call signalling may use the reserved remainder.
+#[derive(Debug)]
+struct PurposeBudget {
+    state: Mutex<PurposeBudgetState>,
+    total_cap: usize,
+    non_signalling_cap: usize,
+    per_purpose_cap: fn(ChannelPurpose) -> usize,
+}
+
+#[derive(Debug, Default)]
+struct PurposeBudgetState {
+    total: usize,
+    non_signalling: usize,
+    per_purpose: HashMap<ChannelPurpose, usize>,
+}
+
+/// RAII purpose slot; dropping it frees the slot.
+#[derive(Debug)]
+struct PurposePermit {
+    budget: Arc<PurposeBudget>,
+    purpose: ChannelPurpose,
+}
+
+impl PurposeBudget {
+    fn per_connection(trust: PeerTrust) -> Arc<Self> {
+        if trust.is_tight() {
+            return Arc::new(Self {
+                state: Mutex::new(PurposeBudgetState::default()),
+                total_cap: MAX_UNKNOWN_STREAMS_PER_CONNECTION,
+                non_signalling_cap: MAX_UNKNOWN_STREAMS_PER_CONNECTION,
+                per_purpose_cap: |_| MAX_UNKNOWN_STREAMS_PER_CONNECTION,
+            });
+        }
+        Arc::new(Self {
+            state: Mutex::new(PurposeBudgetState::default()),
+            total_cap: MAX_STREAMS_PER_CONNECTION,
+            non_signalling_cap: MAX_STREAMS_PER_CONNECTION
+                - SIGNALLING_RESERVED_STREAMS_PER_CONNECTION,
+            per_purpose_cap: ChannelPurpose::max_streams_per_connection,
+        })
+    }
+
+    fn global() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PurposeBudgetState::default()),
+            total_cap: MAX_INBOUND_STREAMS,
+            non_signalling_cap: MAX_INBOUND_STREAMS - SIGNALLING_RESERVED_STREAMS_GLOBAL,
+            per_purpose_cap: ChannelPurpose::max_streams_global,
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, purpose: ChannelPurpose) -> Option<PurposePermit> {
+        let mut state = self.state.lock().ok()?;
+        if state.total >= self.total_cap {
+            return None;
+        }
+        if purpose != ChannelPurpose::CallSignalling
+            && state.non_signalling >= self.non_signalling_cap
+        {
+            return None;
+        }
+        let count = state.per_purpose.get(&purpose).copied().unwrap_or(0);
+        if count >= (self.per_purpose_cap)(purpose) {
+            return None;
+        }
+        state.total += 1;
+        if purpose != ChannelPurpose::CallSignalling {
+            state.non_signalling += 1;
+        }
+        state.per_purpose.insert(purpose, count + 1);
+        Some(PurposePermit {
+            budget: Arc::clone(self),
+            purpose,
+        })
+    }
+}
+
+impl Drop for PurposePermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.total = state.total.saturating_sub(1);
+            if self.purpose != ChannelPurpose::CallSignalling {
+                state.non_signalling = state.non_signalling.saturating_sub(1);
+            }
+            if let Some(count) = state.per_purpose.get_mut(&self.purpose) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.per_purpose.remove(&self.purpose);
+                }
+            }
+        }
+    }
+}
+
+/// Serialise a stream purpose header.
+#[must_use]
+pub fn purpose_header(purpose: ChannelPurpose) -> [u8; STREAM_PURPOSE_HEADER_BYTES] {
+    let mut header = [0u8; STREAM_PURPOSE_HEADER_BYTES];
+    header[..4].copy_from_slice(STREAM_PURPOSE_MAGIC);
+    header[4] = purpose.to_wire_byte();
+    header
+}
+
+/// Parse a stream purpose header. Bad magic or an unknown
+/// purpose byte is refused, never guessed.
+#[must_use]
+pub fn parse_purpose_header(header: &[u8; STREAM_PURPOSE_HEADER_BYTES]) -> Option<ChannelPurpose> {
+    if &header[..4] != STREAM_PURPOSE_MAGIC {
+        return None;
+    }
+    ChannelPurpose::from_wire_byte(header[4])
+}
 
 /// Inbound connection admission: global + per-peer caps with
 /// RAII permits. Rejection is immediate (the newest connection
@@ -255,6 +438,33 @@ pub struct IncomingFrame {
     pub peer: iroh::EndpointId,
     /// Raw frame payload.
     pub payload: Vec<u8>,
+    /// slice2: stream purpose the frame arrived on, so the
+    /// app can cross-check payload kind vs purpose (a peer
+    /// mislabelling bulk as signalling to eat the reserve
+    /// is dropped app-side, not just capped).
+    pub purpose: ChannelPurpose,
+}
+
+impl IncomingFrame {
+    /// Messaging-purpose frame (local injection paths).
+    #[must_use]
+    pub fn new(peer: iroh::EndpointId, payload: Vec<u8>) -> Self {
+        Self {
+            peer,
+            payload,
+            purpose: ChannelPurpose::Messaging,
+        }
+    }
+
+    /// Frame with an explicit purpose.
+    #[must_use]
+    pub fn with_purpose(peer: iroh::EndpointId, payload: Vec<u8>, purpose: ChannelPurpose) -> Self {
+        Self {
+            peer,
+            payload,
+            purpose,
+        }
+    }
 }
 
 /// Protocol handler installed in the iroh `Router`. It accepts
@@ -262,7 +472,7 @@ pub struct IncomingFrame {
 /// them to the application over an mpsc channel.
 type ObservedAddrs = Arc<Mutex<HashMap<EndpointId, (Instant, Vec<SocketAddr>)>>>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AetherProtocol {
     sender: mpsc::Sender<IncomingFrame>,
     /// Remote socket addresses observed on live connections,
@@ -280,6 +490,31 @@ pub struct AetherProtocol {
     /// Global inbound payload byte budget (see
     /// [`MAX_INBOUND_BUFFERED_BYTES`]).
     byte_budget: Arc<tokio::sync::Semaphore>,
+    /// slice2: app-supplied cached trust gate, queried at
+    /// accept and before every frame delivery. Default
+    /// admits everyone as unknown (standalone/test nodes);
+    /// the app installs its cache-backed gate at bind.
+    trust_gate: Arc<RwLock<InboundTrustGate>>,
+    /// slice2: unknown-peer byte sub-budget (see
+    /// [`MAX_UNKNOWN_BUFFERED_BYTES`]), charged in addition
+    /// to the global budget.
+    unknown_byte_budget: Arc<tokio::sync::Semaphore>,
+    /// slice2: global per-purpose stream budget with the
+    /// signalling reserve.
+    purpose_budget: Arc<PurposeBudget>,
+    /// slice2: new-peer-connection events to the app.
+    peer_events: mpsc::Sender<PeerConnectionEvent>,
+    peer_event_receiver: Arc<Mutex<Option<mpsc::Receiver<PeerConnectionEvent>>>>,
+    /// Last event emitted per peer (debounce), bounded.
+    peer_event_last: Arc<Mutex<HashMap<EndpointId, Instant>>>,
+}
+
+// slice2: manual Debug (the trust-gate closure is not
+// Debug); iroh's ProtocolHandler requires Debug.
+impl std::fmt::Debug for AetherProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AetherProtocol").finish_non_exhaustive()
+    }
 }
 
 impl AetherProtocol {
@@ -287,6 +522,7 @@ impl AetherProtocol {
     #[must_use]
     pub fn new(buffer: usize) -> (Self, mpsc::Receiver<IncomingFrame>) {
         let (sender, receiver) = mpsc::channel(buffer);
+        let (peer_events, peer_event_receiver) = mpsc::channel(256);
         (
             Self {
                 sender,
@@ -297,9 +533,98 @@ impl AetherProtocol {
                 byte_budget: Arc::new(tokio::sync::Semaphore::new(
                     MAX_INBOUND_BUFFERED_BYTES / BUDGET_UNIT_BYTES,
                 )),
+                trust_gate: Arc::new(RwLock::new(Arc::new(|_| {
+                    InboundAdmission::Allow(PeerTrust::Unknown)
+                }))),
+                unknown_byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_UNKNOWN_BUFFERED_BYTES / BUDGET_UNIT_BYTES,
+                )),
+                purpose_budget: PurposeBudget::global(),
+                peer_events,
+                peer_event_receiver: Arc::new(Mutex::new(Some(peer_event_receiver))),
+                peer_event_last: Arc::new(Mutex::new(HashMap::new())),
             },
             receiver,
         )
+    }
+
+    /// Install the app's cached trust gate. Shared through
+    /// every handler clone (the router's included), so
+    /// installing after bind still governs the next accept.
+    pub fn set_trust_gate(&self, gate: InboundTrustGate) {
+        if let Ok(mut slot) = self.trust_gate.write() {
+            *slot = gate;
+        }
+    }
+
+    /// Current admission decision for `peer`. A poisoned
+    /// gate lock fails to unknown (tightest budget), never
+    /// to accepted.
+    #[must_use]
+    pub fn trust_admission(&self, peer: EndpointId) -> InboundAdmission {
+        let gate = self
+            .trust_gate
+            .read()
+            .map_or_else(|_| None, |slot| Some(Arc::clone(&slot)));
+        gate.map_or(InboundAdmission::Allow(PeerTrust::Unknown), |gate| {
+            gate(peer)
+        })
+    }
+
+    /// Take the peer-event receiver (once; the node owns
+    /// it and forwards events to the app).
+    #[must_use]
+    pub fn take_peer_event_receiver(&self) -> Option<mpsc::Receiver<PeerConnectionEvent>> {
+        self.peer_event_receiver
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    /// Emit a debounced new-peer-connection event. Drops
+    /// silently when the app is not draining (bounded
+    /// channel): presence/sync catch-up also runs on the
+    /// app tick, an event is a prompt, never the only path.
+    pub fn emit_peer_event(
+        &self,
+        peer: EndpointId,
+        direction: PeerConnectionDirection,
+        trust: PeerTrust,
+    ) {
+        {
+            let Ok(mut last) = self.peer_event_last.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            if last
+                .get(&peer)
+                .is_some_and(|at| now.duration_since(*at) < PEER_EVENT_DEBOUNCE)
+            {
+                return;
+            }
+            if last.len() >= MAX_OBSERVED_PEERS
+                && !last.contains_key(&peer)
+                && let Some(oldest) = last.iter().min_by_key(|(_, at)| *at).map(|(id, _)| *id)
+            {
+                last.remove(&oldest);
+            }
+            last.insert(peer, now);
+        }
+        let _ = self.peer_events.try_send(PeerConnectionEvent {
+            peer,
+            direction,
+            trust,
+            observed_addrs: self.observed_addrs(&peer),
+        });
+    }
+
+    /// Forget a peer's observed route (trust re-check found
+    /// them banned after accept: the route learned from
+    /// that connection must not stay dialable).
+    fn forget_observed(&self, peer: &EndpointId) {
+        if let Ok(mut map) = self.observed.lock() {
+            map.remove(peer);
+        }
     }
 
     /// Freshest observed remote addresses for `peer` (empty when
@@ -372,8 +697,22 @@ impl AetherProtocol {
     /// application has dropped the receiver.
     pub async fn inject_frame(&self, frame: IncomingFrame) -> bool {
         // Same bounds as the wire path: an injected frame must
-        // not bypass the size cap or the byte budget.
-        if frame.payload.is_empty() || frame.payload.len() > crate::fragment::MAX_MESSAGE_BYTES {
+        // not bypass the trust gate, the size cap or the
+        // byte budget.
+        let trust = match self.trust_admission(frame.peer) {
+            InboundAdmission::Allow(trust) => trust,
+            InboundAdmission::RefuseBanned | InboundAdmission::RefuseOnlyAccepted => {
+                return false;
+            }
+        };
+        // slice2: purpose must be allowed for this trust.
+        if !channel_allowed(trust, frame.purpose) {
+            return false;
+        }
+        if frame.payload.is_empty()
+            || frame.payload.len() > crate::fragment::MAX_MESSAGE_BYTES
+            || (trust.is_tight() && frame.payload.len() > MAX_UNKNOWN_FRAME_BYTES)
+        {
             return false;
         }
         let units = budget_units(frame.payload.len());
@@ -418,10 +757,28 @@ async fn acquire_budget(
 impl ProtocolHandler for AetherProtocol {
     #[expect(
         clippy::too_many_lines,
-        reason = "one linear accept loop: admission, stream spawn, reassembly, delivery"
+        reason = "one linear accept loop: trust gate, admission, purpose budget, reassembly, delivery"
     )]
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
         let peer = connection.remote_id();
+        // slice2 trust gate first, before admission state or
+        // route learning: a banned peer (or, with "only
+        // accepted contacts can connect" on, a stranger) is
+        // closed at accept and note_observed never runs, so
+        // their reflexive address is not learned or dialled.
+        let trust = match self.trust_admission(peer) {
+            InboundAdmission::Allow(trust) => trust,
+            InboundAdmission::RefuseBanned => {
+                warn!("inbound connection from {peer} refused: banned");
+                connection.close(VarInt::from_u32(5), b"banned");
+                return Ok(());
+            }
+            InboundAdmission::RefuseOnlyAccepted => {
+                warn!("inbound connection from {peer} refused: only accepted contacts can connect");
+                connection.close(VarInt::from_u32(6), b"only accepted contacts");
+                return Ok(());
+            }
+        };
         // Admission before any per-connection state: over the
         // global or per-peer cap the newest connection is
         // closed at once and learns no route into our maps.
@@ -433,12 +790,20 @@ impl ProtocolHandler for AetherProtocol {
             return Ok(());
         };
         self.note_observed(peer, &connection);
+        self.emit_peer_event(peer, PeerConnectionDirection::Inbound, trust);
         // Multi-stream: one connection, many streams (connection
         // reuse / simultaneous dial both need this). Bounded per
         // connection and globally so a peer cannot pin unbounded
         // tasks; excess streams are refused individually, the
-        // connection and its in-flight streams survive.
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_CONNECTION));
+        // connection and its in-flight streams survive. Unknown
+        // peers get the tighter per-connection budget.
+        let stream_cap = if trust.is_tight() {
+            MAX_UNKNOWN_STREAMS_PER_CONNECTION
+        } else {
+            MAX_STREAMS_PER_CONNECTION
+        };
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(stream_cap));
+        let purpose_budget = PurposeBudget::per_connection(trust);
         loop {
             let accepted =
                 tokio::time::timeout(CONNECTION_IDLE_TIMEOUT, connection.accept_bi()).await;
@@ -449,7 +814,7 @@ impl ProtocolHandler for AetherProtocol {
                     // Idle: close only when no stream is active,
                     // so a long transfer on one stream is never
                     // cut for opening no new stream.
-                    if semaphore.available_permits() >= MAX_STREAMS_PER_CONNECTION {
+                    if semaphore.available_permits() >= stream_cap {
                         connection.close(VarInt::from_u32(2), b"idle");
                         break;
                     }
@@ -471,6 +836,7 @@ impl ProtocolHandler for AetherProtocol {
             };
             self.note_observed(peer, &connection);
             let handler = self.clone();
+            let purpose_budget = Arc::clone(&purpose_budget);
             tokio::spawn(async move {
                 let _permit = permit;
                 let _global_permit = global_permit;
@@ -480,26 +846,112 @@ impl ProtocolHandler for AetherProtocol {
                 // instead of a clean finish for a frame that
                 // was never delivered.
                 let mut clean = false;
+                // slice2: purpose header first. A stream with
+                // no/invalid header, a purpose this trust level
+                // may not open, or no purpose-budget slot is
+                // refused before any frame byte is buffered.
+                let purpose = match read_purpose_header(&mut recv).await {
+                    Ok(Some(purpose)) => purpose,
+                    Ok(None) => {
+                        // Opened and closed with nothing: clean.
+                        let _ = send.finish();
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("peer {peer} stream refused: {e}");
+                        let _ = send.reset(VarInt::from_u32(7));
+                        let _ = recv.stop(VarInt::from_u32(7));
+                        return;
+                    }
+                };
+                let trust_now = match handler.trust_admission(peer) {
+                    InboundAdmission::Allow(trust) => trust,
+                    InboundAdmission::RefuseBanned | InboundAdmission::RefuseOnlyAccepted => {
+                        handler.forget_observed(&peer);
+                        let _ = send.reset(VarInt::from_u32(5));
+                        let _ = recv.stop(VarInt::from_u32(5));
+                        return;
+                    }
+                };
+                if !channel_allowed(trust_now, purpose) {
+                    warn!(
+                        "peer {peer} stream refused: purpose {purpose:?} not allowed for {trust_now:?}"
+                    );
+                    let _ = send.reset(VarInt::from_u32(8));
+                    let _ = recv.stop(VarInt::from_u32(8));
+                    return;
+                }
+                let (Some(_purpose_permit), Some(_global_purpose_permit)) = (
+                    purpose_budget.try_acquire(purpose),
+                    handler.purpose_budget.try_acquire(purpose),
+                ) else {
+                    warn!("peer {peer} stream refused: purpose {purpose:?} cap reached");
+                    let _ = send.reset(VarInt::from_u32(9));
+                    let _ = recv.stop(VarInt::from_u32(9));
+                    return;
+                };
                 loop {
-                    let (frame, mut budget_permit) = match Box::pin(read_frame_budgeted(
-                        &mut recv,
-                        &handler.byte_budget,
-                    ))
-                    .await
-                    {
-                        Ok(Some(frame)) => frame,
-                        Ok(None) => {
-                            clean = true;
+                    // Trust is re-checked before every frame
+                    // (the first frame included): a block or
+                    // setting change that lands mid-connection
+                    // stops delivery on the next frame.
+                    let trust = match handler.trust_admission(peer) {
+                        InboundAdmission::Allow(trust) => trust,
+                        InboundAdmission::RefuseBanned | InboundAdmission::RefuseOnlyAccepted => {
+                            handler.forget_observed(&peer);
                             break;
                         }
-                        Err(_) => break,
                     };
+                    if !channel_allowed(trust, purpose) {
+                        break;
+                    }
+                    let unknown = trust.is_tight();
+                    let budgets: Vec<Arc<tokio::sync::Semaphore>> = if unknown {
+                        vec![
+                            Arc::clone(&handler.byte_budget),
+                            Arc::clone(&handler.unknown_byte_budget),
+                        ]
+                    } else {
+                        vec![Arc::clone(&handler.byte_budget)]
+                    };
+                    let max_frame = if unknown {
+                        MAX_UNKNOWN_FRAME_BYTES
+                    } else {
+                        MAX_FRAME_BYTES
+                    };
+                    let (frame, mut budget_permit) =
+                        match Box::pin(read_frame_budgeted(&mut recv, &budgets, max_frame)).await {
+                            Ok(Some(frame)) => frame,
+                            Ok(None) => {
+                                clean = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        };
                     if frame.is_empty() {
                         continue; // empty frames carry nothing; drop
                     }
+                    // Re-check after the read, before delivery:
+                    // the block may have landed while the frame
+                    // was in flight.
+                    match handler.trust_admission(peer) {
+                        InboundAdmission::Allow(trust) if channel_allowed(trust, purpose) => {}
+                        _ => {
+                            handler.forget_observed(&peer);
+                            break;
+                        }
+                    }
                     // Fragmented payloads are reassembled here;
                     // whole frames (the fast path) pass through.
+                    // Unknown peers may not fragment: first
+                    // contact frames travel whole, and reassembly
+                    // state is exactly what a stranger flood
+                    // would pin.
                     let payload = if Fragment::is_fragment(&frame) {
+                        if unknown {
+                            warn!("fragment from unknown peer {peer} refused");
+                            break;
+                        }
                         let fragment = match Fragment::from_bytes(&frame) {
                             Ok(fragment) => fragment,
                             Err(e) => {
@@ -546,7 +998,11 @@ impl ProtocolHandler for AetherProtocol {
                     };
                     let delivered = handler
                         .sender
-                        .send(IncomingFrame { peer, payload })
+                        .send(IncomingFrame {
+                            peer,
+                            payload,
+                            purpose,
+                        }) // slice2
                         .await
                         .is_ok();
                     drop(budget_permit);
@@ -567,6 +1023,52 @@ impl ProtocolHandler for AetherProtocol {
     }
 }
 
+/// Read a stream purpose header. `Ok(None)` is a clean EOF
+/// before any header byte (stream opened and closed empty).
+async fn read_purpose_header(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<Option<ChannelPurpose>> {
+    let mut header = [0u8; STREAM_PURPOSE_HEADER_BYTES];
+    let first = tokio::time::timeout(
+        FRAME_READ_TIMEOUT,
+        tokio::io::AsyncReadExt::read(&mut *recv, &mut header[..1]),
+    )
+    .await
+    .map_err(|_| P2pError::Frame("purpose header timed out".into()))?
+    .map_err(|e| P2pError::Frame(e.to_string()))?;
+    if first == 0 {
+        return Ok(None);
+    }
+    tokio::time::timeout(
+        FRAME_READ_TIMEOUT,
+        tokio::io::AsyncReadExt::read_exact(&mut *recv, &mut header[1..]),
+    )
+    .await
+    .map_err(|_| P2pError::Frame("purpose header timed out".into()))?
+    .map_err(|e| P2pError::Frame(format!("purpose header truncated: {e}")))?;
+    parse_purpose_header(&header)
+        .map(Some)
+        .ok_or_else(|| P2pError::Frame("bad stream purpose header".into()))
+}
+
+/// Write a stream purpose header (sender side, first bytes
+/// on every stream).
+///
+/// # Errors
+/// On write failure or stall.
+pub async fn write_purpose_header(
+    send: &mut iroh::endpoint::SendStream,
+    purpose: ChannelPurpose,
+) -> Result<()> {
+    tokio::time::timeout(
+        FRAME_WRITE_TIMEOUT,
+        send.write_all(&purpose_header(purpose)),
+    )
+    .await
+    .map_err(|_| P2pError::Transport("purpose header write timed out".into()))?
+    .map_err(|e| P2pError::Transport(e.to_string()))
+}
+
 /// Read one length-prefixed frame from a stream.
 /// Returns `Ok(None)` on clean EOF before any frame bytes.
 ///
@@ -574,24 +1076,29 @@ impl ProtocolHandler for AetherProtocol {
 ///
 /// Returns an error if the operation fails.
 pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
-    Box::pin(read_frame_inner(recv, None))
+    Box::pin(read_frame_inner(recv, &[], MAX_FRAME_BYTES))
         .await
         .map(|frame| frame.map(|(payload, _permit)| payload))
 }
 
-/// [`read_frame`] charging the inbound byte budget incrementally
-/// as payload bytes arrive; the returned permit must be held
-/// until the payload is queued to the application.
+/// [`read_frame`] charging every budget in `budgets`
+/// incrementally as payload bytes arrive (global, plus the
+/// unknown-peer sub-budget for strangers); the returned
+/// permits must be held until the payload is queued to
+/// the application. `max_frame_bytes` is the trust-level
+/// frame cap.
 async fn read_frame_budgeted(
     recv: &mut iroh::endpoint::RecvStream,
-    budget: &Arc<tokio::sync::Semaphore>,
+    budgets: &[Arc<tokio::sync::Semaphore>],
+    max_frame_bytes: usize,
 ) -> Result<Option<(Vec<u8>, Vec<tokio::sync::OwnedSemaphorePermit>)>> {
-    Box::pin(read_frame_inner(recv, Some(budget))).await
+    Box::pin(read_frame_inner(recv, budgets, max_frame_bytes)).await
 }
 
 async fn read_frame_inner(
     recv: &mut iroh::endpoint::RecvStream,
-    budget: Option<&Arc<tokio::sync::Semaphore>>,
+    budgets: &[Arc<tokio::sync::Semaphore>],
+    max_frame_bytes: usize,
 ) -> Result<Option<(Vec<u8>, Vec<tokio::sync::OwnedSemaphorePermit>)>> {
     // Idle timeout per read (see FRAME_READ_TIMEOUT): total
     // frame duration is unbounded while bytes keep arriving.
@@ -624,9 +1131,9 @@ async fn read_frame_inner(
         }
     })?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > max_frame_bytes {
         return Err(P2pError::Frame(format!(
-            "frame too large: {len} bytes (max {MAX_FRAME_BYTES})"
+            "frame too large: {len} bytes (max {max_frame_bytes})"
         )));
     }
     // Incremental read: never pre-allocate the claimed length, so
@@ -635,6 +1142,7 @@ async fn read_frame_inner(
     // about to be buffered, never for the claimed length.
     let mut payload = Vec::with_capacity(len.min(64 * 1024));
     let mut permits: Vec<tokio::sync::OwnedSemaphorePermit> = Vec::new();
+    let mut units_acquired = 0usize;
     let mut remaining = len;
     let mut chunk = vec![0u8; 64 * 1024].into_boxed_slice();
     let started = Instant::now();
@@ -662,10 +1170,13 @@ async fn read_frame_inner(
             }
         }
         let want = remaining.min(chunk.len());
-        if let Some(budget) = budget {
+        if !budgets.is_empty() {
             let units_needed = (payload.len() + want).div_ceil(BUDGET_UNIT_BYTES);
-            while permits.len() < units_needed {
-                permits.push(acquire_budget(budget, 1).await?);
+            while units_acquired < units_needed {
+                for budget in budgets {
+                    permits.push(acquire_budget(budget, 1).await?);
+                }
+                units_acquired += 1;
             }
         }
         let n = tokio::time::timeout(
@@ -857,6 +1368,7 @@ mod tests {
                 .inject_frame(IncomingFrame {
                     peer,
                     payload: HandshakeFrame::Initiate(vec![1, 2, 3]).to_bytes(),
+                    purpose: ChannelPurpose::Messaging, // slice2
                 })
                 .await
         );
@@ -866,5 +1378,158 @@ mod tests {
             HandshakeFrame::from_bytes(&frame.payload).unwrap(),
             HandshakeFrame::Initiate(vec![1, 2, 3])
         );
+    }
+
+    #[test]
+    fn purpose_header_round_trips_and_refuses_garbage() {
+        for purpose in ChannelPurpose::ALL {
+            assert_eq!(
+                parse_purpose_header(&purpose_header(purpose)),
+                Some(purpose)
+            );
+        }
+        // Old aether/1 stream: first frame length bytes are
+        // not a purpose header.
+        assert_eq!(parse_purpose_header(&[0, 0, 0, 5, b'h']), None);
+        let mut bad = purpose_header(ChannelPurpose::Messaging);
+        bad[4] = 99;
+        assert_eq!(parse_purpose_header(&bad), None);
+        assert_eq!(ALPN, b"aether/2");
+    }
+
+    #[test]
+    fn purpose_budget_signalling_reserve_and_caps() {
+        // Small budget with the same shape as production:
+        // non-signalling aggregate below total.
+        let budget = Arc::new(PurposeBudget {
+            state: Mutex::new(PurposeBudgetState::default()),
+            total_cap: 6,
+            non_signalling_cap: 4,
+            per_purpose_cap: |purpose| match purpose {
+                ChannelPurpose::BulkTransfer => 3,
+                _ => 6,
+            },
+        });
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(budget.try_acquire(ChannelPurpose::BulkTransfer).unwrap());
+        }
+        // Per-purpose cap: a fourth bulk stream is refused
+        // even though aggregate room remains.
+        assert!(budget.try_acquire(ChannelPurpose::BulkTransfer).is_none());
+        held.push(budget.try_acquire(ChannelPurpose::Messaging).unwrap());
+        // Non-signalling aggregate full: more messaging refused…
+        assert!(budget.try_acquire(ChannelPurpose::Messaging).is_none());
+        // …but signalling still has its reserved slots.
+        held.push(budget.try_acquire(ChannelPurpose::CallSignalling).unwrap());
+        held.push(budget.try_acquire(ChannelPurpose::CallSignalling).unwrap());
+        // Total cap binds signalling too.
+        assert!(budget.try_acquire(ChannelPurpose::CallSignalling).is_none());
+        // Dropping frees exactly one slot.
+        held.pop();
+        assert!(budget.try_acquire(ChannelPurpose::CallSignalling).is_some());
+    }
+
+    #[test]
+    fn unknown_peer_budget_is_tighter() {
+        let budget = PurposeBudget::per_connection(PeerTrust::Unknown);
+        let mut held = Vec::new();
+        for _ in 0..MAX_UNKNOWN_STREAMS_PER_CONNECTION {
+            held.push(budget.try_acquire(ChannelPurpose::Messaging).unwrap());
+        }
+        assert!(budget.try_acquire(ChannelPurpose::Messaging).is_none());
+        const {
+            assert!(MAX_UNKNOWN_FRAME_BYTES < MAX_FRAME_BYTES);
+            assert!(MAX_UNKNOWN_BUFFERED_BYTES < MAX_INBOUND_BUFFERED_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn trust_gate_refuses_banned_and_only_accepted_inject() {
+        let (handler, mut receiver) = AetherProtocol::new(8);
+        let peer = peer_id(9);
+        handler.set_trust_gate(Arc::new(move |id| {
+            if id == peer {
+                InboundAdmission::RefuseBanned
+            } else {
+                InboundAdmission::Allow(PeerTrust::Unknown)
+            }
+        }));
+        assert!(
+            !handler
+                .inject_frame(IncomingFrame {
+                    peer,
+                    payload: vec![1],
+                    purpose: ChannelPurpose::Messaging, // slice2
+                })
+                .await,
+            "banned peer frame must not be delivered"
+        );
+        assert!(receiver.try_recv().is_err());
+        // Unknown oversized frame refused under the sub-budget cap.
+        let stranger = peer_id(10);
+        assert!(
+            !handler
+                .inject_frame(IncomingFrame {
+                    peer: stranger,
+                    payload: vec![0u8; MAX_UNKNOWN_FRAME_BYTES + 1],
+                    purpose: ChannelPurpose::Messaging, // slice2
+                })
+                .await
+        );
+    }
+
+    // slice2/slice9: bulk-transfer tag gate at transport
+    // depth — unknown peer BulkTransfer refused before
+    // payload, accepted admitted with purpose carried.
+    #[tokio::test]
+    async fn bulk_purpose_gate_refuses_unknown_admits_accepted() {
+        let (handler, mut receiver) = AetherProtocol::new(8);
+        let accepted = peer_id(21);
+        handler.set_trust_gate(Arc::new(move |id| {
+            if id == accepted {
+                InboundAdmission::Allow(PeerTrust::Accepted)
+            } else {
+                InboundAdmission::Allow(PeerTrust::Unknown)
+            }
+        }));
+        let stranger = peer_id(22);
+        assert!(
+            !handler
+                .inject_frame(IncomingFrame::with_purpose(
+                    stranger,
+                    vec![1],
+                    ChannelPurpose::BulkTransfer,
+                ))
+                .await,
+            "unknown bulk stream must be refused"
+        );
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            handler
+                .inject_frame(IncomingFrame::with_purpose(
+                    accepted,
+                    vec![1],
+                    ChannelPurpose::BulkTransfer,
+                ))
+                .await
+        );
+        assert_eq!(
+            receiver.recv().await.unwrap().purpose,
+            ChannelPurpose::BulkTransfer
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_events_debounce_per_peer() {
+        let (handler, _receiver) = AetherProtocol::new(8);
+        let mut events = handler.take_peer_event_receiver().unwrap();
+        let peer = peer_id(11);
+        handler.emit_peer_event(peer, PeerConnectionDirection::Inbound, PeerTrust::Accepted);
+        handler.emit_peer_event(peer, PeerConnectionDirection::Inbound, PeerTrust::Accepted);
+        let event = events.recv().await.expect("first event");
+        assert_eq!(event.peer, peer);
+        assert_eq!(event.direction, PeerConnectionDirection::Inbound);
+        assert!(events.try_recv().is_err(), "second event debounced");
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
@@ -17,11 +17,69 @@ use iroh::{
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::connection_manager::{ChannelPurpose, DialDecision, InboundAdmission};
 use crate::{
     P2pError, Result,
     dht::{DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, endpoint_data_for},
-    protocol::{ALPN, AetherProtocol, HandshakeFrame, IncomingFrame, write_frame},
+    protocol::{
+        ALPN, AetherProtocol, HandshakeFrame, InboundTrustGate, IncomingFrame,
+        PeerConnectionDirection, PeerConnectionEvent, write_frame, write_purpose_header,
+    },
 };
+
+/// Why a dial is happening (slice2 backoff enforcement).
+/// `User` (a send/call tap) forces past reconnect backoff;
+/// `Background` (presence, queue flush, sync) respects
+/// `BackoffUntil`; `Speculative` (warm pool) also respects
+/// backoff and never queues for a dial slot. `Punch` is a
+/// coordinated simultaneous-open dial: it must force past
+/// backoff (the epoch window is the whole point — a punch
+/// deferred by an earlier failed dial never overlaps the
+/// peer's burst), but stays speculative for dial-gate and
+/// timeout purposes so it can never starve a real send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialIntent {
+    User,
+    Background,
+    Speculative,
+    Punch,
+}
+
+impl DialIntent {
+    const fn force(self) -> bool {
+        matches!(self, Self::User | Self::Punch)
+    }
+    const fn speculative(self) -> bool {
+        matches!(self, Self::Speculative | Self::Punch)
+    }
+}
+
+/// Millis to wait before a punch dial may start, or
+/// `None` when the epoch window has already passed: a
+/// late punch dial is not a punch at all, it only burns
+/// the dial gate and re-arms backoff, so the caller must
+/// skip it and let the next boundary round fire.
+fn punch_wait_millis(now_millis: u64, start_millis: u64, window_millis: u64) -> Option<u64> {
+    if now_millis <= start_millis {
+        Some(start_millis - now_millis)
+    } else if now_millis <= start_millis.saturating_add(window_millis) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// How long a user-intent mark keeps background plumbing
+/// for the same peer forcing past backoff (the session /
+/// media layers dial through background APIs on behalf of
+/// the tap; see [`Node::note_user_intent`]).
+pub const USER_INTENT_WINDOW: Duration = Duration::from_secs(30);
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// How a node reaches the network.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,8 +404,34 @@ struct ReflexiveState {
     /// `add_external_addr`, so a refresh can remove exactly
     /// the stale set.
     published: Vec<SocketAddr>,
+    /// dial-p0: timestamped samples behind `published`
+    /// (bound-socket vs ephemeral, expiry). Refresh
+    /// replaces ephemeral samples and expires bound ones;
+    /// it never unions stale ports into the published set.
+    samples: Vec<crate::endpoints::ReflexiveSample>,
     nat_kind: crate::stun::NatMapping,
     port_allocation: crate::stun::PortAllocation,
+    /// Bumped on network change. A refresh that started
+    /// before the change must not re-apply the old
+    /// network's samples after invalidation.
+    generation: u64,
+}
+
+/// Background tasks owned by the node (STUN retry +
+/// periodic reflexive refresh). Aborted on drop: the
+/// periodic loop previously held an endpoint clone
+/// forever, so every dropped node kept probing STUN
+/// every 60 s and kept its socket alive for the life
+/// of the process.
+#[derive(Debug, Default)]
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 pub struct Node {
@@ -358,6 +442,10 @@ pub struct Node {
     /// serialising every send behind the slowest dial, while the
     /// single receiver still has exactly one consumer at a time.
     receiver: tokio::sync::Mutex<mpsc::Receiver<IncomingFrame>>,
+    /// slice2: new-peer-connection events (see protocol).
+    peer_event_receiver: tokio::sync::Mutex<Option<mpsc::Receiver<PeerConnectionEvent>>>,
+    /// slice2: peers with a fresh user-intent mark.
+    user_intent: Mutex<HashMap<EndpointId, std::time::Instant>>,
     handler: AetherProtocol,
     mode: NodeMode,
     /// Mainline DHT discovery handle, present only in
@@ -409,17 +497,32 @@ pub struct Node {
     /// before lease expiry, released on network change /
     /// shutdown. `None` on CGNAT/mobile data — honest, the
     /// STUN/spray/relay paths carry those.
-    mapped: Arc<Mutex<Option<crate::port_mapping::ManagedMapping>>>,
-    /// Generation fence for the mapping task: a network
-    /// change bumps it so a sleeping renewal task from the
-    /// old network can never re-publish a stale mapping.
-    mapping_generation: Arc<AtomicU64>,
+    // slice8: generation-atomic slot store (bound + DHT +
+    // rendezvous + relay-discovery + media ports).
+    mapped: Arc<Mutex<crate::port_mapping::MappingSlots>>,
+    /// UPnP/NAT-PMP/PCP user toggle (Network settings).
+    port_mapping_enabled: Arc<AtomicBool>,
+    /// WebRTC media ports to map alongside (set by app when
+    /// a call binds media sockets; empty otherwise).
+    media_mapping_ports: Arc<Mutex<Vec<u16>>>,
+    /// slice8 R2: volunteer relay addrs fed by app discovery
+    /// so dial plan Relay stage/counts are real, not empty.
+    relay_candidate_addrs: Mutex<Vec<SocketAddr>>,
     /// Last connectivity-check stage per peer (see
     /// `crate::connectivity_checks`): which fallback stage
     /// the most recent dial reached, with our ICE role, so
     /// diagnostics name DIRECT/SPRAY instead of a generic
     /// dial failure. Bounded like the observed map.
     dial_stages: Mutex<HashMap<EndpointId, DialStageRecord>>,
+    /// dial-p0: exact candidates that just failed a dial,
+    /// demoted on the next dial instead of re-probed first.
+    negative_candidates: Mutex<crate::endpoints::NegativeCandidateCache>,
+    /// dial-p0 falsification: per-peer provenanced
+    /// candidates carried to every dial.
+    peer_candidates: Mutex<HashMap<EndpointId, Vec<crate::endpoints::ProvenancedCandidate>>>,
+    /// STUN retry / periodic refresh tasks; aborted
+    /// when the node drops (see `AbortOnDrop`).
+    _reflexive_tasks: AbortOnDrop,
 }
 
 /// One peer's last dial stage (see `Node::dial_stage`).
@@ -431,6 +534,11 @@ pub struct DialStageRecord {
     pub stage: crate::connectivity_checks::FallbackStage,
     /// Whether that dial connected.
     pub connected: bool,
+    // slice8: candidate counts + live route for diagnostics.
+    /// Remote candidate counts by kind for that dial.
+    pub candidates: crate::connectivity_checks::CandidateCounts,
+    /// Route that carried it (or Deposit/Unknown on failure).
+    pub route: crate::connectivity_checks::LiveRouteKind,
 }
 
 /// Warm-connection pool bound. Memory-safety only: each
@@ -441,30 +549,81 @@ pub struct DialStageRecord {
 /// next send, so this never caps legitimate use.
 pub const MAX_POOLED_CONNECTIONS: usize = 512;
 
-/// Dialable reflexive candidates derived from STUN samples
-/// for an endpoint bound to `bound_port`: `egress_ip:bound_port`
-/// first (exact when the NAT is cone / port-preserving, the
-/// common case), then the raw samples (a dialer infers the
-/// allocator step from them for predicted-port spray under
-/// symmetric NAT). Samples taken from the canonical socket
-/// itself already carry the right port and dedupe against
-/// the derived candidate. Capped at four, like every
-/// published reflexive set.
-fn reflexive_candidates(samples: &[SocketAddr], bound_port: u16) -> Vec<SocketAddr> {
-    let mut out: Vec<SocketAddr> = Vec::new();
-    for sample in samples {
-        let candidate = SocketAddr::new(sample.ip(), bound_port);
-        if bound_port != 0 && !out.contains(&candidate) {
-            out.push(candidate);
-        }
-    }
-    for sample in samples {
-        if !out.contains(sample) {
-            out.push(*sample);
-        }
-    }
-    out.truncate(4);
+/// Actual bound IPv4 port from the endpoint's sockets.
+/// The advertised addr set can be empty (or v6-only) at
+/// bind time, which made the old derivation 0 and
+/// panicked announce callers indexing an empty port
+/// list. Falls back to the advertised set, then 0
+/// (honest unknown; announce plans handle it).
+fn bound_ipv4_port(endpoint: &Endpoint) -> u16 {
+    endpoint
+        .bound_sockets()
+        .iter()
+        .find(|addr| addr.is_ipv4() && addr.port() != 0)
+        .map_or_else(
+            || crate::endpoints::canonical_advertise_port(&endpoint.addr()),
+            SocketAddr::port,
+        )
+}
+
+/// dial-p0: stamp raw STUN answers as timestamped
+/// samples. `bound_socket` only for the pre-bind canonical
+/// probe when the endpoint actually bound that port.
+fn stamp_samples(
+    addrs: &[SocketAddr],
+    bound_socket: bool,
+    now_millis: u64,
+) -> Vec<crate::endpoints::ReflexiveSample> {
+    addrs
+        .iter()
+        .map(|addr| crate::endpoints::ReflexiveSample {
+            addr: *addr,
+            observed_at_millis: now_millis,
+            bound_socket,
+        })
+        .collect()
+}
+
+/// dial-p0: merge a fresh ephemeral probe into the sample
+/// set: old ephemeral samples are replaced (their ports
+/// were a throwaway socket's mappings — unioning them was
+/// the port-churn/stale-base bug), bound-socket samples
+/// survive only until their expiry and only when
+/// `retain_bound` — a network change invalidates them
+/// even on the same egress IP, because the mapping
+/// belonged to the old network.
+fn merge_reflexive_samples(
+    old: &[crate::endpoints::ReflexiveSample],
+    fresh_ephemeral: Vec<crate::endpoints::ReflexiveSample>,
+    now_millis: u64,
+    retain_bound: bool,
+) -> Vec<crate::endpoints::ReflexiveSample> {
+    let mut out: Vec<_> = if retain_bound {
+        old.iter()
+            .copied()
+            .filter(|sample| sample.bound_socket && sample.is_fresh(now_millis))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    out.extend(fresh_ephemeral);
     out
+}
+
+/// Invalidate every reflexive sample synchronously on
+/// network change and return the published set to
+/// withdraw. Waiting for the re-probe left the old
+/// network's bound sample published for the whole probe
+/// (and for its full TTL when the probe went
+/// unanswered). Bumps the generation so an in-flight
+/// pre-change refresh cannot resurrect the old set.
+fn invalidate_reflexive(state: &mut ReflexiveState) -> Vec<SocketAddr> {
+    state.generation = state.generation.wrapping_add(1);
+    state.addr = None;
+    state.samples.clear();
+    state.nat_kind = crate::stun::NatMapping::Unknown;
+    state.port_allocation = crate::stun::PortAllocation::Unknown;
+    std::mem::take(&mut state.published)
 }
 
 /// One ephemeral STUN re-probe + published-set swap, shared
@@ -474,56 +633,95 @@ fn reflexive_candidates(samples: &[SocketAddr], bound_port: u16) -> Vec<SocketAd
 /// deterministically. The samples still reveal the current
 /// egress IP and allocator step; the derived
 /// `egress:bound_port` candidate is cone-exact and the
-/// samples feed a dialer's port prediction. An unanswered
-/// probe keeps the previous set (stale beats withdrawn).
+/// raw samples feed a dialer's port prediction. An
+/// unanswered probe keeps only the still-fresh subset:
+/// partial expiry withdraws exactly the expired
+/// addresses instead of re-signing them until every
+/// sample has expired. A network change during the
+/// probe fences the result by generation.
 async fn refresh_reflexive(
     endpoint: &Endpoint,
     reflexive: &std::sync::Arc<std::sync::Mutex<ReflexiveState>>,
     bound_port: u16,
     reason: &str,
 ) {
-    let Some(probed) =
-        crate::stun::discover_reflexive_ephemeral_classified(Duration::from_millis(2500)).await
-    else {
-        warn!("{reason}: STUN re-probe unanswered, keeping previous reflexive");
+    let generation = reflexive.lock().map_or(0, |state| state.generation);
+    let probed =
+        crate::stun::discover_reflexive_ephemeral_classified(Duration::from_millis(2500)).await;
+    let now = now_millis();
+    let Some(probed) = probed else {
+        let stale = reflexive
+            .lock()
+            .map(|mut state| {
+                if state.generation != generation {
+                    return Vec::new();
+                }
+                let fresh =
+                    crate::endpoints::publishable_reflexive(&state.samples, bound_port, now);
+                let stale = crate::endpoints::reflexive_withdrawals(&state.published, &fresh);
+                if !stale.is_empty() || fresh.len() != state.published.len() {
+                    state.addr = fresh.first().copied();
+                    state.samples.retain(|sample| sample.is_fresh(now));
+                    state.published = fresh;
+                }
+                stale
+            })
+            .unwrap_or_default();
+        for addr in &stale {
+            endpoint.remove_external_addr(addr).await;
+        }
+        if stale.is_empty() {
+            warn!("{reason}: STUN re-probe unanswered, keeping fresh reflexive subset");
+        } else {
+            warn!("{reason}: STUN re-probe unanswered; withdrew expired reflexive {stale:?}");
+        }
         return;
     };
-    let mut samples = probed.samples.clone();
-    if samples.is_empty() {
-        samples.push(probed.addr);
+    let mut raw = probed.samples.clone();
+    if raw.is_empty() {
+        raw.push(probed.addr);
     }
-    let mut fresh = reflexive_candidates(&samples, bound_port);
-    // Same egress IP as before: the old samples may be
-    // mappings of the canonical socket itself and stay
-    // valid; keep them behind the fresh set.
-    let old = reflexive
-        .lock()
-        .map(|state| state.published.clone())
-        .unwrap_or_default();
-    for addr in &old {
-        if addr.ip() == probed.addr.ip() && !fresh.contains(addr) && fresh.len() < 4 {
-            fresh.push(*addr);
-        }
-    }
-    if fresh.is_empty() {
+    // dial-p0: ephemeral samples replace, never union;
+    // network change retains no bound sample.
+    let Some(samples) = reflexive.lock().ok().and_then(|state| {
+        (state.generation == generation).then(|| {
+            merge_reflexive_samples(
+                &state.samples,
+                stamp_samples(&raw, false, now),
+                now,
+                reason != "network change",
+            )
+        })
+    }) else {
         return;
-    }
+    };
+    let fresh = crate::endpoints::publishable_reflexive(&samples, bound_port, now);
     for addr in &fresh {
         endpoint.add_external_addr(*addr).await;
     }
-    let stale = reflexive
-        .lock()
-        .map(|mut state| {
-            state.addr = fresh.first().copied();
-            state.nat_kind = probed.nat;
-            state.port_allocation = probed.allocation;
-            std::mem::replace(&mut state.published, fresh.clone())
-        })
-        .unwrap_or_default();
-    for addr in stale {
-        if !fresh.contains(&addr) {
+    let applied = reflexive.lock().ok().and_then(|mut state| {
+        if state.generation != generation {
+            return None;
+        }
+        state.addr = fresh.first().copied();
+        state.samples = samples;
+        state.nat_kind = probed.nat;
+        state.port_allocation = probed.allocation;
+        Some(std::mem::replace(&mut state.published, fresh.clone()))
+    });
+    let Some(stale) = applied else {
+        // Network changed while publishing: withdraw
+        // anything the invalidation did not already own.
+        let current = reflexive
+            .lock()
+            .map_or_else(|_| Vec::new(), |state| state.published.clone());
+        for addr in crate::endpoints::reflexive_withdrawals(&fresh, &current) {
             endpoint.remove_external_addr(&addr).await;
         }
+        return;
+    };
+    for addr in crate::endpoints::reflexive_withdrawals(&stale, &fresh) {
+        endpoint.remove_external_addr(&addr).await;
     }
     info!(
         "{reason}: reflexive refreshed to {:?} (NAT {:?})",
@@ -532,108 +730,156 @@ async fn refresh_reflexive(
     );
 }
 
-/// Background UPnP/NAT-PMP mapping lifecycle for the bound
-/// port: discover, publish via `add_external_addr`, renew
-/// at half-lease, withdraw + re-discover when renewal
-/// fails, retry discovery on a slow cadence when no router
-/// answers (CGNAT today, home Wi-Fi after a handover — the
-/// network-change hook also respawns this immediately).
-/// Generation-fenced: a task from before a network change
-/// exits at its next wake instead of re-publishing the old
-/// network's mapping.
+/// Background router-mapping lifecycle (slice8): PCP /
+/// NAT-PMP / UPnP for the bound port plus auxiliary ports
+/// (DHT, rendezvous, relay-discovery, WebRTC media).
+/// Only a *public* bound-port mapping is published via
+/// `add_external_addr`; a private/CGNAT external address
+/// (double NAT) is kept in the slot for status/demoted
+/// ranking but never advertised first. Installs are
+/// generation-atomic (`MappingSlots`): a task from before
+/// a network change cannot resurrect a stale mapping.
 fn spawn_port_mapping(
     endpoint: Endpoint,
-    mapped: Arc<Mutex<Option<crate::port_mapping::ManagedMapping>>>,
-    generation: Arc<AtomicU64>,
+    mapped: Arc<Mutex<crate::port_mapping::MappingSlots>>,
+    enabled: Arc<AtomicBool>,
+    media_ports: Arc<Mutex<Vec<u16>>>,
     bound_port: u16,
 ) {
-    let my_generation = generation.load(Ordering::SeqCst);
+    if bound_port == 0 {
+        // No proven bound port: mapping port 0 (or an
+        // assumed canonical port) would forward to a
+        // socket nobody holds.
+        return;
+    }
+    let my_generation = mapped.lock().map_or(0, |slots| slots.generation());
     tokio::spawn(async move {
         loop {
-            if generation.load(Ordering::SeqCst) != my_generation {
+            if !enabled.load(Ordering::SeqCst)
+                || mapped
+                    .lock()
+                    .map_or(true, |slots| slots.generation() != my_generation)
+            {
                 return;
             }
             let gateway = crate::port_mapping::default_gateway_ipv4();
             let client =
                 crate::port_mapping::lan_client_for(gateway, &crate::discovery::local_ipv4_addrs());
-            // No LAN client = no IGD to ask (CGNAT-only /
-            // public interface): skip SSDP noise entirely.
-            let managed = if client.is_some() {
-                crate::port_mapping::map_port_managed(
+            let mut ports = vec![bound_port];
+            let media = media_ports
+                .lock()
+                .map_or_else(|_| Vec::new(), |g| g.clone());
+            for port in crate::port_mapping::auxiliary_mapping_ports(&media) {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+            let managed_list = if client.is_some() {
+                crate::port_mapping::map_ports_managed(
                     gateway,
                     client,
-                    bound_port,
+                    &ports,
                     Duration::from_secs(6),
                 )
                 .await
             } else {
-                None
+                Vec::new()
             };
-            let Some(mut managed) = managed else {
+            if managed_list.is_empty() {
                 tokio::time::sleep(Duration::from_secs(120)).await;
                 continue;
-            };
-            if generation.load(Ordering::SeqCst) != my_generation {
-                managed.unmap().await;
-                return;
             }
-            let external = managed.mapping.external;
-            endpoint.add_external_addr(external).await;
-            info!(
-                "router port mapping published {external} via {:?} (lease {}s)",
-                managed.mapping.protocol, managed.mapping.lease_secs
-            );
-            if let Ok(mut slot) = mapped.lock() {
-                *slot = Some(managed.clone());
-            }
-            // Renewal loop for this mapping.
-            let mut external = external;
-            loop {
-                tokio::time::sleep(managed.mapping.renewal_delay()).await;
-                if generation.load(Ordering::SeqCst) != my_generation {
+            let mut live: Vec<crate::port_mapping::ManagedMapping> = Vec::new();
+            for managed in managed_list {
+                let external = managed.mapping.external;
+                let publish = managed.mapping.internal_port == bound_port
+                    && managed.mapping.external_class().is_publishable();
+                let installed = mapped
+                    .lock()
+                    .is_ok_and(|mut slots| slots.install(my_generation, managed.clone()));
+                if !installed {
+                    managed.unmap().await;
                     return;
                 }
-                match managed.renew(Duration::from_secs(6)).await {
-                    Some(now_external) => {
-                        if now_external != external {
-                            endpoint.add_external_addr(now_external).await;
-                            endpoint.remove_external_addr(&external).await;
-                            info!("router port mapping moved to {now_external}");
-                            external = now_external;
+                if publish {
+                    endpoint.add_external_addr(external).await;
+                }
+                info!(
+                    "router port mapping {} -> {external} via {:?} class={} (lease {}s)",
+                    managed.mapping.internal_port,
+                    managed.mapping.protocol,
+                    managed.mapping.external_class().code(),
+                    managed.mapping.lease_secs
+                );
+                live.push(managed);
+            }
+            // Renewal loop: renew all at the shortest delay.
+            loop {
+                let delay = live
+                    .iter()
+                    .map(|m| m.mapping.renewal_delay())
+                    .min()
+                    .unwrap_or(Duration::from_secs(120));
+                tokio::time::sleep(delay).await;
+                if !enabled.load(Ordering::SeqCst)
+                    || mapped
+                        .lock()
+                        .map_or(true, |slots| slots.generation() != my_generation)
+                {
+                    return;
+                }
+                let mut survivors = Vec::new();
+                for mut managed in live {
+                    let old_external = managed.mapping.external;
+                    match managed.renew(Duration::from_secs(6)).await {
+                        Some(now_external) => {
+                            let installed = mapped.lock().is_ok_and(|mut slots| {
+                                slots.install(my_generation, managed.clone())
+                            });
+                            if !installed {
+                                managed.unmap().await;
+                                return;
+                            }
+                            if managed.mapping.internal_port == bound_port {
+                                if managed.mapping.external_class().is_publishable() {
+                                    endpoint.add_external_addr(now_external).await;
+                                }
+                                if now_external != old_external {
+                                    endpoint.remove_external_addr(&old_external).await;
+                                }
+                            }
+                            survivors.push(managed);
                         }
-                        if let Ok(mut slot) = mapped.lock() {
-                            *slot = Some(managed.clone());
+                        None => {
+                            warn!(
+                                "router port mapping renewal failed for {}; withdrawing {old_external}",
+                                managed.mapping.internal_port
+                            );
+                            if let Ok(mut slots) = mapped.lock() {
+                                slots.remove_if(managed.mapping.internal_port, old_external);
+                            }
+                            if managed.mapping.internal_port == bound_port {
+                                endpoint.remove_external_addr(&old_external).await;
+                            }
                         }
                     }
-                    None => {
-                        warn!("router port mapping renewal failed; withdrawing {external}");
-                        endpoint.remove_external_addr(&external).await;
-                        if let Ok(mut slot) = mapped.lock() {
-                            *slot = None;
-                        }
-                        break;
-                    }
+                }
+                live = survivors;
+                if live.is_empty() {
+                    break;
                 }
             }
         }
     });
 }
 
-/// Classify a remote dial candidate for the check plan:
-/// private/loopback/link-local is a host candidate,
-/// everything else ranked is reflexive (published mapping
-/// or sample). Predicted variants are classified by the
-/// caller, which knows which addresses it invented.
-fn remote_candidate_kind(addr: SocketAddr) -> crate::connectivity_checks::CandidateKind {
-    use crate::connectivity_checks::CandidateKind;
-    match addr.ip() {
-        std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() || v4.is_link_local() => {
-            CandidateKind::Host
-        }
-        std::net::IpAddr::V6(v6) if v6.is_loopback() => CandidateKind::Host,
-        _ => CandidateKind::Reflexive,
-    }
-}
+// slice2: remote-candidate classification lives in
+// `endpoints::unify_candidates` (scope-based: private /
+// loopback / link-local / ULA / CGNAT demoted, global
+// reflexive, predicted/relay by caller). The former
+// node-local classifier duplicated it with weaker scope
+// rules (no CGNAT/ULA demotion) and had no caller; removed
+// rather than wired into a second, divergent path.
 
 /// A dial expressed as a connectivity-check plan: ICE role
 /// (deterministic from both endpoint ids), candidate pairs
@@ -645,8 +891,54 @@ fn remote_candidate_kind(addr: SocketAddr) -> crate::connectivity_checks::Candid
 /// coordination layer the flat address list lacked.
 struct DialPlan {
     role: crate::connectivity_checks::Role,
-    session: crate::connectivity_checks::CheckSession,
+    session: crate::connectivity_checks::FallbackPlan, // slice8
     exact: Vec<SocketAddr>,
+}
+
+/// Order `addrs` by the check pairs the plan selected
+/// (remote address, pair-priority order), appending any
+/// address the plan did not pair (no local candidate to
+/// pair it with) in its original ranked order. This is
+/// what makes `next_checks` load-bearing in the dial
+/// path instead of discarded bookkeeping: iroh probes
+/// paths in candidate order, so check order is wire order.
+fn order_by_checks(
+    checks: &[crate::connectivity_checks::CandidatePair],
+    addrs: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let mut ordered: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+    for check in checks {
+        if addrs.contains(&check.remote.addr) && !ordered.contains(&check.remote.addr) {
+            ordered.push(check.remote.addr);
+        }
+    }
+    for addr in addrs {
+        if !ordered.contains(addr) {
+            ordered.push(*addr);
+        }
+    }
+    ordered
+}
+
+/// Spray dial endpoint: predicted ports first in check
+/// order, then the freshest exact head.
+fn spray_endpoint(
+    peer: EndpointId,
+    relay_urls: &[RelayUrl],
+    predicted: &[SocketAddr],
+    ranked: &[SocketAddr],
+) -> EndpointAddr {
+    let mut dial = EndpointAddr::new(peer);
+    for relay in relay_urls.iter().take(16) {
+        dial = dial.with_relay_url(relay.clone());
+    }
+    for socket in predicted.iter().take(crate::endpoints::MAX_SPRAY_PATHS) {
+        dial = dial.with_ip_addr(*socket);
+    }
+    for socket in ranked.iter().take(crate::endpoints::MAX_SPRAY_EXACT_HEAD) {
+        dial = dial.with_ip_addr(*socket);
+    }
+    dial
 }
 
 fn build_dial_plan(
@@ -656,34 +948,16 @@ fn build_dial_plan(
     ranked: &[SocketAddr],
     candidates: &[SocketAddr],
     predicted: &[SocketAddr],
+    mapped_remote: Option<SocketAddr>, // slice8 R2
+    relay_addrs: &[SocketAddr],        // slice8 R2
+    now_millis: u64,
 ) -> DialPlan {
-    use crate::connectivity_checks::{
-        Candidate, CandidateKind, CheckSession, form_pairs, role_for,
-    };
+    use crate::connectivity_checks::{CheckSession, FallbackPlan, form_pairs, role_for};
     let role = role_for(local_id, remote_id);
-    let preference =
-        |index: usize| u16::try_from(60_000usize.saturating_sub(index * 100)).unwrap_or(0);
-    let mut remote: Vec<Candidate> = ranked
-        .iter()
-        .enumerate()
-        .map(|(index, addr)| Candidate {
-            addr: *addr,
-            kind: remote_candidate_kind(*addr),
-            local_preference: preference(index),
-            component: 1,
-        })
-        .collect();
-    remote.extend(predicted.iter().enumerate().map(|(index, addr)| Candidate {
-        addr: *addr,
-        kind: CandidateKind::Predicted,
-        local_preference: preference(index),
-        component: 1,
-    }));
+    // slice8: unified candidate model (scope-classified,
+    // demoted double-NAT/CGNAT, predicted, relay last).
+    let remote = crate::endpoints::unify_candidates(ranked, mapped_remote, predicted, relay_addrs); // slice8 R2
     let pairs = form_pairs(role, local, &remote, 96);
-    // Order the exact dial set by best pair priority per
-    // remote address; canonical variants (not in `ranked`,
-    // so pairless) keep their relative order behind paired
-    // addresses of equal priority via the stable sort.
     let mut exact: Vec<SocketAddr> = candidates.to_vec();
     let best_priority = |addr: &SocketAddr| {
         pairs
@@ -696,22 +970,32 @@ fn build_dial_plan(
     exact.sort_by_key(|addr| std::cmp::Reverse(best_priority(addr)));
     DialPlan {
         role,
-        session: CheckSession::new(role, pairs),
+        session: FallbackPlan::new(CheckSession::new(role, pairs), now_millis),
         exact,
     }
 }
 
-/// Simultaneous-open spray timing by role: the controlled
-/// side bursts first so its outbound packets open its NAT
-/// filtering before the controlling side's spray lands
-/// (see `connectivity_checks::simultaneous_window`). Both
-/// sides derive opposite roles from the same id pair, so
-/// the asymmetry needs no round trip.
+/// Simultaneous-open spray timing by role, derived from
+/// the coordinated epoch window
+/// (`connectivity_checks::simultaneous_window`) instead of
+/// ad-hoc literals: the exact dial starts at our window
+/// offset, so spray starts at `offset - head_start` —
+/// immediately for the controlled side (its burst must
+/// open NAT filtering before the controlling side's checks
+/// land) and one head-start later for the controlling
+/// side, still inside the shared window and close to the
+/// happy-eyeballs delay so a working exact path on a cone
+/// NAT wins before spray traffic is sent. Both sides
+/// derive opposite roles from the same id pair, so the
+/// asymmetry needs no round trip. The app's coordinated
+/// punch scheduler aligns dial starts to epoch boundaries
+/// + these same offsets; this delay is the intra-dial half
+/// of that coordination.
 fn spray_delay(role: crate::connectivity_checks::Role) -> Duration {
-    match role {
-        crate::connectivity_checks::Role::Controlled => Duration::from_millis(50),
-        crate::connectivity_checks::Role::Controlling => SPRAY_HAPPY_EYEBALLS_DELAY,
-    }
+    use crate::connectivity_checks::{CONTROLLED_HEAD_START_MILLIS, simultaneous_window};
+    let offset = simultaneous_window(role).start_offset_millis;
+    Duration::from_millis(offset.saturating_sub(CONTROLLED_HEAD_START_MILLIS))
+        .min(SPRAY_HAPPY_EYEBALLS_DELAY)
 }
 
 impl Node {
@@ -721,7 +1005,53 @@ impl Node {
         secret: Option<SecretKey>,
         cached_bootstrap: &[String],
     ) -> Result<Self> {
+        Self::bind_network(mode, secret, cached_bootstrap, &[], true, None, false).await
+    }
+
+    /// Bind in `mode` with the app's cached inbound trust
+    /// gate installed before the router spawns, so the very
+    /// first inbound connection is already gated (banned /
+    /// only-accepted peers never learn a route). `secret`
+    /// is `None` only for the opt-in n0 mode's ephemeral
+    /// identity, matching [`Self::bind_with_n0`].
+    ///
+    /// # Errors
+    /// Returns an error if the endpoint cannot bind.
+    pub async fn bind_with_trust_gate(
+        mode: NodeMode,
+        secret: Option<SecretKey>,
+        cached_bootstrap: &[String],
+        trust_gate: InboundTrustGate,
+    ) -> Result<Self> {
+        Self::bind_network(
+            mode,
+            secret,
+            cached_bootstrap,
+            &[],
+            true,
+            Some(trust_gate),
+            false,
+        )
+        .await
+    }
+
+    // slice8: bind with user custom bootstrap + UPnP toggle.
+    async fn bind_network(
+        mode: NodeMode,
+        secret: Option<SecretKey>,
+        cached_bootstrap: &[String],
+        custom_bootstrap: &[String],          // slice8
+        port_mapping_enabled: bool,           // slice8
+        trust_gate: Option<InboundTrustGate>, // slice2
+        hidden_presence: bool,                // slice1
+    ) -> Result<Self> {
         let (handler, receiver) = AetherProtocol::new(128);
+        // slice2: gate installed before the router spawns
+        // (handler clones share it), so no inbound
+        // connection can slip in ungated during bind.
+        if let Some(gate) = trust_gate {
+            handler.set_trust_gate(gate);
+        }
         // Validate the relay URL before any network contact, so
         // a malformed URL fails without probing anything.
         let relay_url = match &mode {
@@ -794,7 +1124,15 @@ impl Node {
             });
         let (endpoint, bound_port) = match canonical {
             Ok(builder) => match builder.bind().await {
-                Ok(endpoint) => (endpoint, crate::endpoints::CANONICAL_PORT),
+                Ok(endpoint) => {
+                    let port = bound_ipv4_port(&endpoint);
+                    let port = if port == 0 {
+                        crate::endpoints::CANONICAL_PORT
+                    } else {
+                        port
+                    };
+                    (endpoint, port)
+                }
                 Err(e) => {
                     warn!(
                         "canonical port {} unavailable ({e}); falling back to ephemeral port — advertised addresses will carry the actual port",
@@ -804,7 +1142,7 @@ impl Node {
                         .bind()
                         .await
                         .map_err(|e| P2pError::Transport(e.to_string()))?;
-                    let port = crate::endpoints::canonical_advertise_port(&endpoint.addr());
+                    let port = bound_ipv4_port(&endpoint);
                     (endpoint, port)
                 }
             },
@@ -814,7 +1152,7 @@ impl Node {
                     .bind()
                     .await
                     .map_err(|e| P2pError::Transport(e.to_string()))?;
-                let port = crate::endpoints::canonical_advertise_port(&endpoint.addr());
+                let port = bound_ipv4_port(&endpoint);
                 (endpoint, port)
             }
         };
@@ -830,13 +1168,27 @@ impl Node {
         // under cone / port-preserved NAT, and the samples
         // still feed a dialer's port prediction.
         let mut published_reflexive: Vec<SocketAddr> = Vec::new();
-        let mut samples = reflexive_samples.clone();
-        if samples.is_empty()
+        let mut raw_samples = reflexive_samples.clone();
+        if raw_samples.is_empty()
             && let Some(addr) = reflexive
         {
-            samples.push(addr);
+            raw_samples.push(addr);
         }
-        for addr in reflexive_candidates(&samples, bound_port) {
+        // dial-p0: bound-socket samples only when the
+        // endpoint bound the probed canonical port; on
+        // ephemeral fallback the raw samples are another
+        // socket's mappings and only the derived candidate
+        // publishes.
+        let reflexive_samples_stamped = stamp_samples(
+            &raw_samples,
+            bound_port == crate::endpoints::CANONICAL_PORT,
+            now_millis(),
+        );
+        for addr in crate::endpoints::publishable_reflexive(
+            &reflexive_samples_stamped,
+            bound_port,
+            now_millis(),
+        ) {
             endpoint.add_external_addr(addr).await;
             published_reflexive.push(addr);
         }
@@ -852,9 +1204,14 @@ impl Node {
         // `dht_status` reports the failure honestly instead of the
         // bind failing or the DHT silently pretending to work.
         let (dht, dht_error) = if mode == NodeMode::WithDht {
-            match DhtDiscovery::with_secret_and_cached(
+            // slice1: gate born hidden inside construction
+            // from persisted settings — `add` below publishes
+            // immediately and must already see listen-only.
+            match DhtDiscovery::with_secret_cached_and_custom(
                 endpoint.secret_key().clone(),
                 cached_bootstrap,
+                custom_bootstrap,
+                hidden_presence,
             ) {
                 Ok(dht) => match endpoint.address_lookup() {
                     Ok(services) => {
@@ -881,9 +1238,12 @@ impl Node {
         let reflexive_state = std::sync::Arc::new(std::sync::Mutex::new(ReflexiveState {
             addr: reflexive_addr,
             published: published_reflexive.clone(),
+            samples: reflexive_samples_stamped, // dial-p0
             nat_kind,
             port_allocation,
+            generation: 0,
         }));
+        let mut reflexive_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         // One-shot bind-time STUN is not enough: a cold DNS
         // lookup past the 1.5 s budget used to leave a
         // private/CGNAT-only DHT record for the whole session
@@ -897,9 +1257,10 @@ impl Node {
         if mode == NodeMode::WithDht && published_reflexive.is_empty() {
             let endpoint = endpoint.clone();
             let reflexive_state = reflexive_state.clone();
-            tokio::spawn(async move {
+            reflexive_tasks.push(tokio::spawn(async move {
                 for delay_secs in [2_u64, 5, 15, 30, 60] {
                     tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    let generation = reflexive_state.lock().map_or(0, |state| state.generation);
                     let Some(probed) = crate::stun::discover_reflexive_ephemeral_classified(
                         Duration::from_millis(2500),
                     )
@@ -907,22 +1268,36 @@ impl Node {
                     else {
                         continue;
                     };
-                    let mut samples = probed.samples.clone();
-                    if samples.is_empty() {
-                        samples.push(probed.addr);
+                    let mut raw = probed.samples.clone();
+                    if raw.is_empty() {
+                        raw.push(probed.addr);
                     }
-                    let fresh = reflexive_candidates(&samples, bound_port);
+                    // Ephemeral retry publishes derived +
+                    // fresh evidence samples, stamped.
+                    let now = now_millis();
+                    let samples = stamp_samples(&raw, false, now);
+                    let fresh = crate::endpoints::publishable_reflexive(&samples, bound_port, now);
                     if fresh.is_empty() {
                         continue;
                     }
-                    for addr in &fresh {
-                        endpoint.add_external_addr(*addr).await;
-                    }
-                    if let Ok(mut state) = reflexive_state.lock() {
+                    // Generation fence + never overwrite a
+                    // set a refresh already published.
+                    let applied = reflexive_state.lock().is_ok_and(|mut state| {
+                        if state.generation != generation || !state.published.is_empty() {
+                            return false;
+                        }
                         state.addr = fresh.first().copied();
                         state.published.clone_from(&fresh);
+                        state.samples = samples;
                         state.nat_kind = probed.nat;
                         state.port_allocation = probed.allocation;
+                        true
+                    });
+                    if !applied {
+                        return;
+                    }
+                    for addr in &fresh {
+                        endpoint.add_external_addr(*addr).await;
                     }
                     info!(
                         "STUN retry published reflexive candidate(s) {fresh:?} (NAT {:?})",
@@ -931,7 +1306,7 @@ impl Node {
                     return;
                 }
                 warn!("STUN retries exhausted; no reflexive candidate published this session");
-            });
+            }));
         }
         // Periodic reflexive refresh: bind-time STUN samples
         // were the only ones ever published, but a carrier
@@ -948,12 +1323,12 @@ impl Node {
         if mode == NodeMode::WithDht {
             let endpoint = endpoint.clone();
             let reflexive_state = reflexive_state.clone();
-            tokio::spawn(async move {
+            reflexive_tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     refresh_reflexive(&endpoint, &reflexive_state, bound_port, "periodic").await;
                 }
-            });
+            }));
         }
         // Router port mapping (UPnP IGD / NAT-PMP), DHT mode
         // only like STUN: on home Wi-Fi this publishes a
@@ -964,14 +1339,17 @@ impl Node {
         // after failure; network change fences it by
         // generation. CGNAT/mobile data finds no IGD and
         // honestly publishes nothing extra.
-        let mapped: Arc<Mutex<Option<crate::port_mapping::ManagedMapping>>> =
-            Arc::new(Mutex::new(None));
-        let mapping_generation = Arc::new(AtomicU64::new(0));
-        if mode == NodeMode::WithDht {
+        // slice8: slot store + toggle + media ports.
+        let mapped: Arc<Mutex<crate::port_mapping::MappingSlots>> =
+            Arc::new(Mutex::new(crate::port_mapping::MappingSlots::new()));
+        let port_mapping_enabled = Arc::new(AtomicBool::new(port_mapping_enabled));
+        let media_mapping_ports: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+        if mode == NodeMode::WithDht && port_mapping_enabled.load(Ordering::SeqCst) {
             spawn_port_mapping(
                 endpoint.clone(),
                 Arc::clone(&mapped),
-                Arc::clone(&mapping_generation),
+                Arc::clone(&port_mapping_enabled),
+                Arc::clone(&media_mapping_ports),
                 bound_port,
             );
         }
@@ -982,6 +1360,8 @@ impl Node {
             endpoint,
             router,
             receiver: tokio::sync::Mutex::new(receiver),
+            peer_event_receiver: tokio::sync::Mutex::new(handler.take_peer_event_receiver()),
+            user_intent: Mutex::new(HashMap::new()),
             handler,
             mode,
             dht,
@@ -993,8 +1373,13 @@ impl Node {
             conn_mgr: Mutex::new(crate::connection_manager::ConnectionManager::new()),
             dial_locks: Mutex::new(HashMap::new()),
             mapped,
-            mapping_generation,
+            port_mapping_enabled,
+            media_mapping_ports,
+            relay_candidate_addrs: Mutex::new(Vec::new()),
             dial_stages: Mutex::new(HashMap::new()),
+            negative_candidates: Mutex::new(crate::endpoints::NegativeCandidateCache::default()), // dial-p0
+            peer_candidates: Mutex::new(HashMap::new()),
+            _reflexive_tasks: AbortOnDrop(reflexive_tasks),
         })
     }
 
@@ -1113,6 +1498,155 @@ impl Node {
         Self::bind(NodeMode::WithDht, Some(secret), cached_bootstrap).await
     }
 
+    // slice8: production bind with Network-settings values:
+    // user custom DHT bootstrap nodes (added to, never
+    // replacing, the public window) and the UPnP toggle.
+    /// # Errors
+    /// Returns an error if the endpoint cannot bind.
+    pub async fn bind_with_dht_network(
+        secret: SecretKey,
+        cached_bootstrap: &[String],
+        custom_bootstrap: &[String],
+        port_mapping_enabled: bool,
+    ) -> Result<Self> {
+        Self::bind_network(
+            NodeMode::WithDht,
+            Some(secret),
+            cached_bootstrap,
+            custom_bootstrap,
+            port_mapping_enabled,
+            None,
+            false,
+        )
+        .await
+    }
+
+    // slice1: production bind with persisted hidden
+    // presence: the publish gate is born hidden, before
+    // the endpoint lookup service can publish anything.
+    /// # Errors
+    /// Returns an error if the endpoint cannot bind.
+    pub async fn bind_with_dht_network_and_hidden_presence(
+        secret: SecretKey,
+        cached_bootstrap: &[String],
+        custom_bootstrap: &[String],
+        port_mapping_enabled: bool,
+        hidden_presence: bool,
+    ) -> Result<Self> {
+        Self::bind_network(
+            NodeMode::WithDht,
+            Some(secret),
+            cached_bootstrap,
+            custom_bootstrap,
+            port_mapping_enabled,
+            None,
+            hidden_presence,
+        )
+        .await
+    }
+
+    // slice2: DHT-network bind with the trust gate
+    // installed pre-router (composition of the two).
+    /// # Errors
+    /// Returns an error if the endpoint cannot bind.
+    pub async fn bind_with_dht_network_and_trust_gate(
+        secret: SecretKey,
+        cached_bootstrap: &[String],
+        custom_bootstrap: &[String],
+        port_mapping_enabled: bool,
+        trust_gate: InboundTrustGate,
+    ) -> Result<Self> {
+        Self::bind_network(
+            NodeMode::WithDht,
+            Some(secret),
+            cached_bootstrap,
+            custom_bootstrap,
+            port_mapping_enabled,
+            Some(trust_gate),
+            false,
+        )
+        .await
+    }
+
+    // slice2: production composition — custom bootstrap,
+    // UPnP toggle, hidden-presence publish gate and the
+    // inbound trust gate, all born in their persisted
+    // state before the router spawns.
+    /// # Errors
+    /// Returns an error if the endpoint cannot bind.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_with_dht_network_hidden_and_trust_gate(
+        secret: SecretKey,
+        cached_bootstrap: &[String],
+        custom_bootstrap: &[String],
+        port_mapping_enabled: bool,
+        hidden_presence: bool,
+        trust_gate: InboundTrustGate,
+    ) -> Result<Self> {
+        Self::bind_network(
+            NodeMode::WithDht,
+            Some(secret),
+            cached_bootstrap,
+            custom_bootstrap,
+            port_mapping_enabled,
+            Some(trust_gate),
+            hidden_presence,
+        )
+        .await
+    }
+
+    /// Install/replace the inbound trust gate after bind
+    /// (shared with the router handler clone).
+    pub fn set_trust_gate(&self, gate: InboundTrustGate) {
+        self.handler.set_trust_gate(gate);
+    }
+
+    /// Mark fresh user intent toward `peer` (send/call tap):
+    /// background plumbing dials for this peer force past
+    /// reconnect backoff for [`USER_INTENT_WINDOW`].
+    pub fn note_user_intent(&self, peer: EndpointId) {
+        if let Ok(mut marks) = self.user_intent.lock() {
+            let now = std::time::Instant::now();
+            marks.retain(|_, at| now.duration_since(*at) < USER_INTENT_WINDOW);
+            marks.insert(peer, now);
+        }
+    }
+
+    fn user_intent_fresh(&self, peer: &EndpointId) -> bool {
+        self.user_intent.lock().is_ok_and(|marks| {
+            marks
+                .get(peer)
+                .is_some_and(|at| at.elapsed() < USER_INTENT_WINDOW)
+        })
+    }
+
+    /// Peers whose reconnect backoff has expired (the app
+    /// tick filters these to pending-work / accepted warm
+    /// peers before redialling; see `due_for_redial`).
+    #[must_use]
+    pub fn due_for_redial(&self) -> Vec<EndpointId> {
+        let now = now_millis();
+        self.conn_mgr.lock().map_or_else(
+            |_| Vec::new(),
+            |mgr| {
+                mgr.due_for_redial(now)
+                    .into_iter()
+                    .filter_map(|bytes| EndpointId::from_bytes(&bytes).ok())
+                    .collect()
+            },
+        )
+    }
+
+    /// Next new-peer-connection event, if any. `None` when
+    /// the handler channel closed.
+    pub async fn next_peer_event(&self) -> Option<PeerConnectionEvent> {
+        let mut slot = self.peer_event_receiver.lock().await;
+        match slot.as_mut() {
+            Some(receiver) => receiver.recv().await,
+            None => None,
+        }
+    }
+
     /// This node's DHT discovery handle, when in `WithDht` mode
     /// and the DHT node started. `None` in every other mode, and
     /// in `WithDht` mode when the DHT node failed to start (see
@@ -1187,7 +1721,7 @@ impl Node {
         peer: EndpointId,
         timeout: Duration,
     ) -> Option<(EndpointAddr, Option<aether_push::PushEndpoint>)> {
-        let (addr, push, _relay) = self
+        let (addr, push, _relay, _authored) = self
             .find_peer_relay_info_with_timeout(peer, timeout)
             .await?;
         Some((addr, push))
@@ -1210,6 +1744,7 @@ impl Node {
         EndpointAddr,
         Option<aether_push::PushEndpoint>,
         Option<crate::relay::RelayCapability>,
+        u64,
     )> {
         self.find_peer_relay_info_inner(peer, timeout, false).await
     }
@@ -1229,6 +1764,7 @@ impl Node {
         EndpointAddr,
         Option<aether_push::PushEndpoint>,
         Option<crate::relay::RelayCapability>,
+        u64,
     )> {
         self.find_peer_relay_info_inner(peer, timeout, true).await
     }
@@ -1242,13 +1778,12 @@ impl Node {
         EndpointAddr,
         Option<aether_push::PushEndpoint>,
         Option<crate::relay::RelayCapability>,
+        u64,
     )> {
         let dht = self.dht.as_ref()?;
-        let info = if fresh {
-            dht.lookup_info_fresh_with_timeout(peer, timeout).await?
-        } else {
-            dht.lookup_info_with_timeout(peer, timeout).await?
-        };
+        let (info, authored_millis) = dht
+            .lookup_info_authored_with_timeout(peer, timeout, fresh)
+            .await?;
         let user_data = info.user_data().map(|data| data.as_ref().to_string());
         let (push_segment, _relay_segment) = user_data
             .as_deref()
@@ -1278,7 +1813,7 @@ impl Node {
             warn!("DHT record for {peer} carries no dialable address; treating as not found");
             return None;
         }
-        Some((ranked, push, relay))
+        Some((ranked, push, relay, authored_millis))
     }
 
     /// Publish (or clear) our push endpoint in the signed DHT
@@ -1400,9 +1935,57 @@ impl Node {
     ///
     /// Returns an error if the peer cannot be reached.
     pub async fn warm_connection(&self, addr: EndpointAddr) -> Result<()> {
-        self.pooled_connection_inner(addr, crate::endpoints::AddrSource::Invite, true)
-            .await
-            .map(drop)
+        self.pooled_connection_inner(
+            addr,
+            crate::endpoints::AddrSource::Invite,
+            DialIntent::Speculative,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Coordinated simultaneous-open punch dial starting
+    /// at `start_millis` (unix epoch, the shared boundary
+    /// + role offset both phones computed). The wait lives
+    /// HERE, in the node task that will emit the packets,
+    /// not in the scheduling thread: queueing delay in the
+    /// app (node-loop housekeeping, channel backlog) then
+    /// cannot shift the burst off the epoch, because the
+    /// request is queued early and the dial itself sleeps
+    /// until the boundary. A request that arrives after
+    /// `start + window` is refused without dialling — a
+    /// late burst overlaps nothing and only re-arms
+    /// backoff. Forces past reconnect backoff
+    /// ([`DialIntent::Punch`]); an already-pooled live
+    /// connection is success without a packet.
+    ///
+    /// # Errors
+    /// Missed window, or the dial itself fails.
+    pub async fn punch_connection_at(
+        &self,
+        addr: EndpointAddr,
+        start_millis: u64,
+        window_millis: u64,
+    ) -> Result<()> {
+        if self.pooled_live(&addr.id).is_some() {
+            return Ok(());
+        }
+        let Some(wait) = punch_wait_millis(now_millis(), start_millis, window_millis) else {
+            return Err(P2pError::Transport(format!(
+                "punch window missed for {} (start {start_millis}, window {window_millis}ms); next boundary round will fire",
+                addr.id
+            )));
+        };
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        self.pooled_connection_inner(
+            addr,
+            crate::endpoints::AddrSource::Invite,
+            DialIntent::Punch,
+        )
+        .await
+        .map(drop)
     }
 
     /// This node's mode.
@@ -1423,24 +2006,70 @@ impl Node {
         self.endpoint.addr()
     }
 
-    /// Connect to a peer and open a bidirectional stream.
+    /// Connect to a peer (pooled; slice2: every outbound
+    /// dial funnels through the connection manager, so
+    /// backoff/coalescing cannot be bypassed). Explicit
+    /// connect is user intent: it forces past backoff.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub async fn connect(&self, addr: EndpointAddr) -> Result<Connection> {
-        self.connect_from(addr, crate::endpoints::AddrSource::Invite)
+        self.pooled_connection_inner(addr, crate::endpoints::AddrSource::Invite, DialIntent::User)
             .await
     }
 
-    /// Connect with addresses that came from a DHT record:
-    /// foreign/loopback filtering applies (see `endpoints`).
+    /// Background connect: respects reconnect backoff
+    /// (`BackoffUntil` is an honest error, not a dial).
     ///
     /// # Errors
-    /// Returns an error if the connection cannot be established.
-    pub async fn connect_dht(&self, addr: EndpointAddr) -> Result<Connection> {
-        self.connect_from(addr, crate::endpoints::AddrSource::Dht)
-            .await
+    ///
+    /// Returns an error if backoff is active or the dial fails.
+    pub async fn connect_background(&self, addr: EndpointAddr) -> Result<Connection> {
+        self.pooled_connection_inner(
+            addr,
+            crate::endpoints::AddrSource::Invite,
+            DialIntent::Background,
+        )
+        .await
+    }
+
+    /// dial-p0: register provenanced candidates for a
+    /// peer; every dial ranks them with real provenance/
+    /// age/corroboration. Replaces zero-caller
+    /// `connect_dht` — DHT claims reach real dial paths.
+    /// Bounded 512 peers x 32, expired pruned on write.
+    pub fn note_peer_candidates(
+        &self,
+        peer: EndpointId,
+        candidates: Vec<crate::endpoints::ProvenancedCandidate>,
+    ) {
+        let now = now_millis();
+        let kept: Vec<_> = candidates
+            .into_iter()
+            .filter(|c| !c.is_expired(now))
+            .take(32)
+            .collect();
+        if let Ok(mut map) = self.peer_candidates.lock() {
+            if map.len() >= 512 && !map.contains_key(&peer) {
+                if let Some(victim) = map.keys().next().copied() {
+                    map.remove(&victim);
+                }
+            }
+            if kept.is_empty() {
+                map.remove(&peer);
+            } else {
+                map.insert(peer, kept);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn peer_candidates(&self, peer: EndpointId) -> Vec<crate::endpoints::ProvenancedCandidate> {
+        self.peer_candidates
+            .lock()
+            .map(|map| map.get(&peer).cloned().unwrap_or_default())
+            .unwrap_or_default()
     }
 
     /// Set the simultaneous outbound dial cap from the app's
@@ -1472,14 +2101,6 @@ impl Node {
         self.dial_gate.in_flight()
     }
 
-    async fn connect_from(
-        &self,
-        addr: EndpointAddr,
-        source: crate::endpoints::AddrSource,
-    ) -> Result<Connection> {
-        self.connect_from_inner(addr, source, false).await
-    }
-
     async fn connect_from_inner(
         &self,
         addr: EndpointAddr,
@@ -1508,13 +2129,38 @@ impl Node {
         // freshest route and win; then ranked candidates, then
         // canonical-port variants of stale ephemeral ports.
         let observed = self.handler.observed_addrs(&addr.id);
-        let ranked = crate::endpoints::rank_addrs(
-            observed.into_iter().chain(addr.ip_addrs().copied()),
-            source,
+        // dial-p0 falsification: registered candidates
+        // carry provenance/age/corroboration to dial order;
+        // bare claimed = Stored unknown-age, never fresh.
+        let now = now_millis();
+        let registered = self.peer_candidates(addr.id);
+        let claimed: Vec<SocketAddr> = addr.ip_addrs().copied().collect();
+        let mut ranked_candidates = crate::endpoints::rank_dial_set(
+            &observed,
+            &claimed,
+            &registered,
             &crate::discovery::local_ipv4_addrs(),
-            crate::endpoints::MAX_DIAL_ADDRS,
+            now,
         );
-        // Cap the exact dial set: ranking keeps up to 128
+        if source == crate::endpoints::AddrSource::Dht {
+            ranked_candidates = crate::endpoints::rank_provenanced(
+                ranked_candidates,
+                now,
+                crate::endpoints::AddrSource::Dht,
+                &crate::discovery::local_ipv4_addrs(),
+                crate::endpoints::MAX_RANKED_DIAL_CANDIDATES,
+            );
+        }
+        let ranked: Vec<SocketAddr> = ranked_candidates.into_iter().map(|c| c.addr).collect();
+        let ranked = self
+            .negative_candidates
+            .lock()
+            .map(|mut negative| {
+                negative.prune(now);
+                negative.demote(&addr.id.to_string(), ranked.clone(), now)
+            })
+            .unwrap_or(ranked);
+        // Cap the exact dial set: ranking keeps up to 32
         // addresses, and handing iroh all of them spends
         // the connect budget probing stale churn — the
         // fresh candidate at the head can starve behind
@@ -1522,8 +2168,8 @@ impl Node {
         // 32 exact paths is far beyond a real multi-homed
         // peer; the spray set below still derives from the
         // full ranked samples.
-        let mut candidates = crate::endpoints::with_canonical_variants(&ranked);
-        candidates.truncate(32);
+        // Variants reserved inside the exact cap.
+        let candidates = crate::endpoints::with_canonical_variants(&ranked);
         let mut dial = EndpointAddr::new(addr.id);
         for relay in addr.relay_urls().take(16) {
             // Only relays the user consented to in this mode;
@@ -1594,8 +2240,29 @@ impl Node {
             &ranked,
             &candidates,
             &predicted,
+            // slice8 R2: remote mapped provenance is not in
+            // the announce record (peer announces mapped first
+            // among reflexive, indistinguishable) — None is
+            // honest; local mapped is real in local_candidates.
+            None,
+            &self.relay_candidate_addrs(),
+            now_millis(),
         );
-        self.record_dial_stage(addr.id, plan.role, plan.session.stage(), false);
+        // slice8: deadline-driven plan executed for real —
+        // next_checks marks the Direct pairs in flight, stage
+        // failures/deadlines advance Direct→Spray here; the
+        // app layer then executes Relay→Deposit on dial
+        // failure (volunteer bind, then DHT mailbox).
+        let direct_checks = plan.session.next_checks(32);
+        plan.exact = order_by_checks(&direct_checks, &plan.exact);
+        self.record_dial_stage_full(
+            addr.id,
+            plan.role,
+            plan.session.stage(),
+            false,
+            plan.session.session().remote_counts(),
+            plan.session.session().route_kind(),
+        );
         if plan.exact != candidates {
             let mut reordered = EndpointAddr::new(addr.id);
             for relay in dial.relay_urls().take(16) {
@@ -1609,37 +2276,46 @@ impl Node {
         if predicted.is_empty() {
             // No spray candidates (cone/canonical): one
             // honest full attempt on the exact set.
-            let result = tokio::time::timeout(connect_budget, self.endpoint.connect(dial, ALPN))
-                .await
-                .map_err(|_| {
-                    P2pError::Transport(format!(
+            // No `?` on the timeout: it bypassed negative
+            // recording, so the same dead set headed every
+            // retry. Timeout is a dial failure like any
+            // other (speculative warm dials excepted below).
+            let result =
+                match tokio::time::timeout(connect_budget, self.endpoint.connect(dial, ALPN)).await
+                {
+                    Ok(Ok(conn)) => Ok(conn),
+                    Ok(Err(e)) => Err(P2pError::Transport(e.to_string())),
+                    Err(_) => Err(P2pError::Transport(format!(
                         "connect timed out after {}s [stage={} role={:?}] \
-                         (dead or foreign endpoint?)",
+                     (dead or foreign endpoint?)",
                         connect_budget.as_secs(),
                         plan.session.stage().code(),
                         plan.role
-                    ))
-                })?
-                .map_err(|e| P2pError::Transport(e.to_string()));
+                    ))),
+                };
+            if result.is_err() {
+                if !speculative {
+                    self.note_dial_candidates_failed(addr.id, &candidates); // dial-p0
+                }
+                // No spray candidates exist, so Direct
+                // failure exhausts straight to Relay (the
+                // app layer's volunteer bind / deposit),
+                // stamped with the real clock.
+                while plan.session.stage() != crate::connectivity_checks::FallbackStage::Relay
+                    && plan.session.fail_stage(now_millis()).is_some()
+                {}
+                self.record_dial_stage_full(
+                    addr.id,
+                    plan.role,
+                    plan.session.stage(),
+                    false,
+                    plan.session.session().remote_counts(),
+                    plan.session.session().route_kind(),
+                );
+            }
             return result.map(|conn| self.finish_dial(addr.id, &mut plan, conn));
         }
-        let mut dial2 = EndpointAddr::new(addr.id);
-        for relay in dial.relay_urls().take(16) {
-            dial2 = dial2.with_relay_url(relay.clone());
-        }
-        // Predicted ports first, nearest-first as generated:
-        // iroh probes paths in candidate order, so burying
-        // the window behind up to 128 exact/stale addresses
-        // meant the Initial that completes the simultaneous
-        // open was sent last or never inside the connect
-        // budget. The freshest exact candidates follow (the
-        // parallel exact dial already covers the full set).
-        for socket in predicted.iter().take(80) {
-            dial2 = dial2.with_ip_addr(*socket);
-        }
-        for socket in ranked.iter().take(16) {
-            dial2 = dial2.with_ip_addr(*socket);
-        }
+        let relay_urls: Vec<RelayUrl> = dial.relay_urls().take(16).cloned().collect();
         let deadline = tokio::time::Instant::now() + connect_budget;
         let exact = self.endpoint.connect(dial, ALPN);
         tokio::pin!(exact);
@@ -1647,23 +2323,52 @@ impl Node {
         match tokio::time::timeout(spray_delay(plan.role), &mut exact).await {
             Ok(Ok(conn)) => return Ok(self.finish_dial(addr.id, &mut plan, conn)),
             Ok(Err(_)) => {
-                plan.session.advance_stage();
-                self.record_dial_stage(addr.id, plan.role, plan.session.stage(), false);
+                plan.session.fail_stage(now_millis());
+                let spray_checks = plan.session.next_checks(32);
+                let dial2 = spray_endpoint(
+                    addr.id,
+                    &relay_urls,
+                    &order_by_checks(&spray_checks, &predicted),
+                    &ranked,
+                );
+                self.record_dial_stage_full(
+                    addr.id,
+                    plan.role,
+                    plan.session.stage(),
+                    false,
+                    plan.session.session().remote_counts(),
+                    plan.session.session().route_kind(),
+                );
                 // Exact failed fast: spray alone, full
                 // remaining budget.
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let result = tokio::time::timeout(remaining, self.endpoint.connect(dial2, ALPN))
-                    .await
-                    .map_err(|_| {
-                        P2pError::Transport(format!(
+                let result =
+                    match tokio::time::timeout(remaining, self.endpoint.connect(dial2, ALPN)).await
+                    {
+                        Ok(Ok(conn)) => Ok(conn),
+                        Ok(Err(e)) => Err(P2pError::Transport(e.to_string())),
+                        Err(_) => Err(P2pError::Transport(format!(
                             "connect timed out after {}s incl. predicted-port spray \
-                                 [stage={} role={:?}] (dead or foreign endpoint?)",
+                             [stage={} role={:?}] (dead or foreign endpoint?)",
                             connect_budget.as_secs(),
                             plan.session.stage().code(),
                             plan.role
-                        ))
-                    })?
-                    .map_err(|e| P2pError::Transport(e.to_string()));
+                        ))),
+                    };
+                if result.is_err() {
+                    if !speculative {
+                        self.note_dial_candidates_failed(addr.id, &candidates); // dial-p0
+                    }
+                    plan.session.fail_stage(now_millis());
+                    self.record_dial_stage_full(
+                        addr.id,
+                        plan.role,
+                        plan.session.stage(),
+                        false,
+                        plan.session.session().remote_counts(),
+                        plan.session.session().route_kind(),
+                    );
+                }
                 return result.map(|conn| self.finish_dial(addr.id, &mut plan, conn));
             }
             Err(_) => {}
@@ -1672,8 +2377,28 @@ impl Node {
         // failure never cancels the other. Entering the
         // spray stage is recorded so a failure names SPRAY,
         // not a generic dial error.
-        plan.session.advance_stage();
-        self.record_dial_stage(addr.id, plan.role, plan.session.stage(), false);
+        // Deadline check on the real clock first; entering
+        // spray in parallel is an advance, not a Direct
+        // failure (the exact dial is still racing).
+        let _ = plan.session.poll(now_millis());
+        if plan.session.stage() == crate::connectivity_checks::FallbackStage::Direct {
+            plan.session.advance_stage(now_millis());
+        }
+        let spray_checks = plan.session.next_checks(32);
+        let dial2 = spray_endpoint(
+            addr.id,
+            &relay_urls,
+            &order_by_checks(&spray_checks, &predicted),
+            &ranked,
+        );
+        self.record_dial_stage_full(
+            addr.id,
+            plan.role,
+            plan.session.stage(),
+            false,
+            plan.session.session().remote_counts(),
+            plan.session.session().route_kind(),
+        );
         let spray_dial = self.endpoint.connect(dial2, ALPN);
         tokio::pin!(spray_dial);
         let mut exact_done = false;
@@ -1681,7 +2406,25 @@ impl Node {
         let mut last_err = String::new();
         loop {
             if exact_done && spray_done {
-                return Err(P2pError::Transport(last_err));
+                if !speculative {
+                    self.note_dial_candidates_failed(addr.id, &candidates); // dial-p0
+                }
+                // slice8: Spray exhausted; next stage is Relay
+                // (executed by app volunteer bind, then Deposit).
+                plan.session.fail_stage(now_millis());
+                self.record_dial_stage_full(
+                    addr.id,
+                    plan.role,
+                    plan.session.stage(),
+                    false,
+                    plan.session.session().remote_counts(),
+                    plan.session.session().route_kind(),
+                );
+                return Err(P2pError::Transport(format!(
+                    "{last_err} [stage={} role={:?}]",
+                    plan.session.stage().code(),
+                    plan.role
+                )));
             }
             tokio::select! {
                 biased;
@@ -1700,6 +2443,18 @@ impl Node {
                     }
                 }
                 () = tokio::time::sleep_until(deadline) => {
+                    if !speculative {
+                        self.note_dial_candidates_failed(addr.id, &candidates); // dial-p0
+                    }
+                    plan.session.fail_stage(now_millis());
+                    self.record_dial_stage_full(
+                        addr.id,
+                        plan.role,
+                        plan.session.stage(),
+                        false,
+                        plan.session.session().remote_counts(),
+                        plan.session.session().route_kind(),
+                    );
                     return Err(P2pError::Transport(format!(
                         "connect timed out after {}s incl. predicted-port spray \
                          [stage={} role={:?}] (dead or foreign endpoint?)",
@@ -1809,16 +2564,18 @@ impl Node {
         &self,
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
+        intent: DialIntent,
     ) -> Result<Connection> {
-        self.pooled_connection_inner(addr, source, false).await
+        self.pooled_connection_inner(addr, source, intent).await
     }
 
     async fn pooled_connection_inner(
         &self,
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
-        speculative: bool,
+        intent: DialIntent,
     ) -> Result<Connection> {
+        let speculative = intent.speculative();
         let peer = addr.id;
         if let Some(conn) = self.pooled_live(&peer) {
             return Ok(conn);
@@ -1848,17 +2605,25 @@ impl Node {
             }
         };
         let arrived = std::time::Instant::now();
-        // Generation stamp: a network change during the dial
-        // fences its result (see connection_manager).
-        let dial_generation = self.network_generation();
+        // slice2: user intent forces past backoff; a fresh
+        // user-intent mark does the same for background
+        // plumbing dialling on behalf of the tap. Speculative
+        // warming never forces.
+        let force =
+            intent.force() || (intent == DialIntent::Background && self.user_intent_fresh(&peer));
         let result = {
             let mut slot = lock.lock().await;
             // The dial we queued behind may have pooled a live
             // connection for us.
             if let Some(conn) = self.pooled_live(&peer) {
                 Ok(conn)
-            } else if let Some((failed_at, message, failed_addr, failed_speculative)) =
-                &slot.last_failure
+            } else if peer == self.id() {
+                Err(P2pError::InvalidAddress(
+                    "refusing to dial own endpoint id".to_string(),
+                ))
+            } else if !force
+                && let Some((failed_at, message, failed_addr, failed_speculative)) =
+                    &slot.last_failure
                 && *failed_at >= arrived
                 && *failed_addr == addr
                 && (!*failed_speculative || speculative)
@@ -1866,61 +2631,149 @@ impl Node {
                 // We queued behind that dial of the same
                 // address set; share its failure instead of
                 // serially redialing a dead peer. A different
-                // (fresher) set falls through and dials.
+                // (fresher) set falls through and dials. A
+                // forced (user) caller never inherits: their
+                // tap is exactly the retry signal.
                 Err(P2pError::Transport(message.clone()))
             } else {
-                match self
-                    .connect_from_inner(addr.clone(), source, speculative)
-                    .await
-                {
-                    Ok(conn) => {
-                        // Stale-generation success: the network
-                        // changed mid-dial, so this path is
-                        // already dead. Close it and fail
-                        // honestly; the caller's retry redials
-                        // on the new network instead of pooling
-                        // a corpse that eats the next send.
-                        if !self.generation_is_current(dial_generation) {
-                            conn.close(0u32.into(), b"stale generation");
-                            slot.last_failure = Some((
-                                std::time::Instant::now(),
-                                "network changed during dial".to_string(),
-                                addr,
-                                speculative,
-                            ));
-                            return Err(P2pError::Transport(
-                                "network changed during dial".to_string(),
-                            ));
-                        }
-                        if let Ok(mut mgr) = self.conn_mgr.lock() {
-                            mgr.dial_succeeded(*peer.as_bytes(), dial_generation);
-                        }
-                        if let Ok(mut pool) = self.connections.lock() {
-                            pool.retain(|_, held| held.close_reason().is_none());
-                            while pool.len() >= MAX_POOLED_CONNECTIONS {
-                                let Some(victim) = pool.keys().next().copied() else {
-                                    break;
-                                };
-                                pool.remove(&victim);
-                            }
-                            pool.insert(conn.remote_id(), conn.clone());
-                        }
-                        slot.last_failure = None;
-                        Ok(conn)
+                // slice2: connection-manager gate. Background
+                // and speculative dials respect BackoffUntil;
+                // user dials force past it. JoinInFlight /
+                // AlreadyConnected with an empty pool can only
+                // be a cancelled dial's stale state (the
+                // single-flight lock is held here), so clear
+                // it and ask again instead of wedging.
+                let mut decision = self
+                    .conn_mgr
+                    .lock()
+                    .map_or(DialDecision::RefusedFull, |mut mgr| {
+                        mgr.begin_dial(*peer.as_bytes(), now_millis(), force)
+                    });
+                if matches!(
+                    decision,
+                    DialDecision::JoinInFlight | DialDecision::AlreadyConnected
+                ) {
+                    let generation = self.network_generation();
+                    if let Ok(mut mgr) = self.conn_mgr.lock() {
+                        mgr.dial_aborted(*peer.as_bytes(), generation);
+                        mgr.connection_closed(*peer.as_bytes(), generation);
+                        decision = mgr.begin_dial(*peer.as_bytes(), now_millis(), force);
                     }
-                    Err(e) => {
-                        if !speculative && let Ok(mut mgr) = self.conn_mgr.lock() {
-                            // Background reconnect backoff;
-                            // speculative warm failures never
-                            // penalise the peer.
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                            mgr.dial_failed(*peer.as_bytes(), dial_generation, now);
+                }
+                match decision {
+                    DialDecision::BackoffUntil(deadline) => Err(P2pError::Transport(format!(
+                        "reconnect backoff until {deadline} (background dial deferred; user send/call forces)"
+                    ))),
+                    DialDecision::RefusedFull => Err(P2pError::Transport(
+                        "connection tracker full of busy peers".to_string(),
+                    )),
+                    DialDecision::JoinInFlight | DialDecision::AlreadyConnected => Err(
+                        P2pError::Transport("dial already in flight for peer".to_string()),
+                    ),
+                    DialDecision::Dial { generation } => {
+                        let dial_generation = generation;
+                        match self
+                            .connect_from_inner(addr.clone(), source, speculative)
+                            .await
+                        {
+                            Ok(conn) => {
+                                // Stale-generation success: the network
+                                // changed mid-dial, so this path is
+                                // already dead. Close it and fail
+                                // honestly; the caller's retry redials
+                                // on the new network instead of pooling
+                                // a corpse that eats the next send.
+                                if !self.generation_is_current(dial_generation) {
+                                    conn.close(0u32.into(), b"stale generation");
+                                    slot.last_failure = Some((
+                                        std::time::Instant::now(),
+                                        "network changed during dial".to_string(),
+                                        addr,
+                                        speculative,
+                                    ));
+                                    Err(P2pError::Transport(
+                                        "network changed during dial".to_string(),
+                                    ))
+                                } else {
+                                    if let Ok(mut mgr) = self.conn_mgr.lock() {
+                                        mgr.dial_succeeded(*peer.as_bytes(), dial_generation);
+                                    }
+                                    let mut evicted: Vec<EndpointId> = Vec::new();
+                                    if let Ok(mut pool) = self.connections.lock() {
+                                        pool.retain(|id, held| {
+                                            let live = held.close_reason().is_none();
+                                            if !live {
+                                                evicted.push(*id);
+                                            }
+                                            live
+                                        });
+                                        while pool.len() >= MAX_POOLED_CONNECTIONS {
+                                            let Some(victim) = pool.keys().next().copied() else {
+                                                break;
+                                            };
+                                            if let Some(held) = pool.remove(&victim) {
+                                                held.close(0u32.into(), b"pool eviction");
+                                            }
+                                            evicted.push(victim);
+                                        }
+                                        pool.insert(conn.remote_id(), conn.clone());
+                                    }
+                                    // slice2: pool eviction/drain is a
+                                    // connection close in the manager,
+                                    // so state never claims Connected
+                                    // for a peer we no longer hold.
+                                    if let Ok(mut mgr) = self.conn_mgr.lock() {
+                                        for victim in evicted {
+                                            mgr.connection_closed(
+                                                *victim.as_bytes(),
+                                                dial_generation,
+                                            );
+                                        }
+                                    }
+                                    slot.last_failure = None;
+                                    let trust = match self.handler.trust_admission(peer) {
+                                        InboundAdmission::Allow(trust) => trust,
+                                        _ => crate::connection_manager::PeerTrust::Unknown,
+                                    };
+                                    self.handler.emit_peer_event(
+                                        peer,
+                                        PeerConnectionDirection::Outbound,
+                                        trust,
+                                    );
+                                    Ok(conn)
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut mgr) = self.conn_mgr.lock() {
+                                    let message = e.to_string();
+                                    if message.contains("dial deferred")
+                                        || message.contains("warm dial deferred")
+                                    {
+                                        // Local gate deferral proves
+                                        // nothing about the peer: no
+                                        // backoff penalty, no wedge.
+                                        mgr.dial_aborted(*peer.as_bytes(), dial_generation);
+                                    } else {
+                                        // Every intent arms backoff
+                                        // (warm included: the due-for-
+                                        // redial driver owns retries);
+                                        // user intent forces past it.
+                                        mgr.dial_failed(
+                                            *peer.as_bytes(),
+                                            dial_generation,
+                                            now_millis(),
+                                        );
+                                    }
+                                }
+                                slot.last_failure = Some((
+                                    std::time::Instant::now(),
+                                    e.to_string(),
+                                    addr,
+                                    speculative,
+                                ));
+                                Err(e)
+                            }
                         }
-                        slot.last_failure =
-                            Some((std::time::Instant::now(), e.to_string(), addr, speculative));
-                        Err(e)
                     }
                 }
             }
@@ -1951,15 +2804,28 @@ impl Node {
     /// The pooled connection to `peer` when it is still open;
     /// a closed entry is evicted on sight.
     fn pooled_live(&self, peer: &EndpointId) -> Option<Connection> {
-        let mut pool = self.connections.lock().ok()?;
-        match pool.get(peer) {
-            Some(conn) if conn.close_reason().is_none() => Some(conn.clone()),
-            Some(_) => {
-                pool.remove(peer);
-                None
+        let found = {
+            let mut pool = self.connections.lock().ok()?;
+            match pool.get(peer) {
+                Some(conn) if conn.close_reason().is_none() => {
+                    return Some(conn.clone());
+                }
+                Some(_) => {
+                    pool.remove(peer);
+                    true
+                }
+                None => false,
             }
-            None => None,
+        };
+        if found {
+            // slice2: a closed pooled entry is a connection
+            // close in the manager too.
+            let generation = self.network_generation();
+            if let Ok(mut mgr) = self.conn_mgr.lock() {
+                mgr.connection_closed(*peer.as_bytes(), generation);
+            }
         }
+        None
     }
 
     /// Evict `failed` from the pool — only if it is still the
@@ -1967,12 +2833,22 @@ impl Node {
     /// replaced it with a fresh dial; evicting by peer alone
     /// would throw that healthy connection away.
     fn evict_connection(&self, peer: EndpointId, failed: &Connection) {
+        let mut was_pooled = false;
         if let Ok(mut pool) = self.connections.lock()
             && pool
                 .get(&peer)
                 .is_some_and(|held| held.stable_id() == failed.stable_id())
         {
             pool.remove(&peer);
+            was_pooled = true;
+        }
+        if was_pooled {
+            // slice2: eviction (incl. write/drain failure
+            // paths that call this) closes the manager link.
+            let generation = self.network_generation();
+            if let Ok(mut mgr) = self.conn_mgr.lock() {
+                mgr.connection_closed(*peer.as_bytes(), generation);
+            }
         }
         // Close, not just unpool: dropping the handle leaves
         // the connection (and the receiver's admission slot)
@@ -1997,27 +2873,38 @@ impl Node {
     async fn open_stream(
         &self,
         addr: EndpointAddr,
+        purpose: ChannelPurpose,
+        intent: DialIntent,
     ) -> Result<(
         Connection,
         iroh::endpoint::SendStream,
         iroh::endpoint::RecvStream,
     )> {
         let peer = addr.id;
+        // slice2: stream opens with the purpose header; a
+        // header-write failure is a dead path exactly like
+        // a stream-open failure (nothing was delivered, the
+        // receiver discards a truncated header), so both
+        // share the evict + redial-once path.
+        let attempt = |conn: Connection| async move {
+            let (mut send, recv) = Self::open_bi_bounded(&conn).await?;
+            write_purpose_header(&mut send, purpose)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((conn, send, recv))
+        };
         let conn = self
-            .pooled_connection(addr.clone(), crate::endpoints::AddrSource::Invite)
+            .pooled_connection(addr.clone(), crate::endpoints::AddrSource::Invite, intent)
             .await?;
-        match Self::open_bi_bounded(&conn).await {
-            Ok((send, recv)) => Ok((conn, send, recv)),
+        match attempt(conn.clone()).await {
+            Ok(opened) => Ok(opened),
             Err(first) => {
                 self.evict_connection(peer, &conn);
                 let conn = self
-                    .pooled_connection(addr, crate::endpoints::AddrSource::Invite)
+                    .pooled_connection(addr, crate::endpoints::AddrSource::Invite, intent)
                     .await
                     .map_err(|_| P2pError::Transport(first.clone()))?;
-                let (send, recv) = Self::open_bi_bounded(&conn)
-                    .await
-                    .map_err(P2pError::Transport)?;
-                Ok((conn, send, recv))
+                attempt(conn).await.map_err(P2pError::Transport)
             }
         }
     }
@@ -2044,38 +2931,96 @@ impl Node {
         self.bound_port
     }
 
+    /// dial-p0: ports to announce under rendezvous
+    /// infohashes — bound/canonical plus publishable
+    /// mapped only, never a STUN sample port (see
+    /// `endpoints::announce_ports` for the Franken-
+    /// candidate this prevents).
+    #[must_use]
+    pub fn announce_ports(&self) -> Vec<u16> {
+        crate::endpoints::announce_ports(self.bound_port, self.mapped_addr())
+    }
+
+    /// Proven IPv6 listener port, from the endpoint's
+    /// bound sockets. `None` when the optional v6 bind
+    /// failed — announce must not assume the v4 bound
+    /// port also listens on v6.
+    #[must_use]
+    pub fn v6_bound_port(&self) -> Option<u16> {
+        self.endpoint
+            .bound_sockets()
+            .iter()
+            .find(|addr| addr.is_ipv6() && addr.port() != 0)
+            .map(SocketAddr::port)
+    }
+
+    /// Exact rendezvous announce plan `(ipv4, ipv6)`
+    /// (see `endpoints::announce_plan`).
+    #[must_use]
+    pub fn announce_plan(&self) -> (Vec<u16>, Option<u16>) {
+        crate::endpoints::announce_plan(self.bound_port, self.mapped_addr(), self.v6_bound_port())
+    }
+
+    /// dial-p0: record exact candidates that just failed
+    /// a dial in the negative cache.
+    fn note_dial_candidates_failed(&self, peer: EndpointId, candidates: &[SocketAddr]) {
+        if let Ok(mut negative) = self.negative_candidates.lock() {
+            negative.note_failures(&peer.to_string(), candidates.iter().copied(), now_millis());
+        }
+    }
+
     /// STUN reflexive address published for this node, when
     /// discovered (DHT mode, canonical bind). `None` in Local
     /// mode, when STUN did not answer, or on ephemeral fallback.
     #[must_use]
     pub fn reflexive_addr(&self) -> Option<SocketAddr> {
-        self.reflexive.lock().ok().and_then(|state| state.addr)
+        // Expiry-filtered at read time: a partially
+        // expired set must not keep serving its dead
+        // head between refreshes.
+        self.reflexive.lock().ok().and_then(|state| {
+            crate::endpoints::publishable_reflexive(&state.samples, self.bound_port, now_millis())
+                .first()
+                .copied()
+        })
     }
 
-    /// Every STUN reflexive sample currently published for
-    /// this node (up to four), freshest probe first. The
-    /// rendezvous announce publishes each sample's port:
-    /// `announce_peer` stores the DHT-observed source IP with
-    /// the port it is given, so announcing the local bound
-    /// port (42420) behind a NAT that does not preserve ports
-    /// stores a candidate nobody can dial — the reflexive
-    /// port is the mapping the NAT actually created for the
-    /// canonical socket. Several samples also let a dialer
-    /// infer the allocator step for port prediction.
+    /// Every STUN reflexive address currently publishable
+    /// for this node (up to four: derived bound-port
+    /// candidate plus fresh raw evidence samples),
+    /// expiry-filtered at read time so partial expiry
+    /// never serves a dead sample between refreshes.
+    /// Several samples let a dialer infer the allocator
+    /// step for port prediction. Rendezvous announce
+    /// does not use these ports (see `announce_plan`).
     #[must_use]
     pub fn reflexive_addrs(&self) -> Vec<SocketAddr> {
-        let mut addrs = self
-            .reflexive
-            .lock()
-            .map_or_else(|_| Vec::new(), |state| state.published.clone());
+        let mut addrs = self.reflexive.lock().map_or_else(
+            |_| Vec::new(),
+            |state| {
+                crate::endpoints::publishable_reflexive(
+                    &state.samples,
+                    self.bound_port,
+                    now_millis(),
+                )
+            },
+        );
         // The router-mapped address is the most stable
         // public candidate we own: announce it first (the
         // rendezvous announce + relay advert read this
         // list), ahead of STUN samples that expire with
         // their NAT mapping.
-        if let Some(mapped) = self.mapped_addr() {
-            addrs.retain(|addr| *addr != mapped);
-            addrs.insert(0, mapped);
+        // slice8: only a public mapping goes first; a
+        // double-NAT/CGNAT mapping is appended last (demoted,
+        // never ranked ahead of live reflexive samples).
+        if let Some(mapping) = self.mapped_mapping() {
+            addrs.retain(|addr| *addr != mapping.external);
+            if mapping.external_class().is_publishable() {
+                addrs.insert(0, mapping.external);
+            }
+            // slice8 R2: non-public mapping excluded from
+            // announce entirely (was appended demoted — still
+            // published to DHT/relay advert, dead + leaks LAN
+            // topology). Status UI reads mapped_mapping().
         }
         addrs
     }
@@ -2086,10 +3031,117 @@ impl Node {
     /// discovery answers — never a guessed address.
     #[must_use]
     pub fn mapped_addr(&self) -> Option<SocketAddr> {
+        // slice8: publishable (public) mapping only.
+        self.mapped_mapping()
+            .filter(|m| m.external_class().is_publishable())
+            .map(|m| m.external)
+    }
+
+    // slice8: full bound-port mapping incl. demoted class.
+    /// Live router mapping for the bound port, any class.
+    #[must_use]
+    pub fn mapped_mapping(&self) -> Option<crate::port_mapping::PortMapping> {
         self.mapped
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(|managed| managed.mapping.external))
+            .and_then(|slots| slots.get(self.bound_port).map(|m| m.mapping.clone()))
+    }
+
+    /// All live router mappings (bound/DHT/rendezvous/
+    /// relay-discovery/media) for Network status.
+    #[must_use]
+    pub fn port_mappings(&self) -> Vec<crate::port_mapping::PortMapping> {
+        self.mapped
+            .lock()
+            .map_or_else(|_| Vec::new(), |slots| slots.all())
+    }
+
+    /// Whether router port mapping is enabled.
+    #[must_use]
+    pub fn port_mapping_enabled(&self) -> bool {
+        self.port_mapping_enabled.load(Ordering::SeqCst)
+    }
+
+    /// UPnP toggle (Network settings), live: off fences the
+    /// generation, withdraws + unmaps everything; on
+    /// re-discovers immediately. No restart needed.
+    pub fn set_port_mapping_enabled(&self, enabled: bool) {
+        let was = self.port_mapping_enabled.swap(enabled, Ordering::SeqCst);
+        if was == enabled {
+            return;
+        }
+        if enabled {
+            if self.mode == NodeMode::WithDht {
+                spawn_port_mapping(
+                    self.endpoint.clone(),
+                    Arc::clone(&self.mapped),
+                    Arc::clone(&self.port_mapping_enabled),
+                    Arc::clone(&self.media_mapping_ports),
+                    self.bound_port,
+                );
+            }
+        } else {
+            let old = self
+                .mapped
+                .lock()
+                .map_or_else(|_| Vec::new(), |mut slots| slots.advance_generation().1);
+            let endpoint = self.endpoint.clone();
+            tokio::spawn(async move {
+                for managed in old {
+                    endpoint
+                        .remove_external_addr(&managed.mapping.external)
+                        .await;
+                    managed.unmap().await;
+                }
+            });
+        }
+    }
+
+    /// Register WebRTC media ports for router mapping
+    /// (call binds ephemeral media sockets; mapping them
+    /// gives media a stable public path on home Wi-Fi).
+    /// Re-discovers so new ports map without waiting for
+    /// renewal. Empty clears.
+    pub fn set_media_mapping_ports(&self, ports: &[u16]) {
+        let changed = self.media_mapping_ports.lock().is_ok_and(|mut guard| {
+            let mut next: Vec<u16> = ports.iter().copied().filter(|p| *p != 0).collect();
+            next.sort_unstable();
+            next.dedup();
+            next.truncate(8);
+            if *guard == next {
+                false
+            } else {
+                *guard = next;
+                true
+            }
+        });
+        if changed && self.port_mapping_enabled() && self.mode == NodeMode::WithDht {
+            spawn_port_mapping(
+                self.endpoint.clone(),
+                Arc::clone(&self.mapped),
+                Arc::clone(&self.port_mapping_enabled),
+                Arc::clone(&self.media_mapping_ports),
+                self.bound_port,
+            );
+        }
+    }
+
+    // slice8 R2: app feeds ranked volunteer addrs here.
+    pub fn set_relay_candidate_addrs(&self, addrs: &[SocketAddr]) {
+        if let Ok(mut guard) = self.relay_candidate_addrs.lock() {
+            let mut next: Vec<SocketAddr> =
+                addrs.iter().copied().filter(|a| a.port() != 0).collect();
+            next.sort_unstable();
+            next.dedup();
+            next.truncate(16);
+            *guard = next;
+        }
+    }
+    #[must_use]
+    pub fn relay_candidate_addrs(&self) -> Vec<SocketAddr> {
+        self.relay_candidate_addrs
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone())
     }
 
     /// Last connectivity-check stage reached dialing
@@ -2101,12 +3153,20 @@ impl Node {
         self.dial_stages.lock().ok()?.get(peer).copied()
     }
 
-    fn record_dial_stage(
+    // slice2: the former `record_dial_stage` wrapper had no
+    // caller — every dial path records counts + route via
+    // `record_dial_stage_full`; wrapper removed, not wired
+    // to a fabricated counts/route record.
+
+    // slice8: full record with candidate counts + route.
+    fn record_dial_stage_full(
         &self,
         peer: EndpointId,
         role: crate::connectivity_checks::Role,
         stage: crate::connectivity_checks::FallbackStage,
         connected: bool,
+        candidates: crate::connectivity_checks::CandidateCounts,
+        route: crate::connectivity_checks::LiveRouteKind,
     ) {
         if let Ok(mut stages) = self.dial_stages.lock() {
             // Bounded like the observed map: endpoint ids
@@ -2124,6 +3184,8 @@ impl Node {
                     role,
                     stage,
                     connected,
+                    candidates,
+                    route,
                 },
             );
         }
@@ -2147,18 +3209,28 @@ impl Node {
                 });
             }
         };
-        if let Some(mapped) = self.mapped_addr() {
-            push(mapped, CandidateKind::Mapped);
+        // slice8 R2: only public mapping is a local
+        // candidate; double-NAT external is not dialable
+        // from outside and must not form pairs.
+        if let Some(addr) = self.mapped_addr() {
+            push(addr, CandidateKind::Mapped);
         }
-        for addr in self
-            .reflexive
-            .lock()
-            .map_or_else(|_| Vec::new(), |state| state.published.clone())
-        {
+        for addr in self.reflexive.lock().map_or_else(
+            |_| Vec::new(),
+            |state| {
+                crate::endpoints::publishable_reflexive(
+                    &state.samples,
+                    self.bound_port,
+                    now_millis(),
+                )
+            },
+        ) {
             push(addr, CandidateKind::Reflexive);
         }
-        for ip in crate::discovery::local_ipv4_addrs() {
-            push(SocketAddr::from((ip, self.bound_port)), CandidateKind::Host);
+        if self.bound_port != 0 {
+            for ip in crate::discovery::local_ipv4_addrs() {
+                push(SocketAddr::from((ip, self.bound_port)), CandidateKind::Host);
+            }
         }
         out.truncate(16);
         out
@@ -2176,18 +3248,34 @@ impl Node {
                 iroh::TransportAddr::Ip(addr) => Some(*addr),
                 _ => None,
             });
+        if let Some(remote) = winning {
+            // dial-p0: proven route leaves the negative cache.
+            if let Ok(mut negative) = self.negative_candidates.lock() {
+                negative.note_success(&peer.to_string(), remote);
+            }
+        }
         if let Some(remote) = winning
             && let Some(pair) = plan
                 .session
+                .session()
                 .pairs()
                 .iter()
                 .find(|pair| pair.remote.addr == remote)
                 .copied()
         {
             plan.session
+                .session_mut()
                 .on_check_result(pair.local.addr, pair.remote.addr, true);
         }
-        self.record_dial_stage(peer, plan.role, plan.session.stage(), true);
+        // slice8: nomination + counts + route recorded.
+        self.record_dial_stage_full(
+            peer,
+            plan.role,
+            plan.session.stage(),
+            true,
+            plan.session.session().remote_counts(),
+            plan.session.session().route_kind(),
+        );
         conn
     }
 
@@ -2223,10 +3311,21 @@ impl Node {
         if self.mode != NodeMode::WithDht {
             return;
         }
+        // Invalidate synchronously: the old network's
+        // bound/ephemeral samples are withdrawn now, not
+        // after the re-probe (and not kept for their TTL
+        // when the probe goes unanswered).
+        let withdrawn = self
+            .reflexive
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut state| invalidate_reflexive(&mut state));
         let endpoint = self.endpoint.clone();
         let reflexive = self.reflexive.clone();
         let bound_port = self.bound_port;
         tokio::spawn(async move {
+            for addr in &withdrawn {
+                endpoint.remove_external_addr(addr).await;
+            }
             refresh_reflexive(&endpoint, &reflexive, bound_port, "network change").await;
         });
         // The old network's router mapping is meaningless
@@ -2234,21 +3333,31 @@ impl Node {
         // + release the mapping, and re-discover (home
         // Wi-Fi after mobile data gains a mapped candidate
         // without an app restart).
-        self.mapping_generation.fetch_add(1, Ordering::SeqCst);
-        let old = self.mapped.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(old) = old {
+        // slice8: generation-atomic fence + withdraw all.
+        let old = self
+            .mapped
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut slots| slots.advance_generation().1);
+        if !old.is_empty() {
             let endpoint = self.endpoint.clone();
             tokio::spawn(async move {
-                endpoint.remove_external_addr(&old.mapping.external).await;
-                old.unmap().await;
+                for managed in old {
+                    endpoint
+                        .remove_external_addr(&managed.mapping.external)
+                        .await;
+                    managed.unmap().await;
+                }
             });
         }
-        spawn_port_mapping(
-            self.endpoint.clone(),
-            Arc::clone(&self.mapped),
-            Arc::clone(&self.mapping_generation),
-            self.bound_port,
-        );
+        if self.port_mapping_enabled() {
+            spawn_port_mapping(
+                self.endpoint.clone(),
+                Arc::clone(&self.mapped),
+                Arc::clone(&self.port_mapping_enabled),
+                Arc::clone(&self.media_mapping_ports),
+                self.bound_port,
+            );
+        }
     }
 
     /// Current network generation (see
@@ -2356,6 +3465,29 @@ impl Node {
     /// Returns an error if the payload is over the fragmented
     /// message cap or delivery fails.
     pub async fn send_to_fragmented(&self, addr: EndpointAddr, payload: &[u8]) -> Result<()> {
+        self.send_to_fragmented_with(
+            addr,
+            payload,
+            ChannelPurpose::BulkTransfer,
+            DialIntent::Background,
+        )
+        .await
+    }
+
+    /// Fragmented send with explicit stream purpose and
+    /// dial intent (slice2). Whole-frame fallback keeps
+    /// the same purpose/intent.
+    ///
+    /// # Errors
+    /// Returns an error if the payload is over the fragmented
+    /// message cap or delivery fails.
+    pub async fn send_to_fragmented_with(
+        &self,
+        addr: EndpointAddr,
+        payload: &[u8],
+        purpose: ChannelPurpose,
+        intent: DialIntent,
+    ) -> Result<()> {
         if payload.is_empty() {
             return Err(P2pError::Frame("empty frame payload".into()));
         }
@@ -2368,10 +3500,10 @@ impl Node {
             .iter()
             .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
         match crate::fragment::split(payload, id)? {
-            None => Box::pin(self.send_to(addr, payload)).await,
+            None => Box::pin(self.send_to_with(addr, payload, purpose, intent)).await,
             Some(fragments) => {
                 let peer = addr.id;
-                let (conn, mut send, mut recv) = self.open_stream(addr).await?;
+                let (conn, mut send, mut recv) = self.open_stream(addr, purpose, intent).await?;
                 let sent = async {
                     for fragment in &fragments {
                         write_frame(&mut send, &fragment.to_bytes()).await?;
@@ -2398,6 +3530,47 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn send_to(&self, addr: EndpointAddr, payload: &[u8]) -> Result<()> {
+        // slice2: legacy callers are background messaging
+        // plumbing (session flush, presence, relay): they
+        // respect reconnect backoff. User-initiated sends
+        // use send_to_user / send_to_with, or mark
+        // note_user_intent before the plumbing dials.
+        self.send_to_with(
+            addr,
+            payload,
+            ChannelPurpose::Messaging,
+            DialIntent::Background,
+        )
+        .await
+    }
+
+    /// User-initiated messaging send: forces past
+    /// reconnect backoff (slice2).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub async fn send_to_user(&self, addr: EndpointAddr, payload: &[u8]) -> Result<()> {
+        self.send_to_with(addr, payload, ChannelPurpose::Messaging, DialIntent::User)
+            .await
+    }
+
+    /// Send one frame with explicit stream purpose and
+    /// dial intent (slice2): call signalling, bulk media,
+    /// relay and swarm senders classify here so the
+    /// receiver's per-purpose caps and signalling reserve
+    /// can protect them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub async fn send_to_with(
+        &self,
+        addr: EndpointAddr,
+        payload: &[u8],
+        purpose: ChannelPurpose,
+        intent: DialIntent,
+    ) -> Result<()> {
         // Validate before dialing: opening a stream to a peer
         // only to fail locally on an empty/oversized payload
         // wastes a handshake and looks like a peer failure.
@@ -2419,13 +3592,14 @@ impl Node {
         // ratchet/replay checks, as with any retransmit.
         let mut last_err = None;
         for attempt in 0..2 {
-            let (conn, mut send, mut recv) = match self.open_stream(addr.clone()).await {
-                Ok(opened) => opened,
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
-            };
+            let (conn, mut send, mut recv) =
+                match self.open_stream(addr.clone(), purpose, intent).await {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                };
             // Bound the write too: on a silently-dead pooled
             // connection an unbounded write pins the sending
             // task. Size-scaled: a message/call-signalling
@@ -2474,6 +3648,20 @@ impl Node {
         Box::pin(self.send_to(addr, &frame.to_bytes())).await
     }
 
+    /// User-initiated handshake send: forces past
+    /// reconnect backoff (slice2).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub async fn send_handshake_user(
+        &self,
+        addr: EndpointAddr,
+        frame: &HandshakeFrame,
+    ) -> Result<()> {
+        Box::pin(self.send_to_user(addr, &frame.to_bytes())).await
+    }
+
     /// Deliver a frame into this node's receiver as if it had arrived
     /// over iroh, from `peer`. The in-memory delivery path for
     /// environments where UDP is blocked: the payload (handshake or
@@ -2486,7 +3674,32 @@ impl Node {
     pub async fn inject_frame(&self, peer: EndpointId, payload: Vec<u8>) -> Result<()> {
         if self
             .handler
-            .inject_frame(IncomingFrame { peer, payload })
+            .inject_frame(IncomingFrame::new(peer, payload)) // slice2
+            .await
+        {
+            Ok(())
+        } else {
+            Err(P2pError::Transport(
+                "node receiver is closed; cannot inject frame".into(),
+            ))
+        }
+    }
+
+    /// slice2: inject with an explicit stream purpose
+    /// (same trust gate as the wire path).
+    ///
+    /// # Errors
+    /// Returns an error when the node's receiver is closed
+    /// or the gate refuses the peer/purpose.
+    pub async fn inject_frame_with_purpose(
+        &self,
+        peer: EndpointId,
+        payload: Vec<u8>,
+        purpose: ChannelPurpose,
+    ) -> Result<()> {
+        if self
+            .handler
+            .inject_frame(IncomingFrame::with_purpose(peer, payload, purpose))
             .await
         {
             Ok(())
@@ -2509,16 +3722,28 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn shutdown(self) -> Result<()> {
-        if let Ok(mut pool) = self.connections.lock() {
-            pool.clear();
+        // slice2: pool drain closes manager links too.
+        let drained: Vec<EndpointId> = self.connections.lock().map_or_else(
+            |_| Vec::new(),
+            |mut pool| pool.drain().map(|(peer, _)| peer).collect(),
+        );
+        let generation = self.network_generation();
+        if let Ok(mut mgr) = self.conn_mgr.lock() {
+            for peer in drained {
+                mgr.connection_closed(*peer.as_bytes(), generation);
+            }
         }
         // Release the router mapping so the port is not
         // forwarded to a dead app until lease expiry, and
         // fence the renewal task.
-        self.mapping_generation.fetch_add(1, Ordering::SeqCst);
-        let old = self.mapped.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(old) = old {
-            old.unmap().await;
+        // slice8: fence + unmap every slot.
+        self.port_mapping_enabled.store(false, Ordering::SeqCst);
+        let old = self
+            .mapped
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut slots| slots.advance_generation().1);
+        for managed in old {
+            managed.unmap().await;
         }
         self.router
             .shutdown()
@@ -2534,6 +3759,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn punch_intent_forces_backoff_but_stays_speculative() {
+        assert!(DialIntent::Punch.force());
+        assert!(DialIntent::Punch.speculative());
+        assert!(!DialIntent::Speculative.force());
+        assert!(!DialIntent::Background.force());
+    }
+
+    #[test]
+    fn punch_wait_missed_window_never_dials_late() {
+        assert_eq!(punch_wait_millis(900, 1_000, 1_500), Some(100));
+        assert_eq!(punch_wait_millis(1_200, 1_000, 1_500), Some(0));
+        assert_eq!(punch_wait_millis(2_501, 1_000, 1_500), None);
+    }
+
+    #[test]
+    fn fallback_plan_clock_starts_at_dial_time_not_zero() {
+        use crate::connectivity_checks::{Candidate, CandidateKind};
+        let local = [Candidate {
+            addr: "93.184.216.9:42420".parse().unwrap(),
+            kind: CandidateKind::Mapped,
+            local_preference: 60_000,
+            component: 1,
+        }];
+        let ranked: Vec<SocketAddr> = vec!["93.184.216.7:50000".parse().unwrap()];
+        let mut plan = build_dial_plan(
+            b"aaa",
+            b"bbb",
+            &local,
+            &ranked,
+            &ranked,
+            &[],
+            None,
+            &[],
+            1_700_000_000_000,
+        );
+        assert_eq!(plan.session.elapsed_millis(1_700_000_001_000), 1_000);
+        assert_eq!(plan.session.poll(1_700_000_001_000), None);
+        assert!(plan.session.stage_remaining_millis(1_700_000_001_000) > 0);
+    }
+
+    #[test]
     fn dial_plan_roles_agree_and_spray_timing_is_asymmetric() {
         use crate::connectivity_checks::{Candidate, CandidateKind, Role};
         let local = [Candidate {
@@ -2547,8 +3813,28 @@ mod tests {
             "192.168.1.50:42420".parse().unwrap(),
         ];
         let predicted: Vec<SocketAddr> = vec!["93.184.216.7:50001".parse().unwrap()];
-        let ours = build_dial_plan(b"aaa", b"bbb", &local, &ranked, &ranked, &predicted);
-        let theirs = build_dial_plan(b"bbb", b"aaa", &local, &ranked, &ranked, &predicted);
+        let ours = build_dial_plan(
+            b"aaa",
+            b"bbb",
+            &local,
+            &ranked,
+            &ranked,
+            &predicted,
+            None,
+            &[],
+            1_000,
+        );
+        let theirs = build_dial_plan(
+            b"bbb",
+            b"aaa",
+            &local,
+            &ranked,
+            &ranked,
+            &predicted,
+            None,
+            &[],
+            1_000,
+        );
         assert_eq!(ours.role, Role::Controlling);
         assert_eq!(theirs.role, Role::Controlled);
         // Controlled bursts first (simultaneous open).
@@ -2558,6 +3844,7 @@ mod tests {
         assert_eq!(ours.exact.len(), 2);
         assert!(
             ours.session
+                .session()
                 .pairs()
                 .iter()
                 .any(|pair| pair.remote.kind == CandidateKind::Predicted)
@@ -2573,15 +3860,15 @@ mod tests {
 
     #[test]
     fn remote_candidate_kind_classifies_host_vs_reflexive() {
+        // slice2: classification is unify_candidates' scope
+        // rules (the live dial-plan path), incl. CGNAT.
         use crate::connectivity_checks::CandidateKind;
-        assert_eq!(
-            remote_candidate_kind("192.168.1.50:42420".parse().unwrap()),
-            CandidateKind::Host
-        );
-        assert_eq!(
-            remote_candidate_kind("93.184.216.7:50000".parse().unwrap()),
-            CandidateKind::Reflexive
-        );
+        let kind = |addr: &str| {
+            crate::endpoints::unify_candidates(&[addr.parse().unwrap()], None, &[], &[])[0].kind
+        };
+        assert_eq!(kind("192.168.1.50:42420"), CandidateKind::MappedDemoted);
+        assert_eq!(kind("100.64.1.5:42420"), CandidateKind::MappedDemoted);
+        assert_eq!(kind("93.184.216.7:50000"), CandidateKind::Reflexive);
     }
 
     #[tokio::test]
@@ -2655,25 +3942,91 @@ mod tests {
 
     #[test]
     fn reflexive_candidates_derive_bound_port_first() {
+        // Derived first, then fresh raw evidence
+        // (ephemeral included: spray step evidence).
         let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
-        // Ephemeral-probe samples: derived egress:bound_port
-        // first (cone-exact), raw samples behind for spray.
+        let now = 10_000_000u64;
+        let ephemeral = stamp_samples(
+            &[sa("93.184.216.7:50000"), sa("93.184.216.7:50016")],
+            false,
+            now,
+        );
         assert_eq!(
-            reflexive_candidates(&[sa("93.184.216.7:50000"), sa("93.184.216.7:50016")], 42420),
+            crate::endpoints::publishable_reflexive(&ephemeral, 42420, now),
             vec![
                 sa("93.184.216.7:42420"),
                 sa("93.184.216.7:50000"),
-                sa("93.184.216.7:50016")
+                sa("93.184.216.7:50016"),
             ]
         );
-        // Canonical-socket samples already carry the bound
-        // port and dedupe.
+        let bound = stamp_samples(&[sa("93.184.216.7:50000")], true, now);
         assert_eq!(
-            reflexive_candidates(&[sa("93.184.216.7:42420")], 42420),
-            vec![sa("93.184.216.7:42420")]
+            crate::endpoints::publishable_reflexive(&bound, 42420, now),
+            vec![sa("93.184.216.7:42420"), sa("93.184.216.7:50000")]
         );
-        assert!(reflexive_candidates(&[], 42420).is_empty());
-        assert!(reflexive_candidates(&[sa("93.184.216.7:50000")], 0).len() == 1);
+        // Merge replaces ephemeral, expires bound.
+        let merged = merge_reflexive_samples(
+            &bound,
+            stamp_samples(&[sa("93.184.216.7:51000")], false, now + 1000),
+            now + 1000,
+            true,
+        );
+        assert_eq!(merged.len(), 2);
+        // Network change: bound sample not retained even
+        // though fresh and same egress. Exact count 1.
+        let after_change = merge_reflexive_samples(
+            &bound,
+            stamp_samples(&[sa("93.184.216.7:51000")], false, now + 1000),
+            now + 1000,
+            false,
+        );
+        assert_eq!(after_change.len(), 1);
+        assert_eq!(after_change[0].addr, sa("93.184.216.7:51000"));
+        let expired = merge_reflexive_samples(
+            &bound,
+            Vec::new(),
+            now + crate::endpoints::REFLEXIVE_SAMPLE_TTL_MILLIS + 1,
+            true,
+        );
+        assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn invalidate_reflexive_withdraws_exactly_published_set() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let mut state = ReflexiveState {
+            addr: Some(sa("93.184.216.7:42420")),
+            published: vec![sa("93.184.216.7:42420"), sa("93.184.216.7:50000")],
+            samples: stamp_samples(&[sa("93.184.216.7:50000")], true, 1000),
+            nat_kind: crate::stun::NatMapping::Symmetric,
+            port_allocation: crate::stun::PortAllocation::Sequential(16),
+            generation: 7,
+        };
+        let withdrawn = invalidate_reflexive(&mut state);
+        assert_eq!(withdrawn.len(), 2);
+        assert_eq!(state.generation, 8);
+        assert!(state.addr.is_none());
+        assert!(state.samples.is_empty());
+        assert!(state.published.is_empty());
+        assert_eq!(state.nat_kind, crate::stun::NatMapping::Unknown);
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_kills_refresh_task() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        let abort = handle.abort_handle();
+        let guard = AbortOnDrop(vec![handle]);
+        assert!(!abort.is_finished());
+        drop(guard);
+        for _ in 0..100 {
+            if abort.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(abort.is_finished(), "refresh task survived owner drop");
     }
 
     #[test]
@@ -2802,6 +4155,69 @@ mod tests {
         assert_eq!(frame.payload, b"hello frame");
         node_a.shutdown().await.unwrap();
         node_b.shutdown().await.unwrap();
+    }
+
+    // slice2 R1: trust refresh is live in-session — block
+    // refuses at the gate, accept admits, only-accepted
+    // toggle flips without restart. Inject path shares the
+    // wire gate, so this is deterministic without UDP.
+    #[tokio::test]
+    async fn trust_gate_block_accept_toggle_live_in_session() {
+        use crate::connection_manager::{InboundTrustCache, PeerTrust};
+        use std::collections::HashMap;
+        let cache = Arc::new(InboundTrustCache::new());
+        let gate_cache = Arc::clone(&cache);
+        let node = Node::bind_with_trust_gate(
+            NodeMode::Local,
+            Some(SecretKey::generate()),
+            &[],
+            Arc::new(move |peer| gate_cache.admission(peer.as_bytes())),
+        )
+        .await
+        .unwrap();
+        let peer = SecretKey::generate().public();
+        let stranger = SecretKey::generate().public();
+        // Unknown admitted under tight budgets (toggle off).
+        node.inject_frame(peer, b"hi".to_vec()).await.unwrap();
+        let frame = node.next_frame().await.unwrap();
+        assert_eq!(frame.purpose, ChannelPurpose::Messaging);
+        // Accept in-session: admitted, purpose carried.
+        cache.replace(
+            HashMap::from([(*peer.as_bytes(), PeerTrust::Accepted)]),
+            false,
+        );
+        node.inject_frame_with_purpose(peer, b"bulk".to_vec(), ChannelPurpose::BulkTransfer)
+            .await
+            .unwrap();
+        assert_eq!(
+            node.next_frame().await.unwrap().purpose,
+            ChannelPurpose::BulkTransfer
+        );
+        // Block in-session: refused, nothing delivered.
+        cache.replace(
+            HashMap::from([(*peer.as_bytes(), PeerTrust::Banned)]),
+            false,
+        );
+        assert!(node.inject_frame(peer, b"blocked".to_vec()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), node.next_frame())
+                .await
+                .is_err(),
+            "banned frame must not be delivered"
+        );
+        // Toggle live: only-accepted on refuses stranger,
+        // admits accepted; off admits stranger again.
+        cache.replace(
+            HashMap::from([(*peer.as_bytes(), PeerTrust::Accepted)]),
+            true,
+        );
+        assert!(node.inject_frame(stranger, b"hi".to_vec()).await.is_err());
+        node.inject_frame(peer, b"hi".to_vec()).await.unwrap();
+        let _ = node.next_frame().await.unwrap();
+        cache.replace(HashMap::new(), false);
+        node.inject_frame(stranger, b"hi".to_vec()).await.unwrap();
+        let _ = node.next_frame().await.unwrap();
+        node.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -2984,5 +4400,44 @@ mod tests {
         );
         node_a.shutdown().await.unwrap();
         node_b.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn dial_plan_e2e_mapped_relay_private_demoted() {
+        // slice8 R2 e2e: real mapped+relay in plan, private
+        // remote never first, counts include relay.
+        use crate::connectivity_checks::{Candidate, CandidateKind};
+        let local = [Candidate {
+            addr: "93.184.216.9:42420".parse().unwrap(),
+            kind: CandidateKind::Mapped,
+            local_preference: 60_000,
+            component: 1,
+        }];
+        let ranked: Vec<SocketAddr> = vec![
+            "192.168.1.50:42420".parse().unwrap(),
+            "93.184.216.7:50000".parse().unwrap(),
+        ];
+        let relay: Vec<SocketAddr> = vec!["93.184.216.20:42420".parse().unwrap()];
+        let plan = build_dial_plan(
+            b"aaa",
+            b"bbb",
+            &local,
+            &ranked,
+            &ranked,
+            &[],
+            Some("93.184.216.8:42420".parse().unwrap()),
+            &relay,
+            1_000,
+        );
+        let counts = plan.session.session().remote_counts();
+        assert_eq!(counts.mapped, 1);
+        assert_eq!(counts.relay, 1);
+        assert_eq!(counts.host, 0);
+        let pairs = plan.session.session().pairs();
+        assert_ne!(
+            pairs.first().unwrap().remote.addr,
+            "192.168.1.50:42420".parse::<SocketAddr>().unwrap()
+        );
+        assert!(pairs.iter().any(|p| p.remote.kind == CandidateKind::Relay));
     }
 }

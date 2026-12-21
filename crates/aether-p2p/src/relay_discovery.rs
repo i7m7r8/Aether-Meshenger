@@ -18,7 +18,7 @@
 //!    probe, never invent a volunteer.
 //!
 //! The discovery socket is separate from the iroh endpoint
-//! socket (canonical port + 1). The volunteer STUN-probes it
+//! socket ([`RELAY_DISCOVERY_PORT`]). The volunteer STUN-probes it
 //! from the same socket so the announced port is the NAT
 //! mapping a prober can actually reach, and re-probes
 //! periodically to keep that mapping alive. A volunteer behind
@@ -33,6 +33,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicBool, Ordering}; // slice8
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,12 +42,18 @@ use tokio::net::UdpSocket;
 
 use crate::relay::{RelayCandidate, RelayCapability, RelayFeatures};
 use crate::rendezvous::RendezvousDht;
-use crate::stun::{DEFAULT_STUN_SERVERS, binding_request, parse_binding_response};
+use crate::stun::{binding_request, effective_stun_servers, parse_binding_response};
 
-/// UDP port of the volunteer discovery socket (canonical
-/// endpoint port + 1). Falls back to an ephemeral port when
-/// taken; the announced port is always the real one.
-pub const RELAY_DISCOVERY_PORT: u16 = crate::endpoints::CANONICAL_PORT + 1;
+/// UDP port of the volunteer discovery socket. It must not
+/// collide with the other fixed sockets — canonical endpoint
+/// 42420, pkarr DHT 42421, rendezvous DHT 42422, DHT6 42423 —
+/// so it takes canonical + 4. (It used to be canonical + 1 =
+/// 42421, the DHT socket's port: the bind always lost to the
+/// DHT client, the responder fell back to an ephemeral port,
+/// and the auxiliary port mapping for 42421 forwarded to the
+/// DHT socket, never to this one.) Falls back to an ephemeral
+/// port when taken; the announced port is always the real one.
+pub const RELAY_DISCOVERY_PORT: u16 = crate::endpoints::CANONICAL_PORT + 4;
 /// Swarm infohash rotation epoch.
 pub const RELAY_SWARM_EPOCH_MILLIS: u64 = 60 * 60 * 1000;
 const PROBE_MAGIC: &[u8; 6] = b"AERD1Q";
@@ -98,7 +105,6 @@ pub struct RelayAdvert {
 struct ResponderInner {
     signing: SigningKey,
     advert: Option<RelayAdvert>,
-    reflexive: Option<SocketAddr>,
     last_reply: HashMap<IpAddr, Instant>,
 }
 
@@ -115,6 +121,9 @@ pub struct RelayDiscoveryResponder {
     /// peers6 entry for it). `None` on an IPv4-only network.
     socket6: Option<Arc<UdpSocket>>,
     inner: Arc<Mutex<ResponderInner>>,
+    // slice8: real stop (task + sockets), not just advert off.
+    stopped: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
 }
 
 impl RelayDiscoveryResponder {
@@ -147,9 +156,10 @@ impl RelayDiscoveryResponder {
             inner: Arc::new(Mutex::new(ResponderInner {
                 signing: SigningKey::from_bytes(endpoint_secret),
                 advert: None,
-                reflexive: None,
                 last_reply: HashMap::new(),
             })),
+            stopped: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
         });
         let task = Arc::clone(&responder);
         tokio::spawn(async move { task.run().await });
@@ -157,11 +167,40 @@ impl RelayDiscoveryResponder {
     }
 
     /// Set/clear the advertised capability. `None` stops probe
-    /// replies immediately.
+    /// replies immediately. A stopped responder ignores new
+    /// adverts: consent revoked once must not be resurrectable
+    /// by a stale caller racing the stop.
     pub fn set_advert(&self, advert: Option<RelayAdvert>) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
         if let Ok(mut inner) = self.inner.lock() {
             inner.advert = advert;
         }
+    }
+
+    // slice8: stop the responder task and release sockets.
+    /// Stop answering, exit the task, drop the sockets.
+    /// Idempotent. A stopped responder cannot restart —
+    /// create a fresh one when volunteering resumes.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.advert = None;
+        }
+        // `notify_one`, not `notify_waiters`: when the task is
+        // between select iterations (a STUN lookup/send), no
+        // waiter is registered yet and `notify_waiters` would
+        // be lost until the next tick/packet (up to 45 s of
+        // sockets held after consent was revoked). The stored
+        // permit makes the next `notified()` return at once.
+        self.stop_notify.notify_one();
+    }
+
+    /// Whether `stop` was called.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     /// Port to announce on the swarm: the STUN reflexive port
@@ -169,14 +208,11 @@ impl RelayDiscoveryResponder {
     /// bound port.
     #[must_use]
     pub fn announce_port(&self) -> u16 {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.reflexive)
-            .map_or_else(
-                || self.socket.local_addr().map_or(0, |addr| addr.port()),
-                |addr| addr.port(),
-            )
+        // dial-p0: bound socket port only. Announcing the
+        // STUN reflexive sample port paired it with the
+        // DHT-observed source IP (Franken-candidate) and
+        // poisoned the peers6 entry with a v4 port.
+        self.socket.local_addr().map_or(0, |addr| addr.port())
     }
 
     async fn run(&self) {
@@ -185,7 +221,11 @@ impl RelayDiscoveryResponder {
         let mut stun_tick = tokio::time::interval(Duration::from_secs(45));
         let mut stun_txid = [0u8; 12];
         loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
             tokio::select! {
+                () = self.stop_notify.notified() => return, // slice8
                 _ = stun_tick.tick() => {
                     // Keep the NAT mapping for this socket alive
                     // and learn its reflexive address, from the
@@ -193,9 +233,13 @@ impl RelayDiscoveryResponder {
                     // would learn a different mapping).
                     let active = self.inner.lock().is_ok_and(|inner| inner.advert.is_some());
                     if active {
-                        stun_txid = rand_txid();
-                        for server in DEFAULT_STUN_SERVERS.iter().take(2) {
-                            if let Ok(mut addrs) = tokio::net::lookup_host(server).await
+                        stun_txid = random_bytes();
+                        // Effective list, not the defaults: a
+                        // user who set custom STUN (or set only
+                        // invalid entries) was promised only
+                        // those servers are asked.
+                        for server in effective_stun_servers().iter().take(2) {
+                            if let Ok(mut addrs) = tokio::net::lookup_host(server.as_str()).await
                                 && let Some(addr) = addrs.next()
                             {
                                 let _ = self.socket.send_to(&binding_request(stun_txid), addr).await;
@@ -206,10 +250,10 @@ impl RelayDiscoveryResponder {
                 received = self.socket.recv_from(&mut buf) => {
                     let Ok((len, from)) = received else { continue };
                     let packet = &buf[..len];
-                    if let Some(reflexive) = parse_binding_response(packet, &stun_txid) {
-                        if let Ok(mut inner) = self.inner.lock() {
-                            inner.reflexive = Some(reflexive);
-                        }
+                    if parse_binding_response(packet, &stun_txid).is_some() {
+                        // STUN keepalive answer: consumed. The
+                        // reflexive sample is not stored or
+                        // announced (see `announce_port`).
                         continue;
                     }
                     let Some(reply) = self.reply_for(packet, from) else { continue };
@@ -232,7 +276,10 @@ impl RelayDiscoveryResponder {
     }
 
     fn reply_for(&self, packet: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
-        if packet.len() != PROBE_MAGIC.len() + NONCE_LEN || !packet.starts_with(PROBE_MAGIC) {
+        if self.stopped.load(Ordering::SeqCst)
+            || packet.len() != PROBE_MAGIC.len() + NONCE_LEN
+            || !packet.starts_with(PROBE_MAGIC)
+        {
             return None;
         }
         let nonce = &packet[PROBE_MAGIC.len()..];
@@ -256,14 +303,18 @@ impl RelayDiscoveryResponder {
     }
 }
 
-fn rand_txid() -> [u8; 12] {
-    let mut txid = [0u8; 12];
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    txid[..8].copy_from_slice(&(nanos as u64).to_be_bytes());
-    txid[8..].copy_from_slice(&(std::process::id()).to_be_bytes());
-    txid
+// slice8: unpredictable nonce/txid.
+/// Unpredictable bytes for STUN transaction ids and probe
+/// nonces, from the OS RNG (via a throwaway secret key, as in
+/// `stun`). The old time+pid derivation was guessable: a LAN
+/// attacker who knew roughly when the app started could
+/// pre-fetch a signed volunteer reply for the predicted probe
+/// nonce, or forge the STUN answer that keeps this socket's
+/// mapping classified.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..N]);
+    out
 }
 
 fn build_reply(signing: &SigningKey, advert: &RelayAdvert, nonce: &[u8]) -> Vec<u8> {
@@ -439,6 +490,24 @@ pub async fn discover_volunteers(
     probe_volunteers_dual(&lookup.peers, &lookup.peers6, timeout).await
 }
 
+// slice8: probe target dedup/cap.
+/// Deduplicate probe targets (first occurrence wins), drop
+/// port-0 claims and cap the fan-out. A poisoned DHT answer
+/// repeating one address 64 times must not crowd every real
+/// volunteer out of the probe budget.
+fn dedup_probe_targets<T: Copy + PartialEq>(targets: &[T], port: impl Fn(T) -> u16) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for target in targets {
+        if out.len() >= MAX_PROBE_TARGETS {
+            break;
+        }
+        if port(*target) != 0 && !out.contains(target) {
+            out.push(*target);
+        }
+    }
+    out
+}
+
 /// Probe candidate discovery addresses for signed volunteer
 /// replies (also usable directly in tests / LAN-free checks).
 pub async fn probe_volunteers(targets: &[SocketAddrV4], timeout: Duration) -> Vec<RelayCandidate> {
@@ -466,17 +535,15 @@ pub async fn probe_volunteers_dual(
     } else {
         UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok()
     };
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce[..8].copy_from_slice(&rand_txid()[..8]);
-    nonce[8..].copy_from_slice(&rand_txid()[..8]);
+    let nonce = random_bytes::<NONCE_LEN>();
     let mut probe = Vec::with_capacity(PROBE_MAGIC.len() + NONCE_LEN);
     probe.extend_from_slice(PROBE_MAGIC);
     probe.extend_from_slice(&nonce);
-    for target in targets.iter().take(MAX_PROBE_TARGETS) {
+    for target in dedup_probe_targets(targets, |t| t.port()) {
         let _ = socket.send_to(&probe, target).await;
     }
     if let Some(socket6) = &socket6 {
-        for target in targets6.iter().take(MAX_PROBE_TARGETS) {
+        for target in dedup_probe_targets(targets6, |t| t.port()) {
             let _ = socket6.send_to(&probe, target).await;
         }
     }
@@ -593,5 +660,42 @@ mod tests {
         // not answered (amplification guard).
         assert!(responder.reply_for(&probe, from).is_none());
         responder.set_advert(None);
+    }
+
+    #[test]
+    fn discovery_port_collides_with_no_fixed_socket() {
+        // slice8: 42421 is the pkarr DHT socket; binding the
+        // responder there always lost and fell back ephemeral.
+        assert_ne!(RELAY_DISCOVERY_PORT, crate::endpoints::CANONICAL_PORT);
+        assert_ne!(RELAY_DISCOVERY_PORT, crate::dht::DHT_SOCKET_PORT);
+        assert_ne!(RELAY_DISCOVERY_PORT, crate::dht::RENDEZVOUS_SOCKET_PORT);
+        assert_ne!(RELAY_DISCOVERY_PORT, crate::dht6::DHT6_SOCKET_PORT);
+        assert_eq!(RELAY_DISCOVERY_PORT, 42424);
+    }
+
+    #[tokio::test]
+    async fn stopped_responder_never_answers_or_rearms() {
+        let secret = [13u8; 32];
+        let responder = RelayDiscoveryResponder::start(&secret).await.unwrap();
+        responder.set_advert(Some(advert(&secret)));
+        responder.stop();
+        assert!(responder.is_stopped());
+        // A stale caller re-arming after stop must not revive it.
+        responder.set_advert(Some(advert(&secret)));
+        let from: SocketAddr = "198.51.100.10:5000".parse().unwrap();
+        let mut probe = PROBE_MAGIC.to_vec();
+        probe.extend_from_slice(&[8u8; NONCE_LEN]);
+        assert!(responder.reply_for(&probe, from).is_none());
+        responder.stop(); // idempotent
+    }
+
+    #[test]
+    fn probe_targets_deduped_capped_and_port_zero_dropped() {
+        let a: SocketAddrV4 = "93.184.216.9:42424".parse().unwrap();
+        let b: SocketAddrV4 = "93.184.216.10:42424".parse().unwrap();
+        let zero: SocketAddrV4 = "93.184.216.11:0".parse().unwrap();
+        let targets = [a, a, zero, b, a];
+        assert_eq!(dedup_probe_targets(&targets, |t| t.port()), vec![a, b]);
+        assert_ne!(random_bytes::<16>(), random_bytes::<16>());
     }
 }
