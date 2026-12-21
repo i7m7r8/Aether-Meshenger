@@ -1185,7 +1185,16 @@ impl Node {
             &crate::discovery::local_ipv4_addrs(),
             crate::endpoints::MAX_DIAL_ADDRS,
         );
-        let candidates = crate::endpoints::with_canonical_variants(&ranked);
+        // Cap the exact dial set: ranking keeps up to 128
+        // addresses, and handing iroh all of them spends
+        // the connect budget probing stale churn — the
+        // fresh candidate at the head can starve behind
+        // dead paths. Observed + freshest ranked first, so
+        // 32 exact paths is far beyond a real multi-homed
+        // peer; the spray set below still derives from the
+        // full ranked samples.
+        let mut candidates = crate::endpoints::with_canonical_variants(&ranked);
+        candidates.truncate(32);
         let mut dial = EndpointAddr::new(addr.id);
         for relay in addr.relay_urls().take(16) {
             // Only relays the user consented to in this mode;
@@ -1214,7 +1223,7 @@ impl Node {
         // path works, and first success wins either way —
         // neither dial is cancelled-and-restarted, so an
         // exact path completing at 1.5 s still wins.
-        let spray = crate::endpoints::with_predicted_port_variants(&candidates);
+        let spray = crate::endpoints::with_predicted_port_variants(&ranked);
         // Id-only dial (no candidate survived ranking): the
         // only route is iroh's address lookup, whose DHT
         // budget is 20 s. Wrapping it in the 10 s connect

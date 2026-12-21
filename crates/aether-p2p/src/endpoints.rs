@@ -266,7 +266,15 @@ pub fn rank_addrs(
             Scope::Unusable => 8,
         }
     };
-    kept.sort_by_key(|(freshness, a)| (rank(a), a.port() != CANONICAL_PORT, *freshness));
+    // Freshness outranks the canonical port: a just-announced
+    // reflexive sample (non-canonical behind CGNAT) is the
+    // live mapping, while a stored `egress:42420` candidate
+    // may be a stale derived guess. Canonical-first buried
+    // the fresh sample behind every stale canonical entry
+    // in the capped dial set. Canonical still breaks ties
+    // between equally fresh inputs via input order callers
+    // provide (exact before variants).
+    kept.sort_by_key(|(freshness, a)| (rank(a), *freshness, a.port() != CANONICAL_PORT));
     kept.truncate(cap);
     kept.into_iter().map(|(_, a)| a).collect()
 }
@@ -629,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_port_wins_ties_and_freshness_breaks_rest() {
+    fn freshness_outranks_canonical_port() {
         let ranked = rank_addrs(
             [
                 sa("93.184.216.7:55555"),
@@ -640,9 +648,11 @@ mod tests {
             &[],
             MAX_DIAL_ADDRS,
         );
-        assert_eq!(ranked[0], sa("93.184.216.8:42420"));
-        // Same scope+port class: fresher (earlier input) first.
-        assert_eq!(ranked[1], sa("93.184.216.7:55555"));
+        // Freshest input first even when non-canonical: a
+        // fresh reflexive sample beats a stale canonical
+        // guess (CGNAT first-contact wedge).
+        assert_eq!(ranked[0], sa("93.184.216.7:55555"));
+        assert_eq!(ranked[1], sa("93.184.216.8:42420"));
     }
 
     #[test]
