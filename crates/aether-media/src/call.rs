@@ -1,5 +1,7 @@
 //! Call state machine (pure logic, no network).
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -61,7 +63,7 @@ impl CallState {
             (Idle, Connecting | Ringing) => true,
             (Connecting, Ringing | Connected | Failed) => true,
             (Ringing, Connecting | Failed) => true,
-            (Connected, Failed) => false,
+            (Connected, Failed) => true, // slice6: transport/media death after connect is Failed, never a fake Ended
             _ => false,
         }
     }
@@ -149,6 +151,15 @@ pub enum CallCause {
     NotAcceptable,
     /// Local/transport error (SIP 500).
     Error,
+    // slice6: media pipeline/codec failure after (or during)
+    // connect — the MERROR class. Distinct from a normal
+    // hangup and from transport loss so history/UI never
+    // claim a clean completion for a call whose media died.
+    /// Media error (MERROR): capture/codec/pipeline failure.
+    MediaError,
+    // slice6: ICE/transport died and reconnecting ran out.
+    /// Transport lost: reconnect window expired.
+    TransportLost,
 }
 
 impl CallCause {
@@ -163,7 +174,8 @@ impl CallCause {
             Self::Unavailable => 480,
             Self::Cancelled => 487,
             Self::NotAcceptable => 488,
-            Self::Error => 500,
+            Self::Error | Self::MediaError => 500,
+            Self::TransportLost => 503,
         }
     }
 
@@ -172,7 +184,366 @@ impl CallCause {
     /// decline or a media rejection is not.
     #[must_use]
     pub fn is_retryable(self) -> bool {
-        matches!(self, Self::Busy | Self::NoAnswer | Self::Unavailable)
+        matches!(
+            self,
+            Self::Busy | Self::NoAnswer | Self::Unavailable | Self::TransportLost
+        )
+    }
+
+    // slice6: stable machine code for UI/history/diagnostics.
+    /// Stable code (`merror` for [`Self::MediaError`]).
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Busy => "busy",
+            Self::Declined => "declined",
+            Self::NoAnswer => "no_answer",
+            Self::Unavailable => "unavailable",
+            Self::Cancelled => "cancelled",
+            Self::NotAcceptable => "not_acceptable",
+            Self::Error => "error",
+            Self::MediaError => "merror",
+            Self::TransportLost => "transport_lost",
+        }
+    }
+}
+
+// slice6: reconnecting as a first-class transport axis,
+/// orthogonal to [`CallState`]: a Connected call whose ICE
+/// path drops is still the same call (same id, same history
+/// row, duration keeps its start) with transport
+/// `Reconnecting`; media is gated off until `Live` again,
+/// and only the reconnect deadline (or an explicit media
+/// error) moves it to terminal `Failed`. `Dead` is the
+/// transport verdict that accompanies that failure.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TransportState {
+    /// Media path is up (or not yet needed pre-connect).
+    #[default]
+    Live,
+    /// Path dropped; ICE restart / re-gather in flight.
+    Reconnecting,
+    /// Path is gone for good; the call fails with cause.
+    Dead,
+}
+
+impl TransportState {
+    /// Stable code for UI logic (never localised text).
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Reconnecting => "reconnecting",
+            Self::Dead => "dead",
+        }
+    }
+}
+
+/// How long a Connected call may stay `Reconnecting`
+/// before it honestly fails as [`CallCause::TransportLost`]
+/// instead of showing "Reconnecting…" forever.
+pub const RECONNECT_TIMEOUT_MILLIS: u64 = 30_000;
+
+// slice6: renegotiation serialization. Exactly one
+/// renegotiation intent is outstanding at a time; further
+/// intents (hold / camera / screen / ICE restart /
+/// add-video) defer in FIFO order and apply only when the
+/// outstanding one completes (answer applied / signal
+/// sent). Duplicate deferred intents coalesce — toggling
+/// camera twice while an offer is out is one deferred
+/// camera intent, applied once, reading live state then.
+/// Glare keeps the existing deterministic tie-break: the
+/// queue never changes who wins, it only serialises us.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RenegotiationKind {
+    /// Hold / resume intent.
+    Hold,
+    /// Camera on/off intent.
+    Camera,
+    /// Screen-share start/stop intent.
+    ScreenShare,
+    /// ICE-restart offer.
+    IceRestart,
+    /// Add-video (media-change consent accepted) offer.
+    AddVideo,
+}
+
+impl RenegotiationKind {
+    /// Whether this intent puts an SDP offer on the wire
+    /// (and so makes an incoming offer glare).
+    #[must_use]
+    pub fn is_offer_bearing(self) -> bool {
+        matches!(self, Self::IceRestart | Self::AddVideo)
+    }
+}
+
+/// Verdict for one renegotiation request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenegotiationDecision {
+    /// Nothing outstanding: apply now.
+    ApplyNow,
+    /// Another intent is outstanding: queued, apply later.
+    Deferred,
+    /// Same intent already deferred: coalesced into it.
+    Coalesced,
+    // slice6 R2: not a live call — refused outright, never
+    /// disguised as Coalesced (which claims it will apply).
+    /// Call not live: intent refused, nothing queued.
+    Refused,
+}
+
+/// One-outstanding renegotiation queue (see
+/// [`RenegotiationKind`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenegotiationQueue {
+    outstanding: Option<RenegotiationKind>,
+    // slice6-falsify-fix: completion token of the
+    // outstanding intent. Every promotion mints a fresh
+    // token, so a completion/abandon captured for an
+    // earlier intent (duplicate Answer, racing glare)
+    // can never complete the intent promoted after it.
+    outstanding_token: u64,
+    next_token: u64,
+    deferred: VecDeque<RenegotiationKind>,
+}
+
+impl RenegotiationQueue {
+    /// The intent currently being applied / awaiting its
+    /// answer, if any.
+    #[must_use]
+    pub fn outstanding(&self) -> Option<RenegotiationKind> {
+        self.outstanding
+    }
+
+    // slice6-falsify-fix: no `deferred()` list accessor —
+    // it had zero production callers; deferred order is
+    // proven by the completion sequence itself.
+
+    /// Completion token of the outstanding intent, if
+    /// any. Capture it when the completing event (Answer
+    /// / glare yield) is observed, then complete/abandon
+    /// by token: a duplicate event carrying the same
+    /// token is a no-op once the first one promoted the
+    /// next intent.
+    #[must_use]
+    pub fn outstanding_token(&self) -> Option<u64> {
+        self.outstanding.map(|_| self.outstanding_token)
+    }
+
+    fn mint_token(&mut self) {
+        self.next_token = self.next_token.wrapping_add(1);
+        self.outstanding_token = self.next_token;
+    }
+
+    /// Request `kind`: starts it when idle, defers (or
+    /// coalesces) it behind the outstanding intent.
+    pub fn request(&mut self, kind: RenegotiationKind) -> RenegotiationDecision {
+        match self.outstanding {
+            None => {
+                self.outstanding = Some(kind);
+                self.mint_token(); // slice6-falsify-fix
+                RenegotiationDecision::ApplyNow
+            }
+            // slice6 completion: re-asserting the in-flight
+            // state intent is NOT covered by it — the
+            // caller stores a new target (hold on->off)
+            // that the in-flight apply already read past.
+            // Coalescing stranded that target in the
+            // deferred slot with no queue entry, to be
+            // applied stale by a later unrelated intent.
+            // Defer it like any other intent; the flush
+            // after the in-flight apply promotes it.
+            Some(current) if current == kind && !kind.is_offer_bearing() => {
+                if self.deferred.contains(&kind) {
+                    RenegotiationDecision::Coalesced
+                } else {
+                    self.deferred.push_back(kind);
+                    RenegotiationDecision::Deferred
+                }
+            }
+            Some(_) if self.deferred.contains(&kind) => RenegotiationDecision::Coalesced,
+            Some(_) => {
+                self.deferred.push_back(kind);
+                RenegotiationDecision::Deferred
+            }
+        }
+    }
+
+    /// The outstanding intent finished (answer applied or
+    /// state signal sent): promote the next deferred
+    /// intent, returning it for the caller to apply now.
+    pub fn complete(&mut self) -> Option<RenegotiationKind> {
+        self.outstanding = self.deferred.pop_front();
+        if self.outstanding.is_some() {
+            self.mint_token(); // slice6-falsify-fix
+        }
+        self.outstanding
+    }
+
+    // slice6-falsify-fix: token-checked completion.
+    /// Complete the outstanding intent only when `token`
+    /// is still its token. Outer `None` = stale/duplicate
+    /// completion, queue untouched; `Some(next)` = the
+    /// intent completed and `next` was promoted.
+    pub fn complete_token(&mut self, token: u64) -> Option<Option<RenegotiationKind>> {
+        if self.outstanding_token() != Some(token) {
+            return None;
+        }
+        Some(self.complete())
+    }
+
+    // slice6-falsify-fix: token-checked glare abandon.
+    /// Abandon by token (see [`Self::complete_token`] for
+    /// the return shape). Only an offer-bearing
+    /// outstanding intent can be abandoned — it is the
+    /// glare-losing offer that was rolled back. A
+    /// non-offer intent (hold/camera/screen) is being
+    /// applied by its owner and must never be dropped
+    /// by a glare yield; abandoning it stranded its
+    /// stored target with no queue entry.
+    pub fn abandon_token(&mut self, token: u64) -> Option<Option<RenegotiationKind>> {
+        if self.outstanding_token() != Some(token)
+            || !self
+                .outstanding
+                .is_some_and(RenegotiationKind::is_offer_bearing)
+        {
+            return None;
+        }
+        Some(self.complete())
+    }
+
+    /// Abandon the outstanding intent without applying it
+    /// (glare yield: our offer lost and was rolled back).
+    /// Deferred intents survive — losing glare must not
+    /// silently drop the user's queued camera/hold tap —
+    /// and the next one is promoted for apply.
+    pub fn abandon_outstanding(&mut self) -> Option<RenegotiationKind> {
+        // slice6-falsify-fix: offer-bearing only (see
+        // `abandon_token`); a non-offer outstanding intent
+        // stays for its owner to complete.
+        self.outstanding_token()
+            .and_then(|token| self.abandon_token(token))
+            .flatten()
+    }
+
+    /// Drop everything (call ended/failed).
+    pub fn clear(&mut self) {
+        self.outstanding = None;
+        self.deferred.clear();
+    }
+
+    // slice6-falsify-fix: no `is_busy()` — zero
+    // production callers; `outstanding_token()` is the
+    // consumed busy/completion gate.
+}
+
+// slice6: media-change consent (add video to an audio
+/// call). The peer must explicitly accept; refusal — or
+/// silence past the deadline — leaves the call exactly as
+/// it was (audio, same state). Only the matching request
+/// id from the call peer can settle a request, so a stale
+/// or forged response cannot upgrade a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaChangeDecision {
+    /// Peer accepted: upgrade may proceed.
+    Accepted,
+    /// Peer refused: call unchanged.
+    Refused,
+    /// No answer inside the window: call unchanged.
+    Expired,
+}
+
+/// Consent request lifetime.
+pub const MEDIA_CHANGE_CONSENT_TIMEOUT_MILLIS: u64 = 30_000;
+
+/// One pending media-change consent exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaChangeConsent {
+    /// Request id both sides name.
+    pub request_id: Uuid,
+    /// True when we asked, false when the peer asked us.
+    pub outgoing: bool,
+    /// Unix millis the request was made/received.
+    pub started_millis: u64,
+}
+
+impl MediaChangeConsent {
+    /// Whether the request has run out by `now_millis`.
+    #[must_use]
+    pub fn is_expired(&self, now_millis: u64) -> bool {
+        now_millis.saturating_sub(self.started_millis) >= MEDIA_CHANGE_CONSENT_TIMEOUT_MILLIS
+    }
+
+    /// Settle an outgoing request with the peer's answer.
+    /// `None` when the id does not match (stale/forged) —
+    /// the pending request stands.
+    #[must_use]
+    pub fn settle_outgoing(&self, request_id: Uuid, accepted: bool) -> Option<MediaChangeDecision> {
+        if !self.outgoing || self.request_id != request_id {
+            return None;
+        }
+        Some(if accepted {
+            MediaChangeDecision::Accepted
+        } else {
+            MediaChangeDecision::Refused
+        })
+    }
+}
+
+// slice6: 1:1 <-> group escalation / detach planning.
+/// Pure plans the app executes with the existing group
+/// invite / 1:1 dial machinery; planning validates the
+/// shape so a half-escalated call can never strand the
+/// original peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscalationPlan {
+    /// Group roster (local first, then the 1:1 peer, then
+    /// added invitees, deduplicated).
+    pub roster: Vec<String>,
+    /// Media kind carried over from the 1:1 call.
+    pub kind: MediaKind,
+}
+
+/// Plan escalating a live 1:1 call into a group call by
+/// adding `added` invitees. Errors when the call is not
+/// live/connected, nobody is actually added, or an added
+/// id is empty/local/the existing peer.
+pub fn plan_escalation(
+    call: &CallSession,
+    local_id: &str,
+    added: &[String],
+) -> std::result::Result<EscalationPlan, String> {
+    if call.state != CallState::Connected {
+        return Err("only a connected call can add people".to_string());
+    }
+    let mut roster = vec![local_id.to_string(), call.peer_id.clone()];
+    for invitee in added {
+        if invitee.is_empty() || invitee == local_id || invitee == &call.peer_id {
+            return Err("invalid person to add to this call".to_string());
+        }
+        if !roster.contains(invitee) {
+            roster.push(invitee.clone());
+        }
+    }
+    if roster.len() < 3 {
+        return Err("add at least one person to make this a group call".to_string());
+    }
+    Ok(EscalationPlan {
+        roster,
+        kind: call.media,
+    })
+}
+
+/// Plan detaching a group call back to 1:1: only when
+/// exactly one remote participant remains joined does a
+/// detach target exist; with more people the honest
+/// action is leaving, not silently dropping the others.
+#[must_use]
+pub fn plan_detach(joined_remote: &[String]) -> Option<String> {
+    match joined_remote {
+        [only] => Some(only.clone()),
+        _ => None,
     }
 }
 
@@ -315,6 +686,23 @@ pub struct CallSession {
     pub peer_on_hold: bool,
     /// Why the call ended/failed, once terminal.
     pub cause: Option<CallCause>,
+    // slice6: transport axis (see TransportState).
+    /// Live / Reconnecting / Dead, orthogonal to `state`.
+    pub transport: TransportState,
+    /// Unix millis the current Reconnecting episode began.
+    pub reconnecting_since_millis: Option<u64>,
+    /// Reconnecting episodes this call has survived/entered.
+    pub reconnect_attempts: u32,
+    // slice6: stepped-away / detached local presence.
+    /// False while stepped away: media gate closes, the
+    /// call and roster slot stay.
+    pub active: bool,
+    // slice6: one-outstanding renegotiation queue.
+    /// Serialised renegotiation intents for this call.
+    pub renegotiation: RenegotiationQueue,
+    // slice6: pending add-video consent, either direction.
+    /// Pending media-change consent exchange, if any.
+    pub media_change: Option<MediaChangeConsent>,
 }
 
 impl CallSession {
@@ -345,6 +733,12 @@ impl CallSession {
             on_hold: false,
             peer_on_hold: false,
             cause: None,
+            transport: TransportState::Live,
+            reconnecting_since_millis: None,
+            reconnect_attempts: 0,
+            active: true,
+            renegotiation: RenegotiationQueue::default(),
+            media_change: None,
         }
     }
 
@@ -367,6 +761,12 @@ impl CallSession {
             on_hold: false,
             peer_on_hold: false,
             cause: None,
+            transport: TransportState::Live,
+            reconnecting_since_millis: None,
+            reconnect_attempts: 0,
+            active: true,
+            renegotiation: RenegotiationQueue::default(),
+            media_change: None,
         }
     }
 
@@ -514,6 +914,9 @@ impl CallSession {
     /// `false` (and changes nothing) when already terminal or
     /// Connected.
     pub fn fail(&mut self) -> bool {
+        if self.state == CallState::Connected {
+            return false;
+        }
         self.fail_with(if self.peer_ringing || self.state == CallState::Ringing {
             CallCause::NoAnswer
         } else {
@@ -524,13 +927,24 @@ impl CallSession {
     /// [`Self::fail`] with an explicit cause (busy,
     /// declined, not-acceptable, error…).
     pub fn fail_with(&mut self, cause: CallCause) -> bool {
-        if matches!(self.state, CallState::Ringing | CallState::Connecting) {
+        // slice6: Connected may fail too (transport death /
+        // MERROR after media flowed) — that is Failed with
+        // its cause, never a clean Ended. The ring-timeout
+        // `fail()` above still refuses Connected.
+        if matches!(
+            self.state,
+            CallState::Ringing | CallState::Connecting | CallState::Connected
+        ) {
             self.state = CallState::Failed;
             self.cause = Some(cause);
             self.on_hold = false;
             self.peer_on_hold = false;
             self.screen_sharing = false;
             self.local_offer_pending = false;
+            self.transport = TransportState::Dead;
+            self.reconnecting_since_millis = None;
+            self.renegotiation.clear();
+            self.media_change = None;
             true
         } else {
             false
@@ -574,6 +988,240 @@ impl CallSession {
         self.peer_on_hold = false;
         self.screen_sharing = false;
         self.local_offer_pending = false;
+        self.reconnecting_since_millis = None;
+        self.renegotiation.clear();
+        self.media_change = None;
+    }
+
+    // slice6: transport axis transitions. Reconnecting is
+    /// only entered from a live (Ringing/Connecting/
+    /// Connected) call with a Live transport; recovery
+    /// returns to Live and clears the episode clock;
+    /// expiry/death fails the call with its cause.
+    /// Enter Reconnecting (ICE disconnected / network
+    /// change). Returns whether the axis changed.
+    pub fn mark_reconnecting(&mut self, now_millis: u64) -> bool {
+        if !self.is_live() || self.transport != TransportState::Live {
+            return false;
+        }
+        self.transport = TransportState::Reconnecting;
+        self.reconnecting_since_millis = Some(now_millis);
+        self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
+        true
+    }
+
+    /// Transport recovered: back to Live.
+    pub fn mark_transport_live(&mut self) -> bool {
+        if !self.is_live() || self.transport == TransportState::Live {
+            return false;
+        }
+        self.transport = TransportState::Live;
+        self.reconnecting_since_millis = None;
+        true
+    }
+
+    /// Whether the reconnecting episode has run out.
+    #[must_use]
+    pub fn is_reconnect_expired(&self, now_millis: u64) -> bool {
+        self.transport == TransportState::Reconnecting
+            && self
+                .reconnecting_since_millis
+                .is_some_and(|since| now_millis.saturating_sub(since) >= RECONNECT_TIMEOUT_MILLIS)
+    }
+
+    /// Fail from transport death / media error, including
+    /// from Connected. Cause is preserved exactly
+    /// (TransportLost vs MediaError/MERROR).
+    pub fn fail_transport(&mut self, cause: CallCause) -> bool {
+        self.fail_with(cause)
+    }
+
+    // slice6: stepped-away presence. Only a live call can
+    /// step away / return; media gates on `active`.
+    /// Step away (`false`) or return (`true`).
+    pub fn set_active(&mut self, active: bool) -> bool {
+        if !self.is_live() || self.active == active {
+            return false;
+        }
+        self.active = active;
+        true
+    }
+
+    // slice6: renegotiation queue entry points, keeping
+    /// `local_offer_pending` (glare detection) in step:
+    /// an offer-bearing intent applying now is an
+    /// outstanding local offer; completing/abandoning it
+    /// clears that until the promoted intent applies.
+    /// Request a renegotiation intent (see queue docs).
+    pub fn request_renegotiation(&mut self, kind: RenegotiationKind) -> RenegotiationDecision {
+        if !self.is_live() {
+            return RenegotiationDecision::Refused; // slice6 R2
+        }
+        // slice6 completion: the initial dial offer is an
+        // outstanding offer the queue never knew about, so
+        // the first intent during ringing/connecting
+        // applied immediately instead of serialising
+        // behind it. Seed the queue with that offer (as
+        // IceRestart, the generic offer-bearing kind);
+        // the answer flush completes it and promotes the
+        // deferred intent. Only pre-answer: a connected
+        // call's local_offer_pending is owned by the queue
+        // itself (complete/abandon maintain it).
+        if self.local_offer_pending && !self.answered && self.renegotiation.outstanding().is_none()
+        {
+            let _ = self.renegotiation.request(RenegotiationKind::IceRestart);
+        }
+        let decision = self.renegotiation.request(kind);
+        if decision == RenegotiationDecision::ApplyNow && kind.is_offer_bearing() {
+            self.local_offer_pending = true;
+        }
+        decision
+    }
+
+    /// Outstanding intent finished; returns the promoted
+    /// deferred intent to apply now, if any.
+    pub fn complete_renegotiation(&mut self) -> Option<RenegotiationKind> {
+        let next = self.renegotiation.complete();
+        self.local_offer_pending = next.is_some_and(RenegotiationKind::is_offer_bearing);
+        next
+    }
+
+    // slice6-falsify-fix: completion tokens (see queue).
+    /// Token of the outstanding intent, if any.
+    #[must_use]
+    pub fn renegotiation_token(&self) -> Option<u64> {
+        self.renegotiation.outstanding_token()
+    }
+
+    /// Complete by token: outer `None` = stale/duplicate
+    /// completion (queue and pending flag untouched),
+    /// `Some(next)` = completed, `next` promoted.
+    pub fn complete_renegotiation_token(
+        &mut self,
+        token: u64,
+    ) -> Option<Option<RenegotiationKind>> {
+        let next = self.renegotiation.complete_token(token)?;
+        self.local_offer_pending = next.is_some_and(RenegotiationKind::is_offer_bearing);
+        Some(next)
+    }
+
+    /// Abandon by token (glare yield, offer-bearing
+    /// only): same return shape as
+    /// [`Self::complete_renegotiation_token`].
+    pub fn abandon_renegotiation_token(&mut self, token: u64) -> Option<Option<RenegotiationKind>> {
+        let next = self.renegotiation.abandon_token(token)?;
+        self.local_offer_pending = next.is_some_and(RenegotiationKind::is_offer_bearing);
+        Some(next)
+    }
+
+    /// Glare yield: abandon our outstanding intent
+    /// (rolled back), promote the next deferred intent.
+    /// A non-offer outstanding intent is never dropped:
+    /// this returns `None` and it stays outstanding.
+    pub fn abandon_renegotiation(&mut self) -> Option<RenegotiationKind> {
+        let token = self.renegotiation_token()?;
+        self.abandon_renegotiation_token(token).flatten()
+    }
+
+    // slice6: add-video consent. Requesting is only valid
+    /// on a connected audio call with no exchange already
+    /// pending; accepting an incoming request upgrades
+    /// the media kind, refusing leaves it untouched.
+    /// Start an outgoing add-video request.
+    pub fn request_add_video(&mut self, now_millis: u64) -> Option<Uuid> {
+        if self.state != CallState::Connected
+            || self.media != MediaKind::Audio
+            || self.media_change.is_some()
+        {
+            return None;
+        }
+        let request_id = Uuid::now_v7();
+        self.media_change = Some(MediaChangeConsent {
+            request_id,
+            outgoing: true,
+            started_millis: now_millis,
+        });
+        Some(request_id)
+    }
+
+    /// Record an incoming add-video request from the peer.
+    /// Refused (false) when already video, not connected,
+    /// or an exchange is already pending — the caller
+    /// answers Refused so the peer is never left guessing.
+    pub fn note_add_video_request(&mut self, request_id: Uuid, now_millis: u64) -> bool {
+        if self.state != CallState::Connected
+            || self.media != MediaKind::Audio
+            || self.media_change.is_some()
+        {
+            return false;
+        }
+        self.media_change = Some(MediaChangeConsent {
+            request_id,
+            outgoing: false,
+            started_millis: now_millis,
+        });
+        true
+    }
+
+    /// Settle our outgoing request with the peer's answer.
+    /// Accepted upgrades to Video; Refused/expired leaves
+    /// the call exactly as it was. `None` = stale id.
+    pub fn settle_add_video(
+        &mut self,
+        request_id: Uuid,
+        accepted: bool,
+        now_millis: u64,
+    ) -> Option<MediaChangeDecision> {
+        // slice6 R2: expiry enforced at settle time — a late
+        // Accept past the 30 s window is Expired, call
+        // unchanged, never an upgrade on a stale consent.
+        let pending = self.media_change.as_ref()?;
+        if pending.outgoing && pending.request_id == request_id && pending.is_expired(now_millis) {
+            self.media_change = None;
+            return Some(MediaChangeDecision::Expired);
+        }
+        let decision = pending.settle_outgoing(request_id, accepted)?;
+        self.media_change = None;
+        if decision == MediaChangeDecision::Accepted {
+            self.media = MediaKind::Video;
+            self.camera_off = false;
+        }
+        Some(decision)
+    }
+
+    /// Answer the peer's incoming request locally.
+    /// Accepted upgrades to Video; refused changes
+    /// nothing. Returns the request id to answer, if any.
+    pub fn answer_add_video(&mut self, accepted: bool, now_millis: u64) -> Option<(Uuid, bool)> {
+        let pending = self.media_change.take()?;
+        if pending.outgoing {
+            self.media_change = Some(pending);
+            return None;
+        }
+        // slice6 R2: answering after the 30 s window can
+        // only refuse — the requester already expired it;
+        // report the effective answer so the wire agrees.
+        let accepted = accepted && !pending.is_expired(now_millis);
+        if accepted {
+            self.media = MediaKind::Video;
+            self.camera_off = false;
+        }
+        Some((pending.request_id, accepted))
+    }
+
+    /// Expire a pending consent exchange past its window.
+    /// The call is unchanged either way.
+    pub fn expire_media_change(&mut self, now_millis: u64) -> bool {
+        if self
+            .media_change
+            .as_ref()
+            .is_some_and(|pending| pending.is_expired(now_millis))
+        {
+            self.media_change = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Put a connected call on hold / resume it. Hold is
@@ -599,12 +1247,19 @@ impl CallSession {
         true
     }
 
-    /// Whether media should actually flow right now:
-    /// connected and neither side holds. Capture/playout
+    /// Whether media should actually flow right now
+    /// (slice6 gate). Capture/playout
     /// gate on this, not on Connected alone.
     #[must_use]
     pub fn media_flowing(&self) -> bool {
-        self.state == CallState::Connected && !self.on_hold && !self.peer_on_hold
+        // slice6: the full media gate — connected AND
+        // active (not stepped away) AND neither side on
+        // hold AND transport Live (not Reconnecting/Dead).
+        self.state == CallState::Connected
+            && self.active
+            && !self.on_hold
+            && !self.peer_on_hold
+            && self.transport == TransportState::Live
     }
 
     /// Toggle mute (no-op once the call is terminal, so a
@@ -855,6 +1510,238 @@ mod tests {
         assert!(CallState::Connecting.can_transition_to(CallState::Ringing));
         assert!(!CallState::Ringing.can_transition_to(CallState::Connected));
         assert!(!CallState::Ended.can_transition_to(CallState::Connecting));
-        assert!(!CallState::Connected.can_transition_to(CallState::Failed));
+        assert!(CallState::Connected.can_transition_to(CallState::Failed)); // slice6
+    }
+
+    // slice6 tests
+    fn connected_audio() -> CallSession {
+        let mut call = CallSession::outgoing("peer".into(), MediaKind::Audio);
+        call.mark_answered();
+        call.connect().unwrap();
+        call.mark_connected().unwrap();
+        call
+    }
+
+    #[test]
+    fn slice6_transport_axis_and_media_gate() {
+        let mut call = connected_audio();
+        assert!(call.media_flowing());
+        assert!(call.mark_reconnecting(10_000));
+        assert_eq!(call.transport, TransportState::Reconnecting);
+        assert_eq!(call.state, CallState::Connected);
+        assert!(!call.media_flowing());
+        assert!(!call.is_reconnect_expired(10_000 + RECONNECT_TIMEOUT_MILLIS - 1));
+        assert!(call.is_reconnect_expired(10_000 + RECONNECT_TIMEOUT_MILLIS));
+        assert!(call.mark_transport_live());
+        assert!(call.media_flowing());
+        // Hold and stepped-away each close the gate alone.
+        assert!(call.set_hold(true));
+        assert!(!call.media_flowing());
+        assert!(call.set_hold(false));
+        assert!(call.set_active(false));
+        assert!(!call.media_flowing());
+        assert!(call.set_active(true));
+        assert!(call.set_peer_hold(true));
+        assert!(!call.media_flowing());
+        assert!(call.set_peer_hold(false));
+        assert!(call.media_flowing());
+        // Ring timeout never fails a connected call; transport
+        // death does, with its exact cause.
+        assert!(!call.fail());
+        assert!(call.mark_reconnecting(50_000));
+        assert!(call.fail_transport(CallCause::TransportLost));
+        assert_eq!(call.state, CallState::Failed);
+        assert_eq!(call.cause, Some(CallCause::TransportLost));
+        assert_eq!(call.transport, TransportState::Dead);
+        assert!(!call.mark_reconnecting(60_000));
+        // MERROR is its own cause/code.
+        let mut media_dead = connected_audio();
+        assert!(media_dead.fail_transport(CallCause::MediaError));
+        assert_eq!(media_dead.cause.map(CallCause::code), Some("merror"));
+    }
+
+    #[test]
+    fn slice6_renegotiation_queue_serializes_and_coalesces() {
+        let mut call = connected_audio();
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::IceRestart),
+            RenegotiationDecision::ApplyNow
+        );
+        assert!(call.local_offer_pending);
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::Camera),
+            RenegotiationDecision::Deferred
+        );
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::Camera),
+            RenegotiationDecision::Coalesced
+        );
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::Hold),
+            RenegotiationDecision::Deferred
+        );
+        // slice6-falsify-fix: deferred order (Camera then
+        // Hold) is proven by the completion sequence
+        // below; no list accessor is kept for tests.
+        // Glare decision is untouched by the queue.
+        assert_eq!(call.glare_decision("aaa"), GlareDecision::KeepOwnOffer);
+        assert_eq!(
+            call.complete_renegotiation(),
+            Some(RenegotiationKind::Camera)
+        );
+        assert!(!call.local_offer_pending);
+        // slice6-falsify-fix: glare abandon must not drop
+        // a non-offer outstanding intent (Camera is being
+        // applied by its owner); it stays outstanding and
+        // its completion promotes Hold.
+        assert_eq!(call.abandon_renegotiation(), None);
+        assert_eq!(
+            call.renegotiation.outstanding(),
+            Some(RenegotiationKind::Camera)
+        );
+        assert_eq!(call.complete_renegotiation(), Some(RenegotiationKind::Hold));
+        assert_eq!(call.complete_renegotiation(), None);
+        assert_eq!(call.renegotiation_token(), None);
+        // slice6 completion: same-kind re-assert while
+        // outstanding defers (new target), never coalesces
+        // into the in-flight apply that already read past it.
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::Hold),
+            RenegotiationDecision::ApplyNow
+        );
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::Hold),
+            RenegotiationDecision::Deferred
+        );
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::Hold),
+            RenegotiationDecision::Coalesced
+        );
+        assert_eq!(call.complete_renegotiation(), Some(RenegotiationKind::Hold));
+        assert_eq!(call.complete_renegotiation(), None);
+        // slice6 completion: intents during the initial
+        // dial defer behind the dial offer, then promote
+        // on the answer flush.
+        let mut dialing = CallSession::outgoing("peer".into(), MediaKind::Video);
+        assert!(dialing.local_offer_pending && !dialing.answered);
+        assert_eq!(
+            dialing.request_renegotiation(RenegotiationKind::Camera),
+            RenegotiationDecision::Deferred
+        );
+        dialing.mark_answered();
+        assert_eq!(
+            dialing.complete_renegotiation(),
+            Some(RenegotiationKind::Camera)
+        );
+    }
+
+    #[test]
+    fn slice6_falsify_completion_token_rejects_duplicate_complete() {
+        // slice6-falsify-fix: a duplicate Answer carrying
+        // the first intent's token must not complete the
+        // promoted intent prematurely.
+        let mut call = connected_audio();
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::IceRestart),
+            RenegotiationDecision::ApplyNow
+        );
+        assert_eq!(
+            call.request_renegotiation(RenegotiationKind::AddVideo),
+            RenegotiationDecision::Deferred
+        );
+        let answer_token = call.renegotiation_token().unwrap();
+        assert_eq!(
+            call.complete_renegotiation_token(answer_token),
+            Some(Some(RenegotiationKind::AddVideo))
+        );
+        assert!(call.local_offer_pending);
+        // Duplicate completion with the same token: no-op.
+        assert_eq!(call.complete_renegotiation_token(answer_token), None);
+        assert_eq!(
+            call.renegotiation.outstanding(),
+            Some(RenegotiationKind::AddVideo)
+        );
+        assert!(call.local_offer_pending);
+        // Glare abandon by the promoted token works once;
+        // its duplicate is a no-op.
+        let glare_token = call.renegotiation_token().unwrap();
+        assert_ne!(glare_token, answer_token);
+        assert_eq!(call.abandon_renegotiation_token(glare_token), Some(None));
+        assert_eq!(call.abandon_renegotiation_token(glare_token), None);
+        assert!(!call.local_offer_pending);
+    }
+
+    #[test]
+    fn slice6_add_video_consent_refusal_keeps_call_unchanged() {
+        let mut call = connected_audio();
+        let id = call.request_add_video(1_000).unwrap();
+        assert!(call.request_add_video(1_000).is_none());
+        // Stale id cannot settle it.
+        assert_eq!(call.settle_add_video(Uuid::now_v7(), true, 1_500), None);
+        assert_eq!(call.media, MediaKind::Audio);
+        assert_eq!(
+            call.settle_add_video(id, false, 1_500),
+            Some(MediaChangeDecision::Refused)
+        );
+        assert_eq!(call.media, MediaKind::Audio);
+        assert_eq!(call.state, CallState::Connected);
+        // Accepted upgrades.
+        let id = call.request_add_video(2_000).unwrap();
+        assert_eq!(
+            call.settle_add_video(id, true, 2_500),
+            Some(MediaChangeDecision::Accepted)
+        );
+        assert_eq!(call.media, MediaKind::Video);
+        // Incoming side: refusal unchanged, accept upgrades,
+        // expiry unchanged.
+        let mut peer = connected_audio();
+        let incoming = Uuid::now_v7();
+        assert!(peer.note_add_video_request(incoming, 0));
+        assert_eq!(peer.answer_add_video(false, 1_000), Some((incoming, false)));
+        assert_eq!(peer.media, MediaKind::Audio);
+        assert!(peer.note_add_video_request(incoming, 0));
+        assert!(peer.expire_media_change(MEDIA_CHANGE_CONSENT_TIMEOUT_MILLIS));
+        assert_eq!(peer.media, MediaKind::Audio);
+        assert!(peer.note_add_video_request(incoming, 0));
+        assert_eq!(peer.answer_add_video(true, 1_000), Some((incoming, true)));
+        assert_eq!(peer.media, MediaKind::Video);
+        // slice6 R2: late accept settles Expired, unchanged;
+        // late local answer can only refuse.
+        let mut late = connected_audio();
+        let late_id = late.request_add_video(0).unwrap();
+        assert_eq!(
+            late.settle_add_video(late_id, true, MEDIA_CHANGE_CONSENT_TIMEOUT_MILLIS),
+            Some(MediaChangeDecision::Expired)
+        );
+        assert_eq!(late.media, MediaKind::Audio);
+        let mut late_peer = connected_audio();
+        assert!(late_peer.note_add_video_request(incoming, 0));
+        assert_eq!(
+            late_peer.answer_add_video(true, MEDIA_CHANGE_CONSENT_TIMEOUT_MILLIS),
+            Some((incoming, false))
+        );
+        assert_eq!(late_peer.media, MediaKind::Audio);
+        // slice6 R2: renegotiation on a dead call is Refused.
+        let mut dead = connected_audio();
+        dead.end();
+        assert_eq!(
+            dead.request_renegotiation(RenegotiationKind::Camera),
+            RenegotiationDecision::Refused
+        );
+    }
+
+    #[test]
+    fn slice6_escalation_and_detach_plans() {
+        let call = connected_audio();
+        let plan = plan_escalation(&call, "me", &["carol".into(), "carol".into()]).unwrap();
+        assert_eq!(plan.roster, vec!["me", "peer", "carol"]);
+        assert_eq!(plan.kind, MediaKind::Audio);
+        assert!(plan_escalation(&call, "me", &[]).is_err());
+        assert!(plan_escalation(&call, "me", &["peer".into()]).is_err());
+        let ringing = CallSession::outgoing("peer".into(), MediaKind::Audio);
+        assert!(plan_escalation(&ringing, "me", &["carol".into()]).is_err());
+        assert_eq!(plan_detach(&["bob".into()]).as_deref(), Some("bob"));
+        assert_eq!(plan_detach(&["bob".into(), "carol".into()]), None);
+        assert_eq!(plan_detach(&[]), None);
     }
 }

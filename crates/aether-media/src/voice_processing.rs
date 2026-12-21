@@ -60,6 +60,31 @@ pub struct VoiceFrameInfo {
     pub applied_gain: f32,
 }
 
+/// slice7: user voice-processing toggles (settings UI ->
+/// pipeline). All default on, matching the pre-toggle
+/// behaviour. `aec` gates the pipeline's residual echo
+/// suppressor (the platform AEC preset is separate and
+/// not user-toggleable here); `ns` the noise gate, `vad`
+/// speech detection/hangover, `agc` gain control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceProcessingToggles {
+    pub ns: bool,
+    pub agc: bool,
+    pub vad: bool,
+    pub aec: bool,
+}
+
+impl Default for VoiceProcessingToggles {
+    fn default() -> Self {
+        Self {
+            ns: true,
+            agc: true,
+            vad: true,
+            aec: true,
+        }
+    }
+}
+
 /// Stateful per-call microphone processor. One instance per
 /// mic loop; `process` is called once per 20 ms frame.
 #[derive(Debug)]
@@ -76,6 +101,7 @@ pub struct VoiceProcessor {
     frames: u64,
     /// Frames classified speech (incl. hangover).
     speech_frames: u64,
+    toggles: VoiceProcessingToggles, // slice7:
 }
 
 impl Default for VoiceProcessor {
@@ -89,6 +115,12 @@ impl VoiceProcessor {
     /// quiet-room guess that adapts within the first second.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_toggles(VoiceProcessingToggles::default())
+    }
+
+    /// slice7: processor honouring the user's toggles.
+    #[must_use]
+    pub fn with_toggles(toggles: VoiceProcessingToggles) -> Self {
         Self {
             noise_floor_rms: 0.004,
             agc_gain: 1.0,
@@ -96,6 +128,7 @@ impl VoiceProcessor {
             hangover: 0,
             frames: 0,
             speech_frames: 0,
+            toggles,
         }
     }
 
@@ -134,7 +167,7 @@ impl VoiceProcessor {
         } else if self.hangover > 0 {
             self.hangover -= 1;
         }
-        let speech = voiced || self.hangover > 0;
+        let speech = !self.toggles.vad || voiced || self.hangover > 0; // slice7:
         if speech {
             self.speech_frames = self.speech_frames.saturating_add(1);
         }
@@ -158,7 +191,9 @@ impl VoiceProcessor {
         // AGC: steer speech RMS toward target, slew-limited
         // (about +/-0.5 dB per frame max, slower in
         // practice) so level changes are inaudible as pumping.
-        if voiced && input_rms > 0.001 {
+        if !self.toggles.agc {
+            self.agc_gain = 1.0; // slice7:
+        } else if voiced && input_rms > 0.001 {
             let wanted = (TARGET_RMS / input_rms).clamp(MIN_AGC_GAIN, MAX_AGC_GAIN);
             let ratio = (wanted / self.agc_gain).clamp(0.97, 1.03);
             self.agc_gain = (self.agc_gain * ratio).clamp(MIN_AGC_GAIN, MAX_AGC_GAIN);
@@ -166,7 +201,11 @@ impl VoiceProcessor {
 
         // Gate: open for speech, floor gain for steady
         // noise, ramped across the frame to avoid clicks.
-        let gate_target = if speech { 1.0 } else { GATE_FLOOR_GAIN };
+        let gate_target = if speech || !self.toggles.ns {
+            1.0
+        } else {
+            GATE_FLOOR_GAIN
+        }; // slice7:
         let gate_from = self.gate_gain;
         // Attack fast (open within a frame), release slow
         // (close over ~5 frames after hangover expires).

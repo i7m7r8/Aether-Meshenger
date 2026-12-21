@@ -228,18 +228,21 @@ pub fn loss_permille(packets_sent: u64, packets_lost: u64) -> Option<u16> {
 }
 
 /// Estimate available outgoing bitrate from measured throughput
-/// when the transport reports no congestion-control estimate
-/// (candidate-pair `availableOutgoingBitrate` is 0/absent
-/// without TWCC/REMB feedback, which is this stack's normal
-/// case — without a fallback the ladder would sit at the
-/// unknown ceiling forever).
+/// when the transport reports no congestion-control estimate.
+/// slice7: GCC over TWCC is wired into every peer connection
+/// and its estimate reaches the ladder as
+/// `available_outgoing_bps`, so this is now only a fallback
+/// for the first samples before TWCC feedback lands (or a
+/// peer that negotiates no transport-cc).
 ///
 /// Measured send rate is a *lower bound* on capacity, not
-/// capacity itself. The estimate therefore probes: on a clean
-/// link (loss < 2%) it claims 175% of what was sent, so the
-/// ladder can climb one rung and measure again; as loss rises
-/// the probe factor shrinks to 100% and then below, because
-/// loss at the current rate is evidence the link is already
+/// capacity itself. The old fallback claimed 175% of what
+/// was sent on a clean link, which overshot badly once a
+/// real estimator existed to contradict it; the probe is
+/// demoted to 110% — enough to climb slowly while GCC
+/// warms up, never enough to double-divide its budget.
+/// As loss rises the factor drops below 100%, because loss
+/// at the current rate is evidence the link is already
 /// oversubscribed. `None` when the window is empty, counters
 /// reset, or nothing was sent (no evidence, no estimate).
 #[must_use]
@@ -264,12 +267,13 @@ pub fn estimate_available_bps(
         _ => 0,
     };
     // Probe factor in permille of the measured rate.
+    // slice7: demoted probe (was 1750/1250/1000/850/700).
     let factor: u128 = match loss {
-        0..=20 => 1750,
-        21..=50 => 1250,
-        51..=100 => 1000,
-        101..=200 => 850,
-        _ => 700,
+        0..=20 => 1100,
+        21..=50 => 1000,
+        51..=100 => 900,
+        101..=200 => 800,
+        _ => 650,
     };
     u64::try_from(sent_bps * factor / 1000).ok()
 }
@@ -1211,7 +1215,7 @@ mod tests {
             packets_lost: 0,
             ..CounterSnapshot::default()
         };
-        // 125 kB in 1 s = 1 Mbps sent, no loss: probe to 1.75 Mbps.
+        // 125 kB in 1 s = 1 Mbps sent, no loss: slice7 demoted probe to 1.1 Mbps.
         let clean = CounterSnapshot {
             taken_at_ms: 1_000,
             bytes_sent: 125_000,
@@ -1219,13 +1223,13 @@ mod tests {
             packets_lost: 0,
             ..CounterSnapshot::default()
         };
-        assert_eq!(estimate_available_bps(&previous, &clean), Some(1_750_000));
+        assert_eq!(estimate_available_bps(&previous, &clean), Some(1_100_000));
         // 15% loss at the same rate: estimate below sent rate.
         let lossy = CounterSnapshot {
             packets_lost: 150,
             ..clean
         };
-        assert_eq!(estimate_available_bps(&previous, &lossy), Some(850_000));
+        assert_eq!(estimate_available_bps(&previous, &lossy), Some(800_000));
         // No evidence: no estimate.
         assert_eq!(estimate_available_bps(&clean, &clean), None);
         // Reported figure wins over the estimate.
@@ -1239,7 +1243,7 @@ mod tests {
         );
         assert_eq!(
             StatsSample::from_counters_with_estimate(&previous, &clean).available_outgoing_bps,
-            Some(1_750_000)
+            Some(1_100_000)
         );
     }
 

@@ -134,7 +134,7 @@ use ndk_sys as ffi;
 pub const VP8_MIME: &str = "video/x-vnd.on2.vp8";
 
 /// RTP payload type the peer connection negotiates for VP8
-/// (`register_default_codecs`, verified by the offer-SDP test in
+/// (`register_implemented_codecs` (slice7), verified by the offer-SDP test in
 /// `webrtc.rs`). Mirrors `vp8::VP8_PAYLOAD_TYPE` (desktop-only
 /// module); the two must stay equal.
 pub const VP8_PAYLOAD_TYPE: u8 = 96;
@@ -569,7 +569,7 @@ fn create_configured_encoder(
             format_set_i32(format, c"frame-rate", i32::try_from(fps).unwrap_or(0));
             format_set_i32(format, c"bitrate", i32::try_from(bitrate_bps).unwrap_or(0));
             // A keyframe every second bounds recovery from a lost
-            // keyframe (no PLI yet): the receiver re-syncs within
+            // keyframe (PLI + signalling fallback, slice7): the receiver re-syncs within
             // a second instead of waiting for a 5 s interval.
             format_set_i32(format, c"i-frame-interval", 1);
             format_set_i32(format, c"color-format", color_format);

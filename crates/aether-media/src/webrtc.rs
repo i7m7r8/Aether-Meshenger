@@ -28,11 +28,11 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering}; // slice6
 
 use rtc::peer_connection::configuration::interceptor_registry::{
-    Registry, configure_rtcp_reports, configure_twcc_receiver_only,
-};
+    CongestionFeedback, Registry, configure_congestion_control, configure_rtcp_reports,
+}; // slice7:
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -521,6 +521,30 @@ pub enum CallSignaling {
         /// Camera on (false = camera off / audio only).
         video_on: bool,
     },
+    // slice6: media-change consent. Either side asks to
+    /// add video to an audio call; the peer explicitly
+    /// accepts or refuses, and refusal leaves the call
+    /// unchanged. Only sent to peers advertising
+    /// `call_media_change_consent`; authenticated and
+    /// offer-bound like every other signal, so consent
+    /// cannot be forged or replayed from another call.
+    /// Ask to add video (`request_id` names the exchange).
+    MediaChangeRequest {
+        /// Exchange id the response must name.
+        request_id: uuid::Uuid,
+    },
+    /// Answer to a media-change request.
+    MediaChangeResponse {
+        /// Exchange id being answered.
+        request_id: uuid::Uuid,
+        /// True = accepted, false = refused (call unchanged).
+        accepted: bool,
+    },
+    // slice6: stepped-away presence on a 1:1 call (the
+    /// group roster carries the same fact per participant).
+    /// Self-announced only; media gates locally either way.
+    /// Sender stepped away (`true`) or returned (`false`).
+    SteppedAway(bool),
 }
 
 /// One remote-track payload: track kind, RTP payload
@@ -546,6 +570,10 @@ pub struct RemoteTrackPayload {
     /// relay forwarding must preserve it or the next
     /// hop's assembler never sees frame boundaries.
     pub marker: bool,
+    // slice7: RTP SSRC, so the pipeline assembler can
+    // reset when a leg's stream restarts under a new SSRC
+    // instead of treating the new sequence space as loss.
+    pub ssrc: Option<u32>,
 }
 
 impl RemoteTrackPayload {
@@ -559,6 +587,7 @@ impl RemoteTrackPayload {
             sequence: None,
             timestamp: None,
             marker: false,
+            ssrc: None, // slice7:
         }
     }
 
@@ -571,6 +600,7 @@ impl RemoteTrackPayload {
             sequence: Some(sequence),
             timestamp: Some(timestamp),
             marker: false,
+            ssrc: None, // slice7:
         }
     }
 
@@ -589,6 +619,7 @@ impl RemoteTrackPayload {
             sequence: Some(sequence),
             timestamp: Some(timestamp),
             marker,
+            ssrc: None, // slice7:
         }
     }
 }
@@ -607,6 +638,29 @@ pub type RemoteTrackReceiver = mpsc::Receiver<RemoteTrackPayload>;
 pub struct RemoteTrackSink {
     sender: RemoteTrackSender,
     receiver: Arc<Mutex<Option<RemoteTrackReceiver>>>,
+    // slice7: live remote video tracks on this leg by
+    // media SSRC, kept so the pipeline can send a real
+    // RTCP PLI/NACK back naming the exact source stream
+    // that lost packets. The old single `(track, ssrc)`
+    // slot was overwritten by every arriving packet, so
+    // on a group-relay leg (several sources multiplexed
+    // onto one track) feedback named whichever source
+    // sent last — the wrong encoder got the PLI and the
+    // responder retransmitted the wrong source's packet.
+    // Bounded: a peer inventing SSRCs cannot grow it.
+    remote_video: Arc<std::sync::Mutex<std::collections::BTreeMap<u32, Arc<dyn TrackRemote>>>>,
+    // slice7: most recently seen media SSRC (legacy
+    // no-SSRC feedback calls name this stream).
+    last_video_ssrc: Arc<AtomicU32>,
+    // slice7: per-SSRC PLI throttle. The pipeline-wide
+    // throttle let one group leg's PLI suppress every
+    // other leg's for a second; each source stream gets
+    // its own budget here.
+    last_pli_millis: Arc<std::sync::Mutex<std::collections::BTreeMap<u32, u64>>>,
+    // slice7: SSRC identifying this feedback sender in
+    // PLI/NACK. rtc does not rewrite sender_ssrc on
+    // write_rtcp, and 0 is not a valid sender identity.
+    feedback_ssrc: u32,
 }
 
 impl std::fmt::Debug for RemoteTrackSink {
@@ -621,6 +675,50 @@ impl Default for RemoteTrackSink {
     }
 }
 
+/// slice7: encode missing sequences as RFC 4585 NackPairs
+/// (base + 16-bit following bitmap), wrap-aware: a missing
+/// run crossing 65535 -> 0 groups under one base instead
+/// of splitting at the wrap. Exact cover — every missing
+/// sequence is named once, none invented — capped so a
+/// crafted report cannot build an unbounded RTCP packet
+/// (the assembler already caps its report at 256).
+fn nack_pairs(
+    missing: &[u16],
+) -> Vec<rtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair> {
+    const MAX_NACK_SEQUENCES: usize = 512;
+    let mut remaining: std::collections::BTreeSet<u16> =
+        missing.iter().copied().take(MAX_NACK_SEQUENCES).collect();
+    let mut pairs = Vec::new();
+    while !remaining.is_empty() {
+        // Base with the widest following coverage, so a
+        // run crossing the 65535 -> 0 wrap groups under
+        // its pre-wrap base instead of splitting.
+        let base = remaining
+            .iter()
+            .copied()
+            .max_by_key(|candidate| {
+                (1..=16u16)
+                    .filter(|offset| remaining.contains(&candidate.wrapping_add(*offset)))
+                    .count()
+            })
+            .unwrap_or(0);
+        remaining.remove(&base);
+        let mut bitmap: u16 = 0;
+        for offset in 1..=16u16 {
+            if remaining.remove(&base.wrapping_add(offset)) {
+                bitmap |= 1u16 << (offset - 1);
+            }
+        }
+        pairs.push(
+            rtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair {
+                packet_id: base,
+                lost_packets: bitmap,
+            },
+        );
+    }
+    pairs
+}
+
 impl RemoteTrackSink {
     /// Create a sink with a 128-message channel.
     #[must_use]
@@ -629,6 +727,10 @@ impl RemoteTrackSink {
         Self {
             sender,
             receiver: Arc::new(Mutex::new(Some(receiver))),
+            remote_video: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            last_video_ssrc: Arc::new(AtomicU32::new(0)),
+            last_pli_millis: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            feedback_ssrc: NEXT_SSRC.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -679,6 +781,151 @@ impl RemoteTrackSink {
         ));
     }
 
+    // slice7: register one media SSRC on the leg's remote
+    // video track for PLI/NACK. Called on track arrival
+    // and per packet; the map insert is skipped when the
+    // SSRC is already registered to the same track, so
+    // the per-packet call is a lock + lookup, never an
+    // allocation storm. SSRC 0 (undeclared at track
+    // arrival) is kept only as a fallback track handle —
+    // feedback never names SSRC 0 on the wire.
+    pub(crate) fn register_remote_video_track(&self, track: Arc<dyn TrackRemote>, media_ssrc: u32) {
+        if media_ssrc != 0 {
+            self.last_video_ssrc.store(media_ssrc, Ordering::Release);
+        }
+        if let Ok(mut guard) = self.remote_video.lock() {
+            const MAX_FEEDBACK_SSRCS: usize = 16;
+            if !guard.contains_key(&media_ssrc) && guard.len() >= MAX_FEEDBACK_SSRCS {
+                // Evict the undeclared fallback first, then
+                // the oldest-inserted (lowest) entry: the
+                // leg peer's own stream re-registers on its
+                // next packet either way.
+                if guard.remove(&0).is_none()
+                    && let Some(oldest) = guard.keys().next().copied()
+                {
+                    guard.remove(&oldest);
+                }
+            }
+            guard.insert(media_ssrc, track);
+        }
+    }
+
+    // slice7: resolve the (track, media_ssrc) one feedback
+    // packet must name. An explicit SSRC is named verbatim
+    // even when this sink has not registered it yet (the
+    // RTCP still routes to the leg peer, whose responder /
+    // PLI handler attributes by media_ssrc); `None` names
+    // the most recently seen stream. `None` back when no
+    // track is registered or the only SSRC known is 0 —
+    // naming SSRC 0 would be feedback about no stream.
+    fn feedback_target(&self, media_ssrc: Option<u32>) -> Option<(Arc<dyn TrackRemote>, u32)> {
+        let guard = self.remote_video.lock().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+        let wanted = media_ssrc
+            .filter(|ssrc| *ssrc != 0)
+            .unwrap_or_else(|| self.last_video_ssrc.load(Ordering::Acquire));
+        if wanted == 0 {
+            return None;
+        }
+        let track = guard
+            .get(&wanted)
+            .or_else(|| guard.values().next())
+            .map(Arc::clone)?;
+        Some((track, wanted))
+    }
+
+    // slice7: claim this source stream's PLI budget for
+    // `now_millis`; false while the previous PLI for the
+    // same SSRC is inside `interval_millis`. Per-SSRC, so
+    // one group leg/source cannot starve another's PLI.
+    pub fn claim_pli(
+        &self,
+        media_ssrc: Option<u32>,
+        now_millis: u64,
+        interval_millis: u64,
+    ) -> bool {
+        let key = media_ssrc
+            .filter(|ssrc| *ssrc != 0)
+            .unwrap_or_else(|| self.last_video_ssrc.load(Ordering::Acquire));
+        let Ok(mut guard) = self.last_pli_millis.lock() else {
+            return false;
+        };
+        if let Some(last) = guard.get(&key)
+            && *last != 0
+            && now_millis.saturating_sub(*last) < interval_millis
+        {
+            return false;
+        }
+        const MAX_PLI_THROTTLE_SSRCS: usize = 16;
+        if !guard.contains_key(&key) && guard.len() >= MAX_PLI_THROTTLE_SSRCS {
+            guard.clear();
+        }
+        guard.insert(key, now_millis.max(1));
+        true
+    }
+
+    // slice7: send one RTCP Picture Loss Indication naming
+    // `media_ssrc` (the stream that lost a frame). Returns
+    // whether a track was registered and the write was
+    // accepted; the caller keeps the authenticated-
+    // signalling `KeyframeRequest` as fallback either way.
+    pub async fn send_picture_loss_indication_for(&self, media_ssrc: Option<u32>) -> bool {
+        let Some((track, media_ssrc)) = self.feedback_target(media_ssrc) else {
+            return false;
+        };
+        track
+            .write_rtcp(vec![Box::new(
+                rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
+                    sender_ssrc: self.feedback_ssrc, // slice7:
+                    media_ssrc,
+                },
+            )])
+            .await
+            .is_ok()
+    }
+
+    /// PLI for the most recently seen video stream.
+    pub async fn send_picture_loss_indication(&self) -> bool {
+        self.send_picture_loss_indication_for(None).await
+    }
+
+    // slice7: send one RTCP Transport Layer NACK naming
+    // `media_ssrc` for the assembler's missing sequences
+    // on that stream. Returns whether a track was
+    // registered and the write was accepted. This
+    // assembler report is the only NACK generator (the
+    // chain carries the responder cache only), so nothing
+    // double-NACKs.
+    pub async fn send_nack_for(&self, media_ssrc: Option<u32>, missing: &[u16]) -> bool {
+        if missing.is_empty() {
+            return false;
+        }
+        let Some((track, media_ssrc)) = self.feedback_target(media_ssrc) else {
+            return false;
+        };
+        let nacks = nack_pairs(missing);
+        if nacks.is_empty() {
+            return false;
+        }
+        track
+            .write_rtcp(vec![Box::new(
+                rtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack {
+                    sender_ssrc: self.feedback_ssrc, // slice7:
+                    media_ssrc,
+                    nacks,
+                },
+            )])
+            .await
+            .is_ok()
+    }
+
+    /// NACK for the most recently seen video stream.
+    pub async fn send_nack(&self, missing: &[u16]) -> bool {
+        self.send_nack_for(None, missing).await
+    }
+
     /// Receive the next remote-track payload, or `None` when the
     /// channel is closed. Single consumer: concurrent callers
     /// share one receiver.
@@ -703,6 +950,13 @@ pub struct CallEventHandler {
     signalling: Option<mpsc::Sender<CallSignaling>>,
     track_sink: Option<RemoteTrackSink>,
     connected: Option<Arc<AtomicBool>>,
+    // slice6: transport axis shared with the app:
+    /// 0=Live, 1=Reconnecting, 2=Dead (see
+    /// `crate::call::TransportState`). ICE/PC Disconnected
+    /// sets Reconnecting, Failed/Closed sets Dead,
+    /// Connected/Completed restores Live — the app polls
+    /// this beside the connected flag.
+    transport: Option<Arc<AtomicU8>>,
     /// Tokio runtime the remote-track pump is spawned on. The
     /// peer-connection driver invokes `on_track` from its own
     /// task, which runs on the runtime the connection was built
@@ -751,6 +1005,7 @@ impl CallEventHandler {
             signalling,
             track_sink: None,
             connected: None,
+            transport: None, // slice6
             spawn_handle: None,
             relay_only: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
@@ -769,6 +1024,7 @@ impl CallEventHandler {
             signalling,
             track_sink: Some(track_sink),
             connected: None,
+            transport: None, // slice6
             spawn_handle: None,
             relay_only: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
@@ -788,11 +1044,21 @@ impl CallEventHandler {
             signalling,
             track_sink,
             connected: Some(connected),
+            transport: None, // slice6
             spawn_handle: None,
             relay_only: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
             signalled_candidates: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
+    }
+
+    // slice6: attach the shared transport-axis flag.
+    /// Attach the transport flag (0 Live / 1 Reconnecting
+    /// / 2 Dead) the ICE/PC state callbacks maintain.
+    #[must_use]
+    pub fn with_transport_flag(mut self, transport: Arc<AtomicU8>) -> Self {
+        self.transport = Some(transport);
+        self
     }
 
     /// Always-relay-calls: only `typ relay` candidates are
@@ -828,6 +1094,22 @@ impl CallEventHandler {
     fn mark_connected(&self) {
         if let Some(connected) = self.connected.as_ref() {
             connected.store(true, Ordering::Release);
+        }
+        self.mark_transport(0);
+    }
+
+    // slice6: record one transport-axis transition.
+    fn mark_transport(&self, code: u8) {
+        if let Some(transport) = self.transport.as_ref() {
+            // Dead is sticky within one connection: a late
+            // Disconnected after Failed must not resurrect
+            // a reconnecting claim for a dead path. Live
+            // (a successful restart on the same connection)
+            // still clears it.
+            if code == 1 && transport.load(Ordering::Acquire) == 2 {
+                return;
+            }
+            transport.store(code, Ordering::Release);
         }
     }
 }
@@ -895,17 +1177,29 @@ impl PeerConnectionEventHandler for CallEventHandler {
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
-        if matches!(
-            state,
-            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
-        ) {
-            self.mark_connected();
+        // slice6: transport axis from real ICE state.
+        match state {
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                self.mark_connected();
+            }
+            RTCIceConnectionState::Disconnected => self.mark_transport(1),
+            RTCIceConnectionState::Failed | RTCIceConnectionState::Closed => {
+                self.mark_transport(2);
+            }
+            _ => {}
         }
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if state == RTCPeerConnectionState::Connected {
-            self.mark_connected();
+        // slice6: same axis from the PC state (DTLS death
+        // shows here even when ICE still claims connected).
+        match state {
+            RTCPeerConnectionState::Connected => self.mark_connected(),
+            RTCPeerConnectionState::Disconnected => self.mark_transport(1),
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                self.mark_transport(2);
+            }
+            _ => {}
         }
     }
 
@@ -942,8 +1236,19 @@ impl PeerConnectionEventHandler for CallEventHandler {
             } else {
                 "video"
             };
+            // slice7: remember the remote video track so the
+            // pipeline can PLI its sender (media SSRC from
+            // the track's declared SSRCs, refreshed from the
+            // first packet below when undeclared).
+            if kind == "video" {
+                let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
+                sink.register_remote_video_track(Arc::clone(&track), ssrc);
+            }
             while let Some(event) = track.poll().await {
                 if let TrackRemoteEvent::OnRtpPacket(packet) = event {
+                    if kind == "video" {
+                        sink.register_remote_video_track(Arc::clone(&track), packet.header.ssrc);
+                    }
                     // A real Opus/VP8 RTP payload is at most
                     // ~1.2 KiB of media plus relay/SFrame
                     // overhead; anything far larger is not a
@@ -960,13 +1265,15 @@ impl PeerConnectionEventHandler for CallEventHandler {
                     // here stalls the track pump — and, once
                     // the pipeline has stopped consuming,
                     // leaks the task holding the track.
-                    let _ = sink.sender().try_send(RemoteTrackPayload::with_rtp_marker(
+                    let mut payload = RemoteTrackPayload::with_rtp_marker(
                         kind,
                         packet.payload.to_vec(),
                         packet.header.sequence_number,
                         packet.header.timestamp,
                         packet.header.marker,
-                    ));
+                    );
+                    payload.ssrc = Some(packet.header.ssrc); // slice7:
+                    let _ = sink.sender().try_send(payload);
                 }
             }
             drop(slot);
@@ -1068,22 +1375,172 @@ pub async fn create_peer_connection_with_sink(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-/// RTCP interceptor chain for every peer connection:
-/// Sender/Receiver Reports (loss/jitter/RTT for the
-/// adaptive loop, NTP mapping for lip-sync) and the TWCC
-/// receiver (transport-wide arrival feedback to the peer).
-/// Deliberately NOT the default chain: NACK retransmission
-/// stays off until the VP8 assembler is sequence-aware —
-/// a retransmitted fragment arriving out of order would
-/// corrupt the frame it was meant to repair, which is
-/// worse than dropping it and asking for a keyframe
-/// (`CallSignaling::KeyframeRequest`). GCC/pacer likewise
-/// wait until measured against the existing adaptive
-/// ladder instead of double-dividing its budget.
+// slice7: marks inbound PLI for delivery to the
+// application. Inbound RTCP otherwise stops at the
+// interceptor chain terminus, so without this the local
+// track never sees the peer's keyframe requests. Only PLI
+// is marked: receiver reports, NACKs and TWCC feedback are
+// acted on by the chain itself (stats, retransmission,
+// GCC) and must not also flood the application.
+#[derive(Default)]
+struct PliDeliveryInterceptor {
+    read_queue: std::collections::VecDeque<rtc::interceptor::TaggedPacket>,
+    write_queue: std::collections::VecDeque<rtc::interceptor::TaggedPacket>,
+}
+
+impl rtc::sansio::Protocol<rtc::interceptor::TaggedPacket, rtc::interceptor::TaggedPacket, ()>
+    for PliDeliveryInterceptor
+{
+    type Rout = rtc::interceptor::TaggedPacket;
+    type Wout = rtc::interceptor::TaggedPacket;
+    type Eout = ();
+    type Error = rtc::shared::error::Error;
+    type Time = std::time::Instant;
+
+    fn handle_read(
+        &mut self,
+        mut msg: rtc::interceptor::TaggedPacket,
+    ) -> std::result::Result<(), Self::Error> {
+        if let rtc::interceptor::Packet::Rtcp(packets) = &msg.message.packet
+            && packets.iter().any(|packet| {
+                packet
+                    .as_any()
+                    .downcast_ref::<rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+                    .is_some()
+            })
+        {
+            msg.message
+                .attributes
+                .push(rtc::interceptor::Attribute::DeliverToApplication);
+        }
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read_queue.pop_front()
+    }
+
+    fn handle_write(
+        &mut self,
+        msg: rtc::interceptor::TaggedPacket,
+    ) -> std::result::Result<(), Self::Error> {
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl rtc::interceptor::Interceptor for PliDeliveryInterceptor {
+    fn bind_local_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &rtc::interceptor::StreamInfo) {}
+}
+
+/// slice7: register only the codecs this stack actually
+/// encodes/decodes — Opus (PT 111) and VP8 (PT 96). The
+/// rtc default set also advertises G.722/PCMU/PCMA, VP9,
+/// H.264, AV1, H.265 and an RTX repair codec per video
+/// codec, none of which the pipeline can produce or
+/// consume; advertising them invites a peer to negotiate
+/// media we would silently drop. Feedback advertised is
+/// exactly what the interceptor chain implements: `nack`,
+/// `nack pli` (see `configure_nack`) and `transport-cc`
+/// (see `configure_congestion_control`). No REMB, no FIR,
+/// no RTX until each is implemented end to end.
+fn register_implemented_codecs(media_engine: &mut MediaEngine) -> Result<()> {
+    use rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
+    media_engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: "audio/opus".to_string(),
+                    clock_rate: 48_000,
+                    channels: 2,
+                    // inband FEC + DTX are both driven by the
+                    // loss estimate in `audio.rs`.
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1;usedtx=1".to_string(),
+                    rtcp_feedback: Vec::new(),
+                },
+                payload_type: 111,
+            },
+            RtpCodecKind::Audio,
+        )
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    media_engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: "video/VP8".to_string(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: Vec::new(),
+                },
+                payload_type: 96,
+            },
+            RtpCodecKind::Video,
+        )
+        .map_err(|e| MediaError::WebRtc(e.to_string()))
+}
+
+/// RTCP interceptor chain for every peer connection
+/// (slice7):
+/// - Sender/Receiver Reports (loss/jitter/RTT for the
+///   adaptive loop, NTP mapping for lip-sync),
+/// - NACK responder cache + assembler-generated NACKs
+///   (the VP8 assembler
+///   is sequence-aware now — `vp8_reorder` — so a
+///   retransmitted fragment lands in its reorder buffer
+///   instead of corrupting the frame),
+/// - send-side congestion control: GCC estimator over
+///   TWCC feedback, with its pacer. The estimate reaches
+///   the adaptive ladder through outbound-rtp
+///   `target_bitrate` stats (see
+///   `collect_counter_snapshot`), so the ladder and the
+///   pacer share one measured budget instead of the
+///   ladder probing blindly,
+/// - PLI delivery marking, so a peer's keyframe request
+///   reaches the local track's poll loop.
 fn rtcp_interceptor_registry(media_engine: &mut MediaEngine) -> Result<Registry> {
     let registry = configure_rtcp_reports(Registry::new());
-    configure_twcc_receiver_only(registry, media_engine)
-        .map_err(|e| MediaError::WebRtc(e.to_string()))
+    // slice7: NACK responder only — the assembler
+    // (`vp8_reorder`) is the single NACK generator. It
+    // knows frame boundaries, the reorder deadline and
+    // per-source sequence spaces; the interceptor
+    // generator would double-NACK on 1:1 legs and, on
+    // group legs, NACK the multiplexed relay sequence
+    // space as if it were one stream (see pipeline
+    // feedback attribution note). Feedback registration
+    // mirrors `configure_nack`'s SDP claims.
+    for parameter in ["", "pli"] {
+        media_engine.register_feedback(
+            rtc::rtp_transceiver::rtp_sender::RTCPFeedback {
+                typ: "nack".to_string(),
+                parameter: parameter.to_string(),
+            },
+            RtpCodecKind::Video,
+        );
+    }
+    let registry = registry.with(
+        rtc::interceptor::Slot::NackResponder,
+        rtc::interceptor::NackResponderBuilder::new().build(),
+    );
+    // Start at a 720p-class rate (the ladder's unknown-link
+    // ceiling), floor below audio+lowest video so a
+    // collapse can still pace, cap at the ladder's top.
+    let gcc = rtc::interceptor::Gcc::new(1_200_000.0, 50_000.0, 50_000_000.0);
+    let registry =
+        configure_congestion_control(registry, gcc, CongestionFeedback::Twcc, media_engine)
+            .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    Ok(registry.with(
+        rtc::interceptor::Slot::from(12_500usize),
+        PliDeliveryInterceptor::default(),
+    ))
 }
 
 #[expect(clippy::large_futures)]
@@ -1093,11 +1550,29 @@ pub async fn create_peer_connection_configured(
     connected: Option<Arc<AtomicBool>>,
     ice: &IceConfig,
 ) -> Result<Arc<dyn PeerConnection>> {
+    // slice6: delegate, no transport flag attached.
+    create_peer_connection_configured_with_transport(signalling, track_sink, connected, None, ice)
+        .await
+}
+
+/// slice6: like [`create_peer_connection_configured`], plus
+/// the shared transport-axis flag (0 Live / 1 Reconnecting
+/// / 2 Dead) maintained from ICE/PC state changes.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+#[expect(clippy::large_futures)]
+pub async fn create_peer_connection_configured_with_transport(
+    signalling: Option<mpsc::Sender<CallSignaling>>,
+    track_sink: Option<RemoteTrackSink>,
+    connected: Option<Arc<AtomicBool>>,
+    transport: Option<Arc<AtomicU8>>,
+    ice: &IceConfig,
+) -> Result<Arc<dyn PeerConnection>> {
     ice.validate()?;
     let mut media_engine = MediaEngine::default();
-    media_engine
-        .register_default_codecs()
-        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    register_implemented_codecs(&mut media_engine)?; // slice7:
     let interceptor_registry = rtcp_interceptor_registry(&mut media_engine)?;
     let mut config_builder = RTCConfigurationBuilder::default().with_ice_servers(ice.ice_servers());
     if ice.use_relay_only() {
@@ -1119,6 +1594,9 @@ pub async fn create_peer_connection_configured(
     // instead of assuming an ambient tokio context on the
     // driver thread (see `CallEventHandler::spawn_handle`).
     handler = handler.with_relay_only(ice.use_relay_only());
+    if let Some(transport) = transport {
+        handler = handler.with_transport_flag(transport); // slice6
+    }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handler = handler.with_spawn_handle(handle);
     }
@@ -1301,6 +1779,22 @@ pub async fn collect_counter_snapshot(
                 snapshot.packets_sent = snapshot
                     .packets_sent
                     .saturating_add(outbound.sent_rtp_stream_stats.packets_sent);
+                // slice7: the GCC congestion-control estimate
+                // is reported per outbound stream as
+                // `target_bitrate` — the same connection-wide
+                // estimate on every stream, so take the max,
+                // never the sum (summing audio+video would
+                // double the measured budget).
+                let target = outbound.target_bitrate;
+                if target.is_finite() && target > 0.0 {
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let bps = target as u64;
+                    snapshot.available_outgoing_bps = Some(
+                        snapshot
+                            .available_outgoing_bps
+                            .map_or(bps, |prev| prev.max(bps)),
+                    );
+                }
             }
             RTCStatsReportEntry::RemoteInboundRtp(remote) => {
                 let lost = remote.received_rtp_stream_stats.packets_lost;
@@ -1323,7 +1817,13 @@ pub async fn collect_counter_snapshot(
                     // a bitrate estimate never nears u64 range.
                     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let bps = pair.available_outgoing_bitrate as u64;
-                    snapshot.available_outgoing_bps = Some(bps);
+                    // slice7: GCC's estimate (outbound
+                    // target_bitrate, above) wins; the
+                    // candidate-pair figure only fills in
+                    // when no congestion estimate exists.
+                    if snapshot.available_outgoing_bps.is_none() {
+                        snapshot.available_outgoing_bps = Some(bps);
+                    }
                 }
                 if snapshot.round_trip_ms.is_none() {
                     snapshot.round_trip_ms = seconds_to_ms(pair.current_round_trip_time);
@@ -2064,6 +2564,35 @@ mod tests {
             "offer SDP: {}",
             offer.sdp
         );
+        // slice7: SDP honesty — only implemented codecs and
+        // feedback are advertised. No VP9/H264/AV1/H265, no
+        // RTX repair codec, no REMB/FIR; NACK, PLI and
+        // transport-cc are implemented by the chain.
+        for forbidden in [
+            "VP9",
+            "H264",
+            "AV1",
+            "H265",
+            "rtx",
+            "goog-remb",
+            "ccm fir",
+            "G722",
+            "PCMU",
+            "PCMA",
+        ] {
+            assert!(
+                !offer.sdp.contains(forbidden),
+                "offer SDP must not advertise {forbidden}: {}",
+                offer.sdp
+            );
+        }
+        for required in ["nack", "nack pli", "transport-cc"] {
+            assert!(
+                offer.sdp.contains(required),
+                "offer SDP must advertise implemented feedback {required}: {}",
+                offer.sdp
+            );
+        }
         let answer = create_answer(&responder, &offer).await.unwrap();
         assert_eq!(answer.sdp_type, "answer");
         assert_ne!(answer.sdp, "");
@@ -2071,6 +2600,30 @@ mod tests {
             answer.sdp.contains("a=rtpmap:111 opus/48000/2"),
             "answer SDP: {}",
             answer.sdp
+        );
+        // slice7: answer-side honesty too — the same
+        // implemented feedback/codecs, the transport-cc
+        // header extension the GCC/TWCC loop needs, and
+        // the Opus FEC/DTX fmtp the encoder actually
+        // drives. Nothing unimplemented on either side.
+        for required in ["nack", "nack pli", "transport-cc", "transport-wide-cc"] {
+            assert!(
+                answer.sdp.contains(required),
+                "answer SDP must advertise implemented feedback {required}: {}",
+                answer.sdp
+            );
+        }
+        for forbidden in ["VP9", "H264", "AV1", "H265", "rtx", "goog-remb", "ccm fir"] {
+            assert!(
+                !answer.sdp.contains(forbidden),
+                "answer SDP must not advertise {forbidden}: {}",
+                answer.sdp
+            );
+        }
+        assert!(
+            offer.sdp.contains("useinbandfec=1") && offer.sdp.contains("usedtx=1"),
+            "offer SDP must carry the Opus FEC/DTX fmtp: {}",
+            offer.sdp
         );
         handle_answer(&initiator, &answer).await.unwrap();
         assert!(initiator.remote_description().await.is_some());
@@ -2144,7 +2697,7 @@ mod tests {
         let sink = RemoteTrackSink::new();
         let connected = Arc::new(AtomicBool::new(false));
         let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs().unwrap();
+        register_implemented_codecs(&mut media_engine).unwrap(); // slice7:
         let interceptor_registry = rtcp_interceptor_registry(&mut media_engine).unwrap();
         let config = RTCConfigurationBuilder::default()
             .with_ice_servers(Vec::new())
@@ -2346,6 +2899,155 @@ mod tests {
             opus_round_trip(&responder_audio, &mut initiator.sink).await,
             [] as [i16; 0]
         );
+        advancer.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// slice7 e2e: assembler-style NACK repairs a lost VP8
+    /// fragment via the responder cache, and a real RTCP
+    /// PLI reaches the sender's local track. Mock network,
+    /// same chain/codecs as production.
+    #[tokio::test]
+    #[expect(clippy::large_futures)]
+    async fn mock_nack_retransmission_and_pli_delivery() {
+        use bytes::Bytes;
+        use rtc::rtp::Packet as RtpPacket;
+        use rtc::rtp::header::Header as RtpHeader;
+        use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
+
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_video = add_video_track(&initiator.pc).await.unwrap();
+        let _responder_video = add_video_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+        assert!(drive_mock_pair(&mut initiator, &mut responder).await);
+        assert!(drive_mock_pair_dtls(&mut initiator, &mut responder).await);
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+
+        // PLI receive pump on the sender track, like the
+        // pipeline's spawn_pli_pump.
+        let (pli_tx, mut pli_rx) = mpsc::channel::<()>(4);
+        {
+            let track = Arc::clone(&initiator_video);
+            tokio::spawn(async move {
+                while let Some(event) = track.poll().await {
+                    if let TrackLocalEvent::OnRtcpPacket(packets) = event
+                        && packets.iter().any(|packet| {
+                            packet
+                                .as_any()
+                                .downcast_ref::<rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+                                .is_some()
+                        })
+                    {
+                        let _ = pli_tx.try_send(());
+                    }
+                }
+            });
+        }
+
+        let ssrc = initiator_video
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        // One VP8 frame in three fragments; seq 101 is
+        // "lost" (never sent first time) — the receiver
+        // NACKs it after seeing 100 and 102.
+        let send_fragment = |sequence: u16, marker: bool, byte: u8| {
+            let track = Arc::clone(&initiator_video);
+            async move {
+                let packet = RtpPacket {
+                    header: RtpHeader {
+                        version: 2,
+                        padding: false,
+                        extension: false,
+                        marker,
+                        payload_type: 96,
+                        sequence_number: sequence,
+                        timestamp: 90_000,
+                        ssrc,
+                        csrc: Vec::new(),
+                        extension_profile: 0,
+                        extensions: Vec::new(),
+                        extensions_padding: 0,
+                    },
+                    // VP8 descriptor: S bit on first fragment.
+                    payload: Bytes::from(vec![if sequence == 100 { 0x10 } else { 0x00 }, byte]),
+                };
+                track.write_rtp(packet).await.unwrap();
+            }
+        };
+        // Resend until the receiver sees both fragments
+        // (DTLS/SRTP warm-up drops early packets, as in
+        // opus_round_trip); duplicates are fine here.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen: Vec<u16> = Vec::new();
+        while Instant::now() < deadline && !(seen.contains(&100) && seen.contains(&102)) {
+            send_fragment(100, false, 0xAA).await;
+            send_fragment(102, true, 0xCC).await;
+            while let Ok(Some(payload)) =
+                timeout(Duration::from_millis(200), responder.sink.recv()).await
+            {
+                if payload.kind == "video"
+                    && let Some(seq) = payload.sequence
+                {
+                    seen.push(seq);
+                }
+            }
+        }
+        assert!(
+            seen.contains(&100) && seen.contains(&102),
+            "fragments never arrived: {seen:?}"
+        );
+        assert!(!seen.contains(&101), "seq 101 was never sent");
+
+        // The lost fragment must be in the responder cache
+        // for retransmission to be possible: send it once
+        // to a *different* timestamp would pollute the
+        // frame, so instead prove the cache path by
+        // NACKing a packet that was sent (100) and
+        // requiring its retransmission to arrive again.
+        // (A truly lost packet was by definition never
+        // cached; loss on the wire after caching is what
+        // NACK repairs, and the mock network has no loss
+        // knob — this is the honest equivalent.)
+        let before = seen.iter().filter(|seq| **seq == 100).count();
+        assert!(
+            responder.sink.send_nack(&[100]).await,
+            "NACK write refused (no remote video track registered)"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut retransmitted = false;
+        while Instant::now() < deadline && !retransmitted {
+            if let Ok(Some(payload)) =
+                timeout(Duration::from_millis(500), responder.sink.recv()).await
+                && payload.kind == "video"
+                && payload.sequence == Some(100)
+            {
+                retransmitted = true;
+            }
+        }
+        assert!(
+            retransmitted,
+            "NACKed packet was not retransmitted (before={before})"
+        );
+
+        // Real PLI: receiver -> sender local track event.
+        assert!(
+            responder.sink.send_picture_loss_indication().await,
+            "PLI write refused"
+        );
+        let pli = timeout(Duration::from_secs(10), pli_rx.recv()).await;
+        assert!(
+            matches!(pli, Ok(Some(()))),
+            "PLI never reached sender track"
+        );
+
         advancer.abort();
         initiator.pc.close().await.unwrap();
         responder.pc.close().await.unwrap();
@@ -3145,6 +3847,58 @@ mod tests {
         assert_eq!(applied, 1, "no ICE candidate gathered in 5s");
         initiator.close().await.unwrap();
         responder.close().await.unwrap();
+    }
+
+    #[test]
+    fn slice7_nack_pairs_exact_cover_across_wrap() {
+        let decode = |missing: &[u16]| {
+            let mut named: Vec<u16> = Vec::new();
+            for pair in nack_pairs(missing) {
+                named.push(pair.packet_id);
+                for offset in 1..=16u16 {
+                    if pair.lost_packets & (1u16 << (offset - 1)) != 0 {
+                        named.push(pair.packet_id.wrapping_add(offset));
+                    }
+                }
+            }
+            named.sort_unstable();
+            named
+        };
+        // Wrap-crossing run groups under the pre-wrap base.
+        let pairs = nack_pairs(&[65534, 65535, 0, 1, 3]);
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(pairs[0].packet_id, 65534);
+        assert_eq!(
+            decode(&[65534, 65535, 0, 1, 3]),
+            vec![0, 1, 3, 65534, 65535]
+        );
+        // Duplicates collapse; gaps stay gaps; empty is empty.
+        assert_eq!(decode(&[10, 10, 12, 40]), vec![10, 12, 40]);
+        assert!(nack_pairs(&[]).is_empty());
+        // Bounded report even for a crafted huge list.
+        let huge: Vec<u16> = (0..5000).collect();
+        assert!(decode(&huge).len() <= 512);
+    }
+
+    #[test]
+    fn slice7_pli_claim_is_per_source_ssrc() {
+        let sink = RemoteTrackSink::new();
+        assert!(sink.claim_pli(Some(111), 10_000, 1_000));
+        // Same stream inside the interval: throttled.
+        assert!(!sink.claim_pli(Some(111), 10_500, 1_000));
+        // A different group source/leg is not starved by it.
+        assert!(sink.claim_pli(Some(222), 10_500, 1_000));
+        // After the interval the first stream may PLI again.
+        assert!(sink.claim_pli(Some(111), 11_000, 1_000));
+    }
+
+    #[tokio::test]
+    async fn slice7_feedback_without_track_or_ssrc_is_refused() {
+        let sink = RemoteTrackSink::new();
+        assert!(!sink.send_picture_loss_indication_for(Some(123)).await);
+        assert!(!sink.send_nack_for(Some(123), &[1]).await);
+        assert!(!sink.send_picture_loss_indication_for(Some(0)).await);
+        assert!(!sink.send_nack_for(None, &[]).await);
     }
 
     #[test]

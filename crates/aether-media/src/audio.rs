@@ -49,6 +49,79 @@ const CAPTURE_CHANNEL_CHUNKS: usize = 50;
 /// memory without bound.
 const MAX_PLAYBACK_SECONDS: usize = 2;
 
+// slice7: loss-driven Opus encoder policy, pure so the
+// table is unit-testable without libopus state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpusLossSettings {
+    /// Expected packet-loss percent handed to libopus.
+    pub expected_loss_percent: u8,
+    /// In-band FEC on (any expected loss).
+    pub inband_fec: bool,
+    /// DTX on (clean link only).
+    pub dtx: bool,
+    /// Encoder complexity 0..=10.
+    pub complexity: i32,
+}
+
+/// slice7: map a loss estimate (percent) to encoder
+/// settings. FEC from the first percent of expected loss;
+/// DTX only while loss is negligible (<2%); complexity
+/// steps down as loss climbs.
+#[must_use]
+pub const fn opus_loss_settings(percent: u8) -> OpusLossSettings {
+    let percent = if percent > 100 { 100 } else { percent };
+    OpusLossSettings {
+        expected_loss_percent: percent,
+        inband_fec: percent > 0,
+        dtx: percent < 2,
+        complexity: match percent {
+            0..=4 => 10,
+            5..=9 => 8,
+            10..=19 => 6,
+            _ => 4,
+        },
+    }
+}
+
+/// slice7: loss permille -> expected-loss percent for the
+/// encoder. Unknown loss (`None`: no receiver report yet, or
+/// counters reset) must NOT read as a clean link — that
+/// turned FEC off and DTX on exactly when the link state
+/// was unproven. Hold the last measured percent instead;
+/// the caller seeds it with a protective non-zero value so
+/// the first packets of a call carry FEC until a report
+/// proves the link clean. Rounding, not truncation: 15
+/// permille is 2% expected loss, not 1%.
+#[must_use]
+pub fn opus_loss_percent(loss_permille: Option<u16>, last_percent: u8) -> u8 {
+    match loss_permille {
+        Some(permille) => u8::try_from(((u32::from(permille) + 5) / 10).min(100)).unwrap_or(100),
+        None => last_percent.min(100),
+    }
+}
+
+/// slice7: AAudio route-reopen policy (pure, host-tested;
+/// the Android backend is not compiled on the host). A
+/// preferred-device generation change makes a reopen due,
+/// but a failed reopen must back off instead of retrying
+/// the full stream-open ladder on every 20 ms frame (mic)
+/// or stamping the generation and never retrying (speaker
+/// — the old code did one in each direction, so a route
+/// change could either stall capture or silently stay on
+/// the old device for the rest of the call).
+#[must_use]
+pub fn route_reopen_due(
+    opened_generation: u64,
+    preferred_generation: u64,
+    now_millis: u64,
+    next_retry_millis: u64,
+) -> bool {
+    opened_generation != preferred_generation && now_millis >= next_retry_millis
+}
+
+/// slice7: backoff after a failed route reopen.
+pub const ROUTE_REOPEN_BACKOFF_MILLIS: u64 = 1_000;
+
 /// Opus encoder + decoder pair.
 pub struct OpusAudio {
     encoder: Encoder,
@@ -114,9 +187,37 @@ impl OpusAudio {
         &mut self,
         percent: u8,
     ) -> std::result::Result<(), opus::Error> {
-        let percent = i32::from(percent.min(100));
-        self.encoder.set_packet_loss_perc(percent)?;
-        self.encoder.set_inband_fec(percent > 0)
+        let settings = opus_loss_settings(percent);
+        self.encoder
+            .set_packet_loss_perc(i32::from(settings.expected_loss_percent))?;
+        self.encoder.set_inband_fec(settings.inband_fec)?;
+        // slice7: DTX + complexity follow the same loss
+        // estimate. DTX only on a clean link: with loss,
+        // DTX's sparse packets leave the decoder nothing
+        // to conceal with and talk-spurt starts clip; on a
+        // clean link it saves the uplink for video. (The
+        // mic path's own VAD gate already silences most
+        // pauses; DTX additionally stops Opus spending
+        // bits describing that silence.) Complexity drops
+        // as loss rises: at high loss the encoder CPU is
+        // better spent on FEC redundancy than on squeezing
+        // a clean-channel optimum the link will discard,
+        // and lower complexity also cuts encode latency on
+        // weak phones exactly when the call is struggling.
+        self.encoder.set_dtx(settings.dtx)?;
+        self.encoder.set_complexity(settings.complexity)
+    }
+
+    // slice7: read back the loss-driven encoder settings
+    // (diagnostics + tests): `(fec, dtx, complexity,
+    // expected_loss_percent)`.
+    pub fn loss_settings(&mut self) -> (bool, bool, i32, i32) {
+        (
+            self.encoder.get_inband_fec().unwrap_or(false),
+            self.encoder.get_dtx().unwrap_or(false),
+            self.encoder.get_complexity().unwrap_or(-1),
+            self.encoder.get_packet_loss_perc().unwrap_or(-1),
+        )
     }
 
     /// Encode PCM samples (interleaved i16) into an Opus packet.
@@ -291,13 +392,31 @@ pub trait SpeakerSink: Send + Sync {
 /// Returns `MediaError::AudioUnavailable` when no microphone
 /// exists or it cannot be opened.
 pub fn create_mic() -> Result<Box<dyn MicSource>> {
+    create_mic_named(None)
+}
+
+/// Open the microphone with the enumerated `name` (slice13
+/// Settings picker), or the system default for `None`/empty.
+/// Desktop (cpal) matches the exact enumerated name and
+/// errors when it is gone, so the caller can fall back
+/// honestly. Android exposes no named routing yet and the
+/// Settings picker only offers the system default there, so
+/// a name is never set on Android.
+pub fn create_mic_named(name: Option<&str>) -> Result<Box<dyn MicSource>> {
     #[cfg(target_os = "android")]
     {
+        // slice7: honest — named routing not wired on
+        // Android; never pretend the named device opened.
+        if name.is_some_and(|name| !name.is_empty()) {
+            eprintln!(
+                "aether-media: named mic routing unavailable on Android, using system default"
+            );
+        }
         Ok(Box::new(crate::android_audio::AndroidMic::new()?))
     }
     #[cfg(not(target_os = "android"))]
     {
-        Ok(Box::new(AudioInput::new()?))
+        Ok(Box::new(AudioInput::new_named(name)?))
     }
 }
 
@@ -309,13 +428,23 @@ pub fn create_mic() -> Result<Box<dyn MicSource>> {
 /// Returns `MediaError::AudioUnavailable` when no speaker exists
 /// or it cannot be opened.
 pub fn create_speaker() -> Result<Box<dyn SpeakerSink>> {
+    create_speaker_named(None)
+}
+
+/// Speaker counterpart of [`create_mic_named`].
+pub fn create_speaker_named(name: Option<&str>) -> Result<Box<dyn SpeakerSink>> {
     #[cfg(target_os = "android")]
     {
+        if name.is_some_and(|name| !name.is_empty()) {
+            eprintln!(
+                "aether-media: named speaker routing unavailable on Android, using system default"
+            );
+        }
         Ok(Box::new(crate::android_audio::AndroidSpeaker::new()?))
     }
     #[cfg(not(target_os = "android"))]
     {
-        Ok(Box::new(AudioOutput::new()?))
+        Ok(Box::new(AudioOutput::new_named(name)?))
     }
 }
 
@@ -554,11 +683,29 @@ impl AudioInput {
     /// device exists or it cannot be opened, with the underlying
     /// error text.
     pub fn new() -> Result<Self> {
+        Self::new_named(None)
+    }
+
+    /// Open the input device with the enumerated `name`, or
+    /// the default for `None`/empty (slice13).
+    ///
+    /// # Errors
+    ///
+    /// `AudioUnavailable` when the named device is gone or
+    /// cannot be opened.
+    pub fn new_named(name: Option<&str>) -> Result<Self> {
         let host = cpal::default_host();
-        let Some(device) = host.default_input_device() else {
-            return Err(MediaError::AudioUnavailable(
-                "no default audio input device".to_string(),
-            ));
+        let device = match name.filter(|n| !n.is_empty()) {
+            Some(wanted) => host
+                .input_devices()
+                .ok()
+                .and_then(|mut devices| devices.find(|d| device_name(d).as_deref() == Some(wanted)))
+                .ok_or_else(|| {
+                    MediaError::AudioUnavailable(format!("microphone '{wanted}' is not available"))
+                })?,
+            None => host.default_input_device().ok_or_else(|| {
+                MediaError::AudioUnavailable("no default audio input device".to_string())
+            })?,
         };
         let name = device_name(&device);
         let (capture_tx, capture_rx) = mpsc::sync_channel(CAPTURE_CHANNEL_CHUNKS);
@@ -663,11 +810,29 @@ impl AudioOutput {
     /// device exists or it cannot be opened, with the underlying
     /// error text.
     pub fn new() -> Result<Self> {
+        Self::new_named(None)
+    }
+
+    /// Open the output device with the enumerated `name`, or
+    /// the default for `None`/empty (slice13).
+    ///
+    /// # Errors
+    ///
+    /// `AudioUnavailable` when the named device is gone or
+    /// cannot be opened.
+    pub fn new_named(name: Option<&str>) -> Result<Self> {
         let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            return Err(MediaError::AudioUnavailable(
-                "no default audio output device".to_string(),
-            ));
+        let device = match name.filter(|n| !n.is_empty()) {
+            Some(wanted) => host
+                .output_devices()
+                .ok()
+                .and_then(|mut devices| devices.find(|d| device_name(d).as_deref() == Some(wanted)))
+                .ok_or_else(|| {
+                    MediaError::AudioUnavailable(format!("speaker '{wanted}' is not available"))
+                })?,
+            None => host.default_output_device().ok_or_else(|| {
+                MediaError::AudioUnavailable("no default audio output device".to_string())
+            })?,
         };
         let name = device_name(&device);
         let (config, _format) = pick_config(&device, false)?;
@@ -1014,6 +1179,12 @@ mod tests {
         audio.set_bitrate_bps(12_000).unwrap();
         assert_eq!(audio.bitrate_bps(), Some(12_000));
         audio.set_expected_loss_percent(15).unwrap();
+        // slice7: FEC on, DTX off, complexity stepped down.
+        assert_eq!(audio.loss_settings(), (true, false, 6, 15));
+        audio.set_expected_loss_percent(0).unwrap();
+        assert_eq!(audio.loss_settings(), (false, true, 10, 0));
+        audio.set_expected_loss_percent(30).unwrap();
+        assert_eq!(audio.loss_settings(), (true, false, 4, 30));
         // Clamped, never absurd.
         audio.set_bitrate_bps(10_000_000).unwrap();
         assert_eq!(audio.bitrate_bps(), Some(128_000));
@@ -1042,5 +1213,34 @@ mod tests {
         // Still usable afterwards.
         let packet = audio.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
         assert_eq!(audio.decode_frame(&packet).unwrap().len(), 960 * 2);
+    }
+
+    #[test]
+    fn slice7_unknown_loss_holds_last_percent_not_clean() {
+        // Measured loss rounds and clamps.
+        assert_eq!(opus_loss_percent(Some(0), 5), 0);
+        assert_eq!(opus_loss_percent(Some(15), 5), 2);
+        assert_eq!(opus_loss_percent(Some(149), 5), 15);
+        assert_eq!(opus_loss_percent(Some(1000), 5), 100);
+        assert_eq!(opus_loss_percent(Some(u16::MAX), 5), 100);
+        // Unknown loss holds the last measured percent:
+        // FEC stays on, DTX stays off, until a report
+        // proves the link clean.
+        assert_eq!(opus_loss_percent(None, 5), 5);
+        assert!(opus_loss_settings(opus_loss_percent(None, 5)).inband_fec);
+        assert!(!opus_loss_settings(opus_loss_percent(None, 5)).dtx);
+        assert_eq!(opus_loss_percent(None, 200), 100);
+    }
+
+    #[test]
+    fn slice7_route_reopen_backs_off_after_failure() {
+        // No generation change: never due.
+        assert!(!route_reopen_due(3, 3, 10_000, 0));
+        // Generation changed and no backoff pending: due.
+        assert!(route_reopen_due(3, 4, 10_000, 0));
+        // Failed reopen backs off, then retries — it must
+        // neither storm every frame nor give up forever.
+        assert!(!route_reopen_due(3, 4, 10_500, 11_000));
+        assert!(route_reopen_due(3, 4, 11_000, 11_000));
     }
 }

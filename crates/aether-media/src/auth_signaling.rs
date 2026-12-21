@@ -652,7 +652,11 @@ impl SignalingReceiver {
             | CallSignaling::ScreenShare(_)
             | CallSignaling::KeyframeRequest
             | CallSignaling::Hold { .. }
-            | CallSignaling::MediaState { .. } => {}
+            | CallSignaling::MediaState { .. }
+            // slice6
+            | CallSignaling::MediaChangeRequest { .. }
+            | CallSignaling::MediaChangeResponse { .. }
+            | CallSignaling::SteppedAway(_) => {}
         }
         Ok(VerifiedSignaling {
             payload: envelope.payload.clone(),
@@ -732,7 +736,12 @@ impl SignalingReceiver {
             | CallSignaling::ScreenShare(_)
             | CallSignaling::KeyframeRequest
             | CallSignaling::Hold { .. }
-            | CallSignaling::MediaState { .. } => {
+            | CallSignaling::MediaState { .. }
+            // slice6: consent/stepped-away bind to the live
+            // offer like other in-call state.
+            | CallSignaling::MediaChangeRequest { .. }
+            | CallSignaling::MediaChangeResponse { .. }
+            | CallSignaling::SteppedAway(_) => {
                 // Bound to the latest offer, or to either
                 // side's latest offer during glare (each side
                 // trickles bound to its own offer until the
@@ -935,7 +944,11 @@ fn validate_payload_size(payload: &CallSignaling) -> Result<()> {
         | CallSignaling::Hold { .. }
         | CallSignaling::ScreenShare(_)
         | CallSignaling::KeyframeRequest
-        | CallSignaling::MediaState { .. } => {}
+        | CallSignaling::MediaState { .. }
+        // slice6
+        | CallSignaling::MediaChangeRequest { .. }
+        | CallSignaling::MediaChangeResponse { .. }
+        | CallSignaling::SteppedAway(_) => {}
     }
     Ok(())
 }
@@ -998,7 +1011,11 @@ fn validate_payload(payload: &CallSignaling) -> Result<()> {
         | CallSignaling::Hold { .. }
         | CallSignaling::ScreenShare(_)
         | CallSignaling::KeyframeRequest
-        | CallSignaling::MediaState { .. } => Ok(()),
+        | CallSignaling::MediaState { .. }
+        // slice6
+        | CallSignaling::MediaChangeRequest { .. }
+        | CallSignaling::MediaChangeResponse { .. }
+        | CallSignaling::SteppedAway(_) => Ok(()),
     }
 }
 
@@ -1172,6 +1189,24 @@ fn canonical_bytes(envelope: &AuthenticatedSignaling) -> Vec<u8> {
         CallSignaling::MediaState { muted, video_on } => {
             field(b"media-state");
             field(&[u8::from(*muted), u8::from(*video_on)]);
+        }
+        // slice6: consent + stepped-away are MAC/signature
+        // covered exactly like every other payload.
+        CallSignaling::MediaChangeRequest { request_id } => {
+            field(b"media-change-request");
+            field(request_id.as_bytes());
+        }
+        CallSignaling::MediaChangeResponse {
+            request_id,
+            accepted,
+        } => {
+            field(b"media-change-response");
+            field(request_id.as_bytes());
+            field(&[u8::from(*accepted)]);
+        }
+        CallSignaling::SteppedAway(away) => {
+            field(b"stepped-away");
+            field(&[u8::from(*away)]);
         }
     }
     out

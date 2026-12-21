@@ -35,10 +35,11 @@
 //!   the same pipeline sender / remote-video branch; until a
 //!   device proves otherwise in the capability probe, Android
 //!   video falls back to capture/preview only. A lost
-//!   keyframe is recovered by asking the sender for one
-//!   (`CallSignaling::KeyframeRequest`, the PLI/FIR
-//!   mechanism over the authenticated signalling channel,
-//!   throttled both ways in `pipeline.rs`), with the
+//!   keyframe is recovered by real RTCP PLI/NACK
+//!   (slice7: assembler-generated, responder cache in the
+//!   interceptor chain) with `CallSignaling::KeyframeRequest`
+//!   over the authenticated signalling channel as fallback,
+//!   throttled both ways in `pipeline.rs`, with the
 //!   encoder's periodic keyframe (every 5 s on desktop,
 //!   every 1 s on Android) as backstop.
 //!
@@ -115,6 +116,7 @@ pub mod relay_tree;
 pub mod rotation;
 pub mod rtp_pacer;
 pub mod sframe;
+pub mod vp8_reorder; // slice7:
 
 /// Secret buffers handed across this crate's API boundary are
 /// wrapped so they are wiped on drop; re-exported so callers
@@ -136,6 +138,10 @@ pub mod webrtc;
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)] // AAudio/JNI FFI boundary
 pub mod android_audio;
+#[cfg(target_os = "android")]
+pub use android_audio::{
+    set_preferred_input_device_id, set_preferred_output_device_id, voice_audio_diagnostics,
+}; // slice7:
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)] // Camera2/JNI FFI boundary
 pub mod android_camera;
@@ -162,8 +168,23 @@ pub use android_vp8::{
     parse_vp8_keyframe_dimensions, vp8_encoder_supported,
 };
 pub use audio::{
-    AUDIO_FRAME_MILLIS, AudioDevice, AudioInput, AudioOutput, MicSource, OPUS_SAMPLE_RATE,
-    OpusAudio, SpeakerSink, create_mic, create_speaker, list_input_devices, list_output_devices,
+    AUDIO_FRAME_MILLIS,
+    AudioDevice,
+    AudioInput,
+    AudioOutput,
+    MicSource,
+    OPUS_SAMPLE_RATE,
+    OpusAudio,
+    OpusLossSettings,
+    SpeakerSink,
+    create_mic,
+    create_mic_named, // slice13
+    create_speaker,
+    create_speaker_named, // slice13
+    list_input_devices,
+    list_output_devices,
+    opus_loss_percent,
+    opus_loss_settings, // slice7:
 };
 pub use audio_quality::{
     EchoSuppressor, FRAME_MILLIS, JitterBuffer, JitterStats, MAX_CONCEAL_FRAMES, MAX_PEER_GAIN,
@@ -177,10 +198,12 @@ pub use auth_signaling::{
     sdp_with_direct_pq_media,
 };
 pub use call::{
-    CallCause, CallDirection, CallId, CallSession, CallState, GlareDecision, IncomingDecision,
-    LegOutcome, MediaKind, RING_TIMEOUT_MILLIS, SubcallAggregate, aggregate_subcalls,
-    incoming_decision, ring_timeout_expired,
-};
+    CallCause, CallDirection, CallId, CallSession, CallState, EscalationPlan, GlareDecision,
+    IncomingDecision, LegOutcome, MEDIA_CHANGE_CONSENT_TIMEOUT_MILLIS, MediaChangeConsent,
+    MediaChangeDecision, MediaKind, RECONNECT_TIMEOUT_MILLIS, RING_TIMEOUT_MILLIS,
+    RenegotiationDecision, RenegotiationKind, RenegotiationQueue, SubcallAggregate, TransportState,
+    aggregate_subcalls, incoming_decision, plan_detach, plan_escalation, ring_timeout_expired,
+}; // slice6
 pub use capture::{
     CaptureError, ChannelScreenCapture, ScreenCapture, ScreenCaptureAdapter, VideoCapture,
     create_camera, create_camera_back, create_screen_capture, list_cameras, list_screens,
@@ -197,8 +220,9 @@ pub use gifs::{
 };
 pub use group_call::{
     AUDIO_STREAM_BITRATE_BPS, GroupCallEvent, GroupCallKind, GroupCallSession, GroupCallSignal,
-    LegState, Participant, SPEAKER_HOLD_MILLIS, SPEAKING_LEVEL_THRESHOLD, VIDEO_STREAM_BITRATE_BPS,
-};
+    LegState, ModerationOrder, Participant, ParticipantPresence, SPEAKER_HOLD_MILLIS,
+    SPEAKING_LEVEL_THRESHOLD, VIDEO_STREAM_BITRATE_BPS,
+}; // slice6
 pub use group_mix::{AudioMixer, MIXER_QUEUE_FRAMES, TileStore, rms_level};
 pub use mesh_budget::{
     LEG_AUDIO_RESERVE_BPS, LegDemand, LegHealth, MESH_HEADROOM_PERMILLE, MeshBudget,
@@ -265,13 +289,30 @@ pub use voice_note::{
     WAVEFORM_BUCKET_SAMPLES, WAVEFORM_BUCKETS_PER_SECOND, open_voice_speaker, waveform_peaks,
 };
 pub use voice_processing::{
-    GATE_FLOOR_GAIN, LIMITER_CEILING, MAX_AGC_GAIN, MIN_AGC_GAIN, TARGET_RMS, VAD_HANGOVER_FRAMES,
-    VoiceFrameInfo, VoiceProcessor, frame_rms, zero_crossing_rate,
+    GATE_FLOOR_GAIN,
+    LIMITER_CEILING,
+    MAX_AGC_GAIN,
+    MIN_AGC_GAIN,
+    TARGET_RMS,
+    VAD_HANGOVER_FRAMES,
+    VoiceFrameInfo,
+    VoiceProcessingToggles,
+    VoiceProcessor,
+    frame_rms,
+    zero_crossing_rate, // slice7:
 };
 #[cfg(not(target_os = "android"))]
 pub use vp8::{
     EncodedVp8Frame, VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8DecodeError, Vp8Decoder,
     Vp8Encoder, Vp8FrameAssembler, rgba_to_i420,
+};
+pub use vp8_reorder::{
+    // slice7:
+    AssembledFrame,
+    ReorderOutput,
+    ReorderStats,
+    Vp8ReorderAssembler,
+    Vp8ReorderConfig,
 };
 pub use vpn::{
     FLAG_EXIT, Ipv4Info, MAX_DATAGRAMS_PER_KEY, MeshVpn, VPN_HEADER_LEN, VPN_MAGIC, VPN_MTU,
@@ -279,12 +320,31 @@ pub use vpn::{
     parse_ipv4, virtual_ip_for_peer,
 };
 pub use webrtc::{
-    CallEventHandler, CallSignaling, DEFAULT_STUN_URLS, IceConfig, OPT_IN_STUN_URL,
-    RemoteTrackPayload, RemoteTrackSink, SdpOffer, TurnConfig, add_audio_track, add_video_track,
-    collect_counter_snapshot, create_answer, create_ice_restart_offer, create_offer,
-    create_peer_connection, create_peer_connection_configured, create_peer_connection_with_sink,
-    handle_answer, handle_ice_candidate, remote_ice_candidate_allowed, rollback_local_offer,
-    run_adaptive_loop, set_remote_offer,
+    CallEventHandler,
+    CallSignaling,
+    DEFAULT_STUN_URLS,
+    IceConfig,
+    OPT_IN_STUN_URL,
+    RemoteTrackPayload,
+    RemoteTrackSink,
+    SdpOffer,
+    TurnConfig,
+    add_audio_track,
+    add_video_track,
+    collect_counter_snapshot,
+    create_answer,
+    create_ice_restart_offer,
+    create_offer,
+    create_peer_connection,
+    create_peer_connection_configured,
+    create_peer_connection_configured_with_transport,
+    create_peer_connection_with_sink, // slice6
+    handle_answer,
+    handle_ice_candidate,
+    remote_ice_candidate_allowed,
+    rollback_local_offer,
+    run_adaptive_loop,
+    set_remote_offer,
 };
 
 /// Errors returned by this crate.

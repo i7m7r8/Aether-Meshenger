@@ -37,21 +37,25 @@
 //!   produces a fake frame.
 //!
 //! Keyframe recovery (the PLI/FIR mechanism, carried over
-//! the authenticated call-signalling channel instead of
-//! RTCP): a receiver whose decoder drops interframes for
-//! want of a keyframe reports it through
-//! [`MediaPipeline::take_keyframe_request_due`] (throttled),
-//! the app sends `CallSignaling::KeyframeRequest`, and the
-//! sender's [`MediaPipeline::request_local_keyframe`] forces
-//! the next encoded frame to be a keyframe — recovery in
-//! one round trip instead of waiting out the encoder's
-//! periodic keyframe (every 5 s on desktop, every 1 s on
-//! Android, still the backstop). The remote
-//! frame assembler also frames on the VP8 S bit, not the RTP
-//! marker bit (the sink does not carry it), so each remote frame
-//! is delivered one frame late and the final frame before hangup
-//! is dropped. Audio over WebRTC is complete; video transport
-//! is real on desktop and on Android.
+//! slice7 RTCP feedback, with the authenticated
+//! call-signalling channel as fallback): the
+//! sequence/timestamp/marker-aware VP8 assembler
+//! (`vp8_reorder`) NACKs missing fragments (responder
+//! cache retransmits) and PLIs when a frame is abandoned
+//! past the reorder deadline; the sender's PLI pump calls
+//! [`MediaPipeline::request_local_keyframe`]. A receiver
+//! whose decoder drops interframes also reports through
+//! [`MediaPipeline::take_keyframe_request_due`] (throttled)
+//! and the app sends `CallSignaling::KeyframeRequest` —
+//! recovery in one round trip instead of waiting out the
+//! encoder's periodic keyframe (every 5 s on desktop,
+//! every 1 s on Android, still the backstop). RTCP
+//! feedback is direct-leg only: relay-forwarded sources
+//! share a leg track/SSRC with multiplexed per-source
+//! sequence counters, so NACK/PLI there would be
+//! misattributed (see `route_remote_video`). Audio over
+//! WebRTC is complete; video transport is real on
+//! desktop and on Android.
 //!
 //! When a backend is missing (no microphone, no speaker, no
 //! camera), that leg is skipped and the failure is recorded in
@@ -76,7 +80,15 @@ use crate::android_vp8::{
     parse_vp8_keyframe_dimensions,
 };
 use crate::audio::{
-    MicSource, OPUS_SAMPLE_RATE, OpusAudio, SpeakerSink, create_mic, create_speaker,
+    MicSource,
+    OPUS_SAMPLE_RATE,
+    OpusAudio,
+    SpeakerSink,
+    create_mic,
+    create_mic_named,
+    create_speaker,
+    create_speaker_named,
+    opus_loss_percent, // slice7:
 };
 use crate::audio_quality::{
     EchoSuppressor, JitterBuffer, JitterStats, Playout, apply_gain_ramp, clamp_gain,
@@ -92,12 +104,13 @@ use crate::sframe::{SframeAuthorshipConfig, SframeContext};
 #[cfg(target_os = "android")]
 use crate::video::rgba_to_i420;
 use crate::video::{VideoConfig, VideoFrame};
-use crate::voice_processing::VoiceProcessor;
+use crate::voice_processing::{VoiceProcessingToggles, VoiceProcessor}; // slice7:
 #[cfg(not(target_os = "android"))]
 use crate::vp8::{
     VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8DecodeError, Vp8Decoder, Vp8Encoder,
     Vp8FrameAssembler,
 };
+use crate::vp8_reorder::Vp8ReorderAssembler; // slice7:
 use crate::webrtc::{RemoteTrackPayload, RemoteTrackSink};
 
 /// RTP payload type for Opus in the default codec set.
@@ -184,6 +197,16 @@ pub struct PipelineConfig {
     /// one (Android's `MediaProjection` bridge). `None` means the
     /// default [`create_screen_capture`] (desktop xcap).
     pub screen_capture_factory: Option<ScreenCaptureFactory>,
+    // slice7: user voice-processing toggles + selected
+    // camera, consumed by the mic/video loops (settings
+    // device/voice pickers were dead code before this).
+    pub voice_processing: VoiceProcessingToggles,
+    pub camera_index: u32,
+    /// slice13: enumerated mic/speaker names from Settings
+    /// (empty = system default). A named device that is gone
+    /// falls back to the default with a recorded warning.
+    pub mic_name: String,
+    pub speaker_name: String,
 }
 
 impl Default for PipelineConfig {
@@ -193,6 +216,10 @@ impl Default for PipelineConfig {
             video_enabled: true,
             video_track: None,
             screen_capture_factory: None,
+            voice_processing: VoiceProcessingToggles::default(), // slice7:
+            camera_index: 0,                                     // slice7:
+            mic_name: String::new(),                             // slice13
+            speaker_name: String::new(),                         // slice13
         }
     }
 }
@@ -317,6 +344,10 @@ pub struct PipelineStats {
     /// Remote packets dropped as exact duplicates (the same
     /// packet arriving direct and via volunteer relay).
     pub duplicate_remote_packets: u64,
+    // slice7: RTCP PLI sent to a remote video sender /
+    // received from a peer (real RTCP, not signalling).
+    pub pli_sent: u64,
+    pub pli_received: u64,
 }
 
 /// The adaptation decision currently applied to this
@@ -345,6 +376,14 @@ pub struct MediaPipeline {
     /// muting never stops the mic being drained.
     mute_lock: std::sync::Mutex<()>,
     camera_off: Arc<AtomicBool>,
+    // slice6: full media gate (connected ∧ active ∧ ¬hold
+    /// ∧ transport Live), computed by the call core and
+    /// pushed here; capture loops send nothing while shut,
+    /// whatever the individual mute/camera flags say.
+    media_gate_open: Arc<AtomicBool>,
+    // slice6: video thread started (at start, or later by
+    /// `enable_video` after add-video consent).
+    video_thread_started: AtomicBool,
     screen_sharing: Arc<AtomicBool>,
     local_preview: Arc<Mutex<Option<VideoFrame>>>,
     remote_video: Arc<Mutex<Option<VideoFrame>>>,
@@ -481,6 +520,13 @@ pub struct MediaPipeline {
     tap_video_sequence: AtomicU64,
     relay_tap_packets: AtomicU64,
     duplicate_remote_packets: AtomicU64,
+    voice_processing: Mutex<VoiceProcessingToggles>, // slice7:
+    pli_sent: AtomicU64,                             // slice7:
+    pli_received: AtomicU64,                         // slice7:
+    /// slice7: tracks (by `Arc` identity) that already
+    /// have a PLI-receive pump, so re-adding a fan-out leg
+    /// cannot stack pumps that double-count PLIs.
+    pli_pump_tracks: Mutex<std::collections::BTreeSet<usize>>,
     /// Remote sink clone for relay injection
     /// ([`Self::inject_remote_media`]).
     remote_sink: Mutex<Option<RemoteTrackSink>>,
@@ -505,12 +551,15 @@ struct FanoutAudioTrack {
 struct RelayState {
     local_id: String,
     neighbors: std::collections::BTreeSet<String>,
-    /// Signed-roster remote peer ids allowed as media
-    /// sources. Empty = app has not supplied a roster
-    /// (legacy/test arming); the app always supplies one,
-    /// so an invented/left source id is refused before it
-    /// can allocate decoder/replay/sequence state or be
-    /// forwarded around the tree.
+    /// Media-source peer ids the app currently allows
+    /// (joined, present participants — see
+    /// `GroupCallSession::media_source_peer_ids` in
+    /// `group_call.rs`). While relay mode is armed an
+    /// empty roster allows *nobody*: fail closed, never a
+    /// legacy fall-back to trusting the leg peer. An
+    /// invented/left/stepped-away source id is refused
+    /// before it can allocate decoder/replay/sequence
+    /// state or be forwarded around the tree.
     roster: std::collections::BTreeSet<String>,
     sequences: std::collections::BTreeMap<(String, String, String), u16>,
     /// `SFrame` E2E context for this group call, when the
@@ -536,6 +585,36 @@ struct RelayState {
     /// other's state rather than sealing one call's media
     /// under another call's key or source id.
     direct: Option<(String, String)>,
+}
+
+impl RelayState {
+    /// slice6-falsify-fix (P0-3): the single source gate
+    /// for both decode (`open_remote_codec`) and relay
+    /// forwarding (`forward_relay_packet`).
+    ///
+    /// Relay armed (`local_id` set): the source must be on
+    /// the app-supplied allowed-source roster, *including
+    /// when the source is the leg peer itself*. The old
+    /// `source == leg_peer` unconditional pass let a
+    /// stepped-away / detached / reconnecting / kicked
+    /// neighbour keep injecting and being forwarded under
+    /// its own tag after `media_source_peer_ids` had
+    /// already excluded it — the roster gate was bypassed
+    /// by exactly the peer it most needed to stop.
+    ///
+    /// Relay unarmed is the explicit 1:1 exception: there
+    /// is no roster, the only possible author is the leg
+    /// peer, and a tagged source naming anyone else is an
+    /// injection attempt. (Direct-SFrame 1:1 mode is
+    /// checked separately in `open_remote_codec` and never
+    /// reaches this gate.)
+    fn source_allowed(&self, leg_peer: &str, source: &str) -> bool {
+        if self.local_id.is_empty() {
+            source == leg_peer
+        } else {
+            source != self.local_id && self.roster.contains(source)
+        }
+    }
 }
 
 /// One extra video track in the group fan-out, with its own
@@ -577,6 +656,12 @@ impl MediaPipeline {
             muted: Arc::new(AtomicBool::new(false)),
             mute_lock: std::sync::Mutex::new(()),
             camera_off: Arc::new(AtomicBool::new(false)),
+            // slice6-falsify-fix: gate starts SHUT. The old
+            // default-open let capture send from pipeline
+            // birth until the first poll pushed a verdict
+            // (pre-connect / hold / stepped-away leak).
+            media_gate_open: Arc::new(AtomicBool::new(false)),
+            video_thread_started: AtomicBool::new(false), // slice6
             screen_sharing: Arc::new(AtomicBool::new(false)),
             local_preview: Arc::new(Mutex::new(None)),
             remote_video: Arc::new(Mutex::new(None)),
@@ -640,6 +725,10 @@ impl MediaPipeline {
             tap_video_sequence: AtomicU64::new(0),
             relay_tap_packets: AtomicU64::new(0),
             duplicate_remote_packets: AtomicU64::new(0),
+            voice_processing: Mutex::new(VoiceProcessingToggles::default()), // slice7:
+            pli_sent: AtomicU64::new(0),                                     // slice7:
+            pli_received: AtomicU64::new(0),                                 // slice7:
+            pli_pump_tracks: Mutex::new(std::collections::BTreeSet::new()),  // slice7:
             remote_sink: Mutex::new(None),
         }
     }
@@ -656,7 +745,28 @@ impl MediaPipeline {
         sink: RemoteTrackSink,
         config: PipelineConfig,
     ) -> Arc<Self> {
+        // slice6-falsify-fix: no verdict supplied = shut.
+        Self::start_with_media_gate(runtime, audio_track, sink, config, false).await
+    }
+
+    /// slice6-falsify-fix: start with the call core's gate
+    /// verdict installed BEFORE any capture thread spawns,
+    /// so a flowing call does not flap and a shut call
+    /// never sends a birth frame.
+    pub async fn start_with_media_gate(
+        runtime: &tokio::runtime::Handle,
+        audio_track: Arc<TrackLocalStaticRTP>,
+        sink: RemoteTrackSink,
+        config: PipelineConfig,
+        media_gate_open: bool,
+    ) -> Arc<Self> {
         let pipeline = Arc::new(Self::new_idle());
+        pipeline
+            .media_gate_open
+            .store(media_gate_open, Ordering::Release);
+        if let Ok(mut guard) = pipeline.voice_processing.lock() {
+            *guard = config.voice_processing; // slice7:
+        }
         if let Ok(mut guard) = pipeline.runtime.lock() {
             *guard = Some(runtime.clone());
         }
@@ -670,9 +780,23 @@ impl MediaPipeline {
                 if let Ok(mut guard) = pipeline.primary_video_track.lock() {
                     *guard = Some((Arc::clone(video_track), ssrc));
                 }
+                // slice7: PLI-receive pump for the primary leg.
+                pipeline.spawn_pli_pump(runtime, Arc::clone(video_track));
             }
         }
-        let speaker: Option<Arc<dyn SpeakerSink>> = match create_speaker() {
+        // slice13: Settings speaker choice, default fallback.
+        let speaker_result =
+            create_speaker_named(Some(config.speaker_name.as_str())).or_else(|error| {
+                if config.speaker_name.is_empty() {
+                    Err(error)
+                } else {
+                    pipeline.set_error(format!(
+                        "chosen speaker unavailable ({error}); using system default"
+                    ));
+                    create_speaker()
+                }
+            });
+        let speaker: Option<Arc<dyn SpeakerSink>> = match speaker_result {
             Ok(speaker) => {
                 pipeline.has_speaker.store(true, Ordering::Release);
                 Some(Arc::from(speaker))
@@ -721,7 +845,18 @@ impl MediaPipeline {
             }
         }
         // Microphone thread: capture -> Opus encode -> RTP.
-        match create_mic() {
+        // slice13: Settings mic choice, default fallback.
+        let mic_result = create_mic_named(Some(config.mic_name.as_str())).or_else(|error| {
+            if config.mic_name.is_empty() {
+                Err(error)
+            } else {
+                pipeline.set_error(format!(
+                    "chosen microphone unavailable ({error}); using system default"
+                ));
+                create_mic()
+            }
+        });
+        match mic_result {
             Ok(mic) => {
                 pipeline.has_mic.store(true, Ordering::Release);
                 let pipeline = Arc::clone(&pipeline);
@@ -737,6 +872,7 @@ impl MediaPipeline {
         }
         // Camera / screen thread.
         if config.video_enabled {
+            pipeline.video_thread_started.store(true, Ordering::Release); // slice6
             let pipeline = Arc::clone(&pipeline);
             // The resolved tier's capture size, not just the
             // named preset: a device-capped tier narrows this
@@ -757,12 +893,22 @@ impl MediaPipeline {
     /// backends `start` opens. Production code never uses this.
     #[cfg(test)]
     pub(crate) fn new_for_test() -> Arc<Self> {
-        Arc::new(Self::new_idle())
+        // slice6-falsify-fix: test pipelines drive the loops
+        // directly and opt into an open gate explicitly;
+        // production `new_idle`/`start` stay shut.
+        let pipeline = Self::new_idle();
+        pipeline.media_gate_open.store(true, Ordering::Release);
+        Arc::new(pipeline)
     }
 
     /// Stop the pipeline: threads and the remote tasks exit on
     /// their own; idempotent.
     pub fn stop(&self) {
+        // slice6-falsify-fix: a stopped pipeline must not
+        // retain an open gate / latched share for any
+        // late loop iteration or reuse check.
+        self.set_media_gate(false);
+        self.set_screen_sharing(false);
         self.stop.store(true, Ordering::Release);
         if let Ok(guard) = self.remote_task.lock()
             && let Some(handle) = guard.as_ref()
@@ -877,15 +1023,238 @@ impl MediaPipeline {
         self.camera_off.load(Ordering::Acquire)
     }
 
-    /// Switch the video source between camera and screen share.
-    pub fn set_screen_sharing(&self, sharing: bool) {
+    // slice6: push the call core's media gate. While shut
+    /// (hold, stepped away, reconnecting, not connected)
+    /// mic and camera capture send nothing.
+    /// Set whether capture media may flow at all.
+    pub fn set_media_gate(&self, open: bool) {
+        // slice6-falsify-fix: serialise the flip with the
+        // mic/video send critical sections (same lock as
+        // mute). Without it a gate closing between the
+        // loop's check and `write_rtp` let one last packet
+        // out after hold/stepped-away returned.
+        let _gate = self
+            .mute_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.media_gate_open.store(open, Ordering::Release);
+    }
+
+    /// Whether the media gate is open.
+    #[must_use]
+    pub fn media_gate_open(&self) -> bool {
+        self.media_gate_open.load(Ordering::Acquire)
+    }
+
+    // slice6: start the camera/screen thread on a pipeline
+    /// that began audio-only (add-video consent accepted).
+    /// Idempotent: a second call changes nothing. The
+    /// track must already be added to the peer connection;
+    /// renegotiation is the caller's job.
+    /// Enable video sending mid-call. Returns whether this
+    /// call started the video thread.
+    pub async fn enable_video(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        track: Arc<TrackLocalStaticRTP>,
+        mut config: PipelineConfig,
+    ) -> bool {
+        if self.is_stopped() || self.video_thread_started.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
+        if let Ok(mut guard) = self.primary_video_track.lock() {
+            *guard = Some((Arc::clone(&track), ssrc));
+        }
+        // slice7: PLI-receive pump for the added-video leg.
+        self.spawn_pli_pump(runtime, Arc::clone(&track));
+        config.video_enabled = true;
+        config.video_track = Some(track);
+        self.set_camera_off(false);
+        let pipeline = Arc::clone(self);
+        let (width, height, fps) = config.video.capture_dimensions();
+        let handle = runtime.clone();
+        std::thread::spawn(move || {
+            video_loop(pipeline, config, width, height, fps, &handle);
+        });
+        true
+    }
+
+    /// Switch the video source between camera and screen
+    /// share. slice6-falsify-fix: starting a share while
+    /// the media gate is shut is refused (not latched), so
+    /// returning from stepped-away/hold cannot resurrect a
+    /// share the roster was told was released. Returns
+    /// whether the requested state is now in effect.
+    pub fn set_screen_sharing(&self, sharing: bool) -> bool {
+        let _gate = self
+            .mute_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sharing && !self.media_gate_open.load(Ordering::Acquire) {
+            return false;
+        }
         self.screen_sharing.store(sharing, Ordering::Release);
+        true
     }
 
     /// Whether screen sharing is on.
     #[must_use]
     pub fn is_screen_sharing(&self) -> bool {
         self.screen_sharing.load(Ordering::Acquire)
+    }
+
+    // slice7: the VP8 assembler abandoned a frame (gap past
+    // the reorder deadline): count the keyframe need (the
+    // app's signalling `KeyframeRequest` fallback reads it
+    // via `take_keyframe_request_due`) and send a real RTCP
+    // PLI naming `media_ssrc` on the leg the frame arrived
+    // on, throttled per source stream inside the sink (one
+    // group leg's PLI must not suppress another's).
+    // `pli_sent` counts PLIs handed to a registered remote
+    // video track; when no track is registered yet the
+    // signalling fallback is the only path and nothing is
+    // counted as sent.
+    pub fn note_video_keyframe_need(
+        self: &Arc<Self>,
+        sink: &RemoteTrackSink,
+        media_ssrc: Option<u32>,
+    ) {
+        self.remote_video_needs_keyframe
+            .fetch_add(1, Ordering::Release);
+        if !sink.claim_pli(
+            media_ssrc,
+            wall_millis(),
+            KEYFRAME_REQUEST_MIN_INTERVAL_MILLIS,
+        ) {
+            return;
+        }
+        let sink = sink.clone();
+        let pipeline = Arc::clone(self);
+        let send = async move {
+            if sink.send_picture_loss_indication_for(media_ssrc).await {
+                pipeline.pli_sent.fetch_add(1, Ordering::Release);
+            }
+        };
+        let runtime = self.runtime.lock().ok().and_then(|guard| guard.clone());
+        match runtime {
+            Some(handle) => {
+                handle.spawn(send);
+            }
+            None => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(send);
+                }
+            }
+        }
+    }
+
+    // slice7: whether relay forwarding can multiplex
+    // several sources onto one leg track/SSRC (roster
+    // beyond a pair). On such a leg every source carries
+    // its own sequence counter on the shared SSRC, and
+    // the rtc NACK responder cache is keyed by
+    // (SSRC, sequence) with a circular buffer that a
+    // foreign source's packet overwrites/clears — a NACK
+    // can retransmit a different source's packet and can
+    // never be attributed safely. NACK is therefore
+    // suppressed on multiplexed legs (PLI for the leg
+    // peer's own stream stays correct and is the repair
+    // path there); 1:1 and two-person group legs keep
+    // full NACK repair. Per-source SSRCs bound in SDP
+    // (one encoding per roster slot + renegotiation on
+    // roster change) are the real fix and need the
+    // signalling design, not a silent SSRC invention the
+    // responder never buffers.
+    fn relay_multiplexed(&self) -> bool {
+        self.relay.lock().is_ok_and(|relay| {
+            relay.roster.len() > 1 || (relay.roster.is_empty() && relay.neighbors.len() > 1)
+        })
+    }
+
+    // slice7: send the assembler's missing-sequence list
+    // as a real RTCP NACK naming `media_ssrc` on the leg
+    // it arrived on (repeat-throttled inside the
+    // assembler), unless the leg is relay-multiplexed
+    // (see `relay_multiplexed`).
+    pub fn send_assembler_nack(
+        self: &Arc<Self>,
+        sink: &RemoteTrackSink,
+        media_ssrc: Option<u32>,
+        missing: Vec<u16>,
+    ) {
+        if missing.is_empty() || self.relay_multiplexed() {
+            return;
+        }
+        let sink = sink.clone();
+        let send = async move {
+            let _ = sink.send_nack_for(media_ssrc, &missing).await;
+        };
+        let runtime = self.runtime.lock().ok().and_then(|guard| guard.clone());
+        match runtime {
+            Some(handle) => {
+                handle.spawn(send);
+            }
+            None => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(send);
+                }
+            }
+        }
+    }
+
+    // slice7: spawn the PLI-receive pump for one local
+    // video track: a peer's RTCP PLI (marked for delivery
+    // by the interceptor chain) forces the next sent frame
+    // to be a keyframe, rate-limited inside
+    // `request_local_keyframe`. One pump per track (a
+    // re-added fan-out leg must not stack pumps); it exits
+    // when the track unbinds / the pipeline stops. A PLI
+    // naming a different media SSRC is for a relay-
+    // forwarded source, not this encoder: it must not
+    // force a local keyframe (the originator's periodic
+    // keyframe / its own leg's PLI is that repair path),
+    // and it is not counted as received for this stream.
+    // SSRC 0 (unnamed, some stacks) is accepted.
+    pub fn spawn_pli_pump(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        track: Arc<TrackLocalStaticRTP>,
+    ) {
+        use webrtc::media_stream::track_local::TrackLocalEvent;
+        let identity = Arc::as_ptr(&track) as usize;
+        if let Ok(mut guard) = self.pli_pump_tracks.lock() {
+            if !guard.insert(identity) {
+                return;
+            }
+        }
+        let pipeline = Arc::clone(self);
+        runtime.spawn(async move {
+            let own_ssrcs = track.ssrcs().await;
+            while !pipeline.is_stopped() {
+                let Some(event) = track.poll().await else {
+                    break;
+                };
+                if let TrackLocalEvent::OnRtcpPacket(packets) = event
+                    && packets.iter().any(|packet| {
+                        packet
+                            .as_any()
+                            .downcast_ref::<rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+                            .is_some_and(|pli| {
+                                pli.media_ssrc == 0
+                                    || own_ssrcs.is_empty()
+                                    || own_ssrcs.contains(&pli.media_ssrc)
+                            })
+                    })
+                {
+                    pipeline.pli_received.fetch_add(1, Ordering::Release);
+                    pipeline.request_local_keyframe(wall_millis());
+                }
+            }
+            if let Ok(mut guard) = pipeline.pli_pump_tracks.lock() {
+                guard.remove(&identity);
+            }
+        });
     }
 
     /// A peer's authenticated keyframe request arrived
@@ -977,6 +1346,17 @@ impl MediaPipeline {
     #[must_use]
     pub fn remote_video_frame(&self) -> Option<VideoFrame> {
         self.remote_video.lock().ok()?.clone()
+    }
+
+    /// slice12: remote video dimensions without cloning the
+    /// frame (PiP aspect ratio).
+    #[must_use]
+    pub fn remote_video_dimensions(&self) -> Option<(u32, u32)> {
+        self.remote_video
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|frame| (frame.width, frame.height))
     }
 
     /// Generation counter for the latest decoded remote video
@@ -1157,11 +1537,14 @@ impl MediaPipeline {
                 .cloned()
                 .collect();
             let allowed = relay.roster.clone();
-            if !allowed.is_empty() {
-                relay
-                    .sequences
-                    .retain(|(_, source, _), _| allowed.contains(source));
-            }
+            // slice6-falsify-fix: an empty roster while
+            // armed allows nobody (see `source_allowed`),
+            // so its sequence counters are pruned too —
+            // the old non-empty guard kept a departed
+            // source's forwarding state alive indefinitely.
+            relay
+                .sequences
+                .retain(|(_, source, _), _| allowed.contains(source));
         }
     }
 
@@ -1442,17 +1825,19 @@ impl MediaPipeline {
         // Source gate, before any per-source state is
         // allocated downstream (Opus decoder + jitter buffer
         // per audio source, VP8 assembler + decode task per
-        // video source): the leg peer's own stream is always
-        // allowed; any other (forwarded) source must be on
-        // the signed roster of an armed relay. Without this,
-        // one peer could mint unbounded distinct relay tags
-        // and grow those maps/tasks until OOM — in a 1:1 call
-        // (relay unarmed, roster empty) the old check never
-        // fired at all. Forwarded packets arriving in the
-        // brief window before the roster is supplied are
-        // dropped; the stream's next packets pass.
-        let source_allowed =
-            source == leg_peer || (!relay.local_id.is_empty() && relay.roster.contains(source));
+        // video source): see `RelayState::source_allowed`.
+        // Armed relay requires roster membership even for
+        // the leg peer's own stream; only the unarmed 1:1
+        // exception trusts `source == leg_peer`. Without
+        // this, one peer could mint unbounded distinct
+        // relay tags and grow those maps/tasks until OOM,
+        // and a neighbour the roster gate had excluded
+        // (stepped away / detached / reconnecting / left)
+        // could keep decoding into the mix under its own
+        // tag. Packets arriving before the first roster is
+        // supplied are dropped; the stream's next packets
+        // pass once the app arms neighbours + roster.
+        let source_allowed = relay.source_allowed(leg_peer, source);
         if !source_allowed {
             self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
             return None;
@@ -1518,14 +1903,14 @@ impl MediaPipeline {
         let source = source.to_string();
         let targets: Vec<String> = match self.relay.lock() {
             Ok(relay) => {
-                // Only the arriving leg peer's own stream or
-                // a signed-roster source may be amplified
-                // around the tree; an invented source id is
-                // dropped here even before a roster arrives.
-                if relay.local_id.is_empty()
-                    || source == relay.local_id
-                    || (source != from_neighbor && !relay.roster.contains(&source))
-                {
+                // slice6-falsify-fix (P0-3): forwarding uses
+                // the same gate as decode. Relay armed
+                // requires roster membership even when the
+                // source is the arriving leg peer — the old
+                // `source == from_neighbor` pass amplified
+                // an excluded neighbour's media around the
+                // whole tree. Unarmed relay forwards nothing.
+                if relay.local_id.is_empty() || !relay.source_allowed(from_neighbor, &source) {
                     return 0;
                 }
                 relay
@@ -1619,7 +2004,12 @@ impl MediaPipeline {
     /// fan-out: the VP8 encoder runs once per captured frame
     /// and the same fragments are written to every track
     /// (per-track SSRC + sequence).
-    pub async fn add_fanout_video_track(&self, peer_id: &str, track: Arc<TrackLocalStaticRTP>) {
+    pub async fn add_fanout_video_track(
+        self: &Arc<Self>,
+        peer_id: &str,
+        track: Arc<TrackLocalStaticRTP>,
+    ) {
+        // slice7: Arc receiver for the PLI pump
         if !peer_id_ok(peer_id) || self.is_stopped() {
             return;
         }
@@ -1630,6 +2020,10 @@ impl MediaPipeline {
                 return;
             }
             guard.retain(|leg| leg.peer_id != peer_id);
+            // slice7: PLI-receive pump for this fan-out leg.
+            if let Some(runtime) = self.runtime.lock().ok().and_then(|g| g.clone()) {
+                self.spawn_pli_pump(&runtime, Arc::clone(&track));
+            }
             guard.push(FanoutVideoTrack {
                 peer_id: peer_id.to_string(),
                 track,
@@ -1931,6 +2325,8 @@ impl MediaPipeline {
                 .load(Ordering::Acquire),
             relay_tap_packets: self.relay_tap_packets.load(Ordering::Acquire),
             duplicate_remote_packets: self.duplicate_remote_packets.load(Ordering::Acquire),
+            pli_sent: self.pli_sent.load(Ordering::Acquire), // slice7:
+            pli_received: self.pli_received.load(Ordering::Acquire), // slice7:
         }
     }
 
@@ -2101,6 +2497,15 @@ pub(crate) fn mic_loop(
         pipeline.set_error("Opus encoder could not be created".to_string());
         return;
     };
+    // slice7: before any receiver report lands the link
+    // state is unknown, not clean: start protective (FEC
+    // on, DTX off at 5% expected loss, matching the SDP
+    // useinbandfec claim) and let the first measured
+    // report relax it. Starting at 0% left the call's
+    // first seconds — the loss-prone ICE/DTLS warm-up —
+    // with no FEC at all.
+    let mut last_loss_percent: u8 = 5;
+    let _ = opus.set_expected_loss_percent(last_loss_percent);
     let mut sequence: u16 = 0;
     let mut timestamp: u32 = 0;
     // Last adaptive (audio bps, loss %) applied to the Opus
@@ -2109,12 +2514,19 @@ pub(crate) fn mic_loop(
     // VAD + noise gate + AGC state for this mic (see
     // `voice_processing.rs`); lives across frames so the
     // noise floor and gain slew are continuous.
-    let mut voice = VoiceProcessor::new();
+    let toggles = pipeline
+        .voice_processing
+        .lock()
+        .map_or_else(|_| VoiceProcessingToggles::default(), |guard| *guard);
+    let mut voice = VoiceProcessor::with_toggles(toggles); // slice7:
     while !pipeline.is_stopped() {
         if let Some(adaptation) = pipeline.current_adaptation() {
-            let loss_percent = adaptation.loss_permille.map_or(0, |permille| {
-                u8::try_from((permille / 10).min(100)).unwrap_or(100)
-            });
+            // slice7: unknown loss holds the last measured
+            // percent (see `opus_loss_percent`); it must not
+            // reset FEC off / DTX on mid-call whenever a
+            // stats sample has no receiver report.
+            let loss_percent = opus_loss_percent(adaptation.loss_permille, last_loss_percent);
+            last_loss_percent = loss_percent;
             let target = (adaptation.decision.target_audio_bitrate_bps, loss_percent);
             if applied_audio != Some(target) {
                 applied_audio = Some(target);
@@ -2158,8 +2570,8 @@ pub(crate) fn mic_loop(
             .mute_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pipeline.is_muted() {
-            continue;
+        if pipeline.is_muted() || !pipeline.media_gate_open() {
+            continue; // slice6 media gate
         }
         let pcm = resample_to_48k_stereo(&frame, in_rate, in_channels);
         // Normalise to exactly one 20 ms Opus frame first: the
@@ -2175,7 +2587,9 @@ pub(crate) fn mic_loop(
         // (Android call mode) is primary; this is the
         // safety net where there is none, and it leaves
         // uncorrelated near-end speech alone.
-        if let Ok(mut echo) = pipeline.echo.lock() {
+        if toggles.aec
+            && let Ok(mut echo) = pipeline.echo.lock()
+        {
             echo.process(&mut pcm);
         }
         // Voice processing after echo suppression (which
@@ -2429,10 +2843,49 @@ async fn forward_relay_if_enabled(
     }
 }
 
-/// Per-source VP8 assemblers with the bytes fed into the
-/// frame currently being assembled, so assembly can be
-/// capped (see [`route_remote_video`]).
-type AssemblerMap = std::collections::BTreeMap<String, (Vp8FrameAssembler, usize)>;
+// slice7: wall-clock millis for PLI throttling / keyframe
+// request timestamps (the pipeline's other clocks are
+// caller-supplied; RTCP feedback has no caller).
+fn wall_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Per-source VP8 assemblers (slice7): the sequence-aware
+/// assembler for packets carrying RTP header facts, plus
+/// the legacy S-bit assembler for headerless injection
+/// (tests / local relay), with legacy bytes held so
+/// assembly can be capped (see [`route_remote_video`]).
+struct SourceAssembler {
+    seq: Vp8ReorderAssembler,
+    legacy: Vp8FrameAssembler,
+    legacy_bytes: usize,
+    /// SSRC the sequence assembler is synchronised to;
+    /// a change resets it (new sequence space).
+    ssrc: Option<u32>,
+}
+
+impl Default for SourceAssembler {
+    fn default() -> Self {
+        Self {
+            // slice7: PLI re-raise aligned with the
+            // pipeline PLI throttle (1 s), not the
+            // assembler's 500 ms default.
+            seq: Vp8ReorderAssembler::new(crate::vp8_reorder::Vp8ReorderConfig {
+                pli_repeat_ms: KEYFRAME_REQUEST_MIN_INTERVAL_MILLIS,
+                ..crate::vp8_reorder::Vp8ReorderConfig::default()
+            }),
+            legacy: Vp8FrameAssembler::default(),
+            legacy_bytes: 0,
+            ssrc: None,
+        }
+    }
+}
+
+type AssemblerMap = std::collections::BTreeMap<String, SourceAssembler>;
 
 /// Largest VP8 frame assembled from the network. A 4K60
 /// keyframe at the ladder's top bitrate is a few MiB; a
@@ -2440,60 +2893,18 @@ type AssemblerMap = std::collections::BTreeMap<String, (Vp8FrameAssembler, usize
 /// assembler's buffer without bound.
 const MAX_ASSEMBLED_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
-/// Reassemble one remote video payload and route a complete
-/// frame: the leg peer's own frames go to `video_frame_tx`,
-/// a forwarded participant's frames go to their own tile
-/// decode task, spawned on demand.
-fn route_remote_video(
+/// slice7: route one completed VP8 frame: the leg peer's
+/// own frames go to `video_frame_tx`, a forwarded
+/// participant's frames go to their own tile decode task,
+/// spawned on demand.
+fn dispatch_video_frame(
     pipeline: &Arc<MediaPipeline>,
     leg_peer: &str,
     source: &str,
-    codec: &[u8],
-    assemblers: &mut AssemblerMap,
+    frame: Vec<u8>,
     tile_txs: &mut TileTxMap,
     video_frame_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
-    if codec.len() > MAX_PIPELINE_PAYLOAD_BYTES {
-        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
-        return;
-    }
-    if !assemblers.contains_key(source) && assemblers.len() >= MAX_SOURCES_PER_LEG {
-        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
-        return;
-    }
-    pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
-    pipeline
-        .remote_video_bytes
-        .fetch_add(codec.len() as u64, Ordering::Release);
-    // Aggregate cap across sources: per-source caps alone
-    // still allow sources x 8 MiB of partial frames.
-    let total_assembled: usize = assemblers
-        .values()
-        .map(|(_, bytes)| *bytes)
-        .fold(0usize, usize::saturating_add);
-    if total_assembled > MAX_TOTAL_ASSEMBLED_BYTES {
-        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
-        return;
-    }
-    let (assembler, assembled_bytes) = assemblers.entry(source.to_string()).or_default();
-    *assembled_bytes = assembled_bytes.saturating_add(codec.len());
-    if *assembled_bytes > MAX_ASSEMBLED_VIDEO_FRAME_BYTES {
-        // Frame never terminates (or is far larger than any
-        // rung produces): drop the partial frame and the
-        // assembler state with it, count it, and resync on
-        // the next frame start.
-        *assembler = Vp8FrameAssembler::default();
-        *assembled_bytes = 0;
-        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
-        return;
-    }
-    let Some(frame) = assembler.feed(codec) else {
-        return;
-    };
-    // A completed frame was returned: the bytes now held
-    // belong to the next frame, whose first packet is the
-    // one just fed.
-    *assembled_bytes = codec.len();
     if source == leg_peer {
         match video_frame_tx.try_send(frame) {
             Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
@@ -2525,6 +2936,179 @@ fn route_remote_video(
             pipeline
                 .remote_video_decode_dropped
                 .fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Reassemble one remote video payload and route complete
+/// frames. slice7: packets carrying RTP header facts go
+/// through the sequence/timestamp/marker-aware assembler
+/// (reorder buffer + deadline + dup/late drop + gap
+/// detection; an abandoned frame sends a real RTCP PLI on
+/// this leg and counts the signalling-fallback need);
+/// headerless injection keeps the legacy S-bit assembler.
+#[expect(clippy::too_many_arguments)]
+fn route_remote_video(
+    pipeline: &Arc<MediaPipeline>,
+    leg_peer: &str,
+    source: &str,
+    codec: &[u8],
+    rtp: Option<(u16, u32, bool, Option<u32>)>,
+    now_millis: u64,
+    sink: &RemoteTrackSink,
+    assemblers: &mut AssemblerMap,
+    tile_txs: &mut TileTxMap,
+    video_frame_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    if codec.len() > MAX_PIPELINE_PAYLOAD_BYTES {
+        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+        return;
+    }
+    if !assemblers.contains_key(source) && assemblers.len() >= MAX_SOURCES_PER_LEG {
+        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+        return;
+    }
+    pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
+    pipeline
+        .remote_video_bytes
+        .fetch_add(codec.len() as u64, Ordering::Release);
+    // Aggregate cap across sources: per-source caps alone
+    // still allow sources x 8 MiB of partial frames.
+    let total_assembled: usize = assemblers
+        .values()
+        .map(|assembler| {
+            assembler
+                .seq
+                .buffered_bytes()
+                .saturating_add(assembler.legacy_bytes)
+        })
+        .fold(0usize, usize::saturating_add);
+    if total_assembled > MAX_TOTAL_ASSEMBLED_BYTES {
+        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+        return;
+    }
+    let assembler = assemblers.entry(source.to_string()).or_default();
+    let frames = if let Some((sequence, timestamp, marker, ssrc)) = rtp {
+        // slice7: SSRC change = new sequence space; reset
+        // instead of NACKing the old stream's tail forever.
+        if ssrc.is_some() && assembler.ssrc.is_some() && assembler.ssrc != ssrc {
+            assembler.seq.reset();
+        }
+        if ssrc.is_some() {
+            assembler.ssrc = ssrc;
+        }
+        let output = assembler
+            .seq
+            .feed(sequence, timestamp, marker, codec, now_millis);
+        // slice7 feedback attribution: RTCP NACK/PLI only
+        // for the leg peer's own stream. Relay-forwarded
+        // sources share the leg track/SSRC with per-source
+        // sequence counters multiplexed onto it, so a NACK
+        // naming a forwarded source's sequence could make
+        // the responder retransmit a different source's
+        // packet with the same sequence, and a PLI would
+        // force the relay peer's encoder, not the
+        // originator's. Forwarded-source loss therefore
+        // counts the keyframe need (signalling fallback /
+        // periodic keyframe) and sends no misleading RTCP.
+        // One SDP-bound SSRC per source is the real fix
+        // and needs renegotiation design; until then PLI
+        // names the leg peer's own SSRC exactly and NACK
+        // is suppressed on multiplexed legs (see
+        // `relay_multiplexed`).
+        if output.pli_requested {
+            if source == leg_peer {
+                pipeline.note_video_keyframe_need(sink, assembler.ssrc);
+            } else {
+                pipeline
+                    .remote_video_needs_keyframe
+                    .fetch_add(1, Ordering::Release);
+            }
+        }
+        if source == leg_peer && !output.nack.is_empty() {
+            pipeline.send_assembler_nack(sink, assembler.ssrc, output.nack);
+        }
+        output.frames.into_iter().map(|frame| frame.data).collect()
+    } else {
+        assembler.legacy_bytes = assembler.legacy_bytes.saturating_add(codec.len());
+        if assembler.legacy_bytes > MAX_ASSEMBLED_VIDEO_FRAME_BYTES {
+            // Frame never terminates: drop the partial frame
+            // and the assembler state with it, count it, and
+            // resync on the next frame start.
+            assembler.legacy = Vp8FrameAssembler::default();
+            assembler.legacy_bytes = 0;
+            pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+            return;
+        }
+        match assembler.legacy.feed(codec) {
+            Some(frame) => {
+                assembler.legacy_bytes = codec.len();
+                vec![frame]
+            }
+            None => Vec::new(),
+        }
+    };
+    for frame in frames {
+        dispatch_video_frame(pipeline, leg_peer, source, frame, tile_txs, video_frame_tx);
+    }
+}
+
+/// slice7: deadline-poll every source assembler on the
+/// media loops' 20 ms tick, so a gap that outlives the
+/// reorder deadline abandons its frame and PLIs promptly
+/// even when no further packet arrives to notice it.
+fn poll_assemblers(
+    pipeline: &Arc<MediaPipeline>,
+    leg_peer: &str,
+    now_millis: u64,
+    sink: &RemoteTrackSink,
+    assemblers: &mut AssemblerMap,
+    tile_txs: &mut TileTxMap,
+    video_frame_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    let sources: Vec<String> = assemblers.keys().cloned().collect();
+    for source in sources {
+        let Some(assembler) = assemblers.get_mut(&source) else {
+            continue;
+        };
+        let output = assembler.seq.poll(now_millis);
+        // slice7 feedback attribution: RTCP NACK/PLI only
+        // for the leg peer's own stream. Relay-forwarded
+        // sources share the leg track/SSRC with per-source
+        // sequence counters multiplexed onto it, so a NACK
+        // naming a forwarded source's sequence could make
+        // the responder retransmit a different source's
+        // packet with the same sequence, and a PLI would
+        // force the relay peer's encoder, not the
+        // originator's. Forwarded-source loss therefore
+        // counts the keyframe need (signalling fallback /
+        // periodic keyframe) and sends no misleading RTCP.
+        // One SDP-bound SSRC per source is the real fix
+        // and needs renegotiation design; until then PLI
+        // names the leg peer's own SSRC exactly and NACK
+        // is suppressed on multiplexed legs (see
+        // `relay_multiplexed`).
+        if output.pli_requested {
+            if source == leg_peer {
+                pipeline.note_video_keyframe_need(sink, assembler.ssrc);
+            } else {
+                pipeline
+                    .remote_video_needs_keyframe
+                    .fetch_add(1, Ordering::Release);
+            }
+        }
+        if source == leg_peer && !output.nack.is_empty() {
+            pipeline.send_assembler_nack(sink, assembler.ssrc, output.nack);
+        }
+        for frame in output.frames {
+            dispatch_video_frame(
+                pipeline,
+                leg_peer,
+                &source,
+                frame.data,
+                tile_txs,
+                video_frame_tx,
+            );
         }
     }
 }
@@ -2692,6 +3276,12 @@ pub(crate) async fn remote_media_loop(
                         &leg_peer,
                         &source,
                         &codec,
+                        received
+                            .sequence
+                            .zip(received.timestamp)
+                            .map(|(seq, ts)| (seq, ts, received.marker, received.ssrc)),
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        &sink,
                         &mut assemblers,
                         &mut tile_txs,
                         &video_frame_tx,
@@ -2715,6 +3305,16 @@ pub(crate) async fn remote_media_loop(
                     .primary_peer
                     .lock()
                     .map_or_else(|_| String::new(), |guard| guard.clone());
+                // slice7: assembler reorder-deadline poll.
+                poll_assemblers(
+                    &pipeline,
+                    if primary_peer.is_empty() { "primary" } else { &primary_peer },
+                    now_ms,
+                    &sink,
+                    &mut assemblers,
+                    &mut tile_txs,
+                    &video_frame_tx,
+                );
                 let only_source = sources.len() == 1;
                 for (source, state) in &mut sources {
                     let record_stats =
@@ -3067,6 +3667,12 @@ async fn leg_media_loop(
                         &peer_id,
                         &source,
                         &codec,
+                        received
+                            .sequence
+                            .zip(received.timestamp)
+                            .map(|(seq, ts)| (seq, ts, received.marker, received.ssrc)),
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        &sink,
                         &mut assemblers,
                         &mut tile_txs,
                         &video_frame_tx,
@@ -3086,6 +3692,16 @@ async fn leg_media_loop(
             _ = tick.tick() => {
                 #[expect(clippy::cast_possible_truncation)]
                 let now_ms = started.elapsed().as_millis() as u64;
+                // slice7: assembler reorder-deadline poll.
+                poll_assemblers(
+                    &pipeline,
+                    &peer_id,
+                    now_ms,
+                    &sink,
+                    &mut assemblers,
+                    &mut tile_txs,
+                    &video_frame_tx,
+                );
                 for (source, state) in &mut sources {
                     let Some(pcm) = playout_pcm(
                         &pipeline,
@@ -3587,6 +4203,13 @@ fn orient_box_to_frame(
     }
 }
 
+// slice6: whether the video source must be off.
+// Camera-off alone never stops a screen share; a shut
+// media gate stops camera and screen alike.
+fn video_source_off(camera_off: bool, media_gate_open: bool, want_screen: bool) -> bool {
+    !media_gate_open || (camera_off && !want_screen)
+}
+
 /// Video loop: own the camera (or screen) source, keep the
 /// latest frame as the local preview, and switch sources when
 /// the flags change. Runs on a plain thread until `stop` is set.
@@ -3644,7 +4267,17 @@ fn video_loop(
     let mut screen_timeout_reported = false;
     while !pipeline.is_stopped() {
         let want_screen = pipeline.is_screen_sharing();
-        let want_off = pipeline.is_camera_off() && !want_screen;
+        // slice6 completion: camera-off does not stop a
+        // screen share, but the media gate (hold /
+        // stepped-away / reconnecting / not connected)
+        // stops BOTH sources. The old expression let a
+        // share keep capturing and sending through every
+        // gate closure.
+        let want_off = video_source_off(
+            pipeline.is_camera_off(),
+            pipeline.media_gate_open(),
+            want_screen,
+        );
         if want_off {
             if let Some(mut source) = source.take() {
                 source.stop();
@@ -3695,7 +4328,7 @@ fn video_loop(
                     }),
                 }
             } else {
-                create_camera(0)
+                create_camera(config.camera_index) // slice7: selected camera
             };
             match opened.and_then(|mut opened| {
                 // `ScreenCaptureAdapter` forwards width/height away
@@ -3813,7 +4446,23 @@ fn video_loop(
                         if pipeline.take_local_keyframe_request() {
                             sender.request_keyframe();
                         }
-                        sender.send(&pipeline, to_send, &send_config, send_fps, runtime);
+                        // slice6-falsify-fix: recheck the gate
+                        // under the send lock and hold it
+                        // across encode+send, exactly like the
+                        // mic loop: a gate/share flip landing
+                        // during capture must not let this
+                        // frame out after the flip returns.
+                        let _gate = pipeline
+                            .mute_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !video_source_off(
+                            pipeline.is_camera_off(),
+                            pipeline.media_gate_open(),
+                            pipeline.is_screen_sharing(),
+                        ) {
+                            sender.send(&pipeline, to_send, &send_config, send_fps, runtime);
+                        }
                     }
                 }
                 if let Ok(mut preview) = pipeline.local_preview.lock() {
@@ -4017,12 +4666,10 @@ mod tests {
 
     #[test]
     fn remote_source_gate_refuses_invented_sources() {
-        // The leg peer's own stream always passes; a tagged
-        // source that is neither the leg peer nor on an armed
-        // relay's signed roster is refused before any
-        // per-source decoder/assembler/task state is
-        // allocated for it — including in a 1:1 call, where
-        // relay mode is unarmed and the roster is empty.
+        // Unarmed 1:1 exception: the leg peer's own stream
+        // passes, a tagged source naming anyone else is
+        // refused before any per-source decoder/assembler/
+        // task state is allocated for it.
         let pipeline = MediaPipeline::new_for_test();
         assert!(
             pipeline
@@ -4047,6 +4694,80 @@ mod tests {
             pipeline
                 .open_remote_codec("peer-a", "invented-2", SFRAME_KIND_AUDIO, &[1, 2, 3])
                 .is_none()
+        );
+        // slice6-falsify-fix (P0-3): once the app excludes
+        // the leg peer itself from the allowed-source
+        // roster (stepped away / detached / reconnecting /
+        // left), its own stream is refused too — no
+        // `source == leg_peer` bypass — while a forwarded
+        // roster source arriving on that same leg still
+        // passes.
+        pipeline.set_relay_roster(&["peer-b".to_string()]);
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "peer-a", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_none(),
+            "excluded leg peer must not decode under its own tag"
+        );
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "peer-b", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_some(),
+            "forwarded roster source still passes on the excluded leg"
+        );
+        // Armed with an empty roster fails closed for
+        // everyone, leg peer included.
+        pipeline.set_relay_roster(&[]);
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "peer-a", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_none()
+        );
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "peer-b", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_none()
+        );
+    }
+
+    // slice6-falsify-fix (P0-3): forwarding must apply the
+    // same roster gate as decode — an excluded leg peer's
+    // own packets are not amplified around the tree, a
+    // forwarded roster source is.
+    #[tokio::test]
+    async fn relay_forwarding_refuses_excluded_leg_peer_source() {
+        let pipeline = MediaPipeline::new_for_test();
+        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+        let track = add_audio_track(&pc).await.unwrap();
+        pipeline.add_fanout_audio_track("peer-c", track).await;
+        pipeline.set_relay_neighbors("me", &["peer-a".to_string(), "peer-c".to_string()]);
+        // peer-a is the arriving leg but NOT an allowed
+        // source (stepped away / detached / reconnecting);
+        // peer-b is an allowed forwarded source.
+        pipeline.set_relay_roster(&["peer-b".to_string(), "peer-c".to_string()]);
+        let own = tag_payload("peer-a", &[1, 2, 3]).unwrap();
+        assert_eq!(
+            pipeline
+                .forward_relay_packet("peer-a", "audio", &own, 960, false)
+                .await,
+            0,
+            "excluded leg peer's own stream must not be forwarded"
+        );
+        let forwarded = tag_payload("peer-b", &[4, 5, 6]).unwrap();
+        assert_eq!(
+            pipeline
+                .forward_relay_packet("peer-a", "audio", &forwarded, 960, false)
+                .await,
+            1,
+            "forwarded roster source is written to the other neighbour"
+        );
+        // Empty roster while armed: nothing forwards.
+        pipeline.set_relay_roster(&[]);
+        assert_eq!(
+            pipeline
+                .forward_relay_packet("peer-a", "audio", &forwarded, 1_920, false)
+                .await,
+            0
         );
     }
 
@@ -5018,7 +5739,8 @@ mod tests {
             ..PipelineConfig::default()
         };
         let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
-        pipeline.set_screen_sharing(true);
+        pipeline.set_media_gate(true); // slice6-falsify-fix
+        assert!(pipeline.set_screen_sharing(true));
         // Push frames until the pipeline has encoded at least
         // one onto the video track. The track is unbound, so
         // `write_rtp` fails — the sender still counts the
@@ -5075,7 +5797,8 @@ mod tests {
             ..PipelineConfig::default()
         };
         let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
-        pipeline.set_screen_sharing(true);
+        pipeline.set_media_gate(true); // slice6-falsify-fix
+        assert!(pipeline.set_screen_sharing(true));
         let start = std::time::Instant::now();
         while pipeline.screen_share_error().is_none()
             && start.elapsed() < std::time::Duration::from_secs(5)
@@ -5092,6 +5815,57 @@ mod tests {
         pipeline.stop();
         pc.close().await.unwrap();
     }
+    #[test]
+    fn slice6_screen_share_respects_media_gate() {
+        // Camera on, gate open: source runs either way.
+        assert!(!video_source_off(false, true, false));
+        assert!(!video_source_off(false, true, true));
+        // Camera off stops camera, not the share.
+        assert!(video_source_off(true, true, false));
+        assert!(!video_source_off(true, true, true));
+        // Gate shut (hold/stepped-away/reconnecting)
+        // stops both — the bypass this closes.
+        assert!(video_source_off(false, false, false));
+        assert!(video_source_off(false, false, true));
+        assert!(video_source_off(true, false, true));
+    }
+
+    #[test]
+    fn slice6_falsify_gate_shut_at_birth_and_share_not_latched() {
+        // Production idle pipeline: gate shut, share refused
+        // and not latched for a later gate opening.
+        let pipeline = MediaPipeline::new_idle();
+        assert!(!pipeline.media_gate_open());
+        assert!(!pipeline.set_screen_sharing(true));
+        assert!(!pipeline.is_screen_sharing());
+        pipeline.set_media_gate(true);
+        assert!(!pipeline.is_screen_sharing());
+        assert!(pipeline.set_screen_sharing(true));
+        // Stopping clears both latches.
+        pipeline.stop();
+        assert!(!pipeline.media_gate_open());
+        assert!(!pipeline.is_screen_sharing());
+    }
+
+    #[test]
+    fn slice6_falsify_gate_flip_serialised_with_send_lock() {
+        // While a send critical section holds the lock, a
+        // gate flip cannot complete (so it cannot return
+        // before an in-flight packet, then be overtaken).
+        let pipeline = std::sync::Arc::new(MediaPipeline::new_idle());
+        pipeline.set_media_gate(true);
+        let guard = pipeline.mute_lock.lock().unwrap();
+        let flipper = {
+            let pipeline = std::sync::Arc::clone(&pipeline);
+            std::thread::spawn(move || pipeline.set_media_gate(false))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(pipeline.media_gate_open(), "flip completed mid-send");
+        drop(guard);
+        flipper.join().unwrap();
+        assert!(!pipeline.media_gate_open());
+    }
+
     #[test]
     fn applied_adaptation_is_visible_in_stats() {
         use crate::adaptive::{AdaptiveController, AdaptivePolicy, CallContext, StatsSample};

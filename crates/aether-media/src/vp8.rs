@@ -47,7 +47,7 @@ use crate::MediaError;
 use crate::video::{VideoConfig, VideoFrame};
 
 /// RTP payload type the peer connection negotiates for VP8
-/// (`register_default_codecs`, verified by the offer-SDP test in
+/// (`register_implemented_codecs` (slice7), verified by the offer-SDP test in
 /// `webrtc.rs`).
 pub const VP8_PAYLOAD_TYPE: u8 = 96;
 /// RTP clock rate for video.
@@ -200,7 +200,7 @@ impl Vp8Encoder {
             )));
         }
         // A keyframe every 5 s bounds recovery from a lost
-        // keyframe (no PLI yet): at least 30 frames apart, so a
+        // keyframe (PLI + signalling fallback, slice7): at least 30 frames apart, so a
         // 1 fps source still gets one every 30 s.
         let keyframe_interval = fps.saturating_mul(5).max(30);
         let config = vp8_encoder::EncoderConfig::new(width, height, fps, bitrate_bps)

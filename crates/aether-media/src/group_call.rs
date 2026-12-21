@@ -95,6 +95,88 @@ pub enum LegState {
     Left,
 }
 
+// slice6: detached / stepped-away roster presence,
+/// orthogonal to leg state: a stepped-away participant
+/// keeps their slot and legs but sends no media; a
+/// detached participant has left the group media (e.g.
+/// detached to a 1:1) while the roster still names them
+/// until they leave/rejoin — never silently vanished.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ParticipantPresence {
+    /// Present and media-active.
+    #[default]
+    Active,
+    /// Stepped away: in the call, media gated, shown so.
+    SteppedAway,
+    /// Detached from group media (1:1 detach / parked).
+    Detached,
+}
+
+impl ParticipantPresence {
+    /// Stable code for UI logic.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::SteppedAway => "stepped_away",
+            Self::Detached => "detached",
+        }
+    }
+}
+
+// slice6: group moderation orders. Authorization is
+/// checked in the core before any apply: only a roster
+/// moderator (host-signed moderator set from the invite,
+/// host always included) may order, never against
+/// themselves or the host (kick), and MuteRequest is
+/// target-enforced — the target's own client mutes
+/// visibly and announces it; nobody silently mutes
+/// another participant's roster entry.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ModerationOrder {
+    /// Ask `target`'s client to mute itself (visible).
+    MuteRequest {
+        /// Participant asked to mute.
+        target: String,
+    },
+    /// Remove `target`: roster removal, plus epoch
+    /// rotation by the host on PeerLeft.
+    /// slice6-falsify-fix (P0-4): cryptographic exclusion
+    /// is complete only once that host rotation lands; a
+    /// non-host moderator's kick with the host offline
+    /// queues/surfaces the rotation and must not claim
+    /// the kicked participant already cannot read on.
+    Kick {
+        /// Participant removed.
+        target: String,
+    },
+    /// Lower `target`'s raised hand.
+    LowerHand {
+        /// Participant whose hand is lowered.
+        target: String,
+    },
+    /// Pin/unpin `target` for everyone (spotlight pin).
+    Pin {
+        /// Participant pinned/unpinned.
+        target: String,
+        /// True = pin, false = unpin.
+        pinned: bool,
+    },
+}
+
+impl ModerationOrder {
+    /// The participant the order acts on.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        match self {
+            Self::MuteRequest { target }
+            | Self::Kick { target }
+            | Self::LowerHand { target }
+            | Self::Pin { target, .. } => target,
+        }
+    }
+}
+
 /// One participant in the roster.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Participant {
@@ -116,6 +198,13 @@ pub struct Participant {
     /// Announced so the roster can show it — recording
     /// without the room knowing is not a feature.
     pub recording: bool,
+    // slice6: presence + moderation-visible state.
+    /// Active / stepped away / detached.
+    pub presence: ParticipantPresence,
+    /// Pinned by a moderator for everyone.
+    pub pinned: bool,
+    /// Transport axis for this participant's leg(s).
+    pub transport: crate::call::TransportState,
     /// Smoothed audio level, 0.0..=1.0.
     pub audio_level: f32,
     /// Unix millis of the last above-threshold level.
@@ -168,6 +257,20 @@ pub enum GroupCallSignal {
         /// Recording the call locally.
         recording: bool,
     },
+    // slice6: moderator order (see ModerationOrder);
+    /// core authorizes sender ∈ signed moderator set
+    /// before applying anything.
+    /// A moderation order from a moderator.
+    Moderation {
+        /// The order.
+        order: ModerationOrder,
+    },
+    // slice6: self-announced presence change.
+    /// Sender stepped away / detached / returned.
+    Presence {
+        /// New presence for the sender only.
+        presence: ParticipantPresence,
+    },
 }
 
 /// What the app should do after applying a signal / change.
@@ -197,6 +300,29 @@ pub enum GroupCallEvent {
         /// Participant whose state changed.
         peer_id: String,
     },
+    // slice6: a mute request addressed to the local
+    /// participant: the app mutes locally (visibly) and
+    /// announces MediaState; the roster entry is never
+    /// flipped by the moderator directly.
+    /// Moderator asked us to mute; enforce locally.
+    MuteRequested {
+        /// Moderator who asked.
+        by: String,
+    },
+    // slice6-falsify-fix (P0-4): we were kicked by a
+    /// moderator: leave the call. The epoch excludes us
+    /// only once the host completes its rotation.
+    /// A moderator removed the local participant.
+    Kicked {
+        /// Moderator who removed us.
+        by: String,
+    },
+    // slice6: presence / pin changed; repaint roster.
+    /// A participant's presence or pin changed.
+    PresenceChanged {
+        /// Participant whose presence/pin changed.
+        peer_id: String,
+    },
 }
 
 /// A group call: roster, legs, speaker tracking, limits.
@@ -207,6 +333,9 @@ pub struct GroupCallSession {
     local_id: String,
     host_id: String,
     participants: BTreeMap<String, Participant>,
+    // slice6: roster-signed moderator set (host included
+    /// by construction; set from the signed invite).
+    moderators: std::collections::BTreeSet<String>,
     screen_sharer: Option<String>,
     active_speaker: Option<String>,
     active_since_millis: u64,
@@ -264,6 +393,9 @@ impl GroupCallSession {
                 video_on: kind == GroupCallKind::Video,
                 hand_raised: false,
                 recording: false,
+                presence: ParticipantPresence::Active, // slice6-compile-fix: dup fields removed
+                pinned: false,
+                transport: crate::call::TransportState::Live,
                 audio_level: 0.0,
                 last_spoke_millis: None,
             },
@@ -279,6 +411,9 @@ impl GroupCallSession {
                     video_on: kind == GroupCallKind::Video,
                     hand_raised: false,
                     recording: false,
+                    presence: ParticipantPresence::Active, // slice6-compile-fix: dup fields removed
+                    pinned: false,
+                    transport: crate::call::TransportState::Live,
                     audio_level: 0.0,
                     last_spoke_millis: None,
                 },
@@ -290,6 +425,7 @@ impl GroupCallSession {
             local_id: local_id.to_string(),
             host_id: host_id.to_string(),
             participants,
+            moderators: std::collections::BTreeSet::from([host_id.to_string()]), // slice6
             screen_sharer: None,
             active_speaker: None,
             active_since_millis: 0,
@@ -354,6 +490,33 @@ impl GroupCallSession {
             .collect()
     }
 
+    // slice6-compile-fix: roster-signal broadcast recipients.
+    /// Remote peer ids a roster signal must reach:
+    /// `remote_peers` plus an explicitly included peer.
+    /// Kick applies locally first (target leg becomes
+    /// `Left`, so `remote_peers` excludes them); without
+    /// the explicit include the kicked peer would never
+    /// receive the Kick order and would stay in the call.
+    /// The included peer is added only when they are a
+    /// remote roster participant (never local, never a
+    /// stranger), and never duplicated.
+    #[must_use]
+    pub fn roster_broadcast_recipients(&self, include: Option<&str>) -> Vec<String> {
+        let mut recipients: Vec<String> = self
+            .remote_peers()
+            .iter()
+            .map(|p| p.peer_id.clone())
+            .collect();
+        if let Some(extra) = include
+            && extra != self.local_id
+            && self.participants.contains_key(extra)
+            && !recipients.iter().any(|r| r == extra)
+        {
+            recipients.push(extra.to_string());
+        }
+        recipients
+    }
+
     /// One participant by peer id.
     #[must_use]
     pub fn participant(&self, peer_id: &str) -> Option<&Participant> {
@@ -374,9 +537,12 @@ impl GroupCallSession {
     /// Leave fan-out and must not be used as that gate.
     #[must_use]
     pub fn is_joined(&self, peer_id: &str) -> bool {
-        self.participants
-            .get(peer_id)
-            .is_some_and(|p| matches!(p.leg, LegState::Connecting | LegState::Connected))
+        // slice6: a detached participant is not joined for
+        // media/authorship purposes until they return.
+        self.participants.get(peer_id).is_some_and(|p| {
+            matches!(p.leg, LegState::Connecting | LegState::Connected)
+                && p.presence != ParticipantPresence::Detached
+        })
     }
 
     /// Remote peer ids that have actually joined — the
@@ -389,6 +555,7 @@ impl GroupCallSession {
             .filter(|p| {
                 p.peer_id != self.local_id
                     && matches!(p.leg, LegState::Connecting | LegState::Connected)
+                    && p.presence != ParticipantPresence::Detached // slice6
             })
             .map(|p| p.peer_id.clone())
             .collect()
@@ -441,7 +608,14 @@ impl GroupCallSession {
         let live: std::collections::BTreeSet<&str> = self
             .participants
             .values()
-            .filter(|p| p.leg != LegState::Left && p.leg != LegState::Failed)
+            .filter(|p| {
+                p.leg != LegState::Left
+                    && p.leg != LegState::Failed
+                    // slice6: a detached participant left the
+                    // group media; routing a subtree through
+                    // them strands it behind a non-forwarder.
+                    && p.presence != ParticipantPresence::Detached
+            })
             .map(|p| p.peer_id.as_str())
             .collect();
         let mut owned: Vec<crate::relay_tree::RelayCapacity> = capacities
@@ -505,6 +679,9 @@ impl GroupCallSession {
                 video_on: self.kind == GroupCallKind::Video,
                 hand_raised: false,
                 recording: false,
+                presence: ParticipantPresence::Active, // slice6-compile-fix: dup fields removed
+                pinned: false,
+                transport: crate::call::TransportState::Live,
                 audio_level: 0.0,
                 last_spoke_millis: None,
             },
@@ -595,6 +772,8 @@ impl GroupCallSession {
         participant.audio_level = 0.0;
         participant.hand_raised = false;
         participant.recording = false;
+        participant.pinned = false; // slice6
+        participant.presence = ParticipantPresence::Active;
         self.clear_sharer_if(peer_id);
         if self.active_speaker.as_deref() == Some(peer_id) {
             self.active_speaker = None;
@@ -651,7 +830,12 @@ impl GroupCallSession {
         // invited/failed/left peer's level (stale mixer
         // state, or a crafted announcement) must not move
         // the active-speaker floor or tile order.
-        if !matches!(participant.leg, LegState::Connecting | LegState::Connected) {
+        if !matches!(participant.leg, LegState::Connecting | LegState::Connected)
+            || participant.presence != ParticipantPresence::Active
+        {
+            // slice6: stepped-away/detached send no media;
+            // a stale mixer level must not resurrect them
+            // as active speaker.
             return;
         }
         // A non-finite sample must not poison the EMA:
@@ -686,6 +870,7 @@ impl GroupCallSession {
             .values()
             .filter(|p| {
                 p.leg == LegState::Connected
+                    && p.presence == ParticipantPresence::Active // slice6
                     && !p.muted
                     && p.audio_level >= SPEAKING_LEVEL_THRESHOLD
                     && fresh(p)
@@ -699,7 +884,12 @@ impl GroupCallSession {
         let incumbent = self.active_speaker.clone().and_then(|id| {
             self.participants
                 .get(&id)
-                .filter(|p| p.leg == LegState::Connected && !p.muted && fresh(p))
+                .filter(|p| {
+                    p.leg == LegState::Connected
+                        && p.presence == ParticipantPresence::Active // slice6
+                        && !p.muted
+                        && fresh(p)
+                })
                 .map(|p| (id, p.audio_level, p.last_spoke_millis))
         });
         let next = match (incumbent, challenger) {
@@ -745,10 +935,13 @@ impl GroupCallSession {
             .filter(|p| p.peer_id != self.local_id && p.leg != LegState::Left)
             .collect();
         remotes.sort_by(|a, b| {
+            // slice6: moderator-pinned tiles lead, then the
+            // active speaker.
             let a_active = active.as_deref() == Some(a.peer_id.as_str());
             let b_active = active.as_deref() == Some(b.peer_id.as_str());
-            b_active
-                .cmp(&a_active)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b_active.cmp(&a_active))
                 .then_with(|| b.last_spoke_millis.cmp(&a.last_spoke_millis))
                 .then_with(|| a.joined_millis.cmp(&b.joined_millis))
                 .then_with(|| a.peer_id.cmp(&b.peer_id))
@@ -771,7 +964,7 @@ impl GroupCallSession {
             .filter(|peer_id| {
                 self.participants
                     .get(peer_id)
-                    .is_some_and(|p| p.video_on && p.leg == LegState::Connected)
+                    .is_some_and(|p| p.video_on && self.media_gate_open(peer_id)) // slice6
             })
             .take(max_tiles)
             .collect()
@@ -846,7 +1039,10 @@ impl GroupCallSession {
         let joined: std::collections::BTreeSet<&str> = self
             .participants
             .values()
-            .filter(|p| matches!(p.leg, LegState::Connecting | LegState::Connected))
+            .filter(|p| {
+                matches!(p.leg, LegState::Connecting | LegState::Connected)
+                    && p.presence != ParticipantPresence::Detached // slice6
+            })
             .map(|p| p.peer_id.as_str())
             .collect();
         neighbors
@@ -937,6 +1133,15 @@ impl GroupCallSession {
                 "screen sharer must be connected".into(),
             ));
         }
+        // slice6: stepped-away/detached/reconnecting may
+        // not claim the share floor — their media gate is
+        // shut, so a claim would block everyone else while
+        // sending nothing (or bypass the gate entirely).
+        if !self.media_gate_open(peer_id) {
+            return Err(MediaError::Invalid(
+                "screen sharer must be present with live transport".into(),
+            ));
+        }
         match &self.screen_sharer {
             Some(current) if current.as_str() < peer_id => Err(MediaError::Invalid(format!(
                 "{current} is already sharing their screen"
@@ -969,6 +1174,345 @@ impl GroupCallSession {
     fn clear_sharer_if(&mut self, peer_id: &str) {
         if self.screen_sharer.as_deref() == Some(peer_id) {
             self.screen_sharer = None;
+        }
+    }
+
+    // slice6: moderator set from the roster-signed invite.
+    /// Replace the moderator set with the host-signed set
+    /// from the invite. The host is always a moderator;
+    /// ids not on the roster are dropped, so a signed set
+    /// naming strangers grants them nothing here.
+    pub fn set_moderators(&mut self, moderators: &[String]) {
+        self.moderators = moderators
+            .iter()
+            .filter(|id| self.participants.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        self.moderators.insert(self.host_id.clone());
+    }
+
+    /// Whether `peer_id` may issue moderation orders.
+    #[must_use]
+    pub fn is_moderator(&self, peer_id: &str) -> bool {
+        self.moderators.contains(peer_id)
+    }
+
+    // slice6: no `moderators()` list accessor — it had
+    // zero callers; `is_moderator`/`local_is_moderator`
+    // are the consumed gates, and enumerating the set
+    // for display would need a real UI consumer first.
+
+    // slice6-falsify-fix: one sender-eligibility
+    /// predicate shared by authorization and the UI
+    /// gate: moderator set membership alone is not
+    /// enough — the sender must be joined (connecting /
+    /// connected leg) and present (Active; a
+    /// stepped-away or detached moderator is not in the
+    /// room and cannot order it around). The moderator
+    /// set outlives departure (tombstone roster entry),
+    /// so this is checked on every order.
+    #[must_use]
+    pub fn moderation_sender_eligible(&self, sender: &str) -> bool {
+        !self.ended
+            && self.is_moderator(sender)
+            && self.participants.get(sender).is_some_and(|p| {
+                matches!(p.leg, LegState::Connecting | LegState::Connected)
+                    && p.presence == ParticipantPresence::Active
+            })
+    }
+
+    /// Whether the local participant may moderate (UI gate
+    /// for showing moderator controls — the core still
+    /// authorizes every order on receipt).
+    /// slice6-falsify-fix: same predicate as
+    /// authorization, so the UI never shows controls
+    /// whose orders would be refused (stepped away /
+    /// detached / leg not joined).
+    #[must_use]
+    pub fn local_is_moderator(&self) -> bool {
+        self.moderation_sender_eligible(&self.local_id.clone())
+    }
+
+    // slice6: authorization checked before apply, for both
+    /// locally issued and remotely received orders: sender
+    /// must be a moderator on the roster, target must be a
+    /// joined roster participant, nobody moderates
+    /// themselves, and the host cannot be kicked (a host
+    /// removal is a call end, not a kick).
+    /// Authorize one moderation order; error = refuse.
+    ///
+    /// # Errors
+    /// Reason text when the order is not authorized.
+    pub fn authorize_moderation(&self, sender: &str, order: &ModerationOrder) -> Result<()> {
+        if self.ended {
+            return Err(MediaError::Invalid("group call has ended".into()));
+        }
+        // slice6-falsify-fix: sender presence + joined
+        // leg, not membership alone (see
+        // `moderation_sender_eligible`).
+        if !self.moderation_sender_eligible(sender) {
+            return Err(MediaError::Invalid(
+                "moderation order from a moderator who is not present in the call".into(),
+            ));
+        }
+        let target = order.target();
+        if target == sender {
+            return Err(MediaError::Invalid(
+                "moderators cannot moderate themselves".into(),
+            ));
+        }
+        let participant = self
+            .participants
+            .get(target)
+            .ok_or_else(|| MediaError::Invalid("moderation target not on roster".into()))?;
+        // slice6-falsify-fix: target eligibility is per
+        // order, not just "not Left": a mute/pin/hand
+        // order against someone who has not joined, has
+        // failed/detached, or is already in the ordered
+        // state is refused instead of silently applying
+        // to a tombstone or no-oping as success. Kick is
+        // the one order that also cancels a pending
+        // invite / removes a detached slot.
+        let joined = matches!(participant.leg, LegState::Connecting | LegState::Connected);
+        let eligible = match order {
+            ModerationOrder::MuteRequest { .. } => {
+                joined && participant.presence == ParticipantPresence::Active && !participant.muted
+            }
+            ModerationOrder::Kick { .. } => {
+                matches!(
+                    participant.leg,
+                    LegState::Invited
+                        | LegState::Ringing
+                        | LegState::Connecting
+                        | LegState::Connected
+                ) && target != self.host_id
+            }
+            ModerationOrder::LowerHand { .. } => joined && participant.hand_raised,
+            ModerationOrder::Pin { pinned, .. } => {
+                joined
+                    && participant.presence != ParticipantPresence::Detached
+                    && participant.pinned != *pinned
+            }
+        };
+        if !eligible {
+            return Err(MediaError::Invalid(
+                "moderation target is not eligible for that order".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // slice6: apply an authorized order. MuteRequest on a
+    /// remote target changes nothing in our roster (their
+    /// client enforces + announces); addressed to us it
+    /// returns MuteRequested for local enforcement. Kick
+    /// removes the target (PeerLeft → app rotates epoch);
+    /// kicked local participant returns Kicked.
+    fn apply_moderation(
+        &mut self,
+        sender: &str,
+        order: &ModerationOrder,
+    ) -> Result<Option<GroupCallEvent>> {
+        self.authorize_moderation(sender, order)?;
+        let target = order.target().to_string();
+        match order {
+            ModerationOrder::MuteRequest { .. } => {
+                if target == self.local_id {
+                    Ok(Some(GroupCallEvent::MuteRequested {
+                        by: sender.to_string(),
+                    }))
+                } else {
+                    // Target-enforced: never flip their entry.
+                    Ok(None)
+                }
+            }
+            ModerationOrder::Kick { .. } => {
+                if target == self.local_id {
+                    Ok(Some(GroupCallEvent::Kicked {
+                        by: sender.to_string(),
+                    }))
+                } else {
+                    Ok(self.leave(&target))
+                }
+            }
+            ModerationOrder::LowerHand { .. } => {
+                if let Some(participant) = self.participants.get_mut(&target) {
+                    participant.hand_raised = false;
+                }
+                Ok(Some(GroupCallEvent::MediaStateChanged { peer_id: target }))
+            }
+            ModerationOrder::Pin { pinned, .. } => {
+                if let Some(participant) = self.participants.get_mut(&target) {
+                    participant.pinned = *pinned;
+                }
+                Ok(Some(GroupCallEvent::PresenceChanged { peer_id: target }))
+            }
+        }
+    }
+
+    // slice6: local presence change (step away / detach /
+    /// return), broadcast by the app as a Presence signal.
+    /// Set the local participant's presence.
+    ///
+    /// # Errors
+    /// When the call has ended.
+    pub fn set_local_presence_state(
+        &mut self,
+        presence: ParticipantPresence,
+    ) -> Result<GroupCallSignal> {
+        if self.ended {
+            return Err(MediaError::Invalid("group call has ended".into()));
+        }
+        if let Some(local) = self.participants.get_mut(&self.local_id.clone()) {
+            local.presence = presence;
+            if presence != ParticipantPresence::Active {
+                local.audio_level = 0.0;
+            }
+        }
+        // slice6: stepping away while sharing releases
+        // the floor instead of holding it hostage.
+        if presence != ParticipantPresence::Active {
+            let local_id = self.local_id.clone();
+            self.clear_sharer_if(&local_id);
+        }
+        Ok(GroupCallSignal::Presence { presence })
+    }
+
+    // slice6: per-participant media gate: joined leg AND
+    /// presence Active AND transport Live. Stepped-away /
+    /// detached / reconnecting participants send no media
+    /// and are not accepted as media sources.
+    /// Whether `peer_id`'s media may flow / be accepted.
+    #[must_use]
+    pub fn media_gate_open(&self, peer_id: &str) -> bool {
+        self.participants.get(peer_id).is_some_and(|p| {
+            matches!(p.leg, LegState::Connecting | LegState::Connected)
+                && p.presence == ParticipantPresence::Active
+                && p.transport == crate::call::TransportState::Live
+        })
+    }
+
+    // slice6-compile-fix: local capture gate for a
+    /// group-only call (no 1:1 session): session live
+    /// (not ended) AND the local participant's own gate
+    /// open (joined leg, presence Active, transport
+    /// Live). Stepped-away/detached/reconnecting/ended
+    /// all keep capture shut; nothing is synthesised.
+    #[must_use]
+    pub fn local_media_gate_open(&self) -> bool {
+        !self.ended && self.media_gate_open(&self.local_id)
+    }
+
+    // slice6-falsify-fix (P0-3): allowed media-source set
+    /// for the pipeline roster gate. `remote_peers`
+    /// includes invited/failed/stepped-away/detached peers
+    /// for signalling and must never be the source gate
+    /// (it was, via roster_peer_ids).
+    ///
+    /// Policy, decided explicitly:
+    ///
+    /// - **Joined + Active is the admission test.**
+    ///   `Connecting` counts as joined, deliberately: a
+    ///   non-neighbour participant never reaches `Connected`
+    ///   in our roster (only direct legs are polled to
+    ///   `Connected`), so excluding `Connecting` would drop
+    ///   every forwarded stream. `Connecting` means an
+    ///   authenticated Join was received; leg establishment
+    ///   is a delivery property, not admission — media
+    ///   physically cannot arrive on an unconnected leg, and
+    ///   forwarded arrival over the tree is legitimate.
+    ///   Invited / ringing / failed / left never pass.
+    /// - **Stepped-away and detached never pass**, whatever
+    ///   their leg state: presence is self-announced and
+    ///   they send no media while away.
+    /// - **Transport gates only direct neighbours.** The
+    ///   transport field is measured only on legs we hold;
+    ///   for a non-neighbour it is unmeasured — a default
+    ///   `Live` that was never observed, or a stale
+    ///   `Reconnecting` left over from before tree repair
+    ///   reparented them away. Gating forwarded media on it
+    ///   both claimed a `Live` nobody measured and dropped
+    ///   a reparented peer's forwarded stream forever (no
+    ///   leg remained to flip it back). So: a *neighbour*
+    ///   whose leg is reconnecting/dead is excluded (its
+    ///   direct media is neither decoded nor forwarded
+    ///   while the leg is down; forwarded sources behind it
+    ///   stay eligible and simply cannot arrive until the
+    ///   leg recovers, then pass without a rejoin), while a
+    ///   *non-neighbour's* transport value is ignored —
+    ///   eligibility rests on joined + Active, which is not
+    ///   a claim that their transport is live.
+    #[must_use]
+    pub fn media_source_peer_ids(&self) -> Vec<String> {
+        if self.ended {
+            return Vec::new();
+        }
+        let neighbors: std::collections::BTreeSet<String> = self
+            .relay_tree(&[])
+            .neighbors(&self.local_id)
+            .into_iter()
+            .collect();
+        self.participants
+            .values()
+            .filter(|p| {
+                p.peer_id != self.local_id
+                    && matches!(p.leg, LegState::Connecting | LegState::Connected)
+                    && p.presence == ParticipantPresence::Active
+                    && (p.transport == crate::call::TransportState::Live
+                        || !neighbors.contains(&p.peer_id))
+            })
+            .map(|p| p.peer_id.clone())
+            .collect()
+    }
+
+    // slice6-falsify-fix (P0-4): recipients of a rotated
+    /// `SFrame` epoch secret: joined (connecting /
+    /// connected), non-detached remote participants only.
+    /// The old recipient set was `remote_peers` — every
+    /// non-left roster entry — so invited, ringing, failed
+    /// and detached participants received each new secret
+    /// and a kick/leave rotation excluded nobody who had
+    /// not already left.
+    ///
+    /// **Stepped-away participants are recipients,
+    /// deliberately.** Stepping away keeps the roster slot
+    /// and the participant returns without a rejoin or a
+    /// rekey trigger; they are still members, merely
+    /// media-gated while away (see
+    /// [`Self::media_source_peer_ids`]). Excluding them
+    /// from the epoch would strand them on the old secret
+    /// on return. Detached participants are *not*
+    /// recipients: they have left the group media, and on
+    /// return to Active the host rekeys/redistributes (app
+    /// presence path) before their media is accepted
+    /// again. Invited/ringing/failed participants receive
+    /// no rotated secret; if they later join, the Join
+    /// rotation includes them then.
+    #[must_use]
+    pub fn epoch_recipient_peer_ids(&self) -> Vec<String> {
+        if self.ended {
+            return Vec::new();
+        }
+        self.participants
+            .values()
+            .filter(|p| {
+                p.peer_id != self.local_id
+                    && matches!(p.leg, LegState::Connecting | LegState::Connected)
+                    && p.presence != ParticipantPresence::Detached
+            })
+            .map(|p| p.peer_id.clone())
+            .collect()
+    }
+
+    /// Record a leg transport transition (reconnecting /
+    /// live / dead) for the roster + media gate.
+    pub fn set_participant_transport(
+        &mut self,
+        peer_id: &str,
+        transport: crate::call::TransportState,
+    ) {
+        if let Some(participant) = self.participants.get_mut(peer_id) {
+            participant.transport = transport;
         }
     }
 
@@ -1128,6 +1672,46 @@ impl GroupCallSession {
                     participant.audio_level = 0.0;
                 }
                 Ok(Some(GroupCallEvent::MediaStateChanged {
+                    peer_id: sender.to_string(),
+                }))
+            }
+            // slice6: moderation — authorized in the core
+            // before anything applies; a non-moderator order
+            // is an error, never a partial apply. The local
+            // participant issuing its own order goes through
+            // the same authorization (sender == local).
+            GroupCallSignal::Moderation { order } => self.apply_moderation(sender, order),
+            // slice6: presence is self-announced only.
+            GroupCallSignal::Presence { presence } => {
+                if self.ended {
+                    return Err(MediaError::Invalid("group call has ended".into()));
+                }
+                let participant = self.participants.get_mut(sender).ok_or_else(|| {
+                    MediaError::Invalid("group presence from non-participant".into())
+                })?;
+                if participant.leg == LegState::Left {
+                    return Err(MediaError::Invalid("group presence after leave".into()));
+                }
+                // slice6: presence is a joined participant's
+                // state; an invitee pre-setting stepped-away
+                // would join with the gate shut and no UI
+                // explanation. Local sender is always joined.
+                if sender != self.local_id
+                    && !matches!(participant.leg, LegState::Connecting | LegState::Connected)
+                {
+                    return Err(MediaError::Invalid(
+                        "group presence from a participant who has not joined".into(),
+                    ));
+                }
+                participant.presence = *presence;
+                if *presence != ParticipantPresence::Active {
+                    participant.audio_level = 0.0;
+                    participant.hand_raised = false;
+                }
+                if *presence != ParticipantPresence::Active {
+                    self.clear_sharer_if(sender);
+                }
+                Ok(Some(GroupCallEvent::PresenceChanged {
                     peer_id: sender.to_string(),
                 }))
             }
@@ -1600,5 +2184,450 @@ mod tests {
                 recording: false,
             })
         );
+    }
+
+    // slice6 tests
+    fn moderated_call() -> GroupCallSession {
+        let mut call = video_call(); // local "me" is host
+        for peer in ["alice", "bob"] {
+            call.admit(peer, 1_000).unwrap();
+            call.set_leg(peer, LegState::Connected).unwrap();
+        }
+        call.set_moderators(&["me".into(), "alice".into(), "mallory".into()]);
+        call
+    }
+
+    #[test]
+    fn slice6_moderation_authorization_and_target_enforced_mute() {
+        let mut call = moderated_call();
+        assert!(call.is_moderator("alice"));
+        assert!(!call.is_moderator("mallory")); // not on roster
+        assert!(!call.is_moderator("bob"));
+        // Non-moderator order refused before apply.
+        let kick = GroupCallSignal::Moderation {
+            order: ModerationOrder::Kick {
+                target: "alice".into(),
+            },
+        };
+        assert!(call.apply_signal("bob", &kick, 2_000).is_err());
+        assert!(call.is_joined("alice"));
+        // Self-moderation and host-kick refused.
+        let self_kick = GroupCallSignal::Moderation {
+            order: ModerationOrder::Kick {
+                target: "alice".into(),
+            },
+        };
+        assert!(call.apply_signal("alice", &self_kick, 2_000).is_err());
+        let host_kick = GroupCallSignal::Moderation {
+            order: ModerationOrder::Kick {
+                target: "me".into(),
+            },
+        };
+        assert!(call.apply_signal("alice", &host_kick, 2_000).is_err());
+        // MuteRequest on a remote target flips nothing here.
+        let mute_bob = GroupCallSignal::Moderation {
+            order: ModerationOrder::MuteRequest {
+                target: "bob".into(),
+            },
+        };
+        assert_eq!(call.apply_signal("alice", &mute_bob, 2_000).unwrap(), None);
+        assert!(!call.participant("bob").unwrap().muted);
+        // MuteRequest addressed to us: local enforcement event.
+        let mute_me = GroupCallSignal::Moderation {
+            order: ModerationOrder::MuteRequest {
+                target: "me".into(),
+            },
+        };
+        assert_eq!(
+            call.apply_signal("alice", &mute_me, 2_000).unwrap(),
+            Some(GroupCallEvent::MuteRequested { by: "alice".into() })
+        );
+        // LowerHand + Pin apply; pin leads tile order.
+        call.participants.get_mut("bob").unwrap().hand_raised = true;
+        let lower = GroupCallSignal::Moderation {
+            order: ModerationOrder::LowerHand {
+                target: "bob".into(),
+            },
+        };
+        assert!(call.apply_signal("alice", &lower, 2_000).is_ok());
+        assert!(!call.participant("bob").unwrap().hand_raised);
+        let pin = GroupCallSignal::Moderation {
+            order: ModerationOrder::Pin {
+                target: "bob".into(),
+                pinned: true,
+            },
+        };
+        assert!(call.apply_signal("me", &pin, 2_000).is_ok());
+        assert_eq!(
+            call.tile_order(2_000).first().map(String::as_str),
+            Some("bob")
+        );
+        // Kick removes (PeerLeft drives epoch rotation in app).
+        let kick_bob = GroupCallSignal::Moderation {
+            order: ModerationOrder::Kick {
+                target: "bob".into(),
+            },
+        };
+        assert_eq!(
+            call.apply_signal("alice", &kick_bob, 2_000).unwrap(),
+            Some(GroupCallEvent::PeerLeft {
+                peer_id: "bob".into()
+            })
+        );
+        assert!(!call.is_joined("bob"));
+        // Kicked local participant gets Kicked, not PeerLeft.
+        let mut guest = GroupCallSession::join_existing(
+            Uuid::now_v7(),
+            GroupCallKind::Video,
+            "guest",
+            "host",
+            0,
+        )
+        .unwrap();
+        guest.set_leg("host", LegState::Connected).unwrap();
+        let kick_guest = GroupCallSignal::Moderation {
+            order: ModerationOrder::Kick {
+                target: "guest".into(),
+            },
+        };
+        assert_eq!(
+            guest.apply_signal("host", &kick_guest, 1).unwrap(),
+            Some(GroupCallEvent::Kicked { by: "host".into() })
+        );
+    }
+
+    #[test]
+    fn slice6_falsify_moderation_sender_presence_and_target_eligibility() {
+        // slice6-falsify-fix: stepped-away moderator
+        // cannot order; UI predicate agrees.
+        let mut call = moderated_call(); // me=host, alice moderator, bob
+        call.participants.get_mut("alice").unwrap().presence = ParticipantPresence::SteppedAway;
+        let mute_bob = GroupCallSignal::Moderation {
+            order: ModerationOrder::MuteRequest {
+                target: "bob".into(),
+            },
+        };
+        assert!(call.apply_signal("alice", &mute_bob, 2_000).is_err());
+        call.participants.get_mut("alice").unwrap().presence = ParticipantPresence::Active;
+        assert!(call.local_is_moderator());
+        call.participants.get_mut("me").unwrap().presence = ParticipantPresence::SteppedAway;
+        assert!(!call.local_is_moderator(), "UI gate uses sender predicate");
+        call.participants.get_mut("me").unwrap().presence = ParticipantPresence::Active;
+        // Per-order target eligibility: invited target
+        // cannot be muted/pinned/hand-lowered, but kick
+        // cancels the invite.
+        call.admit("carol", 1_000).unwrap();
+        for order in [
+            ModerationOrder::MuteRequest {
+                target: "carol".into(),
+            },
+            ModerationOrder::LowerHand {
+                target: "carol".into(),
+            },
+            ModerationOrder::Pin {
+                target: "carol".into(),
+                pinned: true,
+            },
+        ] {
+            assert!(
+                call.authorize_moderation("me", &order).is_err(),
+                "invited target ineligible: {order:?}"
+            );
+        }
+        assert!(
+            call.authorize_moderation(
+                "me",
+                &ModerationOrder::Kick {
+                    target: "carol".into()
+                }
+            )
+            .is_ok()
+        );
+        // Already-in-state orders refused: muted target,
+        // hand already down, already pinned / unpinned.
+        call.participants.get_mut("bob").unwrap().muted = true;
+        assert!(call.authorize_moderation("me", &mute_bob_order()).is_err());
+        call.participants.get_mut("bob").unwrap().muted = false;
+        assert!(
+            call.authorize_moderation(
+                "me",
+                &ModerationOrder::LowerHand {
+                    target: "bob".into()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            call.authorize_moderation(
+                "me",
+                &ModerationOrder::Pin {
+                    target: "bob".into(),
+                    pinned: false
+                }
+            )
+            .is_err()
+        );
+        // Failed / detached targets refuse mute; kick of
+        // a detached slot still removes it.
+        call.participants.get_mut("bob").unwrap().leg = LegState::Failed;
+        assert!(call.authorize_moderation("me", &mute_bob_order()).is_err());
+        call.participants.get_mut("bob").unwrap().leg = LegState::Connected;
+        call.participants.get_mut("bob").unwrap().presence = ParticipantPresence::Detached;
+        assert!(call.authorize_moderation("me", &mute_bob_order()).is_err());
+        assert!(
+            call.authorize_moderation(
+                "me",
+                &ModerationOrder::Kick {
+                    target: "bob".into()
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    fn mute_bob_order() -> ModerationOrder {
+        ModerationOrder::MuteRequest {
+            target: "bob".into(),
+        }
+    }
+
+    #[test]
+    fn slice6_presence_and_media_gate() {
+        let mut call = moderated_call();
+        assert!(call.media_gate_open("alice"));
+        let away = GroupCallSignal::Presence {
+            presence: ParticipantPresence::SteppedAway,
+        };
+        assert!(call.apply_signal("alice", &away, 2_000).is_ok());
+        assert!(!call.media_gate_open("alice"));
+        assert!(call.is_joined("alice")); // slot kept
+        let detached = GroupCallSignal::Presence {
+            presence: ParticipantPresence::Detached,
+        };
+        assert!(call.apply_signal("alice", &detached, 2_000).is_ok());
+        assert!(!call.is_joined("alice"));
+        assert!(!call.joined_peer_ids().contains(&"alice".to_string()));
+        let back = GroupCallSignal::Presence {
+            presence: ParticipantPresence::Active,
+        };
+        assert!(call.apply_signal("alice", &back, 2_000).is_ok());
+        assert!(call.media_gate_open("alice"));
+        // Reconnecting leg closes the gate.
+        call.set_participant_transport("alice", crate::call::TransportState::Reconnecting);
+        assert!(!call.media_gate_open("alice"));
+        // Presence from a stranger refused.
+        assert!(call.apply_signal("mallory", &away, 2_000).is_err());
+        // Local step-away signal shape.
+        let signal = call
+            .set_local_presence_state(ParticipantPresence::SteppedAway)
+            .unwrap();
+        assert_eq!(
+            signal,
+            GroupCallSignal::Presence {
+                presence: ParticipantPresence::SteppedAway
+            }
+        );
+        assert!(!call.media_gate_open("me"));
+    }
+
+    // slice6-compile-fix: kick broadcast must reach the
+    // kicked target (already `Left` after local apply),
+    // and the local group gate must follow presence /
+    // transport / ended for group-only calls.
+    #[test]
+    fn slice6_compile_fix_kick_recipient_and_local_gate() {
+        let mut call = moderated_call();
+        assert!(call.local_media_gate_open());
+        let kick_bob = GroupCallSignal::Moderation {
+            order: ModerationOrder::Kick {
+                target: "bob".into(),
+            },
+        };
+        assert_eq!(
+            call.apply_signal("me", &kick_bob, 2_000).unwrap(),
+            Some(GroupCallEvent::PeerLeft {
+                peer_id: "bob".into()
+            })
+        );
+        // Plain remote_peers excludes the Left target...
+        assert!(
+            !call
+                .roster_broadcast_recipients(None)
+                .contains(&"bob".to_string())
+        );
+        // ...but the explicit kick include reaches them,
+        // exactly once, alongside remaining peers.
+        let recipients = call.roster_broadcast_recipients(Some("bob"));
+        assert_eq!(
+            recipients.iter().filter(|r| *r == "bob").count(),
+            1,
+            "{recipients:?}"
+        );
+        assert!(recipients.contains(&"alice".to_string()));
+        // No stranger / local injection via the include.
+        assert!(
+            !call
+                .roster_broadcast_recipients(Some("mallory"))
+                .contains(&"mallory".to_string())
+        );
+        assert!(
+            !call
+                .roster_broadcast_recipients(Some("me"))
+                .contains(&"me".to_string())
+        );
+        // Local gate: stepped away / reconnecting / ended
+        // shut it; returning Active + Live reopens it.
+        call.set_local_presence_state(ParticipantPresence::SteppedAway)
+            .unwrap();
+        assert!(!call.local_media_gate_open());
+        call.set_local_presence_state(ParticipantPresence::Active)
+            .unwrap();
+        assert!(call.local_media_gate_open());
+        call.set_participant_transport("me", crate::call::TransportState::Reconnecting);
+        assert!(!call.local_media_gate_open());
+        call.set_participant_transport("me", crate::call::TransportState::Live);
+        assert!(call.local_media_gate_open());
+        call.end();
+        assert!(!call.local_media_gate_open());
+    }
+
+    // slice6 completion: departed moderator cannot order,
+    // media-source gate excludes non-joined/away peers,
+    // screen-share claim respects the media gate and
+    // stepping away releases the floor, detached peers
+    // leave the relay tree.
+    #[test]
+    fn slice6_completion_moderator_presence_and_source_gates() {
+        let mut call = moderated_call(); // me host, alice moderator, bob
+        // Alice leaves: still in the moderator set, but an
+        // order from outside the call is refused.
+        call.leave("alice").unwrap();
+        let kick_bob = GroupCallSignal::Moderation {
+            order: ModerationOrder::Kick {
+                target: "bob".into(),
+            },
+        };
+        assert!(call.apply_signal("alice", &kick_bob, 2_000).is_err());
+        assert!(call.is_joined("bob"));
+        // Source gate: only bob (connected, active, live).
+        call.admit("carol", 2_000).unwrap(); // invited only
+        assert_eq!(call.media_source_peer_ids(), vec!["bob".to_string()]);
+        let away = GroupCallSignal::Presence {
+            presence: ParticipantPresence::SteppedAway,
+        };
+        // Presence before joining is refused.
+        assert!(call.apply_signal("carol", &away, 2_000).is_err());
+        assert!(call.apply_signal("bob", &away, 2_000).is_ok());
+        assert!(call.media_source_peer_ids().is_empty());
+        // Stepped-away bob cannot claim screen share.
+        assert!(call.claim_screen_share("bob").is_err());
+        let back = GroupCallSignal::Presence {
+            presence: ParticipantPresence::Active,
+        };
+        assert!(call.apply_signal("bob", &back, 2_100).is_ok());
+        call.claim_screen_share("bob").unwrap();
+        // Stepping away releases the floor for others.
+        assert!(call.apply_signal("bob", &away, 2_200).is_ok());
+        assert_eq!(call.screen_sharer(), None);
+        // Detached bob leaves the relay tree entirely.
+        let detached = GroupCallSignal::Presence {
+            presence: ParticipantPresence::Detached,
+        };
+        assert!(call.apply_signal("bob", &detached, 2_300).is_ok());
+        assert!(call.relay_tree(&[]).depth_of("bob").is_none());
+        assert!(call.media_source_peer_ids().is_empty());
+    }
+
+    // slice6-falsify-fix (P0-3): Connecting is joined for
+    // source admission (forwarded non-neighbours never
+    // reach Connected in our roster); transport gates
+    // only measured direct neighbours, never a
+    // non-neighbour's unmeasured/stale value.
+    #[test]
+    fn slice6_falsify_fix_source_policy_connecting_and_transport() {
+        let mut call =
+            GroupCallSession::new(Uuid::now_v7(), GroupCallKind::Video, "me", 0).unwrap();
+        // Enough peers that the relay tree has both
+        // neighbours and non-neighbours of "me" whatever
+        // the call-id seed picks.
+        let peers: Vec<String> = (0..24).map(|i| format!("peer{i:02}")).collect();
+        for peer in &peers {
+            call.admit(peer, 1_000).unwrap();
+            // Joined via authenticated Join: Connecting, the
+            // state a forwarded non-neighbour stays in.
+            call.set_leg(peer, LegState::Connecting).unwrap();
+        }
+        let neighbors = call.relay_tree(&[]).neighbors("me");
+        assert!(
+            !neighbors.is_empty() && neighbors.len() < peers.len(),
+            "{neighbors:?}"
+        );
+        let neighbor = neighbors[0].clone();
+        let non_neighbor = peers
+            .iter()
+            .find(|peer| !neighbors.contains(peer))
+            .unwrap()
+            .clone();
+        // Connecting + Active + Live: both pass.
+        let sources = call.media_source_peer_ids();
+        assert!(sources.contains(&neighbor), "{sources:?}");
+        assert!(sources.contains(&non_neighbor), "{sources:?}");
+        // Neighbour leg reconnecting (measured): excluded.
+        call.set_participant_transport(&neighbor, crate::call::TransportState::Reconnecting);
+        assert!(!call.media_source_peer_ids().contains(&neighbor));
+        // Non-neighbour transport is unmeasured/stale (e.g.
+        // left Reconnecting by reparenting): forwarded
+        // media is not gated on it.
+        call.set_participant_transport(&non_neighbor, crate::call::TransportState::Reconnecting);
+        assert!(
+            call.media_source_peer_ids().contains(&non_neighbor),
+            "stale non-neighbour transport must not drop forwarded media"
+        );
+        call.set_participant_transport(&non_neighbor, crate::call::TransportState::Dead);
+        assert!(call.media_source_peer_ids().contains(&non_neighbor));
+        // Presence still gates both, whatever transport says.
+        for peer in [&neighbor, &non_neighbor] {
+            call.participants.get_mut(peer).unwrap().presence = ParticipantPresence::SteppedAway;
+        }
+        let sources = call.media_source_peer_ids();
+        assert!(!sources.contains(&neighbor) && !sources.contains(&non_neighbor));
+        // Invited/failed never pass even when Active+Live.
+        call.admit("invited", 1_000).unwrap();
+        call.admit("failed", 1_000).unwrap();
+        call.set_leg("failed", LegState::Failed).unwrap();
+        let sources = call.media_source_peer_ids();
+        assert!(!sources.contains(&"invited".to_string()));
+        assert!(!sources.contains(&"failed".to_string()));
+    }
+
+    // slice6-falsify-fix (P0-4): epoch recipients are
+    // joined + non-detached only; stepped-away members
+    // keep receiving the secret (they return without a
+    // rekey), invited/ringing/failed/detached/left do not.
+    #[test]
+    fn slice6_falsify_fix_epoch_recipients() {
+        let mut call = moderated_call(); // me host, alice + bob connected
+        for peer in ["carol", "dave", "erin", "frank", "grace", "heidi"] {
+            call.admit(peer, 1_000).unwrap();
+        }
+        // bob stepped away: still a recipient.
+        call.participants.get_mut("bob").unwrap().presence = ParticipantPresence::SteppedAway;
+        // carol invited, dave failed, erin detached,
+        // frank ringing, grace left, heidi connecting.
+        call.set_leg("dave", LegState::Failed).unwrap();
+        call.set_leg("erin", LegState::Connected).unwrap();
+        call.participants.get_mut("erin").unwrap().presence = ParticipantPresence::Detached;
+        call.set_leg("frank", LegState::Ringing).unwrap();
+        call.set_leg("grace", LegState::Connected).unwrap();
+        call.leave("grace").unwrap();
+        call.set_leg("heidi", LegState::Connecting).unwrap();
+        assert_eq!(
+            call.epoch_recipient_peer_ids(),
+            vec!["alice".to_string(), "bob".to_string(), "heidi".to_string()]
+        );
+        // Ended call: no recipients, no secret distribution.
+        call.end();
+        assert!(call.epoch_recipient_peer_ids().is_empty());
+        assert!(call.media_source_peer_ids().is_empty());
     }
 }
