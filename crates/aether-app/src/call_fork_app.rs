@@ -286,7 +286,7 @@ impl CallFork {
 mod tests {
     use super::*;
 
-    fn fork() -> CallFork {
+    fn make_fork() -> CallFork {
         CallFork::new(
             "identity",
             &[
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn first_answer_wins_and_cancels_the_rest() {
-        let mut fork = fork();
+        let mut fork = make_fork();
         assert!(fork.is_forked());
         assert_eq!(
             fork.on_answer("tablet"),
@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn second_answer_is_late_and_its_hangup_ignored() {
-        let mut fork = fork();
+        let mut fork = make_fork();
         assert!(matches!(
             fork.on_answer("phone"),
             AnswerDecision::Winner { .. }
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn one_decline_keeps_the_other_devices_ringing() {
-        let mut fork = fork();
+        let mut fork = make_fork();
         assert_eq!(
             fork.on_hangup("tablet"),
             HangupDecision::LegDeclined {
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn unknown_device_and_single_device_fork() {
-        let mut fork = fork();
+        let mut fork = make_fork();
         assert_eq!(fork.on_answer("stranger"), AnswerDecision::NotALeg);
         assert_eq!(fork.on_hangup("stranger"), HangupDecision::Ignore);
 
@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn busy_and_decline_aggregate_by_subcall_rules() {
         // Every leg busy: account is Busy.
-        let mut fork = fork();
+        let mut fork = make_fork();
         assert!(matches!(
             fork.on_busy("phone"),
             HangupDecision::LegDeclined { .. }
@@ -413,11 +413,11 @@ mod tests {
         );
         // One busy + one failed + one decline: the explicit
         // decline surfaces, busy does not claim the account.
-        let mut fork = fork();
-        let _ = fork.on_busy("phone");
-        let _ = fork.on_leg_failed("tablet");
+        let mut mixed = make_fork();
+        let _ = mixed.on_busy("phone");
+        let _ = mixed.on_leg_failed("tablet");
         assert_eq!(
-            fork.on_decline("desktop"),
+            mixed.on_decline("desktop"),
             HangupDecision::AllDeclined {
                 cause: CallCause::Declined
             }

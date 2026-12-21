@@ -246,6 +246,14 @@ pub fn note_chunk(state: &AppState, transfer_id: Uuid, index: u32, received_byte
         return;
     }
     entry.received.push(index);
+    // The pool bitmap is authoritative (restored chunks
+    // included); fall back to the incremental list when
+    // the transfer is no longer in flight.
+    if let Ok(guard) = state.reassemblers.lock()
+        && let Some(indexes) = guard.received_indexes(&transfer_id)
+    {
+        entry.received = indexes;
+    }
     entry.received_bytes = received_bytes;
     entry.updated_millis = now_millis();
     if entry.received.len() % BITMAP_PERSIST_EVERY == 0

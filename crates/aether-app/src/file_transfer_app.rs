@@ -533,6 +533,15 @@ impl<H> TransferPool<H> {
         adaptive_concurrency(self.soft_budget_bytes)
     }
 
+    /// Sorted received chunk indexes for `transfer_id`
+    /// (waiting-book bitmap persistence), if in flight.
+    #[must_use]
+    pub fn received_indexes(&self, transfer_id: &Uuid) -> Option<Vec<u32>> {
+        self.transfers
+            .get(transfer_id)
+            .map(|flight| flight.reassembler.received_indexes())
+    }
+
     /// The in-flight transfer for `transfer_id`, if any.
     pub fn get_mut(&mut self, transfer_id: &Uuid) -> Option<&mut InFlight<H>> {
         self.transfers.get_mut(transfer_id)

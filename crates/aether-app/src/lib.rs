@@ -18737,7 +18737,10 @@ async fn handle_call_signaling(
                     info!("call fork: winning device {peer_id} hung up");
                     true
                 }
-                None => end_call_from_peer_with_cause(state, &peer_id, cause),
+                None => match cause {
+                    None => end_call_from_peer(state, &peer_id),
+                    Some(_) => end_call_from_peer_with_cause(state, &peer_id, cause),
+                },
             }
         }
         // The peer put the connected call on hold (or
@@ -34464,6 +34467,10 @@ fn wire_safety_confirm(app: &AppWindow, state: &Arc<AppState>) {
             // accepted safety-change alert.
             safety_change_app::clear_alert_if_verified(&state_clone.store, &peer, &number);
             trust_gate_app::note_verified(&state_clone, &peer, &number);
+            // Clear any residual Changed state/alert the
+            // verification just superseded (no-op when the
+            // level already moved to Verified).
+            let _ = trust_gate_app::acknowledge_change(&state_clone, &peer);
             clear_error(&weak);
             if let Some(app) = weak.upgrade() {
                 app.set_safety_verify_changed(SharedString::from(""));
