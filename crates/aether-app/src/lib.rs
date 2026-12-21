@@ -386,6 +386,11 @@ mod search_filters_app;
 /// query + chip spec book in the encrypted store, shown
 /// while the search box is idle.
 mod search_history_app;
+/// Session/contact blocker reason codes
+/// (`src/session_blocker_app.rs`): exact establishment
+/// failure (no candidate / dial / handshake / bundle) with
+/// age, rendered on the retry chip EN/BN.
+mod session_blocker_app;
 mod sos_app;
 mod startup_cache_app;
 mod storage_usage_app;
@@ -5425,6 +5430,13 @@ impl AppState {
                 }
                 Some(_) => {
                     guard.remove(peer_id);
+                    // Exact blocker for the retry chip: the
+                    // Initiate went out and no Respond came
+                    // back inside the window.
+                    session_blocker_app::record(
+                        peer_id,
+                        session_blocker_app::SessionBlocker::HandshakeTimeout,
+                    );
                     false
                 }
                 None => false,
@@ -5619,26 +5631,26 @@ async fn replay_pending_ratchet_frames(
     }
 }
 
-/// Handshake glare tie-break: both sides initiated at once
-/// (both added each other, crossed retransmits, a PQ rekey
-/// racing a fresh initiation). Accepting their Initiate while
-/// ours is in flight and then completing ours on their
-/// Respond leaves each side holding the ratchet the *other*
-/// initiated — every frame then fails to decrypt, forever,
-/// because `has_session` blocks any re-handshake. The
-/// lexicographically-first peer id is the designated
-/// initiator (the same rule identity-arrival initiation
-/// uses): the designated initiator drops the peer's Initiate
-/// and completes its own; the other side accepts and yields
-/// its initiation (no Respond to it is ever sent, because
-/// the designated initiator dropped it).
-fn handshake_glare_drop(
-    local_peer_id: &str,
-    peer_id: &str,
-    own_initiate_inflight: bool,
-    incoming_is_initiate: bool,
-) -> bool {
-    own_initiate_inflight && incoming_is_initiate && local_peer_id < peer_id
+/// Whether a handshake reply frame is this side's own
+/// Initiate re-sent after winning glare in the session core
+/// (`MessagingSession::accept_session`), rather than a
+/// Respond accepting the peer's Initiate.
+///
+/// Glare must be resolved in the session core, never by
+/// dropping the peer's Initiate here: the core authenticates
+/// the initiator first, records the refused Initiate so a
+/// duplicate delivery after convergence cannot reinstall
+/// the loser's ratchet, and returns our own Initiate to
+/// re-send over the route the peer just proved works. The
+/// app-layer drop that used to sit in
+/// `handle_incoming_handshake` did none of that: when only
+/// the loser's dial direction worked (one-way CGNAT), the
+/// designated initiator dropped every Initiate that
+/// actually arrived, its own Initiate never landed, and
+/// first contact livelocked with the contact request
+/// queued forever while both phones showed online.
+fn handshake_reply_is_own_initiate(reply: &HandshakeFrame) -> bool {
+    matches!(reply, HandshakeFrame::Initiate(_))
 }
 
 /// Decrypt-failure bookkeeping for one peer: (window start,
@@ -6130,23 +6142,60 @@ fn establish_peer_session_inner(
         },
         None => match state.lookup_peer_via_dht(peer_endpoint_id) {
             Some(found) => found,
-            // Forced re-handshake after decrypt failures: the
-            // peer just proved it can reach us, and an id-only
-            // address dials through the observed route / DHT
-            // resolution (the `reply_addr` fallback). Waiting
-            // for a known address here stranded a never-added
-            // requester whose frames we cannot decrypt.
-            None if force => match peer_endpoint_id.parse::<iroh::EndpointId>() {
-                Ok(id) => iroh::EndpointAddr::new(id),
-                Err(_) => return Ok(()),
-            },
-            None => return Ok(()),
+            // Forced re-handshake after decrypt failures, or
+            // a peer whose public identity we hold (the
+            // receiver side of first contact: they added us,
+            // we never added them, so no address is on file):
+            // the peer just proved it can reach us, and an
+            // id-only address dials through the observed
+            // route / DHT resolution (the `reply_addr`
+            // fallback). Waiting for a known address here
+            // stranded a never-added requester whose frames
+            // we cannot decrypt — and whose contact request
+            // therefore never arrived.
+            None if force
+                || state.peer_public_identity(peer_endpoint_id).is_some()
+                || state.contact_book.lock().is_ok_and(|book| {
+                    matches!(
+                        book.state(peer_endpoint_id),
+                        Some(aether_messaging::contact::ContactState::PendingOutgoing)
+                    )
+                }) =>
+            {
+                match peer_endpoint_id.parse::<iroh::EndpointId>() {
+                    Ok(id) => iroh::EndpointAddr::new(id),
+                    Err(_) => {
+                        session_blocker_app::record(
+                            peer_endpoint_id,
+                            session_blocker_app::SessionBlocker::NoCandidate,
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            None => {
+                // No known address and the DHT lookup found
+                // no candidate: name it on the retry chip
+                // instead of a generic "waiting" forever.
+                session_blocker_app::record(
+                    peer_endpoint_id,
+                    session_blocker_app::SessionBlocker::NoCandidate,
+                );
+                return Ok(());
+            }
         },
     };
     // The responder needs our public keys before it can accept the
     // Initiate frame, so our identity goes first — every time; it
-    // is idempotent and doubles as the request for theirs.
-    send_public_identity(state, &addr);
+    // is idempotent and doubles as the request for theirs. Its
+    // result is evidence, not noise: a failed identity dial
+    // (direct and relay both) is exactly why first contact is
+    // stuck, and discarding it made a dead dial
+    // indistinguishable from a peer who simply had not replied.
+    let identity_sent = send_public_identity(state, &addr);
+    if !identity_sent {
+        warn!("public identity to {peer_endpoint_id} could not be sent (direct and relay failed)");
+    }
     // A stored identity that no longer matches the pinned
     // fingerprint (the reinstall path: a fresh invite for
     // the same endpoint carried a new key) is stale — the
@@ -6165,12 +6214,27 @@ fn establish_peer_session_inner(
         });
     if !identity_current {
         info!("waiting for {peer_endpoint_id}'s public identity before handshaking");
+        // Name the observed failure: if our identity frame
+        // never left, the blocker is the dial, not the
+        // peer's silence.
+        session_blocker_app::record(
+            peer_endpoint_id,
+            if identity_sent {
+                session_blocker_app::SessionBlocker::IdentityWaiting
+            } else {
+                session_blocker_app::SessionBlocker::DialFailed
+            },
+        );
         return Ok(());
     }
     let frame = initiate_handshake(state, peer_endpoint_id)?;
     state.mark_handshake_inflight(peer_endpoint_id);
     if !state.send_handshake_via_node_task(&addr, frame) {
         state.clear_handshake_inflight(peer_endpoint_id);
+        session_blocker_app::record(
+            peer_endpoint_id,
+            session_blocker_app::SessionBlocker::NodeDown,
+        );
         anyhow::bail!("P2P node task is not running");
     }
     info!("handshake initiated with {peer_endpoint_id}");
@@ -6292,29 +6356,17 @@ async fn handle_incoming_handshake(
     frame: IncomingFrame,
 ) -> bool {
     let peer_id = frame.peer.to_string();
-    // Glare: our own Initiate is already in flight. The
-    // designated initiator drops theirs; the other side
-    // accepts theirs and yields its own (see
-    // `handshake_glare_drop`). Without this, crossed
-    // initiations install mismatched ratchets and the
-    // contact request decrypt-fails forever.
-    let incoming_is_initiate = matches!(
-        HandshakeFrame::from_bytes(&frame.payload),
-        Ok(HandshakeFrame::Initiate(_))
-    );
-    if handshake_glare_drop(
-        &state.local_peer_id,
-        &peer_id,
-        state.handshake_inflight(&peer_id),
-        incoming_is_initiate,
-    ) {
-        info!("handshake glare with {peer_id}: our initiation wins, theirs dropped");
-        return false;
-    }
-    if incoming_is_initiate && state.handshake_inflight(&peer_id) {
-        info!("handshake glare with {peer_id}: their initiation wins, yielding ours");
-        state.clear_handshake_inflight(&peer_id);
-    }
+    // Glare (crossed Initiates) is resolved inside
+    // `MessagingSession::accept_session` after the
+    // initiator authenticates: the designated initiator
+    // refuses theirs, records it against replay, and
+    // returns its own Initiate to re-send; the other side
+    // abandons its pending handshake and accepts. Dropping
+    // the peer's Initiate here, before the session core
+    // saw it, livelocked first contact whenever only the
+    // losing side's dial direction worked — every Initiate
+    // that arrived was dropped and the winner's never
+    // landed (see `handshake_reply_is_own_initiate`).
     if state.peer_public_identity(&peer_id).is_none() {
         if let Ok(mut pending) = state.pending_handshake_frames.lock()
             && (pending.contains_key(&peer_id) || pending.len() < MAX_PENDING_RATCHET_PEERS)
@@ -6330,6 +6382,21 @@ async fn handle_incoming_handshake(
     }
     match handle_handshake_bytes(state, &peer_id, &frame.payload) {
         Ok(Some(reply)) => {
+            // An Initiate reply means glare resolved in our
+            // favour: no responder session was installed,
+            // and this frame is our own Initiate re-sent
+            // over the route the peer just proved. Keep the
+            // in-flight marker fresh so the retransmit loop
+            // does not stack a second initiation; a Respond
+            // means we accepted theirs and yielded ours, so
+            // the marker clears.
+            let own_initiate = handshake_reply_is_own_initiate(&reply);
+            if own_initiate {
+                info!("handshake glare with {peer_id}: our initiation wins, re-sending it");
+                state.mark_handshake_inflight(&peer_id);
+            } else {
+                state.clear_handshake_inflight(&peer_id);
+            }
             let addr = state
                 .peer_addr(&peer_id)
                 .unwrap_or_else(|| iroh::EndpointAddr::new(frame.peer));
@@ -6341,7 +6408,9 @@ async fn handle_incoming_handshake(
             {
                 Ok(Ok(())) => {
                     info!("handshake reply sent to {peer_id}");
-                    redistribute_group_keys_to_peer(state, &peer_id);
+                    if !own_initiate {
+                        redistribute_group_keys_to_peer(state, &peer_id);
+                    }
                     true
                 }
                 Ok(Err(e)) => {
@@ -6355,7 +6424,9 @@ async fn handle_incoming_handshake(
                         &reply.to_bytes(),
                     ) {
                         info!("handshake reply relayed to {peer_id} after direct failure: {e}");
-                        redistribute_group_keys_to_peer(state, &peer_id);
+                        if !own_initiate {
+                            redistribute_group_keys_to_peer(state, &peer_id);
+                        }
                         true
                     } else {
                         warn!("could not send handshake reply to {peer_id}: {e}");
@@ -6369,7 +6440,9 @@ async fn handle_incoming_handshake(
                         &reply.to_bytes(),
                     ) {
                         info!("handshake reply relayed to {peer_id} after direct timeout");
-                        redistribute_group_keys_to_peer(state, &peer_id);
+                        if !own_initiate {
+                            redistribute_group_keys_to_peer(state, &peer_id);
+                        }
                         true
                     } else {
                         warn!(
@@ -6382,8 +6455,12 @@ async fn handle_incoming_handshake(
             // The responder session is installed whether or
             // not the Respond dial landed: frames that beat
             // the handshake here (the contact request above
-            // all) decrypt now.
-            replay_pending_ratchet_frames(state, node, weak, frame.peer).await;
+            // all) decrypt now. Glare-won Initiate replies
+            // install nothing, so parked frames stay parked
+            // for the session this Initiate will create.
+            if !own_initiate {
+                replay_pending_ratchet_frames(state, node, weak, frame.peer).await;
+            }
             replied
         }
         Ok(None) => {
@@ -6457,16 +6534,15 @@ async fn handle_identity_exchange(
         // safety-change alert the header banner must show.
         return true;
     }
-    // Reply with our identity even when theirs is not new but
-    // no session exists yet: they re-sent because our reply
-    // never landed, and without it they cannot initiate, the
-    // contact request cannot be encrypted, and their queued
-    // messages sit on the clock forever. The reply goes to
-    // the observed/id-only route when we never added them.
-    if identity_reply_due(state, &peer_id, is_new) {
-        let addr = reply_addr(state, peer);
-        send_public_identity_async(state, node, &addr).await;
-    }
+    // A held Initiate goes first: the sender is waiting on
+    // the Respond, and the identity reply dial below can
+    // burn its full 8 s timeout (CGNAT peer we never added)
+    // on this serial node task before the Respond is even
+    // attempted — by then the sender's in-flight marker has
+    // expired, it re-initiates, and the two handshakes glare
+    // instead of completing. The sender already holds our
+    // identity (it initiated against it), so no reply is
+    // owed on this path.
     if let Some(payload) = take_pending_handshake_frame(state, &peer_id) {
         return handle_incoming_handshake(
             state,
@@ -6479,21 +6555,47 @@ async fn handle_identity_exchange(
         )
         .await;
     }
+    // Reply with our identity even when theirs is not new but
+    // no session exists yet: they re-sent because our reply
+    // never landed, and without it they cannot initiate, the
+    // contact request cannot be encrypted, and their queued
+    // messages sit on the clock forever. The reply goes to
+    // the observed/id-only route when we never added them.
+    let reply_due = identity_reply_due(state, &peer_id, is_new);
+    if reply_due {
+        let addr = reply_addr(state, peer);
+        send_public_identity_async(state, node, &addr).await;
+    }
     // Identity arrival is the moment a session *can* start,
     // but nothing used to start it: both sides exchanged
     // identities and then sat session-less until a message
     // send happened to drive `establish_peer_session` — and
     // a call in that window blocked at preflight with "no
-    // secure session". Initiate now, deterministically: only
-    // the lexicographically-first peer id initiates, so both
-    // sides never glare-install competing ratchets; the
-    // other side accepts. Known peers only (address or
-    // pinned fingerprint), never a stranger who merely
-    // presented an identity. Worker thread, never inline:
-    // establishment blocks on this very node task.
+    // secure session". Initiate now. A *new* identity is
+    // first-contact intent (the requester added us; we may
+    // never have added them, so no address/fingerprint is on
+    // file and the lexicographic rule may also name them
+    // initiator): initiate from this side too — glare is
+    // resolved deterministically in the session core, and
+    // waiting for their Initiate alone stranded every
+    // request whose Initiate dial failed while the identity
+    // (relay-carried) arrived. A *repeat* identity with
+    // still no session is the same signal again: the
+    // requester re-sends because the session never formed
+    // — our earlier initiation dial failed, or theirs did
+    // — so initiate from this side too instead of waiting
+    // on a lexicographic known-peer rule the never-added
+    // receiver usually fails. Bounded by the same 10 s
+    // per-peer reply throttle (`reply_due`) and the
+    // handshake in-flight marker inside establishment, so
+    // a stranger cannot make us dial in a tight loop.
+    // Worker thread, never inline: establishment blocks on
+    // this node task.
     if !state.session.has_session(&peer_id)
-        && state.local_peer_id.as_str() < peer_id.as_str()
-        && (state.peer_addr(&peer_id).is_some() || state.expected_fingerprint(&peer_id).is_some())
+        && (reply_due
+            || (state.local_peer_id.as_str() < peer_id.as_str()
+                && (state.peer_addr(&peer_id).is_some()
+                    || state.expected_fingerprint(&peer_id).is_some())))
     {
         let state = Arc::clone(state);
         std::thread::spawn(move || {
@@ -21769,6 +21871,10 @@ async fn node_task(
                         .is_ok_and(|result| result.is_ok());
                         if sent {
                             info!("handshake frame sent to {peer_id}");
+                            session_blocker_app::record(
+                                &peer_id,
+                                session_blocker_app::SessionBlocker::HandshakeWaiting,
+                            );
                         } else if relay_forward_app::send_bootstrap_via_relay(
                             &state,
                             &peer_id,
@@ -21780,9 +21886,17 @@ async fn node_task(
                             // second handshake while the Respond
                             // is on its way back.
                             info!("handshake frame relayed to {peer_id} after direct failure");
+                            session_blocker_app::record(
+                                &peer_id,
+                                session_blocker_app::SessionBlocker::HandshakeWaiting,
+                            );
                         } else {
                             warn!(
                                 "handshake frame to {peer_id} timed out or failed; retry on next send"
+                            );
+                            session_blocker_app::record(
+                                &peer_id,
+                                session_blocker_app::SessionBlocker::DialFailed,
                             );
                             state.clear_handshake_inflight(&peer_id);
                         }
@@ -37084,16 +37198,18 @@ mod tests {
     }
 
     #[test]
-    fn handshake_glare_designated_initiator_drops_peer_initiate() {
-        // Crossed initiations: the lexicographically-first id
-        // initiates, the other side yields. Exactly one side
-        // drops, so exactly one ratchet pair survives.
-        assert!(handshake_glare_drop("alice", "bob", true, true));
-        assert!(!handshake_glare_drop("bob", "alice", true, true));
-        // No own initiation in flight: accept theirs.
-        assert!(!handshake_glare_drop("alice", "bob", false, true));
-        // A Respond is never glare-dropped.
-        assert!(!handshake_glare_drop("alice", "bob", true, false));
+    fn handshake_reply_classifies_glare_won_initiate() {
+        // Glare is resolved in the session core, which
+        // returns our own Initiate to re-send when we win
+        // and a Respond when we accept theirs. The app
+        // layer must tell them apart: only a Respond means
+        // a responder session was installed.
+        assert!(handshake_reply_is_own_initiate(&HandshakeFrame::Initiate(
+            vec![1, 2, 3]
+        )));
+        assert!(!handshake_reply_is_own_initiate(&HandshakeFrame::Respond(
+            vec![1, 2, 3]
+        )));
     }
 
     #[test]
