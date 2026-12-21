@@ -16,14 +16,17 @@ use serde::{Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::Result;
+use crate::archive_filter::{
+    archive_row_allowed, scrub_archive_row, scrub_archive_row_keep_local_path,
+};
 
 /// Smart-search index result: candidate message ids plus the
 /// per-term rarity weights computed over the filtered universe.
 pub(crate) type SmartSearchCandidates = (Vec<String>, std::collections::HashMap<String, i64>);
 use crate::records::{
-    ContactRecord, ConversationRecord, DraftRecord, EmojiSetRecord, GroupRecord, MediaRecord,
-    MessageRecord, PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, ReactionRecord,
-    ScheduledMessageRecord, SettingsRecord, StickerPackRecord,
+    ContactRecord, ConversationRecord, DagCommitRecord, DagMetaRecord, DraftRecord, EmojiSetRecord,
+    GroupRecord, MediaRecord, MessageRecord, PendingGroupDeliveryRecord, PendingReactionRecord,
+    PollRecord, ReactionRecord, ScheduledMessageRecord, SettingsRecord, StickerPackRecord,
 };
 
 const CONTACTS: TableDefinition<&str, &[u8]> = TableDefinition::new("contacts");
@@ -63,11 +66,17 @@ const EMOJI_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("emoji_set
 /// here, AEAD-encrypted like every other value, and the app
 /// migrates + deletes the legacy files on first load.
 const APP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("app_state");
+// slice3: conversation-DAG commits (`conversation_id:commit_id`
+// keys, prefix-scannable per conversation) and per-group DAG
+// meta (keyed by app conversation id). Both are value tables:
+// AEAD-encrypted, rekeyed and backed up like the rest.
+const DAG_COMMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("dag_commits");
+const DAG_META: TableDefinition<&str, &[u8]> = TableDefinition::new("dag_meta");
 /// The value tables (AEAD-encrypted records) re-encrypted by
 /// [`Store::rekey`]. Index tables hold only plaintext ids and
 /// hashes, so they are not in this list (the keyed trigram
 /// and typo indexes are rebuilt by rekey, not re-encrypted).
-const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 15] = [
+const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 17] = [
     CONTACTS,
     CONVERSATIONS,
     MESSAGES,
@@ -83,6 +92,8 @@ const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 15] = [
     POLLS,
     EMOJI_SETS,
     APP_STATE,
+    DAG_COMMITS,
+    DAG_META,
 ];
 /// Index: `conversation_id:timestamp:message_id` -> message id.
 /// Keys sort by timestamp, so a range scan yields send order.
@@ -890,6 +901,10 @@ impl Store {
             // the table) failed with a table error instead
             // of answering `None`.
             let _ = txn.open_table(APP_STATE)?;
+            // slice3: DAG tables must exist before any
+            // VALUE_TABLES read pass (has_any_record/rekey).
+            let _ = txn.open_table(DAG_COMMITS)?;
+            let _ = txn.open_table(DAG_META)?;
             let _ = txn.open_table(STORE_HEADER)?;
         }
         txn.commit()?;
@@ -3128,7 +3143,18 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn settings(&self) -> Result<SettingsRecord> {
-        Ok(self.get(SETTINGS, "settings")?.unwrap_or_default())
+        let mut settings: SettingsRecord = self.get(SETTINGS, "settings")?.unwrap_or_default();
+        // white-default: one-time migration of the implicit
+        // old dark default to white (explicit choices carry
+        // `theme_chosen` and are preserved). Persisted here so
+        // every consumer — startup cache, init, linked-device
+        // snapshot, backup — sees the migrated value; a failed
+        // write only means the migration retries next load,
+        // the in-memory value is already correct.
+        if settings.normalize_theme() {
+            let _ = self.put_settings(&settings);
+        }
+        Ok(settings)
     }
 
     /// Store one app-layer state blob (extra settings, known-peer
@@ -3155,14 +3181,152 @@ impl Store {
         self.get(APP_STATE, key)
     }
 
+    // slice3: conversation-DAG persistence. Keys are
+    // `conversation_id:commit_id`; ids must not contain the
+    // separator or the prefix scan would alias conversations.
+
+    fn dag_key(conversation_id: &str, commit_id: &str) -> Result<String> {
+        if conversation_id.is_empty()
+            || commit_id.is_empty()
+            || conversation_id.contains(':')
+            || commit_id.contains(':')
+        {
+            return Err(crate::StoreError::Invalid(
+                "dag ids must be non-empty and contain no ':'".into(),
+            ));
+        }
+        Ok(format!("{conversation_id}:{commit_id}"))
+    }
+
+    /// Store one DAG commit (idempotent: same id, same content).
+    ///
+    /// # Errors
+    /// Returns an error on a bad id or a write failure.
+    pub fn put_dag_commit(&self, record: &DagCommitRecord) -> Result<()> {
+        let key = Self::dag_key(&record.conversation_id, &record.commit_id)?;
+        self.put(DAG_COMMITS, &key, record)
+    }
+
+    /// Store many DAG commits. Each row is its own encrypted
+    /// write; callers pass only commits not already persisted.
+    ///
+    /// # Errors
+    /// Returns an error on a bad id or a write failure.
+    pub fn put_dag_commits(&self, records: &[DagCommitRecord]) -> Result<()> {
+        for record in records {
+            self.put_dag_commit(record)?;
+        }
+        Ok(())
+    }
+
+    /// One DAG commit by id, if held.
+    ///
+    /// # Errors
+    /// Returns an error on a bad id or a read failure.
+    pub fn get_dag_commit(
+        &self,
+        conversation_id: &str,
+        commit_id: &str,
+    ) -> Result<Option<DagCommitRecord>> {
+        let key = Self::dag_key(conversation_id, commit_id)?;
+        self.get(DAG_COMMITS, &key)
+    }
+
+    /// Every held commit of one DAG conversation, decrypting
+    /// only that conversation's prefix range. Order is key
+    /// order; the messaging layer re-orders causally on load.
+    ///
+    /// # Errors
+    /// Returns an error on a bad id or a read failure.
+    pub fn list_dag_commits(&self, conversation_id: &str) -> Result<Vec<DagCommitRecord>> {
+        if conversation_id.is_empty() || conversation_id.contains(':') {
+            return Err(crate::StoreError::Invalid(
+                "dag conversation id must be non-empty and contain no ':'".into(),
+            ));
+        }
+        let prefix = format!("{conversation_id}:");
+        let guard = self.lock_key();
+        let txn = self.db.begin_read()?;
+        let t = txn.open_table(DAG_COMMITS)?;
+        let mut out = Vec::new();
+        for item in t.range(prefix.as_str()..)? {
+            let (k, v) = item?;
+            let key = k.value();
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let json = decrypt_record_json(DAG_COMMITS.name(), key, v.value(), &guard)?;
+            out.push(serde_json::from_slice(&json)?);
+        }
+        Ok(out)
+    }
+
+    /// Delete one DAG commit (checkpoint pruning).
+    ///
+    /// # Errors
+    /// Returns an error on a bad id or a write failure.
+    pub fn delete_dag_commit(&self, conversation_id: &str, commit_id: &str) -> Result<()> {
+        let key = Self::dag_key(conversation_id, commit_id)?;
+        self.remove(DAG_COMMITS, &key)
+    }
+
+    /// Delete every commit of one DAG conversation (group
+    /// deleted locally). Returns rows removed.
+    ///
+    /// # Errors
+    /// Returns an error on a bad id or a write failure.
+    pub fn delete_dag_conversation(&self, conversation_id: &str) -> Result<usize> {
+        let records = self.list_dag_commits(conversation_id)?;
+        for record in &records {
+            self.delete_dag_commit(conversation_id, &record.commit_id)?;
+        }
+        Ok(records.len())
+    }
+
+    /// Store per-group DAG meta, keyed by app conversation id.
+    ///
+    /// # Errors
+    /// Returns an error if the write fails.
+    pub fn put_dag_meta(&self, meta: &DagMetaRecord) -> Result<()> {
+        self.put(DAG_META, &meta.app_conversation_id, meta)
+    }
+
+    /// Per-group DAG meta, if any.
+    ///
+    /// # Errors
+    /// Returns an error if the read fails.
+    pub fn get_dag_meta(&self, app_conversation_id: &str) -> Result<Option<DagMetaRecord>> {
+        self.get(DAG_META, app_conversation_id)
+    }
+
+    /// Every group's DAG meta (startup hydration / tick scan).
+    ///
+    /// # Errors
+    /// Returns an error if the read fails.
+    pub fn list_dag_metas(&self) -> Result<Vec<DagMetaRecord>> {
+        self.list(DAG_META)
+    }
+
+    /// Delete per-group DAG meta.
+    ///
+    /// # Errors
+    /// Returns an error if the write fails.
+    pub fn delete_dag_meta(&self, app_conversation_id: &str) -> Result<()> {
+        self.remove(DAG_META, app_conversation_id)
+    }
+
     /// Every value table as decrypted JSON, keyed by table name
-    /// then record key — the full-fidelity backup snapshot
-    /// (contacts, conversations, messages, groups, reactions,
-    /// drafts, scheduled, sticker packs, polls, emoji sets,
-    /// settings, media metadata and every app-state blob).
-    /// Index tables are derived and excluded; they are rebuilt
-    /// on import. The caller must encrypt this before it leaves
-    /// the device: it is plaintext.
+    /// then record key — the backup snapshot (contacts,
+    /// conversations, messages, groups, reactions, drafts,
+    /// scheduled, sticker packs, polls, emoji sets, settings,
+    /// media metadata and app-state history blobs), with the
+    /// archive never-export filter applied (see
+    /// [`crate::archive_filter`]: own push registration/private
+    /// keys, linked-device books, app-lock PIN verifier, TURN
+    /// credential, peers' push endpoints and local paths never
+    /// leave). Index tables are derived and excluded; they are
+    /// rebuilt on import. The caller must encrypt this before
+    /// it leaves the device: it is plaintext.
     ///
     /// # Errors
     ///
@@ -3216,6 +3380,29 @@ impl Store {
                 )));
             }
         }
+        // Archive never-export filter, import side: an old
+        // (pre-filter) or hostile snapshot must not resurrect
+        // the exporting device's push registration/private
+        // keys, linked-device book, app-lock PIN verifier,
+        // TURN credential, peers' push endpoints or local
+        // paths on this device. Dropped rows are not counted
+        // in the returned written total.
+        let filtered: BTreeMap<String, Vec<(String, serde_json::Value)>> = tables
+            .iter()
+            .map(|(name, rows)| {
+                let rows = rows
+                    .iter()
+                    .filter(|(key, _)| archive_row_allowed(name, key))
+                    .map(|(key, value)| {
+                        let mut value = value.clone();
+                        scrub_archive_row(&mut value);
+                        (key.clone(), value)
+                    })
+                    .collect();
+                (name.clone(), rows)
+            })
+            .collect();
+        let tables = &filtered;
         // Validate every row (typed parse + key/identity
         // match) and reject duplicate keys before opening
         // the transaction: duplicates would leave index
@@ -3326,7 +3513,11 @@ impl Store {
     /// snapshot. This is the backup-export path: peak memory is
     /// one record, however large the history. Index tables are
     /// derived and excluded, exactly as in
-    /// [`Store::export_all_tables`]. The caller must encrypt rows
+    /// [`Store::export_all_tables`], and the archive
+    /// never-export filter ([`crate::archive_filter`]) is
+    /// applied here so no caller can seal device-bound rows by
+    /// forgetting it. The returned count is rows actually
+    /// visited (after filtering). The caller must encrypt rows
     /// before they leave the device: they are plaintext.
     ///
     /// # Errors
@@ -3349,10 +3540,33 @@ impl Store {
                 let mut aad = table.name().as_bytes().to_vec();
                 aad.push(b':');
                 aad.extend_from_slice(key.as_bytes());
+                if !archive_row_allowed(table.name(), key) {
+                    continue;
+                }
                 let json = Zeroizing::new(
                     decrypt(&guard, ciphertext.value(), &aad).map_err(crate::StoreError::from)?,
                 );
-                visit(table.name(), key, &json).map_err(BackupStreamError::Callback)?;
+                // Field-level scrub (TURN credential, peers'
+                // push endpoints, local paths, device ids).
+                // Rows are store-written JSON; a row that does
+                // not parse is passed through untouched so the
+                // caller's typed validation reports it exactly
+                // as before, never silently rewritten.
+                let scrubbed;
+                let json: &[u8] = match serde_json::from_slice::<serde_json::Value>(&json) {
+                    Ok(mut value) => {
+                        if scrub_archive_row(&mut value) > 0 {
+                            scrubbed = Zeroizing::new(
+                                serde_json::to_vec(&value).map_err(crate::StoreError::from)?,
+                            );
+                            &scrubbed
+                        } else {
+                            &json
+                        }
+                    }
+                    Err(_) => &json,
+                };
+                visit(table.name(), key, json).map_err(BackupStreamError::Callback)?;
                 visited += 1;
             }
         }
@@ -3499,6 +3713,12 @@ fn validate_backup_row(
             serde_json::from_slice::<serde_json::Value>(json)?;
             None
         }
+        // slice3: DAG rows validate against their embedded ids.
+        "dag_commits" => {
+            let r: DagCommitRecord = serde_json::from_slice(json)?;
+            Some(format!("{}:{}", r.conversation_id, r.commit_id))
+        }
+        "dag_meta" => Some(serde_json::from_slice::<DagMetaRecord>(json)?.app_conversation_id),
         "messages" => {
             let message: MessageRecord = serde_json::from_slice(json)?;
             if message.id != key {
@@ -3599,6 +3819,35 @@ impl BackupRowWriter<'_> {
             .iter()
             .find(|t| t.name() == table)
             .ok_or_else(|| crate::StoreError::Invalid(format!("unknown backup table {table}")))?;
+        // Archive never-export filter, import side (mirrors
+        // export): never-export rows from an old/hostile
+        // archive are dropped, not written and not counted;
+        // never-export fields are scrubbed before validation.
+        // Media rows keep `local_path` — the producer rewrites
+        // it to the file it just restored under this device's
+        // downloads (or nulls it) and must not pass an
+        // archive-supplied path through (see
+        // `scrub_archive_row_keep_local_path`).
+        if !archive_row_allowed(table, key) {
+            return Ok(());
+        }
+        let scrubbed;
+        let json: &[u8] = match serde_json::from_slice::<serde_json::Value>(json) {
+            Ok(mut value) => {
+                let removed = if table == "media" {
+                    scrub_archive_row_keep_local_path(&mut value)
+                } else {
+                    scrub_archive_row(&mut value)
+                };
+                if removed > 0 {
+                    scrubbed = Zeroizing::new(serde_json::to_vec(&value)?);
+                    &scrubbed
+                } else {
+                    json
+                }
+            }
+            Err(_) => json,
+        };
         // Typed-validate every row and its key before
         // writing anything (see `validate_backup_row`).
         let (message, media) = validate_backup_row(table, key, json)?;
@@ -3870,6 +4119,62 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(store.list_messages().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dag_tables_round_trip_prune_and_backup() {
+        // slice3: DAG commit/meta tables.
+        let (_dir, path) = temp_db("dag-tables");
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
+        let commit = |conv: &str, id: &str, lamport: u64| DagCommitRecord {
+            conversation_id: conv.into(),
+            commit_id: id.into(),
+            lamport,
+            author: "alice".into(),
+            payload_json: format!("{{\"id\":\"{id}\"}}"),
+        };
+        store
+            .put_dag_commits(&[
+                commit("conv-a", "c1", 0),
+                commit("conv-a", "c2", 1),
+                commit("conv-b", "c9", 0),
+            ])
+            .unwrap();
+        assert_eq!(store.list_dag_commits("conv-a").unwrap().len(), 2);
+        assert_eq!(
+            store
+                .get_dag_commit("conv-a", "c2")
+                .unwrap()
+                .unwrap()
+                .lamport,
+            1
+        );
+        assert!(store.put_dag_commit(&commit("bad:id", "c1", 0)).is_err());
+        let meta = DagMetaRecord {
+            app_conversation_id: "group-1".into(),
+            dag_conversation_id: "conv-a".into(),
+            heads: vec!["c2".into()],
+            commit_count: 2,
+            checkpoint_id: None,
+            clone_total: 0,
+            updated_millis: 42,
+            epoch_binding_hex: "ab".into(),
+        };
+        store.put_dag_meta(&meta).unwrap();
+        assert_eq!(store.get_dag_meta("group-1").unwrap(), Some(meta));
+        assert_eq!(store.list_dag_metas().unwrap().len(), 1);
+        // Backup snapshot carries the DAG tables and validates.
+        let snapshot = store.export_all_tables().unwrap();
+        assert_eq!(snapshot["dag_commits"].len(), 3);
+        assert_eq!(snapshot["dag_meta"].len(), 1);
+        // Prune + delete conversation.
+        store.delete_dag_commit("conv-a", "c1").unwrap();
+        assert_eq!(store.list_dag_commits("conv-a").unwrap().len(), 1);
+        assert_eq!(store.delete_dag_conversation("conv-b").unwrap(), 1);
+        store.delete_dag_meta("group-1").unwrap();
+        assert_eq!(store.get_dag_meta("group-1").unwrap(), None);
+        // Debug never prints payload.
+        assert!(!format!("{:?}", commit("conv-a", "c1", 0)).contains("payload_json\":"));
     }
 
     #[test]
@@ -4963,6 +5268,7 @@ mod tests {
             message_id: message_id.into(),
             member_id: member_id.into(),
             text: "hello group".into(),
+            comment_on: None,
             attempts: 0,
             next_retry_millis: 0,
             created_millis: 10,

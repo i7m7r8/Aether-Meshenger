@@ -76,6 +76,12 @@ pub struct PendingGroupDeliveryRecord {
     pub member_id: String,
     /// Plaintext of the group text message.
     pub text: String,
+    /// Channel comment target (post id) when this copy is a
+    /// subscriber comment; the retry re-seals with it so the
+    /// receiver's comment gate sees the same classification.
+    /// `#[serde(default)]` for rows stored before comments.
+    #[serde(default)]
+    pub comment_on: Option<String>,
     /// Failed send attempts so far.
     pub attempts: u32,
     /// Unix millis of the next retry (0 = due immediately).
@@ -491,9 +497,22 @@ pub struct SettingsRecord {
     pub typing_indicators: bool,
     /// Maximum video quality: "720p", "1080p", "4k", "4k60".
     pub max_video_quality: String,
-    /// UI theme: "dark" (default, relay identity) or "light".
+    /// UI theme: "light" (white default) or "dark".
+    /// // white-default
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// // white-default: true once the user picks a theme
+    /// in-app (or a linked device syncs one). While false,
+    /// `theme` is only the implicit default and resolves to
+    /// light — including a legacy stored "dark" written when
+    /// dark was the old default. Legacy records carry no
+    /// marker, so an explicitly-chosen legacy dark is
+    /// indistinguishable from that implicit default and
+    /// migrates to white once; re-picking Dark sets this
+    /// marker and is preserved thereafter (same chosen-marker
+    /// pattern as language/font-scale).
+    #[serde(default)]
+    pub theme_chosen: bool,
     /// UI accent colour, hex ("#2C6BED" Signal cobalt default).
     #[serde(default = "default_accent")]
     pub accent: String,
@@ -505,9 +524,35 @@ pub struct SettingsRecord {
     pub active_emoji_set_id: String,
 }
 
-/// Default theme (dark relay identity).
+/// Default theme: white/light. // white-default
 fn default_theme() -> String {
-    "dark".to_string()
+    "light".to_string()
+}
+
+impl SettingsRecord {
+    /// // white-default: dark only for an explicit choice;
+    /// first-run / implicit / unknown values are light.
+    #[must_use]
+    pub fn theme_dark(&self) -> bool {
+        self.theme_chosen && self.theme == "dark"
+    }
+
+    /// // white-default: normalise an implicit or invalid
+    /// theme to light. Returns whether anything changed, so
+    /// the caller can persist the one-time migration. An
+    /// explicit dark/light choice is never touched.
+    pub fn normalize_theme(&mut self) -> bool {
+        if self.theme_dark() || (self.theme_chosen && self.theme == "light") {
+            return false;
+        }
+        if self.theme == "light" && !self.theme_chosen {
+            // Already the white default (first-run default or
+            // legacy explicit light): nothing to rewrite.
+            return false;
+        }
+        self.theme = default_theme();
+        true
+    }
 }
 
 /// Default accent (relay-teal).
@@ -533,10 +578,77 @@ impl Default for SettingsRecord {
             typing_indicators: true,
             max_video_quality: "1080p".to_string(),
             theme: default_theme(),
+            theme_chosen: false, // white-default
             accent: default_accent(),
             active_emoji_set_id: default_active_emoji_set_id(),
         }
     }
+}
+
+// slice3: conversation-DAG persistence records. The store stays
+// protocol-agnostic: a commit payload is the messaging layer's
+// serialised commit JSON, stored AEAD-encrypted like every value.
+
+/// One persisted conversation-DAG commit, keyed in the store by
+/// `conversation_id:commit_id`. `payload_json` is opaque here;
+/// the messaging layer validates signature/ancestry on load, so a
+/// tampered row can never inject history (and the AEAD already
+/// rejects tampering at rest).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DagCommitRecord {
+    /// DAG conversation id (genesis commit id, hex).
+    pub conversation_id: String,
+    /// Commit id (content hash, hex).
+    pub commit_id: String,
+    /// Lamport clock of the commit (load ordering hint only).
+    pub lamport: u64,
+    /// Author peer id.
+    pub author: String,
+    /// Serialised commit JSON (messaging-layer shape).
+    pub payload_json: String,
+}
+
+impl fmt::Debug for DagCommitRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DagCommitRecord")
+            .field("conversation_id", &self.conversation_id)
+            .field("commit_id", &self.commit_id)
+            .field("lamport", &self.lamport)
+            .field("author", &self.author)
+            .field("payload_json", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Per-group DAG bookkeeping: maps the app conversation (UUID)
+/// to the DAG conversation (genesis hash) and tracks sync/clone
+/// progress so the UI can show it across restarts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DagMetaRecord {
+    /// App conversation id (UUID string); the store key.
+    pub app_conversation_id: String,
+    /// DAG conversation id (genesis commit id), once known.
+    #[serde(default)]
+    pub dag_conversation_id: String,
+    /// Current DAG heads (commit ids).
+    #[serde(default)]
+    pub heads: Vec<String>,
+    /// Commits held locally.
+    #[serde(default)]
+    pub commit_count: u64,
+    /// Latest signed checkpoint commit id, if any.
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+    /// Commits the clone source advertised (0 = unknown/done).
+    #[serde(default)]
+    pub clone_total: u64,
+    /// Unix millis of the last DAG write.
+    #[serde(default)]
+    pub updated_millis: u64,
+    /// Membership-ancestry epoch binding (hex), once computed:
+    /// binds the live group-key epoch to DAG membership history.
+    #[serde(default)]
+    pub epoch_binding_hex: String,
 }
 
 #[cfg(test)]
@@ -572,6 +684,81 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
         assert_eq!(back, settings);
     }
+    // white-default: first-run / implicit / explicit resolution.
+    #[test]
+    fn theme_default_first_run_is_white() {
+        let settings = SettingsRecord::default();
+        assert_eq!(settings.theme, "light");
+        assert!(!settings.theme_chosen);
+        assert!(!settings.theme_dark());
+        // A record with no theme key at all also parses light.
+        let parsed: SettingsRecord = serde_json::from_value(serde_json::json!({
+            "display_name": "Ada",
+            "use_n0_relay": false,
+            "read_receipts": true,
+            "typing_indicators": true,
+            "max_video_quality": "1080p",
+        }))
+        .unwrap();
+        assert_eq!(parsed.theme, "light");
+        assert!(!parsed.theme_dark());
+    }
+
+    #[test]
+    fn theme_implicit_legacy_dark_migrates_to_white() {
+        // Legacy record: stored "dark", no chosen marker (the
+        // old implicit default; an explicit legacy dark is
+        // indistinguishable and migrates the same way, once).
+        let mut settings: SettingsRecord = serde_json::from_value(serde_json::json!({
+            "display_name": "Ada",
+            "use_n0_relay": false,
+            "read_receipts": true,
+            "typing_indicators": true,
+            "max_video_quality": "1080p",
+            "theme": "dark",
+        }))
+        .unwrap();
+        assert!(!settings.theme_chosen);
+        assert!(!settings.theme_dark());
+        assert!(settings.normalize_theme());
+        assert_eq!(settings.theme, "light");
+        assert!(!settings.normalize_theme());
+    }
+
+    #[test]
+    fn theme_explicit_dark_and_light_are_preserved() {
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            let mut settings = SettingsRecord {
+                theme: theme.to_string(),
+                theme_chosen: true,
+                ..SettingsRecord::default()
+            };
+            assert_eq!(settings.theme_dark(), dark);
+            assert!(!settings.normalize_theme());
+            assert_eq!(settings.theme, theme);
+            let back: SettingsRecord =
+                serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+            assert_eq!(back.theme_dark(), dark);
+            assert!(back.theme_chosen);
+        }
+        // Legacy explicit light (no marker) stays light.
+        let mut legacy_light = SettingsRecord {
+            theme: "light".to_string(),
+            ..SettingsRecord::default()
+        };
+        assert!(!legacy_light.theme_dark());
+        assert!(!legacy_light.normalize_theme());
+        // Garbage never resolves dark.
+        let mut garbage = SettingsRecord {
+            theme: "sepia".to_string(),
+            theme_chosen: true,
+            ..SettingsRecord::default()
+        };
+        assert!(!garbage.theme_dark());
+        assert!(garbage.normalize_theme());
+        assert_eq!(garbage.theme, "light");
+    }
+
     #[test]
     fn plaintext_record_debug_never_prints_body() {
         let record = MessageRecord {

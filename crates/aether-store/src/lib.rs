@@ -20,15 +20,20 @@
 //! Linux Secret Service) is not wired here — `Store::open` takes the key
 //! explicitly so the caller can see exactly where it comes from.
 
+pub mod archive_filter;
 pub mod emoji_sets;
 pub mod records;
 pub mod smart_search;
 pub mod store;
 
+pub use archive_filter::{
+    ARCHIVE_NEVER_EXPORT_APP_STATE_KEYS, ARCHIVE_NEVER_EXPORT_FIELDS, archive_row_allowed,
+    scrub_archive_row,
+};
 pub use records::{
-    ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord,
-    PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, PollVoteRecord, ReactionRecord,
-    SettingsRecord,
+    ContactRecord, ConversationRecord, DagCommitRecord, DagMetaRecord, GroupRecord, MediaRecord,
+    MessageRecord, PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, PollVoteRecord,
+    ReactionRecord, SettingsRecord,
 };
 pub use smart_search::{
     OwnedScoredMessage, ParsedQuery, ScoreBreakdown, ScoredDocument, ScoredMessage, SearchDocument,
