@@ -30,7 +30,7 @@ use aether_messaging::transfer_control::{
     ChunkRange, TransferControl, TransferEndReason, TransferOffer, missing_ranges, validate_ranges,
 };
 use serde::{Deserialize, Serialize};
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tracing::{info, warn};
 use uuid::Uuid;
 

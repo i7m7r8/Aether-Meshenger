@@ -1283,11 +1283,11 @@ fn resend_domain_snapshot(state: &AppState, domain: SyncDomain) {
                         .map(|draft| draft_frame(state, draft))
                         .collect()
                 });
-            if let Some(draft) = crate::stories_app::load_story_draft(&state.store) {
+            if let Some(mut draft) = crate::stories_app::load_story_draft(&state.store) {
                 frames.push(LinkedDeviceFrame::SyncStoryDraft {
-                    body: draft.body,
+                    body: std::mem::take(&mut draft.body),
                     color_index: draft.color_index,
-                    media: draft.media,
+                    media: draft.media.take(),
                     updated_millis: draft.updated_millis,
                 });
             }
