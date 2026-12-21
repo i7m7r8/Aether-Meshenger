@@ -277,8 +277,8 @@ pub fn unlink(state: &AppState, device_id: &str) -> Result<(), LinkRefusal> {
     Ok(())
 }
 
-/// Peers' signed device lists, keyed by the peer (primary)
-/// endpoint id we learned them from. Encrypted store only.
+/// Peers' signed device lists, keyed by the list's primary
+/// device id (see [`apply_peer_list`]). Encrypted store only.
 fn load_peer_lists(state: &AppState) -> HashMap<String, SignedDeviceList> {
     state
         .store
@@ -295,6 +295,67 @@ fn save_peer_lists(state: &AppState, lists: &HashMap<String, SignedDeviceList>) 
     {
         warn!("could not save peer device lists: {e}");
     }
+}
+
+/// The canonical key for a peer list: its primary device id.
+/// Lists used to be keyed by whichever device sent them, so
+/// a revoked secondary replaying a pre-revocation list found
+/// no held entry under its own id, was stored again, and
+/// resurrected itself in reaction aliases / fan-out even
+/// though the newer revocation list was already held under
+/// the primary. Keying (and seq comparison) by primary
+/// closes that: one list per identity, highest `seq` wins,
+/// whoever relays it.
+fn peer_list_primary(list: &SignedDeviceList) -> Option<&str> {
+    list.devices
+        .iter()
+        .find(|d| d.primary)
+        .map(|d| d.device_id.as_str())
+}
+
+/// Offer a verified peer list to the held map. Returns true
+/// when it replaced what was held. Legacy entries keyed by a
+/// non-primary sender for the same identity are pruned on
+/// accept, and their `seq` still counts for the replay
+/// check, so a pre-fix store cannot be rolled back either.
+fn apply_peer_list(lists: &mut HashMap<String, SignedDeviceList>, list: SignedDeviceList) -> bool {
+    let Some(primary) = peer_list_primary(&list).map(str::to_string) else {
+        return false;
+    };
+    let held_seq = lists
+        .values()
+        .filter(|held| peer_list_primary(held) == Some(primary.as_str()))
+        .map(|held| held.seq)
+        .max();
+    if held_seq.is_some_and(|seq| list.seq <= seq) {
+        return false;
+    }
+    lists.retain(|_, held| peer_list_primary(held) != Some(primary.as_str()));
+    lists.insert(primary, list);
+    true
+}
+
+/// The current list for `peer_id`, whether it names the
+/// primary or one of its linked devices. Only the highest
+/// `seq` list per identity counts: a device present only in
+/// a superseded list (revoked) resolves to no list, so it
+/// is never added as a fan-out copy for the identity.
+fn best_peer_list<'a>(
+    lists: &'a HashMap<String, SignedDeviceList>,
+    peer_id: &str,
+) -> Option<&'a SignedDeviceList> {
+    // Highest-seq list per primary identity first.
+    let mut best: HashMap<&str, &SignedDeviceList> = HashMap::new();
+    for list in lists.values() {
+        if let Some(primary) = peer_list_primary(list) {
+            let entry = best.entry(primary).or_insert(list);
+            if list.seq > entry.seq {
+                *entry = list;
+            }
+        }
+    }
+    best.into_values()
+        .find(|list| list.devices.iter().any(|d| d.device_id == peer_id))
 }
 
 /// Queue one ratchet custom frame to a device (best-effort;
@@ -355,7 +416,11 @@ pub fn fan_out_to_peer_devices(
     frame: &CustomFrame,
 ) -> usize {
     let lists = load_peer_lists(state);
-    let targets = fan_out_targets(peer_id, lists.get(peer_id), &state.local_peer_id);
+    let targets = fan_out_targets(
+        peer_id,
+        best_peer_list(&lists, peer_id),
+        &state.local_peer_id,
+    );
     let mut queued = 0;
     for target in targets {
         if state.peer_addr(&target).is_some() {
@@ -370,7 +435,11 @@ pub fn fan_out_to_peer_devices(
 #[must_use]
 pub fn peer_device_ids(state: &AppState, peer_id: &str) -> Vec<String> {
     let lists = load_peer_lists(state);
-    fan_out_targets(peer_id, lists.get(peer_id), &state.local_peer_id)
+    fan_out_targets(
+        peer_id,
+        best_peer_list(&lists, peer_id),
+        &state.local_peer_id,
+    )
 }
 
 /// Rebuild the session's device -> canonical identity alias
@@ -385,16 +454,22 @@ pub fn refresh_reaction_aliases(state: &AppState) {
         .into_iter()
         .map(|device| (device, state.local_peer_id.clone()))
         .collect();
-    for (peer_id, list) in load_peer_lists(state) {
-        // The canonical identity is the list's primary device;
-        // the key we learned the list from is the fallback.
-        let canonical = list
-            .devices
-            .iter()
-            .find(|d| d.primary)
-            .map_or(peer_id, |d| d.device_id.clone());
-        for device in list.devices {
-            aliases.push((device.device_id, canonical.clone()));
+    // Only the highest-seq list per identity aliases: a
+    // superseded list still sitting in the store (legacy
+    // sender-keyed entry) must not resurrect a revoked
+    // device as an alias of the identity.
+    let lists = load_peer_lists(state);
+    let mut best: HashMap<String, &SignedDeviceList> = HashMap::new();
+    for (peer_id, list) in &lists {
+        let canonical = peer_list_primary(list).unwrap_or(peer_id.as_str());
+        let entry = best.entry(canonical.to_string()).or_insert(list);
+        if list.seq > entry.seq {
+            *entry = list;
+        }
+    }
+    for (canonical, list) in best {
+        for device in &list.devices {
+            aliases.push((device.device_id.clone(), canonical.clone()));
         }
     }
     state.session.set_device_identity_aliases(aliases);
@@ -1297,9 +1372,7 @@ pub fn handle_frame(
                     return true;
                 }
                 let mut lists = load_peer_lists(state);
-                let newer = lists.get(peer).is_none_or(|held| list.seq > held.seq);
-                if newer {
-                    lists.insert(peer.to_string(), list.clone());
+                if apply_peer_list(&mut lists, list.clone()) {
                     save_peer_lists(state, &lists);
                     refresh_reaction_aliases(state);
                     info!("peer device list updated from {peer}");
@@ -2010,5 +2083,57 @@ mod tests {
             vec!["peer".to_string()]
         );
         assert_eq!(fan_out_targets("me", None, "me").len(), 0);
+    }
+
+    #[test]
+    fn revoked_device_cannot_replay_old_peer_list() {
+        let identity = Identity::generate();
+        // seq 2: primary + tablet. seq 3: tablet revoked.
+        let with_tablet = SignedDeviceList::sign(
+            &identity,
+            2,
+            vec![record("peer", true), record("peer-tab", false)],
+        );
+        let revoked = SignedDeviceList::sign(&identity, 3, vec![record("peer", true)]);
+        let mut lists = HashMap::new();
+        assert!(apply_peer_list(&mut lists, with_tablet.clone()));
+        assert!(apply_peer_list(&mut lists, revoked));
+        // The revoked tablet replays the seq-2 list it still
+        // holds: refused, and it resolves to no current list.
+        assert!(!apply_peer_list(&mut lists, with_tablet));
+        assert!(best_peer_list(&lists, "peer-tab").is_none());
+        assert_eq!(best_peer_list(&lists, "peer").unwrap().seq, 3);
+        // Legacy sender-keyed store: seq-3 list under the
+        // primary, stale seq-2 under the tablet. The tablet
+        // still gets no alias/fan-out list, and a seq-4 list
+        // relayed by anyone prunes the legacy entry.
+        let mut legacy = HashMap::new();
+        legacy.insert(
+            "peer".to_string(),
+            SignedDeviceList::sign(&identity, 3, vec![record("peer", true)]),
+        );
+        legacy.insert(
+            "peer-tab".to_string(),
+            SignedDeviceList::sign(
+                &identity,
+                2,
+                vec![record("peer", true), record("peer-tab", false)],
+            ),
+        );
+        assert!(best_peer_list(&legacy, "peer-tab").is_none());
+        assert!(apply_peer_list(
+            &mut legacy,
+            SignedDeviceList::sign(
+                &identity,
+                4,
+                vec![record("peer", true), record("peer-desk", false)],
+            ),
+        ));
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy.contains_key("peer"));
+        assert_eq!(
+            fan_out_targets("peer-desk", best_peer_list(&legacy, "peer-desk"), "me"),
+            vec!["peer-desk".to_string(), "peer".to_string()]
+        );
     }
 }

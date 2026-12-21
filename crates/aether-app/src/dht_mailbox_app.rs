@@ -147,7 +147,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 static LAST_POLL_MILLIS: AtomicU64 = AtomicU64::new(0);
 static LAST_HOUSEKEEPING_MILLIS: AtomicU64 = AtomicU64::new(0);
-/// One poll at a time: at the 8 s fast cadence a slow DHT
+/// One poll at a time: at the 4 s fast cadence a slow DHT
 /// round must not stack overlapping polls (the old fixed
 /// 60 s cadence had no guard at all).
 static POLL_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -164,7 +164,7 @@ static WAS_FOREGROUND: AtomicBool = AtomicBool::new(false);
 
 /// Foreground / burst poll cadence: a mailbox deposit is
 /// seen within roughly this plus one parallel slot round.
-const FAST_POLL_MILLIS: u64 = 8_000;
+const FAST_POLL_MILLIS: u64 = 4_000;
 /// How long activity keeps the fast cadence in background.
 const BURST_WINDOW_MILLIS: u64 = 120_000;
 /// Parallel manifest-slot reads per fetch round. Slot
@@ -269,7 +269,7 @@ fn adaptive_poll_interval_millis(
     empty_streak: u64,
 ) -> u64 {
     let fast = if metered_or_cellular {
-        15_000
+        8_000
     } else {
         FAST_POLL_MILLIS
     };
@@ -277,14 +277,14 @@ fn adaptive_poll_interval_millis(
         NodeMode::Offline => MAILBOX_POLL_INTERVAL_MILLIS,
         NodeMode::Critical => {
             if foreground {
-                30_000
+                15_000
             } else {
                 30_000
             }
         }
         NodeMode::Saver => {
             if foreground || burst {
-                fast.max(15_000)
+                fast.max(8_000)
             } else {
                 MAILBOX_POLL_INTERVAL_MILLIS
             }
@@ -293,16 +293,16 @@ fn adaptive_poll_interval_millis(
             if foreground || burst {
                 fast
             } else if metered_or_cellular {
-                45_000
-            } else if mode == NodeMode::Full {
-                20_000
-            } else {
                 30_000
+            } else if mode == NodeMode::Full {
+                10_000
+            } else {
+                15_000
             }
         }
     };
-    if !foreground && !burst && empty_streak >= 6 {
-        (base * 2).min(30_000)
+    if !foreground && !burst && empty_streak >= 6 && mode != NodeMode::Critical {
+        (base * 2).min(60_000)
     } else {
         base
     }
@@ -602,6 +602,14 @@ pub(crate) async fn publish_queued(
         );
         return false;
     };
+    // Wake in parallel with the deposit, not only after
+    // it: push delivery (GMS/distributor) is often slower
+    // than the DHT put, and the woken recipient burst-polls
+    // for two minutes, so it fetches the moment the
+    // manifest lands instead of starting its wake journey
+    // only then. The post-deposit wake below still fires
+    // (throttle may coalesce the pair; burst covers it).
+    wake_recipient(state, peer_id);
     let last_seq = book
         .entries
         .iter()
@@ -1228,7 +1236,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
     loop {
         let joined = match first_hit_at {
             Some(at) => {
-                let grace = Duration::from_secs(2);
+                let grace = Duration::from_millis(750);
                 match tokio::time::timeout(grace.saturating_sub(at.elapsed()), joins.join_next())
                     .await
                 {
@@ -2842,24 +2850,24 @@ mod tests {
         use NodeMode::{Balanced, Critical, Full, Offline, Saver};
         let iv = adaptive_poll_interval_millis;
         // Foreground / burst: instant-feel fast cadence.
-        assert_eq!(iv(Full, true, false, false, 0), 8_000);
-        assert_eq!(iv(Balanced, false, false, true, 0), 8_000);
+        assert_eq!(iv(Full, true, false, false, 0), 4_000);
+        assert_eq!(iv(Balanced, false, false, true, 0), 4_000);
         // Metered/cellular floors the fast cadence.
-        assert_eq!(iv(Full, true, true, false, 0), 15_000);
-        assert_eq!(iv(Full, false, true, false, 0), 45_000);
+        assert_eq!(iv(Full, true, true, false, 0), 8_000);
+        assert_eq!(iv(Full, false, true, false, 0), 30_000);
         // Idle background by mode.
-        assert_eq!(iv(Full, false, false, false, 0), 20_000);
-        assert_eq!(iv(Balanced, false, false, false, 0), 30_000);
+        assert_eq!(iv(Full, false, false, false, 0), 10_000);
+        assert_eq!(iv(Balanced, false, false, false, 0), 15_000);
         assert_eq!(iv(Saver, false, false, false, 0), 60_000);
-        assert_eq!(iv(Saver, true, false, false, 0), 15_000);
+        assert_eq!(iv(Saver, true, false, false, 0), 8_000);
         // Critical: burst never overrides; foreground 30 s.
         assert_eq!(iv(Critical, false, false, true, 0), 30_000);
-        assert_eq!(iv(Critical, true, false, false, 0), 30_000);
+        assert_eq!(iv(Critical, true, false, false, 0), 15_000);
         assert_eq!(iv(Offline, true, false, true, 0), 60_000);
         // Empty streak doubles only idle background, capped.
-        assert_eq!(iv(Balanced, false, false, false, 6), 60_000);
+        assert_eq!(iv(Balanced, false, false, false, 6), 30_000);
         assert_eq!(iv(Critical, false, false, false, 99), 30_000);
-        assert_eq!(iv(Full, true, false, false, 99), 8_000);
-        assert_eq!(iv(Full, false, false, true, 99), 8_000);
+        assert_eq!(iv(Full, true, false, false, 99), 4_000);
+        assert_eq!(iv(Full, false, false, true, 99), 4_000);
     }
 }
