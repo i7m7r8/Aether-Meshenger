@@ -137,6 +137,213 @@ jobs:
           cache-on-failure: true
       - run: cargo check --workspace --all-targets --exclude aether-desktop --target aarch64-linux-android
 
+  android-apk:
+    name: Android APK (arm64-v8a, release, signed)
+    # No needs on purpose: starts immediately, signed APK ASAP.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      apk_name: ${{ steps.stage.outputs.apk_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh tools/decode-assets.sh
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-apk-arm64
+          cache-on-failure: true
+      # Direct sdkmanager install (proven in the yzchat tree): do NOT
+      # use android-actions/setup-android here.
+      - name: Cache Android NDK, build-tools and platform
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
+            /usr/local/lib/android/sdk/build-tools/${{ env.BUILD_TOOLS }}
+            /usr/local/lib/android/sdk/platforms/${{ env.ANDROID_PLATFORM_PACKAGE }}
+            /usr/local/lib/android/sdk/licenses
+          key: android-sdk-ndk${{ env.NDK_VERSION }}-bt${{ env.BUILD_TOOLS }}-${{ env.ANDROID_PLATFORM_PACKAGE }}
+      - name: Install Android NDK, build-tools and platform
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
+          fi
+          # Skip the sdkmanager download entirely on cache hit.
+          if [ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] && [ -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ] && [ -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" ]; then
+            echo "Android SDK/NDK restored from cache; skipping sdkmanager"
+          else
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;$ANDROID_PLATFORM_PACKAGE"
+          fi
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_PLATFORM=android-37" >> "$GITHUB_ENV"
+          test -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar"
+          # cargo-apk2/ndk-build2 may derive platforms/android-37/
+          # from integer targetSdkVersion 37; bridge the minor-version
+          # package dir so that lookup cannot fail.
+          if [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s "$ANDROID_PLATFORM_PACKAGE" "$ANDROID_HOME/platforms/android-37"
+          fi
+          test -f "$ANDROID_HOME/platforms/android-37/android.jar"
+      - name: Point cc-rs at the NDK toolchain
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+      - name: Cache cargo-ndk and cargo-apk2 binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/bin/cargo-apk2
+          key: cargo-tools-ndk4.1.2-apk2-1.6.0-${{ runner.os }}
+      - name: Install cargo-ndk and cargo-apk2
+        run: |
+          # cargo install compiles from source (minutes each);
+          # only pay it on a cache miss. Same pinned versions.
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+          command -v cargo-apk2 >/dev/null || cargo install cargo-apk2 --version 1.6.0 --locked
+      - name: Resolve version from manifest and guard tag
+        id: version
+        run: |
+          MANIFEST=crates/aether-app/android/AndroidManifest.xml
+          VERSION_NAME=$(grep -oP 'android:versionName="\K[^"]+' "$MANIFEST" | head -1)
+          VERSION_CODE=$(grep -oP 'android:versionCode="\K[0-9]+' "$MANIFEST" | head -1)
+          test -n "$VERSION_NAME" && test -n "$VERSION_CODE"
+          # Must stay above every Kotlin release (1.2.1 = code 13)
+          # or Android refuses the install-over update.
+          test "$VERSION_CODE" -gt 13 || { echo "::error::versionCode $VERSION_CODE must exceed Kotlin's 13"; exit 1; }
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "v$VERSION_NAME" ]; then
+            echo "::error::Tag ${{ github.ref_name }} != manifest versionName $VERSION_NAME"
+            exit 1
+          fi
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Building AetherMesh v$VERSION_NAME (code $VERSION_CODE)"
+      # Signing: the SAME committed debug key the Kotlin releases
+      # use, so the Rust APK installs over the Kotlin app keeping
+      # identity/data. Never mint a new key here, never use the
+      # yzchat keystore. Rotating to a private key is a deliberate
+      # one-time uninstall/reinstall decision (see REPORT.md).
+      - name: Restore signing keystore (fail if missing)
+        run: |
+          test -f debug.keystore.base64 || { echo "::error::debug.keystore.base64 missing; refusing to mint a new signing key"; exit 1; }
+          base64 -d debug.keystore.base64 > "$RUNNER_TEMP/aether.keystore"
+          test -s "$RUNNER_TEMP/aether.keystore"
+          echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/aether.keystore" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
+      # ONE compile only: cargo-apk2 builds the release lib
+      # itself during packaging. The old separate
+      # `cargo ndk build` step duplicated it (~11 min + ~10 min
+      # packaging in CI #358/#359) because apk2 uses its own
+      # cargo invocation/fingerprint. Symbol checks below run
+      # on the lib apk2 produced. cpal links AAudio (API 26+);
+      # minSdk 26 is pinned in the manifest/apk2 config.
+      # Skia is C++: libc++_shared.so must ship in the APK, and
+      # libaether.so must define __hash_memory itself (the shim in
+      # src/libcxx_hash_memory.rs; NDK 27.2 libc++ lacked the symbol.
+      # the prebuilt Skia references — yzchat run #132/#136).
+      - name: Stage NDK libc++_shared.so for the APK
+        run: |
+          LIBCXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          test -f "$LIBCXX"
+          mkdir -p crates/aether-app/android/runtime-libs/arm64-v8a
+          cp "$LIBCXX" crates/aether-app/android/runtime-libs/arm64-v8a/libc++_shared.so
+      - name: Package the release APK
+        working-directory: crates/aether-app
+        run: |
+          # rust-cache can restore target/ with a stale APK from an
+          # earlier run; never let the verify step pick that up.
+          rm -rf ../../target/release/apk
+          cargo apk2 build --release --lib --target aarch64-linux-android
+      - name: Check libaether.so symbols and DT_NEEDED
+        run: |
+          SO=target/aarch64-linux-android/release/libaether.so
+          STAGED=crates/aether-app/android/runtime-libs/arm64-v8a/libc++_shared.so
+          NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          test -f "$SO"
+          "$NM" -D --defined-only "$SO" | grep -q " T _ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: __hash_memory shim missing, launch crash"; exit 1; }
+          "$NM" -D --undefined-only "$SO" | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" && { echo "FATAL: undefined __hash_memory"; exit 1; }
+          "$READELF" -d "$SO" | grep -q "libcamera2ndk.so" || { echo "FATAL: no DT_NEEDED libcamera2ndk.so"; exit 1; }
+          "$READELF" -d "$SO" | grep -q "libmediandk.so" || { echo "FATAL: no DT_NEEDED libmediandk.so"; exit 1; }
+          MISSING=$("$NM" -D --undefined-only "$SO" | awk '$1 == "U" {print $2}' | grep "^_ZNSt6__ndk1" | sort -u | while read -r sym; do
+            "$NM" -D --defined-only "$SO" | grep -q " $sym$" && continue
+            "$NM" -D --defined-only "$STAGED" | grep -q " $sym$" && continue
+            echo "$sym"
+          done)
+          test -z "$MISSING" || { echo "FATAL: undefined __ndk1 symbols:"; echo "$MISSING"; exit 1; }
+          echo "libaether.so symbol checks passed"
+      - name: Verify APK identity, signature and contents
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          # cargo-apk2 names the output after `apk_name` in
+          # [package.metadata.android] ("AetherMesh") under
+          # target/<profile>/apk/[<artifact>/] — never hard-code
+          # "aether.apk" here (that file does not exist; the
+          # verify step would fail after a successful package).
+          # Find the one signed APK and refuse ambiguity.
+          mapfile -t APKS < <(find target/release/apk -name '*.apk' ! -name '*unaligned.apk' | sort)
+          test "${#APKS[@]}" -eq 1 || { echo "FATAL: expected exactly 1 signed APK under target/release/apk, found: ${APKS[*]}"; exit 1; }
+          APK="${APKS[0]}"
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          echo "Packaged APK: $APK"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libaether.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so" || { echo "FATAL: libc++_shared.so missing from APK"; exit 1; }
+          unzip -l "$APK" | grep -q "classes.dex" || { echo "FATAL: classes.dex missing from APK (Java glue not packaged)"; exit 1; }
+          unzip -l "$APK" | grep -q "assets/stickers/" || { echo "FATAL: sticker assets missing from APK"; exit 1; }
+          unzip -l "$APK" | grep -q "assets/gifs/" || { echo "FATAL: GIF assets missing from APK"; exit 1; }
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c 4 "$APK" || { echo "FATAL: APK is not zipaligned"; exit 1; }
+          AAPT2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
+          "$AAPT2" dump badging "$APK" | tee /tmp/badging.txt
+          grep -q "package: name='$APP_ID' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" /tmp/badging.txt || { echo "FATAL: badging does not match $APP_ID / $VERSION_CODE / $VERSION_NAME"; exit 1; }
+          grep -q "application-debuggable" /tmp/badging.txt && { echo "FATAL: release APK is debuggable"; exit 1; }
+          grep -q "targetSdkVersion:'37'" /tmp/badging.txt || { echo "FATAL: targetSdkVersion is not 37"; exit 1; }
+          grep -q "minSdkVersion:'26'" /tmp/badging.txt || { echo "FATAL: minSdkVersion is not 26"; exit 1; }
+          grep -q "targetSdkVersion:'arm64-v8a'" /tmp/badging.txt
+          APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
+          # Cert must be the Kotlin-era debug cert, or install-over
+          # breaks. SHA-256 read from the committed
+          # debug.keystore.base64 itself (apksigner verify on a
+          # locally signed APK, 2026-12-19); a different keystore
+          # fails here instead of on the user's phone.
+          grep -qi "SHA-256 digest: d6fbd95d38399314b05d40fe6821296a3d2f7e0d286060705edb9194afed06c7" /tmp/apksigner-verify.txt || { echo "FATAL: signing cert is not the pinned Kotlin-era debug cert"; exit 1; }
+          ls -l "$APK"
+      - name: Stage release-named APK
+        id: stage
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          mkdir -p dist
+          NAME="AetherMesh-v$VERSION_NAME-arm64-v8a.apk"
+          cp "$APK_PATH" "dist/$NAME"
+          echo "apk_name=$NAME" >> "$GITHUB_OUTPUT"
+          (cd dist && sha256sum "$NAME" > "$NAME.sha256")
+          cat "dist/$NAME.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AetherMesh-rust-arm64-apk
+          path: dist/
+          if-no-files-found: error
+          # APK is already zip-compressed; recompressing only
+          # burns upload time, zero quality/size benefit.
+          compression-level: 0
+
+
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
