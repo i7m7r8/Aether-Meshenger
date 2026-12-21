@@ -126,6 +126,24 @@ class TestBlocked(Fixture):
             self.assertIn(name, result.stdout)
         self.assertEqual(self.rows(), {"crates/demo/src/gone.rs": 50})
 
+    def test_shell_only_markers_blocked(self):
+        # Marker list must match check-feature-guard.sh
+        # check 3: a file this tool auto-adds must not be
+        # one the shell guard then rejects.
+        for name, marker in (
+            ("stub_impl.rs", "// stub implementation\n"),
+            ("not_yet.rs", "// not yet implemented\n"),
+            ("fake_impl.rs", "// fake implementation\n"),
+        ):
+            self.write(f"crates/demo/src/{name}",
+                       body(100, marker))
+        self.manifest({})
+        result = self.run_tool("--write")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for name in ("stub_impl.rs", "not_yet.rs", "fake_impl.rs"):
+            self.assertIn(name, result.stdout)
+        self.assertEqual(self.rows(), {})
+
     def test_override_without_reason_is_usage_error(self):
         self.write("crates/demo/src/split.rs", body(60))
         self.manifest({"crates/demo/src/split.rs": 500})

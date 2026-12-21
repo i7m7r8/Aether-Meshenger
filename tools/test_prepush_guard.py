@@ -49,6 +49,10 @@ def make_root(blocked=False, guard_exit=0, parse_error=False,
     tmp = tempfile.TemporaryDirectory()
     root = Path(tmp.name)
     (root / "tools").mkdir()
+    # slice11: lock-pin check needs a clean Cargo.lock.
+    (root / "Cargo.lock").write_text(
+        '[[package]]\nname = "prettyplease"\n'
+        'version = "0.2.37"\n')
     for label, script, baseline in TOOLS:
         (root / "tools" / script).write_text(FAKE.format(
             label=label, baseline=f"tools/{baseline}"))

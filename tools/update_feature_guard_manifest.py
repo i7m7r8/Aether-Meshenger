@@ -64,11 +64,21 @@ from pathlib import Path
 
 MANIFEST_REL = "tools/feature-guard-manifest.tsv"
 MIN_NEW_LINES = 20
-# Same marker list as tools/check-feature-guard.sh check 3.
+# Same marker list as tools/check-feature-guard.sh check 3
+# (keep in sync: a file this tool auto-adds must not be one
+# the shell guard then rejects). Present-only by design —
+# a marker in a comment/string blocks too, matching the
+# shell grep; see docs/audit/feature-tombstone-guard.md.
 MARKERS = re.compile(
     r"tombstone overwrites legacy|tombstone stub|"
     r"intentionally removed|online-only stub|feature removed|"
-    r"not implemented yet|TODO: implement|unimplemented!\(\)|todo!\(\)",
+    r"not implemented yet|not yet implemented|TODO: implement|"
+    r"TODO: send media via relay|TODO: real QR scan|"
+    r"TODO: real BLE scan|TODO: real WiFi-Direct discovery|"
+    r"TODO: wire real relay upload|TODO: verify with real STUN|"
+    r"unimplemented!|todo!|stub implementation|stub impl|"
+    r"placeholder implementation|dummy implementation|"
+    r"fake implementation|mock implementation",
     re.IGNORECASE,
 )
 # Intentional tombstones, mirroring the guard allowlist.

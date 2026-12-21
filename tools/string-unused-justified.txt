@@ -1,11 +1,14 @@
 # Declared EN/BN keys deliberately not referenced as
 # S.<key> in ui/*.slint, audited 2026-12-19 (30 unused
-# found; 11 wired into the UI, these 19 justified).
+# found; 11 wired into the UI, these 11 justified).
 # Format: key<TAB>reason. The string guard blocks a new
 # unjustified unused key and a stale row here (key now
 # used, or no longer declared), so this cannot rot.
+# slice11: 11 more wired into real surfaces 2026-12-21;
+# remaining rows are Rust-generated status text / queue
+# (channel status tr pairs in lib.rs; queue summary in
+# ui_error_app::QueueCounts feeding the global surface).
 # See docs/audit/unused-strings.md.
-call-history	alias of wired S.calls heading
 channel-approved-key-sent	Rust channel status (tr pair in lib.rs)
 channel-link-copied	Rust channel status (tr pair in lib.rs)
 channel-link-copy-failed	Rust channel status (tr pair in lib.rs)
@@ -13,13 +16,7 @@ channel-link-revoked	Rust channel status (tr pair in lib.rs)
 channel-rejected	Rust channel status (tr pair in lib.rs)
 channel-settings-refused	Rust channel status (tr pair in lib.rs)
 channel-settings-saved	Rust channel status (tr pair in lib.rs)
-checking-updates	Rust update status (tr pair in lib.rs)
-downloading-update	Rust update status (tr pair in lib.rs)
-node-ready	Rust node status (tr pair in lib.rs)
-node-searching	Rust node status (tr pair in lib.rs)
-profile	alias of wired S.profile-menu (identical EN/BN)
-search-you	Rust search sender label (tr pair in lib.rs)
-trail-map-note	Rust map note with scale suffix (location_trail_app.rs)
-update-ready	Rust update status (tr pair in lib.rs)
-contacts-intro	long intro removed from compact Contacts page 2026-12-21; explanation lives in Settings Help
-groups-intro	long intro removed from compact Groups page 2026-12-21; explanation lives in Settings Help
+queue-local	slice15 Rust queue summary (ui_error_app::QueueCounts, BN digits/plural in Rust)
+queue-mailbox	slice15 Rust queue summary (ui_error_app::QueueCounts, BN digits/plural in Rust)
+queue-relay	slice15 Rust queue summary (ui_error_app::QueueCounts, BN digits/plural in Rust)
+queue-waiting-title	slice15 Rust queue summary (ui_error_app::QueueCounts, BN digits/plural in Rust)

@@ -57,6 +57,7 @@ BASELINES = [
      "tools/string-baseline.txt"),
 ]
 GUARD = "tools/check-feature-guard.sh"
+UI_WIRING = "tools/check_ui_wiring.py"  # slice11
 
 
 def digest(path):
@@ -192,6 +193,7 @@ def main(argv=None):
                      "stderr": f"missing {script}"}
                     for script in missing],
                 "guard_exit": None, "guard_output": "",
+                "ui_wiring_exit": None, "ui_wiring_output": "",
             }, indent=2, sort_keys=True))
         else:
             for script in missing:
@@ -228,6 +230,27 @@ def main(argv=None):
             "label": "lock-pins", "exit": 1,
             "stdout": "", "stderr": "\n".join(pin_errors),
         }]
+
+    # slice11: Slint callback<->handler + dead-property
+    # check. Fixture roots without the UI file skip inside
+    # the script; a missing script in a real tree is a
+    # tooling error only when the UI file exists.
+    ui_wiring_exit = None
+    ui_wiring_out = ""
+    if (root / UI_WIRING).is_file():
+        ui_wiring_exit, out, err = run(
+            root, [sys.executable, UI_WIRING, "--root", str(root)])
+        ui_wiring_out = (out + err).strip()
+        if ui_wiring_exit == 1:
+            blocked = blocked + [{
+                "label": "ui-wiring", "exit": 1,
+                "stdout": ui_wiring_out, "stderr": "",
+            }]
+        elif ui_wiring_exit not in (0, None):
+            errors = errors + [{
+                "label": "ui-wiring", "exit": ui_wiring_exit,
+                "stdout": "", "stderr": ui_wiring_out,
+            }]
 
     guard_exit = None
     guard_out = ""
@@ -272,6 +295,8 @@ def main(argv=None):
             "passes": passes, "changed_files": changed_files,
             "blocked": blocked, "errors": errors,
             "guard_exit": guard_exit, "guard_output": guard_out,
+            "ui_wiring_exit": ui_wiring_exit,
+            "ui_wiring_output": ui_wiring_out,
         }, indent=2, sort_keys=True))
         return 0 if ok else 2 if tooling_error else 1
 
@@ -295,6 +320,12 @@ def main(argv=None):
             print(f"[lock-pins] {line}", file=sys.stderr)
         print("PREPUSH GUARD: BLOCKED — Cargo.lock pin drift "
               "(bindgen/prettyplease/syn); fix above, do not push.",
+              file=sys.stderr)
+        return 1
+    if ui_wiring_exit == 1:
+        print(ui_wiring_out, file=sys.stderr)
+        print("PREPUSH GUARD: BLOCKED — UI wiring violations "
+              "above; fix or retire explicitly, do not push.",
               file=sys.stderr)
         return 1
     if blocked:

@@ -23,7 +23,10 @@
 #      outside the allowlist (fresh stub not yet in manifest);
 #   5. a src/*.rs module is never declared (`mod name;` or
 #      `include!("name.rs")`) anywhere in its crate — the
-#      orphan/unwiring form of tombstoning;
+#      orphan/unwiring form of tombstoning. Only real code
+#      counts: a commented-out or quoted declaration
+#      (`// mod foo;`) does not mask an orphan
+#      (tools/check_guard_wiring.py declared-modules);
 #   6. a baseline capability id (tools/capability-
 #      baseline.txt) vanishes from LOCAL_CAPABILITIES in
 #      capabilities.rs, or a new id is advertised with no
@@ -37,12 +40,23 @@
 #      tools/update_string_baseline.py --write);
 #   8. the workflow mirror docs/rust-ci-workflow.yml drifts
 #      from .github/workflows/rust-ci.yml, or the guard job /
-#      its `needs` wiring vanishes from the workflow;
+#      its `needs` wiring vanishes from the workflow. Only
+#      YAML structure counts: a needle surviving in a YAML
+#      comment, step name or echoed block scalar does not
+#      mask a deleted job (tools/check_guard_wiring.py
+#      workflow);
 #   9. any release-version source (Cargo.toml, Android
 #      manifest, Cargo.lock, changelog, release notes,
 #      READMEs) drifts from tools/version-baseline.txt, or
 #      the release job trigger is pinned to one major
-#      version again (run tools/bump_version.py --check).
+#      version again (run tools/bump_version.py --check);
+#  10. a WCAG contrast pair drops below AA
+#      (tools/check_contrast.py);
+#  11. a 48px touch hit area overlaps a neighbour, a
+#      sub-48 Flickable clips an expanded hit, or a
+#      BottomSheet loses its scrollable region
+#      (tools/check_touch_targets.py, slice15; ~2s, its
+#      mutant suite is manual/nightly, not per-push).
 #
 # Intentional tombstones (allowlisted, do not resurrect):
 #   store_forward.rs / mesh_sync.rs — peer-custody offline
@@ -116,6 +130,9 @@ done
 # TODO/stub strings as a feature removal — removing a
 # TODO by implementing the feature is progress, not a
 # tombstone). Never baseline these strings as required.
+# The raw grep is intentional here, unlike the wiring
+# checks: a marker in a comment still fails (present-only
+# policy, unchanged by the masking fix).
 markers='tombstone overwrites legacy|tombstone stub|intentionally removed|online-only stub|feature removed|not implemented yet|not yet implemented|TODO: implement|TODO: send media via relay|TODO: real QR scan|TODO: real BLE scan|TODO: real WiFi-Direct discovery|TODO: wire real relay upload|TODO: verify with real STUN|unimplemented!|todo!|stub implementation|stub impl|placeholder implementation|dummy implementation|fake implementation|mock implementation'
 for file in $(grep -rliE "$markers" crates --include='*.rs' \
         --include='*.java' --include='*.slint' | sort); do
@@ -124,23 +141,31 @@ for file in $(grep -rliE "$markers" crates --include='*.rs' \
 done
 
 # 4+5. Small/orphan src modules. Declared-module set built
-# once (mod declarations + include! of a sibling .rs).
+# once (mod declarations + include! of a sibling .rs) by
+# the python helper, which masks comments/strings first:
+# the old raw grep counted `// mod foo;`, `/* mod foo; */`
+# and `"mod foo;"` as declarations, masking an unwired
+# orphan. Fail closed if python3/helper is unavailable
+# rather than silently skipping the orphan check (the
+# small-stub check below still runs).
 declared=$(mktemp ./.feature-guard-declared.XXXXXX)
 trap 'rm -f "$declared"' EXIT
-grep -rhE 'mod[[:space:]]+[a-z_][a-z0-9_]*[[:space:]]*;' \
-    crates --include='*.rs' \
-    | sed -E 's/.*mod[[:space:]]+([a-z_][a-z0-9_]*)[[:space:]]*;.*/\1/' \
-    | sort -u > "$declared"
-grep -rhE 'include!\("[a-z_][a-z0-9_]*\.rs"\)' \
-    crates --include='*.rs' \
-    | sed -E 's/.*include!\("([a-z_][a-z0-9_]*)\.rs"\).*/\1/' \
-    >> "$declared"
+declared_ok=0
+if ! command -v python3 >/dev/null 2>&1; then
+    note_fail "python3 unavailable; orphan modules unchecked"
+elif python3 tools/check_guard_wiring.py declared-modules \
+        > "$declared"; then
+    declared_ok=1
+else
+    note_fail "declared-module scan failed (see above); orphan modules unchecked"
+fi
 for file in $(find crates -path '*/src/*.rs' | sort); do
     allowlisted "$file" && continue
     lines=$(wc -l < "$file")
     if [ "$lines" -lt 20 ]; then
         note_fail "SUSPECT STUB ($lines lines, not allowlisted): $file"
     fi
+    [ "$declared_ok" -eq 1 ] || continue
     base=$(basename "$file" .rs)
     case "$base" in lib|main|mod) continue ;; esac
     if ! grep -qx "$base" "$declared"; then
@@ -149,54 +174,19 @@ for file in $(find crates -path '*/src/*.rs' | sort); do
 done
 
 # 6. Capability baseline (tools/capability-baseline.txt)
-# vs LOCAL_CAPABILITIES, both directions. Ids are read
-# from the array itself, not grepped anywhere in the file:
-# a mention in a comment/test must not mask a removal.
-# A baseline id missing from the array is a de-advertised
-# feature; an advertised id with no baseline row is
-# unprotected against later removal. The update tool adds
-# rows and never removes without --allow-remove + --reason.
-cap_source=crates/aether-messaging/src/capabilities.rs
-cap_baseline=tools/capability-baseline.txt
-local_caps=$(awk '/pub const LOCAL_CAPABILITIES/{flag=1} \
-        flag{print} flag && /\];/{exit}' "$cap_source" \
-    | sed 's|//.*||' \
-    | grep -o '"[^"]*"' | tr -d '"' | sort || true)
-if [ -z "$local_caps" ]; then
-    note_fail "LOCAL_CAPABILITIES array empty or not found in $cap_source"
-fi
-for cap in $(printf '%s\n' "$local_caps" | uniq -d); do
-    note_fail "DUPLICATE CAPABILITY ID: $cap"
-done
-if [ ! -f "$cap_baseline" ]; then
-    note_fail "MISSING capability baseline: $cap_baseline"
-else
-    for line in $(grep -vE '^(#.*)?$' "$cap_baseline" \
-            | grep -vE '^[a-z0-9_]+$' || true); do
-        note_fail "MALFORMED BASELINE LINE: $line"
-    done
-    baseline_caps=$(grep -v '^#' "$cap_baseline" \
-        | grep -v '^$' | sort || true)
-    if [ -z "$baseline_caps" ]; then
-        note_fail "capability baseline empty: $cap_baseline"
-    fi
-    for cap in $(printf '%s\n' "$baseline_caps" | uniq -d); do
-        note_fail "DUPLICATE BASELINE CAPABILITY ID: $cap"
-    done
-    local_flat=" $(printf '%s' "$local_caps" | tr '\n' ' ') "
-    baseline_flat=" $(printf '%s' "$baseline_caps" | tr '\n' ' ') "
-    for cap in $baseline_caps; do
-        case "$local_flat" in
-            *" $cap "*) ;;
-            *) note_fail "CAPABILITY REMOVED: $cap" ;;
-        esac
-    done
-    for cap in $local_caps; do
-        case "$baseline_flat" in
-            *" $cap "*) ;;
-            *) note_fail "UNBASELINED CAPABILITY: $cap (run: python3 tools/update_capability_baseline.py --write)" ;;
-        esac
-    done
+# vs LOCAL_CAPABILITIES, both directions. The strict
+# parser in the update tool is the single source of truth
+# (ids from the array itself in real code only — a
+# commented-out copy of the array or a quoted id in a
+# comment must not mask a removal; duplicate/malformed/
+# empty also block). It is read-only under --check. Fail
+# closed if python3 is unavailable rather than silently
+# skipping the check. (The old awk/sed re-parse here
+# counted a commented-out array header as advertised.)
+if ! command -v python3 >/dev/null 2>&1; then
+    note_fail "python3 unavailable; capability baseline unchecked"
+elif ! python3 tools/update_capability_baseline.py --check; then
+    note_fail "capability baseline failed (see above; run: python3 tools/update_capability_baseline.py --write)"
 fi
 
 # 7. EN/BN string baseline + translation completeness.
@@ -218,17 +208,20 @@ fi
 if ! cmp -s .github/workflows/rust-ci.yml docs/rust-ci-workflow.yml; then
     note_fail "workflow mirror drift: docs/rust-ci-workflow.yml != .github/workflows/rust-ci.yml"
 fi
-for needle in 'feature-guard:' 'check-feature-guard.sh' \
-    'android-apk:' 'AetherMesh-rust-arm64-apk' 'needs: android-apk'; do
-    if ! grep -qF "$needle" .github/workflows/rust-ci.yml; then
-        note_fail "workflow guard wiring missing: $needle"
-    fi
-done
-# Owner directive 2026-12-20: the APK job must never wait on
-# quality jobs again (clippy/test/android-check are manual +
-# nightly only). Fail if a needs line re-gates it.
-if grep -qE '^[[:space:]]*needs:.*(clippy|test|android-check)' .github/workflows/rust-ci.yml; then
-    note_fail "workflow re-gates APK on quality jobs (needs clippy/test/android-check)"
+# The python helper checks YAML structure, not raw text:
+# the old needle greps passed with every needle surviving
+# only in YAML comments / a step name, a trailing comment
+# (`needs: android-apk # never clippy`) false-failed the
+# re-gate check, and a block-list `needs:` re-gate was
+# missed entirely. Owner directive 2026-12-20: the APK job
+# must never wait on quality jobs again (clippy/test/
+# android-check are manual + nightly only); the helper
+# fails if any needs (scalar/flow/block) re-gates it.
+# Fail closed if python3 is unavailable.
+if ! command -v python3 >/dev/null 2>&1; then
+    note_fail "python3 unavailable; workflow wiring unchecked"
+elif ! python3 tools/check_guard_wiring.py workflow; then
+    fail=1
 fi
 
 # 9. Version/release consistency (tools/bump_version.py is
@@ -247,6 +240,18 @@ if ! command -v python3 >/dev/null 2>&1; then
     note_fail "python3 unavailable; contrast unchecked"
 elif ! python3 tools/check_contrast.py; then
     note_fail "contrast guard failed (see above; docs/audit/accessibility.md)"
+fi
+
+# 11. Touch-target exclusivity (tools/check_touch_targets.py,
+# slice15): nominal 48px is not exclusive -- a centred
+# expansion must not steal a wrong-target strip from a
+# neighbour, a sub-48 Flickable must not clip an expanded
+# hit, and every BottomSheet keeps a shrinkable scroll
+# region. Fail closed if python3 is unavailable.
+if ! command -v python3 >/dev/null 2>&1; then
+    note_fail "python3 unavailable; touch targets unchecked"
+elif ! python3 tools/check_touch_targets.py; then
+    note_fail "touch guard failed (see above; docs/audit/accessibility-i18n-slice15.md)"
 fi
 
 if [ "$fail" -ne 0 ]; then

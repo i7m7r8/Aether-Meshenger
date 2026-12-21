@@ -37,7 +37,11 @@ The array is parsed strictly: only string literals,
 commas and comments may appear between `&[` and `];`.
 Anything else (const references, concat!, …) is a parse
 error rather than a guess — extend this tool deliberately
-if the declaration shape ever changes.
+if the declaration shape ever changes. Only real code
+counts: a commented-out copy of the whole array, a quoted
+id inside a // or /* */ comment, or a `];` inside a
+comment must neither mask a removal nor truncate the
+advertised set.
 
 Usage:
   update_capability_baseline.py            # dry-run report
@@ -67,32 +71,136 @@ SOURCE_REL = "crates/aether-messaging/src/capabilities.rs"
 # Mirrors valid_capability_id in capabilities.rs.
 ID_RE = re.compile(r"^[a-z0-9_]+$")
 ARRAY_RE = re.compile(
-    r"pub\s+const\s+LOCAL_CAPABILITIES\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
-    re.DOTALL,
+    r"pub\s+const\s+LOCAL_CAPABILITIES\s*:\s*&\[&str\]\s*=\s*&\["
 )
-STRING_RE = re.compile(r'"([^"]*)"')
+# Raw string opener: r"..." / r#"..."# / br#"..."#.
+RAW_STRING_RE = re.compile(r'(?:br|r)(#*)"')
+# Char literal ('a', '"', '\n'); a bare lifetime ('a,) has
+# no closing quote and must not be blanked as a literal.
+CHAR_RE = re.compile(r"'(?:\\.|[^'\\\n])'")
+
+
+def _blank(span):
+    return "".join("\n" if c == "\n" else " " for c in span)
+
+
+def rust_code_mask(text):
+    """Blank Rust comments and string/char literals,
+    preserving length/newlines so offsets stay valid.
+    Block comments nest, as in Rust. What remains is code:
+    a header or id that only appears in a comment/string
+    is not there. Same scanner as check_ui_wiring.py;
+    duplicated so this tool stays standalone."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif text.startswith("/*", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append(_blank(text[i:j]))
+            i = j
+        elif (m := RAW_STRING_RE.match(text, i)) and (
+                i == 0 or not (text[i - 1].isalnum()
+                               or text[i - 1] == "_")):
+            closer = '"' + m.group(1)
+            j = text.find(closer, m.end())
+            j = n if j < 0 else j + len(closer)
+            out.append(_blank(text[i:j]))
+            i = j
+        elif text[i] == '"' or (
+                text[i] in "bc" and text.startswith('"', i + 1)
+                and (i == 0 or not (text[i - 1].isalnum()
+                                    or text[i - 1] == "_"))):
+            j = i + 2 if text[i] != '"' else i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(n, j + 1)
+            out.append(_blank(text[i:j]))
+            i = j
+        elif text[i] == "'" and (m := CHAR_RE.match(text, i)):
+            out.append(" " * (m.end() - i))
+            i = m.end()
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _skip_ws_and_comments(text, i):
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            break
+    return i
 
 
 def parse_local_capabilities(text):
     """Return ids in declaration order; raise ValueError."""
-    match = ARRAY_RE.search(text)
+    # Locate the header in code only (comments/strings
+    # blanked, offsets preserved), then tokenise the body
+    # strictly: string literals, commas, comments, `];`.
+    match = ARRAY_RE.search(rust_code_mask(text))
     if match is None:
         raise ValueError(
             f"LOCAL_CAPABILITIES array not found in {SOURCE_REL}"
         )
-    # Drop line comments so a quoted id inside a comment is
-    # never mistaken for an advertised capability.
-    body = "\n".join(
-        line.split("//", 1)[0] for line in match.group(1).splitlines()
-    )
-    ids = STRING_RE.findall(body)
-    remainder = STRING_RE.sub("", body).replace(",", "").strip()
-    if remainder:
+    ids = []
+    i = match.end()
+    while True:
+        i = _skip_ws_and_comments(text, i)
+        if text.startswith("];", i):
+            return ids
+        if i < len(text) and text[i] == ",":
+            i += 1
+            continue
+        if i < len(text) and text[i] == '"':
+            j = i + 1
+            while j < len(text) and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if j >= len(text):
+                raise ValueError(
+                    "LOCAL_CAPABILITIES has an unterminated "
+                    "string literal; refusing to guess"
+                )
+            ids.append(text[i + 1:j])
+            i = j + 1
+            continue
         raise ValueError(
             "LOCAL_CAPABILITIES contains non-literal content "
-            f"{remainder[:60]!r}; refusing to guess"
+            f"{text[i:i + 60]!r}; refusing to guess"
         )
-    return ids
 
 
 def parse_baseline(text):

@@ -10,6 +10,13 @@ app.slint invariants this audit fixed: accent *text* must route
 through Theme.cobalt-text (plain cobalt fails on raised/btn),
 and every selection-background must pair a selection-foreground.
 
+Only real code counts: comments and string literals are
+blanked before parsing, so a commented-out token, a
+comment quoting the correct `col-accent-text:` line, or a
+comment naming selection-foreground-color cannot mask a
+removal; every selection background needs its own
+foreground (no comment allowance).
+
 Exit 0 = pass, 1 = contrast failure, 2 = parse/tooling error.
 Run by tools/check-feature-guard.sh (check 10); standalone too.
 """
@@ -20,6 +27,40 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 THEME = ROOT / "crates/aether-app/ui/theme.slint"
 APP = ROOT / "crates/aether-app/ui/app.slint"
+
+
+def strip_comments_and_strings(text):
+    """Blank // and /* */ comments and "..." strings,
+    preserving length/newlines so offsets stay valid.
+    Same scanner as tools/check_ui_wiring.py; duplicated
+    so this tool stays standalone."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append("".join(
+                "\n" if c == "\n" else " " for c in text[i:j]))
+            i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(n, j + 1)
+            out.append("".join(
+                "\n" if c == "\n" else " " for c in text[i:j]))
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
 
 
 def luminance(hex_color):
@@ -38,6 +79,7 @@ def contrast(a, b):
 
 def parse_theme(text):
     """Return ({token: (light, dark)}, [avatar hex...])."""
+    text = strip_comments_and_strings(text)
     tokens = {}
     for name, dark, light in re.findall(
             r"out property <color> ([\w-]+):\s*dark \? (#[0-9A-Fa-f]{6}) : (#[0-9A-Fa-f]{6});",
@@ -79,7 +121,36 @@ NON_TEXT_PAIRS = [("teal-deep", ["window", "cobalt-soft", "teal-soft"], 3.0),
                   ("focus", ["window", "surface", "raised", "btn"], 3.0)]
 
 
+def balance_errors(name, text):
+    """Brace/paren/bracket balance (slice15): an unbalanced
+    edit must be a tooling error, never a silent pass."""
+    blanked = strip_comments_and_strings(text)
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    stack, line = [], 1
+    for ch in blanked:
+        if ch == "\n":
+            line += 1
+        elif ch in pairs:
+            stack.append((ch, line))
+        elif ch in pairs.values():
+            if not stack or pairs[stack[-1][0]] != ch:
+                return [f"{name}:{line} unmatched {ch!r}"]
+            stack.pop()
+    return [f"{name}:{opened} unclosed {ch!r}" for ch, opened in stack]
+
+
 def check(theme_text, app_text):
+    errors = balance_errors("theme.slint", theme_text) + \
+        balance_errors("app.slint", app_text)
+    if errors:
+        return errors, True
+    # Duplicate token definitions: the later value would win in
+    # Slint while the parser keeps the first -- a false pass.
+    blanked_theme = strip_comments_and_strings(theme_text)
+    names = re.findall(r"out property <color> ([\w-]+):", blanked_theme)
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        return [f"theme tokens defined more than once: {', '.join(dupes)}"], True
     tokens, palette = parse_theme(theme_text)
     failures = []
     needed = {t for t, _, _ in TEXT_PAIRS + NON_TEXT_PAIRS}
@@ -108,22 +179,64 @@ def check(theme_text, app_text):
                 pair(fg_name, tokens[fg_name][idx],
                      bg_name, tokens[bg_name][idx], minimum, mode)
     for token, minimum in WHITE_ON:
-        pair("white", "#FFFFFF", token, tokens[token][0], minimum, "both")
+        # Both modes separately: a dark-only pale value must
+        # not hide behind the light one.
+        for mode, idx in (("light", 0), ("dark", 1)):
+            pair("white", "#FFFFFF", token, tokens[token][idx], minimum, mode)
+    # Dark mode paints plain teal dots (teal-deep is light-only):
+    # check the colour actually painted, not a skip.
+    if "teal" in tokens:
+        for bg_name in ("window", "cobalt-soft", "teal-soft"):
+            pair("teal", tokens["teal"][1], bg_name,
+                 tokens[bg_name][1], 3.0, "dark")
     for colour in palette:
         pair("white", "#FFFFFF", "avatar", colour, 4.5, "both")
 
-    # app.slint invariants.
-    if "col-accent-text: Theme.cobalt-text" not in app_text:
-        failures.append("app.slint: col-accent-text must be Theme.cobalt-text "
-                        "(plain cobalt text fails AA on raised/btn)")
-    if "col-success: Theme.cobalt-text" not in app_text:
-        failures.append("app.slint: col-success must be Theme.cobalt-text")
-    bg_count = app_text.count("selection-background-color:")
-    fg_count = app_text.count("selection-foreground-color:")
-    # One bg mention lives in a comment.
-    if fg_count < bg_count - 1:
-        failures.append(f"app.slint: {bg_count - 1} selection backgrounds "
-                        f"but only {fg_count} selection foregrounds")
+    # app.slint invariants (code only, not comments/strings).
+    # Anchored property declarations, exactly one each: a
+    # renamed x-col-accent-text or a second definition must not
+    # satisfy the needle by substring.
+    app_text = strip_comments_and_strings(app_text)
+    for prop, theme_token in (("col-accent-text", "cobalt-text"),
+                              ("col-success", "cobalt-text"),
+                              ("col-accent", "cobalt"),
+                              ("col-on-accent", "on-cobalt")):
+        decls = re.findall(
+            rf"(?m)^\s*property <color> {prop}:\s*Theme\.([\w-]+);",
+            app_text)
+        if decls != [theme_token]:
+            failures.append(
+                f"app.slint: {prop} must be exactly one "
+                f"Theme.{theme_token} declaration, found {decls}")
+    # Selection pairing per element, not global counts: every
+    # selection-background must share its innermost block with
+    # a selection-foreground, and both must be the checked
+    # accent pair (white-on-cobalt above).
+    blocks = []  # (start, end) of each brace block
+    stack = []
+    for pos, ch in enumerate(app_text):
+        if ch == "{":
+            stack.append(pos)
+        elif ch == "}":
+            blocks.append((stack.pop(), pos))
+    for m in re.finditer(r"selection-background-color:\s*([\w-]+);", app_text):
+        if m.group(1) != "col-accent":
+            failures.append(
+                f"app.slint: selection background {m.group(1)} "
+                f"is not the contrast-checked col-accent")
+        enclosing = [b for b in blocks if b[0] < m.start() < b[1]]
+        inner = min(enclosing, key=lambda b: b[1] - b[0]) if enclosing else None
+        segment = app_text[inner[0]:inner[1]] if inner else ""
+        fg = re.search(r"selection-foreground-color:\s*([\w-]+);", segment)
+        if not fg:
+            line = app_text.count("\n", 0, m.start()) + 1
+            failures.append(
+                f"app.slint:{line} selection background without a "
+                f"selection foreground in the same element")
+        elif fg.group(1) not in ("col-on-accent", "white"):
+            failures.append(
+                f"app.slint: selection foreground {fg.group(1)} "
+                f"is not the contrast-checked col-on-accent")
     return failures, False
 
 

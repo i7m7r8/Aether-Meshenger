@@ -53,7 +53,78 @@ failures, _ = check(THEME, bad_selection)
 ok("missing selection foreground caught",
    any("selection" in f for f in failures))
 
+# Raw-text mentions are not wiring: a comment quoting the
+# correct needle / a commented-out token / a comment naming
+# the selection foreground must not mask the real removal.
+bad_app = ("// col-accent-text: Theme.cobalt-text\n"
+           + APP.replace("col-accent-text: Theme.cobalt-text",
+                         "col-accent-text: Theme.cobalt"))
+failures, _ = check(THEME, bad_app)
+ok("comment needle does not mask plain-cobalt accent text",
+   any("col-accent-text" in f for f in failures))
+
+import re as _re  # noqa: E402
+bad_theme = _re.sub(r"(?m)^(\s*out property <color> muted:.*)$",
+                    r"//\1", THEME)
+failures, tooling = check(bad_theme, APP)
+ok("commented-out muted token is missing, not parsed",
+   tooling and any("muted" in f for f in failures))
+
+bad_selection = ("// selection-foreground-color: red\n"
+                 + APP.replace("selection-foreground-color:",
+                               "x-selection-fg:", 1))
+failures, _ = check(THEME, bad_selection)
+ok("one missing selection foreground caught (comment "
+   "mention does not pair it)",
+   any("selection" in f for f in failures))
+
 failures, tooling = check("no tokens here", APP)
 ok("unparseable theme is tooling error", bool(failures) and tooling)
+
+# Slice15 false-pass mutants.
+bad_app = APP.replace("property <color> col-accent-text:",
+                      "property <color> x-col-accent-text:", 1)
+failures, _ = check(THEME, bad_app)
+ok("renamed col-accent-text caught (no substring pass)",
+   any("col-accent-text" in f for f in failures))
+
+bad_theme = THEME + "\n    out property <color> muted: #9A9A9A;\n"
+# keep braces balanced: append inside is not required for the
+# duplicate check, which fires before balance-sensitive parsing
+# only when the file still balances -- it does (no new braces).
+failures, tooling = check(bad_theme, APP)
+ok("duplicate token definition caught",
+   tooling and any("more than once" in f for f in failures))
+
+bad_theme = THEME.replace("out property <color> danger-bg: #C81E1E;",
+                          "out property <color> danger-bg: "
+                          "dark ? #E8A0A0 : #C81E1E;")
+failures, _ = check(bad_theme, APP)
+ok("dark-only pale danger-bg caught (white-on checked per mode)",
+   any("danger-bg" in f and "dark" in f for f in failures))
+
+# Move one selection foreground into a different element: the
+# global count still balances, the pairing does not.
+bad_app = APP.replace(
+    "selection-background-color: col-accent; "
+    "selection-foreground-color: col-on-accent;",
+    "selection-background-color: col-accent;", 1)
+bad_app = bad_app.replace(
+    "property <color> col-success: Theme.cobalt-text;",
+    "property <color> col-success: Theme.cobalt-text;\n"
+    "    property <color> selection-foreground-color: col-on-accent;", 1)
+failures, _ = check(THEME, bad_app)
+ok("selection foreground in wrong element caught",
+   any("same element" in f for f in failures))
+
+bad_app = APP.replace("selection-background-color: col-accent;",
+                      "selection-background-color: col-raised;", 1)
+failures, _ = check(THEME, bad_app)
+ok("unchecked selection background token caught",
+   any("selection background" in f for f in failures))
+
+failures, tooling = check(THEME, APP + "\nRectangle {\n")
+ok("unbalanced app.slint is tooling error",
+   tooling and any("unclosed" in f for f in failures))
 
 print(f"{passed}/{passed} pass")

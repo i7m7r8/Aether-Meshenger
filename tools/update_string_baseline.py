@@ -29,7 +29,12 @@ mechanical part while refusing to bless a removal:
       EN value containing Bengali (swapped sides);
     - placeholder counts ({, }, %) differing EN vs BN;
     - an S.<key> used in another ui/*.slint file but not
-      defined in strings.slint (half-done rename);
+      defined in strings.slint (half-done rename). Only
+      real code counts as a use: S.<key> mentions inside
+      // or /* */ comments or "..." strings are ignored
+      (wildcard prose like `S.route-*` / `S.dag-*` in a
+      comment is not a use, and a comment naming a real
+      key does not make that key used);
     - a declared key used in no other ui/*.slint file and
       not listed in string-unused-justified.txt (wire it
       into the UI, or justify it there deliberately — Rust-
@@ -105,7 +110,7 @@ USED_OK = {"lang", "bn"}
 # Declared keys deliberately not referenced as S.<key> in
 # ui/*.slint are listed, with reasons, in
 # tools/string-unused-justified.txt (audited 2026-12-19:
-# 30 unused found, 11 wired, 19 justified). See
+# 30 unused found, 11 wired, 11 justified). See
 # docs/audit/unused-strings.md.
 JUSTIFIED_REL = "tools/string-unused-justified.txt"
 
@@ -210,6 +215,49 @@ def parse_justified(text):
                 f"justified line {lineno}: duplicate {key}")
         justified[key] = reason.strip()
     return justified
+
+
+def strip_comments_and_strings(text):
+    """Blank // and /* */ comments and "..." strings,
+    preserving length/newlines so offsets stay valid.
+    Same scanner as tools/check_ui_wiring.py; duplicated
+    so this tool stays standalone."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append("".join(
+                "\n" if c == "\n" else " " for c in text[i:j]))
+            i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(n, j + 1)
+            out.append("".join(
+                "\n" if c == "\n" else " " for c in text[i:j]))
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def scan_used_keys(text):
+    """S.<key> keys used in real Slint code. Mentions in
+    comments/strings (e.g. `S.route-*` wildcard prose)
+    are not uses and must neither block as used-but-
+    undefined nor mask an unused/stale-justified key."""
+    return set(USED_RE.findall(
+        strip_comments_and_strings(text)))
 
 
 def plan(rows, baseline_keys, used_keys, allow_remove,
@@ -337,8 +385,8 @@ def main(argv=None):
                 if path.name == "strings.slint":
                     continue
                 ui_files_present = True
-                used_keys |= set(USED_RE.findall(
-                    path.read_text(encoding="utf-8")))
+                used_keys |= scan_used_keys(
+                    path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         print(f"string baseline error: {exc}",
               file=sys.stderr)

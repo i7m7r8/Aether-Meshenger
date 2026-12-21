@@ -187,6 +187,82 @@ class TestBlocked(Fixture):
         self.check_blocked("tombstone")
 
 
+class TestUsedScanIgnoresCommentsAndStrings(Fixture):
+    """Regression: USED_RE used to scan raw ui/*.slint
+    text, so wildcard prose in comments (`S.route-*`
+    app.slint:246, `S.dag-*` :906) was captured as the
+    undefined keys route-/dag-, BLOCKED --write and
+    froze the baseline. Only real code is a use."""
+
+    def test_wildcard_prose_in_comments_and_strings_ok(self):
+        self.source(GOOD)
+        # settings is a pending ADD: --write must apply
+        # it, not refuse over the comment prose below
+        # (the baseline-freeze regression).
+        self.baseline(["chats"])
+        self.write(
+            "crates/aether-app/ui/app.slint",
+            "// labels render from S.route-* in Slint\n"
+            "// labels come from S.dag-* so parity lives\n"
+            "/* S.ghost-key\n"
+            "   still a comment: S.other-ghost */\n"
+            'text: "S.phantom-key";\n'
+            'note: "a // b \\"S.escaped-ghost\\"";\n'
+            "real: S.chats; other: S.settings;\n",
+        )
+        result = self.run_tool("--write")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("BLOCKED", result.stdout)
+        self.assertEqual(self.rows(), ["chats", "settings"])
+        again = self.run_tool("--check")
+        self.assertEqual(again.returncode, 0, again.stdout)
+        self.assertIn("clean", again.stdout)
+
+    def test_comment_or_string_mention_is_not_a_use(self):
+        # The mirror false-negative: naming a declared
+        # key only in a comment/string must not mask it
+        # as used; it is still unused-unjustified.
+        self.source(GOOD)
+        self.baseline(["chats", "settings"])
+        self.write(
+            "crates/aether-app/ui/app.slint",
+            "// TODO wire S.settings here\n"
+            'text: S.chats; label: "S.settings";\n',
+        )
+        result = self.run_tool("--write")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("BLOCKED settings", result.stdout)
+
+    def test_comment_mention_does_not_stale_justification(self):
+        self.source(GOOD + [("stories", "স্টোরি", "Stories")])
+        self.baseline(["chats", "settings", "stories"])
+        self.write("tools/string-unused-justified.txt",
+                   "stories\theading-less row by design\n")
+        self.write(
+            "crates/aether-app/ui/app.slint",
+            "// S.stories is localised in Rust, not here\n"
+            "text: S.chats; other: S.settings;\n",
+        )
+        result = self.run_tool("--check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_real_undefined_use_still_blocked(self):
+        # Stripping must not blind the guard: a real
+        # S.<undefined> next to comment prose still
+        # blocks, and only for the real key.
+        self.source(GOOD)
+        self.baseline(["chats", "settings"])
+        self.write(
+            "crates/aether-app/ui/app.slint",
+            "text: S.chats; other: S.settings;\n"
+            "row: S.renamed-away; // cf. S.route-*\n",
+        )
+        result = self.run_tool("--write")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("BLOCKED renamed-away", result.stdout)
+        self.assertNotIn("route-", result.stdout)
+
+
 class TestParseErrors(Fixture):
     def test_unescaped_quote_is_parse_error(self):
         self.source(

@@ -77,6 +77,45 @@ class TestSafeUpdates(Fixture):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.rows(), ["alpha"])
 
+    def test_block_comment_id_is_not_advertised(self):
+        self.source(["alpha"],
+                    extra='    /* "ghost_feature", */\n')
+        self.baseline(["alpha"])
+        result = self.run_tool("--check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_commented_out_array_does_not_mask_removal(self):
+        # A whole commented-out copy of the array (line or
+        # block comment) is not the advertised set: the
+        # baseline id it names is still removed.
+        for comment in (
+            '// pub const LOCAL_CAPABILITIES: &[&str] = '
+            '&["alpha", "gone_feature"];\n',
+            '/* pub const LOCAL_CAPABILITIES: &[&str] = '
+            '&["alpha", "gone_feature"]; */\n',
+        ):
+            self.write(
+                "crates/aether-messaging/src/capabilities.rs",
+                comment
+                + 'pub const LOCAL_CAPABILITIES: &[&str] = '
+                  '&["alpha"];\n',
+            )
+            self.baseline(["alpha", "gone_feature"])
+            result = self.run_tool("--check")
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("BLOCKED gone_feature", result.stdout)
+
+    def test_array_end_in_comment_does_not_truncate(self):
+        self.write(
+            "crates/aether-messaging/src/capabilities.rs",
+            "pub const LOCAL_CAPABILITIES: &[&str] = &[\n"
+            '    "alpha", // ];\n'
+            '    "beta",\n];\n',
+        )
+        self.baseline(["alpha", "beta"])
+        result = self.run_tool("--check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
 
 class TestBlocked(Fixture):
     def test_removed_capability_blocks_write(self):

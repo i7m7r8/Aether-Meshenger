@@ -9,8 +9,13 @@
 # --reason, recorded below).
 answered_elsewhere_sync
 call_busy_decline_hold
+call_escalation
 call_forking
 call_history_delete_sync
+call_media_change_consent
+call_stepped_away
+channel_comments
+channel_dht_descriptor
 channel_history_sync
 channel_media_dht_mailbox
 channel_negotiation
@@ -21,6 +26,7 @@ channels
 chat_organization_sync
 contact_requests
 cover_traffic
+dag_epoch_key
 dht_mailbox
 direct_pq_media
 disappearing_timer_sync
@@ -30,6 +36,7 @@ frame_padding
 group_call
 group_call_device_pinning
 group_call_forking
+group_call_moderation
 group_leave
 group_media
 group_media_dht_mailbox
@@ -75,6 +82,7 @@ story_draft_sync
 story_media_draft_preview
 story_video_trim
 transfer_control
+transfer_holder_fetch
 unread_reminder_sync
 username
 view_once
