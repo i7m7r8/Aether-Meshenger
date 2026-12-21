@@ -14583,32 +14583,22 @@ fn send_text_part_to_conversation(
         // would be lost — and an establishment error must not
         // lose it either: the queued flush heals the session
         // and sends it once the handshake lands.
-        let _ = queue_text_locally(state, conversation_id, text, expires_at, None);
-        // `request_contact` spawns the coordinated-punch thread
-        // on an owned Arc; this path only holds `&AppState`
-        // (plugin/story callers of `send_text_to_conversation`
-        // have no Arc), so recover it from the weak
-        // self-reference set at construction.
-        match state.arc_self() {
-            Some(state_arc) => {
-                contact_presence::request_contact(&state_arc, &peer_id, conversation_id);
-            }
-            None => {
-                warn!("contact request for {peer_id} not recorded: app state has no Arc owner");
-            }
-        }
-        // Accepted-but-sessionless: request_contact
-        // early-returns, so trigger the deposit explicitly.
-        first_contact_app::request_deposit_now(state, &peer_id);
+        let Some(record) = queue_text_locally(state, conversation_id, text, expires_at, None) else {
+            anyhow::bail!("could not persist message locally");
+        };
+        contact_presence::request_contact(state, &peer_id, conversation_id);
         if let Err(e) = establish_peer_session(state, &peer_id) {
+            info!("message queued; session setup for {peer_id} deferred: {e}");
+        }
+        fan_text_copies_to_peer_devices(state, &peer_id, &record);
+        touch_conversation(state, conversation_id);
+        first_contact_app::request_deposit_now(state, &peer_id);
             info!("message queued; session setup for {peer_id} deferred: {e}");
         }
         // A linked device of the peer may already have a
         // session even when the primary does not; its copy
         // is gated receiver-side on the accepted identity.
-        if let Some(record) = latest_own_message(state, conversation_id, text) {
-            fan_text_copies_to_peer_devices(state, &peer_id, &record);
-        }
+        fan_text_copies_to_peer_devices(state, &peer_id, &record);
         touch_conversation(state, conversation_id);
         // Deposit at once if the session lands before the
         // node task handles this; without a session secret
@@ -18048,7 +18038,7 @@ fn startup_with_store(
             std::sync::Arc::new(move |snapshot: &[u8]| {
                 rendezvous_app::persist_prekey_snapshot(&persist_store, snapshot);
             }),
-        );
+        )?;
     }
     let (node_tx, node_rx) = tokio::sync::mpsc::channel(64);
     // DHT status for the Settings page: the bound node's own

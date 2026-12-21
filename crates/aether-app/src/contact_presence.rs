@@ -538,14 +538,7 @@ pub fn peer_freshly_present(state: &AppState, peer_id: &str) -> bool {
     })
 }
 
-/// slice1: per-identity device fan-out cap for presence /
-/// contact / note frames. Signed device lists deliberately
-/// have no fixed device limit, but one ephemeral frame must
-/// not flood the 64-deep node queue (or dial 64 devices) for
-/// a single identity; the primary device is first in
-/// `peer_device_ids`, so it always survives the cap.
-/// Message fan-out is a different path and is not capped
-/// here — presence is refreshed next cadence regardless.
+/// slice1: per-identity device fan-out cap (see capped_device_fanout).
 pub const MAX_PRESENCE_FANOUT_DEVICES: usize = 16;
 
 /// slice1: bound one frame's device fan-out (see above).
@@ -555,20 +548,32 @@ pub fn capped_device_fanout(mut devices: Vec<String>) -> Vec<String> {
     devices
 }
 
-fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) {
-    match frame.to_custom_frame() {
-        Ok(custom) => {
-            // Request/accept reach every known device of
-            // the identity, not only its primary (slice1:
-            // fan-out capped per identity).
-            for device in
-                capped_device_fanout(crate::linked_devices_app::peer_device_ids(state, peer_id))
-            {
-                send_custom(state, &device, frame.conversation_id, custom.clone());
-            }
-        }
-        Err(e) => warn!("could not encode contact frame: {e}"),
+fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> bool {
+    let Ok(custom) = frame.to_custom_frame() else {
+        warn!("could not encode contact frame");
+        return false;
+    };
+    let devices: Vec<String> = crate::linked_devices_app::peer_device_ids(state, peer_id);
+    let devices = capped_device_fanout(devices);
+    if devices.is_empty() {
+        warn!("contact frame for {peer_id}: no known devices");
+        return false;
     }
+    let mut sent_any = false;
+    for device in devices {
+        if send_custom(state, &device, frame.conversation_id, custom.clone()) {
+            sent_any = true;
+        }
+    }
+    sent_any
+}
+    let mut sent_any = false;
+    for device in devices {
+        if send_custom(state, &device, frame.conversation_id, custom.clone()) {
+            sent_any = true;
+        }
+    }
+    sent_any
 }
 
 /// After adding a contact by invite/QR: record + send the
@@ -614,19 +619,13 @@ pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uu
             .ok()
     });
     if let Some(frame) = frame {
-        save_contact_book(state);
-        // Sender side of simultaneous open from the FIRST
-        // request, not only the 15 s retransmit round: the
-        // receiver's arrival schedule overlaps ours only if
-        // ours starts when the request does.
+        let sent = send_contact_frame(state, peer_id, &frame);
+        if sent {
+            save_contact_book(state);
         crate::warm_pool_app::schedule_punch(
-            state,
-            peer_id,
             crate::warm_pool_app::PunchTrigger::ContactRequest,
-        );
-        send_contact_frame(state, peer_id, &frame);
-        crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
-    }
+            crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
+        }
 }
 
 /// Retransmit every still-pending outgoing contact request
@@ -710,19 +709,37 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
             });
             if let Some(frame) = frame {
                 let state = state.clone();
+                let peer_id = peer_id.clone();
                 std::thread::spawn(move || {
                     let _ = state.lookup_peer_via_dht(&peer_id);
-                    send_contact_frame(&state, &peer_id, &frame);
+                    let _ = send_contact_frame(&state, &peer_id, &frame);
                 });
             }
         } else {
             // No ratchet yet: (re)start identity exchange +
             // handshake off the tick thread (DHT lookup can
-            // block); a later round sends the request.
+            // block). Start a watcher thread so that once the
+            // session lands, the pending request is retried
+            // immediately instead of waiting up to 15 s for the
+            // next round.
             let state = state.clone();
+            let peer_id = peer_id.clone();
             std::thread::spawn(move || {
                 if let Err(e) = crate::establish_peer_session(&state, &peer_id) {
                     warn!("contact request session setup for {peer_id} deferred: {e}");
+                    return;
+                }
+                // Session landed: refresh candidates and send
+                // the request over the fresh session now.
+                let _ = state.lookup_peer_via_dht(&peer_id);
+                if let Ok(Some(frame)) = state.contact_book.lock().ok().and_then(|mut book| {
+                    let display_name = state
+                        .store
+                        .settings()
+                        .map_or_default(|settings| settings.display_name);
+                    book.request(&state.local_peer_id, &peer_id, Some(&display_name), None).ok()
+                }) {
+                    let _ = send_contact_frame(&state, &peer_id, &frame);
                 }
             });
         }
@@ -864,58 +881,13 @@ fn resend_due_accepts(state: &Arc<AppState>) {
                 actions.push((peer_id, action));
             }
         }
-        if !actions.is_empty() {
-            save_accept_resend_schedule(&state.store, &schedule);
-        }
-        actions
-    };
-    for (peer_id, action) in actions {
-        match action {
-            AcceptResendAction::Wait => {}
-            AcceptResendAction::Drop => {
-                warn!(
-                    "accept resend for {peer_id} dropped: heal budget exhausted with no session; a duplicate request re-elicits the accept"
-                );
-            }
-            AcceptResendAction::HealSession => {
-                // No session (restart since the request
-                // landed): the accept cannot be encrypted
-                // yet. Heal the session on a worker — punch
-                // for simultaneous open, fresh route +
-                // identity/handshake via the shared heal
-                // path; a later round sends over it. Send
-                // rounds were not burned.
-                crate::warm_pool_app::schedule_punch(
-                    state,
-                    &peer_id,
-                    crate::warm_pool_app::PunchTrigger::Accept,
-                );
-                warn!("accept resend for {peer_id} waiting on a session; healing");
-                crate::heal_peer_route_and_session(state, &peer_id);
-            }
-            AcceptResendAction::Send => {
-                crate::warm_pool_app::schedule_punch(
-                    state,
-                    &peer_id,
-                    crate::warm_pool_app::PunchTrigger::Accept,
-                );
-                if let Some(frame) = state
-                    .contact_book
-                    .lock()
-                    .ok()
-                    .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
-                {
-                    send_contact_frame(state, &peer_id, &frame);
-                } else {
-                    // No longer accepted (blocked/declined
-                    // since): stop retransmitting.
-                    let _guard = accept_resend_lock().lock();
-                    let mut schedule = load_accept_resend_schedule(&state.store);
-                    schedule.remove(&peer_id);
-                    save_accept_resend_schedule(&state.store, &schedule);
-                }
-            }
-        }
+        if let Some(frame) = state
+            .contact_book
+            .lock()
+            .ok()
+            .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
+        {
+            let _ = send_contact_frame(state, &peer_id, &frame);
     }
 }
 
@@ -933,22 +905,12 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
         .push
         .cancel_contact_request_notification(&frame.conversation_id.to_string());
     ensure_conversation(state, &frame.conversation_id.to_string(), peer_id);
-    // Accept is a punch trigger on THIS side too: the
-    // requester is retransmitting/dialling, and our epoch
-    // bursts open the path its accept/message/call needs.
-    // Sessionless accept also drives identity exchange now
-    // instead of waiting for a resend round to notice.
     crate::warm_pool_app::schedule_punch(
         state,
         peer_id,
         crate::warm_pool_app::PunchTrigger::Accept,
     );
     if !state.session.has_session(peer_id) {
-        // urgent-sender-finish: accept-sessionless heal is
-        // deposit too, not dial only — accepted-sessionless
-        // is deposit-eligible, but nothing event-drove it,
-        // so a CGNAT accepter waited out the poll cadence
-        // (120 s background) for the only path that lands.
         crate::first_contact_app::request_deposit_now(state, peer_id);
         let state = Arc::clone(state);
         let peer_id = peer_id.to_string();
@@ -958,9 +920,8 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
             }
         });
     }
-    send_contact_frame(state, peer_id, &frame);
+    let _ = send_contact_frame(state, peer_id, &frame);
     schedule_accept_resends(state, peer_id);
-    crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     // slice2: accept is live at the accept gate at once.
     crate::refresh_inbound_trust_cache(state);
     send_presence_heartbeats_to(state, &[peer_id.to_string()], current_presence_state());
@@ -1323,9 +1284,8 @@ fn on_contact_outcome(
                     .ok()
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
             {
-                send_contact_frame(state, &peer_id, &accept);
-                schedule_accept_resends(state, &peer_id);
-            }
+                let _ = send_contact_frame(state, &peer_id, &accept);
+                schedule_accept_resends(&peer_id);
             crate::trust_gate_app::note_accepted(state, &peer_id);
             crate::refresh_inbound_trust_cache(state);
             crate::warm_pool_app::schedule_punch(
@@ -1371,7 +1331,7 @@ fn on_contact_outcome(
                     .ok()
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id));
                 if let Some(accept) = accept {
-                    send_contact_frame(state, &peer_id, &accept);
+                    let _ = send_contact_frame(state, &peer_id, &accept);
                 } else if state
                     .contact_book
                     .lock()
