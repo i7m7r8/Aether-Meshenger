@@ -433,7 +433,15 @@ pub fn with_canonical_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     let mut out: Vec<SocketAddr> = Vec::new();
-    for addr in addrs {
+    // Exact head only: a full ranked set (128 stale known
+    // addresses) used to fill the whole cap before any
+    // predicted variant was appended, so the "spray" dial
+    // carried zero predicted ports — the exact CGNAT case
+    // spray exists for silently never sprayed. Reserve the
+    // tail of the cap for variants; the remaining exact
+    // addresses are appended after them below.
+    const EXACT_HEAD: usize = 32;
+    for addr in addrs.iter().take(EXACT_HEAD) {
         if seen.insert(*addr) {
             out.push(*addr);
         }
@@ -505,11 +513,23 @@ pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
                 }
                 if (1024..=65535).contains(&cand) {
                     let variant = SocketAddr::from((ip, u16::try_from(cand).unwrap_or(0)));
-                    if seen.insert(variant) {
+                    // A variant equal to a tail exact address
+                    // (past EXACT_HEAD) is already dialled via
+                    // the tail append below; never duplicate it.
+                    if !addrs.contains(&variant) && seen.insert(variant) {
                         out.push(variant);
                     }
                 }
             }
+        }
+    }
+    // Remaining exact addresses behind the predicted window.
+    for addr in addrs {
+        if out.len() >= MAX_DIAL_ADDRS {
+            break;
+        }
+        if seen.insert(*addr) {
+            out.push(*addr);
         }
     }
     out
@@ -684,6 +704,17 @@ mod tests {
         ]);
         assert!(mixed.contains(&sa("93.184.216.7:50048")));
         assert!(!mixed.contains(&sa("93.184.216.7:50001")));
+        // A full stale ranked set must not starve the
+        // predicted window out of the cap (production
+        // DIAL_FAILED: spray dial carried zero variants).
+        let mut full: Vec<SocketAddr> = vec![sa("93.184.216.7:50000"), sa("93.184.216.7:50016")];
+        for i in 0..126u16 {
+            full.push(sa(&format!("93.184.{}.{}:55555", i / 250, i % 250)));
+        }
+        let sprayed = with_predicted_port_variants(&full);
+        assert!(sprayed.len() <= MAX_DIAL_ADDRS);
+        assert!(sprayed.contains(&sa("93.184.216.7:50032")));
+        assert!(sprayed.contains(&sa("93.184.216.7:51040")));
         // Cone/canonical and private/LAN: no spray at all.
         assert_eq!(
             with_predicted_port_variants(&[sa("93.184.216.7:42420")]),

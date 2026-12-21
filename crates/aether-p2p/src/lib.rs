@@ -35,13 +35,17 @@
 //! - **Identity = public key.** `PeerId` is the iroh endpoint id hex.
 //!   Safety numbers come from `aether-crypto`.
 
+pub mod connection_manager;
+pub mod connectivity_checks;
 pub mod dht;
 pub mod dht6;
+pub mod dht_value_policy;
 pub mod discovery;
 pub mod endpoints;
 pub mod fragment;
 pub mod identity;
 pub mod node;
+pub mod port_mapping;
 pub mod protocol;
 pub mod relay;
 pub mod relay_discovery;
@@ -50,13 +54,26 @@ pub mod rendezvous;
 pub mod search;
 mod strict_verify;
 pub mod stun;
+pub mod swarm_maintainer;
+pub mod swarm_topology;
 pub mod transport;
 
+pub use connection_manager::{
+    ChannelPurpose, ConnectionManager, DialDecision, PeerLinkState, PeerTrust, channel_allowed,
+};
+pub use connectivity_checks::{
+    Candidate, CandidateKind, CandidatePair, CheckSession, FallbackStage, PairState, Role,
+    SimultaneousWindow, check_delay, form_pairs, pair_priority, role_for, simultaneous_window,
+};
 pub use dht::{
     BootstrapNodeHealth, DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_BOOTSTRAP_WINDOW,
     DHT_CACHE_MAX_TTL_SECS, DHT_RECORD_TTL_SECS, DHT_REQUEST_TIMEOUT, DHT_SOCKET_PORT,
     DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, RENDEZVOUS_SOCKET_PORT, bootstrap_health,
     endpoint_data_for, probe_bootstrap_health, rotated_bootstrap_nodes,
+};
+pub use dht_value_policy::{
+    DHT_VALUE_POLICIES, DhtValueClass, DhtValuePolicy, ValueFreshness, ValuePriority,
+    ValueSetChanges, ValueSetTracker, freshness,
 };
 pub use dht6::{
     DHT6_SOCKET_PORT, Dht6Client, Dht6FindNode, Dht6Lookup, Dht6Node, KrpcResponse, MAX_DHT6_PEERS,
@@ -70,7 +87,11 @@ pub use identity::{
     safety_number_from_fingerprints, safety_number_from_public_identity,
 };
 pub use iroh::{EndpointAddr, EndpointId};
-pub use node::{Node, NodeMode};
+pub use node::{DialStageRecord, Node, NodeMode};
+pub use port_mapping::{
+    IgdControl, ManagedMapping, MappingProtocol, PortMapping, default_gateway_ipv4, lan_client_for,
+    map_port, map_port_managed, parse_default_gateway,
+};
 pub use protocol::{
     ALPN, AetherProtocol, CONNECTION_IDLE_TIMEOUT, HANDSHAKE_FRAME_MAGIC, HandshakeFrame,
     IncomingFrame, MAX_INBOUND_CONNECTIONS, MAX_INBOUND_CONNECTIONS_PER_PEER, MAX_INBOUND_STREAMS,
@@ -99,6 +120,16 @@ pub use rendezvous::{
 pub use search::{
     EndpointIdResolver, EndpointSearchResult, parse_endpoint_id, search_by_endpoint_id,
     search_by_endpoint_id_text, search_by_endpoint_id_with_timeout, search_with_resolver,
+};
+pub use swarm_maintainer::{
+    BUCKET_CONNECTED_TARGET, DIAL_BACKOFF_BASE_MILLIS, DIAL_BACKOFF_MAX_MILLIS,
+    KNOWN_MEMBER_TTL_MILLIS, MAX_GOSSIP_ANSWER, MAX_KNOWN_MEMBERS, MaintainPlan, SwarmError,
+    SwarmGossip, SwarmMaintainer, bucket_index,
+};
+pub use swarm_topology::{
+    DEFAULT_SWARM_DEGREE, MAX_FORWARD_HOPS, MAX_SWARM_DEGREE, MemberId, NextHop, RepairPlan,
+    bootstrap_set, closest_members, desired_neighbours, estimated_max_hops, next_hop, repair_plan,
+    xor_distance,
 };
 pub use transport::QuicDiagnostics;
 
