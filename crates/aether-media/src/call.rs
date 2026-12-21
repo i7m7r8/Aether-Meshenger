@@ -47,6 +47,25 @@ pub enum CallState {
 }
 
 impl CallState {
+    /// Whether `self -> next` is a legal transition.
+    /// Terminal states never resurrect; Connected is only
+    /// reached through Connecting; Ringing only from
+    /// Connecting (the peer ack) or creation. Every
+    /// mutator below already enforces its own slice of
+    /// this table — this is the single auditable copy.
+    #[must_use]
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use CallState::{Connected, Connecting, Ended, Failed, Idle, Ringing};
+        match (self, next) {
+            (_, Ended) => !matches!(self, Ended | Failed),
+            (Idle, Connecting | Ringing) => true,
+            (Connecting, Ringing | Connected | Failed) => true,
+            (Ringing, Connecting | Failed) => true,
+            (Connected, Failed) => false,
+            _ => false,
+        }
+    }
+
     /// The exact text the call screen shows for this state.
     /// One source of truth: the app's `sync_call_ui` and the
     /// call-status text both use this, so the screen can never
@@ -104,6 +123,149 @@ pub enum GlareDecision {
     YieldToPeerOffer,
 }
 
+/// Why a call ended or failed, modelled on the SIP final
+/// response classes a mature VoIP stack distinguishes
+/// (busy vs decline vs timeout vs unavailable are different
+/// user outcomes and different retry decisions; collapsing
+/// them into one "Failed" was the gap). The numeric code is
+/// the SIP status the cause maps to, for logs/diagnostics
+/// only — Aether signalling is not SIP.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CallCause {
+    /// Hung up normally after (or before) answer.
+    Normal,
+    /// Peer is already in a call (SIP 486 Busy Here).
+    Busy,
+    /// Peer explicitly declined (SIP 603 Decline).
+    Declined,
+    /// Rang out with no answer (SIP 408 Request Timeout).
+    NoAnswer,
+    /// Peer unreachable / never confirmed ringing
+    /// (SIP 480 Temporarily Unavailable).
+    Unavailable,
+    /// Caller cancelled before answer (SIP 487).
+    Cancelled,
+    /// Media/codec offer not acceptable (SIP 488).
+    NotAcceptable,
+    /// Local/transport error (SIP 500).
+    Error,
+}
+
+impl CallCause {
+    /// SIP final-response code this cause maps to.
+    #[must_use]
+    pub fn sip_code(self) -> u16 {
+        match self {
+            Self::Normal => 200,
+            Self::Busy => 486,
+            Self::Declined => 603,
+            Self::NoAnswer => 408,
+            Self::Unavailable => 480,
+            Self::Cancelled => 487,
+            Self::NotAcceptable => 488,
+            Self::Error => 500,
+        }
+    }
+
+    /// Whether an automatic retry could plausibly succeed:
+    /// busy/unavailable/no-answer are transient, an explicit
+    /// decline or a media rejection is not.
+    #[must_use]
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::NoAnswer | Self::Unavailable)
+    }
+}
+
+/// Decision for a fresh incoming offer while another call
+/// may be live (call-waiting / busy handling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomingDecision {
+    /// Ring normally.
+    Ring,
+    /// Same peer, live call: renegotiation, not a new call.
+    Renegotiation,
+    /// Busy in another call: answer with Busy at once
+    /// instead of ringing a second surface the user
+    /// cannot take (the caller then honestly sees Busy,
+    /// not endless ringing).
+    ReplyBusy,
+}
+
+/// Decide an incoming offer against the currently stored
+/// session, if any. A terminal stored session never makes
+/// us busy; a live call with the same peer is
+/// renegotiation; a live call with anyone else is busy.
+#[must_use]
+pub fn incoming_decision(current: Option<&CallSession>, caller_peer_id: &str) -> IncomingDecision {
+    match current {
+        Some(call) if call.is_live() && call.peer_id == caller_peer_id => {
+            IncomingDecision::Renegotiation
+        }
+        Some(call) if call.is_live() => IncomingDecision::ReplyBusy,
+        _ => IncomingDecision::Ring,
+    }
+}
+
+/// One device leg of a multi-device outgoing call: the
+/// same account rings on several devices at once and the
+/// first answer wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegOutcome {
+    /// Offer sent, no ringing ack yet.
+    Trying,
+    /// That device confirmed ringing.
+    Ringing,
+    /// That device answered: it wins, cancel the rest.
+    Answered,
+    /// That device reported busy.
+    Busy,
+    /// That device declined.
+    Declined,
+    /// That leg failed (unreachable/error).
+    Failed,
+}
+
+/// Aggregate outcome of a multi-device (subcall) dial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubcallAggregate {
+    /// At least one leg still trying/ringing, none answered.
+    Pending { any_ringing: bool },
+    /// Leg `winner` answered; cancel every other leg.
+    Answered { winner: usize },
+    /// Every leg finished without an answer. Cause is
+    /// Busy only if every leg was busy, Declined if any
+    /// device explicitly declined, else Unavailable —
+    /// one dead device must not mask a real decline, and
+    /// one busy device must not claim the account is busy
+    /// while another device merely failed.
+    Finished { cause: CallCause },
+}
+
+/// Aggregate multi-device leg outcomes (first answer wins;
+/// parent fails only when the last leg finishes).
+#[must_use]
+pub fn aggregate_subcalls(legs: &[LegOutcome]) -> SubcallAggregate {
+    if let Some(winner) = legs.iter().position(|l| *l == LegOutcome::Answered) {
+        return SubcallAggregate::Answered { winner };
+    }
+    if legs
+        .iter()
+        .any(|l| matches!(l, LegOutcome::Trying | LegOutcome::Ringing))
+    {
+        return SubcallAggregate::Pending {
+            any_ringing: legs.contains(&LegOutcome::Ringing),
+        };
+    }
+    let cause = if !legs.is_empty() && legs.iter().all(|l| *l == LegOutcome::Busy) {
+        CallCause::Busy
+    } else if legs.contains(&LegOutcome::Declined) {
+        CallCause::Declined
+    } else {
+        CallCause::Unavailable
+    };
+    SubcallAggregate::Finished { cause }
+}
+
 /// A call session.
 #[derive(Clone, Debug)]
 #[expect(clippy::struct_excessive_bools)]
@@ -146,6 +308,13 @@ pub struct CallSession {
     /// Connecting phase gets its own full timeout window (an
     /// answer at 44 s must not fail ICE at 45 s).
     pub started_millis: u64,
+    /// We put the connected call on hold (media paused
+    /// locally; the peer is told via renegotiation).
+    pub on_hold: bool,
+    /// The peer put us on hold.
+    pub peer_on_hold: bool,
+    /// Why the call ended/failed, once terminal.
+    pub cause: Option<CallCause>,
 }
 
 impl CallSession {
@@ -173,6 +342,9 @@ impl CallSession {
             // first stored instant.
             local_offer_pending: true,
             started_millis: now_millis(),
+            on_hold: false,
+            peer_on_hold: false,
+            cause: None,
         }
     }
 
@@ -192,6 +364,9 @@ impl CallSession {
             peer_ringing: false,
             local_offer_pending: false,
             started_millis: now_millis(),
+            on_hold: false,
+            peer_on_hold: false,
+            cause: None,
         }
     }
 
@@ -339,8 +514,21 @@ impl CallSession {
     /// `false` (and changes nothing) when already terminal or
     /// Connected.
     pub fn fail(&mut self) -> bool {
+        self.fail_with(if self.peer_ringing || self.state == CallState::Ringing {
+            CallCause::NoAnswer
+        } else {
+            CallCause::Unavailable
+        })
+    }
+
+    /// [`Self::fail`] with an explicit cause (busy,
+    /// declined, not-acceptable, error…).
+    pub fn fail_with(&mut self, cause: CallCause) -> bool {
         if matches!(self.state, CallState::Ringing | CallState::Connecting) {
             self.state = CallState::Failed;
+            self.cause = Some(cause);
+            self.on_hold = false;
+            self.peer_on_hold = false;
             self.screen_sharing = false;
             self.local_offer_pending = false;
             true
@@ -366,11 +554,57 @@ impl CallSession {
 
     /// End the call (valid from any non-terminal state).
     pub fn end(&mut self) {
+        self.end_with(if self.answered || self.state == CallState::Connected {
+            CallCause::Normal
+        } else if self.direction == CallDirection::Outgoing {
+            CallCause::Cancelled
+        } else {
+            CallCause::Declined
+        });
+    }
+
+    /// [`Self::end`] with an explicit cause; a terminal
+    /// session keeps its first cause.
+    pub fn end_with(&mut self, cause: CallCause) {
         if self.state != CallState::Ended && self.state != CallState::Failed {
             self.state = CallState::Ended;
+            self.cause = Some(cause);
         }
+        self.on_hold = false;
+        self.peer_on_hold = false;
         self.screen_sharing = false;
         self.local_offer_pending = false;
+    }
+
+    /// Put a connected call on hold / resume it. Hold is
+    /// only meaningful once media is flowing; requesting
+    /// it while ringing/connecting/terminal is refused so
+    /// the UI cannot show a held call that never connected.
+    /// Returns whether the hold state changed.
+    pub fn set_hold(&mut self, hold: bool) -> bool {
+        if self.state != CallState::Connected || self.on_hold == hold {
+            return false;
+        }
+        self.on_hold = hold;
+        true
+    }
+
+    /// Record the peer holding/resuming us (from their
+    /// renegotiation). Ignored unless connected.
+    pub fn set_peer_hold(&mut self, hold: bool) -> bool {
+        if self.state != CallState::Connected || self.peer_on_hold == hold {
+            return false;
+        }
+        self.peer_on_hold = hold;
+        true
+    }
+
+    /// Whether media should actually flow right now:
+    /// connected and neither side holds. Capture/playout
+    /// gate on this, not on Connected alone.
+    #[must_use]
+    pub fn media_flowing(&self) -> bool {
+        self.state == CallState::Connected && !self.on_hold && !self.peer_on_hold
     }
 
     /// Toggle mute (no-op once the call is terminal, so a
@@ -541,5 +775,86 @@ mod tests {
         assert!(!connected.is_ring_expired());
         assert!(!connected.fail());
         assert_eq!(connected.state, CallState::Connected);
+    }
+    #[test]
+    fn hold_and_cause_and_busy_and_subcalls() {
+        let mut call = CallSession::outgoing("peer".into(), MediaKind::Audio);
+        assert!(!call.set_hold(true));
+        call.connect().unwrap();
+        call.mark_connected().unwrap();
+        assert!(call.media_flowing());
+        assert!(call.set_hold(true));
+        assert!(!call.media_flowing());
+        assert!(call.set_peer_hold(true));
+        assert!(call.set_hold(false));
+        assert!(!call.media_flowing());
+        assert!(call.set_peer_hold(false));
+        assert!(call.media_flowing());
+        call.end();
+        assert_eq!(call.cause, Some(CallCause::Normal));
+        assert!(!call.on_hold);
+
+        // Busy decision: live other peer -> busy, same peer
+        // renegotiation, terminal never busy.
+        let live = CallSession::outgoing("alice".into(), MediaKind::Audio);
+        assert_eq!(
+            incoming_decision(Some(&live), "bob"),
+            IncomingDecision::ReplyBusy
+        );
+        assert_eq!(
+            incoming_decision(Some(&live), "alice"),
+            IncomingDecision::Renegotiation
+        );
+        let mut dead = CallSession::outgoing("alice".into(), MediaKind::Audio);
+        dead.end();
+        assert_eq!(dead.cause, Some(CallCause::Cancelled));
+        assert_eq!(
+            incoming_decision(Some(&dead), "bob"),
+            IncomingDecision::Ring
+        );
+        assert_eq!(incoming_decision(None, "bob"), IncomingDecision::Ring);
+
+        // Causes: retryable classes and SIP mapping.
+        assert!(CallCause::Busy.is_retryable());
+        assert!(!CallCause::Declined.is_retryable());
+        assert_eq!(CallCause::Busy.sip_code(), 486);
+        let mut declined = CallSession::outgoing("peer".into(), MediaKind::Audio);
+        assert!(declined.fail_with(CallCause::Declined));
+        assert_eq!(declined.cause, Some(CallCause::Declined));
+
+        // Subcalls: first answer wins, parent pending while
+        // any leg rings, all-busy is Busy, decline surfaces.
+        assert_eq!(
+            aggregate_subcalls(&[LegOutcome::Busy, LegOutcome::Ringing]),
+            SubcallAggregate::Pending { any_ringing: true }
+        );
+        assert_eq!(
+            aggregate_subcalls(&[LegOutcome::Ringing, LegOutcome::Answered]),
+            SubcallAggregate::Answered { winner: 1 }
+        );
+        assert_eq!(
+            aggregate_subcalls(&[LegOutcome::Busy, LegOutcome::Busy]),
+            SubcallAggregate::Finished {
+                cause: CallCause::Busy
+            }
+        );
+        assert_eq!(
+            aggregate_subcalls(&[LegOutcome::Failed, LegOutcome::Declined]),
+            SubcallAggregate::Finished {
+                cause: CallCause::Declined
+            }
+        );
+        assert_eq!(
+            aggregate_subcalls(&[LegOutcome::Failed]),
+            SubcallAggregate::Finished {
+                cause: CallCause::Unavailable
+            }
+        );
+
+        // Transition table: no resurrection, no skipping ICE.
+        assert!(CallState::Connecting.can_transition_to(CallState::Ringing));
+        assert!(!CallState::Ringing.can_transition_to(CallState::Connected));
+        assert!(!CallState::Ended.can_transition_to(CallState::Connecting));
+        assert!(!CallState::Connected.can_transition_to(CallState::Failed));
     }
 }

@@ -361,9 +361,7 @@ impl SignalingSender {
     ) -> Result<AuthenticatedSignaling> {
         validate_payload(&payload)?;
         if self.terminated {
-            return Err(MediaError::Invalid(
-                "signalling already terminated by hangup".into(),
-            ));
+            return Err(MediaError::Invalid("signalling already terminated".into()));
         }
         // Sequence availability is checked before any state
         // mutation below, so a failed seal cannot mark an
@@ -418,7 +416,10 @@ impl SignalingSender {
         if matches!(envelope.payload, CallSignaling::Offer(_)) {
             self.offer_binding = new_binding;
         }
-        if matches!(envelope.payload, CallSignaling::Hangup) {
+        if matches!(
+            envelope.payload,
+            CallSignaling::Hangup | CallSignaling::Busy | CallSignaling::Decline
+        ) {
             self.terminated = true;
         }
         self.next_seq = next_seq;
@@ -641,10 +642,17 @@ impl SignalingReceiver {
                 self.seen_answer = false;
             }
             CallSignaling::Answer(_) => self.seen_answer = true,
-            CallSignaling::Hangup => self.terminated = true,
+            // Busy/Decline end the call exactly like a
+            // hangup: nothing may follow them on this id.
+            CallSignaling::Hangup | CallSignaling::Busy | CallSignaling::Decline => {
+                self.terminated = true;
+            }
             CallSignaling::Ringing
             | CallSignaling::IceCandidate(_)
-            | CallSignaling::ScreenShare(_) => {}
+            | CallSignaling::ScreenShare(_)
+            | CallSignaling::KeyframeRequest
+            | CallSignaling::Hold { .. }
+            | CallSignaling::MediaState { .. } => {}
         }
         Ok(VerifiedSignaling {
             payload: envelope.payload.clone(),
@@ -669,7 +677,7 @@ impl SignalingReceiver {
         // State + binding checks (still before consuming the
         // sequence number, so a rejected frame cannot burn it).
         if self.terminated {
-            return Err(invalid("signalling after hangup"));
+            return Err(invalid("signalling after terminal response"));
         }
         // Latest known offer either direction; ICE / screen
         // share / hangup bind to it (hangup also to the
@@ -717,7 +725,14 @@ impl SignalingReceiver {
                     _ => return Err(invalid("ringing ack not bound to our offer")),
                 }
             }
-            CallSignaling::IceCandidate(_) | CallSignaling::ScreenShare(_) => {
+            // In-call media feedback/state: bound to the
+            // offer like ICE, so it can only ever act on
+            // the live call it was sealed for.
+            CallSignaling::IceCandidate(_)
+            | CallSignaling::ScreenShare(_)
+            | CallSignaling::KeyframeRequest
+            | CallSignaling::Hold { .. }
+            | CallSignaling::MediaState { .. } => {
                 // Bound to the latest offer, or to either
                 // side's latest offer during glare (each side
                 // trickles bound to its own offer until the
@@ -728,7 +743,11 @@ impl SignalingReceiver {
                     _ => return Err(invalid("signalling not bound to the call offer")),
                 }
             }
-            CallSignaling::Hangup => {
+            // Terminal responses bind like a hangup
+            // (latest or previous offer), so a busy/decline
+            // sealed against the offer it refuses can never
+            // be replayed onto another call.
+            CallSignaling::Hangup | CallSignaling::Busy | CallSignaling::Decline => {
                 let known = [
                     self.remote_offer_binding,
                     self.local_offer_binding,
@@ -909,7 +928,14 @@ fn validate_payload_size(payload: &CallSignaling) -> Result<()> {
                 return Err(invalid("ICE candidate size out of range"));
             }
         }
-        CallSignaling::Ringing | CallSignaling::Hangup | CallSignaling::ScreenShare(_) => {}
+        CallSignaling::Ringing
+        | CallSignaling::Hangup
+        | CallSignaling::Busy
+        | CallSignaling::Decline
+        | CallSignaling::Hold { .. }
+        | CallSignaling::ScreenShare(_)
+        | CallSignaling::KeyframeRequest
+        | CallSignaling::MediaState { .. } => {}
     }
     Ok(())
 }
@@ -965,7 +991,14 @@ fn validate_payload(payload: &CallSignaling) -> Result<()> {
             }
             Ok(())
         }
-        CallSignaling::Ringing | CallSignaling::Hangup | CallSignaling::ScreenShare(_) => Ok(()),
+        CallSignaling::Ringing
+        | CallSignaling::Hangup
+        | CallSignaling::Busy
+        | CallSignaling::Decline
+        | CallSignaling::Hold { .. }
+        | CallSignaling::ScreenShare(_)
+        | CallSignaling::KeyframeRequest
+        | CallSignaling::MediaState { .. } => Ok(()),
     }
 }
 
@@ -1125,9 +1158,20 @@ fn canonical_bytes(envelope: &AuthenticatedSignaling) -> Vec<u8> {
         }
         CallSignaling::Ringing => field(b"ringing"),
         CallSignaling::Hangup => field(b"hangup"),
+        CallSignaling::Busy => field(b"busy"),
+        CallSignaling::Decline => field(b"decline"),
+        CallSignaling::Hold { held } => {
+            field(b"hold");
+            field(&[u8::from(*held)]);
+        }
         CallSignaling::ScreenShare(sharing) => {
             field(b"screen-share");
             field(&[u8::from(*sharing)]);
+        }
+        CallSignaling::KeyframeRequest => field(b"keyframe-request"),
+        CallSignaling::MediaState { muted, video_on } => {
+            field(b"media-state");
+            field(&[u8::from(*muted), u8::from(*video_on)]);
         }
     }
     out
@@ -1282,6 +1326,60 @@ mod tests {
         let hangup = alice_tx.seal(CallSignaling::Hangup, NOW).unwrap();
         bob_rx.verify(&hangup, NOW).unwrap();
         assert!(alice_tx.seal(CallSignaling::Hangup, NOW).is_err());
+    }
+
+    #[test]
+    fn busy_decline_hold_round_trip_and_terminal() {
+        // Hold is in-call state: bound to the offer,
+        // non-terminal both ways.
+        let (call_id, mut alice_tx, mut bob_rx) = pair();
+        let offer = sdp("offer", "AA");
+        let offer_env = alice_tx
+            .seal(CallSignaling::Offer(offer.clone()), NOW)
+            .unwrap();
+        let verified_offer = bob_rx.verify(&offer_env, NOW).unwrap();
+        let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
+        bob_tx.note_remote_offer(&verified_offer).unwrap();
+        let mut alice_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+        alice_rx.note_local_offer(&offer);
+        let answer_env = bob_tx
+            .seal(CallSignaling::Answer(sdp("answer", "BB")), NOW)
+            .unwrap();
+        alice_rx.verify(&answer_env, NOW).unwrap();
+        for held in [true, false] {
+            let env = bob_tx.seal(CallSignaling::Hold { held }, NOW).unwrap();
+            assert!(matches!(
+                alice_rx.verify(&env, NOW).unwrap().payload(),
+                CallSignaling::Hold { held: got } if *got == held
+            ));
+        }
+        assert!(!bob_tx.is_terminated());
+        assert!(!alice_rx.is_terminated());
+
+        // Busy and Decline are terminal like Hangup: bound
+        // to the refused offer, nothing seals or verifies
+        // after them on that direction.
+        for terminal in [CallSignaling::Busy, CallSignaling::Decline] {
+            let (call_id, mut alice_tx, mut bob_rx) = pair();
+            let offer = sdp("offer", "AA");
+            let offer_env = alice_tx
+                .seal(CallSignaling::Offer(offer.clone()), NOW)
+                .unwrap();
+            let verified_offer = bob_rx.verify(&offer_env, NOW).unwrap();
+            let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
+            bob_tx.note_remote_offer(&verified_offer).unwrap();
+            let mut alice_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+            alice_rx.note_local_offer(&offer);
+            // Unbound receiver (never noted our offer)
+            // cannot be busy/declined by a replay.
+            let env = bob_tx.seal(terminal.clone(), NOW).unwrap();
+            let mut unbound_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+            assert!(unbound_rx.verify(&env, NOW).is_err());
+            assert_eq!(alice_rx.verify(&env, NOW).unwrap().payload(), &terminal);
+            assert!(bob_tx.is_terminated());
+            assert!(alice_rx.is_terminated());
+            assert!(bob_tx.seal(CallSignaling::Hangup, NOW).is_err());
+        }
     }
 
     #[test]

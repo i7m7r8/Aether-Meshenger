@@ -109,6 +109,13 @@ pub struct Participant {
     pub muted: bool,
     /// Camera on (video calls).
     pub video_on: bool,
+    /// Hand raised (conference presence; announced by the
+    /// participant themselves, never set by anyone else).
+    pub hand_raised: bool,
+    /// This participant is recording the call locally.
+    /// Announced so the roster can show it — recording
+    /// without the room knowing is not a feature.
+    pub recording: bool,
     /// Smoothed audio level, 0.0..=1.0.
     pub audio_level: f32,
     /// Unix millis of the last above-threshold level.
@@ -143,6 +150,24 @@ pub enum GroupCallSignal {
         /// Whether sharing is now on.
         sharing: bool,
     },
+    /// Sender's own media/presence state changed: mute,
+    /// camera, hand raised, local recording. Self-announced
+    /// only — the core applies it to the sender's roster
+    /// entry and nobody else's, so one participant cannot
+    /// mute, unmute or fake-record another. (A host
+    /// mute-*request* would be a separate signal the
+    /// target's client honours visibly; silently muting
+    /// someone else is not implemented on purpose.)
+    MediaState {
+        /// Microphone muted.
+        muted: bool,
+        /// Camera on.
+        video_on: bool,
+        /// Hand raised.
+        hand_raised: bool,
+        /// Recording the call locally.
+        recording: bool,
+    },
 }
 
 /// What the app should do after applying a signal / change.
@@ -165,6 +190,12 @@ pub enum GroupCallEvent {
     ScreenShareChanged {
         /// Current sharer, if any.
         sharer: Option<String>,
+    },
+    /// A participant's media/presence state changed;
+    /// repaint the roster/tile badges.
+    MediaStateChanged {
+        /// Participant whose state changed.
+        peer_id: String,
     },
 }
 
@@ -231,6 +262,8 @@ impl GroupCallSession {
                 leg: LegState::Connected,
                 muted: false,
                 video_on: kind == GroupCallKind::Video,
+                hand_raised: false,
+                recording: false,
                 audio_level: 0.0,
                 last_spoke_millis: None,
             },
@@ -244,6 +277,8 @@ impl GroupCallSession {
                     leg: LegState::Connecting,
                     muted: false,
                     video_on: kind == GroupCallKind::Video,
+                    hand_raised: false,
+                    recording: false,
                     audio_level: 0.0,
                     last_spoke_millis: None,
                 },
@@ -468,6 +503,8 @@ impl GroupCallSession {
                 leg: LegState::Invited,
                 muted: false,
                 video_on: self.kind == GroupCallKind::Video,
+                hand_raised: false,
+                recording: false,
                 audio_level: 0.0,
                 last_spoke_millis: None,
             },
@@ -556,6 +593,8 @@ impl GroupCallSession {
         }
         participant.leg = LegState::Left;
         participant.audio_level = 0.0;
+        participant.hand_raised = false;
+        participant.recording = false;
         self.clear_sharer_if(peer_id);
         if self.active_speaker.as_deref() == Some(peer_id) {
             self.active_speaker = None;
@@ -1058,7 +1097,71 @@ impl GroupCallSession {
                     ))
                 }
             }
+            GroupCallSignal::MediaState {
+                muted,
+                video_on,
+                hand_raised,
+                recording,
+            } => {
+                // Self-announced state only: applied to the
+                // sender's own entry, never a third party's.
+                // Unknown/left senders and ended calls are
+                // refused; the local participant announcing
+                // its own state is the normal toggle path.
+                if self.ended {
+                    return Err(MediaError::Invalid("group call has ended".into()));
+                }
+                let kind = self.kind;
+                let participant = self.participants.get_mut(sender).ok_or_else(|| {
+                    MediaError::Invalid("group call media state from non-participant".into())
+                })?;
+                if participant.leg == LegState::Left {
+                    return Err(MediaError::Invalid(
+                        "group call media state after leave".into(),
+                    ));
+                }
+                participant.muted = *muted;
+                participant.video_on = *video_on && kind == GroupCallKind::Video;
+                participant.hand_raised = *hand_raised;
+                participant.recording = *recording;
+                if *muted {
+                    participant.audio_level = 0.0;
+                }
+                Ok(Some(GroupCallEvent::MediaStateChanged {
+                    peer_id: sender.to_string(),
+                }))
+            }
         }
+    }
+
+    /// The local participant's current media/presence
+    /// state as a signal to broadcast after a toggle.
+    #[must_use]
+    pub fn local_media_state_signal(&self) -> Option<GroupCallSignal> {
+        let local = self.participants.get(&self.local_id)?;
+        Some(GroupCallSignal::MediaState {
+            muted: local.muted,
+            video_on: local.video_on,
+            hand_raised: local.hand_raised,
+            recording: local.recording,
+        })
+    }
+
+    /// Set the local participant's hand-raised / recording
+    /// flags (the app broadcasts
+    /// [`Self::local_media_state_signal`] afterwards).
+    ///
+    /// # Errors
+    /// Returns an error when the call has ended.
+    pub fn set_local_presence(&mut self, hand_raised: bool, recording: bool) -> Result<()> {
+        if self.ended {
+            return Err(MediaError::Invalid("group call has ended".into()));
+        }
+        if let Some(local) = self.participants.get_mut(&self.local_id.clone()) {
+            local.hand_raised = hand_raised;
+            local.recording = recording;
+        }
+        Ok(())
     }
 }
 
@@ -1422,5 +1525,80 @@ mod tests {
         // After leaving/declining, rejoin needs a fresh
         // invite (host re-admit), not a bare Join signal.
         assert!(call.apply_signal("a", &GroupCallSignal::Join, 0).is_err());
+    }
+
+    #[test]
+    fn media_state_is_self_announced_only() {
+        let mut call = video_call();
+        call.admit("a", 1_000).unwrap();
+        call.apply_signal("a", &GroupCallSignal::Join, 1_100)
+            .unwrap();
+        let event = call
+            .apply_signal(
+                "a",
+                &GroupCallSignal::MediaState {
+                    muted: true,
+                    video_on: false,
+                    hand_raised: true,
+                    recording: true,
+                },
+                1_200,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event,
+            GroupCallEvent::MediaStateChanged { peer_id } if peer_id == "a"
+        ));
+        let participant = call.participant("a").unwrap();
+        assert!(participant.muted);
+        assert!(!participant.video_on);
+        assert!(participant.hand_raised);
+        assert!(participant.recording);
+        assert_eq!(participant.audio_level, 0.0);
+        // Local entry untouched by a peer's announcement.
+        assert!(!call.participant("me").unwrap().muted);
+        // Stranger and post-leave announcements refused.
+        assert!(
+            call.apply_signal(
+                "stranger",
+                &GroupCallSignal::MediaState {
+                    muted: false,
+                    video_on: true,
+                    hand_raised: false,
+                    recording: false,
+                },
+                1_300,
+            )
+            .is_err()
+        );
+        call.apply_signal("a", &GroupCallSignal::Leave, 1_400)
+            .unwrap();
+        let left = call.participant("a").unwrap();
+        assert!(!left.hand_raised && !left.recording);
+        assert!(
+            call.apply_signal(
+                "a",
+                &GroupCallSignal::MediaState {
+                    muted: false,
+                    video_on: true,
+                    hand_raised: true,
+                    recording: false,
+                },
+                1_500,
+            )
+            .is_err()
+        );
+        // Local presence + broadcast signal round-trip.
+        call.set_local_presence(true, false).unwrap();
+        assert_eq!(
+            call.local_media_state_signal(),
+            Some(GroupCallSignal::MediaState {
+                muted: false,
+                video_on: true,
+                hand_raised: true,
+                recording: false,
+            })
+        );
     }
 }

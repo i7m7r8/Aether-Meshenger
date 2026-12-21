@@ -34,10 +34,13 @@
 //!   the decoder is the `MediaCodec` hardware decoder, wired into
 //!   the same pipeline sender / remote-video branch; until a
 //!   device proves otherwise in the capability probe, Android
-//!   video falls back to capture/preview only. No PLI / FIR
-//!   signalling yet: a lost keyframe is recovered by the
-//!   encoder's periodic keyframe (every 5 s on desktop, every
-//!   1 s on Android), not by asking the sender for one.
+//!   video falls back to capture/preview only. A lost
+//!   keyframe is recovered by asking the sender for one
+//!   (`CallSignaling::KeyframeRequest`, the PLI/FIR
+//!   mechanism over the authenticated signalling channel,
+//!   throttled both ways in `pipeline.rs`), with the
+//!   encoder's periodic keyframe (every 5 s on desktop,
+//!   every 1 s on Android) as backstop.
 //!
 //! Call state machine: outgoing Idle -> Connecting ("Calling")
 //! -> Ringing (only on the peer device's authenticated ringing
@@ -59,6 +62,14 @@
 //!   sequence numbers, target delay follows measured
 //!   jitter), Opus FEC/PLC concealment, per-peer volume,
 //!   residual echo suppression on the mic path.
+//! - RTP pacing (`rtp_pacer.rs`): one encoded frame's
+//!   packets are spread at a headroom rate instead of
+//!   bursting onto the link; stale non-keyframe packets
+//!   are shed and counted, never sent late.
+//! - Voice processing (`voice_processing.rs`): VAD with
+//!   hangover, tracked noise floor + soft gate between
+//!   speech, slow AGC and a soft limiter on the mic path
+//!   before Opus encode (envelope-domain, speech-first).
 //! - Group calls (`group_call.rs` + `relay_tree.rs`): no
 //!   participant cap and no SFU server — participants form
 //!   a deterministic relay tree, forward streams along tree
@@ -102,6 +113,7 @@ pub mod pipeline;
 pub mod player;
 pub mod relay_tree;
 pub mod rotation;
+pub mod rtp_pacer;
 pub mod sframe;
 
 /// Secret buffers handed across this crate's API boundary are
@@ -115,6 +127,7 @@ pub mod video_note;
 pub mod video_send;
 pub mod voice_chapters;
 pub mod voice_note;
+pub mod voice_processing;
 #[cfg(not(target_os = "android"))]
 pub mod vp8;
 pub mod vpn;
@@ -164,8 +177,9 @@ pub use auth_signaling::{
     sdp_with_direct_pq_media,
 };
 pub use call::{
-    CallDirection, CallId, CallSession, CallState, GlareDecision, MediaKind, RING_TIMEOUT_MILLIS,
-    ring_timeout_expired,
+    CallCause, CallDirection, CallId, CallSession, CallState, GlareDecision, IncomingDecision,
+    LegOutcome, MediaKind, RING_TIMEOUT_MILLIS, SubcallAggregate, aggregate_subcalls,
+    incoming_decision, ring_timeout_expired,
 };
 pub use capture::{
     CaptureError, ChannelScreenCapture, ScreenCapture, ScreenCaptureAdapter, VideoCapture,
@@ -197,8 +211,9 @@ pub use metadata_strip_stream::{
     strip_media_metadata_streaming,
 };
 pub use pipeline::{
-    AppliedAdaptation, MediaPipeline, MediaTap, PipelineConfig, PipelineStats, RelayMediaPacket,
-    SFRAME_KIND_AUDIO, SFRAME_KIND_VIDEO, ScreenCaptureFactory, should_drop_frame,
+    AppliedAdaptation, KEYFRAME_REQUEST_MIN_INTERVAL_MILLIS, MediaPipeline, MediaTap,
+    PipelineConfig, PipelineStats, RelayMediaPacket, SFRAME_KIND_AUDIO, SFRAME_KIND_VIDEO,
+    ScreenCaptureFactory, should_drop_frame,
 };
 pub use player::{CONTROLS_HIDE_AFTER_MILLIS, PlayerState, VideoPlayer};
 pub use relay_tree::{
@@ -207,6 +222,10 @@ pub use relay_tree::{
 };
 pub use rotation::{
     apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
+};
+pub use rtp_pacer::{
+    DEFAULT_MAX_QUEUE_DELAY, PACING_HEADROOM_PERMILLE, PacedPacket, PacerStats, RtpPacer,
+    inter_packet_delay, pacing_rate_bps,
 };
 pub use sframe::{
     MAX_FRAMES_PER_EPOCH, MAX_PREVIOUS_EPOCH_PACKETS, MAX_SFRAME_PLAINTEXT_BYTES,
@@ -244,6 +263,10 @@ pub use voice_note::{
     MAX_VOICE_NOTE_FRAMES, MAX_VOICE_NOTE_SECONDS, VOICE_FRAME_MILLIS, VOICE_NOTE_KIND,
     VOICE_NOTE_MAGIC, VOICE_NOTE_MIME, VoiceNote, VoiceNotePlayer, VoiceNoteRecorder,
     WAVEFORM_BUCKET_SAMPLES, WAVEFORM_BUCKETS_PER_SECOND, open_voice_speaker, waveform_peaks,
+};
+pub use voice_processing::{
+    GATE_FLOOR_GAIN, LIMITER_CEILING, MAX_AGC_GAIN, MIN_AGC_GAIN, TARGET_RMS, VAD_HANGOVER_FRAMES,
+    VoiceFrameInfo, VoiceProcessor, frame_rms, zero_crossing_rate,
 };
 #[cfg(not(target_os = "android"))]
 pub use vp8::{

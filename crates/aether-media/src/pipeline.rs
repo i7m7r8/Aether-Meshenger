@@ -36,10 +36,17 @@
 //!   corrupt frame is counted and dropped — neither ever
 //!   produces a fake frame.
 //!
-//! Honest gap: there is no PLI / FIR signalling yet, so a
-//! receiver that loses a keyframe waits for the encoder's
+//! Keyframe recovery (the PLI/FIR mechanism, carried over
+//! the authenticated call-signalling channel instead of
+//! RTCP): a receiver whose decoder drops interframes for
+//! want of a keyframe reports it through
+//! [`MediaPipeline::take_keyframe_request_due`] (throttled),
+//! the app sends `CallSignaling::KeyframeRequest`, and the
+//! sender's [`MediaPipeline::request_local_keyframe`] forces
+//! the next encoded frame to be a keyframe — recovery in
+//! one round trip instead of waiting out the encoder's
 //! periodic keyframe (every 5 s on desktop, every 1 s on
-//! Android) instead of asking the sender for one. The remote
+//! Android, still the backstop). The remote
 //! frame assembler also frames on the VP8 S bit, not the RTP
 //! marker bit (the sink does not carry it), so each remote frame
 //! is delivered one frame late and the final frame before hangup
@@ -80,10 +87,12 @@ use crate::capture::{
 };
 use crate::group_mix::{AudioMixer, TileStore, rms_level};
 use crate::relay_tree::{tag_payload, untag_payload};
+use crate::rtp_pacer::{inter_packet_delay, pacing_rate_bps};
 use crate::sframe::{SframeAuthorshipConfig, SframeContext};
 #[cfg(target_os = "android")]
 use crate::video::rgba_to_i420;
 use crate::video::{VideoConfig, VideoFrame};
+use crate::voice_processing::VoiceProcessor;
 #[cfg(not(target_os = "android"))]
 use crate::vp8::{
     VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8DecodeError, Vp8Decoder, Vp8Encoder,
@@ -95,6 +104,13 @@ use crate::webrtc::{RemoteTrackPayload, RemoteTrackSink};
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
 /// RTP timestamp step per 20 ms Opus frame at 48 kHz.
 pub const OPUS_RTP_TIMESTAMP_STEP: u32 = 960;
+
+/// Minimum spacing between accepted keyframe requests, in
+/// both directions (asking and being asked). A keyframe is
+/// the largest frame the encoder produces; one per second
+/// recovers a lost reference fast without letting loss —
+/// or a hostile peer — turn the stream into all keyframes.
+pub const KEYFRAME_REQUEST_MIN_INTERVAL_MILLIS: u64 = 1_000;
 
 /// `SFrame` kind byte for Opus audio payloads (bound into
 /// the AEAD AAD, so audio cannot be spliced onto video).
@@ -349,6 +365,23 @@ pub struct MediaPipeline {
     remote_video_decoded: AtomicU64,
     remote_video_errors: AtomicU64,
     remote_video_needs_keyframe: AtomicU64,
+    /// A peer asked (authenticated signalling) for a fresh
+    /// keyframe; consumed by the video loop on the next
+    /// frame it actually sends.
+    local_keyframe_requested: AtomicBool,
+    /// Last accepted peer keyframe request, caller-supplied
+    /// millis (0 = none): rate-limits a peer (or a replayed
+    /// signal) forcing keyframe spam, which is the most
+    /// expensive frame the encoder makes.
+    last_local_keyframe_request_millis: AtomicU64,
+    /// `remote_video_needs_keyframe` value already reported
+    /// to the app as a due keyframe request.
+    keyframe_need_reported: AtomicU64,
+    /// Last due keyframe request handed to the app,
+    /// caller-supplied millis (0 = none): the receiver-side
+    /// throttle, so a burst of dropped interframes asks
+    /// once, not per frame.
+    last_keyframe_request_due_millis: AtomicU64,
     mic_capture_errors: AtomicU64,
     mic_encode_errors: AtomicU64,
     remote_audio_decode_errors: AtomicU64,
@@ -558,6 +591,10 @@ impl MediaPipeline {
             remote_video_decoded: AtomicU64::new(0),
             remote_video_errors: AtomicU64::new(0),
             remote_video_needs_keyframe: AtomicU64::new(0),
+            local_keyframe_requested: AtomicBool::new(false),
+            last_local_keyframe_request_millis: AtomicU64::new(0),
+            keyframe_need_reported: AtomicU64::new(0),
+            last_keyframe_request_due_millis: AtomicU64::new(0),
             mic_capture_errors: AtomicU64::new(0),
             mic_encode_errors: AtomicU64::new(0),
             remote_audio_decode_errors: AtomicU64::new(0),
@@ -849,6 +886,62 @@ impl MediaPipeline {
     #[must_use]
     pub fn is_screen_sharing(&self) -> bool {
         self.screen_sharing.load(Ordering::Acquire)
+    }
+
+    /// A peer's authenticated keyframe request arrived
+    /// (PLI/FIR equivalent): force the next sent video frame
+    /// to be a keyframe. Rate-limited to one accepted
+    /// request per [`KEYFRAME_REQUEST_MIN_INTERVAL_MILLIS`]
+    /// so a peer cannot make the encoder emit its most
+    /// expensive frame continuously; returns whether this
+    /// request was accepted. The flag is consumed by the
+    /// video loop only on a frame it actually sends, so a
+    /// request landing while the camera is off or the
+    /// ladder is audio-only still takes effect on the first
+    /// frame after video resumes.
+    pub fn request_local_keyframe(&self, now_millis: u64) -> bool {
+        let last = self
+            .last_local_keyframe_request_millis
+            .load(Ordering::Acquire);
+        if last != 0 && now_millis.saturating_sub(last) < KEYFRAME_REQUEST_MIN_INTERVAL_MILLIS {
+            return false;
+        }
+        self.last_local_keyframe_request_millis
+            .store(now_millis.max(1), Ordering::Release);
+        self.local_keyframe_requested.store(true, Ordering::Release);
+        true
+    }
+
+    /// Whether the receiver should ask the peer for a
+    /// keyframe now: the decoder has dropped interframes
+    /// for want of one since the last ask, and the throttle
+    /// interval has passed. Calling this consumes the
+    /// pending need only when it returns `true`; a throttled
+    /// need stays pending for the next poll instead of
+    /// being forgotten. The app polls this on its call
+    /// tick and sends `CallSignaling::KeyframeRequest` to
+    /// the live peer when it fires.
+    pub fn take_keyframe_request_due(&self, now_millis: u64) -> bool {
+        let needs = self.remote_video_needs_keyframe.load(Ordering::Acquire);
+        if needs <= self.keyframe_need_reported.load(Ordering::Acquire) {
+            return false;
+        }
+        let last = self
+            .last_keyframe_request_due_millis
+            .load(Ordering::Acquire);
+        if last != 0 && now_millis.saturating_sub(last) < KEYFRAME_REQUEST_MIN_INTERVAL_MILLIS {
+            return false;
+        }
+        self.keyframe_need_reported.store(needs, Ordering::Release);
+        self.last_keyframe_request_due_millis
+            .store(now_millis.max(1), Ordering::Release);
+        true
+    }
+
+    /// Consume a pending peer keyframe request (video loop,
+    /// on a frame about to be encoded).
+    fn take_local_keyframe_request(&self) -> bool {
+        self.local_keyframe_requested.swap(false, Ordering::AcqRel)
     }
 
     /// Apply an adaptive-quality decision: the mic loop
@@ -2013,6 +2106,10 @@ pub(crate) fn mic_loop(
     // Last adaptive (audio bps, loss %) applied to the Opus
     // encoder, so reconfiguration happens on change only.
     let mut applied_audio: Option<(u64, u8)> = None;
+    // VAD + noise gate + AGC state for this mic (see
+    // `voice_processing.rs`); lives across frames so the
+    // noise floor and gain slew are continuous.
+    let mut voice = VoiceProcessor::new();
     while !pipeline.is_stopped() {
         if let Some(adaptation) = pipeline.current_adaptation() {
             let loss_percent = adaptation.loss_permille.map_or(0, |permille| {
@@ -2081,6 +2178,12 @@ pub(crate) fn mic_loop(
         if let Ok(mut echo) = pipeline.echo.lock() {
             echo.process(&mut pcm);
         }
+        // Voice processing after echo suppression (which
+        // needs the un-gated mic): VAD, soft noise gate
+        // between speech, slow AGC, limiter — before Opus
+        // encode, so the peer hears normalised level and
+        // the speaking indicator below matches it.
+        voice.process(&mut pcm);
         if let Ok(mut level) = pipeline.local_level.lock() {
             *level = rms_level(&pcm);
         }
@@ -3168,7 +3271,26 @@ impl VideoTrackSender {
         };
         let count = fragments.len();
         let primary_sheds = pipeline.primary_sheds_frame(vp8_frame.keyframe);
+        // RTP pacing: spread this frame's fragments at a
+        // headroom rate instead of bursting them onto the
+        // link at once (burst = queueing-delay spike + tail
+        // drop on carrier NAT). Spread is capped at one
+        // frame interval, so pacing never adds a growing
+        // backlog. See `rtp_pacer.rs`.
+        let frame_bytes: usize = fragments.iter().map(|fragment| fragment.len()).sum();
+        let pace_rate = pacing_rate_bps(u64::from(desired_bps), frame_bytes, fps);
+        let max_spread = std::time::Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+        let mut spread = std::time::Duration::ZERO;
+        let mut prev_fragment_bytes = 0_usize;
         for (index, fragment) in fragments.into_iter().enumerate() {
+            if index > 0 {
+                let delay = inter_packet_delay(prev_fragment_bytes, pace_rate, spread, max_spread);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                    spread += delay;
+                }
+            }
+            prev_fragment_bytes = fragment.len();
             let Some(fragment) = pipeline.tag_local_payload(SFRAME_KIND_VIDEO, &fragment) else {
                 continue;
             };
@@ -3353,7 +3475,24 @@ impl VideoTrackSender {
             };
             let count = fragments.len();
             let primary_sheds = pipeline.primary_sheds_frame(encoded_frame.is_keyframe);
+            // RTP pacing, same contract as the desktop
+            // sender: spread fragments at a headroom rate,
+            // capped at one frame interval (`rtp_pacer.rs`).
+            let frame_bytes: usize = fragments.iter().map(|fragment| fragment.len()).sum();
+            let pace_rate = pacing_rate_bps(u64::from(desired_bps), frame_bytes, fps);
+            let max_spread = std::time::Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+            let mut spread = std::time::Duration::ZERO;
+            let mut prev_fragment_bytes = 0_usize;
             for (index, fragment) in fragments.into_iter().enumerate() {
+                if index > 0 {
+                    let delay =
+                        inter_packet_delay(prev_fragment_bytes, pace_rate, spread, max_spread);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                        spread += delay;
+                    }
+                }
+                prev_fragment_bytes = fragment.len();
                 let Some(fragment) = pipeline.tag_local_payload(SFRAME_KIND_VIDEO, &fragment)
                 else {
                     continue;
@@ -3670,6 +3809,9 @@ fn video_loop(
                                 u32::try_from(a.decision.target_video_bitrate_bps / 1000)
                                     .unwrap_or(0)
                                     .max(1);
+                        }
+                        if pipeline.take_local_keyframe_request() {
+                            sender.request_keyframe();
                         }
                         sender.send(&pipeline, to_send, &send_config, send_fps, runtime);
                     }
@@ -4716,6 +4858,31 @@ mod tests {
         assert_eq!(pipeline.stats().remote_video_errors, 0);
         pipeline.stop();
         pc.close().await.unwrap();
+    }
+
+    #[test]
+    fn keyframe_requests_are_throttled_both_ways() {
+        let pipeline = MediaPipeline::new_idle();
+        assert!(!pipeline.take_keyframe_request_due(10_000));
+        pipeline
+            .remote_video_needs_keyframe
+            .store(3, Ordering::Release);
+        assert!(pipeline.take_keyframe_request_due(10_000));
+        assert!(!pipeline.take_keyframe_request_due(10_500));
+        // New need inside the throttle window stays pending
+        // (not forgotten) and fires after it.
+        pipeline
+            .remote_video_needs_keyframe
+            .store(5, Ordering::Release);
+        assert!(!pipeline.take_keyframe_request_due(10_500));
+        assert!(pipeline.take_keyframe_request_due(11_000));
+        // Sender side: first request accepted and consumed
+        // once; a second inside the window is refused.
+        assert!(pipeline.request_local_keyframe(20_000));
+        assert!(pipeline.take_local_keyframe_request());
+        assert!(!pipeline.take_local_keyframe_request());
+        assert!(!pipeline.request_local_keyframe(20_500));
+        assert!(pipeline.request_local_keyframe(21_000));
     }
 
     /// A remote interframe with no keyframe is counted as

@@ -30,6 +30,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+use rtc::peer_connection::configuration::interceptor_registry::{
+    Registry, configure_rtcp_reports, configure_twcc_receiver_only,
+};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -465,6 +468,32 @@ pub enum CallSignaling {
     IceCandidate(String),
     /// Either side: hang up.
     Hangup,
+    /// Responder -> initiator: I cannot take this call
+    /// because another call is live (SIP 486). Terminal
+    /// like [`Self::Hangup`], but the caller can honestly
+    /// show "Busy" instead of guessing from a hangup.
+    /// Only sent to peers advertising the
+    /// `call_busy_decline_hold` capability; older builds
+    /// get a plain Hangup they understand.
+    Busy,
+    /// Responder -> initiator: the user explicitly
+    /// declined this call (SIP 603). Terminal like
+    /// [`Self::Hangup`]; distinct so the caller shows
+    /// "Declined", not "No answer", and does not
+    /// auto-retry. Capability-gated like [`Self::Busy`].
+    Decline,
+    /// Either side: I put the connected call on hold
+    /// (`held: true`, my media pauses) or resumed it
+    /// (`held: false`). State only — the sender pauses
+    /// its own capture; this tells the peer why the
+    /// media stopped so their screen can say "On hold"
+    /// instead of showing a frozen peer. Capability-
+    /// gated like [`Self::Busy`]; an old peer simply
+    /// sees the media pause.
+    Hold {
+        /// True = now on hold, false = resumed.
+        held: bool,
+    },
     /// Either side: I started (`true`) or stopped (`false`)
     /// sharing my screen on this video call. The video itself
     /// travels on the VP8 track either way — this only tells
@@ -472,6 +501,26 @@ pub enum CallSignaling {
     /// say "Peer is sharing their screen" instead of showing a
     /// screen as if it were a camera.
     ScreenShare(bool),
+    /// Either side: my decoder lost the reference frame —
+    /// send a keyframe (the RTCP PLI/FIR mechanism, carried
+    /// here because this stack's RTCP feedback is not
+    /// negotiated end to end). Authenticated like every
+    /// other signal, so a stranger cannot force keyframe
+    /// spam; the sender additionally rate-limits accepting
+    /// it (`MediaPipeline::request_local_keyframe`) and the
+    /// receiver rate-limits asking
+    /// (`MediaPipeline::take_keyframe_request_due`).
+    KeyframeRequest,
+    /// Either side: my media state changed (mute / camera).
+    /// The peer's call screen shows it instead of guessing
+    /// from silence or a frozen last frame. State only —
+    /// the media itself still stops/starts in the pipeline.
+    MediaState {
+        /// Microphone muted.
+        muted: bool,
+        /// Camera on (false = camera off / audio only).
+        video_on: bool,
+    },
 }
 
 /// One remote-track payload: track kind, RTP payload
@@ -1019,6 +1068,24 @@ pub async fn create_peer_connection_with_sink(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
+/// RTCP interceptor chain for every peer connection:
+/// Sender/Receiver Reports (loss/jitter/RTT for the
+/// adaptive loop, NTP mapping for lip-sync) and the TWCC
+/// receiver (transport-wide arrival feedback to the peer).
+/// Deliberately NOT the default chain: NACK retransmission
+/// stays off until the VP8 assembler is sequence-aware —
+/// a retransmitted fragment arriving out of order would
+/// corrupt the frame it was meant to repair, which is
+/// worse than dropping it and asking for a keyframe
+/// (`CallSignaling::KeyframeRequest`). GCC/pacer likewise
+/// wait until measured against the existing adaptive
+/// ladder instead of double-dividing its budget.
+fn rtcp_interceptor_registry(media_engine: &mut MediaEngine) -> Result<Registry> {
+    let registry = configure_rtcp_reports(Registry::new());
+    configure_twcc_receiver_only(registry, media_engine)
+        .map_err(|e| MediaError::WebRtc(e.to_string()))
+}
+
 #[expect(clippy::large_futures)]
 pub async fn create_peer_connection_configured(
     signalling: Option<mpsc::Sender<CallSignaling>>,
@@ -1031,6 +1098,7 @@ pub async fn create_peer_connection_configured(
     media_engine
         .register_default_codecs()
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let interceptor_registry = rtcp_interceptor_registry(&mut media_engine)?;
     let mut config_builder = RTCConfigurationBuilder::default().with_ice_servers(ice.ice_servers());
     if ice.use_relay_only() {
         config_builder = config_builder.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
@@ -1057,6 +1125,7 @@ pub async fn create_peer_connection_configured(
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
         .with_media_engine(media_engine)
+        .with_interceptor_registry(interceptor_registry)
         .with_setting_engine(setting_engine)
         .with_runtime(Arc::new(TokioRuntime))
         .with_handler(Arc::new(handler))
@@ -2076,6 +2145,7 @@ mod tests {
         let connected = Arc::new(AtomicBool::new(false));
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
+        let interceptor_registry = rtcp_interceptor_registry(&mut media_engine).unwrap();
         let config = RTCConfigurationBuilder::default()
             .with_ice_servers(Vec::new())
             .build();
@@ -2096,6 +2166,7 @@ mod tests {
         let pc = PeerConnectionBuilder::new()
             .with_configuration(config)
             .with_media_engine(media_engine)
+            .with_interceptor_registry(interceptor_registry)
             .with_setting_engine(setting_engine)
             .with_runtime(Arc::clone(&rt) as Arc<dyn Runtime>)
             .with_handler(Arc::new(handler))
