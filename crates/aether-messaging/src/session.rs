@@ -794,19 +794,28 @@ impl MessagingSession {
     /// must all survive restart, or a consumed one-time prekey
     /// could be resurrected from a stale snapshot. The callback
     /// must not call back into this session.
-    pub fn set_prekey_store(&self, store: PrekeyStore, persist: PrekeyPersistCallback) -> anyhow::Result<()> {
+    pub fn set_prekey_store(
+        &self,
+        store: PrekeyStore,
+        persist: PrekeyPersistCallback,
+    ) -> anyhow::Result<()> {
         // Serialised with handshakes: swapping the store mid-
         // accept could consume a one-time prekey from the old
         // store and persist the new one's snapshot, resurrecting
         // the consumed secret.
-        let handshake_guard = self.handshake_lock.lock()
+        let _handshake_guard = self
+            .handshake_lock
+            .lock()
             .map_err(|e| anyhow::anyhow!("handshake lock poisoned: {e}"))?;
-        let _ = handshake_guard;
-        let mut guard = self.prekey_store.lock()
+        let mut guard = self
+            .prekey_store
+            .lock()
             .map_err(|e| anyhow::anyhow!("prekey store lock poisoned: {e}"))?;
         *guard = Some(store);
         drop(guard);
-        let mut persist_guard = self.prekey_persist.lock()
+        let mut persist_guard = self
+            .prekey_persist
+            .lock()
             .map_err(|e| anyhow::anyhow!("prekey persist lock poisoned: {e}"))?;
         *persist_guard = Some(persist);
         Ok(())
