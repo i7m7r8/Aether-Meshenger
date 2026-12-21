@@ -30,21 +30,21 @@ use crate::{PushEndpoint, PushError};
 
 /// Minimum time between two wake pings to the same peer. A ping
 /// is only a hint that the sender has queued mail; the recipient
-/// fetches on the first one. 90 s (not minutes): a phone that
+/// fetches on the first one. 30 s (not minutes): a phone that
 /// woke, fetched, and slept again inside a long throttle would
 /// otherwise sit on the next message until its mailbox poll
 /// cadence — the exact latency the ping exists to remove. The
-/// distributor cost of one small POST per 90 s per active
+/// distributor cost of one small POST per 30 s per active
 /// conversation is noise, and the recipient only acts on pings
 /// from accepted contacts.
-pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(90);
+pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Minimum time before re-trying a wake ping that *failed*
 /// (distributor rejected it or the request errored). Shorter
 /// than [`WAKE_PING_MIN_INTERVAL`]: a failure means the peer was
 /// not woken at all, so the next queued-message flush should
 /// retry soon — but not in a tight loop against a dead endpoint.
-pub const WAKE_PING_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+pub const WAKE_PING_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Minimum time between two *call* wake pings to the same peer.
 /// Separate from (and much shorter than) the message throttle:
@@ -1016,11 +1016,12 @@ mod tests {
                 url: "https://ntfy.example.com/topic".into(),
             },
         );
-        // A success 31 s ago still throttles (90 s interval).
+        // A success 31 s ago no longer throttles (30 s
+        // interval); a success 10 s ago still does.
         manager.last_ping.lock().unwrap().insert(
             "peer-up".to_string(),
             (
-                Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
+                Instant::now().checked_sub(Duration::from_secs(10)).unwrap(),
                 true,
             ),
         );
@@ -1028,7 +1029,7 @@ mod tests {
             manager.wake_peer("peer-up", local).await,
             WakeOutcome::Throttled
         );
-        // A failure 31 s ago does not: the retry is attempted
+        // A failure 31 s ago does not (10 s retry): attempted
         // (and fails here only because nothing listens / no
         // network in the test sandbox — the point is it is not
         // throttled). A malformed local id proves the attempt

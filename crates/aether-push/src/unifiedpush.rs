@@ -162,7 +162,7 @@ pub struct WakePing;
 /// the activity + hold a foreground service) before any Rust
 /// code runs — a frozen/killed callee otherwise only queues
 /// the ping and the 45 s ring window expires — and so the
-/// sender never lets the 90 s message-wake throttle swallow
+/// sender never lets the 30 s message-wake throttle swallow
 /// a call wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeKind {
