@@ -322,7 +322,8 @@ pub fn plan_video_trim_transcode(
 /// orders, IFD0 only, tag 0x0112. Anything malformed is
 /// `None` (treat as upright) — orientation is a display
 /// hint, never a reason to refuse a send.
-fn jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
+// slice13: pub(crate) for avatar EXIF handling.
+pub(crate) fn jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
     }
@@ -395,7 +396,11 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u16> {
 }
 
 /// Apply an EXIF orientation to decoded pixels.
-fn apply_orientation(image: image::DynamicImage, orientation: u16) -> image::DynamicImage {
+// slice13: pub(crate) for avatar EXIF handling.
+pub(crate) fn apply_orientation(
+    image: image::DynamicImage,
+    orientation: u16,
+) -> image::DynamicImage {
     match orientation {
         2 => image.fliph(),
         3 => image.rotate180(),

@@ -18,9 +18,19 @@
 //!   authorisation before a packet can even reach that drop.
 //!
 //! Peer session secrets are supplied by the caller (the
-//! ratchet-bound secret shared with that peer). There is no
+//! session handshake hash shared with that peer). There is no
 //! default or derived-from-public-data key: a peer without a
-//! supplied secret simply has no route.
+//! supplied secret simply has no route. Honest limit: that
+//! hash is static for the life of a session, so VPN keys are
+//! session-static — recorded datagrams have no forward
+//! secrecy against a later handshake-hash compromise. A
+//! rekey changes the hash; the peer gate below then re-keys
+//! the route on the next packet (and the settings refresh
+//! reconciles the whole route set), instead of the old
+//! stop/start dance. Secret copies in this module are
+//! `Zeroizing` so every drop wipes them; the one plain
+//! `Vec<u8>` copy handed to `crate::start_mesh_vpn` is wiped
+//! by the caller immediately after the core derives keys.
 //!
 //! The fd is duplicated on start; the service keeps owning
 //! its `ParcelFileDescriptor`. The read thread `poll(2)`s
@@ -31,12 +41,22 @@
 //! blocking read would hang `stop`/`Drop` forever whenever
 //! no packet arrives.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aether_media::vpn::{MeshVpn, VPN_HEADER_LEN, VPN_MTU, VpnOutbound, VpnPeerPolicy, VpnStats};
+use aether_media::vpn::{
+    MeshVpn, VPN_HEADER_LEN, VPN_MTU, VpnDrop, VpnOutbound, VpnPeerPolicy, VpnStats,
+    virtual_ip_for_peer,
+};
+use slint::{ComponentHandle, SharedString};
+use tracing::{info, warn};
+
+use crate::{
+    AppState, AppWindow, display_name_for, peer_is_accepted_contact, run_in_background, tr,
+};
 
 /// One sealed datagram to send to a peer over P2P transport.
 pub type VpnOutboundDatagram = (String, Vec<u8>);
@@ -120,13 +140,50 @@ pub struct VpnLoopStats {
     /// outbound queue was full (forwarder slower than the
     /// TUN; dropping beats unbounded memory growth).
     pub outbound_dropped: u64,
+    /// Sealed datagrams actually queued for the forwarder.
+    /// `core.sealed` alone overclaims "sent": it counts
+    /// datagrams later dropped by a full queue or a
+    /// revocation, and queuing is still not delivery.
+    pub queued: u64,
+    /// Packets dropped (and route removed) because the peer
+    /// stopped being an accepted contact with this session
+    /// after the VPN started: block/decline/trust change.
+    pub revoked_dropped: u64,
     /// TUN read/write errors (including would-block drops).
     pub io_errors: u64,
+}
+
+/// Current-secret lookup for one peer, installed by the
+/// settings start flow: `Some(secret)` only while the peer
+/// is still an accepted contact with a completed session.
+/// Checked per packet (cached briefly by the installer), so
+/// a block/decline/rekey after start takes effect on the
+/// next packet in either direction instead of at the next
+/// manual restart. `None` gate (tests, direct callers)
+/// trusts the configured routes as before.
+type PeerGate = Arc<dyn Fn(&str) -> Option<zeroize::Zeroizing<Vec<u8>>> + Send + Sync>;
+
+static PEER_GATE: Mutex<Option<PeerGate>> = Mutex::new(None);
+
+fn installed_peer_gate() -> Option<PeerGate> {
+    PEER_GATE.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Fingerprint of a session secret for route-identity
+/// comparison. The secret itself is never stored in the
+/// loop; a 32-byte random handshake hash cannot be
+/// recovered from its SHA-256.
+fn secret_fingerprint(secret: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(secret).into()
 }
 
 struct Inner {
     core: MeshVpn,
     stats: VpnLoopStats,
+    /// peer id -> (secret fingerprint, policy) per route.
+    routes: BTreeMap<String, ([u8; 32], VpnPeerPolicy)>,
+    gate: Option<PeerGate>,
 }
 
 /// Running TUN loop. Dropping or [`MeshVpnLoop::stop`]
@@ -175,6 +232,14 @@ impl MeshVpnLoop {
         }
         // SAFETY: dup_fd is a fresh owned fd from dup(2).
         let tun_read = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+        // A stale fd number can have been reused for a
+        // regular file / directory / fifo between the service
+        // closing its TUN and our dup: writing sealed IP
+        // packets into such a file (or reading its contents
+        // as packets) must be refused, not routed. A real
+        // TUN is a character device; the test socketpair is
+        // a socket. Those three shapes are rejected.
+        validate_tun_fd(&tun_read)?;
         set_nonblocking(&tun_read)
             .map_err(|e| format!("could not set the TUN fd non-blocking: {e}"))?;
         let tun_write_file = tun_read
@@ -183,6 +248,8 @@ impl MeshVpnLoop {
         let inner = Arc::new(Mutex::new(Inner {
             core,
             stats: VpnLoopStats::default(),
+            routes: BTreeMap::new(),
+            gate: installed_peer_gate(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let tun_write = Arc::new(Mutex::new(Some(tun_write_file)));
@@ -213,8 +280,8 @@ impl MeshVpnLoop {
             .map_or(Ipv4Addr::UNSPECIFIED, |inner| inner.core.own_vip())
     }
 
-    /// Add a peer route with the ratchet-bound session secret
-    /// shared with that peer. Returns its virtual IP.
+    /// Add a peer route with the session secret shared with
+    /// that peer. Returns its virtual IP.
     ///
     /// # Errors
     ///
@@ -229,18 +296,109 @@ impl MeshVpnLoop {
             .inner
             .lock()
             .map_err(|_| "VPN state lock poisoned".to_string())?;
-        inner
+        let vip = inner
             .core
             .add_peer(peer_id, session_secret, policy)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        inner.routes.insert(
+            peer_id.to_string(),
+            (secret_fingerprint(session_secret), policy),
+        );
+        Ok(vip)
     }
 
     /// Remove a peer route (keys zeroized in the core).
-    #[allow(dead_code)]
     pub fn remove_peer(&self, peer_id: &str) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.core.remove_peer(peer_id);
+            inner.routes.remove(peer_id);
         }
+    }
+
+    /// Peer ids with a live route right now, sorted. The
+    /// settings peer list reads this while running, so the
+    /// list can never claim routes the loop does not hold
+    /// (or hide routes it does).
+    #[must_use]
+    pub fn peer_ids(&self) -> Vec<String> {
+        self.inner.lock().map_or_else(
+            |_| Vec::new(),
+            |inner| inner.routes.keys().cloned().collect(),
+        )
+    }
+
+    /// Reconcile live routes with the currently routable
+    /// set: routes for peers who are no longer accepted /
+    /// sessionless are removed, new peers are added, and a
+    /// peer whose session rekeyed is re-added under the new
+    /// secret. Returns (live routes, peers that failed to
+    /// add). Called from the settings refresh; the per-packet
+    /// gate covers revocation between refreshes.
+    #[must_use]
+    pub(crate) fn sync_peers(&self, desired: &[RoutablePeer]) -> (usize, usize) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return (0, desired.len());
+        };
+        let desired_ids: BTreeSet<&str> = desired.iter().map(|p| p.peer_id.as_str()).collect();
+        let stale: Vec<String> = inner
+            .routes
+            .keys()
+            .filter(|peer_id| !desired_ids.contains(peer_id.as_str()))
+            .cloned()
+            .collect();
+        for peer_id in stale {
+            inner.core.remove_peer(&peer_id);
+            inner.routes.remove(&peer_id);
+        }
+        let mut failed = 0usize;
+        for peer in desired {
+            let fingerprint = secret_fingerprint(&peer.secret);
+            match inner.routes.get(&peer.peer_id) {
+                Some((current, _)) if *current == fingerprint => {}
+                Some(_) => {
+                    // Rekeyed: drop the old session keys
+                    // before adding under the new secret, so
+                    // counters/epochs never carry across.
+                    inner.core.remove_peer(&peer.peer_id);
+                    inner.routes.remove(&peer.peer_id);
+                    if inner
+                        .core
+                        .add_peer(&peer.peer_id, &peer.secret, VpnPeerPolicy::default())
+                        .is_ok()
+                    {
+                        inner.routes.insert(
+                            peer.peer_id.clone(),
+                            (fingerprint, VpnPeerPolicy::default()),
+                        );
+                    } else {
+                        failed += 1;
+                    }
+                }
+                None => {
+                    if inner
+                        .core
+                        .add_peer(&peer.peer_id, &peer.secret, VpnPeerPolicy::default())
+                        .is_ok()
+                    {
+                        inner.routes.insert(
+                            peer.peer_id.clone(),
+                            (fingerprint, VpnPeerPolicy::default()),
+                        );
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        (inner.routes.len(), failed)
+    }
+
+    /// Per-packet revocation/rekey gate for one routed
+    /// peer (inbound form: a rekeyed peer is re-added under
+    /// the new secret and the datagram, sealed under it,
+    /// proceeds). See the free `ensure_route_current`.
+    fn ensure_route_current(&self, peer_id: &str) -> bool {
+        ensure_route_current(&self.inner, peer_id, None)
     }
 
     /// Deliver one inbound datagram from `peer_id`: open it
@@ -249,6 +407,9 @@ impl MeshVpnLoop {
     /// Forged/replayed/spoofed datagrams and exit-forward
     /// packets are dropped and counted, never written.
     pub fn deliver_inbound(&self, peer_id: &str, datagram: &[u8]) -> bool {
+        if !self.ensure_route_current(peer_id) {
+            return false;
+        }
         let packet = {
             let Ok(mut inner) = self.inner.lock() else {
                 return false;
@@ -261,6 +422,15 @@ impl MeshVpnLoop {
                     }
                     packet
                 }
+                Err(VpnDrop::ExitNotAuthorised) => {
+                    // The core rejects exit use before the
+                    // is_exit_forward check above can ever
+                    // fire (app policy never authorises exit),
+                    // so without this the exit counter was
+                    // dead and always read 0.
+                    inner.stats.exit_dropped = inner.stats.exit_dropped.saturating_add(1);
+                    return false;
+                }
                 Err(_) => return false,
             }
         };
@@ -269,7 +439,6 @@ impl MeshVpnLoop {
 
     /// Current counters (core + loop).
     #[must_use]
-    #[allow(dead_code)]
     pub fn stats(&self) -> VpnLoopStats {
         self.inner.lock().map_or_else(
             |_| VpnLoopStats::default(),
@@ -279,6 +448,18 @@ impl MeshVpnLoop {
                 stats
             },
         )
+    }
+
+    /// Whether the TUN read thread is still running. It
+    /// exits on TUN error/HUP (e.g. the system revoked the
+    /// VPN or another VPN replaced ours), so the settings
+    /// UI checks this instead of claiming "on" forever
+    /// after a revoke.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.read_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
     }
 
     /// Stop the loop: signal the read thread (it wakes at
@@ -325,6 +506,30 @@ impl Drop for MeshVpnLoop {
     }
 }
 
+/// Refuse an fd that cannot be a TUN: a regular file,
+/// directory or fifo (the shapes a reused stale fd number
+/// takes). Character devices (real TUN) and sockets (the
+/// test stand-in) pass.
+#[cfg(unix)]
+fn validate_tun_fd(file: &std::fs::File) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: fstat on a live owned fd; writes only `stat`.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &raw mut stat) } != 0 {
+        return Err(format!(
+            "could not stat the TUN fd: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let kind = stat.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFREG || kind == libc::S_IFDIR || kind == libc::S_IFIFO {
+        return Err(
+            "TUN fd is not a TUN device (stale or reused fd); refusing to route on it".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Put the TUN fd in non-blocking mode. `O_NONBLOCK` lives
 /// on the open file description, so this also affects the
 /// caller's duplicate; the Android service never reads or
@@ -353,6 +558,67 @@ fn set_nonblocking(file: &std::fs::File) -> std::io::Result<()> {
 /// and counted by the caller.
 fn write_packet_once(file: &mut std::fs::File, packet: &[u8]) -> bool {
     matches!(file.write(packet), Ok(n) if n == packet.len())
+}
+
+/// Free-function form of the per-packet gate, shared by
+/// the read thread (which holds only the inner state) and
+/// [`MeshVpnLoop::ensure_route_current`].
+fn ensure_route_current(
+    inner: &Arc<Mutex<Inner>>,
+    peer_id: &str,
+    sealed_under: Option<[u8; 32]>,
+) -> bool {
+    let (gate, stored) = {
+        let Ok(guard) = inner.lock() else {
+            return false;
+        };
+        (guard.gate.clone(), guard.routes.get(peer_id).copied())
+    };
+    let Some(gate) = gate else {
+        return stored.is_some();
+    };
+    let Some((stored_fingerprint, policy)) = stored else {
+        return false;
+    };
+    match gate(peer_id) {
+        None => {
+            if let Ok(mut guard) = inner.lock() {
+                guard.core.remove_peer(peer_id);
+                guard.routes.remove(peer_id);
+                guard.stats.revoked_dropped = guard.stats.revoked_dropped.saturating_add(1);
+            }
+            false
+        }
+        Some(secret) if secret_fingerprint(&secret) == stored_fingerprint => true,
+        Some(secret) => {
+            // Rekeyed: re-add under the new secret. An
+            // inbound datagram was sealed under the new
+            // secret and proceeds; an outbound packet sealed
+            // under the old one (`sealed_under` names it) is
+            // dropped — the peer could not open it anyway.
+            let fingerprint = secret_fingerprint(&secret);
+            let Ok(mut guard) = inner.lock() else {
+                return false;
+            };
+            if guard
+                .routes
+                .get(peer_id)
+                .is_some_and(|(current, _)| *current == fingerprint)
+            {
+                return true;
+            }
+            guard.core.remove_peer(peer_id);
+            guard.routes.remove(peer_id);
+            if guard.core.add_peer(peer_id, &secret, policy).is_ok() {
+                guard
+                    .routes
+                    .insert(peer_id.to_string(), (fingerprint, policy));
+                sealed_under.is_none_or(|sealed| sealed == fingerprint)
+            } else {
+                false
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -412,17 +678,42 @@ fn read_loop(
             Ok(0) => return,
             Ok(n) => {
                 let packet = &buf[..n];
-                let outcome = {
+                let (outcome, sealed_under) = {
                     let Ok(mut guard) = inner.lock() else {
                         return;
                     };
                     guard.stats.tun_read = guard.stats.tun_read.saturating_add(1);
-                    guard.core.route_outbound(packet)
+                    let routes_before: BTreeMap<String, [u8; 32]> = guard
+                        .routes
+                        .iter()
+                        .map(|(peer, (fingerprint, _))| (peer.clone(), *fingerprint))
+                        .collect();
+                    let outcome = guard.core.route_outbound(packet);
+                    let sealed_under = match &outcome {
+                        Ok(VpnOutbound::Sealed { peer_id, .. }) => {
+                            routes_before.get(peer_id).copied()
+                        }
+                        _ => None,
+                    };
+                    (outcome, sealed_under)
                 };
                 match outcome {
                     Ok(VpnOutbound::Sealed { peer_id, datagram }) => {
+                        // Revocation/rekey gate: this packet
+                        // was sealed under the route's secret;
+                        // if the peer was blocked/declined or
+                        // rekeyed since, drop it (the route is
+                        // removed or re-keyed inside) instead
+                        // of sending to a revoked peer.
+                        if !ensure_route_current(inner, &peer_id, sealed_under) {
+                            continue;
+                        }
                         match outbound.try_send((peer_id, datagram)) {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                if let Ok(mut guard) = inner.lock() {
+                                    guard.stats.queued = guard.stats.queued.saturating_add(1);
+                                }
+                            }
                             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                                 // Bounded queue full: drop and
                                 // count, never grow without bound
@@ -493,10 +784,836 @@ unsafe fn libc_dup(fd: std::os::unix::io::RawFd) -> std::os::unix::io::RawFd {
     unsafe { dup(fd) }
 }
 
+// ---- Settings UI entry (Settings -> Network) ----
+//
+// Until now the core, the Android `MeshVpnService` and the
+// consent bridge existed with no caller: the capability was
+// advertised but a user could never turn the mesh VPN on.
+// This section is that entry point: one Start/Stop button,
+// an honest status line, and the peer mesh addresses.
+//
+// Start flow (Android): collect routable peers first (no
+// consent prompt for an empty mesh), then
+// `start_mesh_vpn_service` — which launches the system
+// `VpnService.prepare` consent dialog when approval is
+// missing — poll `mesh_vpn_consent_granted` while the user
+// decides, start the service, poll for the TUN fd, and hand
+// it to `crate::start_mesh_vpn`. Every step runs on a
+// worker thread; the button becomes Stop/Cancel meanwhile.
+// A generation counter plus a lifecycle lock cancel a
+// stale worker when the user stops mid-consent/mid-start:
+// the superseded worker exits without tearing anything
+// down, and the queued stop/newer-start worker (which
+// re-checks its generation under the lock) owns teardown
+// or replacement — a stale worker can never kill a newer
+// VPN, and a queued stop can never kill a restarted one.
+//
+// Peer routes: accepted contacts only, keyed by the session
+// handshake hash shared with that peer (the same
+// ratchet-bound secret call signalling uses; nothing secret
+// travels). A contact with no completed session has no
+// route and is counted as skipped in the status, never
+// silently included. Post-start changes are enforced: a
+// per-packet gate drops (and unroutes) a peer who is
+// blocked/declined after start, re-keys a rekeyed peer on
+// the next packet, and the settings refresh reconciles
+// additions/removals and lists the live routes.
+//
+// Honest scope, stated in the UI copy: peer virtual IPs in
+// 100.64.0.0/10 only. This is not an internet-exit VPN:
+// exit-node forwarding is not wired (the loop drops and
+// counts exit packets), all non-mesh traffic bypasses the
+// TUN, and IPv4 only. Desktop has no TUN glue wired, so
+// Start there reports unavailable instead of pretending.
+
+/// UI phase of the mesh VPN. `Failed` carries the (EN, BN)
+/// reason shown verbatim in the status line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MeshVpnPhase {
+    Off,
+    AwaitingConsent,
+    Starting,
+    Running { peers: usize, own_vip: Ipv4Addr },
+    Failed(String, String),
+}
+
+impl MeshVpnPhase {
+    /// Button shows Stop/Cancel in every non-off phase, so
+    /// a stuck consent/start is always cancellable.
+    fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingConsent | Self::Starting | Self::Running { .. }
+        )
+    }
+}
+
+/// Process-wide UI state (one app, one mesh VPN — same
+/// pattern as the saved call-audio state in `android.rs`).
+/// The authoritative "is traffic moving" check is always
+/// the loop itself (`MeshVpnLoop::is_alive`); this only
+/// remembers the phase the user asked for.
+static UI_PHASE: Mutex<MeshVpnPhase> = Mutex::new(MeshVpnPhase::Off);
+/// Bumped on every start/stop; a worker whose generation
+/// no longer matches must not start anything — and must
+/// not tear anything down either: teardown belongs to the
+/// stop/newer-start worker queued behind it on
+/// [`LIFECYCLE`]. (The old code let a stale start worker
+/// call `stop_mesh_vpn`/`stop_mesh_vpn_service`
+/// unconditionally, killing a newer VPN the user had
+/// already turned on, and a queued stop worker could do
+/// the same after a quick stop->start.)
+static UI_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Serialises start workers and stop teardowns. A start
+/// worker holds it for its whole sequence (consent wait
+/// included; it polls the generation and exits promptly
+/// on cancel), so no newer start/stop teardown can run
+/// concurrently with it. Mutex order is not fair, so every
+/// queued worker re-checks its generation after acquiring:
+/// a superseded stop skips teardown (the newer start
+/// replaces the old loop/service itself), a superseded
+/// start exits without touching anything.
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
+fn phase() -> MeshVpnPhase {
+    UI_PHASE
+        .lock()
+        .map_or(MeshVpnPhase::Off, |guard| guard.clone())
+}
+
+/// Bump the generation and set the phase atomically under
+/// the phase lock, so a worker's check-then-set transition
+/// (`set_phase_if_current`) can never land after a stop's
+/// Off / a newer start's Starting.
+fn begin_transition(next: MeshVpnPhase) -> u64 {
+    let generation = UI_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut guard) = UI_PHASE.lock() {
+        *guard = next;
+    }
+    generation
+}
+
+fn set_phase_if_current(generation: u64, next: MeshVpnPhase) -> bool {
+    if let Ok(mut guard) = UI_PHASE.lock()
+        && generation_current(generation)
+    {
+        *guard = next;
+        return true;
+    }
+    false
+}
+
+fn generation_current(generation: u64) -> bool {
+    UI_GENERATION.load(Ordering::SeqCst) == generation
+}
+
+/// Install the per-packet peer gate (see [`PeerGate`]) for
+/// loops started from now on. The lookup is cached for
+/// 250 ms per peer: revocation lands within that plus one
+/// packet, without a store read per packet.
+fn install_peer_gate(state: &Arc<AppState>) {
+    let state = state.clone();
+    let cache: Mutex<BTreeMap<String, (std::time::Instant, Option<zeroize::Zeroizing<Vec<u8>>>)>> =
+        Mutex::new(BTreeMap::new());
+    let gate: PeerGate = Arc::new(move |peer_id: &str| {
+        if let Ok(guard) = cache.lock()
+            && let Some((at, cached)) = guard.get(peer_id)
+            && at.elapsed() < std::time::Duration::from_millis(250)
+        {
+            return cached
+                .as_ref()
+                .map(|secret| zeroize::Zeroizing::new(secret.to_vec()));
+        }
+        let fresh = if peer_is_accepted_contact(&state, peer_id) {
+            state
+                .session
+                .session_handshake_hash(peer_id)
+                .ok()
+                .map(|secret| zeroize::Zeroizing::new(secret.to_vec()))
+        } else {
+            None
+        };
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(
+                peer_id.to_string(),
+                (
+                    std::time::Instant::now(),
+                    fresh
+                        .as_ref()
+                        .map(|secret| zeroize::Zeroizing::new(secret.to_vec())),
+                ),
+            );
+        }
+        fresh
+    });
+    if let Ok(mut guard) = PEER_GATE.lock() {
+        *guard = Some(gate);
+    }
+}
+
+/// One routable peer: endpoint id (the route key — a
+/// linked device routes under its own endpoint id, whose
+/// hash is the mesh IP that device actually owns), its
+/// canonical identity, session secret, mesh IP.
+struct RoutablePeer {
+    peer_id: String,
+    canonical: String,
+    secret: zeroize::Zeroizing<Vec<u8>>,
+    vip: Ipv4Addr,
+}
+
+/// One candidate endpoint for [`select_routable`].
+struct Candidate {
+    peer_id: String,
+    canonical: String,
+    accepted: bool,
+    secret: Option<zeroize::Zeroizing<Vec<u8>>>,
+}
+
+/// Select routable endpoints from candidates, grouped by
+/// canonical identity. The accepted gate is per identity
+/// (a linked device of an accepted contact is accepted),
+/// but routes/sessions/mesh IPs are per endpoint — the old
+/// flat list mixed the two: a book-accepted identity with
+/// its session on a linked tablet counted as "skipped"
+/// even when the tablet endpoint was routable, and legacy
+/// rows double-counted. Here an identity counts as skipped
+/// only when it is accepted and no endpoint of it has a
+/// session; every accepted endpoint with a session routes.
+/// Our own identity (incl. own linked devices) never
+/// routes and never counts as skipped. Virtual-IP
+/// collisions drop the later endpoint and count as skipped.
+fn select_routable(
+    candidates: Vec<Candidate>,
+    own_canonical: &str,
+    own_vip: Ipv4Addr,
+) -> (Vec<RoutablePeer>, usize) {
+    // Dedupe endpoints, merging facts (a candidate seen via
+    // the book and via a legacy row is one endpoint).
+    let mut by_peer: BTreeMap<String, Candidate> = BTreeMap::new();
+    for candidate in candidates {
+        match by_peer.get_mut(&candidate.peer_id) {
+            Some(existing) => {
+                existing.accepted |= candidate.accepted;
+                if existing.secret.is_none() {
+                    existing.secret = candidate.secret;
+                }
+            }
+            None => {
+                by_peer.insert(candidate.peer_id.clone(), candidate);
+            }
+        }
+    }
+    let mut accepted_identities: BTreeSet<String> = BTreeSet::new();
+    let mut routable_identities: BTreeSet<String> = BTreeSet::new();
+    let mut seen_vips = BTreeSet::new();
+    seen_vips.insert(own_vip);
+    let mut routable = Vec::new();
+    let mut collisions = 0usize;
+    for candidate in by_peer.into_values() {
+        if candidate.canonical == own_canonical || !candidate.accepted {
+            continue;
+        }
+        accepted_identities.insert(candidate.canonical.clone());
+        let Some(secret) = candidate.secret else {
+            continue;
+        };
+        let vip = virtual_ip_for_peer(&candidate.peer_id);
+        if !seen_vips.insert(vip) {
+            collisions += 1;
+            continue;
+        }
+        routable_identities.insert(candidate.canonical.clone());
+        routable.push(RoutablePeer {
+            peer_id: candidate.peer_id,
+            canonical: candidate.canonical,
+            secret,
+            vip,
+        });
+    }
+    let skipped = accepted_identities.difference(&routable_identities).count() + collisions;
+    (routable, skipped)
+}
+
+/// Accepted contacts with a completed session, as routable
+/// endpoints, plus how many accepted identities were
+/// skipped (no endpoint session yet, or a mesh-IP
+/// collision). Candidates come from the contact book,
+/// every contact row (legacy rows and linked-device
+/// endpoints), and conversation rosters (a linked device
+/// met only in a group); the canonical accepted gate
+/// decides each one, so widening the candidate set cannot
+/// admit a stranger.
+fn collect_routable_peers(state: &AppState) -> (Vec<RoutablePeer>, usize) {
+    let mut candidate_ids: Vec<String> = state
+        .contact_book
+        .lock()
+        .map(|book| book.accepted_peers())
+        .unwrap_or_default();
+    for contact in state.store.list_contacts().unwrap_or_default() {
+        candidate_ids.push(contact.peer_id.clone());
+    }
+    for conversation in state.store.list_conversations().unwrap_or_default() {
+        candidate_ids.extend(conversation.members);
+    }
+    candidate_ids.sort();
+    candidate_ids.dedup();
+    let own_canonical = state.session.canonical_identity(&state.local_peer_id);
+    let candidates = candidate_ids
+        .into_iter()
+        .filter(|peer_id| peer_id != &state.local_peer_id)
+        .map(|peer_id| {
+            let canonical = state.session.canonical_identity(&peer_id);
+            let accepted = peer_is_accepted_contact(state, &peer_id);
+            let secret = if accepted {
+                state
+                    .session
+                    .session_handshake_hash(&peer_id)
+                    .ok()
+                    .map(|secret| zeroize::Zeroizing::new(secret.to_vec()))
+            } else {
+                None
+            };
+            Candidate {
+                peer_id,
+                canonical,
+                accepted,
+                secret,
+            }
+        })
+        .collect();
+    let own_vip = virtual_ip_for_peer(&state.local_peer_id);
+    select_routable(candidates, &own_canonical, own_vip)
+}
+
+/// (EN, BN) status line for a phase. `routable`/`skipped`
+/// describe the current peer set for the Off line;
+/// `stats` is the live loop counters for the Running line.
+fn status_text(
+    phase: &MeshVpnPhase,
+    routable: usize,
+    skipped: usize,
+    stats: Option<VpnLoopStats>,
+) -> (String, String) {
+    match phase {
+        MeshVpnPhase::Off => {
+            if routable == 0 {
+                (
+                    "Off. No accepted contact has a completed session yet, so there is no peer to route to. Message a contact first, then start Mesh VPN on both phones."
+                        .to_string(),
+                    "বন্ধ। কোনো গৃহীত যোগাযোগের সঙ্গে এখনো সম্পূর্ণ সেশন নেই, তাই রুট করার মতো পিয়ার নেই। আগে কোনো যোগাযোগকে বার্তা পাঠান, তারপর দুই ফোনেই মেশ VPN চালু করুন।"
+                        .to_string(),
+                )
+            } else {
+                let skipped_en = if skipped > 0 {
+                    format!(" {skipped} accepted contact(s) skipped (no session yet or address collision).")
+                } else {
+                    String::new()
+                };
+                let skipped_bn = if skipped > 0 {
+                    format!(" {skipped} জন গৃহীত যোগাযোগ বাদ পড়েছেন (এখনো সেশন নেই বা ঠিকানার সংঘর্ষ)।")
+                } else {
+                    String::new()
+                };
+                (
+                    format!(
+                        "Off. {routable} accepted contact(s) can be routed. Both phones must start Mesh VPN.{skipped_en}"
+                    ),
+                    format!(
+                        "বন্ধ। {routable} জন গৃহীত যোগাযোগকে রুট করা যাবে। দুই ফোনেই মেশ VPN চালু করতে হবে।{skipped_bn}"
+                    ),
+                )
+            }
+        }
+        MeshVpnPhase::AwaitingConsent => (
+            "Waiting for Android VPN consent — approve the system dialog to continue, or tap Stop to cancel."
+                .to_string(),
+            "Android VPN অনুমতির অপেক্ষায় — চালিয়ে যেতে সিস্টেম ডায়ালগে অনুমতি দিন, অথবা বাতিল করতে বন্ধ করুন চাপুন।"
+                .to_string(),
+        ),
+        MeshVpnPhase::Starting => (
+            "Starting Mesh VPN…".to_string(),
+            "মেশ VPN চালু হচ্ছে…".to_string(),
+        ),
+        MeshVpnPhase::Running { peers, own_vip } => {
+            // Honest labels: sealed != sent (queue-full and
+            // revocation drops happen after sealing, and
+            // queuing is not delivery), opened != delivered
+            // (exit drops open first). Show the queue and
+            // TUN-write counters that actually moved.
+            let (queued, dropped, written, exit_dropped) =
+                stats.map_or((0, 0, 0, 0), |s| {
+                    (
+                        s.queued,
+                        s.outbound_dropped + s.revoked_dropped,
+                        s.tun_written,
+                        s.exit_dropped,
+                    )
+                });
+            (
+                format!(
+                    "On. Your mesh address is {own_vip}; {peers} peer route(s). Queued {queued} packet(s) for sending ({dropped} dropped), wrote {written} received packet(s) to the mesh. Internet exit forwarding is off — only peer mesh addresses are routed ({exit_dropped} exit packet(s) dropped). Keys are session-static: recorded packets have no forward secrecy."
+                ),
+                format!(
+                    "চালু। আপনার মেশ ঠিকানা {own_vip}; {peers}টি পিয়ার রুট। পাঠানোর জন্য {queued}টি প্যাকেট সারিতে গেছে ({dropped}টি বাদ পড়েছে), পাওয়া {written}টি প্যাকেট মেশে লেখা হয়েছে। ইন্টারনেট এক্সিট ফরওয়ার্ডিং বন্ধ — শুধু পিয়ারদের মেশ ঠিকানাই রুট হয় ({exit_dropped}টি এক্সিট প্যাকেট বাদ পড়েছে)। কী সেশন-স্থির: রেকর্ড করা প্যাকেটের ফরওয়ার্ড সিক্রেসি নেই।"
+                ),
+            )
+        }
+        MeshVpnPhase::Failed(en, bn) => (en.clone(), bn.clone()),
+    }
+}
+
+/// Repaint the settings Mesh VPN block from the real loop
+/// state. A Running phase whose read thread died (system
+/// revoke, another VPN took over) is corrected to a failed
+/// status and cleaned up here — never left claiming "On".
+pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
+    let generation = UI_GENERATION.load(Ordering::SeqCst);
+    let mut current = phase();
+    let (loop_alive, stats) = state.mesh_vpn.lock().map_or((false, None), |guard| {
+        guard
+            .as_ref()
+            .map_or((false, None), |vpn| (vpn.is_alive(), Some(vpn.stats())))
+    });
+    if matches!(current, MeshVpnPhase::Running { .. }) && !loop_alive {
+        // Dead-loop cleanup only under the lifecycle lock:
+        // if a start/stop worker is in flight it owns the
+        // loop/service, and stopping here could kill the
+        // newer VPN it is bringing up. The next refresh
+        // after that worker finishes reconciles.
+        if let Ok(_lifecycle) = LIFECYCLE.try_lock()
+            && generation_current(generation)
+            && matches!(phase(), MeshVpnPhase::Running { .. })
+        {
+            let _ = crate::stop_mesh_vpn(state);
+            #[cfg(target_os = "android")]
+            let _ = crate::android::stop_mesh_vpn_service();
+            current = MeshVpnPhase::Failed(
+                "Mesh VPN stopped — Android revoked it or another VPN replaced it. Tap Start to try again."
+                    .to_string(),
+                "মেশ VPN বন্ধ হয়ে গেছে — Android অনুমতি তুলে নিয়েছে বা অন্য VPN তার জায়গা নিয়েছে। আবার চেষ্টা করতে চালু করুন চাপুন।"
+                    .to_string(),
+            );
+            set_phase_if_current(generation, current.clone());
+        }
+    }
+    let (routable, skipped) = collect_routable_peers(state);
+    // While running, reconcile live routes with the current
+    // routable set (revocations, new sessions, rekeys) and
+    // list the routes the loop actually holds — the list
+    // and the route set must never disagree.
+    let mut route_ids: Option<Vec<String>> = None;
+    if let MeshVpnPhase::Running { own_vip, .. } = current
+        && loop_alive
+        && let Ok(guard) = state.mesh_vpn.lock()
+        && let Some(vpn) = guard.as_ref()
+    {
+        let (routes, _failed) = vpn.sync_peers(&routable);
+        route_ids = Some(vpn.peer_ids());
+        if set_phase_if_current(
+            generation,
+            MeshVpnPhase::Running {
+                peers: routes,
+                own_vip,
+            },
+        ) {
+            current = phase();
+        }
+    }
+    let peer_lines: Vec<String> = match &route_ids {
+        Some(ids) => ids
+            .iter()
+            .take(20)
+            .map(|peer_id| {
+                let vip = virtual_ip_for_peer(peer_id);
+                let canonical = state.session.canonical_identity(peer_id);
+                if canonical == *peer_id {
+                    format!("{} — {}", display_name_for(state, peer_id), vip)
+                } else {
+                    // Linked-device endpoint of an accepted
+                    // identity: name the device so two routes
+                    // for one person are distinguishable.
+                    let short: String = peer_id
+                        .chars()
+                        .rev()
+                        .take(6)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    format!(
+                        "{} — {} ({})",
+                        display_name_for(state, &canonical),
+                        vip,
+                        tr(
+                            state,
+                            &format!("device …{short}"),
+                            &format!("ডিভাইস …{short}")
+                        )
+                    )
+                }
+            })
+            .collect(),
+        None => routable
+            .iter()
+            .take(20)
+            .map(|peer| {
+                if peer.canonical == peer.peer_id {
+                    format!("{} — {}", display_name_for(state, &peer.peer_id), peer.vip)
+                } else {
+                    let short: String = peer
+                        .peer_id
+                        .chars()
+                        .rev()
+                        .take(6)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    format!(
+                        "{} — {} ({})",
+                        display_name_for(state, &peer.canonical),
+                        peer.vip,
+                        tr(
+                            state,
+                            &format!("device …{short}"),
+                            &format!("ডিভাইস …{short}")
+                        )
+                    )
+                }
+            })
+            .collect(),
+    };
+    let listed_total = route_ids.as_ref().map_or(routable.len(), Vec::len);
+    let mut peers_text = peer_lines.join("\n");
+    if listed_total > peer_lines.len() {
+        let more = listed_total - peer_lines.len();
+        peers_text.push_str(&format!(
+            "\n{}",
+            tr(state, &format!("+{more} more"), &format!("আরও {more} জন"),)
+        ));
+    }
+    let routable_count = routable.len();
+    // Routable secrets are Zeroizing: dropping wipes them.
+    drop(routable);
+    let (en, bn) = status_text(&current, routable_count, skipped, stats);
+    app.set_mesh_vpn_running(current.is_active());
+    app.set_mesh_vpn_status(SharedString::from(tr(state, &en, &bn).to_string()));
+    app.set_mesh_vpn_peers(SharedString::from(peers_text));
+}
+
+/// Wire the Settings -> Network Mesh VPN button.
+pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
+    refresh(app, state);
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_mesh_vpn_toggle(move || {
+        if phase().is_active() {
+            stop_from_ui(&weak, &state_clone);
+        } else {
+            start_from_ui(&weak, &state_clone);
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+fn repaint(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
+    let state = state.clone();
+    let _ = weak.upgrade_in_event_loop(move |app| refresh(&app, &state));
+}
+
+fn start_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
+    let generation = begin_transition(MeshVpnPhase::Starting);
+    if let Some(app) = weak.upgrade() {
+        refresh(&app, state);
+    }
+    let weak_for_work = weak.clone();
+    let state_for_work = state.clone();
+    let state_for_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || run_start(&weak_for_work, &state_for_work, generation),
+        move |app, ()| refresh(app, &state_for_done),
+    );
+}
+
+fn stop_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
+    // Invalidate any in-flight start first. Teardown runs
+    // under the lifecycle lock and only if this stop is
+    // still the newest transition: after a quick
+    // stop->start, the newer start worker owns replacing
+    // the old loop/service, and this queued stop must not
+    // kill the VPN the user just turned back on.
+    let generation = begin_transition(MeshVpnPhase::Off);
+    let state_for_work = state.clone();
+    let state_for_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || {
+            let Ok(_lifecycle) = LIFECYCLE.lock() else {
+                return;
+            };
+            if !generation_current(generation) {
+                return;
+            }
+            let _ = crate::stop_mesh_vpn(&state_for_work);
+            #[cfg(target_os = "android")]
+            let _ = crate::android::stop_mesh_vpn_service();
+            info!("mesh VPN stopped from settings");
+        },
+        move |app, ()| refresh(app, &state_for_done),
+    );
+    if let Some(app) = weak.upgrade() {
+        refresh(&app, state);
+    }
+}
+
+fn fail(generation: u64, en: String, bn: String) {
+    if set_phase_if_current(generation, MeshVpnPhase::Failed(en.clone(), bn)) {
+        warn!("mesh VPN start failed: {en}");
+    }
+}
+
+/// Worker-thread start sequence. See the section docs for
+/// the flow and the generation-cancellation contract. The
+/// whole sequence runs under [`LIFECYCLE`]: a stop or newer
+/// start queued behind it re-checks its generation when it
+/// acquires the lock, and this worker, once superseded,
+/// exits WITHOUT tearing anything down (teardown is the
+/// queued worker's job — doing it here killed newer VPNs).
+#[cfg(target_os = "android")]
+fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u64) {
+    use crate::android::MeshVpnServiceStart;
+    let Ok(_lifecycle) = LIFECYCLE.lock() else {
+        return;
+    };
+    if !generation_current(generation) {
+        return;
+    }
+    let (routable, _skipped) = collect_routable_peers(state);
+    if routable.is_empty() {
+        fail(
+            generation,
+            "Mesh VPN not started: no accepted contact has a completed session yet. Message a contact first, then start Mesh VPN on both phones."
+                .to_string(),
+            "মেশ VPN চালু হয়নি: কোনো গৃহীত যোগাযোগের সঙ্গে এখনো সম্পূর্ণ সেশন নেই। আগে কোনো যোগাযোগকে বার্তা পাঠান, তারপর দুই ফোনেই মেশ VPN চালু করুন।"
+                .to_string(),
+        );
+        return;
+    }
+    let own_vip = virtual_ip_for_peer(&state.local_peer_id);
+    // A dead loop from a previous revoke must not block a
+    // fresh start (start_mesh_vpn would replace it, but
+    // stopping first also joins its read thread cleanly).
+    let _ = crate::stop_mesh_vpn(state);
+    // Drain any previous service instance and wait for its
+    // TUN to actually close before starting ours: polling
+    // tunFd() while the old service is still up returns the
+    // OLD fd, which the service then closes under our dup
+    // (and whose number may be reused for an unrelated
+    // file). Only an fd that appears after a confirmed -1
+    // is the new TUN.
+    let _ = crate::android::stop_mesh_vpn_service();
+    let mut drained = false;
+    for _ in 0..50 {
+        if !generation_current(generation) {
+            return;
+        }
+        if crate::android::mesh_vpn_tun_fd() < 0 {
+            drained = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !drained {
+        fail(
+            generation,
+            "Mesh VPN not started: the previous Android VPN interface did not close. Tap Stop, wait a moment, then Start again."
+                .to_string(),
+            "মেশ VPN চালু হয়নি: আগের Android VPN ইন্টারফেস বন্ধ হয়নি। বন্ধ করুন চেপে কিছুক্ষণ অপেক্ষা করে আবার চালু করুন।"
+                .to_string(),
+        );
+        return;
+    }
+    match crate::android::start_mesh_vpn_service(&own_vip.to_string()) {
+        MeshVpnServiceStart::Started => {}
+        MeshVpnServiceStart::ConsentRequested => {
+            if !set_phase_if_current(generation, MeshVpnPhase::AwaitingConsent) {
+                return;
+            }
+            repaint(weak, state);
+            if !wait_for_consent(generation) {
+                fail(
+                    generation,
+                    "Mesh VPN not started: Android VPN consent was not granted. Tap Start and approve the system dialog."
+                        .to_string(),
+                    "মেশ VPN চালু হয়নি: Android VPN অনুমতি দেওয়া হয়নি। চালু করুন চেপে সিস্টেম ডায়ালগে অনুমতি দিন।"
+                        .to_string(),
+                );
+                return;
+            }
+            if !set_phase_if_current(generation, MeshVpnPhase::Starting) {
+                return;
+            }
+            repaint(weak, state);
+            match crate::android::start_mesh_vpn_service(&own_vip.to_string()) {
+                MeshVpnServiceStart::Started => {}
+                MeshVpnServiceStart::ConsentRequested | MeshVpnServiceStart::Unavailable => {
+                    fail(
+                        generation,
+                        "Mesh VPN not started: Android would not start the VPN service after consent."
+                            .to_string(),
+                        "মেশ VPN চালু হয়নি: অনুমতির পরও Android VPN সার্ভিস চালু করেনি।"
+                            .to_string(),
+                    );
+                    return;
+                }
+            }
+        }
+        MeshVpnServiceStart::Unavailable => {
+            fail(
+                generation,
+                "Mesh VPN not started: the Android VPN service is unavailable on this device."
+                    .to_string(),
+                "মেশ VPN চালু হয়নি: এই ডিভাইসে Android VPN সার্ভিস পাওয়া যাচ্ছে না।".to_string(),
+            );
+            return;
+        }
+    }
+    if !generation_current(generation) {
+        // Superseded after the service started: the queued
+        // stop/newer-start worker owns teardown/replacement.
+        return;
+    }
+    // Poll for the established TUN fd (establish() runs on
+    // the service's start command, asynchronously).
+    let mut tun_fd = -1;
+    for _ in 0..100 {
+        if !generation_current(generation) {
+            return;
+        }
+        tun_fd = crate::android::mesh_vpn_tun_fd();
+        if tun_fd >= 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if tun_fd < 0 {
+        if generation_current(generation) {
+            let _ = crate::android::stop_mesh_vpn_service();
+        }
+        fail(
+            generation,
+            "Mesh VPN not started: Android did not establish the TUN interface (consent may have been revoked)."
+                .to_string(),
+            "মেশ VPN চালু হয়নি: Android TUN ইন্টারফেস তৈরি করেনি (অনুমতি তুলে নেওয়া হয়ে থাকতে পারে)।"
+                .to_string(),
+        );
+        return;
+    }
+    // Per-packet revocation/rekey gate for the loop we are
+    // about to start (installed before start so no packet
+    // can slip through ungated).
+    install_peer_gate(state);
+    let mut peers: Vec<(String, Vec<u8>)> = routable
+        .into_iter()
+        .map(|peer| (peer.peer_id, peer.secret.to_vec()))
+        .collect();
+    let result = crate::start_mesh_vpn(state, tun_fd, &peers);
+    // The core derived its keys; wipe our plain secret
+    // copies (the Zeroizing originals wiped on drop).
+    for (_, secret) in &mut peers {
+        zeroize::Zeroize::zeroize(secret);
+    }
+    drop(peers);
+    match result {
+        Ok(vip) => {
+            if !generation_current(generation) {
+                // Superseded while starting: queued worker
+                // owns teardown/replacement. Never stop the
+                // loop/service from here — it may already be
+                // the newer start's.
+                return;
+            }
+            if crate::android::mesh_vpn_tun_fd() != tun_fd {
+                // Revoked/replaced between poll and dup: the
+                // loop holds a dead (or reused) fd. Tear down
+                // our own start and say so.
+                let _ = crate::stop_mesh_vpn(state);
+                let _ = crate::android::stop_mesh_vpn_service();
+                fail(
+                    generation,
+                    "Mesh VPN not started: Android replaced the TUN interface during start (consent may have been revoked). Tap Start to try again."
+                        .to_string(),
+                    "মেশ VPN চালু হয়নি: চালু হওয়ার সময় Android TUN ইন্টারফেস বদলে দিয়েছে (অনুমতি তুলে নেওয়া হয়ে থাকতে পারে)। আবার চেষ্টা করতে চালু করুন চাপুন।"
+                        .to_string(),
+                );
+                return;
+            }
+            let peer_count = state
+                .mesh_vpn
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|vpn| vpn.peer_ids().len()))
+                .unwrap_or(0);
+            info!("mesh VPN on from settings ({peer_count} peer routes, {vip})");
+            set_phase_if_current(
+                generation,
+                MeshVpnPhase::Running {
+                    peers: peer_count,
+                    own_vip: vip,
+                },
+            );
+        }
+        Err(error) => {
+            if generation_current(generation) {
+                let _ = crate::android::stop_mesh_vpn_service();
+            }
+            fail(
+                generation,
+                format!("Mesh VPN not started: {error}"),
+                format!("মেশ VPN চালু হয়নি: {error}"),
+            );
+        }
+    }
+}
+
+/// Poll `VpnService.prepare` until consent is granted,
+/// the user cancels (generation change), or ~2 minutes
+/// pass. `None` (JNI unavailable) counts as not granted
+/// for that tick, never as consent.
+#[cfg(target_os = "android")]
+fn wait_for_consent(generation: u64) -> bool {
+    for _ in 0..240 {
+        if !generation_current(generation) {
+            return false;
+        }
+        if crate::android::mesh_vpn_consent_granted() == Some(true) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
+/// Desktop has no TUN glue wired: say so, never fake it.
+#[cfg(not(target_os = "android"))]
+fn run_start(_weak: &slint::Weak<AppWindow>, _state: &Arc<AppState>, generation: u64) {
+    let Ok(_lifecycle) = LIFECYCLE.lock() else {
+        return;
+    };
+    fail(
+        generation,
+        "Mesh VPN is Android-only in this build: no desktop TUN interface is wired, so nothing was started."
+            .to_string(),
+        "এই বিল্ডে মেশ VPN শুধু Android-এর জন্য: ডেস্কটপ TUN ইন্টারফেস যুক্ত নেই, তাই কিছুই চালু হয়নি।"
+            .to_string(),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_media::vpn::virtual_ip_for_peer;
 
     fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
         // Core builder: valid header checksum (the hand-rolled
@@ -583,5 +1700,339 @@ mod tests {
         assert!(!alice.deliver_inbound("bob", &forged));
         assert_eq!(alice.stats().core.dropped_auth, 1);
         alice.stop();
+    }
+
+    fn candidate(peer_id: &str, canonical: &str, accepted: bool, secret: Option<u8>) -> Candidate {
+        Candidate {
+            peer_id: peer_id.to_string(),
+            canonical: canonical.to_string(),
+            accepted,
+            secret: secret.map(|byte| zeroize::Zeroizing::new(vec![byte; 32])),
+        }
+    }
+
+    #[test]
+    fn select_routable_groups_legacy_and_linked_endpoints() {
+        let own_vip = virtual_ip_for_peer("me");
+        // Bob: book-accepted identity, session only on his
+        // linked tablet endpoint. Carol: legacy row, accepted,
+        // no session. Dave: pending (not accepted) with a
+        // session — never routes. Own tablet: never routes,
+        // never counts as skipped.
+        let (routable, skipped) = select_routable(
+            vec![
+                candidate("bob", "bob", true, None),
+                candidate("bob-tablet", "bob", true, Some(7)),
+                candidate("bob-tablet", "bob", false, None),
+                candidate("carol", "carol", true, None),
+                candidate("dave", "dave", false, Some(9)),
+                candidate("me-tablet", "me", true, Some(3)),
+            ],
+            "me",
+            own_vip,
+        );
+        let ids: Vec<&str> = routable.iter().map(|p| p.peer_id.as_str()).collect();
+        assert_eq!(ids, ["bob-tablet"], "linked endpoint routes");
+        assert_eq!(routable[0].canonical, "bob");
+        assert_eq!(routable[0].vip, virtual_ip_for_peer("bob-tablet"));
+        // Exactly one skipped identity (carol); bob is not
+        // skipped just because his identity endpoint has no
+        // session, and dave/me-tablet never count.
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn select_routable_counts_vip_collisions_as_skipped() {
+        let own_vip = virtual_ip_for_peer("me");
+        // An endpoint hashing to our own VIP collides.
+        let (routable, skipped) = select_routable(
+            vec![
+                candidate("me", "someone-else", true, Some(7)),
+                candidate("carol", "carol", true, Some(7)),
+            ],
+            "me",
+            own_vip,
+        );
+        let ids: Vec<&str> = routable.iter().map(|p| p.peer_id.as_str()).collect();
+        assert_eq!(ids, ["carol"]);
+        assert_eq!(skipped, 1, "own-VIP collision counted");
+    }
+
+    #[cfg(unix)]
+    fn socketpair_loop(
+        own_id: &str,
+    ) -> (
+        MeshVpnLoop,
+        std::os::unix::net::UnixStream,
+        std::sync::mpsc::Receiver<VpnOutboundDatagram>,
+    ) {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let mut fds = [0; 2];
+        // SAFETY: socketpair writes two fresh owned fds.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair: {}", std::io::Error::last_os_error());
+        // SAFETY: both fds are fresh and owned from socketpair.
+        let tun_side = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[0]) };
+        // SAFETY: same, second end.
+        let app_side = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[1]) };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(16);
+        let vpn = MeshVpnLoop::start(own_id, tun_side.as_raw_fd(), tx).unwrap();
+        (vpn, app_side, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_revocation_and_rekey_take_effect_per_packet() {
+        // Install a controllable gate before starting the
+        // loop (the loop captures it at start).
+        let current: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(Some(vec![7u8; 32])));
+        let current_for_gate = current.clone();
+        {
+            let mut guard = PEER_GATE.lock().unwrap();
+            *guard = Some(Arc::new(move |peer_id: &str| {
+                // Peer-specific so a parallel test loop that
+                // captures this gate is never revoked by it.
+                if peer_id != "bob-gate" {
+                    return Some(zeroize::Zeroizing::new(vec![7u8; 32]));
+                }
+                current_for_gate
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(zeroize::Zeroizing::new)
+            }));
+        }
+        let (alice, _app_side, _rx) = socketpair_loop("alice-gate");
+        {
+            let mut guard = PEER_GATE.lock().unwrap();
+            *guard = None;
+        }
+        let secret = [7u8; 32];
+        alice
+            .add_peer("bob-gate", &secret, VpnPeerPolicy::default())
+            .unwrap();
+        let mut bob = MeshVpn::new("bob-gate").unwrap();
+        bob.add_peer("alice-gate", &secret, VpnPeerPolicy::default())
+            .unwrap();
+        let packet = ipv4_packet(
+            virtual_ip_for_peer("bob-gate"),
+            alice.own_vip(),
+            b"before revoke",
+        );
+        let sealed = match bob.route_outbound(&packet).unwrap() {
+            VpnOutbound::Sealed { datagram, .. } => datagram,
+            VpnOutbound::Local => panic!("must seal"),
+        };
+        assert!(alice.deliver_inbound("bob-gate", &sealed));
+
+        // Revoked after start (blocked/declined): next
+        // packet is dropped, route removed, counter exact.
+        *current.lock().unwrap() = None;
+        let packet2 = ipv4_packet(
+            virtual_ip_for_peer("bob-gate"),
+            alice.own_vip(),
+            b"after revoke",
+        );
+        let sealed2 = match bob.route_outbound(&packet2).unwrap() {
+            VpnOutbound::Sealed { datagram, .. } => datagram,
+            VpnOutbound::Local => panic!("must seal"),
+        };
+        assert!(!alice.deliver_inbound("bob-gate", &sealed2));
+        assert!(alice.peer_ids().is_empty(), "route removed on revoke");
+        assert_eq!(alice.stats().revoked_dropped, 1);
+
+        // Re-add, then rekey: gate reports the new secret,
+        // bob seals under it, delivery proceeds without a
+        // VPN restart and the route fingerprint follows.
+        alice
+            .add_peer("bob-gate", &secret, VpnPeerPolicy::default())
+            .unwrap();
+        let new_secret = [9u8; 32];
+        *current.lock().unwrap() = Some(new_secret.to_vec());
+        let mut bob_rekeyed = MeshVpn::new("bob-gate").unwrap();
+        bob_rekeyed
+            .add_peer("alice-gate", &new_secret, VpnPeerPolicy::default())
+            .unwrap();
+        let packet3 = ipv4_packet(
+            virtual_ip_for_peer("bob-gate"),
+            alice.own_vip(),
+            b"after rekey",
+        );
+        let sealed3 = match bob_rekeyed.route_outbound(&packet3).unwrap() {
+            VpnOutbound::Sealed { datagram, .. } => datagram,
+            VpnOutbound::Local => panic!("must seal"),
+        };
+        assert!(alice.deliver_inbound("bob-gate", &sealed3));
+        assert_eq!(alice.peer_ids(), ["bob-gate"]);
+        alice.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_peers_reconciles_routes_exactly() {
+        let (alice, _app_side, _rx) = socketpair_loop("alice-sync");
+        alice
+            .add_peer("bob", &[7u8; 32], VpnPeerPolicy::default())
+            .unwrap();
+        let desired = vec![
+            RoutablePeer {
+                peer_id: "carol".to_string(),
+                canonical: "carol".to_string(),
+                secret: zeroize::Zeroizing::new(vec![8u8; 32]),
+                vip: virtual_ip_for_peer("carol"),
+            },
+            RoutablePeer {
+                peer_id: "bob".to_string(),
+                canonical: "bob".to_string(),
+                secret: zeroize::Zeroizing::new(vec![9u8; 32]),
+                vip: virtual_ip_for_peer("bob"),
+            },
+        ];
+        // Bob rekeyed (7 -> 9), carol added: exactly 2
+        // routes, 0 failures, list matches routes.
+        assert_eq!(alice.sync_peers(&desired), (2, 0));
+        assert_eq!(alice.peer_ids(), ["bob", "carol"]);
+        // Empty desired set removes every route.
+        assert_eq!(alice.sync_peers(&[]), (0, 0));
+        assert!(alice.peer_ids().is_empty());
+        alice.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_attempt_counts_and_regular_file_fd_is_refused() {
+        use std::os::unix::io::AsRawFd;
+        let (alice, _app_side, _rx) = socketpair_loop("alice-exit");
+        let secret = [7u8; 32];
+        alice
+            .add_peer("bob", &secret, VpnPeerPolicy::default())
+            .unwrap();
+        // Bob tries to use alice as an exit node (policy
+        // never authorises it in the app): dropped and the
+        // exit counter — previously dead — counts exactly 1.
+        let mut bob = MeshVpn::new("bob").unwrap();
+        bob.add_peer(
+            "alice-exit",
+            &secret,
+            VpnPeerPolicy {
+                may_be_our_exit: false,
+                may_use_our_exit: true,
+            },
+        )
+        .unwrap();
+        bob.set_exit_peer(Some("alice-exit")).unwrap_err();
+        // set_exit_peer requires may_be_our_exit on bob's
+        // side; use a peer authorised as exit there instead.
+        let mut bob = MeshVpn::new("bob").unwrap();
+        bob.add_peer(
+            "alice-exit",
+            &secret,
+            VpnPeerPolicy {
+                may_be_our_exit: true,
+                may_use_our_exit: false,
+            },
+        )
+        .unwrap();
+        bob.set_exit_peer(Some("alice-exit")).unwrap();
+        let packet = ipv4_packet(
+            virtual_ip_for_peer("bob"),
+            Ipv4Addr::new(8, 8, 8, 8),
+            b"exit please",
+        );
+        let sealed = match bob.route_outbound(&packet).unwrap() {
+            VpnOutbound::Sealed { datagram, .. } => datagram,
+            VpnOutbound::Local => panic!("must seal"),
+        };
+        assert!(!alice.deliver_inbound("bob", &sealed));
+        assert_eq!(alice.stats().exit_dropped, 1);
+        assert_eq!(alice.stats().tun_written, 0);
+        alice.stop();
+
+        // A regular file fd (stale/reused TUN fd number)
+        // is refused, never routed on.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(1);
+        let result = MeshVpnLoop::start("alice-file", file.as_raw_fd(), tx);
+        assert!(result.is_err(), "regular file must not start a VPN loop");
+    }
+
+    #[test]
+    fn status_text_is_honest_in_en_and_bn() {
+        // Off with no routable peer: says why, both sides.
+        let (en, bn) = status_text(&MeshVpnPhase::Off, 0, 0, None);
+        assert!(en.contains("no peer to route to"), "{en}");
+        assert!(bn.contains("মেশ VPN"), "{bn}");
+        // Off with peers + skipped: counts both.
+        let (en, bn) = status_text(&MeshVpnPhase::Off, 2, 1, None);
+        assert!(
+            en.contains("2 accepted") && en.contains("1 accepted"),
+            "{en}"
+        );
+        assert!(bn.contains('2') && bn.contains('1'), "{bn}");
+        // Consent: names the system dialog and the cancel.
+        let (en, bn) = status_text(&MeshVpnPhase::AwaitingConsent, 1, 0, None);
+        assert!(en.contains("consent") && en.contains("Stop"), "{en}");
+        assert!(bn.contains("অনুমতি"), "{bn}");
+        // Running: address, routes, counters, and the
+        // exit-forwarding limit — never an internet-VPN
+        // claim.
+        let stats = VpnLoopStats {
+            core: VpnStats {
+                sealed: 9,
+                opened: 8,
+                ..VpnStats::default()
+            },
+            queued: 5,
+            outbound_dropped: 2,
+            revoked_dropped: 1,
+            tun_written: 4,
+            exit_dropped: 3,
+            ..VpnLoopStats::default()
+        };
+        let vip = virtual_ip_for_peer("me");
+        let (en, bn) = status_text(
+            &MeshVpnPhase::Running {
+                peers: 2,
+                own_vip: vip,
+            },
+            2,
+            0,
+            Some(stats),
+        );
+        assert!(en.contains(&vip.to_string()), "{en}");
+        // Honest labels: queued (not "sent"), dropped sum,
+        // TUN-written (not "received"), exit limit, and the
+        // session-static / no-forward-secrecy limit.
+        assert!(en.contains("Queued 5"), "{en}");
+        assert!(en.contains("3 dropped"), "{en}");
+        assert!(en.contains("wrote 4"), "{en}");
+        assert!(!en.contains("Sent 9"), "{en}");
+        assert!(en.contains("exit forwarding is off"), "{en}");
+        assert!(en.contains("no forward secrecy"), "{en}");
+        assert!(bn.contains("এক্সিট ফরওয়ার্ডিং বন্ধ"), "{bn}");
+        assert!(bn.contains("ফরওয়ার্ড সিক্রেসি নেই"), "{bn}");
+        // Failed passes the reason through untouched.
+        let (en, bn) = status_text(
+            &MeshVpnPhase::Failed("nope".into(), "হয়নি".into()),
+            0,
+            0,
+            None,
+        );
+        assert_eq!((en.as_str(), bn.as_str()), ("nope", "হয়নি"));
+    }
+
+    #[test]
+    fn active_phases_show_stop_so_start_is_cancellable() {
+        assert!(!MeshVpnPhase::Off.is_active());
+        assert!(MeshVpnPhase::AwaitingConsent.is_active());
+        assert!(MeshVpnPhase::Starting.is_active());
+        assert!(
+            MeshVpnPhase::Running {
+                peers: 1,
+                own_vip: virtual_ip_for_peer("me"),
+            }
+            .is_active()
+        );
+        assert!(!MeshVpnPhase::Failed("x".into(), "x".into()).is_active());
     }
 }

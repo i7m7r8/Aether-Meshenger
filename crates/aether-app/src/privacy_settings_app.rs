@@ -202,6 +202,15 @@ pub fn apply_synced(
     // typing-off sends one final stopped frame and clears
     // recorded peer typing (reciprocity applies at once).
     crate::clipboard_app::set_clear_secs(settings.clipboard_clear_secs);
+    // slice1 (falsification P1-1): synced flip syncs the
+    // pkarr gate + relay advert + announcement freshness
+    // immediately, exactly like a local toggle — without
+    // this the endpoint record could publish for ~1s
+    // (until the next rendezvous tick) after a synced hide.
+    crate::contact_presence::apply_hidden_flip_side_effects(
+        state,
+        settings.presence_privacy == "hidden",
+    );
     crate::contact_presence::send_presence_heartbeats(
         state,
         if settings.presence_privacy == "hidden" {

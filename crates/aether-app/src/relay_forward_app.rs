@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::relay_map_app::{HelperBook, HelperSighting, RelayMapFacts};
+use crate::session_blocker_app::{self, SessionBlocker};
 use crate::{AppState, Message, NodeRequest, hex_decode, hex_encode, now_millis};
 use crate::{delivery_planner_app, route_hops_app};
 
@@ -52,6 +53,13 @@ pub const RELAY_ENCOUNTER_KIND: &str = "aether-relay-encounter-v1";
 /// legacy name so existing stores keep their sightings; it
 /// holds live-relay presence facts only, never mail.
 const APP_STATE_RELAY_HELPERS: &str = "mailbox_helpers";
+// slice8: persisted ranked volunteer cache (signed-source
+// candidates only; see VolunteerCacheEntry).
+const APP_STATE_VOLUNTEER_CACHE: &str = "relay_volunteer_cache_v1";
+/// Presence pre-registration breadth on refresh triggers.
+const PREWARM_TOP_K: usize = 8;
+/// Persisted volunteer cache cap (ranked, freshest kept).
+const VOLUNTEER_CACHE_CAP: usize = 64;
 /// Legacy offline-custody app-state keys, purged on load.
 const LEGACY_CUSTODY_KEYS: [&str; 2] = ["custody_store", "pending_deposits"];
 /// First-Bound route outcome: (remote peer, session created
@@ -123,6 +131,118 @@ impl RelayEncounterFrame {
     }
 }
 
+// slice8: one persisted volunteer-cache entry. Only
+// candidates learned from signed sources (signed DHT
+// record capability / signed swarm probe reply) are ever
+// noted, so the cache inherits that authentication; the
+// capability segment is stored verbatim and re-validated
+// (expiry + binding to the relay id) on load.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct VolunteerCacheEntry {
+    relay_id: String,
+    capability_segment: String,
+    addrs: Vec<String>,
+    trusted_contact: bool,
+    seen_millis: u64,
+    /// slice8 R2 provenance: "signed-dht" | "signed-swarm"
+    /// | "encounter" (unsigned). Old entries default to
+    /// encounter and are pruned, never persisted again.
+    #[serde(default = "default_provenance")]
+    provenance: String,
+}
+fn default_provenance() -> String {
+    "encounter".to_string()
+}
+/// slice8 R2: signed provenance outranks encounter.
+fn provenance_rank(provenance: &str) -> u8 {
+    match provenance {
+        "signed-dht" | "signed-swarm" => 2,
+        _ => 1,
+    }
+}
+
+impl VolunteerCacheEntry {
+    fn from_candidate(candidate: &RelayCandidate, seen_millis: u64) -> Self {
+        Self::from_candidate_prov(candidate, seen_millis, "signed-dht")
+    }
+    fn from_candidate_prov(candidate: &RelayCandidate, seen_millis: u64, provenance: &str) -> Self {
+        Self {
+            relay_id: candidate.capability.relay.to_string(),
+            capability_segment: candidate.capability.to_user_data_segment(),
+            addrs: candidate
+                .addr
+                .ip_addrs()
+                .take(8)
+                .map(ToString::to_string)
+                .collect(),
+            trusted_contact: candidate.trusted_contact,
+            seen_millis,
+            provenance: provenance.to_string(),
+        }
+    }
+    fn to_candidate(&self, now_unix: u64) -> Option<RelayCandidate> {
+        let relay: iroh::EndpointId = self.relay_id.parse().ok()?;
+        let capability =
+            aether_p2p::RelayCapability::from_user_data_segment(&self.capability_segment, relay)?;
+        if !capability.is_fresh(now_unix) {
+            return None;
+        }
+        let mut addr = iroh::EndpointAddr::new(relay);
+        for text in &self.addrs {
+            if let Ok(socket) = text.parse::<std::net::SocketAddr>() {
+                addr = addr.with_ip_addr(socket);
+            }
+        }
+        Some(RelayCandidate {
+            capability,
+            addr,
+            trusted_contact: self.trusted_contact,
+            rtt_ms: None,
+        })
+    }
+}
+
+/// Rank + cap cache entries for persistence: fresh only,
+/// ranked by the same policy dialing uses, newest first
+/// among equals. Pure for tests. (slice8)
+fn prune_volunteer_cache(
+    entries: Vec<VolunteerCacheEntry>,
+    now_unix: u64,
+) -> Vec<VolunteerCacheEntry> {
+    // slice8 R2: encounter (unsigned) never persists;
+    // stale seen (>7d) pruned even if capability fresh.
+    let entries: Vec<VolunteerCacheEntry> = entries
+        .into_iter()
+        .filter(|e| {
+            provenance_rank(&e.provenance) >= 2 && e.seen_millis / 1000 + 7 * 24 * 3600 >= now_unix
+        })
+        .collect();
+    let candidates: Vec<RelayCandidate> = entries
+        .iter()
+        .filter_map(|e| e.to_candidate(now_unix))
+        .collect();
+    let ranked = rank_relay_candidates(
+        candidates,
+        now_unix,
+        RelayFeatures {
+            messaging: true,
+            calls: false,
+        },
+        1,
+        None,
+        VOLUNTEER_CACHE_CAP,
+    );
+    ranked
+        .iter()
+        .filter_map(|candidate| {
+            entries
+                .iter()
+                .find(|e| e.relay_id == candidate.capability.relay.to_string())
+                .cloned()
+        })
+        .collect()
+}
+
 /// What one live relay session carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RelayPurpose {
@@ -182,7 +302,15 @@ pub struct RelayForwardState {
     last_swarm_announce_millis: u64,
     last_swarm_lookup_millis: u64,
     swarm_lookup_in_flight: bool,
+    // slice8: last advertised load bucket + refresh flag.
+    last_advertised_load: u8,
+    refresh_requested: bool,
     pub relay_datagrams_sent: u64,
+    /// slice8 R2: relay id -> (provenance, seen_millis).
+    candidate_provenance: HashMap<String, (String, u64)>,
+    /// slice8: peer -> (millis, known, ranked) last
+    /// RELAY_NO_CANDIDATE refusal for the chip.
+    last_relay_no_candidate: HashMap<String, (u64, usize, usize)>,
 }
 
 impl RelayForwardState {
@@ -201,10 +329,31 @@ impl RelayForwardState {
             .unwrap_or_default();
         helpers.prune(now_millis());
         helpers.clear_carry_flags();
+        // slice8: instant parallel bind from cache — ranked
+        // signed volunteers from last session are dialable
+        // (and presence-pre-registered) before any DHT
+        // lookup answers. Expired entries are dropped here.
+        let now_unix = now_millis() / 1000;
+        let cached: Vec<VolunteerCacheEntry> = store
+            .get_app_state::<Vec<VolunteerCacheEntry>>(APP_STATE_VOLUNTEER_CACHE)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut candidates: HashMap<String, RelayCandidate> = HashMap::new();
+        let mut candidate_provenance: HashMap<String, (String, u64)> = HashMap::new();
+        for entry in prune_volunteer_cache(cached, now_unix) {
+            if let Some(candidate) = entry.to_candidate(now_unix) {
+                candidate_provenance.insert(
+                    entry.relay_id.clone(),
+                    (entry.provenance.clone(), entry.seen_millis),
+                );
+                candidates.insert(entry.relay_id, candidate);
+            }
+        }
         Self {
             router: RelayRouter::new(RelayConsent::default(), Instant::now()),
             helpers,
-            candidates: HashMap::new(),
+            candidates, // slice8: from persisted cache
             clients: HashMap::new(),
             sessions: HashMap::new(),
             relay_cooldown_until: HashMap::new(),
@@ -218,7 +367,31 @@ impl RelayForwardState {
             last_swarm_announce_millis: 0,
             last_swarm_lookup_millis: 0,
             swarm_lookup_in_flight: false,
+            last_advertised_load: 0,
+            refresh_requested: true, // slice8: refresh on first tick (DHT-ready)
             relay_datagrams_sent: 0,
+            candidate_provenance,
+            last_relay_no_candidate: HashMap::new(),
+        }
+    }
+
+    // slice8: persist ranked volunteer cache.
+    fn persist_volunteer_cache(&self, store: &aether_store::Store) {
+        let now = now_millis();
+        let entries: Vec<VolunteerCacheEntry> = self
+            .candidates
+            .values()
+            .map(|c| {
+                let prov = self
+                    .candidate_provenance
+                    .get(&c.capability.relay.to_string())
+                    .map_or("encounter", |(p, _)| p.as_str());
+                VolunteerCacheEntry::from_candidate_prov(c, now, prov)
+            })
+            .collect();
+        let pruned = prune_volunteer_cache(entries, now / 1000);
+        if let Err(e) = store.put_app_state(APP_STATE_VOLUNTEER_CACHE, &pruned) {
+            warn!("could not persist volunteer cache: {e}");
         }
     }
 
@@ -323,25 +496,54 @@ impl VolunteerTier {
 /// Effective volunteering tier: user consent AND the battery
 /// policy tier for current conditions.
 fn volunteer_tier(state: &AppState, consent: RelayForwardConsent) -> VolunteerTier {
-    if !consent.volunteer {
-        return VolunteerTier::Off;
+    // slice8 (quality evidence 4): hidden presence gates
+    // volunteering entirely — a Hidden user must not
+    // advertise as a relay volunteer on the public swarm,
+    // publish a relay capability, or answer discovery
+    // probes (each announces "online + reachable here").
+    // Uses slice1's single gate, no duplicated matrix.
+    let hidden = crate::contact_presence::hidden_presence(state);
+    let (may_help, may_signalling) = state.node_schedule.lock().map_or((false, false), |guard| {
+        (guard.may_help_peers, guard.may_help_signalling)
+    });
+    volunteer_tier_for(consent.volunteer, may_help, may_signalling, hidden)
+}
+
+/// Pure tier decision (slice8): hidden presence overrides
+/// volunteer consent; visible resumes the battery tier.
+fn volunteer_tier_for(
+    volunteer: bool,
+    may_help_peers: bool,
+    may_help_signalling: bool,
+    hidden_presence: bool,
+) -> VolunteerTier {
+    if !volunteer || hidden_presence {
+        VolunteerTier::Off
+    } else if may_help_peers {
+        VolunteerTier::Full
+    } else if may_help_signalling {
+        VolunteerTier::Signalling
+    } else {
+        VolunteerTier::Off
     }
-    state
-        .node_schedule
-        .lock()
-        .map_or(VolunteerTier::Off, |guard| {
-            if guard.may_help_peers {
-                VolunteerTier::Full
-            } else if guard.may_help_signalling {
-                VolunteerTier::Signalling
-            } else {
-                VolunteerTier::Off
-            }
-        })
 }
 
 fn volunteer_active(state: &AppState, consent: RelayForwardConsent) -> bool {
     volunteer_tier(state, consent) != VolunteerTier::Off
+}
+
+/// slice1: capability segment allowed at publish time.
+/// The tick computes its tier once, then awaits close-frame
+/// sends before publishing; a flip to Hidden in that window
+/// must clear the segment (publish `None`) instead of
+/// retaining a stale volunteer advert in endpoint user
+/// data, where it would republish on unhide. Same live
+/// recheck the swarm advert/announce paths already do.
+fn capability_for_publish(
+    hidden_presence: bool,
+    capability: Option<RelayCapability>,
+) -> Option<RelayCapability> {
+    if hidden_presence { None } else { capability }
 }
 
 /// Our advertised relay capability for `tier`, or `None`
@@ -355,11 +557,18 @@ fn own_capability(
         return None;
     }
     let id = state.local_peer_id.parse::<iroh::EndpointId>().ok()?;
+    // slice8: advertised load is the router's real load,
+    // never hardcoded 0 (a full volunteer advertising idle
+    // attracted binds it then rejected).
+    let load = state
+        .relay_forward
+        .lock()
+        .map_or(0, |guard| guard.router.load_percent());
     tier.policy()
         .capability(
             id,
             tier.features(),
-            0,
+            load,
             now_millis / 1000 + CAPABILITY_TTL_SECS,
         )
         .ok()
@@ -407,17 +616,251 @@ pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
         .collect()
 }
 
+// slice8 V4: immediate hidden-flip stop (no 10s tick lag):
+// stop responder task+sockets now, revoke router consent
+// (close frames returned for delivery), and force the next
+// tick to republish/resume at once when unhidden.
+pub fn on_presence_privacy_changed(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
+    if crate::contact_presence::hidden_presence(state) {
+        if let Ok(mut guard) = state.relay_forward.lock()
+            && let Some(responder) = guard.discovery.take()
+        {
+            responder.stop();
+        }
+        info!("hidden presence: relay volunteer advert stopped immediately");
+        apply_consent(state)
+    } else {
+        if let Ok(mut guard) = state.relay_forward.lock() {
+            guard.last_tick_millis = 0;
+            guard.last_publish_millis = 0;
+            guard.last_swarm_announce_millis = 0;
+            guard.refresh_requested = true;
+        }
+        request_refresh(state, "presence unhidden");
+        apply_consent(state)
+    }
+}
+
 /// Record a relay candidate learned from a signed DHT record or
 /// an encounter. Stale/full candidates are filtered at dial time
 /// by `rank_relay_candidates`, not here.
 pub fn note_candidate(state: &AppState, candidate: RelayCandidate) {
-    if candidate.capability.relay.to_string() == state.local_peer_id {
+    // slice8 R2: default provenance is encounter (unsigned)
+    // — signed call sites use note_candidate_signed.
+    note_candidate_prov(state, candidate, "encounter");
+}
+pub fn note_candidate_signed(state: &AppState, candidate: RelayCandidate, provenance: &str) {
+    note_candidate_prov(state, candidate, provenance);
+}
+fn note_candidate_prov(state: &AppState, mut candidate: RelayCandidate, provenance: &str) {
+    let relay_id = candidate.capability.relay.to_string();
+    if relay_id == state.local_peer_id {
         return;
     }
+    // slice8 R2 trust recheck: never trust the caller's flag.
+    candidate.trusted_contact = crate::peer_is_accepted_contact(state, &relay_id);
+    if let Ok(mut guard) = state.relay_forward.lock() {
+        // Freshness arbitration: signed beats encounter;
+        // within a class, later capability expiry wins.
+        if let Some(existing) = guard.candidates.get(&relay_id) {
+            let existing_rank = guard
+                .candidate_provenance
+                .get(&relay_id)
+                .map_or(1, |(p, _)| provenance_rank(p));
+            let new_rank = provenance_rank(provenance);
+            if new_rank < existing_rank
+                || (new_rank == existing_rank
+                    && candidate.capability.valid_until_unix < existing.capability.valid_until_unix)
+            {
+                return;
+            }
+        }
+        guard
+            .candidate_provenance
+            .insert(relay_id.clone(), (provenance.to_string(), now_millis()));
+        guard.candidates.insert(relay_id, candidate);
+        guard.persist_volunteer_cache(&state.store);
+    }
+}
+
+// slice8: RELAY_NO_CANDIDATE record + chip text. Two CGNAT
+// phones cannot relay each other; zero ranked volunteers is
+// expected, and the chip must say so with counts instead of
+// a generic dial failure.
+/// Typed relay refusal. Relay entry points historically
+/// returned a bare `bool`, so consent-off, oversize,
+/// no-candidate, reject and timeout were indistinguishable
+/// to callers and the chip — every refusal now carries its
+/// exact cause and is recorded in the session-blocker
+/// relay slot at the site that observed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayRefusal {
+    ConsentOff,
+    PayloadTooLarge,
+    InvalidPeer,
+    /// Payload could not be built (media missing/hash, no
+    /// session to seal under): not a relay-stage blocker.
+    PayloadUnavailable,
+    NoCandidate {
+        known: usize,
+        ranked: usize,
+    },
+    CallNoCandidate {
+        known: usize,
+        ranked: usize,
+    },
+    Rejected(aether_p2p::RelayRejectReason),
+    Closed(aether_p2p::RelayCloseReason),
+    BindTimeout,
+}
+
+impl RelayRefusal {
+    const fn blocker(self) -> Option<SessionBlocker> {
+        match self {
+            Self::ConsentOff => Some(SessionBlocker::RelayConsentOff),
+            Self::PayloadTooLarge => Some(SessionBlocker::RelayPayloadTooLarge),
+            Self::NoCandidate { .. } => Some(SessionBlocker::RelayNoCandidate),
+            Self::CallNoCandidate { .. } => Some(SessionBlocker::RelayCallNoCandidate),
+            Self::Rejected(aether_p2p::RelayRejectReason::TargetOffline) => {
+                Some(SessionBlocker::RelayTargetOffline)
+            }
+            Self::Rejected(_) => Some(SessionBlocker::RelayBindRejected),
+            Self::Closed(aether_p2p::RelayCloseReason::InviteExpired) => {
+                Some(SessionBlocker::RelayTargetOffline)
+            }
+            Self::Closed(_) => Some(SessionBlocker::RelayBindRejected),
+            Self::BindTimeout => Some(SessionBlocker::RelayBindTimeout),
+            Self::InvalidPeer | Self::PayloadUnavailable => None,
+        }
+    }
+
+    const fn counts(self) -> Option<(usize, usize)> {
+        match self {
+            Self::NoCandidate { known, ranked } | Self::CallNoCandidate { known, ranked } => {
+                Some((known, ranked))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether this refusal cools the volunteer for
+/// [`RELAY_COOLDOWN_MILLIS`]. TargetOffline / invite-expired
+/// indict the target's presence registration at that
+/// volunteer, not the volunteer: cooling it for 2 min
+/// removed possibly the only volunteer and stranded the
+/// payload with no re-drive. Those re-drive at once
+/// through other volunteers + discovery instead.
+const fn refusal_cools_relay(refusal: RelayRefusal) -> bool {
+    match refusal {
+        RelayRefusal::Rejected(aether_p2p::RelayRejectReason::TargetOffline)
+        | RelayRefusal::Closed(aether_p2p::RelayCloseReason::InviteExpired) => false,
+        RelayRefusal::Rejected(_) | RelayRefusal::Closed(_) | RelayRefusal::BindTimeout => true,
+        _ => false,
+    }
+}
+
+/// Pure re-drive rule: our unbound bind died, no parallel
+/// bind/bound session still carries a copy, and there is
+/// work (queued payloads, or a live call-media session).
+const fn redrive_due(we_initiated_unbound: bool, other_carrier: bool, work: usize) -> bool {
+    we_initiated_unbound && !other_carrier && work > 0
+}
+
+/// Record a typed refusal in the blocker relay slot with
+/// exact known/ranked counts. `ranked` for reject/timeout
+/// is the candidate count at refusal time (the bind did
+/// rank); retry_at is the cooldown end when one applies.
+fn record_refusal(state: &AppState, peer_id: &str, refusal: RelayRefusal) {
+    let Some(blocker) = refusal.blocker() else {
+        return;
+    };
+    let (known, ranked) = refusal.counts().unwrap_or_else(|| {
+        state.relay_forward.lock().map_or((0, 0), |guard| {
+            (guard.candidates.len(), guard.candidates.len())
+        })
+    });
+    let retry_at =
+        refusal_cools_relay(refusal).then(|| now_millis().saturating_add(RELAY_COOLDOWN_MILLIS));
+    session_blocker_app::record_relay(peer_id, blocker, known, ranked, retry_at);
+    if matches!(
+        refusal,
+        RelayRefusal::NoCandidate { .. } | RelayRefusal::CallNoCandidate { .. }
+    ) {
+        kick_relay_discovery(state);
+    }
+}
+
+pub fn record_relay_no_candidate(state: &AppState, peer_id: &str, known: usize, ranked: usize) {
     if let Ok(mut guard) = state.relay_forward.lock() {
         guard
-            .candidates
-            .insert(candidate.capability.relay.to_string(), candidate);
+            .last_relay_no_candidate
+            .insert(peer_id.to_string(), (now_millis(), known, ranked));
+    }
+    // Wire the typed recorder (zero production callers
+    // before): the chip reads the relay slot, counts exact.
+    record_refusal(state, peer_id, RelayRefusal::NoCandidate { known, ranked });
+}
+#[must_use]
+pub fn relay_no_candidate_chip(state: &AppState, peer_id: &str, bn: bool) -> Option<String> {
+    let (millis, known, ranked) = state
+        .relay_forward
+        .lock()
+        .ok()?
+        .last_relay_no_candidate
+        .get(peer_id)
+        .copied()?;
+    if now_millis().saturating_sub(millis) > 10 * 60 * 1000 {
+        return None;
+    }
+    Some(if bn {
+        format!(
+            "RELAY_NO_CANDIDATE — কোনো স্বেচ্ছাসেবী রিলে জানা নেই (জানা {known}, ranked {ranked}); খোঁজ চলছে"
+        )
+    } else {
+        format!(
+            "RELAY_NO_CANDIDATE — no volunteer relay known (known {known}, ranked {ranked}); discovering"
+        )
+    })
+}
+
+// slice8: refresh trigger (DHT-ready / network change /
+// incoming relay request): force swarm lookup next tick
+// and presence-pre-register top-K from cache right now, so
+// a bind through any of them can invite us immediately.
+pub fn request_refresh(state: &AppState, reason: &str) {
+    info!("relay volunteer refresh requested ({reason})");
+    if let Ok(mut guard) = state.relay_forward.lock() {
+        guard.refresh_requested = true;
+        guard.last_swarm_lookup_millis = 0;
+    }
+    prewarm_presence(state);
+}
+
+/// Presence-pre-register with the top-K ranked cached
+/// volunteers now (not next tick). (slice8)
+pub fn prewarm_presence(state: &AppState) {
+    if !consent(state).use_help {
+        return;
+    }
+    let ranked = {
+        let Ok(guard) = state.relay_forward.lock() else {
+            return;
+        };
+        rank_relay_candidates(
+            guard.candidates.values().cloned(),
+            now_millis() / 1000,
+            RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+            1,
+            None,
+            PREWARM_TOP_K,
+        )
+    };
+    for candidate in &ranked {
+        register_presence_now(state, candidate);
     }
 }
 
@@ -429,7 +872,22 @@ pub fn note_candidate(state: &AppState, candidate: RelayCandidate) {
 /// a volunteer it discovered seconds ago, however willing
 /// both sides are. Registration is one small frame; the
 /// client's refresh clock bounds repeats.
+// slice8 V4: background relay presence registration is a
+// presence announcement to the volunteer — gated while
+// hidden. Explicit user-initiated dial binds still register
+// (that contact is the user's own action, in the dial
+// paths, not here).
+fn background_presence_allowed(hidden_presence: bool, use_help: bool) -> bool {
+    use_help && !hidden_presence
+}
+
 fn register_presence_now(state: &AppState, candidate: &RelayCandidate) {
+    if !background_presence_allowed(
+        crate::contact_presence::hidden_presence(state),
+        consent(state).use_help,
+    ) {
+        return;
+    }
     let frame = {
         let Ok(mut guard) = state.relay_forward.lock() else {
             return;
@@ -451,9 +909,12 @@ fn register_presence_now(state: &AppState, candidate: &RelayCandidate) {
 /// Send one raw frame via the node task (fire-and-forget).
 fn send_raw(state: &AppState, addr: iroh::EndpointAddr, payload: Vec<u8>) {
     let (done, _rx) = tokio::sync::oneshot::channel();
-    let _ = state.node_tx.try_send(NodeRequest::Send {
+    // slice2: relay frames ride Relay purpose.
+    let _ = state.node_tx.try_send(NodeRequest::SendPurpose {
         addr,
         payload,
+        purpose: aether_p2p::ChannelPurpose::Relay,
+        intent: aether_p2p::DialIntent::Background,
         done,
     });
 }
@@ -468,6 +929,11 @@ fn addr_for(state: &AppState, peer: iroh::EndpointId) -> iroh::EndpointAddr {
 /// peer; advertises only live relay volunteering. No-op unless
 /// relay volunteering or relay use is enabled.
 pub fn on_encounter(state: &AppState, peer_id: &str) {
+    // slice8 V4: no encounter frame while hidden — it
+    // announces online + volunteering to the peer.
+    if crate::contact_presence::hidden_presence(state) {
+        return;
+    }
     let consent = consent(state);
     if !consent.volunteer && !consent.use_help {
         return;
@@ -563,11 +1029,14 @@ pub fn handle_relay_encounter_frame(
     // frames are never answered (no ping-pong), and only
     // accepted contacts get a reply.
     if !frame.reply
+        && !crate::contact_presence::hidden_presence(state) // slice8 V4
         && crate::peer_is_accepted_contact(state, peer_id)
         && let Some(addr) = state.peer_addr(peer_id)
     {
         let consent = consent(state);
         if consent.volunteer || consent.use_help {
+            // slice8 V4: volunteer_active already hidden-gated;
+            // reply itself suppressed while hidden below.
             let reply = RelayEncounterFrame::reply(volunteer_active(state, consent));
             send_raw(state, addr, reply.to_bytes());
         }
@@ -666,26 +1135,50 @@ fn relay_payloads(state: &AppState, message: &Message, peer_id: &str) -> Option<
 /// bind is not delivery.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
-    let consent = consent(state);
-    if !consent.use_help {
-        return false;
-    }
+    dial_relay_for_message_excluding(state, message, None, true)
+}
+
+fn dial_relay_for_message_excluding(
+    state: &AppState,
+    message: &Message,
+    exclude: Option<iroh::EndpointId>,
+    record: bool,
+) -> bool {
     let Ok(peer_id) = state.session.peer_of_conversation(message.conversation_id) else {
         return false;
     };
+    if !consent(state).use_help {
+        if record {
+            record_refusal(state, &peer_id, RelayRefusal::ConsentOff);
+        }
+        return false;
+    }
     let Ok(target) = peer_id.parse::<iroh::EndpointId>() else {
+        record_refusal(state, &peer_id, RelayRefusal::InvalidPeer);
         return false;
     };
     let Some(payloads) = relay_payloads(state, message, &peer_id) else {
+        // Oversize is a relay refusal; missing media / no
+        // session is not (relay_payloads conflates them, so
+        // only claim oversize when a payload exists to size:
+        // it returns None on size only after building all).
+        if record {
+            record_refusal(state, &peer_id, RelayRefusal::PayloadUnavailable);
+        }
         return false;
     };
     let now_unix = now_millis() / 1000;
-    let ranked = {
+    let (known, ranked) = {
         let Ok(guard) = state.relay_forward.lock() else {
             return false;
         };
+        let known = guard.candidates.len();
         let ranked = rank_relay_candidates(
-            guard.candidates.values().cloned(),
+            guard
+                .candidates
+                .values()
+                .filter(|c| Some(c.capability.relay) != exclude)
+                .cloned(),
             now_unix,
             RelayFeatures {
                 messaging: true,
@@ -710,7 +1203,7 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
             })
             .cloned()
             .collect();
-        if warm.is_empty() { ranked } else { warm }
+        (known, if warm.is_empty() { ranked } else { warm })
     };
     // Fast path: an existing bound session to the target.
     let bound_send: Option<(iroh::EndpointId, Vec<Vec<u8>>)> = {
@@ -748,9 +1241,13 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
         for frame in frames {
             send_raw(state, addr_for(state, relay), frame);
         }
+        session_blocker_app::clear_relay(&peer_id);
         return true;
     }
     if ranked.is_empty() {
+        if record {
+            record_relay_no_candidate(state, &peer_id, known, 0);
+        }
         return false;
     }
     // Parallel binds to the top candidates: first Bound wins
@@ -783,43 +1280,50 @@ pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
                     && session.we_initiated
                     && session.message_id.as_deref() == Some(message.id.to_string().as_str())
             }) {
-                continue;
+                // A bind for this message is already in
+                // flight: that is started, not refused.
+                // Yield no frames for this candidate and
+                // still try the remaining ranked relays.
+                (None, None)
+            } else {
+                let client = guard
+                    .clients
+                    .entry(relay.to_string())
+                    .or_insert_with(|| RelayClient::new(relay, RelayFeatures::all()));
+                let presence = client
+                    .presence_refresh_due(Instant::now())
+                    .then(|| client.register_presence_frame());
+                let bind = client.bind_frame(session_id, target, 0, 0);
+                guard.sessions.insert(
+                    hex_encode(&session_bytes),
+                    RelaySession {
+                        relay,
+                        remote: target,
+                        we_initiated: true,
+                        bound: false,
+                        next_seq: 0,
+                        queued_payloads: payloads.clone(),
+                        created_millis: now_millis(),
+                        message_id: Some(message.id.to_string()),
+                        outcome_recorded: false,
+                        purpose: RelayPurpose::Messaging,
+                        peer_session: None,
+                    },
+                );
+                (presence, Some(bind))
             }
-            let client = guard
-                .clients
-                .entry(relay.to_string())
-                .or_insert_with(|| RelayClient::new(relay, RelayFeatures::all()));
-            let presence = client
-                .presence_refresh_due(Instant::now())
-                .then(|| client.register_presence_frame());
-            let bind = client.bind_frame(session_id, target, 0, 0);
-            guard.sessions.insert(
-                hex_encode(&session_bytes),
-                RelaySession {
-                    relay,
-                    remote: target,
-                    we_initiated: true,
-                    bound: false,
-                    next_seq: 0,
-                    queued_payloads: payloads.clone(),
-                    created_millis: now_millis(),
-                    message_id: Some(message.id.to_string()),
-                    outcome_recorded: false,
-                    purpose: RelayPurpose::Messaging,
-                    peer_session: None,
-                },
-            );
-            (presence, bind)
         };
         let addr = candidate.addr;
         if let Some(frame) = presence_frame {
             send_raw(state, addr.clone(), frame);
         }
-        send_raw(state, addr, bind_frame);
-        info!(
-            "relay bind started via {relay} for online message {}",
-            message.id
-        );
+        if let Some(bind_frame) = bind_frame {
+            send_raw(state, addr, bind_frame);
+            info!(
+                "relay bind started via {relay} for online message {}",
+                message.id
+            );
+        }
         started = true;
     }
     started
@@ -888,11 +1392,31 @@ fn send_payload_via_relay(
     payload: &[u8],
     tag_prefix: &str,
 ) -> bool {
-    let consent = consent(state);
-    if !consent.use_help || payload.len() > aether_p2p::MAX_RELAY_PLAINTEXT_BYTES {
+    send_payload_via_relay_excluding(state, peer_id, payload, tag_prefix, None, true)
+}
+
+fn send_payload_via_relay_excluding(
+    state: &AppState,
+    peer_id: &str,
+    payload: &[u8],
+    tag_prefix: &str,
+    exclude: Option<iroh::EndpointId>,
+    record: bool,
+) -> bool {
+    if !consent(state).use_help {
+        if record {
+            record_refusal(state, peer_id, RelayRefusal::ConsentOff);
+        }
+        return false;
+    }
+    if payload.len() > aether_p2p::MAX_RELAY_PLAINTEXT_BYTES {
+        if record {
+            record_refusal(state, peer_id, RelayRefusal::PayloadTooLarge);
+        }
         return false;
     }
     let Ok(target) = peer_id.parse::<iroh::EndpointId>() else {
+        record_refusal(state, peer_id, RelayRefusal::InvalidPeer);
         return false;
     };
     let tag = format!("{tag_prefix}:{peer_id}");
@@ -947,6 +1471,7 @@ fn send_payload_via_relay(
     match queued_or_sent {
         Some(Some((relay, frame))) => {
             send_raw(state, addr_for(state, relay), frame);
+            session_blocker_app::clear_relay(peer_id);
             info!("{tag_prefix} frame relayed via bound session to {peer_id}");
             return true;
         }
@@ -957,12 +1482,17 @@ fn send_payload_via_relay(
         None => {}
     }
     // No session at all: parallel binds, frame queued.
-    let ranked = {
+    let (known, ranked) = {
         let Ok(guard) = state.relay_forward.lock() else {
             return false;
         };
+        let known = guard.candidates.len();
         let ranked = rank_relay_candidates(
-            guard.candidates.values().cloned(),
+            guard
+                .candidates
+                .values()
+                .filter(|c| Some(c.capability.relay) != exclude)
+                .cloned(),
             now_millis() / 1000,
             RelayFeatures {
                 messaging: true,
@@ -983,13 +1513,19 @@ fn send_payload_via_relay(
             })
             .cloned()
             .collect();
-        if warm.is_empty() { ranked } else { warm }
+        (known, if warm.is_empty() { ranked } else { warm })
     };
     if ranked.is_empty() {
-        // No volunteer known yet: discovery was on a 30 s
+        // No volunteer ranked yet: discovery was on a 30 s
         // tick, so a first-contact bootstrap failure could
         // sit relay-less for half a minute per attempt.
-        kick_relay_discovery(state);
+        // Record exact known/ranked (known>0, ranked=0 is a
+        // different bug than an empty swarm).
+        if record {
+            record_relay_no_candidate(state, peer_id, known, 0);
+        } else {
+            kick_relay_discovery(state);
+        }
         return false;
     }
     let mut started = false;
@@ -1139,11 +1675,26 @@ pub fn call_relay_bound(state: &AppState, peer_id: &str) -> bool {
 /// the relay tick re-dials while the call is live as
 /// candidate discovery learns volunteers.
 pub fn dial_relay_for_call(state: &AppState, peer_id: &str) -> bool {
-    let consent = consent(state);
-    if !consent.use_help {
+    dial_relay_for_call_excluding(state, peer_id, None, true)
+}
+
+fn dial_relay_for_call_excluding(
+    state: &AppState,
+    peer_id: &str,
+    exclude: Option<iroh::EndpointId>,
+    record: bool,
+) -> bool {
+    if !consent(state).use_help {
+        // Call path previously recorded nothing at all:
+        // a CGNAT call with relay help off / no volunteer
+        // rang to timeout with no exact blocker anywhere.
+        if record {
+            record_refusal(state, peer_id, RelayRefusal::ConsentOff);
+        }
         return false;
     }
     let Ok(target) = peer_id.parse::<iroh::EndpointId>() else {
+        record_refusal(state, peer_id, RelayRefusal::InvalidPeer);
         return false;
     };
     // Already bound or binding to this peer: one media
@@ -1157,12 +1708,17 @@ pub fn dial_relay_for_call(state: &AppState, peer_id: &str) -> bool {
     }) {
         return true;
     }
-    let ranked = {
+    let (known, ranked) = {
         let Ok(guard) = state.relay_forward.lock() else {
             return false;
         };
+        let known = guard.candidates.len();
         let ranked = rank_relay_candidates(
-            guard.candidates.values().cloned(),
+            guard
+                .candidates
+                .values()
+                .filter(|c| Some(c.capability.relay) != exclude)
+                .cloned(),
             now_millis() / 1000,
             RelayFeatures {
                 messaging: false,
@@ -1183,8 +1739,25 @@ pub fn dial_relay_for_call(state: &AppState, peer_id: &str) -> bool {
             })
             .cloned()
             .collect();
-        if warm.is_empty() { ranked } else { warm }
+        (known, if warm.is_empty() { ranked } else { warm })
     };
+    if ranked.is_empty() {
+        if record {
+            record_refusal(
+                state,
+                peer_id,
+                RelayRefusal::CallNoCandidate { known, ranked: 0 },
+            );
+            if let Ok(mut guard) = state.relay_forward.lock() {
+                guard
+                    .last_relay_no_candidate
+                    .insert(peer_id.to_string(), (now_millis(), known, 0));
+            }
+        } else {
+            kick_relay_discovery(state);
+        }
+        return false;
+    }
     let mut started = false;
     for candidate in ranked {
         let relay = candidate.capability.relay;
@@ -1292,7 +1865,11 @@ fn send_call_media(state: &AppState, peer_id: &str, packet: &aether_media::Relay
 /// from the first packet — that is the privacy promise,
 /// and a volunteer contact replaces the TURN server.
 pub fn arm_call_relay(state: &std::sync::Arc<AppState>, peer_id: &str) {
-    dial_relay_for_call(state, peer_id);
+    // Proactive arm: direct ICE may still win, so a refusal
+    // here is not yet the call's blocker. The relay tick
+    // re-dials (and records) while the call is ringing /
+    // connecting with ICE unconnected.
+    dial_relay_for_call_excluding(state, peer_id, None, false);
     let relay_only = crate::ice_config_from_settings(state).relay_only;
     let weak = std::sync::Arc::downgrade(state);
     let peer = peer_id.to_string();
@@ -1331,6 +1908,28 @@ pub fn arm_call_relay(state: &std::sync::Arc<AppState>, peer_id: &str) {
 /// Frame-loop dispatch for relay frames. Returns `Some(changed)`
 /// when the payload was a relay frame (handled here), `None`
 /// when it is not one and the caller routes it elsewhere.
+// slice2: purpose for a relay-carried inner frame.
+fn inner_frame_purpose(payload: &[u8]) -> aether_p2p::ChannelPurpose {
+    if payload.starts_with(crate::SEALED_MEDIA_MAGIC.as_slice()) {
+        return aether_p2p::ChannelPurpose::BulkTransfer;
+    }
+    if crate::mesh_vpn_app::decode_vpn_frame(payload).is_some() {
+        return aether_p2p::ChannelPurpose::Plugin;
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload)
+        && let Some(kind) = value.get("kind").and_then(|kind| kind.as_str())
+        && matches!(
+            kind,
+            crate::rendezvous_app::BUNDLE_REQUEST_KIND
+                | crate::rendezvous_app::BUNDLE_RESPONSE_KIND
+                | crate::group_dag_app::DAG_SYNC_KIND
+        )
+    {
+        return aether_p2p::ChannelPurpose::SwarmSync;
+    }
+    aether_p2p::ChannelPurpose::Messaging
+}
+
 pub async fn handle_relay_frame(
     state: &std::sync::Arc<AppState>,
     node: &Node,
@@ -1342,6 +1941,16 @@ pub async fn handle_relay_frame(
     }
     let from = frame.peer;
     let decoded = RelayFrame::from_bytes(&frame.payload).ok();
+    // slice8: an incoming relay invite/bind means volunteers
+    // are actively needed — refresh cache + prewarm presence.
+    if matches!(
+        decoded.as_ref(),
+        Some(RelayFrame::Control(
+            RelayControl::Invite { .. } | RelayControl::Bind { .. }
+        ))
+    ) {
+        request_refresh(state, "incoming relay request");
+    }
     match decoded {
         // Client-bound control: we are an endpoint of the session.
         Some(RelayFrame::Control(
@@ -1412,10 +2021,16 @@ pub async fn handle_relay_frame(
                         Box::pin(crate::handle_incoming_frame(
                             state,
                             node,
-                            IncomingFrame {
-                                peer: remote,
-                                payload: datagram.ciphertext,
-                            },
+                            // slice2: inner purpose classified
+                            // locally by payload class (sealed
+                            // bulk/signalling cannot be split
+                            // without decrypting; Bulk is the
+                            // cap-conservative label).
+                            IncomingFrame::with_purpose(
+                                remote,
+                                datagram.ciphertext.clone(),
+                                inner_frame_purpose(&datagram.ciphertext),
+                            ),
                             weak,
                         ))
                         .await
@@ -1508,10 +2123,139 @@ async fn dispatch_volunteer(
     if let Some(dispatch) = dispatch {
         for outbound in dispatch.outbound {
             let addr = addr_for(state, outbound.peer);
-            let _ = node.send_to(addr, &outbound.frame).await;
+            let _ = node
+                .send_to_with(
+                    addr,
+                    &outbound.frame,
+                    aether_p2p::ChannelPurpose::Relay,
+                    aether_p2p::DialIntent::Background,
+                ) /* slice2 */
+                .await;
         }
     }
     false
+}
+
+/// One bind refused/closed by its relay: remove the
+/// session (only its own relay may do this), record the
+/// exact typed refusal, cool the relay only when the
+/// refusal indicts it, and re-drive stranded work.
+fn handle_bind_refusal(
+    state: &AppState,
+    relay: iroh::EndpointId,
+    control: &RelayControl,
+    session_id: RelaySessionId,
+    refusal: RelayRefusal,
+) {
+    let removed = {
+        let Ok(mut guard) = state.relay_forward.lock() else {
+            return;
+        };
+        let sender_owns_session = match guard.sessions.get(&hex_encode(&session_id.0)) {
+            Some(session) => session.relay == relay,
+            None => true,
+        };
+        if !sender_owns_session {
+            return;
+        }
+        let removed = guard.sessions.remove(&hex_encode(&session_id.0));
+        if let Some(client) = guard.clients.get_mut(&relay.to_string()) {
+            client.on_control(control, Instant::now());
+        }
+        removed
+    };
+    let Some(session) = removed else {
+        return;
+    };
+    if session.bound {
+        // Close after Bound already recorded its success;
+        // media/messaging re-drive is the call/flush loop's.
+        return;
+    }
+    if session.we_initiated {
+        if refusal_cools_relay(refusal)
+            && let Ok(mut guard) = state.relay_forward.lock()
+        {
+            guard.relay_cooldown_until.insert(
+                relay.to_string(),
+                now_millis().saturating_add(RELAY_COOLDOWN_MILLIS),
+            );
+        }
+        record_refusal(state, &session.remote.to_string(), refusal);
+        redrive_after_refusal(state, &session);
+    }
+    record_relay_outcome(state, &session, HopOutcome::Failed);
+}
+
+/// Re-drive work stranded by a rejected/closed/timed-out
+/// bind at once through other volunteers (excluding the
+/// refusing relay), instead of dropping queued payloads
+/// and waiting for the next flush/tick — with the refusing
+/// relay cooled 2 min, that wait was the whole story for
+/// TargetOffline. Parallel binds still carrying a copy
+/// suppress the re-drive (first Bound wins). The original
+/// refusal stays recorded; the re-drive does not overwrite
+/// it with a secondary no-candidate.
+fn redrive_after_refusal(state: &AppState, session: &RelaySession) {
+    let peer_id = session.remote.to_string();
+    let work = match session.purpose {
+        RelayPurpose::CallMedia => 1,
+        RelayPurpose::Messaging => session.queued_payloads.len(),
+    };
+    let other_carrier = state.relay_forward.lock().is_ok_and(|guard| {
+        guard.sessions.values().any(|other| {
+            other.remote == session.remote
+                && other.purpose == session.purpose
+                && (other.bound || other.we_initiated)
+        })
+    });
+    if !redrive_due(session.we_initiated && !session.bound, other_carrier, work) {
+        return;
+    }
+    match session.purpose {
+        RelayPurpose::CallMedia => {
+            let live = state.call.lock().is_ok_and(|guard| {
+                guard.as_ref().is_some_and(|call| {
+                    call.peer_id == peer_id
+                        && matches!(
+                            call.state,
+                            crate::CallState::Ringing
+                                | crate::CallState::Connecting
+                                | crate::CallState::Connected
+                        )
+                })
+            });
+            if live {
+                dial_relay_for_call_excluding(state, &peer_id, Some(session.relay), false);
+            }
+        }
+        RelayPurpose::Messaging => {
+            // Tag prefix from the shared bind tag
+            // ("bootstrap:<peer>" / "call-signaling:<peer>");
+            // a real message id re-drives as bootstrap-tagged
+            // payloads — identical bytes, deduped on queue.
+            let tag = session
+                .message_id
+                .as_deref()
+                .and_then(|id| id.split_once(':').map(|(prefix, _)| prefix))
+                .filter(|prefix| matches!(*prefix, "bootstrap" | "call-signaling"))
+                .unwrap_or("bootstrap");
+            for payload in &session.queued_payloads {
+                send_payload_via_relay_excluding(
+                    state,
+                    &peer_id,
+                    payload,
+                    tag,
+                    Some(session.relay),
+                    false,
+                );
+            }
+        }
+    }
+    // Presence/discovery refresh so the target can be
+    // invited through the next volunteer (TargetOffline
+    // means it was not registered at the refusing one).
+    request_refresh(state, "relay refusal re-drive");
 }
 
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
@@ -1686,7 +2430,14 @@ async fn handle_client_control(
                     .map(|client| client.accept_frame_for(session_id))
             };
             if let Some(accept) = accept {
-                let _ = node.send_to(addr_for(state, relay), &accept).await;
+                let _ = node
+                    .send_to_with(
+                        addr_for(state, relay),
+                        &accept,
+                        aether_p2p::ChannelPurpose::Relay,
+                        aether_p2p::DialIntent::Background,
+                    ) /* slice2 */
+                    .await;
             }
             false
         }
@@ -1802,6 +2553,20 @@ async fn handle_client_control(
                     info!("call-media relay session bound via {relay} for {remote}");
                 }
             }
+            session_blocker_app::clear_relay(&{
+                // Bound proves a relay route to the remote.
+                state
+                    .relay_forward
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        guard
+                            .sessions
+                            .get(&hex_encode(&session_id.0))
+                            .map(|session| session.remote.to_string())
+                    })
+                    .unwrap_or_default()
+            });
             if let Some((remote, created_millis, message_id)) = bound_outcome {
                 delivery_planner_app::record_route_outcome(
                     state,
@@ -1847,49 +2612,35 @@ async fn handle_client_control(
                     guard.relay_datagrams_sent += 1;
                 }
                 let frame = RelayFrame::Datagram(datagram).to_bytes();
-                let _ = node.send_to(addr_for(state, relay), &frame).await;
+                let _ = node
+                    .send_to_with(
+                        addr_for(state, relay),
+                        &frame,
+                        aether_p2p::ChannelPurpose::Relay,
+                        aether_p2p::DialIntent::Background,
+                    ) /* slice2 */
+                    .await;
             }
             false
         }
-        RelayControl::Reject { session_id, .. } | RelayControl::Closed { session_id, .. } => {
-            let removed = {
-                let Ok(mut guard) = state.relay_forward.lock() else {
-                    return false;
-                };
-                // Only the session's own relay may reject/close
-                // it: a forged Reject/Closed from anyone else
-                // naming the session id must not tear the session
-                // down or clear the client's bound caps. With no
-                // live session, on_control is still client-gated
-                // (it only acts on its own pending/bound session).
-                let sender_owns_session = match guard.sessions.get(&hex_encode(&session_id.0)) {
-                    Some(session) => session.relay == relay,
-                    None => true,
-                };
-                if !sender_owns_session {
-                    return false;
-                }
-                let removed = guard.sessions.remove(&hex_encode(&session_id.0));
-                if let Some(client) = guard.clients.get_mut(&relay.to_string()) {
-                    client.on_control(&control, Instant::now());
-                }
-                removed
-            };
-            // Reject/close before Bound is a relay-route failure;
-            // close after Bound already recorded its success.
-            if let Some(session) = removed
-                && !session.bound
-            {
-                if session.we_initiated
-                    && let Ok(mut guard) = state.relay_forward.lock()
-                {
-                    guard.relay_cooldown_until.insert(
-                        relay.to_string(),
-                        now_millis().saturating_add(RELAY_COOLDOWN_MILLIS),
-                    );
-                }
-                record_relay_outcome(state, &session, HopOutcome::Failed);
-            }
+        RelayControl::Reject { session_id, reason } => {
+            handle_bind_refusal(
+                state,
+                relay,
+                &control,
+                session_id,
+                RelayRefusal::Rejected(reason),
+            );
+            false
+        }
+        RelayControl::Closed { session_id, reason } => {
+            handle_bind_refusal(
+                state,
+                relay,
+                &control,
+                session_id,
+                RelayRefusal::Closed(reason),
+            );
             false
         }
         _ => false,
@@ -1904,9 +2655,9 @@ async fn handle_client_control(
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     let now = now_millis();
-    let consent = consent(state);
-    let tier = volunteer_tier(state, consent);
-    let volunteer_active = tier != VolunteerTier::Off;
+    let consent_now = consent(state);
+    let tier = volunteer_tier(state, consent_now);
+    let volunteering = tier != VolunteerTier::Off;
     let (publish_due, candidates, timed_out_binds) = {
         let Ok(mut guard) = state.relay_forward.lock() else {
             return;
@@ -1938,8 +2689,14 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             };
             now.saturating_sub(session.created_millis) < limit
         });
+        // slice8: republish when real load moved materially.
+        let load_now = guard.router.load_percent();
         let publish_due = guard.applied_tier != tier
+            || load_now.abs_diff(guard.last_advertised_load) >= 25
             || now.saturating_sub(guard.last_publish_millis) >= PUBLISH_INTERVAL_MILLIS;
+        if publish_due {
+            guard.last_advertised_load = load_now;
+        }
         if publish_due {
             guard.last_publish_millis = now;
         }
@@ -1961,14 +2718,62 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     }
     for session in &timed_out_binds {
         record_relay_outcome(state, session, HopOutcome::TimedOut);
+        // Exact blocker + immediate re-drive through other
+        // volunteers: queued payloads used to die with the
+        // timed-out bind and wait for the next flush cycle
+        // (or forever, for bootstrap/call-signalling tags).
+        record_refusal(
+            state,
+            &session.remote.to_string(),
+            RelayRefusal::BindTimeout,
+        );
+        redrive_after_refusal(state, session);
+    }
+    // slice8 R2: feed ranked volunteer addrs to node dial
+    // plan (Relay stage/counts real) + trust recheck.
+    {
+        let ranked = rank_relay_candidates(
+            candidates.clone(),
+            now / 1000,
+            RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+            1,
+            None,
+            16,
+        );
+        let addrs: Vec<std::net::SocketAddr> = ranked
+            .iter()
+            .flat_map(|c| c.addr.ip_addrs().copied().collect::<Vec<_>>())
+            .collect();
+        node.set_relay_candidate_addrs(&addrs);
+        if let Ok(mut guard) = state.relay_forward.lock() {
+            for candidate in guard.candidates.values_mut() {
+                candidate.trusted_contact =
+                    crate::peer_is_accepted_contact(state, &candidate.capability.relay.to_string());
+            }
+        }
     }
     if publish_due {
         // Re-apply consent (contacts may have changed) and
         // publish or clear the capability segment.
         for (peer, frame) in apply_consent(state) {
-            let _ = node.send_to(addr_for(state, peer), &frame).await;
+            let _ = node
+                .send_to_with(
+                    addr_for(state, peer),
+                    &frame,
+                    aether_p2p::ChannelPurpose::Relay,
+                    aether_p2p::DialIntent::Background,
+                ) /* slice2 */
+                .await;
         }
-        let capability = own_capability(state, tier, now);
+        // slice1: live hidden recheck at publish time (the
+        // tier above may predate a flip to Nobody).
+        let capability = capability_for_publish(
+            crate::contact_presence::hidden_presence(state),
+            own_capability(state, tier, now),
+        );
         node.publish_dht_user_data(state.push.our_endpoint().as_ref(), capability.as_ref());
     }
     // Public relay swarm (mainline DHT BEP 5): volunteers
@@ -1979,7 +2784,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     // queries run on background tasks — the node loop never
     // waits on DHT round-trips.
     if state.dht_enabled() {
-        if volunteer_active {
+        if volunteering {
             let responder = {
                 let existing = state
                     .relay_forward
@@ -2012,7 +2817,28 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                         dial_addrs.push(*addr);
                     }
                 }
-                if let Some(capability) = own_capability(state, tier, now) {
+                // slice8 R2: aux mappings are not status-only:
+                // public mapped addrs (DHT/relay-discovery/
+                // media) join the advert dial set.
+                for mapping in node.port_mappings() {
+                    if mapping.external_class().is_publishable()
+                        && !dial_addrs.contains(&mapping.external)
+                    {
+                        dial_addrs.push(mapping.external);
+                    }
+                }
+                // slice8 V4: recheck hidden at advert time
+                // (flip may land between tier compute and here).
+                // slice1: stop the responder outright, not just
+                // advert-off — a flip during the start await
+                // above must not leave a live discovery socket
+                // running until the next tick.
+                if crate::contact_presence::hidden_presence(state) {
+                    responder.stop();
+                    if let Ok(mut guard) = state.relay_forward.lock() {
+                        guard.discovery = None;
+                    }
+                } else if let Some(capability) = own_capability(state, tier, now) {
                     responder.set_advert(Some(RelayAdvert {
                         capability,
                         dial_addrs,
@@ -2028,7 +2854,17 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                         guard.last_swarm_announce_millis = now;
                     }
                     let port = responder.announce_port();
+                    let state = Arc::clone(state);
                     tokio::spawn(async move {
+                        // slice8 V4: recheck inside the spawn —
+                        // a hidden flip after scheduling must not
+                        // announce on the public swarm.
+                        if crate::contact_presence::hidden_presence(&state)
+                            || !volunteer_active(&state, consent(&state))
+                        {
+                            info!("relay swarm announce skipped (hidden/no longer volunteering)");
+                            return;
+                        }
                         match announce_volunteer(&dht, port, now).await {
                             Ok(()) => {
                                 info!("announced on public DHT relay swarm (port {port})");
@@ -2038,17 +2874,23 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                     });
                 }
             }
-        } else if let Ok(guard) = state.relay_forward.lock()
-            && let Some(responder) = &guard.discovery
+        } else if let Ok(mut guard) = state.relay_forward.lock()
+            && let Some(responder) = guard.discovery.take()
         {
-            responder.set_advert(None);
+            // slice8: stop task+sockets, not just advert off
+            // (the socket/task leaked for the process life).
+            responder.stop();
         }
-        if consent.use_help {
+        if consent_now.use_help {
             let lookup_due = state.relay_forward.lock().is_ok_and(|mut guard| {
+                // slice8: explicit refresh (DHT-ready/network/
+                // incoming) bypasses the 15s cadence once.
                 let due = !guard.swarm_lookup_in_flight
-                    && (guard.last_swarm_lookup_millis == 0
+                    && (guard.refresh_requested
+                        || guard.last_swarm_lookup_millis == 0
                         || now.saturating_sub(guard.last_swarm_lookup_millis) >= 15_000);
                 if due {
+                    guard.refresh_requested = false;
                     guard.swarm_lookup_in_flight = true;
                     guard.last_swarm_lookup_millis = now;
                 }
@@ -2088,7 +2930,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                             // the initiator may bind through
                             // this volunteer within seconds.
                             register_presence_now(&state, &candidate);
-                            note_candidate(&state, candidate);
+                            note_candidate_signed(&state, candidate, "signed-swarm"); // slice8 R2
                         }
                         if let Ok(mut guard) = state.relay_forward.lock() {
                             guard.swarm_lookup_in_flight = false;
@@ -2100,6 +2942,13 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
             }
         }
     }
+    // slice8: DHT off stops the discovery responder too.
+    if !state.dht_enabled()
+        && let Ok(mut guard) = state.relay_forward.lock()
+        && let Some(responder) = guard.discovery.take()
+    {
+        responder.stop();
+    }
     // Candidate discovery: one accepted contact per tick is
     // DHT-looked-up for a relay capability when we have no
     // fresh candidate for them. Without this, volunteers were
@@ -2107,7 +2956,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     // lookup, so the CGNAT relay mesh never formed. Bounded:
     // a single short lookup per 30 s tick, round-robin by
     // last-lookup time, only while we use peer help.
-    if consent.use_help {
+    if consent_now.use_help {
         let stale_before = now / 1000 + 600;
         // Contact/acceptance reads happen before taking the
         // relay lock (never hold it across store/session locks).
@@ -2145,13 +2994,13 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                     .last_candidate_lookup_millis
                     .insert(peer_id.clone(), now);
             }
-            if let Some((addr, _push, capability)) = node
+            if let Some((addr, _push, capability, _authored)) = node
                 .find_peer_relay_info_with_timeout(peer, std::time::Duration::from_millis(1_200))
                 .await
             {
                 state.remember_peer_addr(&peer_id, &addr);
                 if let Some(capability) = capability {
-                    note_candidate(
+                    note_candidate_signed(
                         state,
                         RelayCandidate {
                             capability,
@@ -2159,6 +3008,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                             trusted_contact: true,
                             rtt_ms: None,
                         },
+                        "signed-dht", // slice8 R2
                     );
                 }
             }
@@ -2171,7 +3021,11 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
     // volunteer; registering with the top 32 (one small frame
     // each, refreshed at presence half-life) makes the two
     // sides' sets overlap even when their rankings differ.
-    if consent.use_help {
+    // slice8 V4: background presence refresh gated hidden.
+    if background_presence_allowed(
+        crate::contact_presence::hidden_presence(state),
+        consent_now.use_help,
+    ) {
         let ranked = rank_relay_candidates(
             candidates,
             now / 1000,
@@ -2198,7 +3052,14 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                     .then(|| client.register_presence_frame())
             };
             if let Some(frame) = frame {
-                let _ = node.send_to(candidate.addr, &frame).await;
+                let _ = node
+                    .send_to_with(
+                        candidate.addr,
+                        &frame,
+                        aether_p2p::ChannelPurpose::Relay,
+                        aether_p2p::DialIntent::Background,
+                    ) /* slice2 */
+                    .await;
             }
         }
         // Live call with no relay session yet (no candidate
@@ -2252,10 +3113,19 @@ pub fn status_text(state: &AppState) -> (String, String) {
     // Own tier too: "0 volunteers known" while we ourselves
     // are paused by battery policy is a different problem
     // from an empty swarm, and the screenshot should say so.
-    let (tier_en, tier_bn) = match volunteer_tier(state, consent(state)) {
-        VolunteerTier::Full => ("volunteering (full)", "স্বেচ্ছাসেবী (পূর্ণ)"),
-        VolunteerTier::Signalling => ("volunteering (signalling)", "স্বেচ্ছাসেবী (signalling)"),
-        VolunteerTier::Off => ("not volunteering", "স্বেচ্ছাসেবী নয়"),
+    // slice8: name the hidden-presence pause honestly.
+    let hidden = crate::contact_presence::hidden_presence(state);
+    let (tier_en, tier_bn) = if hidden && consent(state).volunteer {
+        (
+            "volunteering paused (hidden presence)",
+            "স্বেচ্ছাসেবা বিরত (লুকানো উপস্থিতি)",
+        )
+    } else {
+        match volunteer_tier(state, consent(state)) {
+            VolunteerTier::Full => ("volunteering (full)", "স্বেচ্ছাসেবী (পূর্ণ)"),
+            VolunteerTier::Signalling => ("volunteering (signalling)", "স্বেচ্ছাসেবী (signalling)"),
+            VolunteerTier::Off => ("not volunteering", "স্বেচ্ছাসেবী নয়"),
+        }
     };
     (
         format!(
@@ -2349,5 +3219,157 @@ mod tests {
                 use_help: false
             }
         );
+    }
+
+    // slice8 tests
+    #[test]
+    fn volunteer_cache_round_trips_and_prunes_expired() {
+        let relay = iroh::SecretKey::generate().public();
+        let capability = RelayCapability::new(
+            relay,
+            RelayFeatures {
+                messaging: true,
+                calls: true,
+            },
+            64 * 1024,
+            16 * 1024 * 1024,
+            42,
+            2_000_000_000,
+        )
+        .unwrap();
+        let candidate = RelayCandidate {
+            capability,
+            addr: iroh::EndpointAddr::new(relay)
+                .with_ip_addr("93.184.216.9:42420".parse().unwrap()),
+            trusted_contact: true,
+            rtt_ms: None,
+        };
+        let entry = VolunteerCacheEntry::from_candidate(&candidate, 1_000);
+        let back = entry.to_candidate(1_900_000_000).unwrap();
+        assert_eq!(back.capability.load_percent, 42);
+        assert!(back.trusted_contact);
+        // Expired advertisement never resurrects from cache.
+        assert!(entry.to_candidate(2_000_000_001).is_none());
+        assert_eq!(prune_volunteer_cache(vec![entry], 2_000_000_001).len(), 0);
+    }
+
+    // slice8 quality-evidence-4 test
+    #[test]
+    fn hidden_presence_gates_volunteer_advert() {
+        // Hidden + volunteer + battery allows: no advert tier.
+        assert_eq!(
+            volunteer_tier_for(true, true, true, true),
+            VolunteerTier::Off
+        );
+        assert_eq!(
+            volunteer_tier_for(true, false, true, true),
+            VolunteerTier::Off
+        );
+        // Visible + volunteer: advert tier resumes.
+        assert_eq!(
+            volunteer_tier_for(true, true, true, false),
+            VolunteerTier::Full
+        );
+        assert_eq!(
+            volunteer_tier_for(true, false, true, false),
+            VolunteerTier::Signalling
+        );
+        // Consent off stays off either way.
+        assert_eq!(
+            volunteer_tier_for(false, true, true, false),
+            VolunteerTier::Off
+        );
+    }
+
+    #[test]
+    fn slice1_hidden_flip_drops_capability_at_publish_time() {
+        // slice1: tier is computed at tick start and the
+        // publish block awaits close-frame sends first, so a
+        // flip to Hidden mid-tick must still clear the DHT
+        // capability segment instead of retaining a stale
+        // volunteer advert in endpoint user data.
+        let relay = iroh::SecretKey::generate().public();
+        let capability = RelayCapability::new(
+            relay,
+            RelayFeatures {
+                messaging: true,
+                calls: true,
+            },
+            64 * 1024,
+            16 * 1024 * 1024,
+            0,
+            2_000_000_000,
+        )
+        .unwrap();
+        assert!(capability_for_publish(true, Some(capability)).is_none());
+        assert!(capability_for_publish(false, Some(capability)).is_some());
+        assert!(capability_for_publish(false, None).is_none());
+    }
+
+    #[test]
+    fn typed_refusals_map_to_exact_blockers_and_redrive_rules() {
+        use crate::session_blocker_app::SessionBlocker;
+        assert_eq!(
+            RelayRefusal::ConsentOff.blocker(),
+            Some(SessionBlocker::RelayConsentOff)
+        );
+        assert_eq!(
+            RelayRefusal::PayloadTooLarge.blocker(),
+            Some(SessionBlocker::RelayPayloadTooLarge)
+        );
+        assert_eq!(
+            RelayRefusal::NoCandidate {
+                known: 3,
+                ranked: 0
+            }
+            .blocker(),
+            Some(SessionBlocker::RelayNoCandidate)
+        );
+        assert_eq!(
+            RelayRefusal::CallNoCandidate {
+                known: 2,
+                ranked: 0
+            }
+            .blocker(),
+            Some(SessionBlocker::RelayCallNoCandidate)
+        );
+        assert_eq!(
+            RelayRefusal::Rejected(aether_p2p::RelayRejectReason::TargetOffline).blocker(),
+            Some(SessionBlocker::RelayTargetOffline)
+        );
+        assert_eq!(
+            RelayRefusal::Rejected(aether_p2p::RelayRejectReason::AtCapacity).blocker(),
+            Some(SessionBlocker::RelayBindRejected)
+        );
+        assert_eq!(
+            RelayRefusal::BindTimeout.blocker(),
+            Some(SessionBlocker::RelayBindTimeout)
+        );
+        // TargetOffline indicts target presence at that
+        // volunteer, not the volunteer: no 2 min cooldown,
+        // immediate re-drive elsewhere. Other rejects and
+        // timeouts cool the relay for exactly 2 min.
+        assert!(!refusal_cools_relay(RelayRefusal::Rejected(
+            aether_p2p::RelayRejectReason::TargetOffline
+        )));
+        assert!(refusal_cools_relay(RelayRefusal::Rejected(
+            aether_p2p::RelayRejectReason::AtCapacity
+        )));
+        assert!(refusal_cools_relay(RelayRefusal::BindTimeout));
+        assert_eq!(RELAY_COOLDOWN_MILLIS, 120_000);
+        // Re-drive only when no parallel bind/bound session
+        // still carries a copy.
+        assert!(redrive_due(true, false, 1));
+        assert!(!redrive_due(true, true, 1));
+        assert!(!redrive_due(false, false, 1));
+        assert!(!redrive_due(true, false, 0));
+    }
+
+    // slice8 V4 test
+    #[test]
+    fn hidden_gates_background_presence_and_encounter_decision() {
+        assert!(!background_presence_allowed(true, true));
+        assert!(background_presence_allowed(false, true));
+        assert!(!background_presence_allowed(false, false));
     }
 }

@@ -608,6 +608,12 @@ pub(crate) fn send_caption_preview(
                                 context.clear();
                             }
                             app.set_reply_context(SharedString::from(localise_ui("")));
+                            // slice11: consumed reply draft.
+                            crate::navigation_app::persist_reply_target(
+                                &state_for_done,
+                                Some(done.conversation_id),
+                                None,
+                            );
                         }
                         // The composer text became the first
                         // caption: clear it and its draft only

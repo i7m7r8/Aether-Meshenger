@@ -30,7 +30,12 @@
 //! a countdown the user can see but previously could not
 //! act on. A failed forced attempt records a fresh gate —
 //! the chip then shows the new honest countdown, never a
-//! fake "sending" state. Double taps are claimed per
+//! fake "sending" state. The same tap event-drives the
+//! first-contact deposit (`first_contact_app::wake_poll`:
+//! create/republish + inbox poll at once), because when
+//! dialing cannot work the deposit is the delivery path —
+//! a Send-now that only redialed left it waiting out the
+//! poll cadence. Double taps are claimed per
 //! conversation for [`FORCE_RETRY_CLAIM_MILLIS`], so an
 //! impatient tap cannot queue parallel dials.
 //!
@@ -47,7 +52,7 @@ use slint::{ComponentHandle, Model, SharedString, Weak};
 
 use crate::{
     AppState, AppWindow, NodeRequest, conversation_record, delivery_planner_app, dht_mailbox_app,
-    is_bn, now_millis, session_blocker_app,
+    first_contact_app, is_bn, now_millis, session_blocker_app,
 };
 
 fn pick<'a>(bn: bool, en: &'a str, bn_text: &'a str) -> &'a str {
@@ -58,17 +63,21 @@ fn pick<'a>(bn: bool, en: &'a str, bn_text: &'a str) -> &'a str {
 /// the chip never promises an attempt sooner than the gate
 /// allows.
 fn wait_label(remaining_ms: i64, bn: bool) -> String {
+    // slice15: BN digits via the single number formatter.
+    let num = |value: i64| {
+        crate::ui_error_app::format_number(bn, u64::try_from(value.max(0)).unwrap_or(0))
+    };
     let seconds = (remaining_ms.max(0) + 999) / 1_000;
     if seconds < 60 {
         if bn {
-            format!("{seconds} সেকেন্ড")
+            format!("{} সেকেন্ড", num(seconds))
         } else {
             format!("{seconds}s")
         }
     } else if seconds < 3_600 {
         let minutes = (seconds + 59) / 60;
         if bn {
-            format!("{minutes} মিনিট")
+            format!("{} মিনিট", num(minutes))
         } else {
             format!("{minutes} min")
         }
@@ -76,7 +85,7 @@ fn wait_label(remaining_ms: i64, bn: bool) -> String {
         let hours = seconds / 3_600;
         let minutes = (seconds % 3_600) / 60;
         if bn {
-            format!("{hours} ঘণ্টা {minutes} মিনিট")
+            format!("{} ঘণ্টা {} মিনিট", num(hours), num(minutes))
         } else {
             format!("{hours} h {minutes} min")
         }
@@ -108,7 +117,10 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
     if peer_count == 1 {
         let attempts = gates.iter().map(|gate| gate.1).max().unwrap_or(0);
         if bn {
-            format!("{wait} পরে আবার চেষ্টা · {attempts} বার ব্যর্থ")
+            format!(
+                "{wait} পরে আবার চেষ্টা · {} বার ব্যর্থ",
+                crate::ui_error_app::format_number(true, u64::from(attempts))
+            )
         } else if attempts == 1 {
             format!("Retry in {wait} · 1 failed try")
         } else {
@@ -116,14 +128,69 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
         }
     } else if bn {
         format!(
-            "পরের চেষ্টা {wait} পরে · {peer_count} জনের মধ্যে {} জন অপেক্ষায়",
-            gates.len()
+            "পরের চেষ্টা {wait} পরে · {} জনের মধ্যে {} জন অপেক্ষায়",
+            crate::ui_error_app::format_number(true, u64::try_from(peer_count).unwrap_or(0)),
+            crate::ui_error_app::format_number(true, u64::try_from(gates.len()).unwrap_or(0))
         )
     } else {
         format!(
             "Next retry in {wait} · {} of {peer_count} members waiting",
             gates.len()
         )
+    }
+}
+
+/// Compact relay-refusal segment from the relay path's
+/// chip text (`RELAY_NO_CANDIDATE — … (known K, ranked
+/// R); discovering`, EN/BN): code + exact counts only.
+/// Empty when there is no live refusal, or when `suffix`
+/// already carries `RELAY_NO_CANDIDATE` (typed recorder
+/// landed) so the code never prints twice. Unparseable
+/// text falls back to the bare code — presence is still
+/// honest, counts are never invented.
+fn compact_relay_suffix(relay_chip: Option<String>, suffix: &str, bn: bool) -> String {
+    let Some(text) = relay_chip else {
+        return String::new();
+    };
+    if suffix.contains("RELAY_") {
+        return String::new();
+    }
+    let counts: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .collect();
+    match counts.as_slice() {
+        [known, ranked] => {
+            let num =
+                |value: &str| crate::ui_error_app::format_number(bn, value.parse().unwrap_or(0));
+            if bn {
+                format!(
+                    " · RELAY_NO_CANDIDATE (জানা {}, ranked {})",
+                    num(known),
+                    num(ranked)
+                )
+            } else {
+                format!(" · RELAY_NO_CANDIDATE (known {known}, ranked {ranked})")
+            }
+        }
+        _ => " · RELAY_NO_CANDIDATE".to_string(),
+    }
+}
+
+/// Group no-session chip: exact waiting/total counts plus
+/// the chosen member's exact blocker suffix, EN/BN. The
+/// chip previously only named a blocker for exactly-one-
+/// peer conversations; a group queued behind members with
+/// no session showed only a gate countdown (or nothing).
+fn group_no_session_label(waiting: usize, total: usize, suffix: &str, bn: bool) -> String {
+    if bn {
+        format!(
+            "সংযোগের অপেক্ষায় · {} জনের মধ্যে {} জন · {suffix}",
+            crate::ui_error_app::format_number(true, u64::try_from(total).unwrap_or(0)),
+            crate::ui_error_app::format_number(true, u64::try_from(waiting).unwrap_or(0))
+        )
+    } else {
+        format!("Waiting for session · {waiting} of {total} members · {suffix}")
     }
 }
 
@@ -173,45 +240,139 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
     // not the mailbox. Naming it stops the chip claiming
     // a deposit path that cannot even start. The exact
     // reason code recorded at the failing step rides
-    // along (NO_CANDIDATE / DIAL_FAILED /
-    // HANDSHAKE_TIMEOUT / BUNDLE_FAILED / …) with its
-    // age, so a screenshot shows which step is stuck
-    // instead of a generic "waiting" for hours.
+    // along with its age, so a screenshot shows which
+    // step is stuck instead of a generic "waiting".
+    //
+    // Deposit stage first (P0): DIAL_FAILED alone was
+    // dishonest while the first-contact deposit was
+    // publishing / stored nowhere / suppressed / never
+    // published / ineligible (no fingerprint). Observed
+    // facts (deposit_active, held fingerprint) derive
+    // the stage until the deposit path records its own;
+    // the dial code rides along compact with its age.
+    // Prefix shortens when a deposit stage shows, keeping
+    // the wrapped chip compact at 360px.
     if others.len() == 1 && !state.session.has_session(others[0]) {
         let bn = is_bn(state);
-        return format!(
-            "{} · {}",
-            pick(
-                bn,
-                "Waiting for session · request retrying",
-                "সংযোগের অপেক্ষায় · অনুরোধ আবার যাচ্ছে",
-            ),
-            session_blocker_app::chip_suffix(others[0], bn)
+        let deposit_active = first_contact_app::deposit_active(others[0]);
+        // urgent-sender-finish: all deposit fingerprint
+        // sources, not the invite pin alone (see
+        // `deposit_fingerprint_held`).
+        let has_fingerprint = first_contact_app::deposit_fingerprint_held(state, others[0]);
+        let prefix =
+            if session_blocker_app::deposit_stage_shown(others[0], deposit_active, has_fingerprint)
+            {
+                pick(bn, "Waiting for session", "সংযোগের অপেক্ষায়")
+            } else {
+                pick(
+                    bn,
+                    "Waiting for session · request retrying",
+                    "সংযোগের অপেক্ষায় · অনুরোধ আবার যাচ্ছে",
+                )
+            };
+        let suffix = session_blocker_app::chip_suffix_observed(
+            others[0],
+            bn,
+            deposit_active,
+            has_fingerprint,
         );
+        // slice8: RELAY_NO_CANDIDATE+counts rides the chip
+        // when relay was needed and zero volunteers ranked,
+        // compacted to code+counts (the full relay sentence
+        // pushed the wrapped chip past four lines at
+        // 360px) and suppressed when the session slot
+        // already carries the typed relay refusal.
+        let relay_suffix = compact_relay_suffix(
+            crate::relay_forward_app::relay_no_candidate_chip(state, others[0], bn),
+            &suffix,
+            bn,
+        );
+        return format!("{prefix} · {suffix}{relay_suffix}");
+    }
+    // Group with members lacking a session: name the exact
+    // count and the most informative member's blocker
+    // (relay refusal first, then any recorded stage).
+    if others.len() > 1 {
+        let no_session: Vec<&&String> = others
+            .iter()
+            .filter(|peer_id| !state.session.has_session(peer_id))
+            .collect();
+        if !no_session.is_empty() {
+            let bn = is_bn(state);
+            let chosen = no_session
+                .iter()
+                .find(|peer_id| session_blocker_app::current_relay(peer_id).is_some())
+                .or_else(|| {
+                    no_session
+                        .iter()
+                        .find(|peer_id| session_blocker_app::has_recorded(peer_id))
+                })
+                .copied()
+                .unwrap_or(no_session[0]);
+            let suffix = session_blocker_app::chip_suffix_observed(
+                chosen,
+                bn,
+                first_contact_app::deposit_active(chosen),
+                first_contact_app::deposit_fingerprint_held(state, chosen),
+            );
+            let relay_suffix = compact_relay_suffix(
+                crate::relay_forward_app::relay_no_candidate_chip(state, chosen, bn),
+                &suffix,
+                bn,
+            );
+            return group_no_session_label(
+                no_session.len(),
+                others.len(),
+                &format!("{suffix}{relay_suffix}"),
+                bn,
+            );
+        }
     }
     if others.len() == 1 {
         // Session exists. Still pending acceptance is its
-        // own exact blocker; accepted clears any stale
-        // establishment code so it can never resurface.
+        // own exact blocker; accepted clears stale
+        // establishment codes but keeps a current relay
+        // delivery refusal (queued mail may still be
+        // blocked on the relay path).
         let pending = state.contact_book.lock().is_ok_and(|book| {
             matches!(
                 book.state(others[0]),
                 Some(aether_messaging::contact::ContactState::PendingOutgoing)
             )
         });
+        let bn = is_bn(state);
+        let relay_suffix = session_blocker_app::relay_chip_suffix(others[0], bn)
+            .map(|suffix| format!(" · {suffix}"))
+            .unwrap_or_else(|| {
+                compact_relay_suffix(
+                    crate::relay_forward_app::relay_no_candidate_chip(state, others[0], bn),
+                    "",
+                    bn,
+                )
+            });
         if pending {
-            let bn = is_bn(state);
             let blocker = session_blocker_app::SessionBlocker::ContactPending;
             return format!(
-                "{} · {} — {}",
+                "{} · {} — {}{relay_suffix}",
                 pick(bn, "Queued", "অপেক্ষমাণ"),
                 blocker.code(),
                 blocker.explain(bn)
             );
         }
-        session_blocker_app::clear(others[0]);
+        session_blocker_app::clear_establishment(others[0]);
+        let label = chip_label(others.len(), &gates, bn);
+        return format!("{label}{relay_suffix}");
     }
-    chip_label(others.len(), &gates, is_bn(state))
+    // Group, all sessions present: gate label plus the
+    // first member's exact relay refusal, if any.
+    let bn = is_bn(state);
+    let label = chip_label(others.len(), &gates, bn);
+    let relay_suffix = others
+        .iter()
+        .find_map(|peer_id| session_blocker_app::relay_chip_suffix(peer_id, bn))
+        .map(|suffix| format!(" · {suffix}"))
+        .unwrap_or_default();
+    format!("{label}{relay_suffix}")
 }
 
 /// One-second tick from the open conversation: refresh the
@@ -309,7 +470,7 @@ pub(crate) fn finish_force_retry(conversation_id: uuid::Uuid) {
 /// and hand the forced flush to the node task. Returns the
 /// status line to show — every outcome is stated honestly,
 /// including "no longer queued" and "already retrying".
-fn send_now(state: &AppState, message_id: &str) -> String {
+fn send_now(state: &Arc<AppState>, message_id: &str) -> String {
     let bn = is_bn(state);
     let record = state.store.get_message(message_id).ok().flatten();
     let Some(record) = record
@@ -336,6 +497,35 @@ fn send_now(state: &AppState, message_id: &str) -> String {
             .try_send(NodeRequest::ForceRetryQueued { conversation_id }),
         Ok(())
     ) {
+        // Send now event-drives the first-contact deposit
+        // too, not just the live dial: wake_poll starts a
+        // deposit round at once (create/republish pending
+        // deposits + poll inbox for the Respond) instead
+        // of waiting out the poll cadence. Coalesced with
+        // a running round inside first_contact_app. The
+        // Explicit user intent also clears the deposit
+        // create throttle per peer (request_deposit_now).
+        if let Some(conversation) = conversation_record(state, conversation_id) {
+            let others: Vec<&String> = conversation
+                .members
+                .iter()
+                .filter(|member| *member != &state.local_peer_id)
+                .collect();
+            for member in &others {
+                first_contact_app::request_deposit_now(state, member);
+            }
+            // Send now also event-drives route/session
+            // heal for every peer in the conversation
+            // (fresh DHT candidates + identity/handshake),
+            // bypassing the 15 s heal throttle: explicit
+            // user intent must not be a heal no-op because
+            // a background heal ran seconds earlier. The
+            // per-conversation claim above bounds taps.
+            for member in &others {
+                crate::heal_peer_route_and_session_force(state, member);
+            }
+        }
+        first_contact_app::wake_poll(state);
         pick(bn, "Sending now…", "এখনই পাঠানো হচ্ছে…").to_string()
     } else {
         finish_force_retry(conversation_id);
@@ -398,7 +588,7 @@ mod tests {
         );
         assert_eq!(
             chip_label(1, &[(125_000, 4)], true),
-            "3 মিনিট পরে আবার চেষ্টা · 4 বার ব্যর্থ"
+            "৩ মিনিট পরে আবার চেষ্টা · ৪ বার ব্যর্থ"
         );
     }
 
@@ -416,6 +606,59 @@ mod tests {
     }
 
     #[test]
+    fn relay_suffix_compact_counts_no_duplicate() {
+        let en = "RELAY_NO_CANDIDATE — no volunteer relay known (known 0, ranked 0); discovering"
+            .to_string();
+        assert_eq!(
+            compact_relay_suffix(Some(en), "DEPOSIT_UNPUBLISHED — x", false),
+            " · RELAY_NO_CANDIDATE (known 0, ranked 0)"
+        );
+        let bn = "RELAY_NO_CANDIDATE — কোনো স্বেচ্ছাসেবী রিলে জানা নেই (জানা 3, ranked 0); খোঁজ চলছে"
+            .to_string();
+        assert_eq!(
+            compact_relay_suffix(Some(bn), "DEPOSIT_UNPUBLISHED — x", true),
+            " · RELAY_NO_CANDIDATE (জানা ৩, ranked ০)"
+        );
+        // Typed recorder already in the suffix: no dup.
+        assert_eq!(
+            compact_relay_suffix(
+                Some("RELAY_NO_CANDIDATE (known 0, ranked 0)".to_string()),
+                "DEPOSIT_PUT_FAILED — x · RELAY_NO_CANDIDATE (0 candidates, 0 volunteers, 9s ago)",
+                false
+            ),
+            ""
+        );
+        assert_eq!(compact_relay_suffix(None, "DIAL_FAILED", false), "");
+        // Unparseable: bare code, counts never invented.
+        assert_eq!(
+            compact_relay_suffix(Some("RELAY_NO_CANDIDATE".to_string()), "x", false),
+            " · RELAY_NO_CANDIDATE"
+        );
+    }
+
+    #[test]
+    fn send_now_force_bypasses_heal_throttle() {
+        assert!(crate::heal_due(None, 1_000, false));
+        assert!(!crate::heal_due(Some(1_000), 1_000, false));
+        assert!(!crate::heal_due(Some(1_000), 15_999, false));
+        assert!(crate::heal_due(Some(1_000), 16_000, false));
+        // Explicit Send-now intent: always due.
+        assert!(crate::heal_due(Some(1_000), 1_001, true));
+    }
+
+    #[test]
+    fn group_no_session_chip_names_exact_counts_en_bn() {
+        assert_eq!(
+            group_no_session_label(2, 5, "RELAY_TARGET_OFFLINE (known 3, ranked 0)", false),
+            "Waiting for session · 2 of 5 members · RELAY_TARGET_OFFLINE (known 3, ranked 0)"
+        );
+        assert_eq!(
+            group_no_session_label(2, 5, "RELAY_TARGET_OFFLINE (জানা ৩, ranked ০)", true),
+            "সংযোগের অপেক্ষায় · ৫ জনের মধ্যে ২ জন · RELAY_TARGET_OFFLINE (জানা ৩, ranked ০)"
+        );
+    }
+
+    #[test]
     fn group_chip_reports_waiting_members_and_soonest_retry() {
         assert_eq!(
             chip_label(5, &[(300_000, 2), (45_000, 6)], false),
@@ -423,7 +666,7 @@ mod tests {
         );
         assert_eq!(
             chip_label(5, &[(300_000, 2), (45_000, 6)], true),
-            "পরের চেষ্টা 45 সেকেন্ড পরে · 5 জনের মধ্যে 2 জন অপেক্ষায়"
+            "পরের চেষ্টা ৪৫ সেকেন্ড পরে · ৫ জনের মধ্যে ২ জন অপেক্ষায়"
         );
     }
 }

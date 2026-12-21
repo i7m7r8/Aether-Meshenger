@@ -31,7 +31,9 @@ use std::time::Duration;
 use aether_crypto::Identity;
 use aether_crypto::aead::derive_key;
 use aether_messaging::prekey_dht::{
-    announce_rendezvous, lookup_rendezvous, rendezvous_reannounce_delay_millis,
+    announce_rendezvous_candidates,
+    lookup_rendezvous,
+    rendezvous_reannounce_delay_millis, // dial-p0
 };
 use aether_messaging::prekeys::{
     PrekeyBundle, PrekeyEncapsulation, PrekeyStore, RENDEZVOUS_EPOCH_MILLIS, RendezvousPurpose,
@@ -57,6 +59,18 @@ const APP_STATE_PREKEY_STORE: &str = "prekey_store";
 /// `IPv4:port`). Bootstrap must not depend solely on the
 /// well-known router hostnames resolving at launch.
 const APP_STATE_DHT_BOOTSTRAP_CACHE: &str = "dht_bootstrap_cache_v1";
+/// slice1: persisted published username (tombstone owed
+/// across restarts, incl. hidden-at-restart).
+const APP_STATE_PUBLISHED_USERNAME: &str = "published_username";
+
+fn persist_published_username(state: &AppState, name: Option<&String>) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PUBLISHED_USERNAME, &name.cloned())
+    {
+        warn!("persist published username failed: {e}");
+    }
+}
 
 /// Build the rendezvous DHT client through the rotating
 /// router window plus cached routing nodes from the last
@@ -270,7 +284,20 @@ pub struct RendezvousState {
     /// A change (rename/delete/privacy) forces the next tick to
     /// publish the new claim or a tombstone for the old one.
     published_username: Option<String>,
+    /// slice1 (V4 P1): persisted published_username loaded
+    /// once, so hidden-at-restart still tombstones the
+    /// claim a previous boot published.
+    published_username_loaded: bool,
     last_username_publish_millis: u64,
+    /// slice1: value-policy refresh ledger (rendezvous
+    /// announce + username claim judged by their own class
+    /// intervals, not scattered literals).
+    refresh_ledger: aether_p2p::RefreshLedger,
+    /// slice1: anti-flap refcount of peers announcing on
+    /// the DHT (one value per purpose): losing one purpose
+    /// or one whole refresh round does not toggle a peer's
+    /// DHT-presence off.
+    announcing_presence: aether_p2p::PresenceRefcount,
     /// Last peer-candidate refresh round (battery schedule's
     /// candidate-refresh cadence); independent of announce.
     last_candidate_refresh_millis: u64,
@@ -323,7 +350,13 @@ impl RendezvousState {
             bundle_requested_at: HashMap::new(),
             bundle_served_at: HashMap::new(),
             published_username: None,
+            published_username_loaded: false,
             last_username_publish_millis: 0,
+            refresh_ledger: aether_p2p::RefreshLedger::new(),
+            // Grace covers two fast refresh rounds (30 s)
+            // plus lookup timeouts; saver rounds are partial
+            // and never fed as complete (see refresh fn).
+            announcing_presence: aether_p2p::PresenceRefcount::new(120_000),
             last_candidate_refresh_millis: 0,
             cycle_in_flight: false,
             cycle_started_millis: 0,
@@ -358,6 +391,9 @@ pub struct PrekeyStatus {
     pub one_time_allocated: usize,
     pub dht_enabled: bool,
     pub fetched_bundles: usize,
+    /// slice1: hidden presence (listen-only): no DHT
+    /// announce/publish of own presence records.
+    pub hidden_presence: bool,
 }
 
 /// Snapshot the own prekey pool + rendezvous publish state.
@@ -378,6 +414,7 @@ pub fn status_snapshot(state: &AppState, now: u64) -> PrekeyStatus {
         })
         .unwrap_or_default();
     status.dht_enabled = state.dht_enabled();
+    status.hidden_presence = crate::contact_presence::hidden_presence(state);
     if let Ok(guard) = state.rendezvous.lock() {
         status.fetched_bundles = guard.fetched.len();
     }
@@ -431,7 +468,15 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
     } else {
         ("", "")
     };
-    let publish = if status.dht_enabled {
+    // slice1: hidden presence is listen-only — say exactly
+    // what stops and what keeps working, including that
+    // already-published copies expire rather than vanish.
+    let publish = if status.hidden_presence {
+        (
+            "Hidden presence (Nobody): listen-only. Your endpoint, rendezvous, identity and username records are not announced or refreshed on the DHT, so new contacts cannot discover you there; lookups, inbox polling and messaging still work. Records published before hiding expire on their own (up to ~2 days for identity/membership).".to_string(),
+            "লুকানো উপস্থিতি (কেউ না): শুধু শোনা মোড। আপনার এন্ডপয়েন্ট, রঁদেভু, পরিচয় ও ব্যবহারকারীর নামের রেকর্ড DHT-তে ঘোষণা বা রিফ্রেশ হয় না, তাই নতুন যোগাযোগ সেখানে আপনাকে খুঁজে পাবে না; লুকআপ, ইনবক্স দেখা ও বার্তা চলবে। লুকানোর আগে প্রকাশিত রেকর্ড নিজে নিজে মেয়াদ শেষ হবে (পরিচয়/সদস্যতা সর্বোচ্চ ~২ দিন)।".to_string(),
+        )
+    } else if status.dht_enabled {
         (
             "A signed identity record (signed prekey only, no one-time prekeys) is published on the DHT so contacts who cannot dial you can still send a sealed contact request.".to_string(),
             "DHT-তে স্বাক্ষরিত পরিচয় রেকর্ড (শুধু স্বাক্ষরিত প্রিকি, একবারের প্রিকি নয়) প্রকাশিত হয়, যাতে যারা সরাসরি ডায়াল করতে পারে না তারাও সিল করা যোগাযোগের অনুরোধ পাঠাতে পারে।".to_string(),
@@ -597,6 +642,14 @@ pub(crate) fn force_reannounce(state: &AppState) {
         // Our network changed, so same-/24 judgements about
         // peer candidates changed too: refresh them next tick.
         guard.last_candidate_refresh_millis = 0;
+        // slice1: forget refresh ledgers so the next
+        // (unhidden) tick re-announces/republishes at once.
+        guard
+            .refresh_ledger
+            .forget(aether_p2p::DhtValueClass::RendezvousAnnounce);
+        guard
+            .refresh_ledger
+            .forget(aether_p2p::DhtValueClass::UsernameClaim);
     }
 }
 
@@ -609,9 +662,26 @@ pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
     if !state.dht_enabled() {
         return None;
     }
-    let mut guard = state.rendezvous.lock().ok()?;
+    // urgent-rx: build/lock failures were swallowed by
+    // `.ok()` — inbox poll silently never ran while the
+    // pill showed DHT Connected from another client.
+    let mut guard = match state.rendezvous.lock() {
+        Ok(guard) => guard,
+        Err(e) => {
+            warn!("dht_client: rendezvous lock poisoned: {e}; DHT mailbox/inbox unavailable");
+            return None;
+        }
+    };
     if guard.dht.is_none() {
-        guard.dht = build_rendezvous_dht(state).ok();
+        match build_rendezvous_dht(state) {
+            Ok(dht) => guard.dht = Some(dht),
+            Err(e) => {
+                warn!(
+                    "dht_client: DHT client build failed: {e}; inbox poll/deposits unavailable this round"
+                );
+                return None;
+            }
+        }
     }
     guard.dht.clone()
 }
@@ -690,29 +760,61 @@ fn maybe_self_probe(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule,
     });
 }
 
-/// Ports to announce under the rendezvous infohashes: the
-/// STUN reflexive sample ports when known, else the bound
-/// port. `announce_peer` stores the DHT-observed source IP
-/// with the port it is given — announcing the local bound
-/// port (42420) behind a NAT that does not preserve ports
-/// (mobile CGNAT, most carrier NAT) stored `publicIP:42420`,
-/// an address nobody can dial, and every refresh re-merged
-/// that dead candidate ahead of the known set. The reflexive
-/// port is the mapping the NAT actually created for the
-/// canonical socket; several samples let a dialer infer the
-/// allocator step for port prediction.
-fn announce_ports(node: &Node) -> Vec<u16> {
-    let mut ports: Vec<u16> = Vec::new();
-    for addr in node.reflexive_addrs() {
-        if addr.port() != 0 && !ports.contains(&addr.port()) {
-            ports.push(addr.port());
+/// dial-p0: dial over `candidates` failed — negative-cache
+/// them, invalidate the cached rendezvous answers for this
+/// peer (both purposes, epoch window) and requery in the
+/// background, so the next resolve does not re-serve the
+/// dead set for its cache TTL. No fingerprint (unpinned,
+/// identity not yet exchanged) still negative-caches via
+/// the node dial path; there is simply no infohash to
+/// invalidate yet.
+pub(crate) fn note_peer_dial_failure(state: &AppState, peer_id: &str, candidates: &[SocketAddr]) {
+    let fingerprint = state.expected_fingerprint(peer_id).or_else(|| {
+        state
+            .peer_public_identity(peer_id)
+            .map(|id| id.fingerprint())
+    });
+    let Some(fingerprint) = fingerprint else {
+        return;
+    };
+    let Some(dht) = dht_client(state) else {
+        return;
+    };
+    let now = now_millis();
+    let mut infohashes = Vec::new();
+    for purpose in [RendezvousPurpose::Presence, RendezvousPurpose::PrekeyBundle] {
+        if let Ok(epochs) = aether_messaging::prekeys::lookup_infohashes(&fingerprint, now, purpose)
+        {
+            infohashes.extend(epochs.into_iter().map(|(_, hash)| hash));
         }
     }
-    if ports.is_empty() {
-        ports.push(node.bound_port());
+    dht.note_dial_failure(&infohashes, candidates, LOOKUP_TIMEOUT);
+}
+
+/// dial-p0: peer universe for candidate refresh. Pinned
+/// peers carry their fingerprint; extra (accepted /
+/// pending / contact) peers carry theirs when a public
+/// identity is recorded, and `None` when not — those
+/// unpinned peers were previously skipped entirely, so a
+/// peer whose identity had not arrived yet never got the
+/// signed-record lookup (which needs only the endpoint
+/// id) or the pending-contact session trigger. Refused
+/// (declined/blocked) extras stay excluded. Pure, for tests.
+fn merge_refresh_peers(
+    pinned: Vec<(String, String)>,
+    extra: Vec<(String, Option<String>, bool)>,
+) -> Vec<(String, Option<String>)> {
+    let mut by_peer: HashMap<String, Option<String>> = HashMap::new();
+    for (peer_id, fingerprint) in pinned {
+        by_peer.insert(peer_id, Some(fingerprint));
     }
-    ports.truncate(4);
-    ports
+    for (peer_id, fingerprint, refused) in extra {
+        if refused || by_peer.contains_key(&peer_id) {
+            continue;
+        }
+        by_peer.insert(peer_id, fingerprint);
+    }
+    by_peer.into_iter().collect()
 }
 
 /// One lifecycle tick from the node task: maintain the prekey
@@ -732,6 +834,18 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     )
     .unwrap_or(30_000)
     .max(1_000);
+    // slice1: sync hidden gate BEFORE the offline early
+    // return — a settings flip to Nobody while offline must
+    // park the pkarr publish task now, not whenever the
+    // network returns (initial state is also born hidden
+    // at node build from persisted settings).
+    let hidden = crate::contact_presence::hidden_presence(state);
+    if let Some(pkarr) = node.dht_discovery() {
+        pkarr.set_listen_only(hidden);
+        // slice1: register the live gate clone so a
+        // settings flip syncs it immediately (V4 P1).
+        crate::contact_presence::register_shared_discovery(pkarr.clone());
+    }
     if schedule.mode == NodeMode::Offline {
         // No network: announce/lookup queries can only fail
         // and wake the radio. The connection watchdog forces
@@ -748,15 +862,34 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     // unavailable must be re-proven (and flip back online)
     // on its own, not wait for an unrelated lookup.
     maybe_self_probe(state, node, schedule, now);
+    // slice1: hidden presence gates every own-presence DHT
+    // publish, not just heartbeats. Sync the pkarr endpoint
+    // record gate every tick (cheap atomic; covers settings
+    // flips, synced privacy snapshots and node rebuilds),
+    // and treat the username claim as undesired while
+    // hidden so the lifecycle withdraws it. Lookups,
+    // candidate refresh and inbox polling continue:
+    // listen-only, not offline.
     // Prekey upkeep is local and cheap; run it on the announce
     // cadence so rotation/replenishment never lags a session.
     let (username_setting, username_privacy) = username_setting(state);
-    let desired_published = (username_privacy.may_publish_dht()
+    let desired_published = (!hidden
+        && username_privacy.may_publish_dht()
         && Username::parse(&username_setting).is_ok())
     .then(|| username_setting.clone());
     // Current dialable ports, for the ports-changed due
-    // check below and the announce cycle itself.
-    let ports = announce_ports(node);
+    // check below and the announce cycle itself. Bound
+    // may be 0 (unproven): never index the list, never
+    // invent the canonical port.
+    let bound_port = node.bound_port();
+    let mapped_port = node.mapped_addr().map(|addr| addr.port());
+    let v6_bound_port = node.v6_bound_port();
+    let (mut ports, _) = node.announce_plan();
+    if let Some(v6) = v6_bound_port
+        && !ports.contains(&v6)
+    {
+        ports.push(v6);
+    }
     let (due, refresh_due, generation) = {
         let Ok(mut guard) = state.rendezvous.lock() else {
             return;
@@ -782,6 +915,17 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
             );
             guard.cycle_in_flight = false;
         }
+        // slice1 (V4 P1): restore persisted published
+        // username once per boot.
+        if !guard.published_username_loaded {
+            guard.published_username_loaded = true;
+            if let Ok(Some(saved)) = state
+                .store
+                .get_app_state::<Option<String>>(APP_STATE_PUBLISHED_USERNAME)
+            {
+                guard.published_username = saved;
+            }
+        }
         // A username/privacy change must not wait for the
         // announce cadence: the old claim keeps resolving to us
         // until its tombstone lands.
@@ -792,9 +936,22 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
         // stored announcement names a dead mapping, so
         // re-announce now instead of at cadence end.
         let ports_changed = guard.last_announce_millis != 0 && guard.last_announced_ports != ports;
+        // slice1: while hidden the only due announce work is
+        // a username withdrawal (username_changed with
+        // desired=None); rendezvous announce itself is
+        // gated. The value-policy ledger also guards the
+        // announce class against duplicate refresh inside
+        // its own interval (change/ports force through).
+        let ledger_due = guard.refresh_ledger.due(
+            aether_p2p::DhtValueClass::RendezvousAnnounce,
+            now,
+            username_changed || ports_changed,
+        );
         let due = (username_changed
-            || ports_changed
-            || announce_due(guard.last_announce_millis, now, battery_announce))
+            || (!hidden
+                && ledger_due
+                && (ports_changed
+                    || announce_due(guard.last_announce_millis, now, battery_announce))))
             && announce_attempt_due(guard.last_announce_attempt_millis, now, username_changed);
         if due {
             // Record the attempt, not success: marking success
@@ -881,6 +1038,13 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
         // answered (announce stored, routing warm found
         // nodes); `cycle_failed` is any hard failure signal.
         let cycle = async {
+            // slice1 (V4 P0-2): re-read live settings at
+            // cycle start — the tick snapshot may predate a
+            // flip to hidden. Rechecks before each port
+            // announce narrow the window; a flip landing
+            // while an announce query is in flight cannot
+            // recall that one (honest TOCTOU limit).
+            let hidden = crate::contact_presence::hidden_presence(&state);
             // Honest cycle accounting: when an announce was
             // due, only the announce outcome counts — a
             // routing-warm answer must not mask a persistently
@@ -889,7 +1053,34 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
             // reachability on refresh-only cycles.
             let mut announce_ok = !due;
             let mut warm_ok = false;
-            if due {
+            if due && hidden {
+                // slice1: listen-only. No rendezvous announce
+                // at all; the only publish allowed is the
+                // username withdrawal tombstone inside the
+                // lifecycle. Success = nothing of ours is
+                // claimed published any more; a failed
+                // withdrawal keeps `published_username` set,
+                // so the next tick retries it.
+                let note = username_lifecycle(
+                    &state,
+                    &dht,
+                    ports.first().copied().unwrap_or(0),
+                    now,
+                    &username_setting,
+                    username_privacy,
+                    hidden,
+                )
+                .await;
+                announce_ok = state
+                    .rendezvous
+                    .lock()
+                    .is_ok_and(|guard| guard.published_username.is_none());
+                let status = format!("listen-only (hidden presence): announce gated; {note}");
+                info!("rendezvous tick: {status}");
+                if let Ok(mut guard) = state.rendezvous.lock() {
+                    guard.status = status;
+                }
+            } else if due {
                 // Announce every reflexive sample port under
                 // both purposes: storing nodes keep one
                 // candidate per (IP, port), so contacts get
@@ -907,13 +1098,30 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                     let dht = dht.clone();
                     let fingerprint = state.fingerprint.clone();
                     let ports = ports.clone();
+                    let state = Arc::clone(&state);
+                    let (bound, mapped, v6) = (bound_port, mapped_port, v6_bound_port);
                     announces.spawn(async move {
+                        // dial-p0: one announce per purpose:
+                        // bound + mapped candidates, proven
+                        // v6 listener only. (Was: every STUN
+                        // sample port, each minting a
+                        // Franken-candidate; then an assumed
+                        // canonical/v6 port when bound was 0.)
                         let mut results = Vec::new();
-                        for port in ports {
-                            let result =
-                                announce_rendezvous(&dht, &fingerprint, purpose, port, now).await;
-                            results.push((port, result));
+                        if !crate::contact_presence::hidden_presence(&state) {
+                            let result = announce_rendezvous_candidates(
+                                &dht,
+                                &fingerprint,
+                                purpose,
+                                bound,
+                                mapped,
+                                v6,
+                                now,
+                            )
+                            .await;
+                            results.push((bound, result));
                         }
+                        let _ = &ports;
                         (purpose, results)
                     });
                 }
@@ -928,10 +1136,14 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                                 match result {
                                     Ok(epochs) => {
                                         purpose_ok = true;
-                                        if purpose == RendezvousPurpose::Presence
-                                            && !announced_ports.contains(&port)
-                                        {
-                                            announced_ports.push(port);
+                                        if purpose == RendezvousPurpose::Presence {
+                                            // dial-p0: bound+mapped both announced.
+                                            for announced in &ports {
+                                                if !announced_ports.contains(announced) {
+                                                    announced_ports.push(*announced);
+                                                }
+                                            }
+                                            let _ = port;
                                         }
                                         notes.push(format!(
                                             "announced {purpose:?} port {port} epochs {epochs:?}"
@@ -964,16 +1176,23 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                         guard.last_announce_millis = now;
                         guard.last_announced_ports = announced_ports;
                         guard.last_success_millis = now_millis();
+                        // slice1: ledger records only stored
+                        // announces, judged by the announce
+                        // class's own refresh interval.
+                        guard
+                            .refresh_ledger
+                            .note_published(aether_p2p::DhtValueClass::RendezvousAnnounce, now);
                     }
                 }
                 notes.push(
                     username_lifecycle(
                         &state,
                         &dht,
-                        ports[0],
+                        ports.first().copied().unwrap_or(0),
                         now,
                         &username_setting,
                         username_privacy,
+                        hidden,
                     )
                     .await,
                 );
@@ -1097,9 +1316,18 @@ async fn username_lifecycle(
     now: u64,
     username_setting: &str,
     privacy: UsernamePrivacy,
+    hidden: bool,
 ) -> String {
-    let desired = (privacy.may_publish_dht() && Username::parse(username_setting).is_ok())
-        .then(|| username_setting.to_string());
+    // slice1 (V4 P0-2): live settings win over the
+    // caller's snapshot.
+    let hidden = hidden || crate::contact_presence::hidden_presence(state);
+    // slice1: hidden presence withdraws the claim (the
+    // tombstone below is the one allowed publish); a claim
+    // asserting "online at this address" must not refresh
+    // while the user chose Nobody.
+    let desired =
+        (!hidden && privacy.may_publish_dht() && Username::parse(username_setting).is_ok())
+            .then(|| username_setting.to_string());
     let previous = state
         .rendezvous
         .lock()
@@ -1115,8 +1343,12 @@ async fn username_lifecycle(
             UsernameClaim::tombstone(old_username, state.fingerprint.clone(), &secret, now);
         match publish_username_claim(dht, &tombstone, &secret, port).await {
             Ok(receipt) if receipt.stored_at > 0 => {
+                persist_published_username(state, None);
                 if let Ok(mut guard) = state.rendezvous.lock() {
                     guard.published_username = None;
+                    guard
+                        .refresh_ledger
+                        .forget(aether_p2p::DhtValueClass::UsernameClaim);
                 }
             }
             Ok(_) => {
@@ -1126,17 +1358,43 @@ async fn username_lifecycle(
         }
     }
     let Some(desired_name) = desired else {
-        return "username not published (privacy is not Everyone)".to_string();
+        return if hidden {
+            "username not published (hidden presence)".to_string()
+        } else {
+            "username not published (privacy is not Everyone)".to_string()
+        };
     };
     let Ok(username) = Username::parse(&desired_name) else {
         return "username not published (invalid username)".to_string();
     };
+    // slice1: claim refresh judged by the UsernameClaim
+    // class interval via the ledger; a changed name forces
+    // through, an unchanged fresh claim is not republished
+    // on every announce cycle.
+    let claim_due = state.rendezvous.lock().is_ok_and(|guard| {
+        guard.refresh_ledger.due(
+            aether_p2p::DhtValueClass::UsernameClaim,
+            now,
+            guard.published_username.as_deref() != Some(desired_name.as_str()),
+        )
+    });
+    if !claim_due {
+        return format!("username {desired_name} claim fresh (refresh not due)");
+    }
+    // slice1 (V4 P0-2): final recheck before claim publish.
+    if crate::contact_presence::hidden_presence(state) {
+        return "username not published (hidden presence)".to_string();
+    }
     let claim = UsernameClaim::new(username, state.fingerprint.clone(), &secret, now);
     match publish_username_claim(dht, &claim, &secret, port).await {
         Ok(receipt) if receipt.stored_at > 0 => {
+            persist_published_username(state, Some(&desired_name));
             if let Ok(mut guard) = state.rendezvous.lock() {
                 guard.published_username = Some(desired_name.clone());
                 guard.last_username_publish_millis = now;
+                guard
+                    .refresh_ledger
+                    .note_published(aether_p2p::DhtValueClass::UsernameClaim, now);
             }
             format!(
                 "username {desired_name} published (stored_at {})",
@@ -1235,44 +1493,49 @@ pub async fn resolve_username(
 fn merged_candidate_addr(
     endpoint_id: iroh::EndpointId,
     existing: Option<&iroh::EndpointAddr>,
-    candidates: Vec<SocketAddr>,
+    candidates: Vec<aether_p2p::endpoints::ProvenancedCandidate>,
     local_ipv4: &[std::net::Ipv4Addr],
-) -> Option<iroh::EndpointAddr> {
-    let known: Vec<SocketAddr> = existing
-        .map(|addr| addr.ip_addrs().copied().collect())
+    now_millis: u64,
+) -> Option<(
+    iroh::EndpointAddr,
+    Vec<aether_p2p::endpoints::ProvenancedCandidate>,
+)> {
+    // dial-p0: provenance/age/corroboration ranking.
+    // Signed-record and rendezvous claims for the same
+    // address corroborate each other; known addresses are
+    // Stored claims stamped old (age bucket last) so fresh
+    // claims win without evicting the fallback set.
+    let known: Vec<aether_p2p::endpoints::ProvenancedCandidate> = existing
+        .map(|addr| {
+            addr.ip_addrs()
+                .copied()
+                .map(|a| {
+                    aether_p2p::endpoints::ProvenancedCandidate::new(
+                        a,
+                        aether_p2p::endpoints::CandidateProvenance::Stored,
+                        0, // dial-p0: unknown age, never synthetic
+                    )
+                })
+                .collect()
+        })
         .unwrap_or_default();
     if candidates.is_empty() && known.is_empty() {
         return None;
     }
-    // Rank BEFORE capping, online-first: this used to sort LAN
-    // candidates first and truncate to the cap, so a flood of
-    // stale/poisoned private candidates filled all 8 slots and
-    // the peer's live global candidate was dropped before the
-    // merge ever saw it. merge_ranked also drops foreign
-    // private/loopback DHT candidates, so the cap is spent
-    // only on dialable addresses.
-    let mut fresh = aether_p2p::endpoints::merge_ranked(
+    let fresh = aether_p2p::endpoints::rank_provenanced(
         candidates,
-        [],
+        now_millis,
         aether_p2p::endpoints::AddrSource::Dht,
         local_ipv4,
+        MAX_CANDIDATES_PER_PEER,
     );
-    fresh.truncate(MAX_CANDIDATES_PER_PEER);
-    let mut merged = aether_p2p::endpoints::merge_ranked(
-        fresh,
-        known,
+    let merged = aether_p2p::endpoints::rank_provenanced(
+        fresh.into_iter().chain(known),
+        now_millis,
         aether_p2p::endpoints::AddrSource::Dht,
         local_ipv4,
+        MAX_CANDIDATES_PER_PEER * 2,
     );
-    // Cap the *merged* set, not only the fresh half: the
-    // known set unioned forever (up to 128 stale globals),
-    // and a dial set that large spends the whole connect
-    // budget probing dead addresses — the fresh candidate
-    // merged ahead of them still never got a path probe.
-    // Fresh (<=8) plus the best few known fallbacks is the
-    // whole useful set; older churn falls off here instead
-    // of accumulating in the persisted known-peer entry.
-    merged.truncate(MAX_CANDIDATES_PER_PEER * 2);
     if merged.is_empty() {
         return None;
     }
@@ -1282,10 +1545,12 @@ fn merged_candidate_addr(
             addr = addr.with_relay_url(relay.clone());
         }
     }
-    for socket in merged {
-        addr = addr.with_ip_addr(socket);
+    for candidate in &merged {
+        addr = addr.with_ip_addr(candidate.addr);
     }
-    Some(addr)
+    // dial-p0: candidates travel with the address to
+    // persistence + node dial ordering.
+    Some((addr, merged))
 }
 
 /// For known peers with an expected fingerprint, read
@@ -1326,13 +1591,21 @@ async fn refresh_peer_candidates(
     // the recorded public identity; candidates stay
     // unauthenticated and the handshake still verifies, so
     // this is not a TOFU pin.
-    let peers: Vec<(String, String)> = {
-        let mut by_peer: HashMap<String, String> = HashMap::new();
-        if let Ok(fingerprints) = state.expected_fingerprints.lock() {
-            for (peer_id, fingerprint) in fingerprints.iter() {
-                by_peer.insert(peer_id.clone(), fingerprint.clone());
-            }
-        }
+    // dial-p0: unpinned peers without a recorded identity
+    // stay in the universe with fingerprint `None` (signed
+    // lookup + pending trigger still run); see
+    // `merge_refresh_peers`.
+    let peers: Vec<(String, Option<String>)> = {
+        let pinned: Vec<(String, String)> = state
+            .expected_fingerprints
+            .lock()
+            .map(|fingerprints| {
+                fingerprints
+                    .iter()
+                    .map(|(peer_id, fingerprint)| (peer_id.clone(), fingerprint.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut extra_ids: Vec<String> = Vec::new();
         if let Ok(book) = state.contact_book.lock() {
             extra_ids.extend(book.accepted_peers());
@@ -1350,31 +1623,27 @@ async fn refresh_peer_candidates(
                     .map(|contact| contact.peer_id.clone()),
             );
         }
-        for peer_id in extra_ids {
-            if by_peer.contains_key(&peer_id) {
-                continue;
-            }
-            // Declined/blocked book entries override a legacy
-            // contact row, exactly as the accepted gate does.
-            let refused = state.contact_book.lock().is_ok_and(|book| {
-                matches!(
-                    book.state(&peer_id),
-                    Some(
-                        aether_messaging::contact::ContactState::Declined
-                            | aether_messaging::contact::ContactState::Blocked
+        let extra = extra_ids
+            .into_iter()
+            .map(|peer_id| {
+                let refused = state.contact_book.lock().is_ok_and(|book| {
+                    matches!(
+                        book.state(&peer_id),
+                        Some(
+                            aether_messaging::contact::ContactState::Declined
+                                | aether_messaging::contact::ContactState::Blocked
+                        )
                     )
-                )
-            });
-            if refused {
-                continue;
-            }
-            if let Some(identity) = state.peer_public_identity(&peer_id) {
-                by_peer.insert(peer_id, identity.fingerprint());
-            }
-        }
-        by_peer.into_iter().collect()
+                });
+                let fingerprint = state
+                    .peer_public_identity(&peer_id)
+                    .map(|identity| identity.fingerprint());
+                (peer_id, fingerprint, refused)
+            })
+            .collect();
+        merge_refresh_peers(pinned, extra)
     };
-    let peers: Vec<(String, String)> = if thrifty {
+    let peers: Vec<(String, Option<String>)> = if thrifty {
         peers
             .into_iter()
             .filter(|(peer_id, _)| {
@@ -1386,6 +1655,12 @@ async fn refresh_peer_candidates(
         peers
     };
     let local_ipv4 = aether_p2p::discovery::local_ipv4_addrs();
+    // slice1: per-peer announcing sources (value id per
+    // purpose) + lookup-error flag for the anti-flap
+    // refcount. Fed per-owner, so thrifty/subset rounds
+    // are safe and lookup-error peers are excluded — an
+    // errored lookup is no evidence of absence (V4 P1).
+    let mut observed_announcing: Vec<(String, Vec<u64>, bool)> = Vec::new();
     for chunk in peers.chunks(REFRESH_CONCURRENCY) {
         let mut online_peers: Vec<String> = Vec::new();
         let mut lookups = tokio::task::JoinSet::new();
@@ -1413,34 +1688,64 @@ async fn refresh_peer_candidates(
                 // dialled the dead address forever. Signed
                 // addresses go first, rendezvous candidates
                 // after (deduplicated by the merge ranking).
-                let (presence, prekey, signed) = tokio::join!(
-                    lookup_rendezvous(
-                        &dht,
-                        &fingerprint,
-                        RendezvousPurpose::Presence,
-                        now,
-                        LOOKUP_TIMEOUT,
-                    ),
-                    lookup_rendezvous(
-                        &dht,
-                        &fingerprint,
-                        RendezvousPurpose::PrekeyBundle,
-                        now,
-                        LOOKUP_TIMEOUT,
-                    ),
+                // dial-p0: no fingerprint yet -> no rendezvous
+                // infohash can be derived, but the signed
+                // record lookup below still runs.
+                let lookup_purpose = |purpose: RendezvousPurpose| {
+                    let dht = dht.clone();
+                    let fingerprint = fingerprint.clone();
+                    async move {
+                        match &fingerprint {
+                            Some(fingerprint) => {
+                                lookup_rendezvous(&dht, fingerprint, purpose, now, LOOKUP_TIMEOUT)
+                                    .await
+                            }
+                            None => Ok(aether_p2p::RendezvousLookup::default()),
+                        }
+                    }
+                };
+                let (presence, prekey, (signed, signed_relays, signed_authored)) = tokio::join!(
+                    lookup_purpose(RendezvousPurpose::Presence),
+                    lookup_purpose(RendezvousPurpose::PrekeyBundle),
                     async {
                         match &pkarr {
-                            Some(pkarr) => pkarr
-                                .lookup_with_timeout(endpoint_id, LOOKUP_TIMEOUT)
-                                .await
-                                .into_endpoint_addr()
-                                .map(|addr| addr.ip_addrs().copied().collect::<Vec<_>>())
-                                .unwrap_or_default(),
-                            None => Vec::new(),
+                            Some(pkarr) => {
+                                let lookup =
+                                    pkarr.lookup_with_timeout(endpoint_id, LOOKUP_TIMEOUT).await;
+                                let authored = lookup.authored_at_millis();
+                                lookup
+                                    .into_endpoint_addr()
+                                    .map(|addr| {
+                                        (
+                                            addr.ip_addrs().copied().collect::<Vec<_>>(),
+                                            addr.relay_urls().cloned().collect::<Vec<_>>(),
+                                            authored,
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            }
+                            None => (Vec::new(), Vec::new(), None),
                         }
                     },
                 );
-                let mut candidates: Vec<SocketAddr> = signed;
+                // dial-p0: provenance travels with each claim;
+                // duplicates across sources are corroboration,
+                // not waste, so they are kept for the merge.
+                let mut candidates: Vec<aether_p2p::endpoints::ProvenancedCandidate> = signed
+                    .into_iter()
+                    .map(|addr| {
+                        aether_p2p::endpoints::ProvenancedCandidate::new(
+                            addr,
+                            aether_p2p::endpoints::CandidateProvenance::SignedRecord,
+                            // Authored time, not lookup time.
+                            aether_p2p::endpoints::ProvenancedCandidate::claim_observed_at(
+                                aether_p2p::endpoints::CandidateProvenance::SignedRecord,
+                                now,
+                                signed_authored,
+                            ),
+                        )
+                    })
+                    .collect();
                 // Only a rendezvous announcement is evidence
                 // the peer is online now; the signed pkarr
                 // record persists while they are offline, and
@@ -1448,38 +1753,79 @@ async fn refresh_peer_candidates(
                 // session-spawned against offline peers every
                 // refresh round.
                 let mut announcing = false;
+                // slice1: which purposes announced (value ids
+                // for the presence refcount: 1=Presence,
+                // 2=PrekeyBundle).
+                let mut announcing_sources: Vec<u64> = Vec::new();
                 let mut lookup_error = None;
-                for result in [presence, prekey] {
+                for (source, result) in [(1_u64, presence), (2_u64, prekey)] {
                     match result {
                         Ok(lookup) => {
-                            announcing |= !lookup.peers.is_empty() || !lookup.peers6.is_empty();
+                            if !lookup.peers.is_empty() || !lookup.peers6.is_empty() {
+                                announcing = true;
+                                announcing_sources.push(source);
+                            }
                             for peer in lookup.peers {
-                                let addr = SocketAddr::V4(peer);
-                                if !candidates.contains(&addr) {
-                                    candidates.push(addr);
-                                }
+                                candidates.push(aether_p2p::endpoints::ProvenancedCandidate::new(
+                                    SocketAddr::V4(peer),
+                                    aether_p2p::endpoints::CandidateProvenance::Rendezvous,
+                                    // Announce-window midpoint,
+                                    // not lookup-fresh.
+                                    aether_p2p::endpoints::ProvenancedCandidate::claim_observed_at(
+                                        aether_p2p::endpoints::CandidateProvenance::Rendezvous,
+                                        now,
+                                        None,
+                                    ),
+                                ));
                             }
                             // Dual-stack peers6 candidates join
                             // the same dial set; identity is
                             // verified in the handshake either
                             // way.
                             for peer in lookup.peers6 {
-                                let addr = SocketAddr::V6(peer);
-                                if !candidates.contains(&addr) {
-                                    candidates.push(addr);
-                                }
+                                candidates.push(aether_p2p::endpoints::ProvenancedCandidate::new(
+                                    SocketAddr::V6(peer),
+                                    aether_p2p::endpoints::CandidateProvenance::Rendezvous,
+                                    // Announce-window midpoint,
+                                    // not lookup-fresh.
+                                    aether_p2p::endpoints::ProvenancedCandidate::claim_observed_at(
+                                        aether_p2p::endpoints::CandidateProvenance::Rendezvous,
+                                        now,
+                                        None,
+                                    ),
+                                ));
                             }
                         }
                         Err(e) => lookup_error = Some(e),
                     }
                 }
-                (peer_id, endpoint_id, candidates, announcing, lookup_error)
+                (
+                    peer_id,
+                    endpoint_id,
+                    candidates,
+                    signed_relays,
+                    announcing,
+                    announcing_sources,
+                    lookup_error,
+                )
             });
         }
         while let Some(joined) = lookups.join_next().await {
-            let Ok((peer_id, endpoint_id, candidates, announcing, lookup_error)) = joined else {
+            let Ok((
+                peer_id,
+                endpoint_id,
+                candidates,
+                signed_relays,
+                announcing,
+                announcing_sources,
+                lookup_error,
+            )) = joined
+            else {
                 continue;
             };
+            // slice1: record announcing sources even when
+            // the candidate merge below is skipped.
+            observed_announcing.push((peer_id.clone(), announcing_sources, lookup_error.is_some()));
             // A pending contact (request sent, no session)
             // must keep trying to establish even when this
             // round found no candidates: the known invite
@@ -1508,15 +1854,30 @@ async fn refresh_peer_candidates(
             }
             {
                 let existing = state.peer_addr(&peer_id);
-                if let Some(addr) =
-                    merged_candidate_addr(endpoint_id, existing.as_ref(), candidates, &local_ipv4)
-                    && existing.as_ref() != Some(&addr)
+                if let Some((addr, provenanced)) = merged_candidate_addr(
+                    endpoint_id,
+                    existing.as_ref(),
+                    candidates,
+                    &local_ipv4,
+                    now,
+                )
+                // dial-p0
                 {
-                    info!(
-                        "rendezvous candidates for {peer_id} refreshed ({} dial addresses, handshake will verify)",
-                        addr.ip_addrs().count()
-                    );
-                    state.remember_peer_addr(&peer_id, &addr);
+                    // Register even when the bare set is
+                    // unchanged: provenance/age may be fresher.
+                    let mut addr = addr;
+                    for relay in signed_relays.iter().take(16) {
+                        if !addr.relay_urls().any(|known| known == relay) {
+                            addr = addr.with_relay_url(relay.clone());
+                        }
+                    }
+                    state.remember_peer_candidates(&peer_id, &addr, provenanced);
+                    if existing.as_ref() != Some(&addr) {
+                        info!(
+                            "rendezvous candidates for {peer_id} refreshed ({} dial addresses, handshake will verify)",
+                            addr.ip_addrs().count()
+                        );
+                    }
                 }
                 // The peer is announcing on the DHT (online
                 // now) but no session exists: this is the
@@ -1602,6 +1963,45 @@ async fn refresh_peer_candidates(
             );
         }
     }
+    // slice1: feed per-owner observations to the anti-flap
+    // refcount (lookup-error peers excluded). A peer
+    // missing this round but inside grace is still
+    // DHT-present: heartbeat it once more instead of
+    // flapping. Expired-after-grace peers are logged once,
+    // never faked offline in UI (heartbeats own that).
+    let _ = thrifty;
+    let (expired, grace_present) = state.rendezvous.lock().map_or_else(
+        |_| (Vec::new(), Vec::new()),
+        |mut guard| {
+            let mut expired = Vec::new();
+            let mut grace_present = Vec::new();
+            for (peer, sources, had_error) in &observed_announcing {
+                if *had_error {
+                    continue;
+                }
+                let was_present = guard.announcing_presence.is_present(peer);
+                let present = guard
+                    .announcing_presence
+                    .observe_owner_at(peer, sources, now);
+                if was_present && !present {
+                    expired.push(peer.clone());
+                } else if present && sources.is_empty() {
+                    grace_present.push(peer.clone());
+                }
+            }
+            (expired, grace_present)
+        },
+    );
+    for peer in &expired {
+        info!("rendezvous presence expired after grace for {peer}");
+    }
+    if !grace_present.is_empty() {
+        crate::contact_presence::send_presence_heartbeats_to(
+            state,
+            &grace_present,
+            crate::contact_presence::current_presence_state(),
+        );
+    }
 }
 
 /// Ask a peer for a fresh prekey bundle over the direct
@@ -1644,8 +2044,13 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
         // bundle fetch is pre-session bootstrap, and a
         // direct-only fetch never lands behind CGNAT.
         Ok(bytes) => {
-            state.send_envelope(&addr, &bytes)
-                || crate::relay_forward_app::send_bootstrap_via_relay(state, peer_id, &bytes)
+            // slice2: prekey-bundle swarm purpose.
+            state.send_envelope_with(
+                &addr,
+                &bytes,
+                aether_p2p::ChannelPurpose::SwarmSync,
+                aether_p2p::DialIntent::Background,
+            ) || crate::relay_forward_app::send_bootstrap_via_relay(state, peer_id, &bytes)
         }
         Err(_) => false,
     };
@@ -1752,10 +2157,18 @@ pub async fn handle_frame(
                     // queueing a send request for that same task
                     // and awaiting it deadlocked for the full
                     // timeout — the bundle response never left.
-                    let direct =
-                        tokio::time::timeout(Duration::from_secs(8), node.send_to(addr, &bytes))
-                            .await
-                            .is_ok_and(|result| result.is_ok());
+                    let direct = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        // slice2: bundle request swarm purpose.
+                        node.send_to_with(
+                            addr,
+                            &bytes,
+                            aether_p2p::ChannelPurpose::SwarmSync,
+                            aether_p2p::DialIntent::Background,
+                        ),
+                    )
+                    .await
+                    .is_ok_and(|result| result.is_ok());
                     if !direct {
                         crate::relay_forward_app::send_bootstrap_via_relay(state, &peer_id, &bytes);
                     }
@@ -1944,11 +2357,31 @@ mod tests {
 
     #[test]
     fn merged_candidates_put_fresh_ahead_of_stale_and_cap_poison() {
+        // dial-p0: candidates carry provenance + age.
+        fn provenanced(addrs: Vec<SocketAddr>) -> Vec<aether_p2p::endpoints::ProvenancedCandidate> {
+            addrs
+                .into_iter()
+                .map(|addr| {
+                    aether_p2p::endpoints::ProvenancedCandidate::new(
+                        addr,
+                        aether_p2p::endpoints::CandidateProvenance::Rendezvous,
+                        10_000_000,
+                    )
+                })
+                .collect()
+        }
         let endpoint_id: iroh::EndpointId = "55".repeat(32).parse().unwrap();
         let stale: SocketAddr = "93.184.216.34:11111".parse().unwrap();
         let existing = iroh::EndpointAddr::new(endpoint_id).with_ip_addr(stale);
         let fresh: SocketAddr = "93.184.216.34:42420".parse().unwrap();
-        let merged = merged_candidate_addr(endpoint_id, Some(&existing), vec![fresh], &[]).unwrap();
+        let (merged, _) = merged_candidate_addr(
+            endpoint_id,
+            Some(&existing),
+            provenanced(vec![fresh]),
+            &[],
+            10_000_000,
+        )
+        .unwrap();
         let addrs: Vec<SocketAddr> = merged.ip_addrs().copied().collect();
         assert_eq!(addrs[0], fresh, "fresh endpoint dials first");
         assert!(addrs.contains(&stale), "known address kept as fallback");
@@ -1957,7 +2390,14 @@ mod tests {
         let poison: Vec<SocketAddr> = (0..64u16)
             .map(|i| SocketAddr::from((std::net::Ipv4Addr::new(93, 184, 216, 35), 20_000 + i)))
             .collect();
-        let merged = merged_candidate_addr(endpoint_id, Some(&existing), poison, &[]).unwrap();
+        let (merged, _) = merged_candidate_addr(
+            endpoint_id,
+            Some(&existing),
+            provenanced(poison),
+            &[],
+            10_000_000,
+        )
+        .unwrap();
         assert!(merged.ip_addrs().count() <= MAX_CANDIDATES_PER_PEER + 1);
         assert!(merged.ip_addrs().any(|addr| *addr == stale));
         // Known-set flood: 128 stale globals must not
@@ -1969,11 +2409,18 @@ mod tests {
                 42420,
             )));
         }
-        let merged = merged_candidate_addr(endpoint_id, Some(&flooded), vec![fresh], &[]).unwrap();
+        let (merged, _) = merged_candidate_addr(
+            endpoint_id,
+            Some(&flooded),
+            provenanced(vec![fresh]),
+            &[],
+            10_000_000,
+        )
+        .unwrap();
         assert!(merged.ip_addrs().count() <= MAX_CANDIDATES_PER_PEER * 2);
         assert!(merged.ip_addrs().any(|addr| *addr == fresh));
         // Nothing dialable: no fake address remembered.
-        assert!(merged_candidate_addr(endpoint_id, None, Vec::new(), &[]).is_none());
+        assert!(merged_candidate_addr(endpoint_id, None, Vec::new(), &[], 10_000_000).is_none());
         // LAN-poison flood must not evict the live global
         // candidate from the cap (rank before truncate).
         let mut flood: Vec<SocketAddr> = (0..64u16)
@@ -1981,11 +2428,41 @@ mod tests {
             .collect();
         flood.push(fresh);
         let local = vec![std::net::Ipv4Addr::new(192, 168, 0, 5)];
-        let merged = merged_candidate_addr(endpoint_id, Some(&existing), flood, &local).unwrap();
+        let (merged, _) = merged_candidate_addr(
+            endpoint_id,
+            Some(&existing),
+            provenanced(flood),
+            &local,
+            10_000_000,
+        )
+        .unwrap();
         assert_eq!(
             merged.ip_addrs().next(),
             Some(&fresh),
             "global candidate survives LAN flood and dials first"
+        );
+    }
+
+    // dial-p0 test
+    #[test]
+    fn unpinned_peer_without_identity_still_refreshes() {
+        let peers = merge_refresh_peers(
+            vec![("pinned".to_string(), "aa".repeat(32))],
+            vec![
+                ("unpinned-known".to_string(), Some("bb".repeat(32)), false),
+                ("unpinned-unknown".to_string(), None, false),
+                ("refused".to_string(), None, true),
+                ("pinned".to_string(), None, false),
+            ],
+        );
+        assert_eq!(peers.len(), 3);
+        assert!(peers.contains(&("unpinned-unknown".to_string(), None)));
+        assert!(!peers.iter().any(|(peer, _)| peer == "refused"));
+        // Pinned fingerprint wins over the extra entry.
+        assert!(
+            peers
+                .iter()
+                .any(|(peer, fp)| peer == "pinned" && fp.as_deref() == Some(&*"aa".repeat(32)))
         );
     }
 

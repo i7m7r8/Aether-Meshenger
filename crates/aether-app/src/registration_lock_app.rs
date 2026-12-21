@@ -27,6 +27,34 @@ use crate::{AppState, AppWindow, is_bn, now_millis, tr};
 /// Encrypted-store app-state key for the record.
 pub const APP_STATE_REGISTRATION_LOCK: &str = "registration_lock";
 
+/// slice13 F7: alphanumeric toggle preference, persisted
+/// separately so flipping it before setting a PIN survives
+/// reopen/restart. It never relabels an existing PIN record.
+const APP_STATE_ALPHANUMERIC_PREF: &str = "registration_lock_alphanumeric_pref";
+
+fn alphanumeric_pref(state: &AppState) -> Option<bool> {
+    state
+        .store
+        .get_app_state::<bool>(APP_STATE_ALPHANUMERIC_PREF)
+        .ok()
+        .flatten()
+}
+
+fn save_alphanumeric_pref(state: &AppState, alphanumeric: bool) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_ALPHANUMERIC_PREF, &alphanumeric)
+    {
+        warn!("could not save alphanumeric preference: {e}");
+    }
+}
+
+/// Toggle value to show: stored preference wins, else the
+/// existing record's kind, else numeric.
+fn resolve_alphanumeric(pref: Option<bool>, record: Option<&RegistrationLockRecord>) -> bool {
+    pref.unwrap_or_else(|| record.is_some_and(|r| r.alphanumeric))
+}
+
 /// One Argon2 PIN verification at a time (same reason as
 /// the screen lock's guard): a double submit must not
 /// double-count lockout failures or keep a second PIN copy.
@@ -82,11 +110,15 @@ pub fn record_from_backup_tables(
     record.gates_registration().then_some(record)
 }
 
-fn refresh_ui(app: &AppWindow, state: &AppState) {
+// slice13: pub(crate) for settings rehydrate on open (F6).
+pub(crate) fn refresh_ui(app: &AppWindow, state: &AppState) {
     let record = load_record(state);
     app.set_reg_lock_has_pin(record.is_some());
     app.set_reg_lock_enabled(record.as_ref().is_some_and(|r| r.lock_enabled));
-    app.set_reg_lock_alphanumeric(record.as_ref().is_some_and(|r| r.alphanumeric));
+    app.set_reg_lock_alphanumeric(resolve_alphanumeric(
+        alphanumeric_pref(state),
+        record.as_ref(),
+    ));
     app.set_reg_lock_reminders(record.as_ref().is_none_or(|r| r.reminders_enabled));
     app.set_reg_lock_reminder_due(
         record
@@ -179,6 +211,16 @@ fn wrong_pin_status(app: &AppWindow, state: &AppState, outcome: Option<PinAttemp
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     refresh_ui(app, state);
+
+    // slice13 F7: alphanumeric toggle persists immediately.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_reg_lock_alphanumeric_changed(move |alphanumeric| {
+        save_alphanumeric_pref(&state_clone, alphanumeric);
+        if let Some(app) = weak.upgrade() {
+            refresh_ui(&app, &state_clone);
+        }
+    });
 
     // Lock toggle: enabling needs a PIN; disabling needs the
     // current PIN (verified, lockout counts).
@@ -289,6 +331,9 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
                     match result {
                         Ok(record) => {
                             save_record(&state, &record);
+                            // slice13 F7: preference follows the
+                            // PIN kind actually saved.
+                            save_alphanumeric_pref(&state, record.alphanumeric);
                             app.set_reg_lock_current_pin(SharedString::default());
                             app.set_reg_lock_new_pin(SharedString::default());
                             app.set_reg_lock_confirm_pin(SharedString::default());
@@ -397,4 +442,17 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         app.set_reg_lock_reminder_pin(SharedString::default());
         refresh_ui(&app, &state_clone);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // slice13 F7: stored preference wins over record kind.
+    #[test]
+    fn alphanumeric_pref_resolution() {
+        assert!(resolve_alphanumeric(Some(true), None));
+        assert!(!resolve_alphanumeric(Some(false), None));
+        assert!(!resolve_alphanumeric(None, None));
+    }
 }

@@ -448,6 +448,9 @@ pub fn start_push(state: &Arc<AppState>) {
     // REGISTER broadcast failed, NEW_ENDPOINT never arrived,
     // or the distributor later unregistered us — the user had
     // to find Settings and tap Register by hand.
+    // slice10: rotation re-exchange / key-watch / wake-mode
+    // tasks + announcement presence poller.
+    start_slice10_tasks(state);
     let state_clone = state.clone();
     state.runtime.spawn(async move {
         push_registration_supervisor(&state_clone).await;
@@ -861,6 +864,28 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
                 let _ = call_gms_connector_bool("unregister", &vapid_public, &subtype);
             }
         }
+        // slice10: peers must stop pinging/watching a dead
+        // endpoint: revoke leases + exchange the cleared
+        // endpoint before clearing local state.
+        send_key_watch_revoke(&state_clone);
+        {
+            let old_endpoint =
+                our_gms_push_endpoint(&state_clone).or_else(|| our_push_endpoint(&state_clone));
+            if old_endpoint.is_some() {
+                let _ = state_clone.push.bump_endpoint_generation();
+                let peers = accepted_peer_ids(&state_clone);
+                let mut transport = AppExchangeTransport {
+                    state: &state_clone,
+                };
+                let _ = aether_push::drive_rotation(
+                    &mut transport,
+                    &peers,
+                    state_clone.push.endpoint_generation(),
+                    None,
+                    crate::now_millis(),
+                );
+            }
+        }
         if let Err(e) = state_clone.push.clear_gms_registration() {
             warn!("push: could not clear the GMS registration: {e}");
         }
@@ -884,11 +909,17 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
     // decrypt under our subscription keys).
     match event {
         PushEvent::GmsToken { token } => {
+            // slice10: capture the old endpoint first so a
+            // rotated token triggers re-exchange to contacts.
+            let old_endpoint = our_gms_push_endpoint(state);
             match state.push.set_gms_token(&token) {
-                Ok(endpoint) => info!(
-                    "push: registered with Google Play services ({})",
-                    endpoint.describe()
-                ),
+                Ok(endpoint) => {
+                    info!(
+                        "push: registered with Google Play services ({})",
+                        endpoint.describe()
+                    );
+                    on_endpoint_rotated(state, old_endpoint.as_ref(), Some(&endpoint));
+                }
                 Err(e) => warn!("push: GMS token unusable, not storing it: {e}"),
             }
             return;
@@ -945,11 +976,14 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
             let Some(distributor) = state.push.registration_distributor() else {
                 return;
             };
+            let old_endpoint = our_push_endpoint(state);
             match state
                 .push
                 .set_unifiedpush_registration(&event_token, &distributor, &endpoint)
             {
                 Ok(published) => {
+                    // slice10: re-exchange on rotation.
+                    on_endpoint_rotated(state, old_endpoint.as_ref(), Some(&published));
                     info!(
                         "push: registered with {distributor} ({})",
                         published.describe()
@@ -1075,6 +1109,15 @@ async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether
         match kind {
             aether_push::WakeKind::Call => "call",
             aether_push::WakeKind::Message => "message",
+            // slice10: key-watch wake; WakeFetch polls the
+            // first-contact inbox (and dials the watcher, an
+            // accepted contact, harmlessly).
+            aether_push::WakeKind::FirstContact => "first-contact",
+            // slice10: transfer wake; WakeFetch dials the
+            // waker so the sealed transfer session resumes.
+            // Non-accepted senders are already blocked above
+            // (only Message gets the bootstrap allowance).
+            aether_push::WakeKind::Transfer => "transfer",
         }
     );
     let _ = state
@@ -2664,10 +2707,15 @@ pub fn register_push_natives() {
     if PUSH_NATIVES_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    // Latch only on success (slice12 ensure pattern): a
+    // failure before the activity/VM exists must retry on
+    // the next call, not disable push natives forever.
     let Some(app) = crate::android::android_app() else {
+        PUSH_NATIVES_REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
         return;
     };
     let Some(vm) = crate::android::java_vm(&app) else {
+        PUSH_NATIVES_REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
         return;
     };
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
@@ -2842,6 +2890,7 @@ pub fn register_push_natives() {
         Ok(())
     });
     if let Err(error) = outcome {
+        PUSH_NATIVES_REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
         warn!("push: registering PushReceiver natives failed: {error}");
     }
 }
@@ -3752,6 +3801,710 @@ extern "system" fn notification_open_contacts_native(
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+// ---------------------------------------------------------------------------
+// slice10: endpoint rotation re-exchange, volunteer key-watch,
+// wake-kind metadata mode. Pure cores live in
+// `aether_push::{rotation, watch, unifiedpush}`; this is the
+// app wiring: sealed custom frames to accepted contacts, the
+// watcher DHT slot probe, and the Settings toggles. Push
+// tokens/endpoints are never logged (describe() only).
+// ---------------------------------------------------------------------------
+
+/// slice10: sealed frame kind for a key-watch lease.
+pub const KEY_WATCH_LEASE_KIND: &str = "key_watch_lease";
+/// slice10: sealed frame kind for a key-watch revocation.
+pub const KEY_WATCH_REVOKE_KIND: &str = "key_watch_revoke";
+const APP_STATE_EXCHANGE_BOOK: &str = "push_exchange_book_v1";
+const APP_STATE_KEY_WATCH_LEASES: &str = "key_watch_leases_v1";
+/// slice10 completion: persisted revocation memory, so a
+/// replayed pre-revoke lease stays refused after a restart.
+const APP_STATE_KEY_WATCH_REVOKED: &str = "key_watch_revoked_v1";
+
+fn slice10_settings(state: &AppState) -> (bool, bool, bool, bool) {
+    state
+        .extra_settings
+        .lock()
+        .map_or((false, false, false, true), |guard| {
+            (
+                guard.key_watch_owner,
+                guard.key_watch_volunteer,
+                guard.wake_kind_opaque,
+                guard.endpoint_exchange_share,
+            )
+        })
+}
+
+/// slice10: apply the wake-kind mode setting to the manager.
+pub fn apply_wake_kind_mode(state: &AppState) {
+    let (_, _, opaque, _) = slice10_settings(state);
+    state.push.set_wake_kind_mode(if opaque {
+        aether_push::WakeKindMode::Opaque
+    } else {
+        aether_push::WakeKindMode::Distinct
+    });
+}
+
+fn accepted_peer_ids(state: &AppState) -> Vec<String> {
+    let mut peers: Vec<String> = state
+        .contact_book
+        .lock()
+        .map(|book| book.accepted_peers())
+        .unwrap_or_default();
+    if let Ok(contacts) = state.store.list_contacts() {
+        for contact in contacts {
+            if !contact.blocked
+                && crate::peer_is_accepted_contact(state, &contact.peer_id)
+                && !peers.contains(&contact.peer_id)
+            {
+                peers.push(contact.peer_id.clone());
+            }
+        }
+    }
+    peers.retain(|peer_id| peer_id != &state.local_peer_id);
+    peers
+}
+
+/// slice10: queue one sealed custom frame to a peer
+/// (id-only address fallback, same as contact/presence).
+fn send_sealed_frame(
+    state: &AppState,
+    peer_id: &str,
+    frame: aether_messaging::envelope::CustomFrame,
+) -> bool {
+    let addr = match state.peer_addr(peer_id) {
+        Some(addr) => addr,
+        None => match peer_id.parse::<iroh::EndpointId>() {
+            Ok(id) => iroh::EndpointAddr::new(id),
+            Err(_) => return false,
+        },
+    };
+    let conversation_id = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.get(peer_id).map(|entry| entry.conversation_id))
+        .unwrap_or_else(Uuid::now_v7);
+    state
+        .node_tx
+        .try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame,
+        })
+        .is_ok()
+}
+
+struct AppExchangeTransport<'a> {
+    state: &'a AppState,
+}
+
+impl aether_push::ExchangeTransport for AppExchangeTransport<'_> {
+    fn send_exchange(&mut self, peer_id: &str, exchange: &aether_push::EndpointExchange) -> bool {
+        let Ok(payload_json) = exchange.to_payload_json() else {
+            return false;
+        };
+        send_sealed_frame(
+            self.state,
+            peer_id,
+            aether_messaging::envelope::CustomFrame {
+                kind: aether_push::ENDPOINT_EXCHANGE_KIND.to_string(),
+                payload_json,
+            },
+        )
+    }
+
+    fn send_wake(&mut self, _endpoint: &PushEndpoint, _kind: aether_push::WakeKind) -> bool {
+        // Wakes go through PushManager::wake_endpoint (async,
+        // throttled); the sync transport seam is only for the
+        // exchange half in production.
+        false
+    }
+}
+
+/// slice10: exchange our current endpoint (GMS first — it is
+/// the one with no public carrier — else UnifiedPush) with
+/// the given peers at the current generation.
+pub fn exchange_endpoint_to_peers(state: &AppState, peers: &[String]) {
+    // R3 P1: endpoint exchange (GMS wake keys to accepted
+    // contacts) is disclosed in Settings and can be turned
+    // off; off means contacts keep whatever endpoint they
+    // already hold and rotation no longer heals them.
+    if !slice10_settings(state).3 {
+        return;
+    }
+    let endpoint = our_gms_push_endpoint(state).or_else(|| our_push_endpoint(state));
+    let mut transport = AppExchangeTransport { state };
+    let report = aether_push::drive_rotation(
+        &mut transport,
+        peers,
+        state.push.endpoint_generation(),
+        endpoint.as_ref(),
+        crate::now_millis(),
+    );
+    if report.exchanged > 0 || report.failed > 0 {
+        info!(
+            "push: endpoint exchange queued to {} peer(s), {} failed (periodic round heals)",
+            report.exchanged, report.failed
+        );
+    }
+}
+
+/// slice10: one peer just became accepted: exchange endpoint
+/// + (when opted in) key-watch lease with them at once.
+pub fn on_contact_accepted(state: &AppState, peer_id: &str) {
+    exchange_endpoint_to_peers(state, &[peer_id.to_string()]);
+    let (owner_opt_in, _, _, _) = slice10_settings(state);
+    if owner_opt_in {
+        send_key_watch_lease(state, &[peer_id.to_string()]);
+    }
+}
+
+/// slice10: an endpoint rotated (GMS token / UnifiedPush
+/// re-issue / cleared): bump the generation and re-exchange
+/// with every accepted contact, so nobody keeps pinging the
+/// dead token. No-op when nothing actually changed.
+pub fn on_endpoint_rotated(
+    state: &Arc<AppState>,
+    old: Option<&PushEndpoint>,
+    new: Option<&PushEndpoint>,
+) {
+    if !aether_push::is_rotation(old, new) {
+        return;
+    }
+    match state.push.bump_endpoint_generation() {
+        Ok(generation) => info!("push: endpoint rotated; generation {generation}"),
+        Err(e) => warn!("push: could not persist endpoint generation: {e}"),
+    }
+    let peers = accepted_peer_ids(state);
+    exchange_endpoint_to_peers(state, &peers);
+    // A lease naming the old endpoint is stale: refresh it
+    // in the same round when the owner opted in.
+    let (owner_opt_in, _, _, _) = slice10_settings(state);
+    if owner_opt_in {
+        send_key_watch_lease(state, &peers);
+    }
+}
+
+fn clear_peer_push_endpoint(state: &Arc<AppState>, peer_id: &str) {
+    state.push.remove_peer_endpoint(peer_id);
+    if let Ok(Some(mut contact)) = state.store.get_contact(peer_id) {
+        contact.push_endpoint = None;
+        if let Err(e) = state.store.put_contact(&contact) {
+            warn!("push: could not clear {peer_id}'s push endpoint: {e}");
+        }
+    }
+}
+
+/// slice10: sign + send a fresh key-watch lease to peers.
+/// The lease endpoint is our published UnifiedPush/embedded
+/// endpoint when present (wake-only capability), else GMS.
+pub fn send_key_watch_lease(state: &AppState, peers: &[String]) {
+    let Some(endpoint) = our_push_endpoint(state).or_else(|| our_gms_push_endpoint(state)) else {
+        return;
+    };
+    let Ok(identity) = state.identity.identity() else {
+        return;
+    };
+    let mut nonce = [0u8; 16];
+    use rand::TryRng as _;
+    if rand::rngs::SysRng.try_fill_bytes(&mut nonce).is_err() {
+        return;
+    }
+    let lease = match aether_push::KeyWatchLease::sign(
+        &identity,
+        &state.local_peer_id,
+        &endpoint,
+        crate::now_millis(),
+        nonce,
+    ) {
+        Ok(lease) => lease,
+        Err(e) => {
+            warn!("push: could not sign key-watch lease: {e}");
+            return;
+        }
+    };
+    let Ok(payload_json) = serde_json::to_string(&lease) else {
+        return;
+    };
+    let mut sent = 0usize;
+    for peer_id in peers {
+        if send_sealed_frame(
+            state,
+            peer_id,
+            aether_messaging::envelope::CustomFrame {
+                kind: KEY_WATCH_LEASE_KIND.to_string(),
+                payload_json: payload_json.clone(),
+            },
+        ) {
+            sent += 1;
+        }
+    }
+    if sent > 0 {
+        info!("push: key-watch lease sent to {sent} accepted contact(s)");
+    }
+}
+
+/// slice10: owner opt-out / notifications off: signed
+/// revocation to every accepted contact. Best-effort
+/// delivery; lease expiry bounds a lost revocation.
+pub fn send_key_watch_revoke(state: &AppState) {
+    let Ok(identity) = state.identity.identity() else {
+        return;
+    };
+    let revoke = aether_push::KeyWatchRevoke::sign(&identity, crate::now_millis());
+    let Ok(payload_json) = serde_json::to_string(&revoke) else {
+        return;
+    };
+    for peer_id in accepted_peer_ids(state) {
+        send_sealed_frame(
+            state,
+            &peer_id,
+            aether_messaging::envelope::CustomFrame {
+                kind: KEY_WATCH_REVOKE_KIND.to_string(),
+                payload_json: payload_json.clone(),
+            },
+        );
+    }
+    info!("push: key-watch revocation sent to accepted contacts");
+}
+
+fn key_watcher() -> &'static std::sync::Mutex<aether_push::KeyWatcher> {
+    static WATCHER: std::sync::OnceLock<std::sync::Mutex<aether_push::KeyWatcher>> =
+        std::sync::OnceLock::new();
+    WATCHER.get_or_init(|| std::sync::Mutex::new(aether_push::KeyWatcher::new()))
+}
+
+fn persist_watcher_leases(state: &AppState) {
+    let (leases, revoked) = key_watcher().lock().map_or_else(
+        |_| (Vec::new(), Vec::new()),
+        |mut watcher| {
+            (
+                watcher.poll_plan(crate::now_millis()),
+                watcher.revoked_snapshot(),
+            )
+        },
+    );
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_KEY_WATCH_LEASES, &leases)
+    {
+        warn!("push: could not persist key-watch leases: {e}");
+    }
+    // slice10 completion: revocation memory persists with
+    // the leases (same encrypted store), or a restart
+    // forgot the revocation and a replayed pre-revoke
+    // lease was accepted again.
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_KEY_WATCH_REVOKED, &revoked)
+    {
+        warn!("push: could not persist key-watch revocations: {e}");
+    }
+}
+
+fn load_watcher_leases(state: &AppState) {
+    // slice10 completion: restore revocation memory first,
+    // even when volunteering is currently off — re-opting
+    // in later must not resurrect a revoked lease replay.
+    let revoked: Vec<(String, u64)> = state
+        .store
+        .get_app_state(APP_STATE_KEY_WATCH_REVOKED)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if !revoked.is_empty()
+        && let Ok(mut watcher) = key_watcher().lock()
+    {
+        watcher.restore_revoked(revoked);
+    }
+    let (_, volunteer, _, _) = slice10_settings(state);
+    if !volunteer {
+        return;
+    }
+    let leases: Vec<aether_push::KeyWatchLease> = state
+        .store
+        .get_app_state(APP_STATE_KEY_WATCH_LEASES)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let now = crate::now_millis();
+    // R3: persisted leases are re-verified on load against
+    // the owner's known public identity and accepted-contact
+    // status — the encrypted store is not a trust shortcut
+    // (a restored/tampered backup must not resurrect leases).
+    let identities = state
+        .peer_identities
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    if let Ok(mut watcher) = key_watcher().lock() {
+        for lease in leases {
+            let owner = identities
+                .iter()
+                .find(|(_, identity)| identity.fingerprint() == lease.owner_fingerprint);
+            let Some((peer_id, identity)) = owner else {
+                warn!("push: dropping persisted key-watch lease with unknown owner");
+                continue;
+            };
+            if !crate::peer_is_accepted_contact(state, peer_id)
+                || lease.verify(identity, now).is_err()
+            {
+                warn!("push: dropping persisted key-watch lease that fails re-verification");
+                continue;
+            }
+            watcher.accept_lease(lease, now);
+        }
+    }
+}
+
+/// slice10: handle endpoint-exchange / key-watch frames.
+/// Returns true when the kind was ours. Every path requires
+/// an accepted contact: endpoint wake keys and watch leases
+/// are never accepted from strangers.
+pub fn handle_frame(
+    state: &Arc<AppState>,
+    peer: &str,
+    custom: &aether_messaging::envelope::CustomFrame,
+) -> bool {
+    match custom.kind.as_str() {
+        aether_push::ENDPOINT_EXCHANGE_KIND => {
+            if !crate::peer_is_accepted_contact(state, peer) {
+                return true;
+            }
+            let Some(exchange) =
+                aether_push::EndpointExchange::from_payload_json(&custom.payload_json)
+            else {
+                warn!("push: malformed endpoint exchange from {peer}; dropped");
+                return true;
+            };
+            let canonical = state.session.canonical_identity(peer);
+            let mut book: aether_push::ExchangeBook = state
+                .store
+                .get_app_state(APP_STATE_EXCHANGE_BOOK)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            // slice10 completion: equal-generation tie-break
+            // on the frame stamp heals a peer reinstall
+            // (counter restarted); a far-future stamp is
+            // refused so it cannot pin the book and block
+            // every later same-generation frame.
+            if exchange.sent_millis > crate::now_millis() + 5 * 60 * 1_000
+                || !book.apply_stamped(&canonical, exchange.generation, exchange.sent_millis)
+            {
+                // Stale/replayed pre-rotation frame: never
+                // roll back to a dead token.
+                return true;
+            }
+            if let Err(e) = state.store.put_app_state(APP_STATE_EXCHANGE_BOOK, &book) {
+                warn!("push: could not persist exchange book: {e}");
+            }
+            match exchange.endpoint() {
+                Some(Some(endpoint)) => {
+                    info!(
+                        "push: {peer} endpoint updated via exchange ({})",
+                        endpoint.describe()
+                    );
+                    note_peer_push_endpoint(state, &canonical, &endpoint);
+                }
+                Some(None) => clear_peer_push_endpoint(state, &canonical),
+                None => warn!("push: endpoint exchange from {peer} malformed; dropped"),
+            }
+            true
+        }
+        KEY_WATCH_LEASE_KIND => {
+            let (_, volunteer, _, _) = slice10_settings(state);
+            if !volunteer || !crate::peer_is_accepted_contact(state, peer) {
+                return true;
+            }
+            let Ok(lease) =
+                serde_json::from_str::<aether_push::KeyWatchLease>(&custom.payload_json)
+            else {
+                warn!("push: malformed key-watch lease from {peer}; dropped");
+                return true;
+            };
+            let canonical = state.session.canonical_identity(peer);
+            let owner = state.peer_identities.lock().ok().and_then(|identities| {
+                identities
+                    .get(&canonical)
+                    .or_else(|| identities.get(peer))
+                    .cloned()
+            });
+            let Some(owner) = owner else {
+                warn!("push: key-watch lease from {peer} without known identity; dropped");
+                return true;
+            };
+            if let Err(e) = lease.verify(&owner, crate::now_millis()) {
+                warn!("push: key-watch lease from {peer} refused: {e}");
+                return true;
+            }
+            let accepted = key_watcher()
+                .lock()
+                .is_ok_and(|mut watcher| watcher.accept_lease(lease, crate::now_millis()));
+            if accepted {
+                persist_watcher_leases(state);
+                info!("push: watching first-contact inbox for {peer} (key-watch lease)");
+            }
+            true
+        }
+        KEY_WATCH_REVOKE_KIND => {
+            if !crate::peer_is_accepted_contact(state, peer) {
+                return true;
+            }
+            let Ok(revoke) =
+                serde_json::from_str::<aether_push::KeyWatchRevoke>(&custom.payload_json)
+            else {
+                return true;
+            };
+            let canonical = state.session.canonical_identity(peer);
+            let owner = state.peer_identities.lock().ok().and_then(|identities| {
+                identities
+                    .get(&canonical)
+                    .or_else(|| identities.get(peer))
+                    .cloned()
+            });
+            if let Some(owner) = owner
+                && revoke.verify(&owner).is_ok()
+            {
+                if let Ok(mut watcher) = key_watcher().lock() {
+                    watcher.revoke(&revoke.owner_fingerprint, revoke.revoked_millis);
+                }
+                persist_watcher_leases(state);
+                info!("push: key-watch revoked by {peer}; watching stopped");
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// slice10: watcher poll round — probe each leased owner's
+/// fingerprint-derived inbox slots on the public DHT and
+/// fire a wake-only ping on a genuinely new sealed deposit.
+/// The watcher hashes sealed bytes for dedupe and drops
+/// them; it cannot unseal and never logs them.
+async fn key_watch_poll_round(state: &Arc<AppState>) {
+    let (_, volunteer, _, _) = slice10_settings(state);
+    if !volunteer || !state.dht_enabled() {
+        return;
+    }
+    // Signalling-tier gate: power-saver / critical battery
+    // volunteers do not poll (battery policy owns the tier).
+    let may_help = state
+        .node_schedule
+        .lock()
+        .is_ok_and(|schedule| schedule.may_help_signalling);
+    if !may_help {
+        return;
+    }
+    let now = crate::now_millis();
+    let leases = key_watcher()
+        .lock()
+        .map(|mut watcher| watcher.poll_plan(now))
+        .unwrap_or_default();
+    if leases.is_empty() {
+        return;
+    }
+    let Some(dht) = crate::rendezvous_app::dht_client(state) else {
+        return;
+    };
+    // slice10 completion (cadence): probe leases in
+    // parallel. Sequential probing capped the round at
+    // leases x 8 s (16 x 8 s = 128 s > the 90 s poll
+    // cadence, so later leases starved and the round
+    // overran its own interval); concurrent probes bound
+    // the round by one probe timeout. Observe/wake then
+    // run per lease as before (wake throttling is inside
+    // PushManager, per owner).
+    let mut probes = Vec::new();
+    for lease in leases {
+        let dht = dht.clone();
+        probes.push(tokio::spawn(async move {
+            let fetches = aether_messaging::first_contact_dht::poll_inbox(
+                &dht,
+                &lease.owner_fingerprint,
+                now,
+                std::time::Duration::from_secs(8),
+            )
+            .await
+            .ok()?;
+            let mut hashes = Vec::new();
+            let mut complete = true;
+            for fetch in fetches {
+                match fetch.fetch {
+                    aether_messaging::first_contact_dht::ChunkedFetch::Found {
+                        payload, ..
+                    } => {
+                        // Header stamp only (plaintext metadata,
+                        // no unsealing): baseline race fix.
+                        let created = aether_messaging::first_contact_dht::parse_deposit_header(
+                            &payload, now,
+                        )
+                        .map_or(0, |header| header.created_millis);
+                        hashes.push((aether_push::deposit_hash(&payload), created));
+                    }
+                    aether_messaging::first_contact_dht::ChunkedFetch::TimedOut => {
+                        complete = false;
+                    }
+                    // NotFound / Invalid (squatter garbage) are
+                    // complete answers for that slot: garbage
+                    // never wakes the owner.
+                    _ => {}
+                }
+            }
+            Some((lease, hashes, complete))
+        }));
+    }
+    for probe in probes {
+        let Ok(Some((lease, hashes, complete))) = probe.await else {
+            continue;
+        };
+        let action = key_watcher()
+            .lock()
+            .map_or(aether_push::WatchAction::None, |mut watcher| {
+                watcher.observe(&lease.owner_fingerprint, &hashes, complete, now)
+            });
+        if let aether_push::WatchAction::Wake { owner_fingerprint } = action
+            && let Some(endpoint) = lease.endpoint()
+        {
+            info!("push: key-watch saw a new first-contact deposit; waking owner");
+            let _ = state
+                .push
+                .wake_endpoint(
+                    &owner_fingerprint,
+                    &endpoint,
+                    &state.local_peer_id,
+                    aether_push::WakeKind::FirstContact,
+                )
+                .await;
+        }
+    }
+    persist_watcher_leases(state);
+}
+
+/// slice10: background tasks — wake-mode apply, periodic
+/// endpoint re-exchange, owner lease refresh/rotation,
+/// watcher polling. Started once from [`start_push`].
+pub fn start_slice10_tasks(state: &Arc<AppState>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    apply_wake_kind_mode(state);
+    load_watcher_leases(state);
+    crate::contact_presence::start_announcement_poller(state.clone());
+    // slice1: wiring evidence consumed, not dead API.
+    tracing::info!(
+        "announcement presence poller started: {}",
+        crate::contact_presence::announcement_poller_started()
+    );
+    let state = state.clone();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        let mut last_exchange_millis = 0u64;
+        let mut last_lease_millis = 0u64;
+        let mut last_poll_millis = 0u64;
+        let mut was_owner_opt_in = false;
+        loop {
+            let now = crate::now_millis();
+            apply_wake_kind_mode(&state);
+            let (owner_opt_in, volunteer, _, _) = slice10_settings(&state);
+            if was_owner_opt_in && !owner_opt_in {
+                send_key_watch_revoke(&state);
+            }
+            was_owner_opt_in = owner_opt_in;
+            if !volunteer
+                && key_watcher()
+                    .lock()
+                    .is_ok_and(|watcher| !watcher.is_empty())
+            {
+                if let Ok(mut watcher) = key_watcher().lock() {
+                    watcher.clear();
+                }
+                persist_watcher_leases(&state);
+            }
+            // Periodic re-exchange (first round at startup
+            // heals rotations missed while a peer was away).
+            if now.saturating_sub(last_exchange_millis) >= aether_push::ENDPOINT_REEXCHANGE_MILLIS
+                || last_exchange_millis == 0
+            {
+                last_exchange_millis = now;
+                let peers = accepted_peer_ids(&state);
+                if !peers.is_empty() {
+                    exchange_endpoint_to_peers(&state, &peers);
+                }
+            }
+            // Owner lease refresh/rotation.
+            if owner_opt_in
+                && (last_lease_millis == 0
+                    || now.saturating_sub(last_lease_millis)
+                        >= aether_push::KEY_WATCH_REFRESH_MILLIS)
+            {
+                last_lease_millis = now;
+                let peers = accepted_peer_ids(&state);
+                if !peers.is_empty() {
+                    send_key_watch_lease(&state, &peers);
+                }
+            }
+            if now.saturating_sub(last_poll_millis) >= aether_push::KEY_WATCH_POLL_MILLIS
+                || last_poll_millis == 0
+            {
+                last_poll_millis = now;
+                key_watch_poll_round(&state).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+}
+
+/// slice10: wire the Settings push-privacy toggles
+/// (key-watch owner opt-in, key-watch volunteer opt-in,
+/// opaque wake kind) with their EN/BN disclosure text in
+/// strings.slint.
+pub fn wire_slice10(app: &crate::AppWindow, state: &Arc<AppState>) {
+    let (owner, volunteer, opaque, exchange_share) = slice10_settings(state);
+    app.set_key_watch_owner(owner);
+    app.set_key_watch_volunteer(volunteer);
+    app.set_wake_kind_opaque(opaque);
+    app.set_endpoint_exchange_share(exchange_share);
+    apply_wake_kind_mode(state);
+    let state_clone = state.clone();
+    app.on_push_privacy_changed(move |owner, volunteer, opaque, exchange_share| {
+        let (was_owner, _, _, _) = slice10_settings(&state_clone);
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| crate::ExtraSettings::default(), |guard| guard.clone());
+        extra.key_watch_owner = owner;
+        extra.key_watch_volunteer = volunteer;
+        extra.wake_kind_opaque = opaque;
+        extra.endpoint_exchange_share = exchange_share;
+        if let Err(e) =
+            crate::save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra)
+        {
+            warn!("push: could not save push-privacy settings: {e}");
+            return;
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        apply_wake_kind_mode(&state_clone);
+        if owner && !was_owner {
+            let peers = accepted_peer_ids(&state_clone);
+            send_key_watch_lease(&state_clone, &peers);
+        } else if !owner && was_owner {
+            send_key_watch_revoke(&state_clone);
+        }
+        if !volunteer {
+            if let Ok(mut watcher) = key_watcher().lock() {
+                watcher.clear();
+            }
+            persist_watcher_leases(&state_clone);
+        }
+    });
 }
 
 #[cfg(test)]
