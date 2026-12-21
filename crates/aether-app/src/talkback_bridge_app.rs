@@ -2030,10 +2030,13 @@ mod android_bridge {
         if REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // Latch only on success: retry next snapshot push.
         let Some(app) = crate::android::android_app() else {
+            REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
             return;
         };
         let Some(vm) = crate::android::java_vm(&app) else {
+            REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
             return;
         };
         let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
@@ -2057,6 +2060,7 @@ mod android_bridge {
             Ok(())
         });
         if let Err(error) = outcome {
+            REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
             eprintln!("aether: TalkBack native registration failed: {error}");
         }
     }

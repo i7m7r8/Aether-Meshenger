@@ -106,8 +106,17 @@ fn items_of(cache: &ChatListCache) -> Vec<ChatItem> {
             online: false,
             presence_known: false,
             presence_label: SharedString::default(),
+            presence_state: SharedString::default(),
             typing: false,
             typing_text: SharedString::default(),
+            // slice11: cached paint shows last message;
+            // live refresh replaces with draft/failed.
+            preview_kind: SharedString::from(if chat.last_message.is_empty() {
+                "empty"
+            } else {
+                "message"
+            }),
+            draft_text: SharedString::default(),
             avatar_index: chat.avatar_index,
             verified: chat.verified,
             archived: chat.archived,
@@ -116,6 +125,7 @@ fn items_of(cache: &ChatListCache) -> Vec<ChatItem> {
             reminder_label: SharedString::from(chat.reminder_label.as_str()),
             pinned: chat.pinned,
             section: SharedString::from(chat.section.as_str()),
+            trust_label: SharedString::default(), // slice4: live-only, refreshed on init
         })
         .collect()
 }
@@ -151,7 +161,9 @@ pub(crate) fn persist(store: &aether_store::Store, items: &[ChatItem], total_unr
 /// wholesale, so a stale row can never outlive startup.
 pub(crate) fn paint_cached(app: &AppWindow, store: &aether_store::Store) -> bool {
     if let Ok(settings) = store.settings() {
-        app.set_theme_dark(settings.theme == "dark");
+        // white-default: explicit dark only; first frame white.
+        app.set_theme_dark(settings.theme_dark());
+        crate::apply_theme_system_bars(settings.theme_dark());
         app.set_display_name(SharedString::from(settings.display_name));
     }
     let Ok(Some(cache)) = store.get_app_state::<ChatListCache>(CACHE_KEY) else {
@@ -184,8 +196,11 @@ mod tests {
             online: true,
             presence_known: true,
             presence_label: SharedString::from("Online"),
+            presence_state: SharedString::from("online"),
             typing: true,
             typing_text: SharedString::default(),
+            preview_kind: SharedString::from("typing"), // slice11
+            draft_text: SharedString::default(),        // slice11
             avatar_index: 3,
             verified: true,
             archived: false,
@@ -194,6 +209,7 @@ mod tests {
             reminder_label: SharedString::default(),
             pinned: true,
             section: SharedString::from("pinned"),
+            trust_label: SharedString::default(), // slice4
         }
     }
 
@@ -211,6 +227,7 @@ mod tests {
         // Live-only fields come back off, whatever was painted.
         assert!(!items[0].online);
         assert!(!items[0].presence_known);
+        assert_eq!(items[0].presence_state.as_str(), "");
         assert!(!items[0].typing);
     }
 }
