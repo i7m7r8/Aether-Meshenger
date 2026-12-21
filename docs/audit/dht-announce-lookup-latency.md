@@ -52,3 +52,36 @@ message/call delay waiting on rendezvous resolution.
   with the whole round (parallel slices in tree).
 - Device proof owed: two phones, contact request/message/
   call latency after idle and network switch.
+
+## 2026-12-21 verified peer, no session (screenshot)
+
+Peer verified + DHT Connected both sides, message queued
+"Waiting for secure session — contact request retrying" for
+hours. Gaps found in candidate/dial path:
+
+- Rendezvous refresh only spawned session establishment
+  when the peer was *announcing* and we were the
+  deterministic initiator. A pending-contact requester
+  whose id sorts after the receiver's never initiated from
+  refresh, and the receiver (who never added the
+  requester) never initiates back. Empty-candidate rounds
+  also skipped establishment entirely, so the known invite
+  address + relay fallback were never tried from refresh.
+  Fix: pending contacts establish on every refresh round
+  regardless of announcing/tiebreak (glare handled on
+  receipt, handshake-inflight bounds stacking).
+- Merged candidate set unioned up to 128 stale known
+  globals around ≤8 fresh candidates; dial budget burned
+  probing dead churn. Fix: merged cap 16, exact dial set
+  cap 32 (spray still derives from full ranked samples).
+- Address ranking put canonical port ahead of freshness:
+  stale `egress:42420` guesses buried fresh reflexive
+  samples. Fix: freshness outranks canonical.
+- Bootstrap relay with no known volunteer waited out the
+  30 s relay tick for swarm discovery. Fix: kick discovery
+  on the next node-loop tick (bounded by lookup clock).
+
+Honest limit: with only the two phones online there is no
+third volunteer (target/self excluded), so relay cannot
+carry first contact; direct simultaneous dial + spray is
+the route. Device proof owed on next APK.
