@@ -567,14 +567,6 @@ fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> 
     }
     sent_any
 }
-    let mut sent_any = false;
-    for device in devices {
-        if send_custom(state, &device, frame.conversation_id, custom.clone()) {
-            sent_any = true;
-        }
-    }
-    sent_any
-}
 
 /// After adding a contact by invite/QR: record + send the
 /// contact request (accept from the other side is enough).
@@ -622,11 +614,14 @@ pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uu
         let sent = send_contact_frame(state, peer_id, &frame);
         if sent {
             save_contact_book(state);
-        crate::warm_pool_app::schedule_punch(
-            crate::warm_pool_app::PunchTrigger::ContactRequest,
+            crate::warm_pool_app::schedule_punch(
+                state,
+                peer_id,
+                crate::warm_pool_app::PunchTrigger::ContactRequest,
+            );
             crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
         }
-}
+    }
 
 /// Retransmit every still-pending outgoing contact request
 /// (throttled to one round per 15 s, called from the node

@@ -14592,14 +14592,6 @@ fn send_text_part_to_conversation(
         }
         fan_text_copies_to_peer_devices(state, &peer_id, &record);
         touch_conversation(state, conversation_id);
-        first_contact_app::request_deposit_now(state, &peer_id);
-            info!("message queued; session setup for {peer_id} deferred: {e}");
-        }
-        // A linked device of the peer may already have a
-        // session even when the primary does not; its copy
-        // is gated receiver-side on the accepted identity.
-        fan_text_copies_to_peer_devices(state, &peer_id, &record);
-        touch_conversation(state, conversation_id);
         // Deposit at once if the session lands before the
         // node task handles this; without a session secret
         // the deposit honestly cannot seal yet and the
