@@ -44,9 +44,13 @@ use aether_crypto::hash::blake3_hex;
 use aether_crypto::sig::HybridVerifyingKey;
 use aether_messaging::envelope::{CustomFrame, DeleteFrame, EditFrame};
 use aether_messaging::linked_devices::{
-    DeviceRecord, LinkRefusal, LinkedDeviceBook, LinkedDeviceFrame, SignedDeviceList, SyncDedupe,
+    ContactTombstones, ConversationInfoSync, DeviceRecord, DeviceRole, LinkRefusal,
+    LinkedDeviceBook, LinkedDeviceFrame, MetadataBook, SignedDeviceList, SyncDedupe,
+    link_qr_payload, merge_conversation_infos, parse_link_qr_payload,
 };
-use aether_messaging::sync_watermark::{SyncDomain, SyncWatermarkBook};
+use aether_messaging::sync_watermark::{
+    SyncClass, SyncDomain, SyncTriggerBook, SyncWatermarkBook, TriggerDecision,
+};
 use aether_store::records::MessageRecord;
 use rand::{TryRng, rngs::SysRng};
 use slint::{ModelRc, SharedString, VecModel, Weak};
@@ -64,6 +68,18 @@ const APP_STATE_SYNC_DEDUPE: &str = "linked_sync_dedupe";
 const APP_STATE_SYNC_PENDING: &str = "linked_sync_pending_edits";
 const APP_STATE_REVOKED_DEVICES: &str = "linked_revoked_devices";
 const APP_STATE_SYNC_WATERMARKS: &str = "linked_sync_watermarks";
+// slice5: secondary sync state, encrypted store only.
+const APP_STATE_CONTACT_TOMBSTONES: &str = "linked_contact_tombstones";
+const APP_STATE_CONVERSATION_INFOS: &str = "linked_conversation_infos";
+const APP_STATE_METADATA_BOOK: &str = "linked_metadata_book";
+const APP_STATE_SYNC_TRIGGERS: &str = "linked_sync_triggers";
+const APP_STATE_BUNDLE_PROGRESS: &str = "linked_bundle_progress";
+const APP_STATE_TRUST_SNAPSHOT_VERSIONS: &str = "linked_trust_snapshot_versions";
+
+/// In-memory link code for QR/countdown display. The book
+/// stores only its hash; the code itself is never
+/// persisted, so a restart hides the QR (begin again).
+static LINK_CODE_DISPLAY: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
 
 /// An own-device edit/delete that arrived before the
 /// `SyncSent` copy of its message. Held (encrypted store)
@@ -122,20 +138,57 @@ fn own_record(state: &AppState) -> DeviceRecord {
     }
 }
 
-/// Load the book, creating a primary-only signed list on
-/// first use. Corrupt/missing starts fresh as primary — the
-/// identity secret on this device is the root of trust.
+/// Load the book. Only a genuinely absent book (fresh
+/// install) creates a primary list; a corrupt or
+/// inconsistent book fails closed (`None`) and is never
+/// overwritten — see slice5 note inside.
 pub fn load_book(state: &AppState) -> Option<LinkedDeviceBook> {
-    if let Ok(Some(book)) = state
+    // slice5: fail closed. A corrupt/inconsistent book is
+    // NOT silently replaced by a fresh self-primary list
+    // (that would resurrect a revoked secondary as its
+    // own primary and destroy the evidence). Only a
+    // genuinely absent book (fresh install) creates one.
+    match state
         .store
         .get_app_state::<LinkedDeviceBook>(APP_STATE_LINKED_DEVICES)
     {
-        return Some(book);
+        Ok(Some(mut book)) => {
+            if book.own_device_id.is_empty() {
+                book.own_device_id = state.local_peer_id.clone();
+            }
+            // slice5: full verification, not just shape —
+            // held list signature under own identity
+            // (primary) or pinned primary key (secondary),
+            // fingerprint bindings, role/list consistency.
+            // A tampered-but-parseable book fails closed.
+            let own_public = state
+                .identity
+                .identity()
+                .ok()
+                .map(|identity| identity.to_public_identity());
+            if !book.verify_persisted(
+                &state.local_peer_id,
+                &state.fingerprint,
+                own_public.as_ref(),
+            ) {
+                warn!(
+                    "linked-device book inconsistent/unverified for this device; failing closed (no sync, no re-primary)"
+                );
+                return None;
+            }
+            Some(book)
+        }
+        Ok(None) => {
+            let identity = state.identity.identity().ok()?;
+            let book = LinkedDeviceBook::new_primary(&identity, own_record(state));
+            save_book(state, &book);
+            Some(book)
+        }
+        Err(e) => {
+            warn!("linked-device book corrupt ({e}); failing closed, not re-creating primary");
+            None
+        }
     }
-    let identity = state.identity.identity().ok()?;
-    let book = LinkedDeviceBook::new_primary(&identity, own_record(state));
-    save_book(state, &book);
-    Some(book)
 }
 
 fn save_book(state: &AppState, book: &LinkedDeviceBook) {
@@ -148,56 +201,287 @@ fn save_book(state: &AppState, book: &LinkedDeviceBook) {
 #[must_use]
 pub fn status_text(state: &AppState) -> (String, String) {
     let Some(book) = load_book(state) else {
+        // slice5: honest label — this is corrupt/inconsistent
+        // linked-device state locked fail-closed, not an
+        // identity load failure.
         return (
-            "Linked devices unavailable: identity could not be loaded.".into(),
-            "লিংক করা ডিভাইস পাওয়া যাচ্ছে না: পরিচয় লোড হয়নি।".into(),
+            "Linked devices locked: saved device state is corrupt or belongs to another device. Sync is off; restore from backup or reset this device.".into(),
+            "লিংক করা ডিভাইস বন্ধ: সংরক্ষিত ডিভাইসের তথ্য নষ্ট অথবা অন্য ডিভাইসের। সিঙ্ক বন্ধ আছে; ব্যাকআপ থেকে ফিরিয়ে আনুন অথবা এই ডিভাইস রিসেট করুন।".into(),
         );
     };
-    let count = book.list.devices.len();
-    let pending = book
-        .pending
-        .as_ref()
-        .is_some_and(|p| p.requesting.is_some());
-    let en = format!(
-        "{count} devices linked, no fixed limit{}. No server: a new device links only with the code shown here plus your approval, and peers learn the signed list from you.",
-        if pending {
-            " · a device is waiting for your approval"
-        } else {
-            ""
+    let now = now_millis();
+    // slice5: secondary states are stated honestly.
+    if let DeviceRole::Secondary { primary_id, .. } = &book.role {
+        let short: String = primary_id.chars().take(12).collect();
+        if book.is_revoked() {
+            return (
+                format!(
+                    "This device was removed by the primary ({short}…). It no longer syncs; link again or leave to use it standalone."
+                ),
+                format!(
+                    "প্রধান ডিভাইস ({short}…) এই ডিভাইসটি সরিয়ে দিয়েছে। এটি আর সিঙ্ক হবে না; আবার লিংক করুন অথবা আলাদাভাবে ব্যবহার করতে ছেড়ে দিন।"
+                ),
+            );
         }
+        if !book.is_linked() {
+            // slice5: TOFU confirm detail — show the pinned
+            // primary fingerprint prefix to compare with
+            // the primary device, or state the pin happens
+            // on the first verified list.
+            // slice5: an invite-pinned expected fingerprint
+            // is the confirm target when present.
+            let expected = state.expected_fingerprint(primary_id);
+            let (note_en, note_bn) = if let Some(expected) = expected {
+                let fp: String = expected.chars().take(16).collect();
+                (
+                    format!(
+                        " Invite fingerprint starts {fp}… — the primary identity must match it or linking is refused."
+                    ),
+                    format!(
+                        " আমন্ত্রণের fingerprint শুরু {fp}… দিয়ে — প্রধান পরিচয় এর সঙ্গে না মিললে লিংক প্রত্যাখ্যান করা হবে।"
+                    ),
+                )
+            } else {
+                match &book.role {
+                DeviceRole::Secondary {
+                    primary_public: Some(public),
+                    ..
+                } => {
+                    let fp: String = public.fingerprint().chars().take(16).collect();
+                    (
+                        format!(" Primary fingerprint starts {fp}… — check it matches the primary device before approving there."),
+                        format!(" প্রধান ডিভাইসের fingerprint শুরু {fp}… দিয়ে — সেখানে অনুমোদনের আগে মিলিয়ে নিন।"),
+                    )
+                }
+                _ => (
+                    " The primary identity will be pinned from the first verified signed list; compare its fingerprint afterwards.".to_string(),
+                    " প্রধান পরিচয় প্রথম যাচাই করা স্বাক্ষরিত তালিকা থেকে পিন হবে; পরে fingerprint মিলিয়ে নিন।".to_string(),
+                ),
+            }
+            };
+            return (
+                format!(
+                    "Waiting for approval on the primary device ({short}…). This device is not linked yet and receives no sync until the primary approves.{note_en}"
+                ),
+                format!(
+                    "প্রধান ডিভাইসে ({short}…) অনুমোদনের অপেক্ষায়। এই ডিভাইস এখনো লিংক হয়নি; প্রধান অনুমোদন না দিলে কোনো সিঙ্ক পাবে না।{note_bn}"
+                ),
+            );
+        }
+        let (progress_en, progress_bn) = bundle_progress_text(state);
+        return (
+            format!(
+                "Linked to primary {short}… — {} devices. Sync is direct between your devices; no server.{progress_en}",
+                book.list.devices.len()
+            ),
+            format!(
+                "প্রধান ডিভাইস {short}…-এর সঙ্গে লিংক করা — {}টি ডিভাইস। সিঙ্ক আপনার ডিভাইসগুলোর মধ্যে সরাসরি হয়; কোনো সার্ভার নেই।{progress_bn}",
+                book.list.devices.len()
+            ),
+        );
+    }
+    let count = book.list.devices.len();
+    // slice5: approve confirm detail + expiry countdown.
+    let mut en_extra = String::new();
+    let mut bn_extra = String::new();
+    if let Some(pending) = &book.pending {
+        let secs = pending.expires_at_millis.saturating_sub(now) / 1_000;
+        if let Some(req) = &pending.requesting {
+            let short: String = req.device_id.chars().take(12).collect();
+            // slice5: fingerprint confirm detail — the
+            // approver compares this prefix with the new
+            // device's own fingerprint before approving.
+            let fp: String = req.fingerprint.chars().take(16).collect();
+            let (fp_en, fp_bn) = if fp.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (
+                    format!(" Fingerprint starts {fp}… — check it matches that device."),
+                    format!(" Fingerprint শুরু {fp}… দিয়ে — ওই ডিভাইসের সঙ্গে মিলিয়ে নিন।"),
+                )
+            };
+            en_extra = format!(
+                " · Approve {} ({}, {short}…)?{fp_en} Code expires in {secs}s.",
+                req.name, req.platform
+            );
+            bn_extra = format!(
+                " · {} ({}, {short}…) অনুমোদন করবেন?{fp_bn} কোডের মেয়াদ {secs} সেকেন্ড।",
+                req.name, req.platform
+            );
+        } else if secs > 0 {
+            en_extra = format!(" · Link code expires in {secs}s.");
+            bn_extra = format!(" · লিংক কোডের মেয়াদ {secs} সেকেন্ড।");
+        }
+    }
+    let en = format!(
+        "{count} devices linked, no fixed limit{en_extra} No server: a new device links only with the code shown here plus your approval, and peers learn the signed list from you."
     );
     let bn = format!(
-        "{count}টি ডিভাইস লিংক করা, কোনো নির্দিষ্ট সীমা নেই{}। কোনো সার্ভার নেই: নতুন ডিভাইস শুধু এখানে দেখানো কোড ও আপনার অনুমোদনেই লিংক হবে, আর স্বাক্ষরিত তালিকা যোগাযোগরা আপনার কাছ থেকেই জানবে।",
-        if pending {
-            " · একটি ডিভাইস আপনার অনুমোদনের অপেক্ষায়"
-        } else {
-            ""
-        }
+        "{count}টি ডিভাইস লিংক করা, কোনো নির্দিষ্ট সীমা নেই{bn_extra} কোনো সার্ভার নেই: নতুন ডিভাইস শুধু এখানে দেখানো কোড ও আপনার অনুমোদনেই লিংক হবে, আর স্বাক্ষরিত তালিকা যোগাযোগরা আপনার কাছ থেকেই জানবে।"
     );
     (en, bn)
+}
+
+/// slice5: initial-sync progress: (bundle id, unique
+/// frame indices received, total frames, complete).
+/// Only tagged `SyncBundleFrame`s count — ordinary sync
+/// traffic between begin/end must not inflate progress.
+type BundleProgress = (String, Vec<u32>, u32, bool);
+
+fn load_bundle_progress(state: &AppState) -> Option<BundleProgress> {
+    state
+        .store
+        .get_app_state::<BundleProgress>(APP_STATE_BUNDLE_PROGRESS)
+        .ok()
+        .flatten()
+}
+
+fn save_bundle_progress(state: &AppState, progress: &BundleProgress) {
+    let _ = state
+        .store
+        .put_app_state(APP_STATE_BUNDLE_PROGRESS, progress);
+}
+
+/// Begin (or replayed begin) for a bundle. A replayed
+/// begin for the open bundle keeps the seen set; a new
+/// bundle resets it.
+fn bundle_begin(held: Option<BundleProgress>, bundle_id: &str, total: u32) -> BundleProgress {
+    match held {
+        Some((id, seen, held_total, _)) if id == bundle_id && held_total == total => {
+            (id, seen, total, false)
+        }
+        _ => (bundle_id.to_string(), Vec::new(), total, false),
+    }
+}
+
+/// Note one tagged bundle frame. `None` when it does not
+/// belong to the open bundle or its index is out of
+/// range; duplicates count once.
+fn bundle_note(
+    held: Option<BundleProgress>,
+    bundle_id: &str,
+    index: u32,
+) -> Option<BundleProgress> {
+    let (id, mut seen, total, done) = held?;
+    if id != bundle_id || index >= total {
+        return None;
+    }
+    if !seen.contains(&index) {
+        seen.push(index);
+    }
+    Some((id, seen, total, done))
+}
+
+/// End for the open bundle: complete only when every
+/// index was actually received; a short bundle stays
+/// visibly incomplete.
+fn bundle_end(held: Option<BundleProgress>, bundle_id: &str) -> Option<BundleProgress> {
+    let (id, seen, total, _) = held?;
+    if id != bundle_id {
+        return None;
+    }
+    let complete = total > 0 && seen.len() >= total as usize;
+    Some((id, seen, total, complete))
+}
+
+/// slice5: initial-sync progress line, from bundle frames.
+fn bundle_progress_text(state: &AppState) -> (String, String) {
+    match load_bundle_progress(state) {
+        Some((_, seen, total, false)) if total > 0 => (
+            format!(" Initial sync: {}/{total} frames received.", seen.len()),
+            format!(" প্রাথমিক সিঙ্ক: {}/{total} ফ্রেম পাওয়া গেছে।", seen.len()),
+        ),
+        Some((_, _, _, true)) => (
+            " Initial sync complete.".to_string(),
+            " প্রাথমিক সিঙ্ক সম্পূর্ণ।".to_string(),
+        ),
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// slice5: relative last-active label (EN, BN).
+fn last_active_label(state: &AppState, millis: u64) -> String {
+    if millis == 0 {
+        return tr(state, "never seen", "কখনো দেখা যায়নি").to_string();
+    }
+    let age = now_millis().saturating_sub(millis) / 1_000;
+    if age < 120 {
+        tr(state, "active just now", "এইমাত্র সক্রিয়").to_string()
+    } else if age < 3_600 {
+        let m = age / 60;
+        if tr(state, "en", "bn") == "bn" {
+            format!("{m} মিনিট আগে সক্রিয়")
+        } else {
+            format!("active {m}m ago")
+        }
+    } else if age < 86_400 {
+        let h = age / 3_600;
+        if tr(state, "en", "bn") == "bn" {
+            format!("{h} ঘণ্টা আগে সক্রিয়")
+        } else {
+            format!("active {h}h ago")
+        }
+    } else {
+        let d = age / 86_400;
+        if tr(state, "en", "bn") == "bn" {
+            format!("{d} দিন আগে সক্রিয়")
+        } else {
+            format!("active {d}d ago")
+        }
+    }
 }
 
 /// Fill the Settings device model + status line.
 pub fn refresh(app: &AppWindow, state: &AppState) {
     let (en, bn) = status_text(state);
     app.set_linked_devices_status(SharedString::from(tr(state, &en, &bn).to_string()));
-    let items: Vec<LinkedDeviceItem> = load_book(state).map_or_default(|book| {
+    let book = load_book(state);
+    // slice5: role drives which actions the UI offers.
+    app.set_linked_is_secondary(book.as_ref().is_some_and(|b| !b.is_primary()));
+    let items: Vec<LinkedDeviceItem> = book.map_or_default(|book| {
         book.list
             .devices
             .iter()
-            .map(|d| LinkedDeviceItem {
-                device_id: SharedString::from(d.device_id.clone()),
-                name: SharedString::from(d.name.clone()),
-                detail: SharedString::from(if d.primary {
-                    tr(state, "Primary device", "প্রধান ডিভাইস").to_string()
+            .map(|d| {
+                let role = if d.primary {
+                    tr(state, "Primary device", "প্রধান ডিভাইস")
+                } else if d.device_id == state.local_peer_id {
+                    tr(state, "This device", "এই ডিভাইস")
                 } else {
-                    tr(state, "Linked device", "লিংক করা ডিভাইস").to_string()
-                }),
-                primary: d.primary,
+                    tr(state, "Linked device", "লিংক করা ডিভাইস")
+                };
+                LinkedDeviceItem {
+                    device_id: SharedString::from(d.device_id.clone()),
+                    name: SharedString::from(d.name.clone()),
+                    // slice5: last-active in the detail line.
+                    detail: SharedString::from(format!(
+                        "{role} · {} · {}",
+                        d.platform,
+                        last_active_label(state, d.last_active_millis)
+                    )),
+                    primary: d.primary,
+                }
             })
             .collect()
     });
     app.set_linked_devices(ModelRc::new(VecModel::from(items)));
+    // slice5: link QR + code while a code is live.
+    let display = LINK_CODE_DISPLAY.lock().ok().and_then(|g| g.clone());
+    match display {
+        Some((code, expires)) if expires > now_millis() => {
+            let payload = link_qr_payload(&state.local_peer_id, &code);
+            if let Some(png) = crate::invite_qr_png(&payload) {
+                app.set_link_qr_image(
+                    slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+                );
+            }
+            app.set_link_code_text(SharedString::from(code));
+        }
+        _ => {
+            app.set_link_qr_image(slint::Image::default());
+            app.set_link_code_text(SharedString::from(""));
+        }
+    }
 }
 
 /// Start a link: returns the code to show, or an honest error.
@@ -208,74 +492,146 @@ pub fn begin_link(state: &AppState) -> Result<String, LinkRefusal> {
         .try_fill_bytes(&mut bytes)
         .map_err(|_| LinkRefusal::NoPendingLink)?;
     let code = format!("{:08}", u32::from_be_bytes(bytes) % 100_000_000);
+    // slice5: book refuses on a secondary (NotPrimary).
     book.begin_link(&code, now_millis())?;
     save_book(state, &book);
+    if let Ok(mut display) = LINK_CODE_DISPLAY.lock() {
+        *display = Some((
+            code.clone(),
+            now_millis() + aether_messaging::linked_devices::LINK_CODE_TTL_MILLIS,
+        ));
+    }
     Ok(code)
 }
 
 /// Approve the parked device (primary action).
 pub fn approve_link(state: &AppState) -> Result<(), LinkRefusal> {
     let mut book = load_book(state).ok_or(LinkRefusal::NothingToApprove)?;
+    // slice5: primary-only guard surfaces before identity
+    // loading, so a secondary gets NotPrimary, not a
+    // misleading NothingToApprove.
+    if !book.is_primary() {
+        return Err(LinkRefusal::NotPrimary);
+    }
+    let new_device = book
+        .pending
+        .as_ref()
+        .and_then(|pending| pending.requesting.as_ref())
+        .map(|device| device.device_id.clone());
     let identity = state
         .identity
         .identity()
         .map_err(|_| LinkRefusal::NothingToApprove)?;
     let list = book.approve_link(&identity, now_millis())?;
     save_book(state, &book);
+    if let Ok(mut display) = LINK_CODE_DISPLAY.lock() {
+        *display = None;
+    }
     {
         let mut watermarks = load_watermarks(state);
         watermarks.retain_devices(own_other_devices(state).iter().map(String::as_str));
         save_watermarks(state, &watermarks);
     }
+    // slice5: own trust book learns the verified list, so
+    // the trust snapshot synced to siblings authorises the
+    // new device instead of leaving it unknown there.
+    apply_trust_device_list(state, &state.local_peer_id.clone(), &list);
     refresh_reaction_aliases(state);
+    // slice5: ordered full-state bundle to the new device
+    // (list first, so it can adopt and trust the rest),
+    // then the list broadcast to everyone else.
+    if let Some(new_device) = new_device {
+        send_full_state_bundle(state, &new_device, &list);
+    }
     broadcast_device_list(state, &list);
-    // A newly linked device starts with our saved/recent
-    // searches; merge on its side makes this idempotent.
-    sync_search_history_to_own_devices(state);
-    // Same for call history: the new device's Calls tab
-    // starts with the calls dialled and received here,
-    // minus the rows the user deleted or cleared.
-    sync_call_history_to_own_devices(state);
-    // Same for composer drafts (including clear
-    // tombstones): half-typed text is waiting on the new
-    // device, and cleared text stays cleared.
-    sync_all_drafts_to_own_devices(state);
-    // Same for the story draft (including its clear
-    // tombstone): the half-written story is waiting in the
-    // new device's composer, posted text stays cleared.
-    sync_stored_story_draft_to_own_devices(state);
-    // Same for identity-level privacy settings: the new
-    // device must not start with weaker defaults than the
-    // choices already made here. The stored stamp rides
-    // along, so this cannot overwrite a newer change.
-    sync_privacy_settings_to_own_devices(state, crate::privacy_settings_app::updated_millis(state));
-    // Same for chat organisation: the new device starts
-    // with our folders, mutes and archive state.
-    sync_chat_organization_to_own_devices(
-        state,
-        &crate::chat_organization_app::snapshot_for_link(state),
-    );
-    // Notification profiles only when the user opted in
-    // here; the new device defaults to off and drops this
-    // unstored until it opts in too (then it converges via
-    // the request/reply exchange).
-    sync_notification_profiles_to_own_devices(state, false);
-    // Same for read/unread state: the new device starts
-    // with our badges (read watermarks + manual unread),
-    // not a wall of unread or a falsely clean list.
-    sync_read_state_to_own_devices(state, &crate::read_state_app::snapshot_for_link(state));
-    // Same for unread reminder timers: the new device
-    // sees (and can read-cancel) timers set here.
-    sync_unread_reminders_to_own_devices(
-        state,
-        &crate::unread_reminder_app::snapshot_for_link(state),
-    );
     Ok(())
+}
+
+/// slice5: ordered full-state bundle for a newly linked
+/// device: device list, contacts + requests + tombstones,
+/// conversation infos, prefs (metadata + privacy), read
+/// state, then the remaining snapshots, framed by bundle
+/// begin/end for progress. Sent only to `device_id`;
+/// frames that fail to queue leave their domains
+/// watermark-owed, so catch-up resends them on connect.
+fn send_full_state_bundle(state: &AppState, device_id: &str, list: &SignedDeviceList) {
+    let mut frames: Vec<LinkedDeviceFrame> = Vec::new();
+    frames.push(LinkedDeviceFrame::DeviceList { list: list.clone() });
+    frames.extend(domain_snapshot_frames(state, SyncDomain::Contacts));
+    frames.extend(domain_snapshot_frames(state, SyncDomain::ContactTombstones));
+    frames.extend(domain_snapshot_frames(state, SyncDomain::Trust));
+    frames.extend(domain_snapshot_frames(state, SyncDomain::ConversationInfo));
+    frames.extend(domain_snapshot_frames(state, SyncDomain::Metadata));
+    frames.extend(domain_snapshot_frames(state, SyncDomain::PrivacySettings));
+    frames.extend(domain_snapshot_frames(state, SyncDomain::ReadState));
+    for domain in [
+        SyncDomain::ChatOrganization,
+        SyncDomain::Drafts,
+        SyncDomain::CallHistory,
+        SyncDomain::SearchHistory,
+        SyncDomain::NotificationProfiles,
+    ] {
+        frames.extend(domain_snapshot_frames(state, domain));
+    }
+    let bundle_id = Uuid::new_v4().to_string();
+    let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+    let mut wire = vec![LinkedDeviceFrame::SyncBundle {
+        bundle_id: bundle_id.clone(),
+        begin: true,
+        frame_count: count,
+    }];
+    // slice5: tag + index every bundle frame so receiver
+    // progress counts exactly these, once each.
+    wire.extend(frames.into_iter().enumerate().map(|(index, frame)| {
+        LinkedDeviceFrame::SyncBundleFrame {
+            bundle_id: bundle_id.clone(),
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+            frame: Box::new(frame),
+        }
+    }));
+    wire.push(LinkedDeviceFrame::SyncBundle {
+        bundle_id,
+        begin: false,
+        frame_count: count,
+    });
+    send_frames_to_device(state, device_id, &wire);
+    // Watermarks: bump every domain so an unqueued bundle
+    // frame is owed, then mark this device current only
+    // for domains whose frames all queued (checked inside
+    // send_frames_to_device via its return per frame is
+    // overkill; catch-up snapshots are idempotent, so
+    // leaving domains owed is the safe side).
+    let mut watermarks = load_watermarks(state);
+    for domain in SyncDomain::ALL {
+        watermarks.bump(domain);
+    }
+    save_watermarks(state, &watermarks);
+}
+
+/// slice5: queue frames to one own device, in order.
+/// Returns how many queued.
+fn send_frames_to_device(state: &AppState, device_id: &str, frames: &[LinkedDeviceFrame]) -> usize {
+    let Some(conversation_id) = conversation_for(state, device_id) else {
+        return 0;
+    };
+    let mut queued = 0;
+    for frame in frames {
+        if let Ok(custom) = frame.to_custom_frame()
+            && send_custom(state, device_id, conversation_id, custom)
+        {
+            queued += 1;
+        }
+    }
+    queued
 }
 
 /// Unlink a secondary device.
 pub fn unlink(state: &AppState, device_id: &str) -> Result<(), LinkRefusal> {
     let mut book = load_book(state).ok_or(LinkRefusal::UnknownDevice)?;
+    // slice5: primary-only.
+    if !book.is_primary() {
+        return Err(LinkRefusal::NotPrimary);
+    }
     let identity = state
         .identity
         .identity()
@@ -287,9 +643,122 @@ pub fn unlink(state: &AppState, device_id: &str) -> Result<(), LinkRefusal> {
         watermarks.forget_device(device_id);
         save_watermarks(state, &watermarks);
     }
+    // slice4 R1 P0-2: record the revocation where the
+    // revocation-list publisher reads it — linked revoked
+    // map (device -> list seq) plus the trust-book
+    // tombstone via note_own_device_revoked (dedicated seq
+    // bump + publish). Without this the published list was
+    // empty and peers kept trusting the unlinked device.
+    {
+        let mut revoked = load_revoked(state);
+        revoked.insert(device_id.to_string(), list.seq);
+        save_revoked(state, &revoked);
+    }
+    crate::trust_gate_app::note_own_device_revoked(state, device_id);
+    // slice5: trust book tombstones the revoked device at
+    // this list seq too (apply_device_list), so a later
+    // trust snapshot cannot re-authorise it.
+    apply_trust_device_list(state, &state.local_peer_id.clone(), &list);
     refresh_reaction_aliases(state);
     broadcast_device_list(state, &list);
     Ok(())
+}
+
+/// slice4 R1 P0-2: revoked-device tombstone seqs
+/// (`linked_revoked_devices`), for the revocation-list
+/// publisher's entry union.
+#[must_use]
+pub fn revoked_device_seqs(state: &AppState) -> std::collections::HashMap<String, u64> {
+    load_revoked(state)
+}
+
+/// slice5: rename a device. Primary: re-sign + broadcast.
+/// Secondary: ask the primary (names are primary-signed);
+/// the rename lands when the new list arrives.
+pub fn rename_device(state: &AppState, device_id: &str, name: &str) -> Result<(), LinkRefusal> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(LinkRefusal::InvalidName);
+    }
+    let mut book = load_book(state).ok_or(LinkRefusal::UnknownDevice)?;
+    if book.is_primary() {
+        let identity = state
+            .identity
+            .identity()
+            .map_err(|_| LinkRefusal::NotPrimary)?;
+        let list = book.rename_device(&identity, device_id, name)?;
+        save_book(state, &book);
+        apply_trust_device_list(state, &state.local_peer_id.clone(), &list);
+        broadcast_device_list(state, &list);
+        return Ok(());
+    }
+    // Secondary: only itself, via the primary.
+    if device_id != state.local_peer_id {
+        return Err(LinkRefusal::NotPrimary);
+    }
+    let primary_id = book
+        .primary_id()
+        .map(str::to_string)
+        .ok_or(LinkRefusal::UnknownDevice)?;
+    let queued = send_frames_to_device(
+        state,
+        &primary_id,
+        &[LinkedDeviceFrame::SyncDeviceRename {
+            device_id: device_id.to_string(),
+            name: name.to_string(),
+            updated_millis: now_millis(),
+        }],
+    );
+    if queued == 0 {
+        return Err(LinkRefusal::NotQueued);
+    }
+    Ok(())
+}
+
+/// slice5: secondary self-remove / leave. Tells the
+/// primary (best-effort; it unlinks + broadcasts when it
+/// receives this), then resets this device to standalone
+/// primary of its own identity. Local state (chats,
+/// contacts) stays — leaving is not wiping. Honest limit:
+/// until the primary processes the leave, peers may still
+/// fan out copies here; they are dropped as non-own sync
+/// and handled as ordinary peer traffic only where the
+/// contact gates allow.
+pub fn leave_as_secondary(state: &AppState) -> Result<(), LinkRefusal> {
+    let book = load_book(state).ok_or(LinkRefusal::UnknownDevice)?;
+    let Some(primary_id) = book.primary_id().map(str::to_string) else {
+        return Err(LinkRefusal::CannotUnlinkPrimary);
+    };
+    let frame = LinkedDeviceFrame::SyncDeviceLeave {
+        device_id: state.local_peer_id.clone(),
+        left_millis: now_millis(),
+    };
+    // Primary is always a target, even when pending/
+    // revoked (own_other_devices is empty then).
+    let mut targets = own_other_devices(state);
+    if !targets.contains(&primary_id) {
+        targets.push(primary_id.clone());
+    }
+    let mut primary_notified = false;
+    for target in targets {
+        let queued = send_frames_to_device(state, &target, std::slice::from_ref(&frame));
+        if target == primary_id && queued > 0 {
+            primary_notified = true;
+        }
+    }
+    let identity = state
+        .identity
+        .identity()
+        .map_err(|_| LinkRefusal::UnknownDevice)?;
+    let fresh = LinkedDeviceBook::new_primary(&identity, own_record(state));
+    save_book(state, &fresh);
+    refresh_reaction_aliases(state);
+    info!("left linked identity; standalone primary of own identity");
+    if primary_notified {
+        Ok(())
+    } else {
+        Err(LinkRefusal::LeaveNotNotified)
+    }
 }
 
 /// Peers' signed device lists, keyed by the list's primary
@@ -385,15 +854,27 @@ fn send_custom(
         warn!("linked-device frame for {device_id}: no known address yet");
         return false;
     };
-    if state
-        .node_tx
-        .try_send(NodeRequest::SendCustom {
+    // slice2: own-device sync rides DeviceSync purpose;
+    // peer-device fan-out / pairing stays Messaging (the
+    // receiver sees us as Accepted/Unknown there, and
+    // DeviceSync is own-device-only at the accept gate).
+    let own_device = own_other_device_ids(state).iter().any(|id| id == device_id);
+    let request = if own_device {
+        NodeRequest::SendCustomPurpose {
             addr,
             conversation_id,
             frame,
-        })
-        .is_err()
-    {
+            purpose: aether_p2p::ChannelPurpose::DeviceSync,
+            intent: aether_p2p::DialIntent::Background,
+        }
+    } else {
+        NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame,
+        }
+    };
+    if state.node_tx.try_send(request).is_err() {
         warn!("linked-device frame for {device_id}: node queue full");
         return false;
     }
@@ -425,32 +906,6 @@ pub fn fan_out_targets(
     }
     targets.retain(|target| target != own_id);
     targets
-}
-
-/// Send a custom frame to a peer and each of its known
-/// linked devices (per-device ratchet copy). Returns how
-/// many devices it was queued to.
-#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
-pub fn fan_out_to_peer_devices(
-    state: &AppState,
-    peer_id: &str,
-    conversation_id: Uuid,
-    frame: &CustomFrame,
-) -> usize {
-    let lists = load_peer_lists(state);
-    let targets = fan_out_targets(
-        peer_id,
-        best_peer_list(&lists, peer_id),
-        &state.local_peer_id,
-    );
-    let mut queued = 0;
-    for target in targets {
-        if state.peer_addr(&target).is_some() {
-            send_custom(state, &target, conversation_id, frame.clone());
-            queued += 1;
-        }
-    }
-    queued
 }
 
 /// A peer plus its known linked devices (fan-out targets).
@@ -564,9 +1019,13 @@ pub fn peer_device_ids(state: &AppState, peer_id: &str) -> Vec<String> {
 /// startup and whenever a list changes; a revoked device
 /// drops out with the list that revoked it.
 pub fn refresh_reaction_aliases(state: &AppState) {
+    // slice5: canonical identity is the primary device,
+    // also on a secondary (its siblings alias to the
+    // primary, not to this endpoint).
+    let canonical_own = own_identity_id(state);
     let mut aliases: Vec<(String, String)> = own_other_devices(state)
         .into_iter()
-        .map(|device| (device, state.local_peer_id.clone()))
+        .map(|device| (device, canonical_own.clone()))
         .collect();
     // Only the highest-seq list per identity aliases: a
     // superseded list still sitting in the store (legacy
@@ -602,11 +1061,16 @@ pub fn refresh_reaction_aliases(state: &AppState) {
 pub fn own_identity_id(state: &AppState) -> String {
     load_book(state)
         .and_then(|book| {
-            book.list
-                .devices
-                .iter()
-                .find(|d| d.primary)
-                .map(|d| d.device_id.clone())
+            // slice5: a pending secondary's placeholder list
+            // names no primary yet; the role's pinned
+            // primary id is the canonical identity already.
+            book.primary_id().map(str::to_string).or_else(|| {
+                book.list
+                    .devices
+                    .iter()
+                    .find(|d| d.primary)
+                    .map(|d| d.device_id.clone())
+            })
         })
         .unwrap_or_else(|| state.local_peer_id.clone())
 }
@@ -619,14 +1083,25 @@ pub fn own_other_device_ids(state: &AppState) -> Vec<String> {
 
 /// Own other devices from our signed list.
 fn own_other_devices(state: &AppState) -> Vec<String> {
-    load_book(state).map_or_default(|book| {
-        book.list
-            .devices
-            .iter()
-            .map(|d| d.device_id.clone())
-            .filter(|id| id != &state.local_peer_id)
-            .collect()
-    })
+    // slice5: book decides trust (pending/revoked
+    // secondary trusts nobody; see own_other_device_ids).
+    load_book(state).map_or_default(|book| book.own_other_device_ids())
+}
+
+/// slice5: is `peer` currently a trusted own device?
+fn is_own_device(state: &AppState, peer: &str) -> bool {
+    own_other_devices(state).iter().any(|id| id == peer)
+}
+
+/// slice5: connected own siblings (live ratchet session,
+/// not merely a known address) — the only siblings
+/// list-class pushes and metadata sends may target
+/// without dialling.
+fn connected_siblings(state: &AppState) -> Vec<String> {
+    own_other_devices(state)
+        .into_iter()
+        .filter(|id| state.session.has_session(id) && state.peer_addr(id).is_some())
+        .collect()
 }
 
 /// Broadcast our signed list to own devices and every known
@@ -657,7 +1132,8 @@ pub fn broadcast_device_list(state: &AppState, list: &SignedDeviceList) {
             && send_custom(state, &target, conversation_id, custom.clone())
             && own.contains(&target)
         {
-            let plan = book.plan(&target);
+            let mut plan = book.plan(&target);
+            plan.versions.retain(|d, _| *d == SyncDomain::DeviceList);
             book.mark_synced(&plan);
         }
     }
@@ -1044,6 +1520,528 @@ pub fn sync_notification_profiles_to_own_devices(state: &AppState, request_reply
     );
 }
 
+// slice5: contact tombstones / metadata / conversation
+// infos persistence + application.
+
+fn load_tombstones(state: &AppState) -> ContactTombstones {
+    state
+        .store
+        .get_app_state::<ContactTombstones>(APP_STATE_CONTACT_TOMBSTONES)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_tombstones(state: &AppState, tombstones: &ContactTombstones) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_CONTACT_TOMBSTONES, tombstones)
+    {
+        warn!("could not save contact tombstones: {e}");
+    }
+}
+
+/// slice5: a contact was deleted on this device: record
+/// the tombstone and sync it (list-class: immediate to
+/// connected siblings). Callers in lib.rs delete-contact
+/// path should call this; until wired there, tombstones
+/// still arrive/apply from siblings and ride bundles.
+pub fn note_contact_deleted(state: &AppState, peer_id: &str) {
+    let deleted_millis = now_millis();
+    let mut tombstones = load_tombstones(state);
+    if tombstones.apply(peer_id, deleted_millis) {
+        save_tombstones(state, &tombstones);
+    }
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncContactTombstone {
+            peer_id: peer_id.to_string(),
+            deleted_millis,
+        },
+    );
+}
+
+/// slice5: apply a contact tombstone from an own device:
+/// suppress the contact everywhere (book entry becomes
+/// declined at the tombstone time so accepted-peer gates
+/// close, store row + direct chat removed), unless a
+/// strictly newer entry already revived the peer.
+fn apply_contact_tombstone(state: &AppState, peer_id: &str, deleted_millis: u64) -> bool {
+    let mut tombstones = load_tombstones(state);
+    let advanced = tombstones.apply(peer_id, deleted_millis);
+    if advanced {
+        save_tombstones(state, &tombstones);
+    }
+    let entry_updated = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.get(peer_id).map(|entry| entry.updated_millis));
+    if entry_updated.is_some_and(|updated| updated > deleted_millis) {
+        return advanced;
+    }
+    if let Ok(mut book) = state.contact_book.lock()
+        && let Some(mut entry) = book.get(peer_id).cloned()
+    {
+        entry.state = aether_messaging::contact::ContactState::Declined;
+        entry.updated_millis = deleted_millis;
+        book.apply_synced_entry(entry);
+        drop(book);
+        crate::contact_presence::save_contact_book(state);
+    }
+    let _ = state.store.delete_contact(peer_id);
+    if let Ok(conversations) = state.store.list_conversations() {
+        for conversation in conversations {
+            if conversation.kind == "direct" && conversation.members.iter().any(|m| m == peer_id) {
+                let _ = state.store.delete_conversation(&conversation.id);
+            }
+        }
+    }
+    true
+}
+
+fn load_metadata(state: &AppState) -> MetadataBook {
+    state
+        .store
+        .get_app_state::<MetadataBook>(APP_STATE_METADATA_BOOK)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_metadata(state: &AppState, book: &MetadataBook) {
+    if let Err(e) = state.store.put_app_state(APP_STATE_METADATA_BOOK, book) {
+        warn!("could not save metadata book: {e}");
+    }
+}
+
+/// // white-default: seed any *missing* metadata register
+/// from current settings (per key, not only when the whole
+/// book is empty — a book holding e.g. only display_name
+/// must still seed an explicitly chosen theme). Seeded
+/// registers carry `updated_millis = 1`: the value's real
+/// change time is unknown, so any dated register from a
+/// sibling wins over the seed, while a sibling with no
+/// register still receives it. The implicit white default
+/// is never seeded as an explicit choice. Returns whether
+/// the book changed.
+fn seed_missing_metadata(
+    book: &mut MetadataBook,
+    settings: &aether_store::records::SettingsRecord,
+    origin_device: &str,
+) -> bool {
+    let mut changed = false;
+    for (key, value) in [
+        ("profile.display_name", settings.display_name.as_str()),
+        (
+            "settings.theme",
+            if settings.theme_chosen {
+                settings.theme.as_str()
+            } else {
+                ""
+            },
+        ),
+        ("settings.accent", settings.accent.as_str()),
+        (
+            "settings.max_video_quality",
+            settings.max_video_quality.as_str(),
+        ),
+        (
+            "settings.active_emoji_set_id",
+            settings.active_emoji_set_id.as_str(),
+        ),
+    ] {
+        if !value.is_empty() && !book.registers.contains_key(key) {
+            changed |= book.set_local(key, value, 1, origin_device);
+        }
+    }
+    changed
+}
+
+/// slice5: seed metadata registers from current settings
+/// (first run / link snapshot) without overwriting newer
+/// synced registers. Returns the snapshot to send.
+fn metadata_snapshot(state: &AppState) -> Vec<aether_messaging::linked_devices::MetadataRegister> {
+    let mut book = load_metadata(state);
+    if let Ok(settings) = state.store.settings()
+        && seed_missing_metadata(&mut book, &settings, &state.local_peer_id)
+    {
+        save_metadata(state, &book);
+    }
+    book.snapshot()
+}
+
+/// slice5: local profile/settings change -> LWW register
+/// + metadata-class sync (debounced, never dials).
+pub fn note_metadata_changed(state: &AppState, key: &str, value: &str) {
+    let mut book = load_metadata(state);
+    if book.set_local(key, value, now_millis(), &state.local_peer_id) {
+        save_metadata(state, &book);
+        sync_frame_to_own_devices(
+            state,
+            &LinkedDeviceFrame::SyncMetadata {
+                registers: book.snapshot(),
+            },
+        );
+    }
+}
+
+/// slice5: apply synced metadata registers to settings.
+fn apply_metadata(
+    state: &AppState,
+    registers: &[aether_messaging::linked_devices::MetadataRegister],
+) -> bool {
+    let mut book = load_metadata(state);
+    let mut changed = false;
+    for register in registers {
+        changed |= book.apply(register.clone());
+    }
+    if !changed {
+        return false;
+    }
+    save_metadata(state, &book);
+    if let Ok(mut settings) = state.store.settings() {
+        if let Some(value) = book.get("profile.display_name") {
+            settings.display_name = value.to_string();
+        }
+        if let Some(value) = book.get("settings.theme")
+            && matches!(value, "dark" | "light")
+        {
+            settings.theme = value.to_string();
+            // white-default: a synced theme is an explicit
+            // choice on the sending device; preserve it here
+            // instead of resolving it as the implicit default.
+            settings.theme_chosen = true;
+        }
+        if let Some(value) = book.get("settings.accent")
+            && value.len() <= 16
+        {
+            settings.accent = value.to_string();
+        }
+        if let Some(value) = book.get("settings.max_video_quality")
+            && matches!(value, "720p" | "1080p" | "4k" | "4k60")
+        {
+            settings.max_video_quality = value.to_string();
+        }
+        if let Some(value) = book.get("settings.active_emoji_set_id")
+            && value.len() <= 64
+        {
+            settings.active_emoji_set_id = value.to_string();
+        }
+        let _ = state.store.put_settings(&settings);
+    }
+    true
+}
+
+fn load_conversation_infos(
+    state: &AppState,
+) -> std::collections::BTreeMap<String, ConversationInfoSync> {
+    state
+        .store
+        .get_app_state::<std::collections::BTreeMap<String, ConversationInfoSync>>(
+            APP_STATE_CONVERSATION_INFOS,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_conversation_infos(
+    state: &AppState,
+    infos: &std::collections::BTreeMap<String, ConversationInfoSync>,
+) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_CONVERSATION_INFOS, infos)
+    {
+        warn!("could not save conversation infos: {e}");
+    }
+}
+
+/// slice5: snapshot group/channel infos from the store,
+/// merged over held synced infos (newer wins either way).
+fn conversation_info_snapshot(state: &AppState) -> Vec<ConversationInfoSync> {
+    refresh_conversation_infos(state).1
+}
+
+/// slice5: rebuild held infos from local group rows,
+/// stamping a strictly newer `updated_millis` only when
+/// title/roster/admins/owner/kind actually changed (the
+/// merge is strictly-newer-wins, so reusing the old stamp
+/// would silently never propagate a rename). Held infos
+/// whose group row is gone become deleted tombstones.
+/// Returns (changed, snapshot).
+fn refresh_conversation_infos(state: &AppState) -> (bool, Vec<ConversationInfoSync>) {
+    let mut held = load_conversation_infos(state);
+    let now = now_millis();
+    let mut changed = false;
+    let mut local_ids = std::collections::BTreeSet::new();
+    if let Ok(groups) = state.store.list_group_records() {
+        for group in groups {
+            local_ids.insert(group.id.clone());
+            let kind = if group.is_channel { "channel" } else { "group" }.to_string();
+            let invite = held.get(&group.id).and_then(|info| info.invite.clone());
+            let same = held.get(&group.id).is_some_and(|info| {
+                !info.deleted
+                    && info.kind == kind
+                    && info.title == group.name
+                    && info.members == group.members
+                    && info.admins == group.admins
+                    && info.owner_id == group.owner_id
+            });
+            if same {
+                continue;
+            }
+            let stamp = held
+                .get(&group.id)
+                .map_or(group.created_millis.max(1), |info| {
+                    now.max(info.updated_millis + 1)
+                });
+            held.insert(
+                group.id.clone(),
+                ConversationInfoSync {
+                    conversation_id: group.id.clone(),
+                    kind,
+                    title: group.name.clone(),
+                    members: group.members.clone(),
+                    admins: group.admins.clone(),
+                    owner_id: group.owner_id.clone(),
+                    invite,
+                    updated_millis: stamp,
+                    deleted: false,
+                },
+            );
+            changed = true;
+        }
+    }
+    // Tombstone creation: held, not deleted, group gone.
+    for info in held.values_mut() {
+        if !info.deleted && !local_ids.contains(&info.conversation_id) {
+            info.deleted = true;
+            info.updated_millis = now.max(info.updated_millis + 1);
+            changed = true;
+        }
+    }
+    if changed {
+        save_conversation_infos(state, &held);
+    }
+    (changed, held.values().cloned().collect())
+}
+
+/// slice5: explicit conversation deletion tombstone +
+/// sync (list-class).
+pub fn note_conversation_deleted(state: &AppState, conversation_id: &str) {
+    let mut held = load_conversation_infos(state);
+    let now = now_millis();
+    if let Some(info) = held.get_mut(conversation_id) {
+        info.deleted = true;
+        info.updated_millis = now.max(info.updated_millis + 1);
+        save_conversation_infos(state, &held);
+    }
+    sync_conversation_infos_to_own_devices(state);
+}
+
+/// slice5: apply synced conversation infos: create/update
+/// conversation + group rows so a new device shows the
+/// same groups/channels with the same roster/title.
+/// Tombstones remove the rows. Message history is not
+/// fabricated — it arrives via normal group delivery.
+fn apply_conversation_infos(state: &AppState, infos: Vec<ConversationInfoSync>) -> bool {
+    let mut held = load_conversation_infos(state);
+    let changed = merge_conversation_infos(&mut held, infos);
+    if changed.is_empty() {
+        return false;
+    }
+    save_conversation_infos(state, &held);
+    for info in &changed {
+        if info.deleted {
+            let _ = state.store.delete_conversation(&info.conversation_id);
+            continue;
+        }
+        let existing = state
+            .store
+            .get_conversation(&info.conversation_id)
+            .ok()
+            .flatten();
+        let mut conversation = existing.unwrap_or(aether_store::records::ConversationRecord {
+            id: info.conversation_id.clone(),
+            kind: info.kind.clone(),
+            title: info.title.clone(),
+            members: info.members.clone(),
+            last_message_millis: 0,
+            unread_count: 0,
+            muted: false,
+            folder: None,
+            archived: false,
+            disappearing_timer_secs: None,
+            is_saved_messages: false,
+            pinned_message_ids: Vec::new(),
+        });
+        conversation.kind = info.kind.clone();
+        conversation.title = info.title.clone();
+        conversation.members = info.members.clone();
+        let _ = state.store.put_conversation(&conversation);
+        let created = state
+            .store
+            .get_group_record(&info.conversation_id)
+            .ok()
+            .flatten()
+            .map_or(info.updated_millis, |group| group.created_millis);
+        let _ = state
+            .store
+            .put_group_record(&aether_store::records::GroupRecord {
+                id: info.conversation_id.clone(),
+                name: info.title.clone(),
+                members: info.members.clone(),
+                admins: info.admins.clone(),
+                owner_id: info.owner_id.clone(),
+                is_channel: info.kind == "channel",
+                created_millis: created,
+            });
+    }
+    true
+}
+
+/// slice5: local group/channel change -> sync infos
+/// (list-class).
+pub fn sync_conversation_infos_to_own_devices(state: &AppState) {
+    let infos = conversation_info_snapshot(state);
+    if !infos.is_empty() {
+        sync_frame_to_own_devices(
+            state,
+            &LinkedDeviceFrame::SyncConversationInfo {
+                infos,
+                updated_millis: now_millis(),
+            },
+        );
+    }
+}
+
+/// slice5: apply a verified signed device list to the
+/// trust book (slice4 `apply_device_list`): disappearing
+/// devices tombstone, higher-seq re-adds re-authorise.
+/// Caller must have verified the list signature already.
+fn apply_trust_device_list(state: &AppState, identity_id: &str, list: &SignedDeviceList) {
+    let mut book = crate::trust_gate_app::load_book(state);
+    let device_ids: Vec<String> = list.devices.iter().map(|d| d.device_id.clone()).collect();
+    let outcome = book.apply_device_list(identity_id, list.seq, &device_ids, now_millis());
+    if let Err(e) = state
+        .store
+        .put_app_state(crate::trust_gate_app::APP_STATE_KEY, &book)
+    {
+        warn!("could not save trust book: {e}");
+    }
+    info!(
+        "trust device list seq {} for {identity_id}: {outcome:?}",
+        list.seq
+    );
+    // slice2: device-list change is live at accept at once
+    // (revoked devices Banned, re-added devices restored).
+    crate::refresh_inbound_trust_cache(state);
+    // slice5: trust state changed here — siblings are owed
+    // a trust snapshot (catch-up/bundle), even when this
+    // list was learned from a peer or the primary.
+    bump_domain(state, SyncDomain::Trust);
+}
+
+/// slice5: trust changed locally -> sync (list-class).
+pub fn sync_trust_to_own_devices(state: &AppState) {
+    for frame in domain_snapshot_frames(state, SyncDomain::Trust) {
+        sync_frame_to_own_devices(state, &frame);
+    }
+}
+
+/// slice5: apply a trust snapshot from an own device,
+/// with per-sender replay refusal: a snapshot at/older
+/// than the last applied version from that sender is
+/// dropped, so a replayed old snapshot cannot roll
+/// trust back. Versions persist across restarts.
+/// slice5: trust-snapshot replay decision, pure for tests.
+/// A version must be non-zero, strictly newer than the last
+/// applied version from this sender, and not implausibly
+/// future-dated (a far-future version would poison the
+/// per-sender floor and refuse every later snapshot).
+fn trust_snapshot_version_acceptable(
+    held: Option<u64>,
+    version_millis: u64,
+    now_millis: u64,
+) -> bool {
+    version_millis > 0
+        && version_millis <= now_millis.saturating_add(5 * 60 * 1_000)
+        && held.is_none_or(|held| version_millis > held)
+}
+
+fn apply_trust_snapshot(
+    state: &AppState,
+    sender: &str,
+    snapshot_json: &str,
+    version_millis: u64,
+) -> bool {
+    if snapshot_json.len() > 4 * 1024 * 1024 {
+        return false;
+    }
+    // slice5: corrupt version store fails closed — treating
+    // it as empty would re-open the replay window.
+    let mut versions = match state
+        .store
+        .get_app_state::<std::collections::HashMap<String, u64>>(APP_STATE_TRUST_SNAPSHOT_VERSIONS)
+    {
+        Ok(versions) => versions.unwrap_or_default(),
+        Err(e) => {
+            warn!("trust snapshot versions corrupt ({e}); refusing snapshot");
+            return false;
+        }
+    };
+    if !trust_snapshot_version_acceptable(
+        versions.get(sender).copied(),
+        version_millis,
+        now_millis(),
+    ) {
+        warn!(
+            "trust snapshot replay/stale/future from {sender} refused (version {version_millis})"
+        );
+        return false;
+    }
+    let Ok(snapshot) =
+        serde_json::from_str::<aether_messaging::trust::TrustSyncSnapshot>(snapshot_json)
+    else {
+        warn!("trust snapshot malformed; dropped");
+        return false;
+    };
+    if snapshot.version_millis != version_millis {
+        warn!("trust snapshot version mismatch; dropped");
+        return false;
+    }
+    // slice5: persist the replay floor BEFORE applying, and
+    // refuse if it cannot be persisted. Applying first and
+    // persisting after left a crash window where the same
+    // (or an older) snapshot could replay after restart;
+    // a snapshot lost to the floor-first order is resent by
+    // watermark catch-up at a newer version.
+    versions.insert(sender.to_string(), version_millis);
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_TRUST_SNAPSHOT_VERSIONS, &versions)
+    {
+        warn!("could not persist trust snapshot version: {e}; refusing snapshot");
+        return false;
+    }
+    let mut book = crate::trust_gate_app::load_book(state);
+    let changed = book.apply_sync_snapshot(snapshot, now_millis());
+    if let Err(e) = state
+        .store
+        .put_app_state(crate::trust_gate_app::APP_STATE_KEY, &book)
+    {
+        warn!("could not save trust book: {e}");
+        return false;
+    }
+    info!("trust snapshot from {sender} applied ({changed} records changed)");
+    // slice2: snapshot bans/revocations/changed levels are
+    // live at accept at once, not at the next cadence tick.
+    crate::refresh_inbound_trust_cache(state);
+    true
+}
+
 /// Per-sibling sync watermarks (Jami `KnownDeviceSync`
 /// mechanism, `aether_messaging::sync_watermark`): which
 /// state domains each own device is known to hold, so a
@@ -1082,7 +2080,8 @@ fn bump_domain(state: &AppState, domain: SyncDomain) {
 fn note_learned_domain(state: &AppState, sender: &str, domain: SyncDomain) {
     let mut book = load_watermarks(state);
     book.bump(domain);
-    let plan = book.plan(sender);
+    let mut plan = book.plan(sender);
+    plan.versions.retain(|d, _| *d == domain);
     book.mark_synced(&plan);
     save_watermarks(state, &book);
 }
@@ -1096,6 +2095,27 @@ fn note_learned_domain(state: &AppState, sender: &str, domain: SyncDomain) {
 /// watermark advances only when every frame queued to it;
 /// no known address / full queue leaves it pending for the
 /// next catch-up tick, never falsely marked delivered.
+fn load_triggers(state: &AppState) -> SyncTriggerBook {
+    state
+        .store
+        .get_app_state::<SyncTriggerBook>(APP_STATE_SYNC_TRIGGERS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_triggers(state: &AppState, triggers: &SyncTriggerBook) {
+    if let Err(e) = state.store.put_app_state(APP_STATE_SYNC_TRIGGERS, triggers) {
+        warn!("could not save sync triggers: {e}");
+    }
+}
+
+// slice5: sync trigger discipline. List-class domains
+// push immediately to connected siblings only; metadata
+// domains debounce and never wake/dial a sibling — their
+// snapshot rides an existing connection at the deadline
+// (tick) or the next connection's catch-up. Watermarks
+// record what is still owed either way.
 fn send_frames_domain(
     state: &AppState,
     frames: &[LinkedDeviceFrame],
@@ -1108,21 +2128,50 @@ fn send_frames_domain(
     let mut book = load_watermarks(state);
     if bump && let Some(domain) = domain {
         book.bump(domain);
+        let connected = connected_siblings(state);
+        let mut triggers = load_triggers(state);
+        let decision = triggers.on_change(domain, now_millis(), &connected);
+        save_triggers(state, &triggers);
+        if domain.class() == SyncClass::Metadata {
+            // Debounced: snapshot goes out from tick when
+            // due, to connected siblings only.
+            save_watermarks(state, &book);
+            let _ = decision;
+            return;
+        }
+        if matches!(decision, TriggerDecision::WaitForConnection) {
+            save_watermarks(state, &book);
+            return;
+        }
     }
     let customs: Vec<CustomFrame> = frames
         .iter()
         .filter_map(|frame| frame.to_custom_frame().ok())
         .collect();
     if customs.len() != frames.len() {
-        // A frame that cannot encode must not mark anyone
-        // current for state they never received.
         if bump {
             save_watermarks(state, &book);
         }
         return;
     }
-    for device_id in own_other_devices(state) {
-        let plan = domain.map(|_| book.plan(&device_id));
+    // Domain frames only ever ride existing connections;
+    // unversioned content frames keep the old behaviour
+    // (known address, node dials) because a sent message
+    // must not wait for a sync tick.
+    let targets = if domain.is_some() {
+        connected_siblings(state)
+    } else {
+        own_other_devices(state)
+    };
+    for device_id in targets {
+        // slice5: plan scoped to this domain only — marking
+        // the whole plan would falsely clear other owed
+        // domains this send did not carry.
+        let plan = domain.map(|domain| {
+            let mut plan = book.plan(&device_id);
+            plan.versions.retain(|d, _| *d == domain);
+            plan
+        });
         if plan.as_ref().is_some_and(|plan| plan.is_empty()) {
             continue;
         }
@@ -1163,7 +2212,16 @@ fn domain_of(frame: &LinkedDeviceFrame) -> Option<SyncDomain> {
         | LinkedDeviceFrame::SyncReadState { .. }
         | LinkedDeviceFrame::SyncUnreadReminders { .. } => SyncDomain::ReadState,
         LinkedDeviceFrame::SyncNotificationProfiles { .. } => SyncDomain::NotificationProfiles,
+        // slice5:
+        LinkedDeviceFrame::SyncConversationInfo { .. } => SyncDomain::ConversationInfo,
+        LinkedDeviceFrame::SyncContactTombstone { .. } => SyncDomain::ContactTombstones,
+        LinkedDeviceFrame::SyncMetadata { .. } => SyncDomain::Metadata,
+        LinkedDeviceFrame::SyncTrust { .. } => SyncDomain::Trust,
+        LinkedDeviceFrame::SyncBundleFrame { frame, .. } => return domain_of(frame),
         LinkedDeviceFrame::LinkRequest { .. }
+        | LinkedDeviceFrame::SyncDeviceRename { .. }
+        | LinkedDeviceFrame::SyncDeviceLeave { .. }
+        | LinkedDeviceFrame::SyncBundle { .. }
         | LinkedDeviceFrame::SyncSent { .. }
         | LinkedDeviceFrame::SyncEdit { .. }
         | LinkedDeviceFrame::SyncDelete { .. }
@@ -1188,21 +2246,53 @@ const CATCHUP_INTERVAL_MILLIS: u64 = 60_000;
 /// receive nothing. Throttled; no-op with no other devices.
 pub fn tick(state: &AppState) {
     let now = now_millis();
+    // slice5: metadata debounce flush runs on a short
+    // throttle; catch-up keeps the 60s throttle. Neither
+    // dials: both only ride connected siblings.
+    let connected = connected_siblings(state);
+    if !connected.is_empty() {
+        let mut triggers = load_triggers(state);
+        let due = triggers.due_domains(now);
+        if !due.is_empty() {
+            for domain in &due {
+                resend_domain_snapshot(state, *domain);
+                triggers.mark_sent(*domain);
+            }
+            save_triggers(state, &triggers);
+        }
+    }
     if now.saturating_sub(LAST_CATCHUP_MILLIS.load(Ordering::SeqCst)) < CATCHUP_INTERVAL_MILLIS
         && LAST_CATCHUP_MILLIS.load(Ordering::SeqCst) != 0
     {
         return;
     }
     LAST_CATCHUP_MILLIS.store(now, Ordering::SeqCst);
+    // slice5: conversation-info change detection (rename /
+    // roster / deletion) — production caller for the
+    // domain, list-class push to connected siblings.
+    if !own_other_devices(state).is_empty() {
+        let (changed, infos) = refresh_conversation_infos(state);
+        if changed && !infos.is_empty() {
+            sync_frame_to_own_devices(
+                state,
+                &LinkedDeviceFrame::SyncConversationInfo {
+                    infos,
+                    updated_millis: now,
+                },
+            );
+        }
+    }
     let devices = own_other_devices(state);
-    if devices.is_empty() {
+    if devices.is_empty() || connected.is_empty() {
         return;
     }
     let mut book = load_watermarks(state);
     if book.retain_devices(devices.iter().map(String::as_str)) > 0 {
         save_watermarks(state, &book);
     }
-    let pending = book.pending_devices(devices.iter().map(String::as_str));
+    // Catch-up only for connected siblings: an offline
+    // sibling is owed state, not a wake-up.
+    let pending = book.pending_devices(connected.iter().map(String::as_str));
     if pending.is_empty() {
         return;
     }
@@ -1215,7 +2305,7 @@ pub fn tick(state: &AppState) {
         }
     }
     info!(
-        "own-device sync catch-up: {} sibling(s) behind on {:?}",
+        "own-device sync catch-up: {} connected sibling(s) behind on {:?}",
         pending.len(),
         needed.iter().map(|d| d.as_str()).collect::<Vec<_>>()
     );
@@ -1226,7 +2316,9 @@ pub fn tick(state: &AppState) {
 
 /// Rebuild and resend one domain's snapshot, catch-up style
 /// (no version bump; only behind siblings are sent to).
-fn resend_domain_snapshot(state: &AppState, domain: SyncDomain) {
+// slice5: snapshot frame builder shared by catch-up and
+// the ordered full-state bundle.
+fn domain_snapshot_frames(state: &AppState, domain: SyncDomain) -> Vec<LinkedDeviceFrame> {
     match domain {
         SyncDomain::Contacts => {
             let peer_ids: Vec<String> = state.contact_book.lock().map_or_default(|book| {
@@ -1240,8 +2332,18 @@ fn resend_domain_snapshot(state: &AppState, domain: SyncDomain) {
                         ids.push(entry.peer_id.clone());
                     }
                 }
+                // slice5: blocked/declined entries are
+                // known via the store contact rows.
+                if let Ok(contacts) = state.store.list_contacts() {
+                    for contact in contacts {
+                        if !ids.contains(&contact.peer_id) {
+                            ids.push(contact.peer_id.clone());
+                        }
+                    }
+                }
                 ids
             });
+            let tombstones = load_tombstones(state);
             let frames: Vec<LinkedDeviceFrame> = peer_ids
                 .iter()
                 .filter_map(|peer_id| {
@@ -1250,10 +2352,13 @@ fn resend_domain_snapshot(state: &AppState, domain: SyncDomain) {
                         .lock()
                         .ok()
                         .and_then(|book| book.get(peer_id).cloned())
+                        .filter(|entry| {
+                            !tombstones.suppresses(&entry.peer_id, entry.updated_millis)
+                        })
                         .map(|entry| LinkedDeviceFrame::SyncContact { entry })
                 })
                 .collect();
-            send_frames_domain(state, &frames, Some(domain), false);
+            frames
         }
         SyncDomain::CallHistory => {
             let mut frames = Vec::new();
@@ -1273,7 +2378,7 @@ fn resend_domain_snapshot(state: &AppState, domain: SyncDomain) {
             for record in crate::calls_app::incoming_records(state) {
                 frames.push(LinkedDeviceFrame::SyncIncomingCall { record });
             }
-            send_frames_domain(state, &frames, Some(domain), false);
+            frames
         }
         SyncDomain::Drafts => {
             let mut frames: Vec<LinkedDeviceFrame> =
@@ -1291,99 +2396,108 @@ fn resend_domain_snapshot(state: &AppState, domain: SyncDomain) {
                     updated_millis: draft.updated_millis,
                 });
             }
-            send_frames_domain(state, &frames, Some(domain), false);
+            frames
         }
         SyncDomain::SearchHistory => {
             let book = crate::search_history_app::load(&state.store);
-            if let Ok(book_json) = serde_json::to_string(&book) {
-                send_frames_domain(
-                    state,
-                    &[LinkedDeviceFrame::SyncSearchHistory {
-                        book_json,
-                        updated_millis: now_millis(),
-                    }],
-                    Some(domain),
-                    false,
-                );
-            }
+            serde_json::to_string(&book).map_or_default(|book_json| {
+                vec![LinkedDeviceFrame::SyncSearchHistory {
+                    book_json,
+                    updated_millis: now_millis(),
+                }]
+            })
         }
         SyncDomain::PrivacySettings => {
-            send_frames_domain(
-                state,
-                &[LinkedDeviceFrame::SyncPrivacySettings {
-                    settings: crate::privacy_settings_app::snapshot(state),
-                    updated_millis: crate::privacy_settings_app::updated_millis(state),
-                }],
-                Some(domain),
-                false,
-            );
+            vec![LinkedDeviceFrame::SyncPrivacySettings {
+                settings: crate::privacy_settings_app::snapshot(state),
+                updated_millis: crate::privacy_settings_app::updated_millis(state),
+            }]
         }
         SyncDomain::ChatOrganization => {
             let book = crate::chat_organization_app::snapshot_for_link(state);
-            if let Ok(book_json) = serde_json::to_string(&book) {
-                send_frames_domain(
-                    state,
-                    &[LinkedDeviceFrame::SyncChatOrganization {
-                        book_json,
-                        updated_millis: now_millis(),
-                    }],
-                    Some(domain),
-                    false,
-                );
-            }
+            serde_json::to_string(&book).map_or_default(|book_json| {
+                vec![LinkedDeviceFrame::SyncChatOrganization {
+                    book_json,
+                    updated_millis: now_millis(),
+                }]
+            })
         }
         SyncDomain::ReadState => {
+            let mut frames = Vec::new();
             let book = crate::read_state_app::snapshot_for_link(state);
             if let Ok(book_json) = serde_json::to_string(&book) {
-                send_frames_domain(
-                    state,
-                    &[LinkedDeviceFrame::SyncReadState {
-                        book_json,
-                        updated_millis: now_millis(),
-                    }],
-                    Some(domain),
-                    false,
-                );
+                frames.push(LinkedDeviceFrame::SyncReadState {
+                    book_json,
+                    updated_millis: now_millis(),
+                });
             }
             let reminders = crate::unread_reminder_app::snapshot_for_link(state);
             if let Ok(book_json) = serde_json::to_string(&reminders) {
-                send_frames_domain(
-                    state,
-                    &[LinkedDeviceFrame::SyncUnreadReminders {
-                        book_json,
-                        updated_millis: now_millis(),
-                    }],
-                    Some(domain),
-                    false,
-                );
+                frames.push(LinkedDeviceFrame::SyncUnreadReminders {
+                    book_json,
+                    updated_millis: now_millis(),
+                });
+            }
+            frames
+        }
+        SyncDomain::NotificationProfiles => crate::notification_profiles_app::sync_snapshot(state)
+            .and_then(|book| serde_json::to_string(&book).ok())
+            .map_or_default(|book_json| {
+                vec![LinkedDeviceFrame::SyncNotificationProfiles {
+                    book_json,
+                    request_reply: false,
+                }]
+            }),
+        SyncDomain::DeviceList => load_book(state)
+            .map_or_default(|book| vec![LinkedDeviceFrame::DeviceList { list: book.list }]),
+        // slice5: new domains.
+        SyncDomain::ConversationInfo => {
+            let infos = conversation_info_snapshot(state);
+            if infos.is_empty() {
+                Vec::new()
+            } else {
+                vec![LinkedDeviceFrame::SyncConversationInfo {
+                    infos,
+                    updated_millis: now_millis(),
+                }]
             }
         }
-        SyncDomain::NotificationProfiles => {
-            if let Some(book) = crate::notification_profiles_app::sync_snapshot(state)
-                && let Ok(book_json) = serde_json::to_string(&book)
-            {
-                send_frames_domain(
-                    state,
-                    &[LinkedDeviceFrame::SyncNotificationProfiles {
-                        book_json,
-                        request_reply: false,
-                    }],
-                    Some(domain),
-                    false,
-                );
+        SyncDomain::Metadata => {
+            let registers = metadata_snapshot(state);
+            if registers.is_empty() {
+                Vec::new()
+            } else {
+                vec![LinkedDeviceFrame::SyncMetadata { registers }]
             }
         }
-        SyncDomain::DeviceList => {
-            if let Some(book) = load_book(state) {
-                send_frames_domain(
-                    state,
-                    &[LinkedDeviceFrame::DeviceList { list: book.list }],
-                    Some(domain),
-                    false,
-                );
-            }
+        SyncDomain::Trust => {
+            let snapshot = crate::trust_gate_app::load_book(state).sync_snapshot(now_millis());
+            let version_millis = snapshot.version_millis;
+            serde_json::to_string(&snapshot).map_or_default(|snapshot_json| {
+                vec![LinkedDeviceFrame::SyncTrust {
+                    snapshot_json,
+                    version_millis,
+                }]
+            })
         }
+        SyncDomain::ContactTombstones => load_tombstones(state)
+            .deleted
+            .into_iter()
+            .map(
+                |(peer_id, deleted_millis)| LinkedDeviceFrame::SyncContactTombstone {
+                    peer_id,
+                    deleted_millis,
+                },
+            )
+            .collect(),
     }
+}
+
+/// Rebuild and resend one domain's snapshot, catch-up style
+/// (no version bump; only behind, connected siblings).
+fn resend_domain_snapshot(state: &AppState, domain: SyncDomain) {
+    let frames = domain_snapshot_frames(state, domain);
+    send_frames_domain(state, &frames, Some(domain), false);
 }
 
 /// Self-sync an edit of our own message to own linked
@@ -1500,18 +2614,154 @@ pub(crate) fn delete_message_for_me_local(state: &AppState, message_id: Uuid) ->
 ///
 /// # Errors
 /// Malformed code/primary id, or the session could not start.
+/// slice5: persist the pending-secondary book (primary id
+/// + public identity when exchanged). Split from the
+/// network send so the adoption path is testable and the
+/// role is durable before any frame leaves.
+/// slice5: decide the book a join attempt may persist.
+/// `None` = refuse without touching the held book:
+/// already-linked secondary (re-join guard), a secondary
+/// bound to another primary (pending or revoked — leave
+/// first), or a primary that still has linked devices.
+/// A retry/re-join to the SAME primary keeps the held
+/// book exactly: its list `seq` is the replay floor, so
+/// overwriting a revoked book with a seq-0 placeholder
+/// would let a replayed pre-revocation list re-adopt us
+/// without a fresh approval. Only a standalone primary
+/// (or no book) mints a fresh pending-secondary book, and
+/// an invite-pinned fingerprint that disagrees with the
+/// exchanged key is never pinned.
+fn join_book(
+    existing: Option<LinkedDeviceBook>,
+    own: DeviceRecord,
+    primary_id: &str,
+    primary_public: Option<aether_crypto::PublicIdentity>,
+    expected_fingerprint: Option<&str>,
+    now_millis: u64,
+) -> Option<LinkedDeviceBook> {
+    if let Some(expected) = expected_fingerprint
+        && let Some(public) = &primary_public
+        && public.fingerprint() != expected
+    {
+        return None;
+    }
+    match existing {
+        Some(book) if !book.is_primary() => {
+            if book.is_linked() || book.primary_id() != Some(primary_id) {
+                None
+            } else {
+                // Pending retry or revoked re-join, same
+                // primary: preserve seq floor + pin. Fill
+                // the pin only if none is held yet.
+                let mut book = book;
+                if let DeviceRole::Secondary {
+                    primary_public: held,
+                    ..
+                } = &mut book.role
+                    && held.is_none()
+                {
+                    *held = primary_public;
+                }
+                Some(book)
+            }
+        }
+        Some(book) if book.list.devices.len() > 1 => None,
+        _ => Some(LinkedDeviceBook::new_secondary(
+            own,
+            primary_id,
+            primary_public,
+            now_millis,
+        )),
+    }
+}
+
+pub(crate) fn begin_join_local(state: &AppState, primary_id: &str) {
+    let primary_public = state.peer_public_identity(primary_id);
+    let expected = state.expected_fingerprint(primary_id);
+    if let Some(book) = join_book(
+        load_book(state),
+        own_record(state),
+        primary_id,
+        primary_public,
+        expected.as_deref(),
+        now_millis(),
+    ) {
+        save_book(state, &book);
+    } else {
+        warn!("join to {primary_id} refused locally; held linked-device book unchanged");
+    }
+}
+
 pub fn join_as_secondary(state: &AppState, primary_id: &str, code: &str) -> anyhow::Result<()> {
-    let primary_id = primary_id.trim();
-    let code = code.trim();
+    // slice5: accept a scanned/pasted link QR payload in
+    // either field.
+    let (primary_owned, code_owned);
+    let (primary_id, code) = match parse_link_qr_payload(primary_id.trim())
+        .or_else(|| parse_link_qr_payload(code.trim()))
+    {
+        Some((primary, code)) => {
+            primary_owned = primary;
+            code_owned = code;
+            (primary_owned.as_str(), code_owned.as_str())
+        }
+        None => (primary_id.trim(), code.trim()),
+    };
     if primary_id.is_empty() || primary_id == state.local_peer_id {
         anyhow::bail!("enter the primary device's id");
     }
     if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_digit()) {
         anyhow::bail!("the link code is 8 digits");
     }
+    // slice5: role guards. A primary with linked devices
+    // cannot demote itself; an already-linked secondary
+    // cannot re-join (leave first); a pending secondary
+    // may retry the same primary but not silently switch.
+    match load_book(state) {
+        None => anyhow::bail!(
+            "linked-device state is corrupt and locked — restore from backup or reset this device"
+        ),
+        Some(book) if book.is_primary() && book.list.devices.len() > 1 => {
+            anyhow::bail!(
+                "this device is a primary with linked devices — unlink them before linking this device to another primary"
+            );
+        }
+        Some(book) if !book.is_primary() && book.is_linked() => {
+            anyhow::bail!(
+                "this device is already linked — leave the current identity before linking again"
+            );
+        }
+        Some(book)
+            if !book.is_primary() && book.primary_id().is_some_and(|id| id != primary_id) =>
+        {
+            anyhow::bail!(
+                "this device is bound to another primary (pending or removed) — leave it before linking elsewhere"
+            );
+        }
+        _ => {}
+    }
+    // slice5: TOFU vs expected invite fingerprint. When an
+    // invite pinned the primary's fingerprint and we hold
+    // its exchanged public identity, they must agree
+    // before we pin anything.
+    if let (Some(expected), Some(public)) = (
+        state.expected_fingerprint(primary_id),
+        state.peer_public_identity(primary_id),
+    ) && public.fingerprint() != expected
+    {
+        anyhow::bail!("primary identity does not match the invite fingerprint — refusing to link");
+    }
     crate::establish_peer_session(state, primary_id)?;
     let conversation_id = conversation_for(state, primary_id)
         .ok_or_else(|| anyhow::anyhow!("could not open a conversation with the primary"))?;
+    if state.peer_addr(primary_id).is_none() {
+        anyhow::bail!("primary device not reachable yet — add it as a contact first");
+    }
+    // slice5: persist the secondary role + primary id +
+    // primary public identity (when already exchanged)
+    // BEFORE sending, suppressing auto-primary. The list
+    // that comes back is verified against the primary's
+    // key, never our own.
+    begin_join_local(state, primary_id);
     let mut record = own_record(state);
     record.primary = false;
     let frame = LinkedDeviceFrame::LinkRequest {
@@ -1521,10 +2771,9 @@ pub fn join_as_secondary(state: &AppState, primary_id: &str, code: &str) -> anyh
     let custom = frame
         .to_custom_frame()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if state.peer_addr(primary_id).is_none() {
-        anyhow::bail!("primary device not reachable yet — add it as a contact first");
+    if !send_custom(state, primary_id, conversation_id, custom) {
+        anyhow::bail!("link request could not be queued — try again");
     }
-    send_custom(state, primary_id, conversation_id, custom);
     info!("link request sent to primary {primary_id}; waiting for approval");
     Ok(())
 }
@@ -1534,6 +2783,16 @@ fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     let state = state.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
+            // white-default: synced metadata (theme/display
+            // name) must repaint live, not only persist for
+            // the next restart.
+            if let Ok(settings) = state.store.settings() {
+                app.set_theme_dark(settings.theme_dark());
+                crate::apply_theme_system_bars(
+                    settings.theme_dark() || app.get_current_page() == "call",
+                );
+                app.set_display_name(SharedString::from(settings.display_name));
+            }
             refresh(&app, &state);
             // Sync/link frames change the device list, chat
             // previews and the open conversation — not
@@ -1748,6 +3007,37 @@ pub fn handle_frame(
     let Some(frame) = LinkedDeviceFrame::from_custom_frame(custom) else {
         return false;
     };
+    // slice5: tagged bundle frame — count it (unique
+    // index, open bundle only), then dispatch the inner
+    // frame through the normal gates. Counting requires
+    // the sender to be a trusted own device, or the
+    // inner DeviceList from our primary (the adoption
+    // frame, before we are linked): a bundle whose list
+    // frame failed adoption must not report progress for
+    // frames that were dropped as non-own.
+    if let LinkedDeviceFrame::SyncBundleFrame {
+        bundle_id,
+        index,
+        frame: inner,
+    } = &frame
+    {
+        if matches!(**inner, LinkedDeviceFrame::SyncBundleFrame { .. }) {
+            warn!("nested bundle frame from {peer}; dropped");
+            return true;
+        }
+        let from_primary = load_book(state).is_some_and(|book| book.primary_id() == Some(peer));
+        let countable = is_own_device(state, peer)
+            || (from_primary && matches!(**inner, LinkedDeviceFrame::DeviceList { .. }));
+        if countable
+            && let Some(progress) = bundle_note(load_bundle_progress(state), bundle_id, *index)
+        {
+            save_bundle_progress(state, &progress);
+        }
+        if let Ok(inner_custom) = inner.to_custom_frame() {
+            return handle_frame(state, weak, peer, &inner_custom);
+        }
+        return true;
+    }
     // Watermark: state learned from a sibling bumps its
     // domain (a third device may lack it) with the sender
     // marked current, so catch-up forwards it onwards
@@ -1757,6 +3047,20 @@ pub fn handle_frame(
     {
         note_learned_domain(state, peer, domain);
     }
+    // slice5: last-active from any authenticated own
+    // device frame (unsigned annotation, no re-sign).
+    if is_own_device(state, peer)
+        && let Some(mut book) = load_book(state)
+    {
+        book.note_active(peer, now_millis());
+        save_book(state, &book);
+    }
+    // slice5: bundle progress counts ONLY tagged
+    // SyncBundleFrames (handled above). The old counter
+    // incremented for any domain frame from the primary
+    // while a bundle was open, so ordinary sync (or the
+    // post-approve list broadcast) could complete a
+    // bundle whose frames never arrived.
     // Borrow-match: `LinkedDeviceFrame` impls `Drop` (zeroizes
     // sync bodies / book_json), so fields cannot move out of it.
     // Clone only where an owned value is required; `frame` still
@@ -1789,41 +3093,111 @@ pub fn handle_frame(
                 warn!("device list from {peer} not sane or sender not in it; dropped");
                 return true;
             }
-            let own = list
-                .devices
-                .iter()
-                .any(|d| d.device_id == state.local_peer_id);
-            if own {
-                // Our own list from the primary: verify against
+            let list_primary = peer_list_primary(list).map(str::to_string);
+            let Some(mut book) = load_book(state) else {
+                return true;
+            };
+            // slice5: only OUR primary's list goes through
+            // secondary adoption. A peer identity's list
+            // arriving on a secondary is a peer list (fan-out
+            // + trust), not an adoption attempt — the old
+            // role-only branch dropped every peer list here.
+            if !book.is_primary()
+                && book
+                    .primary_id()
+                    .is_some_and(|id| Some(id) == list_primary.as_deref())
+            {
+                // slice5: secondary adoption — verify with
+                // the PRIMARY's pinned/exchanged public
+                // identity, never our own. Also adopts a
+                // newer list that revokes us.
+                let exchanged = state.peer_public_identity(peer);
+                // slice5: TOFU vs invite fingerprint at
+                // adoption time too. Join only checks when
+                // the key was already exchanged; if the
+                // invite pinned a fingerprint and the key
+                // arrived later, it must still match before
+                // anything is pinned/adopted.
+                let pinned_fp = match &book.role {
+                    DeviceRole::Secondary {
+                        primary_public: Some(public),
+                        ..
+                    } => Some(public.fingerprint()),
+                    _ => exchanged.as_ref().map(|public| public.fingerprint()),
+                };
+                if let (Some(expected), Some(actual)) =
+                    (state.expected_fingerprint(peer), pinned_fp)
+                    && expected != actual
+                {
+                    warn!("primary identity does not match invite fingerprint; list refused");
+                    return true;
+                }
+                if book.adopt_primary_list(list.clone(), peer, exchanged.as_ref()) {
+                    let revoked = book.is_revoked();
+                    save_book(state, &book);
+                    // slice5: trust book learns the verified list.
+                    apply_trust_device_list(state, peer, list);
+                    refresh_reaction_aliases(state);
+                    info!("primary device list adopted from {peer} (revoked={revoked})");
+                    refresh_ui(state, weak);
+                } else {
+                    warn!("device list from {peer} not adopted (sender/seq/signature)");
+                }
+            } else if book.is_primary()
+                && list_primary.as_deref() == Some(state.local_peer_id.as_str())
+            {
+                // Our own list relayed back: verify against
                 // our identity key, newer seq wins.
                 let Ok(identity) = state.identity.identity() else {
                     return true;
                 };
-                let Some(mut book) = load_book(state) else {
-                    return true;
-                };
                 if book.apply_remote_list(list.clone(), &identity.signing_public()) {
                     save_book(state, &book);
+                    // slice5: verified own list -> trust book.
+                    apply_trust_device_list(state, &state.local_peer_id.clone(), list);
                     refresh_reaction_aliases(state);
                     info!("own device list updated from {peer}");
                     refresh_ui(state, weak);
                 }
             } else {
-                // A peer's list: accepted contacts only. A
-                // pending/unknown peer must not plant a device
-                // inventory (or reaction aliases) here; our own
-                // list and the code-gated link request above are
-                // the only exemptions.
-                if !crate::peer_is_accepted_contact(state, peer) {
+                // A peer's list. slice5: the signer is the
+                // list's PRIMARY identity, whoever relayed
+                // it — verifying against the sender's key
+                // dropped every list relayed by a peer's
+                // secondary device. Accepted-contact gate is
+                // on the primary identity (or the sender);
+                // a pending/unknown identity must not plant
+                // a device inventory here.
+                let Some(primary) = list_primary.clone() else {
+                    return true;
+                };
+                if !crate::peer_is_accepted_contact(state, &primary)
+                    && !crate::peer_is_accepted_contact(state, peer)
+                {
                     warn!("device list from {peer} dropped: not an accepted contact");
                     return true;
                 }
-                // Verify against the peer identity we exchanged;
-                // unknown identity = cannot trust.
-                let Some(public) = state.peer_public_identity(peer) else {
-                    warn!("device list from {peer}: no exchanged identity; dropped");
+                // Verify against the primary identity we
+                // exchanged; unknown identity = cannot trust.
+                let Some(public) = state.peer_public_identity(&primary) else {
+                    warn!("device list from {peer}: no exchanged primary identity; dropped");
                     return true;
                 };
+                if let Some(expected) = state.expected_fingerprint(&primary)
+                    && expected != public.fingerprint()
+                {
+                    warn!("peer primary identity does not match invite fingerprint; dropped");
+                    return true;
+                }
+                // Fingerprint binding: a non-empty primary
+                // record fingerprint must name the signing
+                // identity (empty is a legacy list).
+                if list.devices.iter().find(|d| d.primary).is_some_and(|d| {
+                    !d.fingerprint.is_empty() && d.fingerprint != public.fingerprint()
+                }) {
+                    warn!("device list from {peer} primary fingerprint mismatch; dropped");
+                    return true;
+                }
                 let Ok(verifying) = HybridVerifyingKey::from_bytes(&public.signing_public) else {
                     return true;
                 };
@@ -1834,6 +3208,9 @@ pub fn handle_frame(
                 let mut lists = load_peer_lists(state);
                 if apply_peer_list(&mut lists, list.clone()) {
                     save_peer_lists(state, &lists);
+                    // slice5: verified peer list -> trust book
+                    // (revoked devices tombstone there too).
+                    apply_trust_device_list(state, &primary, list);
                     refresh_reaction_aliases(state);
                     info!("peer device list updated from {peer}");
                 }
@@ -1956,6 +3333,16 @@ pub fn handle_frame(
             if !own_other_devices(state).iter().any(|id| id == peer) {
                 warn!("sync-contact from non-own device {peer}; dropped");
                 return true;
+            }
+            // slice5: tombstone merge — a deleted contact
+            // is not resurrected by a stale entry; a newer
+            // entry revives it.
+            let mut tombstones = load_tombstones(state);
+            if tombstones.suppresses(&entry.peer_id, entry.updated_millis) {
+                return true;
+            }
+            if tombstones.revive_if_newer(&entry.peer_id, entry.updated_millis) {
+                save_tombstones(state, &tombstones);
             }
             let applied = state
                 .contact_book
@@ -2502,6 +3889,120 @@ pub fn handle_frame(
                 }
             }
         }
+        // slice5: new sync domains. All own-device only.
+        LinkedDeviceFrame::SyncConversationInfo { infos, .. } => {
+            if !is_own_device(state, peer) {
+                warn!("sync-conversation-info from non-own device {peer}; dropped");
+                return true;
+            }
+            if apply_conversation_infos(state, infos.clone()) {
+                info!("conversation infos synced from own device {peer}");
+                refresh_ui(state, weak);
+            }
+        }
+        LinkedDeviceFrame::SyncContactTombstone {
+            peer_id,
+            deleted_millis,
+        } => {
+            if !is_own_device(state, peer) {
+                warn!("sync-contact-tombstone from non-own device {peer}; dropped");
+                return true;
+            }
+            if apply_contact_tombstone(state, peer_id, *deleted_millis) {
+                info!("contact tombstone synced from own device {peer}");
+                refresh_ui(state, weak);
+            }
+        }
+        LinkedDeviceFrame::SyncMetadata { registers } => {
+            if !is_own_device(state, peer) {
+                warn!("sync-metadata from non-own device {peer}; dropped");
+                return true;
+            }
+            if apply_metadata(state, registers) {
+                info!("profile/settings metadata synced from own device {peer}");
+                refresh_ui(state, weak);
+            }
+        }
+        LinkedDeviceFrame::SyncTrust {
+            snapshot_json,
+            version_millis,
+        } => {
+            if !is_own_device(state, peer) {
+                warn!("sync-trust from non-own device {peer}; dropped");
+                return true;
+            }
+            if apply_trust_snapshot(state, peer, snapshot_json, *version_millis) {
+                refresh_ui(state, weak);
+            }
+        }
+        LinkedDeviceFrame::SyncDeviceRename {
+            device_id, name, ..
+        } => {
+            if !is_own_device(state, peer) {
+                warn!("sync-device-rename from non-own device {peer}; dropped");
+                return true;
+            }
+            // Only the primary re-signs; a secondary may
+            // rename only itself.
+            let Some(book) = load_book(state) else {
+                return true;
+            };
+            if book.is_primary() && device_id == peer {
+                match rename_device(state, device_id, name) {
+                    Ok(()) => refresh_ui(state, weak),
+                    Err(refusal) => warn!("device rename refused: {refusal:?}"),
+                }
+            }
+        }
+        LinkedDeviceFrame::SyncDeviceLeave { device_id, .. } => {
+            if !is_own_device(state, peer) || device_id != peer {
+                warn!("sync-device-leave from non-own/mismatched {peer}; dropped");
+                return true;
+            }
+            let Some(book) = load_book(state) else {
+                return true;
+            };
+            if book.is_primary() {
+                match unlink(state, device_id) {
+                    Ok(()) => {
+                        info!("device {device_id} left; unlinked and broadcast");
+                        refresh_ui(state, weak);
+                    }
+                    Err(refusal) => warn!("device leave unlink refused: {refusal:?}"),
+                }
+            }
+        }
+        LinkedDeviceFrame::SyncBundle {
+            bundle_id,
+            begin,
+            frame_count,
+        } => {
+            // Bundle framing is trusted from the primary
+            // even before adoption completes (begin may
+            // precede the list frame in flight), else own
+            // devices only.
+            let from_primary = load_book(state).is_some_and(|book| book.primary_id() == Some(peer));
+            if !is_own_device(state, peer) && !from_primary {
+                return true;
+            }
+            if *begin {
+                let progress = bundle_begin(load_bundle_progress(state), bundle_id, *frame_count);
+                save_bundle_progress(state, &progress);
+            } else {
+                // End must name the open bundle; complete
+                // only when every tagged index arrived. A
+                // short bundle stays visibly incomplete
+                // (catch-up owes the missing domains).
+                match bundle_end(load_bundle_progress(state), bundle_id) {
+                    Some(progress) => save_bundle_progress(state, &progress),
+                    None => warn!("bundle end for unknown bundle {bundle_id}; ignored"),
+                }
+            }
+            refresh_ui(state, weak);
+        }
+        // slice5: handled before dispatch (count + recurse);
+        // unreachable here, kept exhaustive.
+        LinkedDeviceFrame::SyncBundleFrame { .. } => {}
     }
     true
 }
@@ -2521,6 +4022,178 @@ mod tests {
             primary,
             fingerprint: String::new(),
         }
+    }
+
+    #[test]
+    fn white_default_seed_missing_theme_into_nonempty_book() {
+        // Book already holds a register, theme missing: the
+        // explicit theme must still seed (old code seeded
+        // only an empty book, so it never synced).
+        let mut book = MetadataBook::default();
+        assert!(book.set_local("profile.display_name", "Ada", 100, "me"));
+        let settings = aether_store::records::SettingsRecord {
+            theme: "dark".to_string(),
+            theme_chosen: true,
+            ..aether_store::records::SettingsRecord::default()
+        };
+        assert!(seed_missing_metadata(&mut book, &settings, "me"));
+        assert_eq!(book.get("settings.theme"), Some("dark"));
+        // Existing registers are never overwritten by seeding.
+        assert_eq!(book.get("profile.display_name"), Some("Ada"));
+        // Seed is undated (millis=1): a dated sibling choice
+        // wins over it.
+        let mut sibling = MetadataBook::default();
+        assert!(sibling.set_local("settings.theme", "light", 50, "sibling"));
+        for register in book.snapshot() {
+            sibling.apply(register);
+        }
+        assert_eq!(sibling.get("settings.theme"), Some("light"));
+        // Implicit white default never seeds as explicit.
+        let mut implicit = MetadataBook::default();
+        let _ = seed_missing_metadata(
+            &mut implicit,
+            &aether_store::records::SettingsRecord::default(),
+            "me",
+        );
+        assert_eq!(implicit.get("settings.theme"), None);
+    }
+
+    #[test]
+    fn white_default_synced_theme_repaints_live() {
+        // Source pin: refresh_ui (the SyncMetadata caller's
+        // repaint path) must push the persisted theme into
+        // the window + system bars, not just refresh lists.
+        let source = include_str!("linked_devices_app.rs");
+        let refresh_ui = source
+            .split("fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>)")
+            .nth(1)
+            .expect("refresh_ui exists");
+        let body = &refresh_ui[..refresh_ui.find("fn park_pending_sync").unwrap_or(2_000)];
+        assert!(body.contains("app.set_theme_dark(settings.theme_dark())"));
+        assert!(body.contains("apply_theme_system_bars"));
+    }
+
+    // slice5 completion: re-join guards + seq-floor
+    // preservation, trust replay decision.
+    #[test]
+    fn slice5_join_book_guards_and_revoked_seq_floor() {
+        let primary = Identity::generate();
+        let secondary = Identity::generate();
+        let mut phone = record("phone", true);
+        phone.fingerprint = primary.fingerprint();
+        let mut tablet = record("tablet", false);
+        tablet.fingerprint = secondary.fingerprint();
+        let mut primary_book = LinkedDeviceBook::new_primary(&primary, phone);
+        primary_book.begin_link("12345678", 10).unwrap();
+        primary_book
+            .present_code(tablet.clone(), &blake3_hex(b"12345678"), 11)
+            .unwrap();
+        let list = primary_book.approve_link(&primary, 12).unwrap();
+        let mut adopted = LinkedDeviceBook::new_secondary(
+            tablet.clone(),
+            "phone",
+            Some(primary.to_public_identity()),
+            10,
+        );
+        assert!(adopted.adopt_primary_list(list, "phone", None));
+        // Already-linked secondary cannot re-join anywhere.
+        assert!(
+            join_book(
+                Some(adopted.clone()),
+                tablet.clone(),
+                "phone",
+                None,
+                None,
+                20
+            )
+            .is_none()
+        );
+        // Revoked: re-join same primary keeps the revoked
+        // book (seq floor), so the pre-revocation list
+        // cannot replay-adopt; another primary is refused.
+        let revoked_list = primary_book.unlink(&primary, "tablet").unwrap();
+        assert!(adopted.adopt_primary_list(revoked_list, "phone", None));
+        assert!(adopted.is_revoked());
+        let rejoined = join_book(
+            Some(adopted.clone()),
+            tablet.clone(),
+            "phone",
+            None,
+            None,
+            21,
+        )
+        .unwrap();
+        assert_eq!(rejoined.list.seq, adopted.list.seq);
+        assert!(rejoined.is_revoked());
+        assert!(join_book(Some(adopted), tablet.clone(), "other-phone", None, None, 22).is_none());
+        // Primary with linked devices cannot demote itself.
+        assert!(
+            join_book(
+                Some(primary_book),
+                record("phone", true),
+                "other-phone",
+                None,
+                None,
+                23
+            )
+            .is_none()
+        );
+        // Invite fingerprint mismatch is never pinned.
+        let attacker = Identity::generate();
+        assert!(
+            join_book(
+                None,
+                tablet,
+                "phone",
+                Some(attacker.to_public_identity()),
+                Some(&primary.fingerprint()),
+                24
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn slice5_trust_snapshot_version_decision() {
+        assert!(trust_snapshot_version_acceptable(None, 1_000, 1_000));
+        assert!(!trust_snapshot_version_acceptable(
+            Some(1_000),
+            1_000,
+            2_000
+        ));
+        assert!(!trust_snapshot_version_acceptable(Some(1_000), 999, 2_000));
+        assert!(trust_snapshot_version_acceptable(Some(1_000), 1_001, 2_000));
+        assert!(!trust_snapshot_version_acceptable(None, 0, 2_000));
+        // Far-future version must not poison the floor.
+        assert!(!trust_snapshot_version_acceptable(None, u64::MAX, 2_000));
+    }
+
+    // slice5 completion: bundle counting hypothesis —
+    // only tagged indices count, duplicates once, short
+    // bundle never completes, replayed begin keeps seen.
+    #[test]
+    fn slice5_bundle_progress_counts_tagged_unique_only() {
+        let mut progress = Some(bundle_begin(None, "b1", 3));
+        progress = bundle_note(progress, "b1", 0);
+        // Duplicate delivery counts once.
+        progress = bundle_note(progress, "b1", 0);
+        // Other bundle / out-of-range index never counts.
+        assert_eq!(bundle_note(progress.clone(), "other", 1), None);
+        assert_eq!(bundle_note(progress.clone(), "b1", 3), None);
+        // Replayed begin keeps the seen set.
+        let (_, seen, _, _) = bundle_begin(progress.clone(), "b1", 3);
+        assert_eq!(seen, vec![0]);
+        // End with 1/3 seen: visibly incomplete.
+        let (_, seen, total, complete) = bundle_end(progress.clone(), "b1").unwrap();
+        assert_eq!((seen.len(), total, complete), (1, 3, false));
+        // All indices, any order: complete.
+        progress = bundle_note(progress, "b1", 2);
+        progress = bundle_note(progress, "b1", 1);
+        let (_, seen, _, complete) = bundle_end(progress, "b1").unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(complete);
+        // End for an unknown bundle is ignored.
+        assert_eq!(bundle_end(None, "b1"), None);
     }
 
     #[test]

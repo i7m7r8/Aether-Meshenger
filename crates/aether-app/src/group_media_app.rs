@@ -30,10 +30,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, FileHeader, app_weak, channel_media_poster_allowed, conversation_record,
-    ensure_download_placeholder, finalize_partial_inner, is_blocked, linked_devices_app,
-    now_millis, peer_is_group_member, peer_may_use_mailbox, refresh_messages_from_event_loop,
-    rendezvous_app, send_chunks_reader_async, set_message_status,
+    AppState, FileHeader, app_weak, capabilities_app, channel_media_poster_allowed,
+    conversation_record, ensure_download_placeholder, finalize_partial_inner, is_blocked,
+    linked_devices_app, now_millis, peer_is_group_member, peer_may_use_mailbox,
+    refresh_messages_from_event_loop, rendezvous_app, send_chunks_reader_async, set_message_status,
+    transfer_offer_app,
 };
 
 const APP_STATE_DEPOSITS: &str = "group_media_deposits";
@@ -177,6 +178,49 @@ pub(crate) fn enqueue_deposits(
     transfer_id: Uuid,
     members: &[String],
 ) {
+    if members.is_empty() {
+        return;
+    }
+    // slice9 R3: capable file recipients hold-until-accept;
+    // a DHT deposit must not bypass the hold (bulk-deferred
+    // group files reach here before any offer). Register
+    // the hold and skip their deposit; legacy members keep
+    // deposits. Refused members get neither.
+    let file_record = state
+        .store
+        .get_message(&transfer_id.to_string())
+        .ok()
+        .flatten()
+        .filter(|record| record.kind == "file");
+    let mut deposit_members: Vec<String> = Vec::new();
+    for member in members {
+        if let Some(record) = &file_record {
+            let media = record
+                .media_id
+                .as_ref()
+                .and_then(|id| state.store.get_media(id).ok().flatten());
+            if let Some(media) = media {
+                let decision = transfer_offer_app::register_file_send(
+                    state,
+                    capabilities_app::gate(state, member, "transfer_control")
+                        == aether_messaging::capabilities::CapabilityGate::Supported,
+                    member,
+                    group_id,
+                    transfer_id,
+                    media.file_name.as_deref().unwrap_or("file"),
+                    "file",
+                    media.size_bytes,
+                    &media.blake3_hex,
+                    media.local_path.clone(),
+                );
+                if decision != aether_messaging::transfer_control::RegistrationDecision::Legacy {
+                    continue;
+                }
+            }
+        }
+        deposit_members.push(member.clone());
+    }
+    let members = &deposit_members[..];
     if members.is_empty() {
         return;
     }
@@ -443,6 +487,17 @@ async fn try_live_delivery(state: &Arc<AppState>, deposit: &GroupMediaDeposit) -
     if state.bulk_deferred(media.size_bytes) {
         return false;
     }
+    // slice9 falsify: keeper live-retry must not push file
+    // bytes to a capable member before Accept (deposit
+    // created before capability was known, or held entry).
+    if !transfer_offer_app::outgoing_bytes_allowed(
+        state,
+        &deposit.member_id,
+        deposit.transfer_id,
+        &record.kind,
+    ) {
+        return false;
+    }
     let Ok(file) = std::fs::File::open(&path) else {
         return false;
     };
@@ -533,6 +588,16 @@ async fn publish_deposit(
         return PublishOutcome::Failed;
     };
     if state.bulk_deferred(media.size_bytes) {
+        return PublishOutcome::Deferred;
+    }
+    // slice9 falsify: same hold gate on the deposit
+    // publish path; defer (not fail) until Accept.
+    if !transfer_offer_app::outgoing_bytes_allowed(
+        state,
+        &deposit.member_id,
+        deposit.transfer_id,
+        &record.kind,
+    ) {
         return PublishOutcome::Deferred;
     }
     let slot = match deposit.slot {
@@ -757,6 +822,26 @@ async fn fetch_deposit(
     if !channel_media_poster_allowed(state, group_id, peer) {
         warn!(
             "channel media deposit {} refused: sender is not a channel admin",
+            manifest.transfer_id
+        );
+        return false;
+    }
+    // slice9 falsify (DHT bypass): a group file deposit is
+    // held to the live receiver gate before any spool is
+    // fetched; a capable/unknown sender's file parks as a
+    // waiting offer until Accept makes it Active.
+    if !transfer_offer_app::dht_file_admitted(
+        state,
+        peer,
+        manifest.transfer_id,
+        &manifest.media_kind,
+        &manifest.file_name,
+        &manifest.blake3_hex,
+        manifest.size_bytes,
+        &manifest.group_id,
+    ) {
+        info!(
+            "group media deposit {} held until accept; not fetching",
             manifest.transfer_id
         );
         return false;

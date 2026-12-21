@@ -35,33 +35,34 @@ use std::time::Duration;
 
 use aether_messaging::contact::{ContactAction, ContactFrame, ContactState};
 use aether_messaging::first_contact_dht::{
-    ChunkedFetch, DEPOSIT_TTL_MILLIS, DepositKind, DepositSeal, FirstContactDeposit,
+    ChunkedFetch, DEPOSIT_TTL_MILLIS, DepositKind, DepositSeal, FirstContactDeposit, INBOX_SLOTS,
     IdentityRecordFetch, SealedDeposit, fetch_identity_record, inbox_slot, parse_deposit_header,
-    poll_inbox, publish_deposit, publish_identity_record, seal_initiate_deposit,
-    seal_respond_deposit, unseal_deposit,
+    poll_inbox, poll_inbox_archive, publish_deposit, publish_identity_record,
+    seal_initiate_deposit, seal_initiate_deposit_to_identity, seal_respond_deposit, unseal_deposit,
 };
 use aether_messaging::prekeys::encapsulate_to_bundle;
 use serde::{Deserialize, Serialize};
+use slint::Weak;
 use tracing::{info, warn};
 
+use crate::session_blocker_app::{self, SessionBlocker};
 use crate::{
-    AppState, NodeRequest, app_weak, contact_presence, handle_handshake_bytes, is_blocked,
-    linked_devices_app, note_peer_identity, now_millis, relay_forward_app, rendezvous_app,
+    AppState, AppWindow, InitiateOutcome, NodeRequest, app_weak, contact_presence,
+    handle_handshake_bytes, is_blocked, linked_devices_app, note_peer_identity, now_millis,
+    record_expected_fingerprint, relay_forward_app, rendezvous_app, username_tofu,
 };
 
 /// Encrypted-store keys (deposit payloads are sealed, but the
 /// peer/fingerprint mapping is still private metadata).
 const APP_STATE_DEPOSITS: &str = "first_contact_deposits";
 const APP_STATE_PROCESSED: &str = "first_contact_processed";
-/// Identity-record refresh cadence while online. BEP 44 records
-/// churn out within hours; 30 min keeps live copies without
-/// hammering the DHT with ~10 chunk puts. Cadences come from
-/// the unified DHT value-type policy registry
-/// (`aether_p2p::dht_value_policy`) so TTL, refresh and
-/// listen-emulation poll cannot drift apart.
-const IDENTITY_PUBLISH_INTERVAL_MILLIS: u64 = aether_p2p::DhtValueClass::IdentityRecord
-    .policy()
-    .refresh_millis;
+/// Identity-record / deposit refresh cadences while online
+/// come from the unified DHT value-type policy registry
+/// (`aether_p2p::dht_value_policy`, slice1 `refresh_due`
+/// callers) so TTL, refresh and listen-emulation poll
+/// cannot drift apart. BEP 44 records churn out within
+/// hours; the registry cadence keeps live copies without
+/// hammering the DHT with chunk puts.
 /// Inbox poll cadence (foreground/background/burst) lives in
 /// the FirstContactDeposit value policy; see
 /// `poll_interval_millis`.
@@ -71,31 +72,359 @@ const IDENTITY_PUBLISH_INTERVAL_MILLIS: u64 = aether_p2p::DhtValueClass::Identit
 /// propagating when the ping lands, and waiting out the 120 s
 /// background cadence would strand the contact request.
 const BURST_WINDOW_MILLIS: u64 = 60_000;
-/// Deposit republish cadence while pending (also covers epoch
-/// rollover: the same payload re-publishes into the new epoch).
-const DEPOSIT_REPUBLISH_MILLIS: u64 = aether_p2p::DhtValueClass::FirstContactDeposit
+/// slice1: membership publish cadence comes from its OWN
+/// value class via `refresh_due` in
+/// `maybe_publish_membership` (it previously reused the
+/// identity-record interval — same value today, wrong
+/// registry entry, so a policy change to either would have
+/// silently desynced).
+/// slice1: membership fetch cadence from its own class
+/// listen-emulation poll interval.
+const MEMBERSHIP_FETCH_INTERVAL_MILLIS: u64 = aether_p2p::DhtValueClass::DeviceMembership
     .policy()
-    .refresh_millis;
+    .poll_foreground_millis;
+/// slice1: most devices one first-contact fan-out deposits
+/// to (primary + known linked devices). Bounded so a
+/// poisoned/huge device list cannot multiply deposits.
+const MAX_FANOUT_DEVICES: usize = 8;
 /// Minimum gap between deposit-creation attempts per peer
 /// (identity-record fetch + handshake initiation).
-const DEPOSIT_CREATE_THROTTLE_MILLIS: u64 = 2 * 60 * 1000;
+const DEPOSIT_CREATE_THROTTLE_MILLIS: u64 = 30 * 1000;
+/// Republish backoff base after a put stored nowhere /
+/// errored: far faster than the 5 min keeper refresh (a
+/// deposit that stored nowhere does not exist yet), doubling
+/// per consecutive failure to the cap.
+const DEPOSIT_REPUBLISH_BACKOFF_BASE_MILLIS: u64 = 30 * 1000;
+const DEPOSIT_REPUBLISH_BACKOFF_CAP_MILLIS: u64 = 8 * 60 * 1000;
 /// Per-lookup DHT timeout for record/deposit fetches.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
-/// Processed deposit ids remembered (dedupe across polls).
-const MAX_PROCESSED_DEPOSITS: usize = 256;
+/// urgent-rx-p13-surface-fix: processed deposit ids
+/// remembered (dedupe across polls). Soft cap: ids younger
+/// than the deposit TTL are never evicted to meet it (an
+/// evicted young id re-ingests a still-live deposit), so
+/// only grace-window ids (past TTL, inside TTL+24 h) evict
+/// oldest-first. 4096 ids x ~85 B JSON (64 hex + stamp)
+/// is ~350 KB of store record — far above legitimate
+/// first-contact volume (ingest is capped at
+/// `MAX_INGEST_PER_ROUND` per poll and deposits are
+/// per-contact, not per-message).
+const MAX_PROCESSED_DEPOSITS: usize = 4096;
+/// urgent-rx-p13-surface-fix: hard anti-flood cap (~2.8 MB
+/// at the same ~85 B/id). Only past this may a young id
+/// evict, oldest-first and logged: unbounded growth under
+/// a sealed-deposit flood is worse than re-ingesting the
+/// oldest deposit, whose surface is deduped/healed.
+const MAX_PROCESSED_DEPOSITS_HARD: usize = 32_768;
 /// Unseal attempts per poll round (anti-spam bound; the rest
 /// wait for the next round).
 const MAX_INGEST_PER_ROUND: usize = 8;
 
-static LAST_ROUND_MILLIS: AtomicU64 = AtomicU64::new(0);
-static BURST_UNTIL_MILLIS: AtomicU64 = AtomicU64::new(0);
-static WAS_FOREGROUND: AtomicBool = AtomicBool::new(false);
-static ROUND_RUNNING: AtomicBool = AtomicBool::new(false);
-static LAST_IDENTITY_PUBLISH_MILLIS: AtomicU64 = AtomicU64::new(0);
-static LAST_PUBLISHED_PREKEY_ID: AtomicU64 = AtomicU64::new(0);
-static LAST_MEMBERSHIP_PUBLISH_MILLIS: AtomicU64 = AtomicU64::new(0);
-static LAST_PUBLISHED_MEMBERSHIP_SEQ: AtomicU64 = AtomicU64::new(0);
-static LAST_MEMBERSHIP_FETCH_MILLIS: AtomicU64 = AtomicU64::new(0);
+/// Per-instance first-contact state: every cadence stamp,
+/// backoff ledger, deposit claim and vec lock the round
+/// drives. Production runs one app instance and uses the
+/// process-global instance ([`global_fc`]) exactly as the
+/// old statics behaved; the contact simulation gate builds
+/// one per simulated phone, which is what makes two
+/// instances in one process possible at all — with process
+/// globals, instance A's deposit claim suppressed instance
+/// B's initiation and their publish stamps overwrote each
+/// other.
+#[derive(Default)]
+pub(crate) struct FirstContactState {
+    last_round_millis: AtomicU64,
+    burst_until_millis: AtomicU64,
+    was_foreground: AtomicBool,
+    round_running: AtomicBool,
+    // urgent-rx: round generation + start stamp for panic
+    // guard / stale takeover (a panicked round must not
+    // wedge round_running=true and silence inbox poll).
+    round_generation: AtomicU64,
+    round_started_millis: AtomicU64,
+    last_no_dht_warn_millis: AtomicU64,
+    // urgent-rx: identity/membership publish failure
+    // backoff (a stored-nowhere 14-chunk publish must not
+    // re-run every 15 s foreground round and starve
+    // poll/deposit).
+    identity_publish_last_attempt_millis: AtomicU64,
+    identity_publish_failures: AtomicU64,
+    membership_publish_last_attempt_millis: AtomicU64,
+    membership_publish_failures: AtomicU64,
+    // urgent-rx-falsify-fix P1-4: value (prekey id /
+    // membership seq) of the last publish attempt. A change
+    // bypasses failure backoff only until that value has
+    // been attempted once; the change flag itself stays
+    // true until a publish succeeds, so without this stamp
+    // a stored-nowhere publish retried every round forever.
+    identity_publish_attempted_prekey_id: AtomicU64,
+    membership_publish_attempted_seq: AtomicU64,
+    membership_publish_attempted: AtomicBool,
+    /// Event-driven deposit request (add contact / queued
+    /// message / Send now): next tick starts a deposit-first
+    /// round at once, and a round already running re-runs
+    /// on completion instead of coalescing it away.
+    deposit_urgent: AtomicBool,
+    last_identity_publish_millis: AtomicU64,
+    last_published_prekey_id: AtomicU64,
+    last_membership_publish_millis: AtomicU64,
+    last_published_membership_seq: AtomicU64,
+    /// slice1 (V4 P0-1): distinguishes "unknown at startup"
+    /// from a known published membership seq.
+    membership_publish_state_loaded: AtomicBool,
+    last_membership_fetch_millis: AtomicU64,
+    last_archive_poll_millis: AtomicU64,
+    /// Peers whose deposit handshake is pending this boot,
+    /// with creation millis (see `deposit_active_in`).
+    active_deposits: Mutex<HashMap<String, u64>>,
+    /// Peers whose deposit stored somewhere at least once
+    /// this boot.
+    published_deposits: Mutex<HashSet<String>>,
+    /// slice1: verified device lists for fan-out planning.
+    known_memberships: Mutex<HashMap<String, Vec<(String, String)>>>,
+    create_attempts: Mutex<HashMap<String, u64>>,
+    /// urgent-sender-finish2: per-peer stamp of the last
+    /// preliminary fan-out membership fetch (identity +
+    /// membership + announcements in
+    /// `create_deposits_for_peer`). It was unstamped: when
+    /// every target already had a session/deposit, no
+    /// create ran, no throttle stamp was taken, and the
+    /// preliminary fetch re-ran every round.
+    prelim_membership_attempts: Mutex<HashMap<String, u64>>,
+    /// Serializes load-modify-save of the persisted vecs.
+    deposits_vec_lock: Mutex<()>,
+    processed_vec_lock: Mutex<()>,
+    pending_responds_vec_lock: Mutex<()>,
+    /// urgent-rx: transient ingest failure backoff ledger.
+    ingest_failures: Mutex<HashMap<String, (u64, u64)>>,
+    /// Serializes deposit-create vs direct-dial establish
+    /// claim segments (see [`establish_claim_lock`]).
+    establish_claim_lock: Mutex<()>,
+}
+
+impl FirstContactState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// The production instance: one phone, one state, exactly
+/// the old process-global behaviour.
+fn global_fc() -> &'static FirstContactState {
+    static GLOBAL: std::sync::OnceLock<FirstContactState> = std::sync::OnceLock::new();
+    GLOBAL.get_or_init(FirstContactState::new)
+}
+
+/// Synchronous single round against an explicit store:
+/// the simulation gate's entry point (and the honest shape
+/// of "one round" for tests). Runs the exact production
+/// phase order — inbox poll, pending Responds, deposits,
+/// identity/membership maintenance — on `state`'s runtime
+/// and returns when the round is done. Must not be called
+/// from inside that runtime (it blocks on it). A round
+/// already running for this instance coalesces to an
+/// urgent re-run flag, never a concurrent second round.
+pub(crate) fn round_once(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    store: &aether_p2p::SharedDhtStore,
+) {
+    if round_start_decision(fc.round_running.swap(true, Ordering::SeqCst))
+        == RoundStart::CoalesceUrgent
+    {
+        fc.deposit_urgent.store(true, Ordering::SeqCst);
+        return;
+    }
+    struct RoundGuard<'a>(&'a FirstContactState);
+    impl Drop for RoundGuard<'_> {
+        fn drop(&mut self) {
+            self.0.round_running.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = RoundGuard(fc);
+    fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
+    state.runtime.block_on(round_with(state, fc, &**store));
+    // An urgent flag raised mid-round is honoured by the
+    // caller's next round_once / tick, not by looping here:
+    // simulation rounds are explicit and countable.
+}
+
+/// Simulation time-passage seam (test-only): clear every
+/// retry backoff/throttle stamp so the next round retries
+/// immediately, modelling the minutes of cadence that
+/// would pass on a phone. Persisted deposit/respond
+/// attempt stamps are zeroed the same way.
+#[cfg(test)]
+pub(crate) fn clear_retry_backoffs(fc: &FirstContactState, state: &AppState) {
+    fc.identity_publish_last_attempt_millis
+        .store(0, Ordering::SeqCst);
+    fc.identity_publish_failures.store(0, Ordering::SeqCst);
+    fc.membership_publish_last_attempt_millis
+        .store(0, Ordering::SeqCst);
+    fc.membership_publish_failures.store(0, Ordering::SeqCst);
+    // urgent-rx-falsify-fix P1-4: attempted-value stamps
+    // reset with the backoffs they latch.
+    fc.identity_publish_attempted_prekey_id
+        .store(0, Ordering::SeqCst);
+    fc.membership_publish_attempted_seq
+        .store(0, Ordering::SeqCst);
+    fc.membership_publish_attempted
+        .store(false, Ordering::SeqCst);
+    fc.last_identity_publish_millis.store(0, Ordering::SeqCst);
+    fc.last_membership_fetch_millis.store(0, Ordering::SeqCst);
+    fc.last_archive_poll_millis.store(0, Ordering::SeqCst);
+    if let Ok(mut attempts) = fc.create_attempts.lock() {
+        attempts.clear();
+    }
+    if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
+        attempts.clear();
+    }
+    if let Ok(mut failures) = fc.ingest_failures.lock() {
+        failures.clear();
+    }
+    update_deposits(state, fc, |deposits| {
+        for deposit in deposits {
+            deposit.last_attempt_millis = 0;
+            deposit.publish_failures = 0;
+        }
+    });
+    update_pending_responds(state, fc, |pending| {
+        for entry in pending {
+            entry.last_attempt_millis = 0;
+            entry.publish_failures = 0;
+        }
+    });
+}
+
+// urgent-rx: round generation + start stamp for panic
+// guard / stale takeover (a panicked round must not wedge
+// fc.round_running=true and silence inbox poll forever).
+// urgent-rx: identity/membership publish failure backoff
+// (a stored-nowhere 14-chunk publish must not re-run every
+// 15 s foreground round and starve poll/deposit).
+
+/// urgent-rx: pure publish retry backoff: 30 s doubling to
+/// an 8 min cap (unit-tested).
+fn publish_backoff_millis(consecutive_failures: u64) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = (consecutive_failures - 1).min(4);
+    (30_000u64 << shift).min(8 * 60 * 1000)
+}
+
+/// urgent-rx-falsify-fix P1-4 pure: a changed value (prekey
+/// rotation / membership seq change) bypasses failure
+/// backoff only for the first attempt at that value
+/// (`change_attempted` = the attempted-value stamp already
+/// equals the current value). Thereafter the ordinary
+/// backoff governs, however long the change flag stays up.
+fn publish_attempt_due(
+    changed: bool,
+    change_attempted: bool,
+    consecutive_failures: u64,
+    last_attempt_millis: u64,
+    now_millis: u64,
+) -> bool {
+    if changed && !change_attempted {
+        return true;
+    }
+    now_millis.saturating_sub(last_attempt_millis) >= publish_backoff_millis(consecutive_failures)
+}
+
+/// urgent-rx: pure stale-round check (unit-tested).
+fn round_stale(started_millis: u64, now_millis: u64) -> bool {
+    started_millis != 0 && now_millis.saturating_sub(started_millis) >= 180_000
+}
+
+/// urgent-rx falsification: a glare back-deposit may carry
+/// our contact-request frame only with real outgoing
+/// consent (pending-outgoing request we made, or an
+/// accepted contact). Pending-incoming / declined / no
+/// entry = handshake-only, never a fabricated request
+/// (crossed-request auto-accept would bypass consent).
+fn glare_contact_frame_allowed(state: Option<ContactState>) -> bool {
+    matches!(
+        state,
+        Some(ContactState::PendingOutgoing | ContactState::Accepted)
+    )
+}
+
+/// urgent-rx falsification: round start decision. A stale
+/// round is NEVER taken over concurrently — two rounds
+/// racing load-modify-save persisted stores and double
+/// ingest is worse than a delayed round; DHT put/lookup
+/// are individually timeout-bounded, and the panic guard
+/// resets a dead round. Stale = coalesce + urgent re-run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundStart {
+    Start,
+    CoalesceUrgent,
+}
+
+fn round_start_decision(running: bool) -> RoundStart {
+    if running {
+        RoundStart::CoalesceUrgent
+    } else {
+        RoundStart::Start
+    }
+}
+/// Event-driven deposit request (add contact / queued
+/// message / Send now): next tick starts a deposit-first
+/// round at once, and a round already running re-runs on
+/// completion instead of coalescing the request away.
+/// slice1 (V4 P0-1): last-published membership seq/millis
+/// are persisted; `loaded` distinguishes "unknown at
+/// startup" (never published / pre-persistence install)
+/// from a known seq. Unknown must NOT read as a Change
+/// while hidden, or every hidden startup leaks one
+/// membership publish.
+const APP_STATE_MEMBERSHIP_PUBLISHED: &str = "membership_last_published";
+
+/// slice1: pure membership publish decision. Returns the
+/// publish kind when publishing is allowed at all.
+/// Hidden: only a *known* seq change (link/revoke since
+/// the last stored publish) may publish; unknown-at-
+/// startup is treated as Refresh and gated.
+fn membership_publish_kind(
+    hidden: bool,
+    book_seq: u64,
+    last_published_seq: Option<u64>,
+) -> Option<aether_p2p::PublishKind> {
+    let kind = match last_published_seq {
+        Some(seq) if seq != book_seq => aether_p2p::PublishKind::Change,
+        Some(_) => aether_p2p::PublishKind::Refresh,
+        // Unknown: visible may publish (first publish);
+        // hidden may not claim a change it cannot prove.
+        None if hidden => return None,
+        None => aether_p2p::PublishKind::Change,
+    };
+    aether_p2p::hidden_publish_allowed(hidden, aether_p2p::DhtValueClass::DeviceMembership, kind)
+        .then_some(kind)
+}
+
+/// Load persisted (seq, millis) once; returns known seq.
+fn load_membership_publish_state(state: &Arc<AppState>, fc: &FirstContactState) -> Option<u64> {
+    if !fc
+        .membership_publish_state_loaded
+        .swap(true, Ordering::SeqCst)
+    {
+        if let Ok(Some((seq, millis))) = state
+            .store
+            .get_app_state::<(u64, u64)>(APP_STATE_MEMBERSHIP_PUBLISHED)
+        {
+            fc.last_published_membership_seq
+                .store(seq, Ordering::SeqCst);
+            fc.last_membership_publish_millis
+                .store(millis, Ordering::SeqCst);
+            return Some(seq);
+        }
+        return None;
+    }
+    // Loaded earlier this boot: known only if a publish
+    // (persisted or this boot) recorded a seq. Seq 0 with
+    // millis 0 = never published.
+    let millis = fc.last_membership_publish_millis.load(Ordering::SeqCst);
+    (millis != 0).then(|| fc.last_published_membership_seq.load(Ordering::SeqCst))
+}
 
 /// Peers whose deposit handshake is pending *this boot*, with
 /// creation millis. The pending handshake itself is in-memory
@@ -104,18 +433,10 @@ static LAST_MEMBERSHIP_FETCH_MILLIS: AtomicU64 = AtomicU64::new(0);
 /// Suppression is also time-boxed (see [`deposit_active`]): a
 /// recipient who never answers must not block the direct path
 /// for the deposit's whole 7-day life.
-fn active_deposits() -> &'static Mutex<HashMap<String, u64>> {
-    static ACTIVE: std::sync::OnceLock<Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Peers whose deposit actually stored somewhere on the DHT at
 /// least once this boot. A deposit that stored nowhere must not
 /// suppress direct initiation.
-fn published_deposits() -> &'static Mutex<HashSet<String>> {
-    static PUBLISHED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    PUBLISHED.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// How long a published deposit suppresses direct re-initiation
 /// while awaiting its Respond. Past this the direct path may
@@ -124,32 +445,166 @@ fn published_deposits() -> &'static Mutex<HashSet<String>> {
 /// 7-day wedge.
 const DEPOSIT_SUPPRESS_MILLIS: u64 = 30 * 60 * 1000;
 
-fn create_attempts() -> &'static Mutex<HashMap<String, u64>> {
-    static ATTEMPTS: std::sync::OnceLock<Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
-    ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+/// slice1: known device lists learned from verified DHT
+/// membership records: identity peer id -> `(device id,
+/// device fingerprint)` pairs. This is what makes
+/// first-contact fan-out possible before any session (the
+/// session-carried signed list only arrives after contact).
+
+fn note_known_membership(
+    fc: &FirstContactState,
+    peer_id: &str,
+    membership: &aether_messaging::device_membership_dht::DeviceMembership,
+) {
+    if let Ok(mut known) = fc.known_memberships.lock() {
+        known.insert(
+            peer_id.to_string(),
+            membership
+                .devices
+                .iter()
+                .map(|d| (d.device_id.clone(), d.fingerprint.clone()))
+                .collect(),
+        );
+    }
+}
+
+/// slice1: plan first-contact fan-out targets: the primary
+/// first, then every known device with a usable fingerprint
+/// (a device without one cannot be addressed or verified —
+/// never deposit to an unverified identity), deduplicated
+/// by device and fingerprint, never ourselves, capped.
+/// Pure for tests.
+fn fanout_targets(
+    primary_id: &str,
+    primary_fingerprint: &str,
+    known_devices: &[(String, String)],
+    self_id: &str,
+) -> Vec<(String, String)> {
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut push = |device_id: &str, fingerprint: &str| {
+        if device_id.is_empty()
+            || fingerprint.is_empty()
+            || device_id == self_id
+            || targets.len() >= MAX_FANOUT_DEVICES
+            || targets
+                .iter()
+                .any(|(id, fp)| id == device_id || fp == fingerprint)
+        {
+            return;
+        }
+        targets.push((device_id.to_string(), fingerprint.to_string()));
+    };
+    push(primary_id, primary_fingerprint);
+    for (device_id, fingerprint) in known_devices {
+        push(device_id, fingerprint);
+    }
+    targets
+}
+
+/// Device a persisted deposit copy targets (pre-fan-out
+/// deposits have no device id and target the primary).
+fn deposit_target(deposit: &PendingDeposit) -> &str {
+    if deposit.device_id.is_empty() {
+        &deposit.peer_id
+    } else {
+        &deposit.device_id
+    }
 }
 
 /// Whether a first-contact deposit handshake is pending for
 /// `peer_id` this boot. Direct initiation must not overwrite
 /// the pending handshake the deposit's Respond will complete.
 pub(crate) fn deposit_active(peer_id: &str) -> bool {
+    deposit_active_in(global_fc(), peer_id)
+}
+
+/// Per-instance [`deposit_active`] (simulation gate).
+pub(crate) fn deposit_active_in(fc: &FirstContactState, peer_id: &str) -> bool {
     let now = now_millis();
-    active_deposits().lock().is_ok_and(|active| {
+    fc.active_deposits.lock().is_ok_and(|active| {
         active
             .get(peer_id)
             .is_some_and(|created| now.saturating_sub(*created) < DEPOSIT_SUPPRESS_MILLIS)
-    }) && published_deposits()
+    })
+    // Suppress from CREATION, not first confirmed store:
+    // before the first put lands a direct re-initiate
+    // overwrote the pending handshake the deposit carries.
+    // Bounded by suppression window + age recreation.
+}
+
+/// When direct initiation may resume for a suppressed
+/// peer (suppression window end = fresh-deposit recreation
+/// time), if a deposit is active.
+pub(crate) fn deposit_suppression_retry_at(peer_id: &str) -> Option<u64> {
+    // urgent-sender-finish: was undefined `active_deposits()`
+    // (compile break); the claim map lives on the global fc.
+    global_fc()
+        .active_deposits
         .lock()
-        .is_ok_and(|published| published.contains(peer_id))
+        .ok()
+        .and_then(|active| active.get(peer_id).copied())
+        .map(|since| since.saturating_add(DEPOSIT_SUPPRESS_MILLIS))
+}
+
+/// Record DEPOSIT_SUPPRESSED with retry_at at a site that
+/// skipped direct initiation because a deposit owns the
+/// pending handshake — the chip then explains the paused
+/// dial instead of showing a stale DIAL_FAILED.
+pub(crate) fn record_deposit_suppressed(peer_id: &str) {
+    if let Some(retry_at) = deposit_suppression_retry_at(peer_id) {
+        session_blocker_app::record_deposit_retry(
+            peer_id,
+            SessionBlocker::DepositSuppressed,
+            retry_at,
+        );
+    }
 }
 
 /// Whether a deposit handshake is pending this boot at all
 /// (published or not, suppression window or not): creation and
 /// republish bookkeeping key off this, not [`deposit_active`].
-fn deposit_pending(peer_id: &str) -> bool {
-    active_deposits()
+fn deposit_pending(fc: &FirstContactState, peer_id: &str) -> bool {
+    fc.active_deposits
         .lock()
         .is_ok_and(|active| active.contains_key(peer_id))
+}
+
+/// Claim the deposit-pending slot for `peer_id` before any
+/// pending handshake is installed: from the claim on,
+/// `deposit_active` suppresses direct re-initiation and
+/// `deposit_pending` blocks a concurrent create, so the
+/// handshake installed next has exactly one owner. Returns
+/// the claim stamp, or `None` when another owner already
+/// holds the slot (concurrent create / glare back-deposit).
+fn claim_deposit_pending(fc: &FirstContactState, peer_id: &str, now: u64) -> Option<u64> {
+    let mut active = fc.active_deposits.lock().ok()?;
+    if active.contains_key(peer_id) {
+        return None;
+    }
+    active.insert(peer_id.to_string(), now);
+    Some(now)
+}
+
+/// Release a claim taken by [`claim_deposit_pending`], only
+/// if it is still ours (a newer owner may have replaced it
+/// after recreation retired ours).
+fn release_deposit_claim(fc: &FirstContactState, peer_id: &str, claim_stamp: u64) {
+    if let Ok(mut active) = fc.active_deposits.lock()
+        && active.get(peer_id) == Some(&claim_stamp)
+    {
+        active.remove(peer_id);
+    }
+}
+
+/// Serializes the synchronous establish segments of the
+/// deposit-create path and the direct-dial path: claim
+/// check + pending-handshake install + inflight mark must
+/// be atomic against each other, or a concurrent establish
+/// overwrites the pending handshake the other path's
+/// Respond will complete. Held only across sync code
+/// (never across an await).
+pub(crate) fn establish_claim_lock() -> &'static Mutex<()> {
+    &global_fc().establish_claim_lock
 }
 
 /// One pending outgoing deposit, persisted so it can be
@@ -157,6 +612,11 @@ fn deposit_pending(peer_id: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingDeposit {
     peer_id: String,
+    /// slice1: device this copy was deposited to (fan-out).
+    /// Empty in deposits persisted before fan-out existed;
+    /// those target the primary (`peer_id`).
+    #[serde(default)]
+    device_id: String,
     recipient_fingerprint: String,
     slot: u8,
     /// Sealed payload, hex (JSON number arrays would bloat it 4x).
@@ -165,6 +625,57 @@ struct PendingDeposit {
     created_millis: u64,
     expires_millis: u64,
     last_published_millis: u64,
+    /// Last publish attempt (success or failure); drives
+    /// the fast republish backoff after stored-nowhere.
+    #[serde(default)]
+    last_attempt_millis: u64,
+    /// Consecutive publish failures (stored nowhere /
+    /// error); reset on a stored publish.
+    #[serde(default)]
+    publish_failures: u32,
+    /// urgent-rx: source Initiate deposit id for a glare
+    /// back-deposit; urgent-rx-p13-surface: recorded
+    /// processed once this keeper persist is verified
+    /// (keeper owns the source), before the publish await.
+    /// Empty otherwise.
+    #[serde(default)]
+    source_deposit_id_hex: String,
+    /// Publish attempts so far (initial put + keeper
+    /// republishes); drives slot rotation so a phase-locked
+    /// slot collision / squatter on the deterministic slot
+    /// cannot hide this deposit forever — the recipient
+    /// polls every slot.
+    #[serde(default)]
+    publish_attempts: u64,
+}
+
+/// Slot for publish attempt `attempt` of a deposit whose
+/// deterministic base slot is `base_slot`: attempt 0 is the
+/// base slot, each republish rotates one slot on. Two
+/// senders colliding on one slot (or a squatter re-putting
+/// garbage there) phase-lock at keeper cadence and the
+/// recipient only ever sees whoever published last;
+/// rotation breaks the lock within one republish.
+fn deposit_slot_for_attempt(base_slot: u8, attempt: u64) -> u8 {
+    let offset = u8::try_from(attempt % u64::from(INBOX_SLOTS)).unwrap_or(0);
+    (base_slot % INBOX_SLOTS).wrapping_add(offset) % INBOX_SLOTS
+}
+
+/// Serializes load-modify-save of the deposits vec:
+/// concurrent keeper/ingest/create paths rewriting the
+/// whole vec lost each other's deposits.
+
+/// Load-modify-save under the vec lock; closure must not
+/// await (std lock, held briefly).
+fn update_deposits(
+    state: &AppState,
+    fc: &FirstContactState,
+    update: impl FnOnce(&mut Vec<PendingDeposit>),
+) {
+    let _guard = fc.deposits_vec_lock.lock();
+    let mut deposits = load_deposits(state);
+    update(&mut deposits);
+    save_deposits(state, &deposits);
 }
 
 fn load_deposits(state: &AppState) -> Vec<PendingDeposit> {
@@ -191,18 +702,55 @@ fn load_processed(state: &AppState) -> Vec<(String, u64)> {
         .unwrap_or_default()
 }
 
-fn record_processed(state: &AppState, deposit_id_hex: &str) {
+/// urgent-rx-p13-surface-fix pure: prune past deposit
+/// TTL + 24 h dedupe window; evict oldest grace-window
+/// ids (age >= deposit TTL) down to the soft cap, never
+/// a younger id; only the hard anti-flood cap evicts
+/// young ids, oldest-first. Returns how many young ids
+/// the hard cap evicted (for the caller's log). Entries
+/// are in record order (oldest first).
+fn prune_processed(processed: &mut Vec<(String, u64)>, now: u64) -> usize {
+    processed.retain(|(_, at)| now.saturating_sub(*at) < DEPOSIT_TTL_MILLIS + 24 * 60 * 60 * 1000);
+    if processed.len() > MAX_PROCESSED_DEPOSITS {
+        let mut excess = processed.len() - MAX_PROCESSED_DEPOSITS;
+        processed.retain(|(_, at)| {
+            if excess > 0 && now.saturating_sub(*at) >= DEPOSIT_TTL_MILLIS {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if processed.len() > MAX_PROCESSED_DEPOSITS_HARD {
+        let excess = processed.len() - MAX_PROCESSED_DEPOSITS_HARD;
+        let young_evicted = processed[..excess]
+            .iter()
+            .filter(|(_, at)| now.saturating_sub(*at) < DEPOSIT_TTL_MILLIS)
+            .count();
+        processed.drain(..excess);
+        young_evicted
+    } else {
+        0
+    }
+}
+
+fn record_processed(state: &AppState, fc: &FirstContactState, deposit_id_hex: &str) {
+    // Load-modify-save under lock: concurrent ingest /
+    // keeper-confirm paths overwrote each other's processed
+    // ids, resurrecting already-consumed deposits.
+    let _guard = fc.processed_vec_lock.lock();
     let now = now_millis();
     let mut processed = load_processed(state);
     if processed.iter().any(|(id, _)| id == deposit_id_hex) {
         return;
     }
     processed.push((deposit_id_hex.to_string(), now));
-    // Prune past deposit TTL + dedupe window, cap oldest-first.
-    processed.retain(|(_, at)| now.saturating_sub(*at) < DEPOSIT_TTL_MILLIS + 24 * 60 * 60 * 1000);
-    if processed.len() > MAX_PROCESSED_DEPOSITS {
-        let excess = processed.len() - MAX_PROCESSED_DEPOSITS;
-        processed.drain(..excess);
+    let young_evicted = prune_processed(&mut processed, now);
+    if young_evicted > 0 {
+        warn!(
+            "first-contact processed hard cap evicted {young_evicted} ids younger than the deposit TTL (flood bound)"
+        );
     }
     if let Err(e) = state.store.put_app_state(APP_STATE_PROCESSED, &processed) {
         warn!("first-contact processed persist failed: {e}");
@@ -227,22 +775,33 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 /// pending-deposit drive. Throttled and coalesced inside;
 /// no-op with DHT discovery off. Call every node tick.
 pub(crate) fn tick(state: &Arc<AppState>) {
+    let fc = global_fc();
     if !state.dht_enabled() {
+        return;
+    }
+    // Event-driven deposit (add/queue/Send now) outranks
+    // every cadence: deposit-first round on this tick.
+    if take_deposit_urgent(fc) {
+        start_round(state);
         return;
     }
     let now = now_millis();
     let foreground = crate::android::app_in_foreground();
     // Foreground return is a wake: a request deposited while
     // backgrounded surfaces now, not at the next cadence.
-    if foreground && !WAS_FOREGROUND.swap(true, Ordering::SeqCst) {
+    if foreground && !fc.was_foreground.swap(true, Ordering::SeqCst) {
         wake_poll(state);
         return;
     }
     if !foreground {
-        WAS_FOREGROUND.store(false, Ordering::SeqCst);
+        fc.was_foreground.store(false, Ordering::SeqCst);
     }
-    let interval = poll_interval_millis(foreground, now, BURST_UNTIL_MILLIS.load(Ordering::SeqCst));
-    if now.saturating_sub(LAST_ROUND_MILLIS.load(Ordering::SeqCst)) < interval {
+    let interval = poll_interval_millis(
+        foreground,
+        now,
+        fc.burst_until_millis.load(Ordering::SeqCst),
+    );
+    if now.saturating_sub(fc.last_round_millis.load(Ordering::SeqCst)) < interval {
         return;
     }
     start_round(state);
@@ -263,7 +822,15 @@ fn poll_interval_millis(foreground: bool, now_millis: u64, burst_until_millis: u
 /// the request actually is. Coalesced with any running round;
 /// the burst cadence then re-polls while propagation settles.
 pub(crate) fn wake_poll(state: &Arc<AppState>) {
-    BURST_UNTIL_MILLIS.store(
+    // slice1: only urgent value classes may open a wake
+    // burst (value-policy may_wake). First-contact deposits
+    // are urgent; if that policy ever changes, this caller
+    // follows the registry instead of open-coding a burst.
+    if !aether_p2p::wake_burst_allowed(aether_p2p::DhtValueClass::FirstContactDeposit) {
+        start_round(state);
+        return;
+    }
+    global_fc().burst_until_millis.store(
         now_millis().saturating_add(BURST_WINDOW_MILLIS),
         Ordering::SeqCst,
     );
@@ -271,42 +838,551 @@ pub(crate) fn wake_poll(state: &Arc<AppState>) {
 }
 
 fn start_round(state: &Arc<AppState>) {
-    if ROUND_RUNNING.swap(true, Ordering::SeqCst) {
+    let fc = global_fc();
+    // urgent-rx falsification: no concurrent takeover of a
+    // stale round (races on persisted stores / double
+    // ingest). Stale is diagnosed and an urgent re-run is
+    // flagged; the running round honours it on completion
+    // and the panic guard resets a truly dead round.
+    let now = now_millis();
+    if round_start_decision(fc.round_running.swap(true, Ordering::SeqCst))
+        == RoundStart::CoalesceUrgent
+    {
+        if round_stale(fc.round_started_millis.load(Ordering::SeqCst), now) {
+            warn!(
+                "first-contact round stale >180s; not taking over concurrently, urgent re-run flagged"
+            );
+        }
+        fc.deposit_urgent.store(true, Ordering::SeqCst);
         return;
     }
-    LAST_ROUND_MILLIS.store(now_millis(), Ordering::SeqCst);
+    let generation = fc.round_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    fc.round_started_millis.store(now, Ordering::SeqCst);
+    fc.last_round_millis.store(now, Ordering::SeqCst);
     let state = Arc::clone(state);
     let runtime = state.runtime.handle().clone();
     runtime.spawn(async move {
-        round(&state).await;
-        ROUND_RUNNING.store(false, Ordering::SeqCst);
+        // urgent-rx: panic guard — Drop resets round_running
+        // even if round() panics (generation-checked).
+        struct RoundGuard(u64);
+        impl Drop for RoundGuard {
+            fn drop(&mut self) {
+                let fc = global_fc();
+                if fc.round_generation.load(Ordering::SeqCst) == self.0 {
+                    fc.round_running.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        let _guard = RoundGuard(generation);
+        loop {
+            round(&state).await;
+            if !take_deposit_urgent(fc) {
+                break;
+            }
+            fc.round_started_millis
+                .store(now_millis(), Ordering::SeqCst);
+            fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
+        }
     });
 }
 
+/// urgent-sender-finish: every deposit-stage recorder in
+/// this module goes through `record_deposit` /
+/// `record_deposit_retry` (zero-caller contract entry
+/// before; `record` routed identically but hid the stage).
+///
+/// Event-drive a first-contact deposit attempt NOW:
+/// contact added, message queued with no session, or Send
+/// now tapped. Independent of dial success — the deposit
+/// is the path that must work when dialing cannot. Clears
+/// the create throttle for `peer_id` (the user's action
+/// outranks the retry cadence) and flags an urgent
+/// deposit-first round for the next node tick. With DHT
+/// discovery off the exact blocker is recorded, never a
+/// silent no-op.
+pub(crate) fn request_deposit_now(state: &AppState, peer_id: &str) {
+    request_deposit_now_in(global_fc(), state, peer_id);
+}
+
+/// Per-instance [`request_deposit_now`] (simulation gate).
+pub(crate) fn request_deposit_now_in(fc: &FirstContactState, state: &AppState, peer_id: &str) {
+    if !state.dht_enabled() {
+        warn!("first-contact deposit for {peer_id} cannot run: DHT discovery is off in Settings");
+        // urgent-sender-finish2: exact DHT_OFF, not
+        // DEPOSIT_FETCH_FAILED for a fetch never attempted.
+        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositDhtOff);
+        return;
+    }
+    clear_create_attempt(fc, peer_id);
+    flag_deposit_urgent(fc);
+    info!("first-contact deposit for {peer_id} event-triggered");
+}
+
+/// Flag an urgent deposit-first round (event trigger).
+fn flag_deposit_urgent(fc: &FirstContactState) {
+    fc.deposit_urgent.store(true, Ordering::SeqCst);
+}
+
+/// Consume the urgent flag (tick / round re-run).
+fn take_deposit_urgent(fc: &FirstContactState) -> bool {
+    fc.deposit_urgent.swap(false, Ordering::SeqCst)
+}
+
+/// Clear one peer's create throttle (explicit user intent:
+/// add contact / queued message / Send now).
+fn clear_create_attempt(fc: &FirstContactState, peer_id: &str) {
+    if let Ok(mut attempts) = fc.create_attempts.lock() {
+        attempts.remove(peer_id);
+    }
+    // urgent-sender-finish2: explicit user intent also
+    // re-runs the preliminary membership fetch at once
+    // (a sibling device may have appeared since the stamp).
+    if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
+        attempts.remove(peer_id);
+    }
+}
+
+/// urgent-sender-finish2 pure: preliminary fan-out
+/// membership fetch cadence = the DeviceMembership class
+/// poll interval (30 min), stamped on attempt (success or
+/// failure), so a not-found membership is negative-cached
+/// instead of refetched every deposit round. The cached
+/// verified list (`known_memberships`) still plans
+/// fan-out between fetches; Send now / add / queued
+/// message clears the stamp via `clear_create_attempt`.
+fn prelim_membership_fetch_due(last_attempt_millis: Option<u64>, now_millis: u64) -> bool {
+    last_attempt_millis
+        .is_none_or(|at| now_millis.saturating_sub(at) >= MEMBERSHIP_FETCH_INTERVAL_MILLIS)
+}
+
+/// urgent-sender-finish2 pure: a keeper republish that
+/// stored nowhere after an earlier confirmed store does
+/// not make `DEPOSIT_PUT_FAILED` ("deposit not stored on
+/// DHT") true — the stored copy still awaits its
+/// Respond. Only a never-stored deposit is PUT_FAILED.
+fn republish_failure_stage(last_published_millis: u64) -> SessionBlocker {
+    if last_published_millis > 0 {
+        SessionBlocker::DepositWaitingResponse
+    } else {
+        SessionBlocker::DepositPutFailed
+    }
+}
+
+/// urgent-sender-finish2 pure: which queued group-send
+/// recipients get a first-contact deposit event trigger.
+/// Recipients are device ids; the deposit is keyed by the
+/// canonical member, so devices collapse to their member.
+/// Only deposit-eligible members (pending-outgoing, or
+/// accepted-but-sessionless — the exact create-loop
+/// eligibility) are triggered: triggering an ineligible
+/// member would clear throttles / record DHT_OFF for a
+/// deposit that can never run. Deduped, never ourselves.
+fn queued_group_deposit_targets(
+    recipients: &[String],
+    self_id: &str,
+    canonical: impl Fn(&str) -> String,
+    has_session: impl Fn(&str) -> bool,
+    book_state: impl Fn(&str) -> Option<ContactState>,
+) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for recipient in recipients {
+        let member = canonical(recipient);
+        if member == self_id || targets.contains(&member) {
+            continue;
+        }
+        if deposit_eligible(book_state(&member), has_session(&member)) {
+            targets.push(member);
+        }
+    }
+    targets
+}
+
+/// urgent-sender-finish2: group-send queue event trigger.
+/// A group text queued for sessionless members used to
+/// wait for the deposit cadence (direct text/media queue
+/// and Send-now already event-drive); the send event now
+/// triggers each eligible member's deposit at once.
+/// Send-event only — the cadence flush must never call
+/// this (`request_deposit_now` clears create throttles).
+pub(crate) fn request_deposit_now_for_queued_group_members(
+    state: &AppState,
+    recipients: &[String],
+) {
+    let targets = queued_group_deposit_targets(
+        recipients,
+        &state.local_peer_id,
+        |recipient| state.session.canonical_identity(recipient),
+        |member| state.session.has_session(member),
+        |member| {
+            state
+                .contact_book
+                .lock()
+                .ok()
+                .and_then(|book| book.state(member))
+        },
+    );
+    for member in &targets {
+        request_deposit_now(state, member);
+    }
+}
+
+/// urgent-sender-finish2 pure: deterministic source id
+/// for a live-dial glare back-deposit marker. There is no
+/// source deposit (the crossed Initiate arrived live), so
+/// the id is a domain-separated hash of peer + our
+/// winning Initiate frame: stable across retries of the
+/// same frame (dedupe/shield semantics hold), never
+/// colliding with a real deposit id in practice, and
+/// recording it processed on keeper confirm is harmless.
+fn live_glare_marker_source_id(peer_id: &str, initiate_frame: &[u8]) -> String {
+    let mut material = Vec::with_capacity(peer_id.len() + initiate_frame.len() + 16);
+    material.extend_from_slice(b"live-glare:");
+    material.extend_from_slice(peer_id.as_bytes());
+    material.push(0);
+    material.extend_from_slice(initiate_frame);
+    aether_crypto::blake3_hex(&material)
+}
+
+/// urgent-sender-finish2: persist a back-deposit marker
+/// for a live-dial glare winner whose Initiate re-send
+/// failed on dial AND relay. Before, that frame existed
+/// only in the failed dial: a never-added / pending-
+/// incoming winner is outside the ordinary create loop,
+/// so nothing ever deposited it and first contact died
+/// with the dial. The marker is the same persisted
+/// `PendingDeposit` the deposit-glare path keeps: the
+/// keeper republishes it next round (urgent flag set)
+/// and age/restart recreation rotates it fresh, both
+/// already eligible for never-added winners
+/// (`deposit_recreation_eligible`).
+///
+/// Consent-safe: the contact-request frame rides only
+/// with real outgoing consent (`glare_contact_frame_allowed`,
+/// identical to `deposit_glare_initiate`); otherwise the
+/// deposit is handshake-only and fabricates no request.
+/// Never clobbers an existing deposit for the peer (that
+/// keeper already owns a copy), never runs for a blocked
+/// peer or a live session. Returns whether a marker was
+/// persisted. Partial by design: only an observed
+/// re-send failure persists a marker — an apparently
+/// delivered Initiate that draws no Respond still relies
+/// on heal/retransmit, and with DHT off the marker waits
+/// for the keeper (chip says DHT_OFF, exact).
+pub(crate) fn persist_live_glare_back_deposit(
+    state: &AppState,
+    peer_id: &str,
+    initiate_frame: &[u8],
+) -> bool {
+    let fc = global_fc();
+    if is_blocked(state, peer_id) || state.session.has_session(peer_id) {
+        return false;
+    }
+    if load_deposits(state)
+        .iter()
+        .any(|deposit| deposit_target(deposit) == peer_id)
+    {
+        return false;
+    }
+    let Some(public) = state.peer_public_identity(peer_id) else {
+        warn!("first-contact live glare marker for {peer_id} skipped: peer identity not held");
+        return false;
+    };
+    let identity = match state.identity.identity() {
+        Ok(identity) => identity,
+        Err(e) => {
+            warn!("first-contact live glare marker skipped, identity unavailable: {e}");
+            return false;
+        }
+    };
+    let now = now_millis();
+    let display_name = state
+        .store
+        .settings()
+        .map_or_default(|settings| settings.display_name);
+    let entry = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.get(peer_id).cloned())
+        .filter(|entry| glare_contact_frame_allowed(Some(entry.state)));
+    let contact_json = match &entry {
+        Some(entry) => {
+            let contact_frame = ContactFrame {
+                action: ContactAction::Request,
+                request_id: entry.request_id,
+                peer_id: state.local_peer_id.clone(),
+                conversation_id: entry.conversation_id,
+                display_name: (!display_name.is_empty()).then_some(display_name),
+                greeting: None,
+                created_millis: now,
+                crossed_request_id: None,
+                crossed_conversation_id: None,
+            };
+            match serde_json::to_string(&contact_frame) {
+                Ok(json) => Some(json),
+                Err(_) => return false,
+            }
+        }
+        None => None,
+    };
+    let sealed = match seal_initiate_deposit_to_identity(
+        &identity,
+        &state.local_peer_id,
+        &public,
+        initiate_frame,
+        contact_json.as_deref(),
+        now,
+    ) {
+        Ok(sealed) => sealed,
+        Err(e) => {
+            warn!("first-contact live glare marker seal for {peer_id} failed: {e}");
+            return false;
+        }
+    };
+    let recipient_fingerprint = public.fingerprint();
+    let slot = inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    let marker = PendingDeposit {
+        peer_id: peer_id.to_string(),
+        device_id: peer_id.to_string(),
+        recipient_fingerprint,
+        slot,
+        payload_hex: hex_encode(&sealed.payload),
+        deposit_id_hex: hex_encode(&sealed.deposit_id),
+        created_millis: sealed.created_millis,
+        expires_millis: sealed.expires_millis,
+        last_published_millis: 0,
+        last_attempt_millis: 0,
+        publish_failures: 0,
+        source_deposit_id_hex: live_glare_marker_source_id(peer_id, initiate_frame),
+        // No put yet: the keeper's first republish is
+        // attempt 0 (base slot), due immediately.
+        publish_attempts: 0,
+    };
+    let mut persisted = false;
+    update_deposits(state, fc, |deposits| {
+        // Recheck inside the vec lock: a deposit created
+        // concurrently owns the peer; never clobber it.
+        if deposits
+            .iter()
+            .any(|deposit| deposit_target(deposit) == peer_id)
+        {
+            return;
+        }
+        deposits.push(marker);
+        persisted = true;
+    });
+    if !persisted {
+        return false;
+    }
+    // Claim like deposit_glare_initiate: suppression runs
+    // from the winning initiation, and deposit_pending
+    // lets the keeper republish. Keep an existing stamp.
+    if let Ok(mut active) = fc.active_deposits.lock() {
+        active.entry(peer_id.to_string()).or_insert(now);
+    }
+    if state.dht_enabled() {
+        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositUnpublished);
+        flag_deposit_urgent(fc);
+    } else {
+        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositDhtOff);
+    }
+    info!(
+        "first-contact live glare back-deposit marker persisted for {peer_id}; keeper will publish"
+    );
+    true
+}
+
+/// Pure ordering contract (unit-tested). urgent-rx:
+/// inbox poll + pending Responds + sender deposits FIRST,
+/// identity/membership maintenance LAST — a ~14-chunk
+/// identity publish (multi-second timeouts, retrying every
+/// round) starved both receiver ingest and sender deposit
+/// behind it (48 s+ rounds, request never surfaced).
+const ROUND_ORDER: [&str; 7] = [
+    "inbox_poll",
+    "pending_responds",
+    "deposits",
+    "identity_record",
+    "membership_publish",
+    "membership_fetch",
+    // Public-channel descriptor publish + pending channel
+    // join flush: maintenance, last, like membership.
+    "channel_descriptors",
+];
+
 async fn round(state: &Arc<AppState>) {
+    let fc = global_fc();
     let Some(dht) = rendezvous_app::dht_client(state) else {
+        // urgent-rx: diagnosable, throttled (dht_client also
+        // logs the build failure itself).
+        let now = now_millis();
+        if now.saturating_sub(fc.last_no_dht_warn_millis.load(Ordering::SeqCst)) >= 300_000 {
+            fc.last_no_dht_warn_millis.store(now, Ordering::SeqCst);
+            warn!("first-contact round skipped: no DHT client (inbox poll + deposits unavailable)");
+        }
         return;
     };
-    maybe_publish_identity_record(state, &dht).await;
-    maybe_publish_membership(state, &dht).await;
-    maybe_fetch_peer_memberships(state, &dht).await;
-    poll_and_ingest(state, &dht).await;
-    drive_pending_deposits(state, &dht).await;
+    let store: aether_p2p::SharedDhtStore = Arc::new(dht);
+    round_with(state, fc, &*store).await;
+}
+
+/// One full first-contact round against an explicit store
+/// and per-instance state: the exact phase order production
+/// runs, driven synchronously by [`round_once`] in the
+/// simulation gate against the fake store.
+async fn round_with(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
+    debug_assert_eq!(ROUND_ORDER[0], "inbox_poll");
+    // Every phase is time-bounded: an unbounded sequential
+    // round (per-peer membership fetches, chunk publishes)
+    // starved deposits/poll for minutes and coalesced
+    // urgent triggers behind it.
+    let phase = |name: &'static str, secs: u64| (name, Duration::from_secs(secs));
+    for (name, bound) in [phase("inbox_poll", 45)] {
+        if tokio::time::timeout(bound, poll_and_ingest(state, fc, dht))
+            .await
+            .is_err()
+        {
+            warn!("first-contact round phase {name} timed out; continuing");
+        }
+    }
+    if tokio::time::timeout(
+        Duration::from_secs(60),
+        drive_pending_responds(state, fc, dht),
+    )
+    .await
+    .is_err()
+    {
+        warn!("first-contact round phase pending_responds timed out; continuing");
+    }
+    // urgent-rx: expire stale pending handshakes and clear
+    // their deposit state so a fresh deposit re-drives this
+    // same round instead of a dead pending winning glare /
+    // suppressing initiation forever.
+    for peer_id in state.session.expire_stale_pending_handshakes() {
+        warn!("first-contact pending handshake for {peer_id} expired; re-driving fresh");
+        state.clear_handshake_inflight(&peer_id);
+        // Keep a glare back-deposit marker for recreation
+        // in drive_pending_deposits below: a PendingIncoming
+        // / never-added glare winner is not in the ordinary
+        // create loop, so clearing it lost the deposit.
+        clear_deposit(state, fc, &peer_id, true);
+    }
+    if tokio::time::timeout(
+        Duration::from_secs(120),
+        drive_pending_deposits(state, fc, dht),
+    )
+    .await
+    .is_err()
+    {
+        warn!("first-contact round phase deposits timed out; next round continues");
+    }
+    for (name, bound) in [
+        ("identity_record", 60u64),
+        ("membership_publish", 60),
+        ("membership_fetch", 60),
+        ("channel_descriptors", 60),
+    ] {
+        let timed_out = match name {
+            "identity_record" => tokio::time::timeout(
+                Duration::from_secs(bound),
+                maybe_publish_identity_record(state, fc, dht),
+            )
+            .await
+            .is_err(),
+            "membership_publish" => tokio::time::timeout(
+                Duration::from_secs(bound),
+                maybe_publish_membership(state, fc, dht),
+            )
+            .await
+            .is_err(),
+            "membership_fetch" => tokio::time::timeout(
+                Duration::from_secs(bound),
+                maybe_fetch_peer_memberships(state, fc, dht),
+            )
+            .await
+            .is_err(),
+            _ => tokio::time::timeout(Duration::from_secs(bound), async {
+                // Owner-side public descriptors stay fresh
+                // (once per epoch / meta change, private and
+                // hidden gated inside), and queued channel
+                // join requests flush once their owner
+                // session exists.
+                crate::channel_dht_app::publish_owned_public(state, dht).await;
+                // Flush dials through `send_envelope`
+                // (block_on): never inline in this async
+                // round, or the runtime panics.
+                let state_for_flush = Arc::clone(state);
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::channel_dht_app::flush_pending_joins(&state_for_flush);
+                })
+                .await;
+            })
+            .await
+            .is_err(),
+        };
+        if timed_out {
+            warn!("first-contact round phase {name} timed out; continuing");
+        }
+    }
 }
 
 /// Publish/refresh our signed identity record when due or when
 /// the signed prekey rotated.
-async fn maybe_publish_identity_record(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+async fn maybe_publish_identity_record(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
+    // slice1: hidden presence gates the identity record —
+    // it is a first-contact announcement ("this identity is
+    // reachable, here is its prekey"). Listen-only still
+    // polls the inbox and deposits to peers; new contacts
+    // simply cannot discover us until unhidden. Existing
+    // copies expire on their TTL (honest limit, in UI text).
+    if !aether_p2p::hidden_publish_allowed(
+        contact_presence::hidden_presence(state),
+        aether_p2p::DhtValueClass::IdentityRecord,
+        aether_p2p::PublishKind::Refresh,
+    ) {
+        return;
+    }
     let now = now_millis();
     let prekey_id = state
         .session
         .with_prekey_store(|prekeys| u64::from(prekeys.signed_prekey_id()))
         .unwrap_or(0);
-    let due = now.saturating_sub(LAST_IDENTITY_PUBLISH_MILLIS.load(Ordering::SeqCst))
-        >= IDENTITY_PUBLISH_INTERVAL_MILLIS
-        || LAST_IDENTITY_PUBLISH_MILLIS.load(Ordering::SeqCst) == 0
-        || prekey_id != LAST_PUBLISHED_PREKEY_ID.load(Ordering::SeqCst);
+    // slice1: refresh decision from the value policy
+    // (refresh_due), prekey rotation forcing through.
+    let due = aether_p2p::DhtValueClass::IdentityRecord
+        .policy()
+        .refresh_due(
+            fc.last_identity_publish_millis.load(Ordering::SeqCst),
+            now,
+            prekey_id != fc.last_published_prekey_id.load(Ordering::SeqCst),
+        );
     if !due {
+        return;
+    }
+    // urgent-rx: failure backoff (prekey rotation bypasses).
+    // urgent-rx-falsify-fix P1-4: the bypass is first-attempt
+    // only — prekey_rotated stays true until a publish
+    // succeeds, so it must not bypass every round.
+    let prekey_rotated = prekey_id != fc.last_published_prekey_id.load(Ordering::SeqCst)
+        && fc.last_identity_publish_millis.load(Ordering::SeqCst) != 0;
+    if !publish_attempt_due(
+        prekey_rotated,
+        fc.identity_publish_attempted_prekey_id
+            .load(Ordering::SeqCst)
+            == prekey_id,
+        fc.identity_publish_failures.load(Ordering::SeqCst),
+        fc.identity_publish_last_attempt_millis
+            .load(Ordering::SeqCst),
+        now,
+    ) {
         return;
     }
     let identity = match state.identity.identity() {
@@ -326,26 +1402,59 @@ async fn maybe_publish_identity_record(state: &Arc<AppState>, dht: &aether_p2p::
         warn!("first-contact identity record skipped, no prekey bundle");
         return;
     };
+    // slice1 (V4 P0-2): live recheck immediately before
+    // publish; flip-to-hidden mid-round emits nothing.
+    if !aether_p2p::hidden_publish_allowed(
+        contact_presence::hidden_presence(state),
+        aether_p2p::DhtValueClass::IdentityRecord,
+        aether_p2p::PublishKind::Refresh,
+    ) {
+        return;
+    }
+    fc.identity_publish_last_attempt_millis
+        .store(now, Ordering::SeqCst); // urgent-rx
+    // urgent-rx-falsify-fix P1-4: this prekey id has now had
+    // its bypass attempt; failures back off from here.
+    fc.identity_publish_attempted_prekey_id
+        .store(prekey_id, Ordering::SeqCst);
     match publish_identity_record(dht, &identity, &bundle, &state.local_peer_id, now).await {
         Ok(receipt) if receipt.stored_at > 0 => {
-            LAST_IDENTITY_PUBLISH_MILLIS.store(now, Ordering::SeqCst);
-            LAST_PUBLISHED_PREKEY_ID.store(prekey_id, Ordering::SeqCst);
+            fc.identity_publish_failures.store(0, Ordering::SeqCst); // urgent-rx
+            fc.identity_publish_attempted_prekey_id
+                .store(0, Ordering::SeqCst); // urgent-rx-falsify-fix P1-4
+            fc.last_identity_publish_millis.store(now, Ordering::SeqCst);
+            fc.last_published_prekey_id
+                .store(prekey_id, Ordering::SeqCst);
             info!(
                 "first-contact identity record published (weakest chunk stored_at {})",
                 receipt.stored_at
             );
         }
-        Ok(_) => warn!("first-contact identity record stored nowhere; will retry"),
-        Err(e) => warn!("first-contact identity record publish failed: {e}"),
+        Ok(_) => {
+            fc.identity_publish_failures.fetch_add(1, Ordering::SeqCst); // urgent-rx
+            warn!("first-contact identity record stored nowhere; backoff retry");
+        }
+        Err(e) => {
+            fc.identity_publish_failures.fetch_add(1, Ordering::SeqCst); // urgent-rx
+            warn!("first-contact identity record publish failed: {e}; backoff retry");
+        }
     }
 }
 
 /// Publish/refresh our signed device-membership record (Jami
 /// device-announce/revocation mechanism): device ids + primary
-/// flag only, never names/platforms. Due every identity-record
-/// interval or immediately when the device-list seq changes
-/// (link/revoke), so peers learn revocation with no session.
-async fn maybe_publish_membership(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+/// flag only, never names/platforms. Due on the membership
+/// class's own refresh interval (slice1) or immediately when
+/// the device-list seq changes (link/revoke), so peers learn
+/// revocation with no session. While presence is hidden the
+/// periodic refresh is gated, but a seq change still
+/// publishes: suppressing a revocation would leave peers
+/// trusting a revoked device (documented in the UI note).
+async fn maybe_publish_membership(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
     let now = now_millis();
     let Some(book) = linked_devices_app::load_book(state) else {
         return;
@@ -361,47 +1470,134 @@ async fn maybe_publish_membership(state: &Arc<AppState>, dht: &aether_p2p::Rende
     {
         return;
     }
-    let due = LAST_MEMBERSHIP_PUBLISH_MILLIS.load(Ordering::SeqCst) == 0
-        || now.saturating_sub(LAST_MEMBERSHIP_PUBLISH_MILLIS.load(Ordering::SeqCst))
-            >= IDENTITY_PUBLISH_INTERVAL_MILLIS
-        || book.list.seq != LAST_PUBLISHED_MEMBERSHIP_SEQ.load(Ordering::SeqCst);
+    let last_published_seq = load_membership_publish_state(state, fc);
+    let seq_changed = last_published_seq != Some(book.list.seq);
+    // slice1: hidden gate — refresh gated, known change
+    // allowed, unknown-at-startup gated (V4 P0-1).
+    let Some(kind) = membership_publish_kind(
+        contact_presence::hidden_presence(state),
+        book.list.seq,
+        last_published_seq,
+    ) else {
+        return;
+    };
+    let _ = kind;
+    // slice1: due judged by the membership class policy
+    // (its own refresh interval), seq change forcing.
+    let due = aether_p2p::DhtValueClass::DeviceMembership
+        .policy()
+        .refresh_due(
+            fc.last_membership_publish_millis.load(Ordering::SeqCst),
+            now,
+            seq_changed,
+        );
     if !due {
+        return;
+    }
+    // urgent-rx: failure backoff; a seq change (revocation)
+    // bypasses it. urgent-rx-falsify-fix P1-4: first attempt
+    // at the new seq only — seq_changed stays true (incl.
+    // last-published None) until a publish succeeds.
+    if !publish_attempt_due(
+        seq_changed,
+        fc.membership_publish_attempted.load(Ordering::SeqCst)
+            && fc.membership_publish_attempted_seq.load(Ordering::SeqCst) == book.list.seq,
+        fc.membership_publish_failures.load(Ordering::SeqCst),
+        fc.membership_publish_last_attempt_millis
+            .load(Ordering::SeqCst),
+        now,
+    ) {
         return;
     }
     let Ok(identity) = state.identity.identity() else {
         return;
     };
+    // slice1 (V4 P0-2): recheck live settings immediately
+    // before the publish — a flip to hidden during this
+    // round must not emit one last membership refresh.
+    if membership_publish_kind(
+        contact_presence::hidden_presence(state),
+        book.list.seq,
+        load_membership_publish_state(state, fc),
+    )
+    .is_none()
+    {
+        return;
+    }
+    fc.membership_publish_last_attempt_millis
+        .store(now, Ordering::SeqCst); // urgent-rx
+    // urgent-rx-falsify-fix P1-4: this seq has now had its
+    // bypass attempt; failures back off from here.
+    fc.membership_publish_attempted_seq
+        .store(book.list.seq, Ordering::SeqCst);
+    fc.membership_publish_attempted
+        .store(true, Ordering::SeqCst);
     match aether_messaging::device_membership_dht::publish_membership(
         dht, &identity, &book.list, now,
     )
     .await
     {
         Ok(receipt) if receipt.stored_at > 0 => {
-            LAST_MEMBERSHIP_PUBLISH_MILLIS.store(now, Ordering::SeqCst);
-            LAST_PUBLISHED_MEMBERSHIP_SEQ.store(book.list.seq, Ordering::SeqCst);
+            fc.membership_publish_failures.store(0, Ordering::SeqCst); // urgent-rx
+            fc.membership_publish_attempted
+                .store(false, Ordering::SeqCst); // urgent-rx-falsify-fix P1-4
+            fc.last_membership_publish_millis
+                .store(now, Ordering::SeqCst);
+            fc.last_published_membership_seq
+                .store(book.list.seq, Ordering::SeqCst);
+            fc.membership_publish_state_loaded
+                .store(true, Ordering::SeqCst);
+            // slice1: persist so next hidden startup knows
+            // this seq is already published (no leak).
+            if let Err(e) = state
+                .store
+                .put_app_state(APP_STATE_MEMBERSHIP_PUBLISHED, &(book.list.seq, now))
+            {
+                warn!("persist membership publish state failed: {e}");
+            }
             info!(
                 "device membership seq {} published (weakest chunk stored_at {})",
                 book.list.seq, receipt.stored_at
             );
         }
-        Ok(_) => warn!("device membership stored nowhere; will retry"),
-        Err(e) => warn!("device membership publish failed: {e}"),
+        Ok(_) => {
+            fc.membership_publish_failures
+                .fetch_add(1, Ordering::SeqCst); // urgent-rx
+            warn!("device membership stored nowhere; backoff retry");
+        }
+        Err(e) => {
+            fc.membership_publish_failures
+                .fetch_add(1, Ordering::SeqCst); // urgent-rx
+            warn!("device membership publish failed: {e}; backoff retry");
+        }
     }
 }
 
-/// Fetch accepted peers' membership records (throttled to the
-/// identity interval) and tombstone revoked devices locally.
-/// Only peers whose identity we exchanged can be verified;
-/// unknown/pending peers are never fetched for application.
-async fn maybe_fetch_peer_memberships(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+/// Fetch accepted peers' membership records (throttled to
+/// the membership class's own poll interval, slice1) and
+/// tombstone revoked devices locally. Only peers whose
+/// identity we exchanged can be verified for application;
+/// pending-outgoing peers are fetched separately at deposit
+/// creation for fan-out planning (verified the same way,
+/// never applied as trust). Also triggers own-other-device
+/// discovery (slice1): our own membership + device
+/// announcements, so a linked tablet/phone is found with no
+/// live session to it. Fetching is listen-only work and
+/// continues while presence is hidden.
+async fn maybe_fetch_peer_memberships(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
     let now = now_millis();
-    if LAST_MEMBERSHIP_FETCH_MILLIS.load(Ordering::SeqCst) != 0
-        && now.saturating_sub(LAST_MEMBERSHIP_FETCH_MILLIS.load(Ordering::SeqCst))
-            < IDENTITY_PUBLISH_INTERVAL_MILLIS
+    if fc.last_membership_fetch_millis.load(Ordering::SeqCst) != 0
+        && now.saturating_sub(fc.last_membership_fetch_millis.load(Ordering::SeqCst))
+            < MEMBERSHIP_FETCH_INTERVAL_MILLIS
     {
         return;
     }
-    LAST_MEMBERSHIP_FETCH_MILLIS.store(now, Ordering::SeqCst);
+    fc.last_membership_fetch_millis.store(now, Ordering::SeqCst);
+    fetch_own_membership(state, fc, dht, now).await;
     let peers = state
         .contact_book
         .lock()
@@ -429,12 +1625,84 @@ async fn maybe_fetch_peer_memberships(state: &Arc<AppState>, dht: &aether_p2p::R
         .await
         {
             Ok(aether_messaging::device_membership_dht::MembershipFetch::Found(membership)) => {
+                // slice1: cache the verified device list for
+                // first-contact fan-out planning.
+                note_known_membership(fc, &peer_id, &membership);
                 linked_devices_app::apply_dht_membership(state, &membership);
-                fetch_device_announcements(state, dht, &peer_id, &membership, now).await;
+                fetch_device_announcements(state, fc, dht, &peer_id, &membership, now).await;
             }
             Ok(_) => {}
             Err(e) => warn!("device membership fetch for {peer_id} failed: {e}"),
         }
+    }
+}
+
+/// slice1: own-other-device discovery trigger. Fetch our
+/// own identity's membership record (published by the
+/// primary) and each sibling device's announcement, so
+/// own devices are discoverable/dialable with no live
+/// session — e.g. a freshly linked tablet finding the
+/// phone, or the phone noticing the tablet came online.
+/// Verification is the same as for peers: membership
+/// signed by the primary identity, announcement naming
+/// exactly the member device id. No book / no primary
+/// fingerprint / no verifying key = honestly skipped.
+async fn fetch_own_membership(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+    now: u64,
+) {
+    let Some(book) = linked_devices_app::load_book(state) else {
+        return;
+    };
+    let Some(primary) = book.list.devices.iter().find(|d| d.primary) else {
+        return;
+    };
+    if book.list.devices.len() < 2 || primary.fingerprint.is_empty() {
+        return;
+    }
+    let primary_id = primary.device_id.clone();
+    let primary_fingerprint = primary.fingerprint.clone();
+    // Verifying key for the primary identity: our own when
+    // we are the primary, else the exchanged public identity.
+    let verifying = if primary_id == state.local_peer_id {
+        state
+            .identity
+            .identity()
+            .ok()
+            .map(|identity| identity.to_public_identity().signing_public)
+    } else {
+        state
+            .peer_public_identity(&primary_id)
+            .map(|public| public.signing_public)
+    };
+    let Some(signing_public) = verifying else {
+        return;
+    };
+    let Ok(verifying) = aether_crypto::sig::HybridVerifyingKey::from_bytes(&signing_public) else {
+        return;
+    };
+    match aether_messaging::device_membership_dht::fetch_membership(
+        dht,
+        &primary_fingerprint,
+        &verifying,
+        now,
+        Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(aether_messaging::device_membership_dht::MembershipFetch::Found(membership)) => {
+            note_known_membership(fc, &primary_id, &membership);
+            info!(
+                "own membership seq {} discovered ({} devices); fetching sibling announcements",
+                membership.seq,
+                membership.devices.len()
+            );
+            fetch_device_announcements(state, fc, dht, &primary_id, &membership, now).await;
+        }
+        Ok(_) => {}
+        Err(e) => warn!("own membership fetch failed: {e}"),
     }
 }
 
@@ -452,7 +1720,8 @@ async fn maybe_fetch_peer_memberships(state: &Arc<AppState>, dht: &aether_p2p::R
 /// device can dial/session it directly.
 async fn fetch_device_announcements(
     state: &Arc<AppState>,
-    dht: &aether_p2p::RendezvousDht,
+    _fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
     peer_id: &str,
     membership: &aether_messaging::device_membership_dht::DeviceMembership,
     now: u64,
@@ -499,42 +1768,236 @@ async fn fetch_device_announcements(
     }
 }
 
+/// Pure: a deposit whose suppression window elapsed with
+/// no session is recreated fresh (new handshake, new
+/// payload/deposit id — rotation also defeats a receiver
+/// that processed/poisoned the identical payload).
+fn deposit_recreation_due(active_since_millis: u64, now_millis: u64) -> bool {
+    now_millis.saturating_sub(active_since_millis) >= DEPOSIT_SUPPRESS_MILLIS
+}
+
+/// Pure republish decision: a deposit that stored nowhere
+/// retries on a fast doubling backoff (it does not exist
+/// on the DHT yet); a stored deposit keeper-refreshes on
+/// the value-policy cadence.
+fn deposit_republish_due(
+    last_published_millis: u64,
+    last_attempt_millis: u64,
+    publish_failures: u32,
+    now_millis: u64,
+) -> bool {
+    if publish_failures > 0 {
+        let shift = publish_failures.saturating_sub(1).min(4);
+        let backoff = DEPOSIT_REPUBLISH_BACKOFF_BASE_MILLIS
+            .saturating_mul(1u64 << shift)
+            .min(DEPOSIT_REPUBLISH_BACKOFF_CAP_MILLIS);
+        return now_millis.saturating_sub(last_attempt_millis) >= backoff;
+    }
+    aether_p2p::DhtValueClass::FirstContactDeposit
+        .policy()
+        .refresh_due(last_published_millis, now_millis, false)
+}
+
+/// Pure create-throttle decision: the timestamp is taken
+/// AFTER the identity-record fetch completes, so a
+/// NotFound/Invalid/TimedOut outcome retries in
+/// [`DEPOSIT_CREATE_THROTTLE_MILLIS`], not 2 min after the
+/// attempt merely started.
+fn deposit_create_throttled(last_attempt_millis: Option<u64>, now_millis: u64) -> bool {
+    last_attempt_millis
+        .is_some_and(|at| now_millis.saturating_sub(at) < DEPOSIT_CREATE_THROTTLE_MILLIS)
+}
+
+/// Pure eligibility: pending-outgoing always; accepted
+/// only while sessionless (an accepted contact whose
+/// session was lost must re-bootstrap via deposit, not
+/// sit queued behind a dead dial forever).
+fn deposit_eligible(state: Option<ContactState>, has_session: bool) -> bool {
+    match state {
+        Some(ContactState::PendingOutgoing) => true,
+        Some(ContactState::Accepted) => !has_session,
+        _ => false,
+    }
+}
+
+/// A persisted glare back-deposit is identified by its
+/// source Initiate deposit id (empty on ordinary deposits).
+fn is_glare_back_deposit(deposit: &PendingDeposit) -> bool {
+    !deposit.source_deposit_id_hex.is_empty()
+}
+
+/// Pure recreation eligibility: ordinary eligibility, plus
+/// a glare winner holding a persisted back-deposit while
+/// sessionless — including PendingIncoming / never-added
+/// peers the ordinary create loop never recreates for, so
+/// age/restart retirement used to lose the deposit (and
+/// the session) forever. Blocked/declined ends it; a live
+/// session retires it.
+fn deposit_recreation_eligible(
+    state: Option<ContactState>,
+    has_session: bool,
+    glare_back_deposit: bool,
+) -> bool {
+    if has_session {
+        return deposit_eligible(state, has_session);
+    }
+    deposit_eligible(state, has_session)
+        || (glare_back_deposit
+            && !matches!(state, Some(ContactState::Blocked | ContactState::Declined)))
+}
+
+/// Fingerprint source for deposit eligibility, in trust
+/// order: invite pin, TOFU-pinned username claim,
+/// exchanged public identity. Any source heals the invite
+/// pin so eligibility survives restart.
+fn deposit_fingerprint(state: &AppState, peer_id: &str) -> Option<String> {
+    if let Some(fingerprint) = state.expected_fingerprint(peer_id) {
+        return Some(fingerprint);
+    }
+    let healed = username_tofu::fingerprint_for_peer(state, peer_id).or_else(|| {
+        state
+            .peer_public_identity(peer_id)
+            .map(|public| public.fingerprint())
+    })?;
+    info!("first-contact fingerprint for {peer_id} healed from username pin / exchanged identity");
+    record_expected_fingerprint(state, peer_id, &healed);
+    Some(healed)
+}
+
+/// urgent-sender-finish: chip-side fingerprint check over
+/// the exact `deposit_fingerprint` sources (invite pin,
+/// username pin, exchanged identity), without healing.
+/// The chip checked the invite pin only, so a v1-invite
+/// peer whose identity had exchanged read
+/// DEPOSIT_NO_FINGERPRINT + fresh-invite CTA until the
+/// first deposit round healed the pin — a false blocker.
+pub(crate) fn deposit_fingerprint_held(state: &AppState, peer_id: &str) -> bool {
+    state.expected_fingerprint(peer_id).is_some()
+        || username_tofu::fingerprint_for_peer(state, peer_id).is_some()
+        || state.peer_public_identity(peer_id).is_some()
+}
+
 /// Create/republish deposits for pending-outgoing contacts with
 /// no session. This is the path that unblocks the CGNAT pair:
 /// no dial, no volunteer — identity record fetch + sealed
 /// deposit on the public DHT.
-async fn drive_pending_deposits(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+async fn drive_pending_deposits(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
     let now = now_millis();
+    // Snapshot, then merge every mutation back by deposit id:
+    // this phase awaits chunk puts for minutes, and saving a
+    // whole stale vec afterwards overwrote deposits created /
+    // cleared concurrently (ingest glare, Respond completion).
+    let deposits = load_deposits(state);
     // Retire deposits whose session landed or which expired.
-    let mut deposits = load_deposits(state);
-    let before = deposits.len();
-    deposits.retain(|deposit| {
-        let live = deposit.expires_millis > now && !state.session.has_session(&deposit.peer_id);
-        if !live {
-            if let Ok(mut active) = active_deposits().lock() {
-                active.remove(&deposit.peer_id);
+    let mut dead: Vec<(String, String, String, Option<u64>)> = Vec::new();
+    // Glare back-deposits due recreation (age window,
+    // restart-inactive, or expired) whose winner is still
+    // sessionless: kept as markers and recreated fresh
+    // below, never retired into the ordinary create loop
+    // (PendingIncoming / never-added winners are not in it).
+    let mut glare_recreate: Vec<PendingDeposit> = Vec::new();
+    for deposit in &deposits {
+        // slice1: retire per target device — a session to
+        // the phone does not retire the tablet copy, whose
+        // session is still owed for fan-out delivery.
+        let target = deposit_target(deposit).to_string();
+        // Age-limit: past the suppression window with no
+        // session, retire so the create loop below makes a
+        // FRESH deposit (new handshake/payload/id). Before
+        // this, deposit_pending blocked recreation until
+        // session/7-day expiry while deposit_active stopped
+        // suppressing direct at 30 min — a >30 min cycle
+        // with a stale chip. A persisted deposit not active
+        // this boot is stale (pending handshake died with
+        // the old process) and likewise recreates fresh.
+        let active_since = fc
+            .active_deposits
+            .lock()
+            .ok()
+            .and_then(|active| active.get(&target).copied());
+        let book_state = state
+            .contact_book
+            .lock()
+            .ok()
+            .and_then(|book| book.state(&deposit.peer_id));
+        let glare_eligible = is_glare_back_deposit(deposit)
+            && deposit_recreation_eligible(book_state, state.session.has_session(&target), true)
+            && !is_blocked(state, &deposit.peer_id);
+        let recreation_due = deposit.expires_millis <= now
+            || active_since.is_none_or(|since| deposit_recreation_due(since, now));
+        if glare_eligible && recreation_due {
+            glare_recreate.push(deposit.clone());
+            // Release the aged claim so recreation can
+            // claim fresh; the persisted marker stays.
+            if let Ok(mut active) = fc.active_deposits.lock()
+                && active.get(&target) == active_since.as_ref()
+            {
+                active.remove(&target);
             }
-            if let Ok(mut published) = published_deposits().lock() {
-                published.remove(&deposit.peer_id);
-            }
-        }
-        live
-    });
-    if deposits.len() != before {
-        save_deposits(state, &deposits);
-    }
-    // Republish active deposits on cadence (keeper + epoch
-    // rollover). A persisted deposit that is not active this
-    // boot is stale (its pending handshake died with the old
-    // process): drop it and recreate fresh below.
-    let mut changed = false;
-    for deposit in &mut deposits {
-        if !deposit_pending(&deposit.peer_id) {
             continue;
         }
-        if now.saturating_sub(deposit.last_published_millis) < DEPOSIT_REPUBLISH_MILLIS
-            && deposit.last_published_millis != 0
-        {
+        let live = deposit.expires_millis > now
+            && !state.session.has_session(&target)
+            && active_since.is_some_and(|since| !deposit_recreation_due(since, now));
+        if !live {
+            dead.push((
+                deposit.deposit_id_hex.clone(),
+                target,
+                deposit.peer_id.clone(),
+                active_since,
+            ));
+        }
+    }
+    if !dead.is_empty() {
+        let dead_ids: HashSet<&str> = dead.iter().map(|(id, ..)| id.as_str()).collect();
+        update_deposits(state, fc, |current| {
+            current.retain(|deposit| !dead_ids.contains(deposit.deposit_id_hex.as_str()));
+        });
+        for (_, target, peer_id, active_since) in &dead {
+            // Only clear bookkeeping still owned by the dead
+            // deposit's claim; a fresh claim for the same
+            // target (recreation) must survive.
+            if let Ok(mut active) = fc.active_deposits.lock()
+                && active.get(target) == active_since.as_ref()
+            {
+                active.remove(target);
+            }
+            if let Ok(mut published) = fc.published_deposits.lock() {
+                published.remove(target);
+            }
+            if let Ok(mut attempts) = fc.create_attempts.lock() {
+                attempts.remove(target);
+                attempts.remove(peer_id);
+            }
+        }
+    }
+    let dead_ids: HashSet<&str> = dead.iter().map(|(id, ..)| id.as_str()).collect();
+    let glare_recreate_ids: HashSet<&str> = glare_recreate
+        .iter()
+        .map(|deposit| deposit.deposit_id_hex.as_str())
+        .collect();
+    // Republish active deposits on cadence (keeper + epoch
+    // rollover), rotating slot per attempt. Glare markers
+    // due recreation are not republished: their pending
+    // handshake is dead; recreation replaces the payload.
+    for deposit in deposits.iter().filter(|deposit| {
+        !dead_ids.contains(deposit.deposit_id_hex.as_str())
+            && !glare_recreate_ids.contains(deposit.deposit_id_hex.as_str())
+    }) {
+        let target = deposit_target(deposit).to_string();
+        if !deposit_pending(fc, &target) {
+            continue;
+        }
+        if !deposit_republish_due(
+            deposit.last_published_millis,
+            deposit.last_attempt_millis,
+            deposit.publish_failures,
+            now,
+        ) {
             continue;
         }
         let Some(payload) = hex_decode(&deposit.payload_hex) else {
@@ -548,74 +2011,465 @@ async fn drive_pending_deposits(state: &Arc<AppState>, dht: &aether_p2p::Rendezv
             created_millis: deposit.created_millis,
             expires_millis: deposit.expires_millis,
         };
-        match publish_deposit(
-            dht,
-            &deposit.recipient_fingerprint,
-            deposit.slot,
-            &sealed,
-            now,
-        )
-        .await
-        {
+        let slot = deposit_slot_for_attempt(deposit.slot, deposit.publish_attempts);
+        // urgent-sender-finish2: DEPOSIT_PUBLISHING pre-put
+        // (zero recorders before; the variant was dead).
+        // Primary-first guard: a sibling republish in
+        // flight never overwrites the primary's WAITING.
+        session_blocker_app::record_deposit_for_device(
+            &deposit.peer_id,
+            target == deposit.peer_id,
+            SessionBlocker::DepositPublishing,
+        );
+        let outcome =
+            publish_deposit(dht, &deposit.recipient_fingerprint, slot, &sealed, now).await;
+        let stored_at = match &outcome {
+            Ok(receipt) => receipt.stored_at,
+            Err(_) => 0,
+        };
+        // Merge by deposit id into fresh state; if the entry
+        // was replaced/cleared while the put was in flight,
+        // the outcome belongs to a dead deposit — drop it.
+        let deposit_id_hex = deposit.deposit_id_hex.clone();
+        update_deposits(state, fc, |current| {
+            for entry in current
+                .iter_mut()
+                .filter(|entry| entry.deposit_id_hex == deposit_id_hex)
+            {
+                entry.publish_attempts = entry.publish_attempts.saturating_add(1);
+                entry.last_attempt_millis = now;
+                if stored_at > 0 {
+                    entry.last_published_millis = now;
+                    entry.publish_failures = 0;
+                } else {
+                    entry.publish_failures = entry.publish_failures.saturating_add(1);
+                }
+            }
+        });
+        match outcome {
             Ok(receipt) if receipt.stored_at > 0 => {
-                deposit.last_published_millis = now;
-                changed = true;
-                if let Ok(mut published) = published_deposits().lock() {
-                    published.insert(deposit.peer_id.clone());
+                // Glare back-deposit confirmed stored: only
+                // now may the source Initiate be consumed.
+                if !deposit.source_deposit_id_hex.is_empty() {
+                    record_processed(state, fc, &deposit.source_deposit_id_hex);
+                    clear_ingest_failure(fc, &deposit.source_deposit_id_hex);
+                }
+                session_blocker_app::record_deposit_for_device(
+                    &deposit.peer_id,
+                    target == deposit.peer_id,
+                    SessionBlocker::DepositWaitingResponse,
+                );
+                if let Ok(mut published) = fc.published_deposits.lock() {
+                    published.insert(target.clone());
                 }
                 info!(
-                    "first-contact deposit for {} republished (weakest stored_at {})",
+                    "first-contact deposit for {} (device {target}) republished slot {slot} (weakest stored_at {})",
                     deposit.peer_id, receipt.stored_at
                 );
-                wake_peer(state, &deposit.peer_id);
+                wake_peer(state, &target);
             }
-            Ok(_) => warn!(
-                "first-contact deposit for {} stored nowhere; will retry",
-                deposit.peer_id
-            ),
-            Err(e) => warn!(
-                "first-contact deposit republish for {} failed: {e}",
-                deposit.peer_id
-            ),
+            Ok(_) => {
+                // urgent-sender-finish2: primary-first +
+                // previously-stored copy stays WAITING.
+                session_blocker_app::record_deposit_for_device(
+                    &deposit.peer_id,
+                    target == deposit.peer_id,
+                    republish_failure_stage(deposit.last_published_millis),
+                );
+                warn!(
+                    "first-contact deposit for {} stored nowhere; fast republish backoff (failure {})",
+                    deposit.peer_id,
+                    deposit.publish_failures.saturating_add(1)
+                );
+            }
+            Err(e) => {
+                session_blocker_app::record_deposit_for_device(
+                    &deposit.peer_id,
+                    target == deposit.peer_id,
+                    republish_failure_stage(deposit.last_published_millis),
+                );
+                warn!(
+                    "first-contact deposit republish for {} failed: {e}",
+                    deposit.peer_id
+                );
+            }
         }
     }
-    if changed {
-        save_deposits(state, &deposits);
-    }
-    // Create deposits for pending-outgoing peers with no session
-    // and no active deposit.
+    // Create deposits for pending-outgoing peers. slice1:
+    // per-device fan-out — a session/deposit for the primary
+    // no longer suppresses deposits to the peer's other
+    // known devices; each target is skipped individually
+    // inside `create_deposits_for_peer`.
     let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
-        book.pending_outgoing()
+        let mut peers: Vec<String> = book
+            .pending_outgoing()
             .into_iter()
             .map(|entry| entry.peer_id.clone())
-            .collect()
+            .collect();
+        // Accepted-but-sessionless is eligible too: the
+        // accept landed once, the session is gone, and
+        // only a fresh deposit re-bootstraps cross-network.
+        for peer_id in book.accepted_peers() {
+            if deposit_eligible(
+                Some(ContactState::Accepted),
+                state.session.has_session(&peer_id),
+            ) && !peers.contains(&peer_id)
+            {
+                peers.push(peer_id);
+            }
+        }
+        peers
     });
+    let glare_peers: HashSet<&str> = glare_recreate
+        .iter()
+        .map(|deposit| deposit.peer_id.as_str())
+        .collect();
     for peer_id in pending {
-        if state.session.has_session(&peer_id)
-            || deposit_pending(&peer_id)
-            || is_blocked(state, &peer_id)
-        {
+        if is_blocked(state, &peer_id) || glare_peers.contains(peer_id.as_str()) {
+            // Glare recreation below owns this peer this
+            // round (ordinary create would fabricate /
+            // accept-convert the contact frame for
+            // PendingIncoming / never-added winners).
             continue;
         }
-        let Some(fingerprint) = state.expected_fingerprint(&peer_id) else {
-            // v1 invite (no fingerprint): the identity record
-            // cannot be addressed or verified. Direct/relay only,
-            // honestly — never deposit to an unverified identity.
+        let Some(fingerprint) = deposit_fingerprint(state, &peer_id) else {
+            // No fingerprint from invite, username pin, or
+            // exchanged identity: the identity record cannot
+            // be addressed or verified. Never deposit to an
+            // unverified identity — and never silently: log
+            // + exact chip blocker (this silent skip was
+            // indistinguishable from a dead dial on device).
+            warn!(
+                "first-contact deposit for {peer_id} skipped: no invite/username/exchanged fingerprint (DEPOSIT_NO_FINGERPRINT)"
+            );
+            session_blocker_app::record_deposit(&peer_id, SessionBlocker::DepositNoFingerprint);
             continue;
         };
-        {
-            let Ok(mut attempts) = create_attempts().lock() else {
-                continue;
-            };
-            if attempts
-                .get(&peer_id)
-                .is_some_and(|at| now.saturating_sub(*at) < DEPOSIT_CREATE_THROTTLE_MILLIS)
-            {
-                continue;
-            }
-            attempts.insert(peer_id.clone(), now);
+        // Throttle CHECK only here; the timestamp is taken
+        // after the identity fetch in create_deposit.
+        let throttled = fc
+            .create_attempts
+            .lock()
+            .is_ok_and(|attempts| deposit_create_throttled(attempts.get(&peer_id).copied(), now));
+        if throttled {
+            continue;
         }
-        create_deposit(state, dht, &peer_id, &fingerprint, now).await;
+        create_deposits_for_peer(state, fc, dht, &peer_id, &fingerprint, now).await;
+    }
+    // Recreate glare back-deposits fresh (new handshake /
+    // payload / id), throttled like ordinary creation.
+    for deposit in &glare_recreate {
+        let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
+            deposit_create_throttled(attempts.get(&deposit.peer_id).copied(), now)
+        });
+        if throttled {
+            continue;
+        }
+        if let Ok(mut attempts) = fc.create_attempts.lock() {
+            attempts.insert(deposit.peer_id.clone(), now);
+        }
+        recreate_glare_deposit(state, fc, dht, deposit, now).await;
+    }
+}
+
+/// Recreate a glare winner's back-deposit fresh: new
+/// handshake against the peer identity learned from its
+/// original deposit, sealed to that identity, contact
+/// frame only with real outgoing consent (never fabricated
+/// for PendingIncoming / never-added winners, and never
+/// through `book.request`, which would accept-convert or
+/// create a pending-outgoing entry). The persisted marker
+/// is replaced only after the fresh payload seals, so a
+/// failure keeps recreation eligible next round.
+async fn recreate_glare_deposit(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+    marker: &PendingDeposit,
+    now: u64,
+) {
+    let peer_id = &marker.peer_id;
+    let Some(public) = state.peer_public_identity(peer_id) else {
+        warn!(
+            "first-contact glare recreation for {peer_id} deferred: peer identity not held; marker kept"
+        );
+        return;
+    };
+    if public.fingerprint() != marker.recipient_fingerprint {
+        warn!(
+            "first-contact glare recreation for {peer_id} deferred: held identity fingerprint mismatch; marker kept"
+        );
+        return;
+    }
+    let identity = match state.identity.identity() {
+        Ok(identity) => identity,
+        Err(e) => {
+            warn!("first-contact glare recreation skipped, identity unavailable: {e}");
+            return;
+        }
+    };
+    let kem = match aether_crypto::kem::HybridKemPublicKey::from_bytes(&public.kem_public) {
+        Ok(kem) => kem,
+        Err(e) => {
+            warn!("first-contact glare recreation peer KEM malformed for {peer_id}: {e}");
+            return;
+        }
+    };
+    let sig = match aether_crypto::sig::HybridVerifyingKey::from_bytes(&public.signing_public) {
+        Ok(sig) => sig,
+        Err(e) => {
+            warn!("first-contact glare recreation peer signing key malformed for {peer_id}: {e}");
+            return;
+        }
+    };
+    let display_name = state
+        .store
+        .settings()
+        .map_or_default(|settings| settings.display_name);
+    let entry = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.get(peer_id).cloned())
+        .filter(|entry| glare_contact_frame_allowed(Some(entry.state)));
+    let contact_json = match &entry {
+        Some(entry) => {
+            let contact_frame = ContactFrame {
+                action: ContactAction::Request,
+                request_id: entry.request_id,
+                peer_id: state.local_peer_id.clone(),
+                conversation_id: entry.conversation_id,
+                display_name: (!display_name.is_empty()).then_some(display_name),
+                greeting: None,
+                created_millis: now,
+                crossed_request_id: None,
+                crossed_conversation_id: None,
+            };
+            match serde_json::to_string(&contact_frame) {
+                Ok(json) => Some(json),
+                Err(_) => return,
+            }
+        }
+        None => None,
+    };
+    let slot = inbox_slot(&state.fingerprint, &marker.recipient_fingerprint);
+    // Claim + establish + seal + persist as one synchronous
+    // segment, exactly like ordinary deposit creation.
+    let sealed = {
+        let _establish_guard = establish_claim_lock().lock();
+        if state.handshake_inflight(peer_id) {
+            info!(
+                "first-contact glare recreation for {peer_id} deferred: direct handshake in flight; marker kept"
+            );
+            return;
+        }
+        let Some(claim) = claim_deposit_pending(fc, peer_id, now) else {
+            info!("first-contact glare recreation for {peer_id} deferred: deposit already pending");
+            return;
+        };
+        let frame = match state.session.establish_session(peer_id, &kem, &sig) {
+            Ok(frame) => frame,
+            Err(e) => {
+                release_deposit_claim(fc, peer_id, claim);
+                warn!("first-contact glare recreation initiation for {peer_id} failed: {e}");
+                return;
+            }
+        };
+        state.mark_handshake_inflight(peer_id);
+        let sealed = match seal_initiate_deposit_to_identity(
+            &identity,
+            &state.local_peer_id,
+            &public,
+            &frame.to_bytes(),
+            contact_json.as_deref(),
+            now,
+        ) {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                release_deposit_claim(fc, peer_id, claim);
+                state.clear_handshake_inflight(peer_id);
+                warn!("first-contact glare recreation seal for {peer_id} failed: {e}");
+                return;
+            }
+        };
+        let entry = PendingDeposit {
+            peer_id: peer_id.clone(),
+            device_id: peer_id.clone(),
+            recipient_fingerprint: marker.recipient_fingerprint.clone(),
+            slot,
+            payload_hex: hex_encode(&sealed.payload),
+            deposit_id_hex: hex_encode(&sealed.deposit_id),
+            created_millis: sealed.created_millis,
+            expires_millis: sealed.expires_millis,
+            last_published_millis: 0,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            source_deposit_id_hex: marker.source_deposit_id_hex.clone(),
+            publish_attempts: 1,
+        };
+        update_deposits(state, fc, |deposits| {
+            deposits.retain(|deposit| deposit_target(deposit) != peer_id.as_str());
+            deposits.push(entry);
+        });
+        sealed
+    };
+    let deposit_id_hex = hex_encode(&sealed.deposit_id);
+    // urgent-sender-finish2: DEPOSIT_PUBLISHING pre-put,
+    // exactly like ordinary create; UNPUBLISHED now means
+    // only no-put-attempted/derived, never in-flight.
+    session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPublishing);
+    match publish_deposit(dht, &marker.recipient_fingerprint, slot, &sealed, now).await {
+        Ok(receipt) if receipt.stored_at > 0 => {
+            info!(
+                "first-contact glare Initiate deposit for {peer_id} recreated + published (weakest stored_at {})",
+                receipt.stored_at
+            );
+            update_deposits(state, fc, |deposits| {
+                for pending in deposits
+                    .iter_mut()
+                    .filter(|pending| pending.deposit_id_hex == deposit_id_hex)
+                {
+                    pending.last_published_millis = now;
+                    pending.last_attempt_millis = now;
+                    pending.publish_failures = 0;
+                }
+            });
+            if !marker.source_deposit_id_hex.is_empty() {
+                record_processed(state, fc, &marker.source_deposit_id_hex);
+                clear_ingest_failure(fc, &marker.source_deposit_id_hex);
+            }
+            if let Ok(mut published) = fc.published_deposits.lock() {
+                published.insert(peer_id.clone());
+            }
+            session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositWaitingResponse);
+            wake_peer(state, peer_id);
+        }
+        Ok(_) => {
+            mark_deposit_publish_failed(state, fc, &deposit_id_hex, now);
+            session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPutFailed);
+            warn!(
+                "first-contact glare recreation deposit for {peer_id} stored nowhere; keeper republishes"
+            );
+        }
+        Err(e) => {
+            mark_deposit_publish_failed(state, fc, &deposit_id_hex, now);
+            session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPutFailed);
+            warn!(
+                "first-contact glare recreation deposit for {peer_id} failed: {e}; keeper republishes"
+            );
+        }
+    }
+}
+
+/// slice1: first-contact fan-out. Learn the peer's device
+/// list where possible (verified DHT membership, fetched
+/// with the primary identity from its identity record;
+/// plus any session-carried list already held), then
+/// deposit to *each* known device — a request that only
+/// reaches the phone strands on a tablet-only-online peer,
+/// and vice versa. Devices without a fingerprint are
+/// skipped honestly (unaddressable/unverifiable). Each
+/// copy seals to that device's own identity record and
+/// initiates a session to that device; the contact frame
+/// is the identical request, so whichever device accepts,
+/// receiver-side dedupe + linked-device sync converge.
+async fn create_deposits_for_peer(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+    peer_id: &str,
+    fingerprint: &str,
+    now: u64,
+) {
+    // Best-effort membership discovery for fan-out planning.
+    // Verification: membership signed by the primary
+    // identity, whose signing key comes from the verified
+    // identity record (or an already-exchanged identity).
+    // urgent-sender-finish2: stamped on attempt at the
+    // DeviceMembership poll cadence — unstamped, this
+    // preliminary fetch (identity + membership +
+    // announcements, seconds of DHT lookups ahead of the
+    // primary deposit) re-ran every round whenever no
+    // create took the throttle stamp. Cached
+    // `known_memberships` plans fan-out between fetches.
+    let prelim_due = fc
+        .prelim_membership_attempts
+        .lock()
+        .is_ok_and(|attempts| prelim_membership_fetch_due(attempts.get(peer_id).copied(), now));
+    if prelim_due {
+        if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
+            attempts.insert(peer_id.to_string(), now);
+        }
+        let signing_public = match state.peer_public_identity(peer_id) {
+            Some(public) => Some(public.signing_public),
+            None => match fetch_identity_record(dht, fingerprint, now, LOOKUP_TIMEOUT).await {
+                Ok(IdentityRecordFetch::Found(record)) if record.endpoint_id == peer_id => {
+                    let signing = record.bundle.identity.signing_public.clone();
+                    if note_peer_identity(state, peer_id, &record.bundle.identity).is_ok() {
+                        Some(signing)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+        };
+        if let Some(signing_public) = signing_public
+            && let Ok(verifying) =
+                aether_crypto::sig::HybridVerifyingKey::from_bytes(&signing_public)
+            && let Ok(aether_messaging::device_membership_dht::MembershipFetch::Found(membership)) =
+                aether_messaging::device_membership_dht::fetch_membership(
+                    dht,
+                    fingerprint,
+                    &verifying,
+                    now,
+                    Duration::from_secs(4),
+                )
+                .await
+        {
+            note_known_membership(fc, peer_id, &membership);
+            // Seed sibling identities/addresses too (verified
+            // announcements), so sessions to them can dial.
+            fetch_device_announcements(state, fc, dht, peer_id, &membership, now).await;
+        }
+    }
+    let mut known_devices: Vec<(String, String)> = fc
+        .known_memberships
+        .lock()
+        .ok()
+        .and_then(|known| known.get(peer_id).cloned())
+        .unwrap_or_default();
+    // Session-carried device list (post-contact knowledge):
+    // fingerprint from the exchanged identity per device.
+    for device_id in linked_devices_app::peer_device_ids(state, peer_id) {
+        if known_devices.iter().any(|(id, _)| id == &device_id) {
+            continue;
+        }
+        if let Some(public) = state.peer_public_identity(&device_id) {
+            known_devices.push((device_id, public.fingerprint()));
+        }
+    }
+    let targets = fanout_targets(peer_id, fingerprint, &known_devices, &state.local_peer_id);
+    if targets.len() > 1 {
+        info!(
+            "first-contact fan-out for {peer_id}: {} known devices",
+            targets.len()
+        );
+    }
+    for (device_id, device_fingerprint) in targets {
+        if state.session.has_session(&device_id) || deposit_pending(fc, &device_id) {
+            continue;
+        }
+        create_deposit(
+            state,
+            fc,
+            dht,
+            peer_id,
+            &device_id,
+            &device_fingerprint,
+            now,
+        )
+        .await;
     }
 }
 
@@ -623,33 +2477,63 @@ async fn drive_pending_deposits(state: &Arc<AppState>, dht: &aether_p2p::Rendezv
 /// against its bundle, seal + publish the deposit.
 async fn create_deposit(
     state: &Arc<AppState>,
-    dht: &aether_p2p::RendezvousDht,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
     peer_id: &str,
+    // slice1: target device (== peer_id for the primary).
+    device_id: &str,
     fingerprint: &str,
     now: u64,
 ) {
-    let record = match fetch_identity_record(dht, fingerprint, now, LOOKUP_TIMEOUT).await {
+    let fetched = fetch_identity_record(dht, fingerprint, now, LOOKUP_TIMEOUT).await;
+    // Throttle timestamp AFTER the fetch: a transient
+    // NotFound/Invalid/TimedOut retries in 30 s from the
+    // outcome, not 2 min from attempt start.
+    if let Ok(mut attempts) = fc.create_attempts.lock() {
+        attempts.insert(peer_id.to_string(), now_millis());
+    }
+    let record = match fetched {
         Ok(IdentityRecordFetch::Found(record)) => record,
         Ok(IdentityRecordFetch::NotFound) => {
             info!("first-contact identity record for {peer_id} not on DHT yet");
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::RecordNotFound,
+            );
             return;
         }
         Ok(IdentityRecordFetch::Invalid) => {
             warn!(
                 "first-contact identity record for {peer_id} present but unverified (squatter/expired)"
             );
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::RecordInvalid,
+            );
             return;
         }
         Ok(IdentityRecordFetch::TimedOut) => {
             warn!("first-contact identity record fetch for {peer_id} timed out");
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::RecordTimeout,
+            );
             return;
         }
         Err(e) => {
             warn!("first-contact identity record fetch for {peer_id} failed: {e}");
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::DepositFetchFailed,
+            );
             return;
         }
     };
-    if record.endpoint_id != peer_id {
+    if record.endpoint_id != device_id {
         // The record verifies against the invite fingerprint but
         // names a different endpoint (reinstall/rotation without
         // a fresh invite). Depositing would start a session keyed
@@ -659,10 +2543,20 @@ async fn create_deposit(
             "first-contact identity record for {peer_id} names endpoint {}; not depositing",
             record.endpoint_id
         );
+        session_blocker_app::record_deposit_for_device(
+            peer_id,
+            device_id == peer_id,
+            SessionBlocker::RecordInvalid,
+        );
         return;
     }
-    if let Err(e) = note_peer_identity(state, peer_id, &record.bundle.identity) {
+    if let Err(e) = note_peer_identity(state, device_id, &record.bundle.identity) {
         warn!("first-contact identity for {peer_id} rejected: {e}");
+        session_blocker_app::record_deposit_for_device(
+            peer_id,
+            device_id == peer_id,
+            SessionBlocker::DepositSealFailed,
+        );
         return;
     }
     let identity = match state.identity.identity() {
@@ -678,6 +2572,11 @@ async fn create_deposit(
         Ok(pair) => pair,
         Err(e) => {
             warn!("first-contact prekey encapsulation for {peer_id} failed: {e}");
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::DepositSealFailed,
+            );
             return;
         }
     };
@@ -687,6 +2586,11 @@ async fn create_deposit(
         Ok(kem) => kem,
         Err(e) => {
             warn!("first-contact peer KEM key malformed for {peer_id}: {e}");
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::DepositSealFailed,
+            );
             return;
         }
     };
@@ -696,23 +2600,23 @@ async fn create_deposit(
         Ok(sig) => sig,
         Err(e) => {
             warn!("first-contact peer signing key malformed for {peer_id}: {e}");
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::DepositSealFailed,
+            );
             return;
         }
     };
-    let frame = match state
-        .session
-        .establish_session_with_prekey(peer_id, &kem, &sig, Some(prekey))
-    {
-        Ok(frame) => frame,
-        Err(e) => {
-            warn!("first-contact handshake initiation for {peer_id} failed: {e}");
-            return;
-        }
-    };
-    state.mark_handshake_inflight(peer_id);
-    // The exact contact-request frame the retransmit loop sends
-    // (same request/conversation ids), so the deposit copy and
-    // any live copy dedupe receiver-side.
+    // Everything that can fail must fail BEFORE the pending
+    // handshake is installed: contact frame, JSON encode,
+    // bundle sealability (probe seal with an oversized dummy
+    // Initiate — validates signed-only bundle, signed-prekey
+    // encapsulation and payload bound; the probe consumes
+    // nothing, signed prekeys are reusable). Installing the
+    // pending handshake first left it ownerless on seal
+    // failure, and a concurrent direct establish overwrote
+    // it before the deposit claimed it.
     let display_name = state
         .store
         .settings()
@@ -733,67 +2637,192 @@ async fn create_deposit(
             return;
         }
     };
-    let sealed = match seal_initiate_deposit(
+    let probe_frame = aether_p2p::HandshakeFrame::Initiate(vec![0u8; 4096]).to_bytes();
+    if let Err(e) = seal_initiate_deposit(
         &identity,
         &state.local_peer_id,
         &record.bundle,
-        &frame.to_bytes(),
+        &probe_frame,
         &contact_json,
         now,
     ) {
-        Ok(sealed) => sealed,
-        Err(e) => {
-            warn!("first-contact deposit seal for {peer_id} failed: {e}");
+        warn!("first-contact deposit for {peer_id} not sealable: {e}");
+        session_blocker_app::record_deposit_for_device(
+            peer_id,
+            device_id == peer_id,
+            SessionBlocker::DepositSealFailed,
+        );
+        return;
+    }
+    let slot = inbox_slot(&state.fingerprint, fingerprint);
+    // Claim + establish + seal + persist as one synchronous
+    // segment under the establish-claim lock (the direct
+    // path takes the same lock around its recheck +
+    // establish): exactly one pending-handshake owner.
+    let sealed = {
+        let _establish_guard = establish_claim_lock().lock();
+        if state.handshake_inflight(device_id) {
+            // A direct initiation already owns the pending
+            // handshake; depositing now would overwrite it
+            // and strand its Respond. Next round retries.
+            info!("first-contact deposit for {peer_id} deferred: direct handshake in flight");
             return;
         }
+        let Some(claim) = claim_deposit_pending(fc, device_id, now) else {
+            info!("first-contact deposit for {peer_id} deferred: deposit already pending");
+            return;
+        };
+        let frame =
+            match state
+                .session
+                .establish_session_with_prekey(device_id, &kem, &sig, Some(prekey))
+            {
+                Ok(frame) => frame,
+                Err(e) => {
+                    release_deposit_claim(fc, device_id, claim);
+                    warn!("first-contact handshake initiation for {peer_id} failed: {e}");
+                    session_blocker_app::record_deposit_for_device(
+                        peer_id,
+                        device_id == peer_id,
+                        SessionBlocker::DepositSealFailed,
+                    );
+                    return;
+                }
+            };
+        state.mark_handshake_inflight(device_id);
+        let sealed = match seal_initiate_deposit(
+            &identity,
+            &state.local_peer_id,
+            &record.bundle,
+            &frame.to_bytes(),
+            &contact_json,
+            now,
+        ) {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                release_deposit_claim(fc, device_id, claim);
+                state.clear_handshake_inflight(device_id);
+                warn!("first-contact deposit seal for {peer_id} failed: {e}");
+                session_blocker_app::record_deposit_for_device(
+                    peer_id,
+                    device_id == peer_id,
+                    SessionBlocker::DepositSealFailed,
+                );
+                return;
+            }
+        };
+        // Persist before publishing: from here the deposit
+        // owns the pending handshake, and a crash must not
+        // leave a published deposit nobody republishes this
+        // boot (next boot recreates fresh, also safe).
+        let entry = PendingDeposit {
+            peer_id: peer_id.to_string(),
+            device_id: device_id.to_string(),
+            recipient_fingerprint: fingerprint.to_string(),
+            slot,
+            payload_hex: hex_encode(&sealed.payload),
+            deposit_id_hex: hex_encode(&sealed.deposit_id),
+            created_millis: sealed.created_millis,
+            expires_millis: sealed.expires_millis,
+            last_published_millis: 0,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            source_deposit_id_hex: String::new(),
+            // The initial put below is attempt 0 (base slot);
+            // keeper republishes rotate from attempt 1.
+            publish_attempts: 1,
+        };
+        update_deposits(state, fc, |deposits| {
+            deposits.retain(|deposit| deposit_target(deposit) != device_id);
+            deposits.push(entry);
+        });
+        sealed
     };
-    let slot = inbox_slot(&state.fingerprint, fingerprint);
-    // Persist + mark active before publishing: from here the
-    // deposit owns the pending handshake, and a crash must not
-    // leave a published deposit nobody republishes this boot
-    // (next boot recreates fresh, which is also safe).
-    let mut deposits = load_deposits(state);
-    deposits.retain(|deposit| deposit.peer_id != peer_id);
-    deposits.push(PendingDeposit {
-        peer_id: peer_id.to_string(),
-        recipient_fingerprint: fingerprint.to_string(),
-        slot,
-        payload_hex: hex_encode(&sealed.payload),
-        deposit_id_hex: hex_encode(&sealed.deposit_id),
-        created_millis: sealed.created_millis,
-        expires_millis: sealed.expires_millis,
-        last_published_millis: 0,
-    });
-    save_deposits(state, &deposits);
-    if let Ok(mut active) = active_deposits().lock() {
-        active.insert(peer_id.to_string(), now);
-    }
+    // urgent-sender-finish2: persisted and the put is
+    // starting now: DEPOSIT_PUBLISHING (distinct from
+    // DEPOSIT_UNPUBLISHED = no put attempted/derived)
+    // until the publish outcome replaces it. A sibling
+    // put never overwrites the primary's WAITING stage.
+    session_blocker_app::record_deposit_for_device(
+        peer_id,
+        device_id == peer_id,
+        SessionBlocker::DepositPublishing,
+    );
+    let deposit_id_hex = hex_encode(&sealed.deposit_id);
     match publish_deposit(dht, fingerprint, slot, &sealed, now).await {
         Ok(receipt) if receipt.stored_at > 0 => {
             info!(
                 "first-contact deposit for {peer_id} published to DHT inbox slot {slot} (weakest stored_at {})",
                 receipt.stored_at
             );
-            let mut deposits = load_deposits(state);
-            for deposit in &mut deposits {
-                if deposit.peer_id == peer_id {
+            update_deposits(state, fc, |deposits| {
+                for deposit in deposits
+                    .iter_mut()
+                    .filter(|deposit| deposit.deposit_id_hex == deposit_id_hex)
+                {
                     deposit.last_published_millis = now;
+                    deposit.last_attempt_millis = now;
+                    deposit.publish_failures = 0;
                 }
+            });
+            if let Ok(mut published) = fc.published_deposits.lock() {
+                published.insert(device_id.to_string());
             }
-            save_deposits(state, &deposits);
-            if let Ok(mut published) = published_deposits().lock() {
-                published.insert(peer_id.to_string());
-            }
-            wake_peer(state, peer_id);
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::DepositWaitingResponse,
+            );
+            wake_peer(state, device_id);
         }
-        Ok(_) => warn!("first-contact deposit for {peer_id} stored nowhere; keeper will retry"),
-        Err(e) => warn!("first-contact deposit publish for {peer_id} failed: {e}"),
+        Ok(_) => {
+            mark_deposit_publish_failed(state, fc, &deposit_id_hex, now);
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::DepositPutFailed,
+            );
+            warn!("first-contact deposit for {peer_id} stored nowhere; fast republish backoff");
+        }
+        Err(e) => {
+            mark_deposit_publish_failed(state, fc, &deposit_id_hex, now);
+            session_blocker_app::record_deposit_for_device(
+                peer_id,
+                device_id == peer_id,
+                SessionBlocker::DepositPutFailed,
+            );
+            warn!("first-contact deposit publish for {peer_id} failed: {e}");
+        }
     }
+}
+
+fn mark_deposit_publish_failed(
+    state: &AppState,
+    fc: &FirstContactState,
+    deposit_id_hex: &str,
+    now: u64,
+) {
+    // By deposit id, not target: a stale publish outcome
+    // must not mark a newer deposit for the same peer failed.
+    update_deposits(state, fc, |deposits| {
+        for deposit in deposits
+            .iter_mut()
+            .filter(|deposit| deposit.deposit_id_hex == deposit_id_hex)
+        {
+            deposit.last_attempt_millis = now;
+            deposit.publish_failures = deposit.publish_failures.saturating_add(1);
+        }
+    });
 }
 
 /// Wake-ping a peer after a deposit (throttled in the push
 /// manager; no endpoint is a silent no-op, poll still covers).
 fn wake_peer(state: &Arc<AppState>, peer_id: &str) {
+    // slice1: a deposit may wake the peer (urgent class);
+    // presence/membership refreshes never reach this path.
+    if !aether_p2p::wake_burst_allowed(aether_p2p::DhtValueClass::FirstContactDeposit) {
+        return;
+    }
     let state = Arc::clone(state);
     let peer_id = peer_id.to_string();
     tokio::spawn(async move {
@@ -801,11 +2830,394 @@ fn wake_peer(state: &Arc<AppState>, peer_id: &str) {
     });
 }
 
-/// Poll our inbox slots and ingest verified deposits.
-async fn poll_and_ingest(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+// urgent-rx: persisted pending Respond deposits. A Respond
+// put that stored nowhere was warn-only one-shot while the
+// source Initiate was recorded processed (has_session is
+// already true responder-side), so the sender's identical
+// republish was dedupe-skipped forever. Now the sealed
+// Respond persists before the first put and republishes
+// with backoff until stored confirmed.
+// urgent-rx-p13-surface: the verified keeper persist
+// itself records the source processed (keeper owns it;
+// the sealed payload no longer needs the source), so a
+// phase-timeout cancel mid-publish cannot strand a
+// shielded-but-unprocessed source.
+const APP_STATE_PENDING_RESPONDS: &str = "first_contact_pending_responds";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingRespond {
+    peer_id: String,
+    recipient_fingerprint: String,
+    slot: u8,
+    payload_hex: String,
+    source_deposit_id_hex: String,
+    created_millis: u64,
+    expires_millis: u64,
+    last_attempt_millis: u64,
+    publish_failures: u64,
+    /// A put confirmed stored somewhere at least once. The
+    /// entry is still kept as keeper (see
+    /// `apply_respond_publish_outcome`): stored-once at the
+    /// weakest chunk is not delivery proof.
+    #[serde(default)]
+    confirmed_stored: bool,
+    #[serde(default)]
+    last_published_millis: u64,
+    /// Publish attempts so far; drives slot rotation.
+    #[serde(default)]
+    publish_attempts: u64,
+}
+
+fn load_pending_responds(state: &AppState) -> Vec<PendingRespond> {
+    state
+        .store
+        .get_app_state::<Vec<PendingRespond>>(APP_STATE_PENDING_RESPONDS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_pending_responds(state: &AppState, pending: &[PendingRespond]) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PENDING_RESPONDS, &pending)
+    {
+        warn!("first-contact pending responds persist failed: {e}");
+    }
+}
+
+/// Load-modify-save under the vec lock; closure must not
+/// await. Post-await outcomes merge through here by
+/// peer+payload identity, never by saving a stale snapshot
+/// over entries created/cleared while a put was in flight.
+fn update_pending_responds(
+    state: &AppState,
+    fc: &FirstContactState,
+    update: impl FnOnce(&mut Vec<PendingRespond>),
+) {
+    let _guard = fc.pending_responds_vec_lock.lock();
+    let mut pending = load_pending_responds(state);
+    update(&mut pending);
+    save_pending_responds(state, &pending);
+}
+
+/// Pure republish decision: unconfirmed retries on fast
+/// backoff; confirmed keeper-refreshes on the value-policy
+/// cadence (epoch rollover + DHT churn) until retired.
+fn pending_respond_due(pending: &PendingRespond, now: u64) -> bool {
+    if pending.publish_failures > 0 || !pending.confirmed_stored {
+        return pending.last_attempt_millis == 0
+            || now.saturating_sub(pending.last_attempt_millis)
+                >= publish_backoff_millis(pending.publish_failures.max(1));
+    }
+    aether_p2p::DhtValueClass::FirstContactDeposit
+        .policy()
+        .refresh_due(pending.last_published_millis, now, false)
+}
+
+/// Pure keeper-retirement decision: expiry, responder
+/// session gone (the Respond's ratchet is dead), or a newer
+/// outgoing deposit to the same peer supersedes it — the
+/// keeper must never overwrite that newer deposit in the
+/// shared deterministic slot. There is no ack channel for
+/// a Respond, so absent those, the keeper republishes for
+/// the deposit's whole TTL.
+/// urgent-rx-falsify-fix P1-1: session-gone retires only a
+/// confirmed keeper. Ratchets are in-memory only, so after
+/// a restart every peer reads sessionless; retiring an
+/// unconfirmed entry there deleted every keeper on the
+/// first round, before any put, while its source Initiate
+/// was still unconsumed. Unconfirmed entries republish
+/// anyway until confirmed, expired, or superseded.
+fn respond_keeper_retired(
+    entry: &PendingRespond,
+    now: u64,
+    has_session: bool,
+    newer_deposit_created_millis: Option<u64>,
+) -> bool {
+    entry.expires_millis <= now
+        || (!has_session && entry.confirmed_stored)
+        || newer_deposit_created_millis.is_some_and(|created| created > entry.created_millis)
+}
+
+/// Pure: apply a publish outcome to the entry identified by
+/// peer+payload. Stored marks it confirmed and KEEPS it as
+/// keeper: `stored_at` is the weakest chunk's storing-node
+/// count, so stored-once can vanish with one node's churn
+/// or an epoch rollover, and no ack ever proves the
+/// initiator completed — retiring on first store stranded
+/// the initiator while the source Initiate was already
+/// consumed. Stored-nowhere keeps it with failure
+/// accounting for fast retry. Returns confirmed-stored.
+fn apply_respond_publish_outcome(
+    pending: &mut [PendingRespond],
+    peer_id: &str,
+    payload_hex: &str,
+    stored_at: u32,
+    now: u64,
+) -> bool {
+    let mut confirmed = false;
+    for entry in pending
+        .iter_mut()
+        .filter(|entry| entry.peer_id == peer_id && entry.payload_hex == payload_hex)
+    {
+        entry.publish_attempts = entry.publish_attempts.saturating_add(1);
+        entry.last_attempt_millis = now;
+        if stored_at > 0 {
+            entry.confirmed_stored = true;
+            entry.last_published_millis = now;
+            entry.publish_failures = 0;
+            confirmed = true;
+        } else {
+            entry.publish_failures = entry.publish_failures.saturating_add(1);
+        }
+    }
+    confirmed
+}
+
+/// Republish persisted Responds: fast retry until stored
+/// confirmed, then keeper refresh until expiry /
+/// superseded / session gone. Confirm also records the
+/// source processed (legacy keepers persisted before
+/// urgent-rx-p13-surface keeper-owns recording).
+async fn drive_pending_responds(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
     let now = now_millis();
-    let fetches = match poll_inbox(dht, &state.fingerprint, now, LOOKUP_TIMEOUT).await {
-        Ok(fetches) => fetches,
+    let pending = load_pending_responds(state);
+    let deposits = load_deposits(state);
+    let mut retired: Vec<(String, String)> = Vec::new();
+    // urgent-rx-p13-surface: a keeper retired because a
+    // newer outgoing deposit superseded it orphans its
+    // source Initiate (shield removed, handshake dead);
+    // record that source processed below or the identical
+    // republish re-ingests a superseded handshake.
+    let mut superseded_sources: Vec<(String, String)> = Vec::new();
+    for entry in &pending {
+        let newer = deposits
+            .iter()
+            .filter(|deposit| deposit_target(deposit) == entry.peer_id)
+            .map(|deposit| deposit.created_millis)
+            .max();
+        if respond_keeper_retired(entry, now, state.session.has_session(&entry.peer_id), newer) {
+            retired.push((entry.peer_id.clone(), entry.payload_hex.clone()));
+            if newer.is_some_and(|created| created > entry.created_millis)
+                && !entry.source_deposit_id_hex.is_empty()
+            {
+                superseded_sources
+                    .push((entry.peer_id.clone(), entry.source_deposit_id_hex.clone()));
+            }
+        }
+    }
+    if !retired.is_empty() {
+        update_pending_responds(state, fc, |current| {
+            current.retain(|entry| {
+                !retired
+                    .iter()
+                    .any(|(peer, payload)| peer == &entry.peer_id && payload == &entry.payload_hex)
+            });
+        });
+        for (peer_id, source_deposit_id_hex) in &superseded_sources {
+            warn!(
+                "first-contact pending respond keeper for {peer_id} superseded by newer deposit; recording orphaned source {source_deposit_id_hex} processed"
+            );
+            record_processed(state, fc, source_deposit_id_hex);
+            clear_ingest_failure(fc, source_deposit_id_hex);
+        }
+    }
+    for entry in pending.iter().filter(|entry| {
+        !retired
+            .iter()
+            .any(|(peer, payload)| peer == &entry.peer_id && payload == &entry.payload_hex)
+    }) {
+        if !pending_respond_due(entry, now) {
+            continue;
+        }
+        let Some(payload) = hex_decode(&entry.payload_hex) else {
+            continue;
+        };
+        let sealed = SealedDeposit {
+            deposit_id: hex_decode(&aether_crypto::blake3_hex(&payload))
+                .and_then(|bytes| bytes.try_into().ok())
+                .unwrap_or([0u8; 32]),
+            payload,
+            created_millis: entry.created_millis,
+            expires_millis: entry.expires_millis,
+        };
+        let slot = deposit_slot_for_attempt(entry.slot, entry.publish_attempts);
+        let stored_at =
+            match publish_deposit(dht, &entry.recipient_fingerprint, slot, &sealed, now).await {
+                Ok(receipt) => receipt.stored_at,
+                Err(e) => {
+                    warn!(
+                        "first-contact pending respond republish for {} failed: {e}",
+                        entry.peer_id
+                    );
+                    0
+                }
+            };
+        let was_confirmed = entry.confirmed_stored;
+        let mut confirmed = false;
+        update_pending_responds(state, fc, |current| {
+            confirmed = apply_respond_publish_outcome(
+                current,
+                &entry.peer_id,
+                &entry.payload_hex,
+                stored_at,
+                now,
+            );
+        });
+        if confirmed {
+            info!(
+                "first-contact pending respond for {} stored slot {slot} (weakest stored_at {stored_at}); keeper retained",
+                entry.peer_id
+            );
+            if !was_confirmed {
+                record_processed(state, fc, &entry.source_deposit_id_hex);
+                clear_ingest_failure(fc, &entry.source_deposit_id_hex);
+            }
+            wake_peer(state, &entry.peer_id);
+        } else {
+            warn!(
+                "first-contact pending respond for {} stored nowhere; will republish with backoff",
+                entry.peer_id
+            );
+        }
+    }
+}
+
+// urgent-rx: transient/trust ingest failures are NOT
+// recorded processed (sender republishes the identical
+// deposit for 7 days; a permanent poison record wedged
+// first contact on any transient failure). Instead retry
+// with in-memory backoff so garbage cannot consume the
+// ingest cap every poll.
+
+/// urgent-rx pure: retry backoff 60 s doubling to 30 min.
+fn ingest_retry_backoff_millis(consecutive_failures: u64) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = (consecutive_failures - 1).min(5);
+    (60_000u64 << shift).min(30 * 60 * 1000)
+}
+
+fn ingest_retry_due(fc: &FirstContactState, deposit_id_hex: &str, now: u64) -> bool {
+    fc.ingest_failures.lock().is_ok_and(|failures| {
+        failures.get(deposit_id_hex).is_none_or(|(count, last)| {
+            now.saturating_sub(*last) >= ingest_retry_backoff_millis(*count)
+        })
+    })
+}
+
+/// urgent-rx-p13-surface-fix: hard cap on the in-memory
+/// ingest-failure ledger. The stale prune alone let fresh
+/// ids grow it without bound inside the 30 min window.
+const MAX_INGEST_FAILURES: usize = 512;
+
+/// urgent-rx-p13-surface-fix pure: note one failure,
+/// hard-capped. Stale entries prune first; a new id at
+/// cap evicts the oldest entry (by last-failure stamp,
+/// id tie-break for determinism) instead of growing the
+/// ledger. Updating an existing id evicts nobody.
+fn note_ingest_failure_in(
+    failures: &mut HashMap<String, (u64, u64)>,
+    deposit_id_hex: &str,
+    now: u64,
+) {
+    if failures.len() >= MAX_INGEST_FAILURES {
+        failures.retain(|_, (_, last)| now.saturating_sub(*last) < 30 * 60 * 1000);
+    }
+    if !failures.contains_key(deposit_id_hex) {
+        while failures.len() >= MAX_INGEST_FAILURES {
+            let Some(oldest) = failures
+                .iter()
+                .min_by(|(id_a, (_, last_a)), (id_b, (_, last_b))| {
+                    last_a.cmp(last_b).then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            failures.remove(&oldest);
+        }
+    }
+    let entry = failures.entry(deposit_id_hex.to_string()).or_insert((0, 0));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = now;
+}
+
+fn note_ingest_failure(fc: &FirstContactState, deposit_id_hex: &str, now: u64) {
+    if let Ok(mut failures) = fc.ingest_failures.lock() {
+        note_ingest_failure_in(&mut failures, deposit_id_hex, now);
+    }
+}
+
+fn clear_ingest_failure(fc: &FirstContactState, deposit_id_hex: &str) {
+    if let Ok(mut failures) = fc.ingest_failures.lock() {
+        failures.remove(deposit_id_hex);
+    }
+}
+
+/// Poll our inbox slots and ingest verified deposits.
+/// Archive inbox poll cadence: deposits whose sender stored
+/// once and went offline sit in epochs older than
+/// current+previous for most of their 7-day TTL; an hourly
+/// archive sweep (and one on boot) reaches them without
+/// paying 64 manifest lookups on the foreground cadence.
+const ARCHIVE_POLL_INTERVAL_MILLIS: u64 = 60 * 60 * 1000;
+
+fn archive_poll_due(last_archive_millis: u64, now: u64) -> bool {
+    last_archive_millis == 0
+        || now.saturating_sub(last_archive_millis) >= ARCHIVE_POLL_INTERVAL_MILLIS
+}
+
+/// urgent-rx-falsify-fix P1-2/P1-3 pure: source Initiate
+/// ids owned by a persisted keeper — Responds and glare
+/// back-deposits, confirmed or not. Poll must not
+/// re-ingest these: a glare re-ingest after the ingest
+/// backoff sealed a NEW payload and replaced the persisted
+/// keeper instead of letting it republish, and a confirmed
+/// keeper's source can outlive its processed record
+/// (capped/pruned) while the keeper still republishes.
+/// Shielding the exact source id cannot shadow a fresh
+/// deposit: a fresh payload has a fresh id.
+fn pending_source_ids(responds: &[PendingRespond], deposits: &[PendingDeposit]) -> HashSet<String> {
+    responds
+        .iter()
+        .map(|entry| entry.source_deposit_id_hex.clone())
+        .chain(
+            deposits
+                .iter()
+                .filter(|deposit| is_glare_back_deposit(deposit))
+                .map(|deposit| deposit.source_deposit_id_hex.clone()),
+        )
+        .filter(|source| !source.is_empty())
+        .collect()
+}
+
+async fn poll_and_ingest(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
+    let now = now_millis();
+    let archive = archive_poll_due(fc.last_archive_poll_millis.load(Ordering::SeqCst), now);
+    let fetches = match if archive {
+        poll_inbox_archive(dht, &state.fingerprint, now, LOOKUP_TIMEOUT).await
+    } else {
+        poll_inbox(dht, &state.fingerprint, now, LOOKUP_TIMEOUT).await
+    } {
+        Ok(fetches) => {
+            if archive {
+                // Stamp only on success: a failed boot sweep
+                // must retry next round, not in an hour.
+                fc.last_archive_poll_millis.store(now, Ordering::SeqCst);
+            }
+            fetches
+        }
         Err(e) => {
             warn!("first-contact inbox poll failed: {e}");
             return;
@@ -815,7 +3227,42 @@ async fn poll_and_ingest(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
+    // urgent-rx: sources with a persisted pending Respond
+    // are owned by drive_pending_responds; re-ingesting
+    // would re-surface/re-notify. Not recorded processed
+    // until the Respond is confirmed stored.
+    // urgent-rx-falsify-fix P1-2/P1-3: glare back-deposits
+    // own their source the same way, and confirmed keepers
+    // stay shielded too (see `pending_source_ids`).
+    let pending_sources = pending_source_ids(&load_pending_responds(state), &load_deposits(state));
+    // urgent-rx: slot outcome diagnostics — Invalid reason
+    // + TimedOut counts were silently swallowed, so a
+    // wedged inbox looked exactly like an empty one.
+    let (mut found, mut not_found, mut invalid, mut timed_out) = (0usize, 0usize, 0usize, 0usize);
+    let mut invalid_slots: Vec<String> = Vec::new();
+    for fetch in &fetches {
+        match &fetch.fetch {
+            ChunkedFetch::Found { .. } => found += 1,
+            ChunkedFetch::NotFound => not_found += 1,
+            ChunkedFetch::Invalid(reason) => {
+                invalid += 1;
+                invalid_slots.push(format!("slot{} epoch{}: {reason}", fetch.slot, fetch.epoch));
+            }
+            ChunkedFetch::TimedOut => timed_out += 1,
+        }
+    }
+    if invalid > 0 || timed_out > 0 || found > 0 {
+        info!(
+            "first-contact inbox poll: found={found} not_found={not_found} invalid={invalid} timed_out={timed_out} invalid_slots=[{}]",
+            invalid_slots.join(", ")
+        );
+    }
     let mut ingested = 0usize;
+    // The same payload legitimately appears in several
+    // slot/epoch copies (slot rotation, epoch rollover,
+    // archive sweep); ingest each deposit id once per round
+    // and never let copies consume the ingest cap.
+    let mut seen_this_round: HashSet<String> = HashSet::new();
     for fetch in fetches {
         if ingested >= MAX_INGEST_PER_ROUND {
             break;
@@ -824,21 +3271,30 @@ async fn poll_and_ingest(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht)
             continue;
         };
         let deposit_id_hex = aether_crypto::blake3_hex(&payload);
-        if processed.contains(&deposit_id_hex) {
+        if !seen_this_round.insert(deposit_id_hex.clone())
+            || processed.contains(&deposit_id_hex)
+            || pending_sources.contains(&deposit_id_hex)
+            || !ingest_retry_due(fc, &deposit_id_hex, now)
+        {
             continue;
         }
         ingested += 1;
-        ingest_deposit(state, dht, &payload, &deposit_id_hex, now).await;
+        ingest_deposit(state, fc, dht, &payload, &deposit_id_hex, now).await;
     }
 }
 
-/// Unseal, verify, and act on one deposit. Definitive rejects
-/// (forged, blocked, fingerprint-pin mismatch) are recorded
-/// processed so they are not re-unsealed every poll; transient
-/// failures (no prekey store/window yet) retry next round.
+/// Unseal, verify, and act on one deposit. urgent-rx: only
+/// permanent-invalid deposits (self, malformed endpoint id,
+/// bad contact frame — identical republish can never fix
+/// them) are recorded processed, with the reason logged.
+/// Header/decap/unseal/blocked/fingerprint/identity/trust
+/// failures retry with backoff: the sender republishes the
+/// identical deposit for 7 days and any of those can clear
+/// (clock skew, prekey store, unblock, pin update).
 async fn ingest_deposit(
     state: &Arc<AppState>,
-    dht: &aether_p2p::RendezvousDht,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
     payload: &[u8],
     deposit_id_hex: &str,
     now: u64,
@@ -846,8 +3302,8 @@ async fn ingest_deposit(
     let header = match parse_deposit_header(payload, now) {
         Ok(header) => header,
         Err(e) => {
-            warn!("first-contact deposit header rejected: {e}");
-            record_processed(state, deposit_id_hex);
+            warn!("first-contact deposit header rejected (retry with backoff): {e}");
+            note_ingest_failure(fc, deposit_id_hex, now); // urgent-rx
             return;
         }
     };
@@ -859,8 +3315,8 @@ async fn ingest_deposit(
             {
                 Some(Ok(secret)) => secret,
                 Some(Err(e)) => {
-                    warn!("first-contact deposit decapsulation failed: {e}");
-                    record_processed(state, deposit_id_hex);
+                    warn!("first-contact deposit decapsulation failed (retry with backoff): {e}");
+                    note_ingest_failure(fc, deposit_id_hex, now); // urgent-rx
                     return;
                 }
                 None => {
@@ -880,8 +3336,10 @@ async fn ingest_deposit(
             match identity.decapsulate(ciphertext) {
                 Ok(secret) => secret,
                 Err(e) => {
-                    warn!("first-contact respond deposit decapsulation failed: {e}");
-                    record_processed(state, deposit_id_hex);
+                    warn!(
+                        "first-contact respond deposit decapsulation failed (retry with backoff): {e}"
+                    );
+                    note_ingest_failure(fc, deposit_id_hex, now); // urgent-rx
                     return;
                 }
             }
@@ -890,14 +3348,21 @@ async fn ingest_deposit(
     let deposit = match unseal_deposit(payload, &secret, &state.fingerprint, now) {
         Ok(deposit) => deposit,
         Err(e) => {
-            warn!("first-contact deposit unseal/verify failed: {e}");
-            record_processed(state, deposit_id_hex);
+            warn!("first-contact deposit unseal/verify failed (retry with backoff): {e}");
+            note_ingest_failure(fc, deposit_id_hex, now); // urgent-rx
             return;
         }
     };
     let peer_id = deposit.sender_endpoint_id.clone();
-    if peer_id == state.local_peer_id || is_blocked(state, &peer_id) {
-        record_processed(state, deposit_id_hex);
+    if peer_id == state.local_peer_id {
+        // urgent-rx permanent-invalid: our own deposit.
+        record_processed(state, fc, deposit_id_hex);
+        return;
+    }
+    if is_blocked(state, &peer_id) {
+        // urgent-rx trust failure: unblock must revive it.
+        warn!("first-contact deposit from blocked {peer_id} held (retry with backoff)");
+        note_ingest_failure(fc, deposit_id_hex, now);
         return;
     }
     // Invite fingerprint pin, when we hold one for this endpoint:
@@ -906,13 +3371,15 @@ async fn ingest_deposit(
     if let Some(expected) = state.expected_fingerprint(&peer_id)
         && deposit.sender_fingerprint() != expected
     {
-        warn!("first-contact deposit from {peer_id} fingerprint mismatch; refused");
-        record_processed(state, deposit_id_hex);
+        warn!(
+            "first-contact deposit from {peer_id} fingerprint mismatch; held (retry with backoff)"
+        );
+        note_ingest_failure(fc, deposit_id_hex, now); // urgent-rx
         return;
     }
     if let Err(e) = note_peer_identity(state, &peer_id, &deposit.sender_identity) {
-        warn!("first-contact deposit identity from {peer_id} rejected: {e}");
-        record_processed(state, deposit_id_hex);
+        warn!("first-contact deposit identity from {peer_id} rejected (retry with backoff): {e}");
+        note_ingest_failure(fc, deposit_id_hex, now); // urgent-rx
         return;
     }
     state.remember_peer_addr(
@@ -920,18 +3387,20 @@ async fn ingest_deposit(
         &match peer_id.parse::<iroh::EndpointId>() {
             Ok(id) => iroh::EndpointAddr::new(id),
             Err(_) => {
-                warn!("first-contact deposit sender {peer_id} is not a valid endpoint id");
-                record_processed(state, deposit_id_hex);
+                // urgent-rx permanent-invalid: authenticated
+                // sender id can never parse on republish.
+                warn!("first-contact deposit sender {peer_id} is not a valid endpoint id; permanent-invalid");
+                record_processed(state, fc, deposit_id_hex);
                 return;
             }
         },
     );
     match deposit.kind {
         DepositKind::Initiate => {
-            ingest_initiate(state, dht, &deposit, deposit_id_hex, now).await;
+            ingest_initiate(state, fc, dht, &deposit, deposit_id_hex, now).await;
         }
         DepositKind::Respond => {
-            ingest_respond(state, &deposit, deposit_id_hex);
+            ingest_respond(state, fc, &deposit, deposit_id_hex);
         }
     }
 }
@@ -941,53 +3410,135 @@ async fn ingest_deposit(
 /// request through the normal contact gate.
 async fn ingest_initiate(
     state: &Arc<AppState>,
-    dht: &aether_p2p::RendezvousDht,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
     deposit: &FirstContactDeposit,
     deposit_id_hex: &str,
     now: u64,
 ) {
     let peer_id = &deposit.sender_endpoint_id;
-    let Some(weak) = app_weak() else {
-        // Contact outcome needs the window for notification/UI;
-        // retry next poll rather than swallowing the request.
-        warn!("first-contact deposit from {peer_id} waiting on app window");
-        return;
+    // urgent-rx-p15-wire: NO punch before the trust/
+    // consent gates below — a discarded/held deposit must
+    // not wake/punch. Punch fires only after admission
+    // (and, frame-less, consent) passes.
+    // urgent-rx: no app_weak gate — background/push-woken
+    // ingest runs book + notification from stored state;
+    // only the repaint needs a window.
+    let weak = app_weak();
+    // Contact frame, when present, must name the
+    // authenticated sender and be a request; anything else
+    // is permanent-invalid. Absent is the glare back-deposit
+    // (handshake only, no fabricated request).
+    let contact_frame: Option<ContactFrame> = match deposit.contact_frame_json.as_deref() {
+        None => None,
+        Some(json) => match serde_json::from_str::<ContactFrame>(json) {
+            Ok(frame) if frame.action == ContactAction::Request && frame.peer_id == *peer_id => {
+                Some(frame)
+            }
+            _ => {
+                warn!(
+                    "first-contact deposit from {peer_id} carries a bad contact frame; permanent-invalid"
+                );
+                record_processed(state, fc, deposit_id_hex);
+                return;
+            }
+        },
     };
-    // Contact frame must name the authenticated sender and be a
-    // request; anything else is refused before handshake state
-    // changes.
-    let contact_frame: Option<ContactFrame> = deposit
-        .contact_frame_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str(json).ok());
-    let Some(contact_frame) = contact_frame
-        .filter(|frame| frame.action == ContactAction::Request && frame.peer_id == *peer_id)
-    else {
-        warn!("first-contact deposit from {peer_id} carries a bad contact frame; refused");
-        record_processed(state, deposit_id_hex);
+    // urgent-rx-p15-wire trust pre-check, BOTH paths: a
+    // frame-less Initiate (anyone holding our public
+    // identity KEM key can seal one) previously skipped
+    // admission entirely and went straight to the
+    // handshake — a revoked/banned/declined/unknown peer
+    // could install/overwrite a ratchet session with no
+    // consent surface. Admission runs framed and
+    // frame-less alike (created = frame time, else deposit
+    // seal time); frame-less additionally needs consent
+    // state PendingOutgoing|Accepted (canonical-or-raw,
+    // revoked/banned/Changed/Blocked hold) via
+    // `frameless_initiate_gate`. Discard/Hold: warn +
+    // backoff, never recorded processed, and no handshake,
+    // keeper back-deposit, wake or punch — retry revives
+    // the same republished deposit after accept/outgoing
+    // request/unblock/cooldown expiry.
+    let created_millis = contact_frame
+        .as_ref()
+        .map_or(deposit.created_millis, |frame| frame.created_millis);
+    let admission = crate::trust_gate_app::admit_contact_request(state, peer_id, created_millis);
+    if !matches!(
+        admission,
+        aether_messaging::trust::RequestAdmission::Admit
+            | aether_messaging::trust::RequestAdmission::Discard(
+                aether_messaging::trust::DiscardReason::AlreadyAccepted
+            )
+    ) {
+        warn!(
+            "first-contact initiate from {peer_id} discarded by trust gate: {admission:?}; held for retry, not surfaced"
+        );
+        note_ingest_failure(fc, deposit_id_hex, now);
         return;
-    };
-    let reply = match handle_handshake_bytes(state, peer_id, &deposit.handshake_frame) {
-        Ok(reply) => reply,
-        Err(e) => {
-            // Replay of an already-accepted Initiate lands here
-            // too: the session exists, the contact frame below
-            // dedupes, and the requester heals via its own
-            // retransmit/deposit cycle. Still surface the request.
-            warn!("first-contact handshake from {peer_id} rejected: {e}");
+    }
+    if contact_frame.is_none()
+        && crate::trust_gate_app::frameless_initiate_gate(state, peer_id)
+            == crate::trust_gate_app::FramelessInitiateGate::Hold
+    {
+        warn!(
+            "first-contact frame-less initiate from {peer_id} held: no PendingOutgoing/Accepted consent; held for retry, no session installed"
+        );
+        note_ingest_failure(fc, deposit_id_hex, now);
+        return;
+    }
+    // urgent-rx-p15-wire: gates passed — deposit-arrival
+    // punch now (sender actively dialling/retransmitting;
+    // eligibility + rate limits inside schedule_punch).
+    // The end-of-ingest trigger covers the first-contact
+    // peer who only becomes pending when surfaced below.
+    crate::warm_pool_app::schedule_punch(
+        state,
+        peer_id,
+        crate::warm_pool_app::PunchTrigger::Deposit,
+    );
+    // urgent-rx-p13-surface: typed handshake outcome
+    // (lib.rs `InitiateOutcome`, classified from
+    // `MessagingError::handshake_failure_class` at the
+    // source) — processed/retry below matches the
+    // variant, never an error string.
+    let outcome = handle_handshake_bytes(state, peer_id, &deposit.handshake_frame);
+    let handshake_class = DepositHandshakeClass::from_outcome(&outcome);
+    let reply = match outcome {
+        InitiateOutcome::Reply(reply) => Some(reply),
+        InitiateOutcome::RespondCompleted => {
+            info!(
+                "first-contact handshake from {peer_id} completed a pending handshake; no reply owed"
+            );
+            None
+        }
+        InitiateOutcome::ReplayConverged(e) => {
+            // Session already converged past this frame;
+            // the request surfaces below (dedupe inside)
+            // and no back-deposit is owed for this copy.
+            warn!("first-contact handshake from {peer_id} replay-converged: {e}");
+            None
+        }
+        InitiateOutcome::Transient(e) => {
+            warn!("first-contact handshake from {peer_id} transient failure, held for retry: {e}");
+            None
+        }
+        InitiateOutcome::PermanentInvalid(e) => {
+            warn!("first-contact handshake from {peer_id} permanent-invalid: {e}");
             None
         }
     };
-    if let Some(reply) = reply {
+    // Direct/relay attempt first (fast when a route
+    // exists), exactly as before; only the back-deposit
+    // publish moves after the surface. Sender endpoint id
+    // was validated in `ingest_deposit`.
+    let back_deposit = reply.map(|reply| {
         let own_initiate = matches!(reply, aether_p2p::HandshakeFrame::Initiate(_));
         if own_initiate {
             state.mark_handshake_inflight(peer_id);
         } else {
             state.clear_handshake_inflight(peer_id);
         }
-        // Direct/relay attempt first (fast when a route exists),
-        // Respond deposit as the CGNAT-proof carrier.
-        // Sender endpoint id was validated in `ingest_deposit`.
         let addr = state.peer_addr(peer_id).unwrap_or_else(|| {
             iroh::EndpointAddr::new(
                 peer_id
@@ -998,33 +3549,314 @@ async fn ingest_initiate(
         if !state.send_handshake_via_node_task(&addr, reply.clone()) {
             relay_forward_app::send_bootstrap_via_relay(state, peer_id, &reply.to_bytes());
         }
-        if !own_initiate {
-            deposit_respond(state, dht, deposit, &reply.to_bytes(), now).await;
+        (own_initiate, reply.to_bytes())
+    });
+    // urgent-rx-p13-surface: surface the contact request
+    // (book + notification, exact live gate) BEFORE the
+    // back-deposit publish await. Consent already passed
+    // above and a Respond reply means the responder
+    // session is installed, so nothing about surfacing
+    // needs the put. Previously surface sat after the
+    // publish await: a 45 s inbox-phase timeout cancelling
+    // mid-publish left the keeper persisted + source
+    // shielded, the keeper later confirmed + recorded the
+    // source processed, and the request never surfaced
+    // unless the sender rotated a fresh deposit.
+    // `surface_before_back_deposit` runs the surface
+    // synchronously on first poll, before the back-deposit
+    // future's first await, so phase-timeout cancellation
+    // cannot strand it; the keeper persist + processed
+    // record inside deposit_respond/deposit_glare_initiate
+    // are likewise synchronous before their publish await.
+    let (surfaced_or_terminal, back_outcome) = surface_before_back_deposit(
+        || surface_contact_request(state, &weak, peer_id, contact_frame.as_ref()),
+        move || async move {
+            let Some((own_initiate, reply_bytes)) = back_deposit else {
+                return BackDepositOutcome::NoKeeper;
+            };
+            // Glare-won Initiate is deposited back exactly
+            // like a Respond: direct queue alone never lands
+            // cross-network, which is the whole point.
+            if own_initiate {
+                deposit_glare_initiate(state, fc, dht, deposit, &reply_bytes, now, deposit_id_hex)
+                    .await
+            } else {
+                deposit_respond(state, fc, dht, deposit, &reply_bytes, now, deposit_id_hex).await
+            }
+        },
+    )
+    .await;
+    // urgent-rx-p13-surface processed decision (pure fn
+    // below): confirmed back-deposit stored, OR a persisted
+    // keeper owns the source (sealed payload independent of
+    // the source; shielded from re-ingest, republished by
+    // the keeper, orphan-recorded if superseded), OR a
+    // replay-converged frame with a live session and the
+    // request surfaced/terminal. Transient never consumes:
+    // the identical republish must retry.
+    let has_session = state.session.has_session(peer_id)
+        || state
+            .session
+            .has_session(&state.session.canonical_identity(peer_id));
+    if deposit_processed_decision(
+        back_outcome.back_stored(),
+        back_outcome.keeper_owns_source(),
+        handshake_class,
+        has_session,
+        surfaced_or_terminal,
+    ) {
+        record_processed(state, fc, deposit_id_hex);
+        clear_ingest_failure(fc, deposit_id_hex);
+    } else {
+        warn!(
+            "first-contact deposit from {peer_id} NOT recorded processed: handshake={handshake_class:?} back_deposit={back_outcome:?} has_session={has_session} surfaced_or_terminal={surfaced_or_terminal}; retry will re-drive"
+        );
+        note_ingest_failure(fc, deposit_id_hex, now);
+    }
+    info!("first-contact deposit from {peer_id} ingested; contact request surfaced");
+    // Deposit-arrival punch (receiver side): the requester
+    // is actively dialling/retransmitting; dial back on
+    // shared epoch boundaries so simultaneous open is
+    // two-sided. Rate-limited + eligibility-gated inside;
+    // the contact-frame trigger above may already have
+    // admitted this schedule, in which case this is a no-op.
+    crate::warm_pool_app::schedule_punch(
+        state,
+        peer_id,
+        crate::warm_pool_app::PunchTrigger::Deposit,
+    );
+}
+
+/// urgent-rx-p13-surface: local copy of the typed
+/// handshake outcome class (error payload dropped), so
+/// the pure processed decision matches variants only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepositHandshakeClass {
+    Reply,
+    RespondCompleted,
+    ReplayConverged,
+    Transient,
+    PermanentInvalid,
+}
+
+impl DepositHandshakeClass {
+    fn from_outcome(outcome: &InitiateOutcome) -> Self {
+        match outcome {
+            InitiateOutcome::Reply(_) => Self::Reply,
+            InitiateOutcome::RespondCompleted => Self::RespondCompleted,
+            InitiateOutcome::ReplayConverged(_) => Self::ReplayConverged,
+            InitiateOutcome::Transient(_) => Self::Transient,
+            InitiateOutcome::PermanentInvalid(_) => Self::PermanentInvalid,
         }
     }
-    // Surface the request through the exact live gate
-    // (book transition, notification, banner, accept reply on
-    // crossed requests).
-    if let Ok(custom) = contact_frame.to_custom_frame() {
-        contact_presence::handle_frame(state, &weak, peer_id, &custom);
+}
+
+/// urgent-rx-p13-surface: what a back-deposit attempt
+/// proved. `Stored` also retains its keeper;
+/// `KeeperPersisted` means the sealed payload is persisted
+/// and owns/shields the source even though this put stored
+/// nowhere (or was phase-timeout-cancelled after the
+/// persist); `NoKeeper` means nothing was persisted
+/// (identity/seal failure, or the persist did not land).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackDepositOutcome {
+    Stored,
+    KeeperPersisted,
+    NoKeeper,
+}
+
+impl BackDepositOutcome {
+    fn back_stored(self) -> bool {
+        matches!(self, Self::Stored)
     }
-    record_processed(state, deposit_id_hex);
-    info!("first-contact deposit from {peer_id} ingested; contact request surfaced");
+
+    fn keeper_owns_source(self) -> bool {
+        matches!(self, Self::Stored | Self::KeeperPersisted)
+    }
+}
+
+/// urgent-rx-p13-surface pure processed decision:
+/// `back_stored || keeper_owns_source ||
+/// (ReplayConverged && has_session &&
+/// surfaced_or_terminal)`, and Transient never consumes
+/// (the identical republish must retry).
+/// urgent-rx-p13-surface-fix: RespondCompleted is proven
+/// converged at the source — it is only produced when
+/// `complete_session` succeeded, so the session is
+/// installed and no reply is owed; the only thing that
+/// can still be owed is surfacing the contact frame.
+/// It therefore consumes exactly when
+/// `surfaced_or_terminal`, without the `has_session`
+/// key check (raw-or-canonical keying could read false
+/// for the just-installed session and strand the deposit
+/// in a retry loop whose re-ingest can only fail).
+/// PermanentInvalid alone never consumes either — the
+/// sender's rotation, not a poison record, ends it.
+/// Full truth table unit-tested.
+fn deposit_processed_decision(
+    back_stored: bool,
+    keeper_owns_source: bool,
+    handshake: DepositHandshakeClass,
+    has_session: bool,
+    surfaced_or_terminal: bool,
+) -> bool {
+    if handshake == DepositHandshakeClass::Transient {
+        return false;
+    }
+    back_stored
+        || keeper_owns_source
+        || (handshake == DepositHandshakeClass::RespondCompleted && surfaced_or_terminal)
+        || (handshake == DepositHandshakeClass::ReplayConverged
+            && has_session
+            && surfaced_or_terminal)
+}
+
+/// urgent-rx-p13-surface: run `surface` synchronously
+/// before the back-deposit future is first polled, so a
+/// phase timeout cancelling the publish await can never
+/// strand an unsurfaced request behind a persisted,
+/// source-shielding keeper. Unit-tested with a pending
+/// back-deposit future under a timeout.
+async fn surface_before_back_deposit<S, F, Fut>(
+    surface: S,
+    back_deposit: F,
+) -> (bool, BackDepositOutcome)
+where
+    S: FnOnce() -> bool,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = BackDepositOutcome>,
+{
+    let surfaced_or_terminal = surface();
+    let back_outcome = back_deposit().await;
+    (surfaced_or_terminal, back_outcome)
+}
+
+/// urgent-rx-p13-surface: whether the request needs no
+/// further surfacing: no frame (frame-less glare), already
+/// accepted/blocked, or this exact request is
+/// pending-incoming / declined (terminal for this request
+/// id). Checked under both the sending device id and its
+/// canonical identity: a sibling-device deposit must see
+/// the identity's entry.
+fn contact_surfaced_or_terminal(
+    state: &AppState,
+    peer_id: &str,
+    frame: Option<&ContactFrame>,
+) -> bool {
+    let Some(frame) = frame else {
+        return true;
+    };
+    let canonical = state.session.canonical_identity(peer_id);
+    state.contact_book.lock().is_ok_and(|book| {
+        [peer_id, canonical.as_str()].iter().any(|id| {
+            book.get(id).is_some_and(|entry| {
+                matches!(entry.state, ContactState::Accepted | ContactState::Blocked)
+                    || (entry.request_id == frame.request_id
+                        && matches!(
+                            entry.state,
+                            ContactState::PendingIncoming | ContactState::Declined
+                        ))
+            })
+        })
+    })
+}
+
+/// urgent-rx-p13-surface-fix pure: whether surfacing this
+/// exact request is deduped away, given the book entries
+/// under the sending device id and its canonical identity
+/// (`(state, request_id)` each). Only an already
+/// pending-incoming/declined exact request, or a blocked
+/// identity, dedupes — that is the notify/resurrection
+/// suppression. Accepted still runs the gate so the
+/// Ignored heal re-sends a lost accept, and
+/// PendingOutgoing still runs it so the crossed accept
+/// lands on the canonical entry; both outrank a spurious
+/// raw pending entry for the same request.
+fn surface_deduped(entries: &[Option<(ContactState, uuid::Uuid)>], request_id: uuid::Uuid) -> bool {
+    let mut present = entries.iter().flatten();
+    if present.clone().any(|(state, _)| {
+        matches!(
+            state,
+            ContactState::Accepted | ContactState::PendingOutgoing
+        )
+    }) {
+        return false;
+    }
+    present.any(|(state, entry_request_id)| {
+        *state == ContactState::Blocked
+            || (*entry_request_id == request_id
+                && matches!(
+                    state,
+                    ContactState::PendingIncoming | ContactState::Declined
+                ))
+    })
+}
+
+/// urgent-rx-p13-surface: surface the request through the
+/// exact live gate (book transition, notification, banner,
+/// accept reply on crossed requests).
+/// urgent-rx-p13-surface-fix: dedupe is canonical-aware
+/// (`surface_deduped` over device + identity entries) —
+/// the raw-only check created a spurious sibling-device
+/// entry + notification beside a canonical
+/// Accepted/PendingIncoming, lost a canonical
+/// PendingOutgoing crossed accept, and resurrected a
+/// canonical Declined. The gate itself now transitions
+/// the canonical entry (`handle_frame` ->
+/// `apply_remote_frame_canonical`). Returns
+/// surfaced-or-terminal for the processed decision.
+fn surface_contact_request(
+    state: &Arc<AppState>,
+    weak: &Option<Weak<AppWindow>>,
+    peer_id: &str,
+    frame: Option<&ContactFrame>,
+) -> bool {
+    let Some(frame) = frame else {
+        return true;
+    };
+    let canonical = state.session.canonical_identity(peer_id);
+    let deduped = state.contact_book.lock().is_ok_and(|book| {
+        let entries = [peer_id, canonical.as_str()]
+            .map(|id| book.get(id).map(|entry| (entry.state, entry.request_id)));
+        surface_deduped(&entries, frame.request_id)
+    });
+    if !deduped && let Ok(custom) = frame.to_custom_frame() {
+        match weak {
+            Some(weak) => {
+                contact_presence::handle_frame(state, weak, peer_id, &custom);
+            }
+            None => {
+                contact_presence::handle_frame_background(state, peer_id, &custom);
+            }
+        }
+    }
+    contact_surfaced_or_terminal(state, peer_id, Some(frame))
 }
 
 /// Deposit the Respond frame into the requester's inbox.
+/// urgent-rx: persisted as a pending Respond BEFORE the
+/// first put and republished by `drive_pending_responds`
+/// until stored confirmed.
+/// urgent-rx-p13-surface: returns the typed
+/// [`BackDepositOutcome`]; once the keeper persist is
+/// verified the source is recorded processed before the
+/// publish await (keeper owns it), and any older pending
+/// Respond this replaces has its orphaned source recorded
+/// processed with a log.
 async fn deposit_respond(
     state: &Arc<AppState>,
-    dht: &aether_p2p::RendezvousDht,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
     deposit: &FirstContactDeposit,
     respond_frame: &[u8],
     now: u64,
-) {
+    source_deposit_id_hex: &str,
+) -> BackDepositOutcome {
     let identity = match state.identity.identity() {
         Ok(identity) => identity,
         Err(e) => {
             warn!("first-contact respond deposit skipped, identity unavailable: {e}");
-            return;
+            return BackDepositOutcome::NoKeeper;
         }
     };
     let sealed = match seal_respond_deposit(
@@ -1037,94 +3869,454 @@ async fn deposit_respond(
         Ok(sealed) => sealed,
         Err(e) => {
             warn!("first-contact respond deposit seal failed: {e}");
-            return;
+            return BackDepositOutcome::NoKeeper;
         }
     };
     let recipient_fingerprint = deposit.sender_fingerprint();
     let slot = inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    // Persist first (replace any older pending Respond for
+    // this peer — it answers a superseded Initiate), then
+    // publish. The entry stays as keeper after a confirmed
+    // store; see `apply_respond_publish_outcome`.
+    let payload_hex = hex_encode(&sealed.payload);
+    let entry = PendingRespond {
+        peer_id: deposit.sender_endpoint_id.clone(),
+        recipient_fingerprint: recipient_fingerprint.clone(),
+        slot,
+        payload_hex: payload_hex.clone(),
+        source_deposit_id_hex: source_deposit_id_hex.to_string(),
+        created_millis: sealed.created_millis,
+        expires_millis: sealed.expires_millis,
+        last_attempt_millis: 0,
+        publish_failures: 0,
+        confirmed_stored: false,
+        last_published_millis: 0,
+        publish_attempts: 0,
+    };
+    let mut superseded_sources: Vec<String> = Vec::new();
+    update_pending_responds(state, fc, |pending| {
+        superseded_sources = replace_pending_respond(pending, entry);
+    });
+    // urgent-rx-p13-surface: the replaced keeper's source
+    // is orphaned (shield gone, its handshake superseded
+    // by this one); consume it explicitly instead of
+    // letting the identical republish re-ingest it.
+    for superseded in &superseded_sources {
+        warn!(
+            "first-contact respond deposit for {} replaced a pending Respond; recording superseded source {superseded} processed",
+            deposit.sender_endpoint_id
+        );
+        record_processed(state, fc, superseded);
+        clear_ingest_failure(fc, superseded);
+    }
+    // urgent-rx-p13-surface: keeper ownership is the
+    // processed proof, recorded synchronously before the
+    // publish await so a phase-timeout cancel mid-publish
+    // leaves surfaced + processed + keeper, never a
+    // shielded-but-unprocessed source. Verified by reload:
+    // a persist that did not land claims no ownership.
+    let keeper_persisted = load_pending_responds(state).iter().any(|pending| {
+        pending.peer_id == deposit.sender_endpoint_id
+            && pending.payload_hex == payload_hex
+            && pending.source_deposit_id_hex == source_deposit_id_hex
+    });
+    if keeper_persisted {
+        record_processed(state, fc, source_deposit_id_hex);
+        clear_ingest_failure(fc, source_deposit_id_hex);
+    } else {
+        warn!(
+            "first-contact respond keeper for {} did not persist; source not consumed by keeper ownership",
+            deposit.sender_endpoint_id
+        );
+    }
+    let stored_at = match publish_deposit(dht, &recipient_fingerprint, slot, &sealed, now).await {
+        Ok(receipt) => receipt.stored_at,
+        Err(e) => {
+            warn!(
+                "first-contact respond deposit publish for {} failed: {e}; pending republish will retry",
+                deposit.sender_endpoint_id
+            );
+            0
+        }
+    };
+    let mut confirmed = false;
+    update_pending_responds(state, fc, |pending| {
+        confirmed = apply_respond_publish_outcome(
+            pending,
+            &deposit.sender_endpoint_id,
+            &payload_hex,
+            stored_at,
+            now,
+        );
+    });
+    if confirmed {
+        info!(
+            "first-contact respond deposit for {} published (weakest stored_at {stored_at}); keeper retained",
+            deposit.sender_endpoint_id
+        );
+        wake_peer(state, &deposit.sender_endpoint_id);
+        BackDepositOutcome::Stored
+    } else {
+        warn!(
+            "first-contact respond deposit for {} stored nowhere; persisted pending Respond will republish",
+            deposit.sender_endpoint_id
+        );
+        if keeper_persisted {
+            BackDepositOutcome::KeeperPersisted
+        } else {
+            BackDepositOutcome::NoKeeper
+        }
+    }
+}
+
+/// urgent-rx-p13-surface pure: replace any pending
+/// Respond for `entry`'s peer with `entry`, returning the
+/// superseded entries' source deposit ids (non-empty,
+/// not the new entry's own source, deduplicated) for the
+/// caller to record processed. The replaced keeper
+/// answered a superseded Initiate; its source must not
+/// re-ingest once the shield is gone.
+fn replace_pending_respond(
+    pending: &mut Vec<PendingRespond>,
+    entry: PendingRespond,
+) -> Vec<String> {
+    let mut superseded: Vec<String> = Vec::new();
+    pending.retain(|old| {
+        if old.peer_id != entry.peer_id {
+            return true;
+        }
+        if !old.source_deposit_id_hex.is_empty()
+            && old.source_deposit_id_hex != entry.source_deposit_id_hex
+            && !superseded.contains(&old.source_deposit_id_hex)
+        {
+            superseded.push(old.source_deposit_id_hex.clone());
+        }
+        false
+    });
+    pending.push(entry);
+    superseded
+}
+
+/// Deposit our glare-winning Initiate back into the
+/// requester's inbox, sealed to its identity KEM key from
+/// its own deposit (no dial, no record fetch). Persisted
+/// as a pending deposit so the keeper republishes it and
+/// age-limited recreation rotates it; returns the typed
+/// [`BackDepositOutcome`] (urgent-rx-p13-surface).
+async fn deposit_glare_initiate(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+    deposit: &FirstContactDeposit,
+    initiate_frame: &[u8],
+    now: u64,
+    source_deposit_id_hex: &str,
+) -> BackDepositOutcome {
+    let peer_id = &deposit.sender_endpoint_id;
+    let identity = match state.identity.identity() {
+        Ok(identity) => identity,
+        Err(e) => {
+            warn!("first-contact glare deposit skipped, identity unavailable: {e}");
+            return BackDepositOutcome::NoKeeper;
+        }
+    };
+    // Our contact-request frame ONLY when we actually
+    // requested/accepted this peer (real book ids). No
+    // outgoing consent: handshake-only deposit (None) —
+    // never fabricate a request the user never made.
+    let display_name = state
+        .store
+        .settings()
+        .map_or_default(|settings| settings.display_name);
+    let entry = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.get(peer_id).cloned())
+        .filter(|entry| glare_contact_frame_allowed(Some(entry.state)));
+    let contact_json = match &entry {
+        Some(entry) => {
+            let contact_frame = ContactFrame {
+                action: ContactAction::Request,
+                request_id: entry.request_id,
+                peer_id: state.local_peer_id.clone(),
+                conversation_id: entry.conversation_id,
+                display_name: (!display_name.is_empty()).then_some(display_name),
+                greeting: None,
+                created_millis: now,
+                crossed_request_id: None,
+                crossed_conversation_id: None,
+            };
+            match serde_json::to_string(&contact_frame) {
+                Ok(json) => Some(json),
+                Err(_) => return BackDepositOutcome::NoKeeper,
+            }
+        }
+        None => None,
+    };
+    let sealed = match seal_initiate_deposit_to_identity(
+        &identity,
+        &state.local_peer_id,
+        &deposit.sender_identity,
+        initiate_frame,
+        contact_json.as_deref(),
+        now,
+    ) {
+        Ok(sealed) => sealed,
+        Err(e) => {
+            warn!("first-contact glare deposit seal failed: {e}");
+            return BackDepositOutcome::NoKeeper;
+        }
+    };
+    let recipient_fingerprint = deposit.sender_fingerprint();
+    let slot = inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    let deposit_id_hex = hex_encode(&sealed.deposit_id);
+    let entry = PendingDeposit {
+        peer_id: peer_id.clone(),
+        device_id: peer_id.clone(),
+        recipient_fingerprint: recipient_fingerprint.clone(),
+        slot,
+        payload_hex: hex_encode(&sealed.payload),
+        deposit_id_hex: deposit_id_hex.clone(),
+        created_millis: sealed.created_millis,
+        expires_millis: sealed.expires_millis,
+        last_published_millis: 0,
+        last_attempt_millis: 0,
+        publish_failures: 0,
+        // urgent-rx-p13-surface: source consumed once this
+        // keeper persist is verified (below, before the
+        // publish await), not only on a confirmed store.
+        source_deposit_id_hex: source_deposit_id_hex.to_string(),
+        publish_attempts: 1,
+    };
+    // urgent-rx-p13-surface: replacing an older deposit
+    // for this peer orphans its glare source (if any);
+    // collect it for explicit processed recording.
+    let mut superseded_sources: Vec<String> = Vec::new();
+    update_deposits(state, fc, |deposits| {
+        deposits.retain(|pending| {
+            if deposit_target(pending) != peer_id.as_str() {
+                return true;
+            }
+            if !pending.source_deposit_id_hex.is_empty()
+                && pending.source_deposit_id_hex != source_deposit_id_hex
+                && !superseded_sources.contains(&pending.source_deposit_id_hex)
+            {
+                superseded_sources.push(pending.source_deposit_id_hex.clone());
+            }
+            false
+        });
+        deposits.push(entry);
+    });
+    for superseded in &superseded_sources {
+        warn!(
+            "first-contact glare deposit for {peer_id} replaced an older deposit; recording superseded source {superseded} processed"
+        );
+        record_processed(state, fc, superseded);
+        clear_ingest_failure(fc, superseded);
+    }
+    // urgent-rx-p13-surface: keeper ownership recorded
+    // synchronously before the publish await (verified by
+    // reload), exactly like deposit_respond.
+    let keeper_persisted = load_deposits(state).iter().any(|pending| {
+        pending.deposit_id_hex == deposit_id_hex
+            && pending.source_deposit_id_hex == source_deposit_id_hex
+    });
+    if keeper_persisted {
+        record_processed(state, fc, source_deposit_id_hex);
+        clear_ingest_failure(fc, source_deposit_id_hex);
+    } else {
+        warn!(
+            "first-contact glare keeper for {peer_id} did not persist; source not consumed by keeper ownership"
+        );
+    }
+    // Claim if unclaimed; keep an existing claim's stamp so
+    // the suppression/recreation window still runs from the
+    // original initiation, not this back-deposit.
+    if let Ok(mut active) = fc.active_deposits.lock() {
+        active.entry(peer_id.clone()).or_insert(now);
+    }
+    // urgent-sender-finish2: DEPOSIT_PUBLISHING pre-put,
+    // as in ordinary create / glare recreation above.
+    session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPublishing);
     match publish_deposit(dht, &recipient_fingerprint, slot, &sealed, now).await {
         Ok(receipt) if receipt.stored_at > 0 => {
             info!(
-                "first-contact respond deposit for {} published (weakest stored_at {})",
-                deposit.sender_endpoint_id, receipt.stored_at
+                "first-contact glare Initiate deposit for {peer_id} published (weakest stored_at {})",
+                receipt.stored_at
             );
-            wake_peer(state, &deposit.sender_endpoint_id);
+            update_deposits(state, fc, |deposits| {
+                for pending in deposits
+                    .iter_mut()
+                    .filter(|pending| pending.deposit_id_hex == deposit_id_hex)
+                {
+                    pending.last_published_millis = now;
+                    pending.last_attempt_millis = now;
+                    pending.publish_failures = 0;
+                }
+            });
+            if let Ok(mut published) = fc.published_deposits.lock() {
+                published.insert(peer_id.clone());
+            }
+            session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositWaitingResponse);
+            wake_peer(state, peer_id);
+            BackDepositOutcome::Stored
         }
-        Ok(_) => warn!(
-            "first-contact respond deposit for {} stored nowhere",
-            deposit.sender_endpoint_id
-        ),
-        Err(e) => warn!(
-            "first-contact respond deposit publish for {} failed: {e}",
-            deposit.sender_endpoint_id
-        ),
+        Ok(_) => {
+            mark_deposit_publish_failed(state, fc, &deposit_id_hex, now);
+            session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPutFailed);
+            warn!("first-contact glare Initiate deposit for {peer_id} stored nowhere");
+            if keeper_persisted {
+                BackDepositOutcome::KeeperPersisted
+            } else {
+                BackDepositOutcome::NoKeeper
+            }
+        }
+        Err(e) => {
+            mark_deposit_publish_failed(state, fc, &deposit_id_hex, now);
+            session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPutFailed);
+            warn!("first-contact glare Initiate deposit for {peer_id} failed: {e}");
+            if keeper_persisted {
+                BackDepositOutcome::KeeperPersisted
+            } else {
+                BackDepositOutcome::NoKeeper
+            }
+        }
     }
 }
 
 /// Respond deposit: complete our handshake, then re-send the
 /// contact request + flush queued mail over the fresh session
 /// (pairwise mailbox now works — both sides hold the hash).
-fn ingest_respond(state: &Arc<AppState>, deposit: &FirstContactDeposit, deposit_id_hex: &str) {
+fn ingest_respond(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    deposit: &FirstContactDeposit,
+    deposit_id_hex: &str,
+) {
     let peer_id = &deposit.sender_endpoint_id;
+    // Punch before handshake outcome: a stale/rejected
+    // Respond still proves the peer is depositing/dialling
+    // now, and pending-outgoing eligibility authorises it.
+    let canonical = state.session.canonical_identity(peer_id);
+    crate::warm_pool_app::schedule_punch(
+        state,
+        &canonical,
+        crate::warm_pool_app::PunchTrigger::Deposit,
+    );
+    // urgent-rx-p13-surface: typed outcome; Transient
+    // holds for retry below, never consumed.
     match handle_handshake_bytes(state, peer_id, &deposit.handshake_frame) {
-        Ok(_) => {
+        InitiateOutcome::Reply(_) | InitiateOutcome::RespondCompleted => {
             state.clear_handshake_inflight(peer_id);
-            clear_deposit(state, peer_id);
-            record_processed(state, deposit_id_hex);
+            clear_deposit(state, fc, peer_id, false);
+            record_processed(state, fc, deposit_id_hex);
             info!("first-contact session with {peer_id} established via DHT deposit");
+            // slice1: Respond may come from a sibling device
+            // (fan-out copy); the contact book names the
+            // canonical identity, not the device.
+            let canonical = state.session.canonical_identity(peer_id);
+            // Deposit-arrival punch (requester side): session
+            // exists via store-and-forward, but no direct path
+            // was ever punched; epoch-aligned dials overlapping
+            // the responder's schedule give the re-sent request
+            // / accept a direct route instead of mailbox-only.
+            crate::warm_pool_app::schedule_punch(
+                state,
+                &canonical,
+                crate::warm_pool_app::PunchTrigger::Deposit,
+            );
             let conversation_id = state
                 .contact_book
                 .lock()
                 .ok()
-                .and_then(|book| book.get(peer_id).map(|entry| entry.conversation_id));
+                .and_then(|book| book.get(&canonical).map(|entry| entry.conversation_id));
             if let Some(conversation_id) = conversation_id {
                 // Re-send the request over the fresh session; the
                 // node dispatch deposits it on the pairwise
                 // mailbox + relay if the direct dial still fails.
                 if state.contact_book.lock().is_ok_and(|book| {
-                    matches!(book.state(peer_id), Some(ContactState::PendingOutgoing))
+                    matches!(book.state(&canonical), Some(ContactState::PendingOutgoing))
                 }) {
-                    contact_presence::request_contact(state, peer_id, conversation_id);
+                    contact_presence::request_contact(state, &canonical, conversation_id);
                 }
                 let _ = state
                     .node_tx
                     .try_send(NodeRequest::ForceRetryQueued { conversation_id });
             }
         }
-        Err(e) => {
+        InitiateOutcome::Transient(e) => {
+            // urgent-rx-p13-surface: local temporary
+            // failure; the identical republish may complete
+            // later, so neither consume it nor drop the
+            // deposit state a fresh Initiate would replace.
+            warn!("first-contact respond from {peer_id} transient failure, held for retry: {e}");
+            note_ingest_failure(fc, deposit_id_hex, now_millis());
+        }
+        InitiateOutcome::ReplayConverged(e) | InitiateOutcome::PermanentInvalid(e) => {
             // Stale Respond (pending handshake replaced/lost):
             // drop the deposit state so a fresh Initiate deposit
             // goes out next round instead of waiting on a
             // handshake that can never complete.
             warn!("first-contact respond from {peer_id} rejected: {e}; fresh deposit will follow");
-            clear_deposit(state, peer_id);
-            record_processed(state, deposit_id_hex);
+            // Keep a glare back-deposit marker: recreation
+            // re-drives a fresh winning Initiate instead of
+            // losing it with the stale Respond.
+            clear_deposit(state, fc, peer_id, true);
+            record_processed(state, fc, deposit_id_hex);
         }
     }
 }
 
-/// Drop active + persisted deposit state for a peer.
-fn clear_deposit(state: &AppState, peer_id: &str) {
-    if let Ok(mut active) = active_deposits().lock() {
-        active.remove(peer_id);
+/// Drop active + persisted deposit state for one target
+/// device (slice1 fan-out: other devices' copies remain).
+/// `keep_glare` retains a glare back-deposit as a
+/// recreation marker (active claim still dropped, so
+/// recreation is due at once).
+fn clear_deposit(state: &AppState, fc: &FirstContactState, device_id: &str, keep_glare: bool) {
+    if let Ok(mut active) = fc.active_deposits.lock() {
+        active.remove(device_id);
     }
-    if let Ok(mut published) = published_deposits().lock() {
-        published.remove(peer_id);
+    if let Ok(mut published) = fc.published_deposits.lock() {
+        published.remove(device_id);
     }
-    let mut deposits = load_deposits(state);
-    let before = deposits.len();
-    deposits.retain(|deposit| deposit.peer_id != peer_id);
-    if deposits.len() != before {
-        save_deposits(state, &deposits);
-    }
-    if let Ok(mut attempts) = create_attempts().lock() {
-        attempts.remove(peer_id);
+    update_deposits(state, fc, |deposits| {
+        deposits.retain(|deposit| {
+            deposit_target(deposit) != device_id || (keep_glare && is_glare_back_deposit(deposit))
+        });
+    });
+    if let Ok(mut attempts) = fc.create_attempts.lock() {
+        attempts.remove(device_id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_linked_book_startup_publishes_nothing() {
+        // slice1 V4 P0-1: book seq>=1, last-published
+        // unknown at startup, hidden => no publish (was:
+        // seq_changed vs static 0 => Change leak).
+        assert_eq!(membership_publish_kind(true, 3, None), None);
+        // Known unchanged seq hidden: refresh gated.
+        assert_eq!(membership_publish_kind(true, 3, Some(3)), None);
+        // Known change hidden: revocation/link publishes.
+        assert_eq!(
+            membership_publish_kind(true, 4, Some(3)),
+            Some(aether_p2p::PublishKind::Change)
+        );
+        // Visible: unknown first-publishes, unchanged refreshes.
+        assert_eq!(
+            membership_publish_kind(false, 3, None),
+            Some(aether_p2p::PublishKind::Change)
+        );
+        assert_eq!(
+            membership_publish_kind(false, 3, Some(3)),
+            Some(aether_p2p::PublishKind::Refresh)
+        );
+    }
 
     #[test]
     fn hex_round_trips() {
@@ -1147,7 +4339,988 @@ mod tests {
     }
 
     #[test]
+    fn deposit_active_suppresses_before_first_store() {
+        // Direct re-initiation must not overwrite the
+        // pending handshake before the first put lands.
+        let fc = FirstContactState::new();
+        let peer = "deposit-active-unstored-test-peer";
+        if let Ok(mut active) = fc.active_deposits.lock() {
+            active.insert(peer.to_string(), now_millis());
+        }
+        if let Ok(mut published) = fc.published_deposits.lock() {
+            published.remove(peer);
+        }
+        assert!(deposit_active_in(&fc, peer));
+        if let Ok(mut active) = fc.active_deposits.lock() {
+            active.remove(peer);
+        }
+        assert!(!deposit_active_in(&fc, peer));
+    }
+
+    /// urgent-rx-p13-surface: the surface runs before the
+    /// back-deposit future's first await, so a phase
+    /// timeout cancelling a pending publish cannot strand
+    /// the request behind the persisted keeper (the proven
+    /// 45 s inbox-phase wedge).
+    #[test]
+    fn surface_survives_back_deposit_phase_timeout() {
+        use std::cell::Cell;
+        let surfaced = Cell::new(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let outcome = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                surface_before_back_deposit(
+                    || {
+                        surfaced.set(true);
+                        true
+                    },
+                    // Publish that never lands: the timeout
+                    // cancels here, mid-back-deposit.
+                    std::future::pending::<BackDepositOutcome>,
+                ),
+            )
+            .await
+        });
+        assert!(outcome.is_err(), "back-deposit must time out");
+        assert!(
+            surfaced.get(),
+            "surface must already have run before the publish await"
+        );
+    }
+
+    /// urgent-rx-p13-surface: replay-converged consumes
+    /// only with a live session and a surfaced/terminal
+    /// request; back-stored and keeper-owns each consume
+    /// on their own.
+    #[test]
+    fn processed_on_replay_converged_with_session_and_surfaced() {
+        use DepositHandshakeClass as Class;
+        assert!(deposit_processed_decision(
+            false,
+            false,
+            Class::ReplayConverged,
+            true,
+            true
+        ));
+        // No session or unsurfaced: not consumed.
+        assert!(!deposit_processed_decision(
+            false,
+            false,
+            Class::ReplayConverged,
+            false,
+            true
+        ));
+        assert!(!deposit_processed_decision(
+            false,
+            false,
+            Class::ReplayConverged,
+            true,
+            false
+        ));
+        // Confirmed store and keeper ownership each prove
+        // consumption without the replay arm.
+        assert!(deposit_processed_decision(
+            true,
+            false,
+            Class::Reply,
+            false,
+            false
+        ));
+        assert!(deposit_processed_decision(
+            false,
+            true,
+            Class::Reply,
+            false,
+            false
+        ));
+        // Neither proof: a fresh reply whose back-deposit
+        // neither stored nor persisted a keeper retries.
+        assert!(!deposit_processed_decision(
+            false,
+            false,
+            Class::Reply,
+            true,
+            true
+        ));
+        // Permanent-invalid alone never consumes.
+        assert!(!deposit_processed_decision(
+            false,
+            false,
+            Class::PermanentInvalid,
+            true,
+            true
+        ));
+    }
+
+    /// urgent-rx-p13-surface: Transient never consumes,
+    /// even if a caller claims a stored/keeper back-deposit
+    /// or a converged session — the identical republish
+    /// must retry.
+    #[test]
+    fn processed_never_on_transient_even_with_other_proofs() {
+        use DepositHandshakeClass as Class;
+        for (back_stored, keeper_owns, has_session, surfaced) in [
+            (false, false, false, false),
+            (true, true, true, true),
+            (false, true, true, true),
+            (true, false, true, true),
+        ] {
+            assert!(
+                !deposit_processed_decision(
+                    back_stored,
+                    keeper_owns,
+                    Class::Transient,
+                    has_session,
+                    surfaced
+                ),
+                "transient must never consume ({back_stored}, {keeper_owns}, {has_session}, {surfaced})"
+            );
+        }
+    }
+
+    /// urgent-rx-p13-surface-fix P1/P2: surface dedupe is
+    /// canonical-aware and only suppresses the notify for
+    /// an already-pending/terminal exact request. Accepted
+    /// still runs the gate (Ignored heal re-sends the lost
+    /// accept) and PendingOutgoing still runs it (crossed
+    /// accept), even when a spurious raw device entry for
+    /// the same request also exists.
+    #[test]
+    fn surface_dedupe_canonical_pending_terminal_only() {
+        use ContactState as State;
+        let req = uuid::Uuid::now_v7();
+        let other = uuid::Uuid::now_v7();
+        let entry = |state: State, id: uuid::Uuid| Some((state, id));
+        // Already pending-incoming / declined / blocked
+        // for this exact request: skip (no re-notify, no
+        // resurrection), whichever key holds the entry.
+        assert!(surface_deduped(&[entry(State::PendingIncoming, req)], req));
+        assert!(surface_deduped(&[entry(State::Declined, req)], req));
+        assert!(surface_deduped(&[entry(State::Blocked, req)], req));
+        assert!(surface_deduped(&[entry(State::Blocked, other)], req));
+        assert!(surface_deduped(
+            &[
+                entry(State::PendingIncoming, req),
+                entry(State::Declined, req)
+            ],
+            req
+        ));
+        // Accepted heal and crossed PendingOutgoing must
+        // still run the gate.
+        assert!(!surface_deduped(&[entry(State::Accepted, req)], req));
+        assert!(!surface_deduped(&[entry(State::Accepted, other)], req));
+        assert!(!surface_deduped(
+            &[entry(State::PendingOutgoing, other)],
+            req
+        ));
+        // Heal/crossed precedence over a spurious raw
+        // pending entry for the same request.
+        assert!(!surface_deduped(
+            &[
+                entry(State::PendingIncoming, req),
+                entry(State::Accepted, req)
+            ],
+            req
+        ));
+        assert!(!surface_deduped(
+            &[
+                entry(State::PendingIncoming, req),
+                entry(State::PendingOutgoing, other)
+            ],
+            req
+        ));
+        // Fresh request after decline / superseding a
+        // pending one, and no entry at all: surface it.
+        assert!(!surface_deduped(&[entry(State::Declined, other)], req));
+        assert!(!surface_deduped(
+            &[entry(State::PendingIncoming, other)],
+            req
+        ));
+        assert!(!surface_deduped(&[None, None], req));
+    }
+
+    /// urgent-rx-p13-surface-fix P2: full processed-decision
+    /// truth table. RespondCompleted proves the session
+    /// (complete_session succeeded; no reply owed), so it
+    /// consumes exactly when the request surfaced/terminal
+    /// — `has_session` (keyed raw-or-canonical) must not
+    /// strand it in a retry loop — and never when the
+    /// surface is still owed.
+    #[test]
+    fn processed_decision_full_truth_table() {
+        use DepositHandshakeClass as Class;
+        for class in [
+            Class::Reply,
+            Class::RespondCompleted,
+            Class::ReplayConverged,
+            Class::Transient,
+            Class::PermanentInvalid,
+        ] {
+            for bits in 0..16u8 {
+                let (back, keeper, session, surfaced) =
+                    (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                let expected = match class {
+                    Class::Transient => false,
+                    Class::RespondCompleted => back || keeper || surfaced,
+                    Class::ReplayConverged => back || keeper || (session && surfaced),
+                    Class::Reply | Class::PermanentInvalid => back || keeper,
+                };
+                assert_eq!(
+                    deposit_processed_decision(back, keeper, class, session, surfaced),
+                    expected,
+                    "{class:?} back={back} keeper={keeper} session={session} surfaced={surfaced}"
+                );
+            }
+        }
+    }
+
+    /// urgent-rx-p13-surface-fix P2: the ingest-failure
+    /// ledger is hard-capped — fresh entries cannot grow
+    /// it past the cap by arriving inside the stale-prune
+    /// window; the oldest is evicted instead.
+    #[test]
+    fn ingest_failure_ledger_hard_capped_evicts_oldest() {
+        let now = 10_000_000u64;
+        let mut failures: HashMap<String, (u64, u64)> = HashMap::new();
+        for i in 0..MAX_INGEST_FAILURES {
+            note_ingest_failure_in(&mut failures, &format!("id-{i:04}"), now + i as u64);
+        }
+        assert_eq!(failures.len(), MAX_INGEST_FAILURES);
+        // One more fresh id: still capped, oldest gone.
+        note_ingest_failure_in(&mut failures, "id-new", now + MAX_INGEST_FAILURES as u64);
+        assert_eq!(failures.len(), MAX_INGEST_FAILURES);
+        assert!(!failures.contains_key("id-0000"), "oldest evicted");
+        assert!(failures.contains_key("id-new"));
+        // Updating an existing id at cap evicts nobody and
+        // increments its count.
+        let before: HashSet<String> = failures.keys().cloned().collect();
+        note_ingest_failure_in(&mut failures, "id-new", now + 999_999);
+        assert_eq!(failures.len(), MAX_INGEST_FAILURES);
+        assert_eq!(failures.keys().cloned().collect::<HashSet<_>>(), before);
+        assert_eq!(failures["id-new"].0, 2);
+    }
+
+    /// urgent-rx-p13-surface-fix P2: processed ids younger
+    /// than the deposit TTL are never evicted by the soft
+    /// cap (an evicted young id re-ingests a live deposit);
+    /// grace-window ids evict oldest-first, expired ids
+    /// prune, and only the hard anti-flood cap may evict
+    /// young ids.
+    #[test]
+    fn processed_cap_never_evicts_younger_than_deposit_ttl() {
+        let now = DEPOSIT_TTL_MILLIS + 48 * 60 * 60 * 1000;
+        // Soft cap exceeded by young ids only: all kept.
+        let mut processed: Vec<(String, u64)> = (0..=MAX_PROCESSED_DEPOSITS)
+            .map(|i| (format!("young-{i}"), now))
+            .collect();
+        assert_eq!(prune_processed(&mut processed, now), 0);
+        assert_eq!(processed.len(), MAX_PROCESSED_DEPOSITS + 1);
+        // Grace-window ids (past TTL, inside TTL+24h)
+        // evict oldest-first down to the soft cap.
+        let grace = now - DEPOSIT_TTL_MILLIS - 60 * 60 * 1000;
+        let mut processed: Vec<(String, u64)> = (0..=MAX_PROCESSED_DEPOSITS)
+            .map(|i| (format!("grace-{i}"), grace + i as u64))
+            .collect();
+        assert_eq!(prune_processed(&mut processed, now), 0);
+        assert_eq!(processed.len(), MAX_PROCESSED_DEPOSITS);
+        assert_eq!(processed[0].0, "grace-1", "oldest grace id evicted");
+        // Past TTL+24h: pruned outright.
+        let mut processed = vec![(
+            "expired".to_string(),
+            now - DEPOSIT_TTL_MILLIS - 25 * 60 * 60 * 1000,
+        )];
+        assert_eq!(prune_processed(&mut processed, now), 0);
+        assert!(processed.is_empty());
+        // Hard cap: bounded even under a young-id flood,
+        // evicting oldest and reporting the young eviction.
+        let mut processed: Vec<(String, u64)> = (0..=MAX_PROCESSED_DEPOSITS_HARD)
+            .map(|i| (format!("flood-{i}"), now))
+            .collect();
+        assert_eq!(prune_processed(&mut processed, now), 1);
+        assert_eq!(processed.len(), MAX_PROCESSED_DEPOSITS_HARD);
+        assert_eq!(processed[0].0, "flood-1");
+    }
+
+    /// urgent-rx-p13-surface: replacing a pending Respond
+    /// returns exactly the superseded source ids the
+    /// caller records processed (orphan source), never the
+    /// new entry's own source or another peer's.
+    #[test]
+    fn respond_replace_records_superseded_source_processed() {
+        let respond = |peer: &str, source: &str, payload: &str| PendingRespond {
+            peer_id: peer.into(),
+            recipient_fingerprint: "fp".into(),
+            slot: 1,
+            payload_hex: payload.into(),
+            source_deposit_id_hex: source.into(),
+            created_millis: 1_000,
+            expires_millis: 1_000 + DEPOSIT_TTL_MILLIS,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            confirmed_stored: false,
+            last_published_millis: 0,
+            publish_attempts: 0,
+        };
+        let mut pending = vec![
+            respond("peer", "old-src", "00"),
+            respond("peer", "old-src", "01"),
+            respond("peer", "new-src", "02"),
+            respond("other", "other-src", "03"),
+            respond("peer", "", "04"),
+        ];
+        let superseded = replace_pending_respond(&mut pending, respond("peer", "new-src", "ff"));
+        assert_eq!(superseded, vec!["old-src".to_string()]);
+        assert_eq!(pending.len(), 2);
+        assert!(
+            pending
+                .iter()
+                .any(|entry| entry.peer_id == "peer" && entry.payload_hex == "ff"),
+            "new keeper installed"
+        );
+        assert!(
+            pending.iter().any(|entry| entry.peer_id == "other"),
+            "other peer's keeper untouched"
+        );
+        // Replacing with no prior keeper orphans nothing.
+        let mut empty: Vec<PendingRespond> = Vec::new();
+        assert!(replace_pending_respond(&mut empty, respond("peer", "src", "00")).is_empty());
+    }
+
+    #[test]
+    fn deposit_claim_is_exclusive_and_release_is_owner_checked() {
+        let fc = FirstContactState::new();
+        let peer = "deposit-claim-test-peer";
+        if let Ok(mut active) = fc.active_deposits.lock() {
+            active.remove(peer);
+        }
+        assert_eq!(claim_deposit_pending(&fc, peer, 1_000), Some(1_000));
+        // Concurrent create/glare cannot claim over the owner.
+        assert_eq!(claim_deposit_pending(&fc, peer, 2_000), None);
+        // A stale owner cannot release the current claim.
+        release_deposit_claim(&fc, peer, 2_000);
+        assert!(deposit_pending(&fc, peer));
+        release_deposit_claim(&fc, peer, 1_000);
+        assert!(!deposit_pending(&fc, peer));
+        assert_eq!(claim_deposit_pending(&fc, peer, 3_000), Some(3_000));
+        // Per-instance: a second instance's claim ledger is
+        // independent (the simulation gate's premise).
+        let other = FirstContactState::new();
+        assert!(!deposit_pending(&other, peer));
+        assert_eq!(claim_deposit_pending(&other, peer, 3_500), Some(3_500));
+        release_deposit_claim(&fc, peer, 3_000);
+    }
+
+    #[test]
+    fn deposit_slot_rotates_each_attempt_through_all_slots() {
+        let slots: Vec<u8> = (0..8)
+            .map(|attempt| deposit_slot_for_attempt(3, attempt))
+            .collect();
+        assert_eq!(slots, vec![3, 4, 5, 6, 7, 0, 1, 2]);
+        assert_eq!(deposit_slot_for_attempt(3, 8), 3);
+        assert_eq!(deposit_slot_for_attempt(0, 1), 1);
+    }
+
+    #[test]
+    fn archive_poll_due_on_boot_then_hourly() {
+        assert!(archive_poll_due(0, 1_000));
+        assert!(!archive_poll_due(
+            1_000,
+            1_000 + ARCHIVE_POLL_INTERVAL_MILLIS - 1
+        ));
+        assert!(archive_poll_due(
+            1_000,
+            1_000 + ARCHIVE_POLL_INTERVAL_MILLIS
+        ));
+        assert_eq!(ARCHIVE_POLL_INTERVAL_MILLIS, 60 * 60 * 1000);
+    }
+
+    #[test]
     fn deposit_active_defaults_false() {
         assert!(!deposit_active("no-such-peer-first-contact-test"));
+    }
+
+    #[test]
+    fn event_trigger_flags_urgent_and_clears_throttle() {
+        // Add-contact / queued-message / Send-now all call
+        // request_deposit_now, whose two effects are these:
+        // throttle cleared for the peer, urgent flag set
+        // for the next tick's deposit-first round.
+        let fc = FirstContactState::new();
+        let peer = "event-trigger-test-peer";
+        if let Ok(mut attempts) = fc.create_attempts.lock() {
+            attempts.insert(peer.to_string(), now_millis());
+        }
+        assert!(deposit_create_throttled(
+            fc.create_attempts
+                .lock()
+                .ok()
+                .and_then(|attempts| attempts.get(peer).copied()),
+            now_millis()
+        ));
+        clear_create_attempt(&fc, peer);
+        flag_deposit_urgent(&fc);
+        assert!(!deposit_create_throttled(
+            fc.create_attempts
+                .lock()
+                .ok()
+                .and_then(|attempts| attempts.get(peer).copied()),
+            now_millis()
+        ));
+        assert!(take_deposit_urgent(&fc));
+        assert!(!take_deposit_urgent(&fc));
+    }
+
+    #[test]
+    fn deposit_eligibility_pending_and_accepted_sessionless() {
+        assert!(deposit_eligible(Some(ContactState::PendingOutgoing), false));
+        assert!(deposit_eligible(Some(ContactState::PendingOutgoing), true));
+        // Accepted-but-sessionless re-bootstraps via deposit.
+        assert!(deposit_eligible(Some(ContactState::Accepted), false));
+        assert!(!deposit_eligible(Some(ContactState::Accepted), true));
+        assert!(!deposit_eligible(
+            Some(ContactState::PendingIncoming),
+            false
+        ));
+        assert!(!deposit_eligible(Some(ContactState::Blocked), false));
+        assert!(!deposit_eligible(None, false));
+    }
+
+    #[test]
+    fn glare_winner_deposit_recreation_eligible_pending_incoming_and_never_added() {
+        // A glare winner who never added the peer (no book
+        // entry) or only holds their pending-incoming
+        // request is not deposit-eligible in the ordinary
+        // create loop, so age/restart retirement lost its
+        // back-deposit forever. The persisted glare marker
+        // makes recreation eligible sessionless — without
+        // fabricating a contact request.
+        for state in [None, Some(ContactState::PendingIncoming)] {
+            assert!(
+                deposit_recreation_eligible(state, false, true),
+                "glare winner {state:?} sessionless must recreate"
+            );
+            assert!(
+                !deposit_recreation_eligible(state, false, false),
+                "ordinary eligibility unchanged for {state:?}"
+            );
+            assert!(!deposit_recreation_eligible(state, true, true));
+            assert!(
+                !glare_contact_frame_allowed(state),
+                "recreation must not fabricate a request for {state:?}"
+            );
+        }
+        assert!(deposit_recreation_eligible(
+            Some(ContactState::PendingOutgoing),
+            false,
+            false
+        ));
+        assert!(deposit_recreation_eligible(
+            Some(ContactState::Accepted),
+            false,
+            false
+        ));
+        assert!(!deposit_recreation_eligible(
+            Some(ContactState::Accepted),
+            true,
+            true
+        ));
+        for state in [ContactState::Blocked, ContactState::Declined] {
+            assert!(
+                !deposit_recreation_eligible(Some(state), false, true),
+                "{state:?} ends glare recreation"
+            );
+            assert!(!glare_contact_frame_allowed(Some(state)));
+        }
+        assert!(glare_contact_frame_allowed(Some(
+            ContactState::PendingOutgoing
+        )));
+        assert!(glare_contact_frame_allowed(Some(ContactState::Accepted)));
+        // The marker is the persisted source deposit id:
+        // ordinary deposits (empty) never claim glare
+        // recreation, glare back-deposits (source set) do.
+        let mut deposit = PendingDeposit {
+            peer_id: "bob".into(),
+            device_id: "bob".into(),
+            recipient_fingerprint: "fp".into(),
+            slot: 1,
+            payload_hex: "00".into(),
+            deposit_id_hex: "11".into(),
+            created_millis: 1_000,
+            expires_millis: 1_000 + DEPOSIT_TTL_MILLIS,
+            last_published_millis: 0,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            source_deposit_id_hex: String::new(),
+            publish_attempts: 0,
+        };
+        assert!(!is_glare_back_deposit(&deposit));
+        deposit.source_deposit_id_hex = "src".into();
+        assert!(is_glare_back_deposit(&deposit));
+    }
+
+    #[test]
+    fn deposit_create_throttle_is_30s_from_fetch_outcome() {
+        assert!(!deposit_create_throttled(None, 100_000));
+        assert!(deposit_create_throttled(Some(100_000), 100_000));
+        assert!(deposit_create_throttled(Some(100_000), 129_999));
+        assert!(!deposit_create_throttled(Some(100_000), 130_000));
+        assert_eq!(DEPOSIT_CREATE_THROTTLE_MILLIS, 30_000);
+    }
+
+    #[test]
+    fn deposit_republish_backoff_fast_then_keeper() {
+        // Stored nowhere: 30 s, 60 s, 120 s ... capped 8 min,
+        // never the 5 min keeper cadence.
+        assert!(!deposit_republish_due(0, 100_000, 1, 129_999));
+        assert!(deposit_republish_due(0, 100_000, 1, 130_000));
+        assert!(!deposit_republish_due(0, 100_000, 2, 159_999));
+        assert!(deposit_republish_due(0, 100_000, 2, 160_000));
+        assert!(deposit_republish_due(
+            0,
+            100_000,
+            99,
+            100_000 + 8 * 60 * 1000
+        ));
+        assert!(!deposit_republish_due(
+            0,
+            100_000,
+            99,
+            100_000 + 8 * 60 * 1000 - 1
+        ));
+        // Stored: keeper refresh (5 min policy), not backoff.
+        assert!(!deposit_republish_due(
+            100_000,
+            100_000,
+            0,
+            100_000 + 60_000
+        ));
+        assert!(deposit_republish_due(
+            100_000,
+            100_000,
+            0,
+            100_000 + 5 * 60 * 1000
+        ));
+    }
+
+    #[test]
+    fn deposit_recreation_after_suppression_window_rotates() {
+        assert!(!deposit_recreation_due(
+            1_000,
+            1_000 + DEPOSIT_SUPPRESS_MILLIS - 1
+        ));
+        assert!(deposit_recreation_due(
+            1_000,
+            1_000 + DEPOSIT_SUPPRESS_MILLIS
+        ));
+        // Suppression and recreation share the window: no
+        // gap where neither direct nor fresh deposit runs.
+        assert_eq!(DEPOSIT_SUPPRESS_MILLIS, 30 * 60 * 1000);
+    }
+
+    #[test]
+    fn round_drives_deposits_first() {
+        // urgent-rx: poll + pending Responds + deposits all
+        // precede identity/membership maintenance (the
+        // starvation fix); deposits still before maintenance.
+        assert_eq!(ROUND_ORDER[0], "inbox_poll");
+        let pos = |step: &str| ROUND_ORDER.iter().position(|s| *s == step).unwrap();
+        assert!(pos("inbox_poll") < pos("deposits"));
+        assert!(pos("pending_responds") < pos("deposits"));
+        assert!(pos("deposits") < pos("identity_record"));
+        assert!(pos("deposits") < pos("membership_publish"));
+        assert!(pos("deposits") < pos("membership_fetch"));
+        assert!(pos("deposits") < pos("channel_descriptors"));
+        assert_eq!(ROUND_ORDER.len(), 7);
+        assert_eq!(ROUND_ORDER[6], "channel_descriptors");
+    }
+
+    /// Respond stored-nowhere retries fast; stored-once at
+    /// the weakest chunk is NOT delivery proof, so the entry
+    /// stays as keeper on the refresh cadence until expiry /
+    /// superseded / session gone.
+    #[test]
+    fn pending_respond_stored_once_stays_keeper_until_retired() {
+        let mut pending = vec![PendingRespond {
+            peer_id: "peer".into(),
+            recipient_fingerprint: "fp".into(),
+            slot: 1,
+            payload_hex: "00".into(),
+            source_deposit_id_hex: "src".into(),
+            created_millis: 1_000,
+            expires_millis: 1_000 + DEPOSIT_TTL_MILLIS,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            confirmed_stored: false,
+            last_published_millis: 0,
+            publish_attempts: 0,
+        }];
+        assert!(pending_respond_due(&pending[0], 1_000));
+        assert!(!apply_respond_publish_outcome(
+            &mut pending,
+            "peer",
+            "00",
+            0,
+            1_000
+        ));
+        assert_eq!(pending.len(), 1, "stored-nowhere must persist");
+        assert_eq!(pending[0].publish_failures, 1);
+        assert_eq!(pending[0].publish_attempts, 1);
+        assert!(!pending[0].confirmed_stored);
+        assert!(!pending_respond_due(&pending[0], 1_000 + 29_999));
+        assert!(pending_respond_due(&pending[0], 1_000 + 30_000));
+        // Weakest chunk stored at exactly 1 node: confirmed,
+        // but retained as keeper, failures reset.
+        assert!(apply_respond_publish_outcome(
+            &mut pending,
+            "peer",
+            "00",
+            1,
+            31_000
+        ));
+        assert_eq!(pending.len(), 1, "stored-once must keep the keeper");
+        assert!(pending[0].confirmed_stored);
+        assert_eq!(pending[0].publish_failures, 0);
+        assert_eq!(pending[0].publish_attempts, 2);
+        assert_eq!(pending[0].last_published_millis, 31_000);
+        // Keeper cadence is the 5 min refresh, not fast retry.
+        assert!(!pending_respond_due(
+            &pending[0],
+            31_000 + 5 * 60 * 1000 - 1
+        ));
+        assert!(pending_respond_due(&pending[0], 31_000 + 5 * 60 * 1000));
+        // A stale outcome for a different payload touches nothing.
+        assert!(!apply_respond_publish_outcome(
+            &mut pending,
+            "peer",
+            "ff",
+            9,
+            400_000
+        ));
+        assert_eq!(pending[0].publish_attempts, 2);
+        // Retirement: exactly expiry / no session / superseded.
+        let entry = pending[0].clone();
+        assert!(!respond_keeper_retired(&entry, 400_000, true, None));
+        assert!(!respond_keeper_retired(
+            &entry,
+            entry.expires_millis - 1,
+            true,
+            Some(entry.created_millis)
+        ));
+        assert!(respond_keeper_retired(
+            &entry,
+            entry.expires_millis,
+            true,
+            None
+        ));
+        assert!(respond_keeper_retired(&entry, 400_000, false, None));
+        assert!(respond_keeper_retired(
+            &entry,
+            400_000,
+            true,
+            Some(entry.created_millis + 1)
+        ));
+    }
+
+    /// urgent-rx: publish + ingest retry backoffs bounded.
+    #[test]
+    fn publish_and_ingest_backoffs_are_bounded() {
+        assert_eq!(publish_backoff_millis(0), 0);
+        assert_eq!(publish_backoff_millis(1), 30_000);
+        assert_eq!(publish_backoff_millis(2), 60_000);
+        assert_eq!(publish_backoff_millis(99), 8 * 60 * 1000);
+        assert_eq!(ingest_retry_backoff_millis(0), 0);
+        assert_eq!(ingest_retry_backoff_millis(1), 60_000);
+        assert_eq!(ingest_retry_backoff_millis(99), 30 * 60 * 1000);
+        assert!(!round_stale(0, 10_000_000));
+        assert!(!round_stale(1_000, 1_000 + 179_999));
+        assert!(round_stale(1_000, 1_000 + 180_000));
+    }
+
+    #[test]
+    fn no_fingerprint_blocker_code_is_exact() {
+        assert_eq!(
+            SessionBlocker::DepositNoFingerprint.code(),
+            "DEPOSIT_NO_FINGERPRINT"
+        );
+        assert_eq!(SessionBlocker::RecordNotFound.code(), "RECORD_NOT_FOUND");
+        assert_eq!(SessionBlocker::RecordInvalid.code(), "RECORD_INVALID");
+        assert_eq!(
+            SessionBlocker::DepositFetchFailed.code(),
+            "DEPOSIT_FETCH_FAILED"
+        );
+    }
+
+    #[test]
+    fn prelim_membership_fetch_is_stamped_at_membership_cadence() {
+        // urgent-sender-finish2: unstamped preliminary
+        // fetch refetched every round; now attempt-stamped
+        // (negative cache included) at the class cadence.
+        assert!(prelim_membership_fetch_due(None, 1_000_000));
+        assert!(!prelim_membership_fetch_due(Some(1_000_000), 1_000_000));
+        assert!(!prelim_membership_fetch_due(
+            Some(1_000_000),
+            1_000_000 + MEMBERSHIP_FETCH_INTERVAL_MILLIS - 1
+        ));
+        assert!(prelim_membership_fetch_due(
+            Some(1_000_000),
+            1_000_000 + MEMBERSHIP_FETCH_INTERVAL_MILLIS
+        ));
+        // Clock step backwards never refetches early.
+        assert!(!prelim_membership_fetch_due(Some(5_000_000), 1_000_000));
+    }
+
+    #[test]
+    fn republish_failure_after_store_stays_waiting_response() {
+        assert_eq!(republish_failure_stage(0), SessionBlocker::DepositPutFailed);
+        assert_eq!(
+            republish_failure_stage(1_000_000),
+            SessionBlocker::DepositWaitingResponse
+        );
+    }
+
+    #[test]
+    fn queued_group_members_trigger_only_eligible_canonical_members() {
+        // urgent-sender-finish2: devices collapse to the
+        // canonical member; only create-loop-eligible
+        // members trigger (pending-outgoing, accepted
+        // sessionless); never-added / accepted-with-session
+        // / ourselves never do.
+        let recipients = vec![
+            "alice-phone".to_string(),
+            "alice-tablet".to_string(),
+            "bob".to_string(),
+            "carol".to_string(),
+            "dave".to_string(),
+            "me".to_string(),
+        ];
+        let targets = queued_group_deposit_targets(
+            &recipients,
+            "me",
+            |recipient| recipient.split('-').next().unwrap_or(recipient).to_string(),
+            |member| member == "carol",
+            |member| match member {
+                "alice" => Some(ContactState::PendingOutgoing),
+                "bob" => Some(ContactState::Accepted),
+                "carol" => Some(ContactState::Accepted),
+                _ => None,
+            },
+        );
+        assert_eq!(targets, vec!["alice".to_string(), "bob".to_string()]);
+    }
+
+    #[test]
+    fn live_glare_marker_source_id_is_stable_and_frame_bound() {
+        // urgent-sender-finish2: same winning frame ->
+        // same marker source (dedupe); different frame or
+        // peer -> different source; never empty (empty
+        // would read as an ordinary deposit and lose
+        // never-added recreation eligibility).
+        let a = live_glare_marker_source_id("peer-a", b"initiate-1");
+        assert_eq!(a, live_glare_marker_source_id("peer-a", b"initiate-1"));
+        assert_ne!(a, live_glare_marker_source_id("peer-a", b"initiate-2"));
+        assert_ne!(a, live_glare_marker_source_id("peer-b", b"initiate-1"));
+        assert_eq!(a.len(), 64);
+        // Consent gate the marker shares with deposit
+        // glare: no outgoing consent, no contact frame.
+        assert!(!glare_contact_frame_allowed(None));
+        assert!(!glare_contact_frame_allowed(Some(
+            ContactState::PendingIncoming
+        )));
+        assert!(glare_contact_frame_allowed(Some(
+            ContactState::PendingOutgoing
+        )));
+    }
+
+    #[test]
+    fn dht_off_blocker_code_is_exact() {
+        assert_eq!(SessionBlocker::DepositDhtOff.code(), "DHT_OFF");
+        assert_eq!(
+            SessionBlocker::DepositPublishing.code(),
+            "DEPOSIT_PUBLISHING"
+        );
+    }
+
+    #[test]
+    fn fanout_targets_primary_first_deduped_capped() {
+        // slice1: each known device gets a copy; devices
+        // without fingerprints, duplicates and ourselves
+        // never do.
+        let known = vec![
+            ("phone".to_string(), "fp-phone".to_string()),
+            ("tablet".to_string(), "fp-tablet".to_string()),
+            ("tablet".to_string(), "fp-tablet".to_string()),
+            ("watch".to_string(), String::new()),
+            ("me".to_string(), "fp-me".to_string()),
+            ("laptop".to_string(), "fp-phone".to_string()),
+        ];
+        assert_eq!(
+            fanout_targets("phone", "fp-phone", &known, "me"),
+            vec![
+                ("phone".to_string(), "fp-phone".to_string()),
+                ("tablet".to_string(), "fp-tablet".to_string()),
+            ]
+        );
+        // Cap: a huge device list cannot multiply deposits.
+        let many: Vec<(String, String)> = (0..32)
+            .map(|i| (format!("dev{i}"), format!("fp{i}")))
+            .collect();
+        assert_eq!(
+            fanout_targets("dev0", "fp0", &many, "me").len(),
+            MAX_FANOUT_DEVICES
+        );
+        // No known devices: primary only (pre-fan-out shape).
+        assert_eq!(
+            fanout_targets("phone", "fp-phone", &[], "me"),
+            vec![("phone".to_string(), "fp-phone".to_string())]
+        );
+    }
+
+    /// urgent-rx-falsify-fix P1-1: ratchets are in-memory
+    /// only, so after a restart every peer is sessionless.
+    /// An unconfirmed Respond keeper must survive that and
+    /// republish (its source Initiate is not yet consumed);
+    /// retiring it on session-gone deleted every keeper on
+    /// the first round after restart, before any put.
+    #[test]
+    fn unconfirmed_respond_keeper_survives_session_loss_restart() {
+        let entry = PendingRespond {
+            peer_id: "peer".into(),
+            recipient_fingerprint: "fp".into(),
+            slot: 1,
+            payload_hex: "00".into(),
+            source_deposit_id_hex: "src".into(),
+            created_millis: 1_000,
+            expires_millis: 1_000 + DEPOSIT_TTL_MILLIS,
+            last_attempt_millis: 0,
+            publish_failures: 1,
+            confirmed_stored: false,
+            last_published_millis: 0,
+            publish_attempts: 1,
+        };
+        // Restart shape: persisted entry, no ratchet.
+        assert!(!respond_keeper_retired(&entry, 400_000, false, None));
+        // And it is due to republish, not parked.
+        assert!(pending_respond_due(&entry, 400_000));
+        // Expiry and supersession still retire it.
+        assert!(respond_keeper_retired(
+            &entry,
+            entry.expires_millis,
+            false,
+            None
+        ));
+        assert!(respond_keeper_retired(
+            &entry,
+            400_000,
+            false,
+            Some(entry.created_millis + 1)
+        ));
+        // Confirmed keeper + session gone keeps the old
+        // retirement (source already consumed).
+        let confirmed = PendingRespond {
+            confirmed_stored: true,
+            publish_failures: 0,
+            last_published_millis: 31_000,
+            ..entry.clone()
+        };
+        assert!(respond_keeper_retired(&confirmed, 400_000, false, None));
+        assert!(!respond_keeper_retired(&confirmed, 400_000, true, None));
+    }
+
+    /// urgent-rx-falsify-fix P1-2: poll ownership must
+    /// cover unconfirmed glare back-deposits exactly like
+    /// unconfirmed Responds, or the source Initiate is
+    /// re-ingested after the 60 s ingest backoff and a
+    /// freshly sealed payload replaces the persisted keeper
+    /// instead of the keeper republishing it.
+    #[test]
+    fn pending_sources_own_glare_and_respond_sources_including_confirmed() {
+        let respond = |source: &str, confirmed: bool| PendingRespond {
+            peer_id: "peer".into(),
+            recipient_fingerprint: "fp".into(),
+            slot: 1,
+            payload_hex: "00".into(),
+            source_deposit_id_hex: source.into(),
+            created_millis: 1_000,
+            expires_millis: 1_000 + DEPOSIT_TTL_MILLIS,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            confirmed_stored: confirmed,
+            last_published_millis: 0,
+            publish_attempts: 0,
+        };
+        let deposit = |source: &str, last_published: u64| PendingDeposit {
+            peer_id: "peer".into(),
+            device_id: "peer".into(),
+            recipient_fingerprint: "fp".into(),
+            slot: 1,
+            payload_hex: "00".into(),
+            deposit_id_hex: "11".into(),
+            created_millis: 1_000,
+            expires_millis: 1_000 + DEPOSIT_TTL_MILLIS,
+            last_published_millis: last_published,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            source_deposit_id_hex: source.into(),
+            publish_attempts: 1,
+        };
+        let owned = pending_source_ids(
+            &[respond("respond-src", false), respond("done-src", true)],
+            &[
+                deposit("glare-src", 0),
+                deposit("glare-done-src", 5_000),
+                deposit("", 0),
+            ],
+        );
+        assert!(owned.contains("respond-src"));
+        assert!(owned.contains("glare-src"));
+        // P1-3: confirmed keepers stay shielded too.
+        assert!(owned.contains("done-src"));
+        assert!(owned.contains("glare-done-src"));
+        assert!(!owned.contains(""));
+        assert_eq!(owned.len(), 4);
+    }
+
+    /// urgent-rx-falsify-fix P1-4: a prekey rotation / seq
+    /// change bypasses publish backoff for the first attempt
+    /// at the new value only. The change flag stays true
+    /// until a publish succeeds, so an unlatched bypass
+    /// retried a stored-nowhere publish every round forever.
+    #[test]
+    fn publish_change_bypass_is_first_attempt_only() {
+        let now = 1_000_000;
+        // Changed, not yet attempted at the new value:
+        // bypass even mid-backoff (failures=3, attempted now).
+        assert!(publish_attempt_due(true, false, 3, now, now));
+        // Changed but already attempted at this value and
+        // stored nowhere: backoff applies (3 failures = 120 s).
+        assert!(!publish_attempt_due(true, true, 3, now, now));
+        assert!(!publish_attempt_due(true, true, 3, now, now + 119_999));
+        assert!(publish_attempt_due(true, true, 3, now, now + 120_000));
+        // Unchanged: plain backoff, attempted flag irrelevant.
+        assert!(!publish_attempt_due(false, false, 3, now, now));
+        assert!(!publish_attempt_due(false, true, 1, now, now + 29_999));
+        assert!(publish_attempt_due(false, true, 1, now, now + 30_000));
+        // No failures: always due.
+        assert!(publish_attempt_due(false, true, 0, now, now));
+        assert!(publish_attempt_due(true, true, 0, now, now));
+    }
+
+    /// urgent-rx-falsify-fix: direct round start/stale
+    /// decision coverage (previously zero tests named it).
+    #[test]
+    fn round_start_decision_starts_once_then_coalesces() {
+        assert_eq!(round_start_decision(false), RoundStart::Start);
+        assert_eq!(round_start_decision(true), RoundStart::CoalesceUrgent);
+        // Stale never takes over concurrently: the decision
+        // has no stale input, a running round always
+        // coalesces; staleness is only a diagnostic bound.
+        assert!(!round_stale(0, u64::MAX / 2));
+        assert!(!round_stale(1_000, 1_000));
+        assert!(!round_stale(1_000, 1_000 + 179_999));
+        assert!(round_stale(1_000, 1_000 + 180_000));
     }
 }

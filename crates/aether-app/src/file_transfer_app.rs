@@ -359,6 +359,12 @@ pub struct InFlight<H> {
     pub header: Option<H>,
     /// Peer that opened this transfer id.
     peer_id: String,
+    // slice9: authorised multi-source holder peers that
+    // may also serve chunks/header for this transfer
+    // (group members the downloader fetched from). The
+    // author remains `peer_id`; holders can never swap
+    // the first header.
+    holder_peers: std::collections::HashSet<String>,
     /// Last accepted header/chunk, for [`INFLIGHT_TTL`].
     last_activity: Instant,
 }
@@ -475,9 +481,25 @@ impl<H> TransferPool<H> {
                 reassembler,
                 header,
                 peer_id: peer_id.to_string(),
+                holder_peers: std::collections::HashSet::new(), // slice9:
                 last_activity: now,
             },
         );
+    }
+
+    // slice9: authorise a group holder peer to serve
+    // chunks for an in-flight transfer (multi-source).
+    // Only the downloader calls this, after planning a
+    // fetch from that holder's advertisement; returns
+    // false when the transfer is not in flight.
+    pub fn authorise_holder(&mut self, transfer_id: &Uuid, holder_peer: &str) -> bool {
+        match self.transfers.get_mut(transfer_id) {
+            Some(flight) => {
+                flight.holder_peers.insert(holder_peer.to_string());
+                true
+            }
+            None => false,
+        }
     }
 
     /// Take a transfer out of the pool unconditionally
@@ -630,7 +652,9 @@ impl<H> TransferPool<H> {
         }
         let pruned = self.prune_expired(now);
         if let Some(flight) = self.transfers.get_mut(&transfer_id) {
-            if flight.peer_id != peer_id {
+            // slice9: authorised holders may re-send the
+            // header; first header still wins below.
+            if flight.peer_id != peer_id && !flight.holder_peers.contains(peer_id) {
                 return Err(Reject::PeerMismatch);
             }
             if flight.reassembler.total() != total_chunks {
@@ -650,6 +674,7 @@ impl<H> TransferPool<H> {
                 reassembler: DiskReassembler::new(transfer_id, total_chunks, &self.spool_dir),
                 header: Some(header),
                 peer_id: peer_id.to_string(),
+                holder_peers: std::collections::HashSet::new(), // slice9:
                 last_activity: now,
             },
         );
@@ -689,6 +714,7 @@ impl<H> TransferPool<H> {
                     reassembler: DiskReassembler::new(transfer_id, chunk.total, &self.spool_dir),
                     header: None,
                     peer_id: peer_id.to_string(),
+                    holder_peers: std::collections::HashSet::new(), // slice9:
                     last_activity: now,
                 },
             );
@@ -696,7 +722,8 @@ impl<H> TransferPool<H> {
         let Some(flight) = self.transfers.get_mut(&transfer_id) else {
             return Err(Reject::ChunkRejected);
         };
-        if flight.peer_id != peer_id {
+        // slice9: author or authorised holder only.
+        if flight.peer_id != peer_id && !flight.holder_peers.contains(peer_id) {
             return Err(Reject::PeerMismatch);
         }
         let before = flight.reassembler.received_bytes();
@@ -955,5 +982,23 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn slice9_authorised_holder_can_serve_but_stranger_cannot() {
+        let now = Instant::now();
+        let mut pool: TransferPool<&str> = TransferPool::new();
+        let id = Uuid::now_v7();
+        pool.admit_header("author", id, 2, "h", now).unwrap();
+        // Unauthorised peer is still refused.
+        assert_eq!(
+            pool.accept_chunk("mallory", &chunk(id, 0, 2), now)
+                .unwrap_err(),
+            Reject::PeerMismatch
+        );
+        assert!(pool.authorise_holder(&id, "holder"));
+        pool.accept_chunk("holder", &chunk(id, 0, 2), now).unwrap();
+        pool.accept_chunk("author", &chunk(id, 1, 2), now).unwrap();
+        assert!(pool.take_if_complete(&id).is_some());
+        assert!(!pool.authorise_holder(&Uuid::now_v7(), "holder"));
     }
 }

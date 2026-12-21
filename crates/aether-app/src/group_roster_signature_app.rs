@@ -39,7 +39,7 @@ use std::collections::HashSet;
 
 use aether_crypto::Identity;
 use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
-use aether_media::{GroupCallKind, GroupCallSignal};
+use aether_media::{GroupCallKind, GroupCallSignal, ModerationOrder, ParticipantPresence}; // slice6
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -146,6 +146,13 @@ pub struct SignedGroupInvite {
     pub recipient_identity_id: String,
     /// Full roster peer ids, host included, exact order signed.
     pub members: Vec<String>,
+    // slice6: roster-signed moderator set (host + group
+    /// owner/admins on the roster). Signed like the roster
+    /// itself, so nobody can promote themselves by editing
+    /// a copy; empty on pre-moderation copies, where the
+    /// host alone moderates.
+    #[serde(default)]
+    pub moderators: Vec<String>,
     /// Unix millis when the host signed this copy.
     pub issued_millis: u64,
     /// Unix millis after which this copy is dead.
@@ -178,6 +185,7 @@ impl SignedGroupInvite {
             recipient_id: String::new(),
             recipient_identity_id: String::new(),
             members,
+            moderators: Vec::new(), // slice6
             issued_millis: 0,
             expires_millis: 0,
             nonce: Uuid::nil(),
@@ -221,6 +229,20 @@ impl SignedGroupInvite {
         for member in &self.members {
             write_str(&mut out, member);
         }
+        // slice6: moderator set signed when present; an
+        // empty set signs byte-identically to a
+        // pre-moderation copy, and adding moderators to a
+        // signed copy breaks its signature.
+        if !self.moderators.is_empty() {
+            write_field(&mut out, b"moderators");
+            write_u64(
+                &mut out,
+                u64::try_from(self.moderators.len()).unwrap_or(u64::MAX),
+            );
+            for moderator in &self.moderators {
+                write_str(&mut out, moderator);
+            }
+        }
         write_u64(&mut out, self.issued_millis);
         write_u64(&mut out, self.expires_millis);
         write_uuid(&mut out, self.nonce);
@@ -263,6 +285,14 @@ impl SignedGroupInvite {
         );
         for member in &self.members {
             write_str(&mut out, member);
+        }
+        // slice6: moderator set is part of which roster
+        // this is; conflicting moderator sets equivocate.
+        if !self.moderators.is_empty() {
+            write_field(&mut out, b"moderators");
+            for moderator in &self.moderators {
+                write_str(&mut out, moderator);
+            }
         }
         aether_crypto::blake3_hex(&out)
     }
@@ -326,6 +356,13 @@ impl SignedGroupInvite {
         }
         if !seen.contains(self.host_id.as_str()) || !seen.contains(self.recipient_identity()) {
             return Err("group invite roster misses host or recipient".to_string());
+        }
+        // slice6: moderators must be roster members, once.
+        let mut moderator_seen = HashSet::with_capacity(self.moderators.len());
+        for moderator in &self.moderators {
+            if !seen.contains(moderator.as_str()) || !moderator_seen.insert(moderator.as_str()) {
+                return Err("group invite moderator is not a roster member".to_string());
+            }
         }
         Ok(())
     }
@@ -531,6 +568,41 @@ impl SignedGroupSignal {
                         u8::from(*hand_raised),
                         u8::from(*recording),
                     ],
+                );
+            }
+            // slice6: moderation order + presence, signed
+            // exactly (kind, target, flag).
+            GroupCallSignal::Moderation { order } => {
+                write_field(&mut out, b"moderation");
+                match order {
+                    ModerationOrder::MuteRequest { target } => {
+                        write_field(&mut out, b"mute_request");
+                        write_str(&mut out, target);
+                    }
+                    ModerationOrder::Kick { target } => {
+                        write_field(&mut out, b"kick");
+                        write_str(&mut out, target);
+                    }
+                    ModerationOrder::LowerHand { target } => {
+                        write_field(&mut out, b"lower_hand");
+                        write_str(&mut out, target);
+                    }
+                    ModerationOrder::Pin { target, pinned } => {
+                        write_field(&mut out, b"pin");
+                        write_str(&mut out, target);
+                        write_field(&mut out, &[u8::from(*pinned)]);
+                    }
+                }
+            }
+            GroupCallSignal::Presence { presence } => {
+                write_field(&mut out, b"presence");
+                write_field(
+                    &mut out,
+                    match presence {
+                        ParticipantPresence::Active => b"active".as_slice(),
+                        ParticipantPresence::SteppedAway => b"stepped_away".as_slice(),
+                        ParticipantPresence::Detached => b"detached".as_slice(),
+                    },
                 );
             }
         }

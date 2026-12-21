@@ -161,6 +161,8 @@ pub fn leave_group_or_channel(state: &AppState, id: Uuid) -> LeaveOutcome {
         if let Ok(custom) = ChannelFrame::leave(id.to_string(), me.clone()).to_custom_frame() {
             notify(state, id, &custom, &recipients);
         }
+        // slice3: DAG leave commit before the key is forgotten.
+        crate::group_dag_app::on_left_group(state, id);
         channel_app::remove_state(&state.store, &id.to_string());
         drop_local_membership(state, id);
         system_message(
@@ -183,6 +185,8 @@ pub fn leave_group_or_channel(state: &AppState, id: Uuid) -> LeaveOutcome {
         if let Ok(custom) = frame.to_custom_frame() {
             notify(state, id, &custom, &recipients);
         }
+        // slice3: DAG leave commit before the key is forgotten.
+        crate::group_dag_app::on_left_group(state, id);
         drop_local_membership(state, id);
         system_message(
             state,
