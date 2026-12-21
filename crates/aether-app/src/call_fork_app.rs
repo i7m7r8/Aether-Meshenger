@@ -20,6 +20,16 @@
 //! ringing, and the call ends as declined/no-answer only
 //! when every leg has declined (a busy auto-decline on
 //! the tablet must not kill the phone's ring).
+//!
+//! Legs report *why* they settled (busy / declined /
+//! failed / plain hangup) and the fork aggregates them
+//! with `aether_media::aggregate_subcalls` (Jami subcall
+//! rule): all-busy is Busy, any explicit decline surfaces
+//! as Declined, otherwise Unavailable — one dead device
+//! never masks a real decline, and one busy device never
+//! claims the account is busy.
+
+use aether_media::{CallCause, LegOutcome, SubcallAggregate, aggregate_subcalls};
 
 /// One forked device leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +47,9 @@ enum LegState {
 struct Leg {
     device_id: String,
     state: LegState,
+    /// Why this leg settled, for subcall aggregation.
+    /// `None` while ringing or for the winner.
+    outcome: Option<LegOutcome>,
 }
 
 /// What an incoming Answer means for the fork.
@@ -57,8 +70,11 @@ pub enum AnswerDecision {
 pub enum HangupDecision {
     /// One leg declined; these devices still ring.
     LegDeclined { still_ringing: Vec<String> },
-    /// Every leg declined: the call is over.
-    AllDeclined,
+    /// Every leg settled without an answer: the call is
+    /// over with the aggregated cause (Busy only when
+    /// every leg was busy, Declined when any device
+    /// explicitly declined, else Unavailable).
+    AllDeclined { cause: CallCause },
     /// The winning device hung up: the live call is over.
     WinnerHungUp,
     /// A settled/losing leg, or not a leg at all: ignore,
@@ -89,6 +105,7 @@ impl CallFork {
                 legs.push(Leg {
                     device_id: device_id.clone(),
                     state: LegState::Ringing,
+                    outcome: None,
                 });
             }
         }
@@ -184,6 +201,26 @@ impl CallFork {
     /// After a winner, only the winner's hangup ends the
     /// call — a loser's racing decline is ignored.
     pub fn on_hangup(&mut self, device_id: &str) -> HangupDecision {
+        // A plain Hangup from a ringing leg is the old
+        // decline tap (pre-Busy/Decline wire): count it as
+        // a decline for aggregation.
+        self.on_terminal(device_id, LegOutcome::Declined)
+    }
+
+    /// Record a Busy signal from a leg: that device is in
+    /// another call. Other devices keep ringing.
+    pub fn on_busy(&mut self, device_id: &str) -> HangupDecision {
+        self.on_terminal(device_id, LegOutcome::Busy)
+    }
+
+    /// Record an explicit Decline from a leg. Other
+    /// devices keep ringing; the decline surfaces in the
+    /// aggregate cause if no leg answers.
+    pub fn on_decline(&mut self, device_id: &str) -> HangupDecision {
+        self.on_terminal(device_id, LegOutcome::Declined)
+    }
+
+    fn on_terminal(&mut self, device_id: &str, outcome: LegOutcome) -> HangupDecision {
         let Some(leg) = self.legs.iter_mut().find(|leg| leg.device_id == device_id) else {
             return HangupDecision::Ignore;
         };
@@ -192,12 +229,38 @@ impl CallFork {
             LegState::Settled => HangupDecision::Ignore,
             LegState::Ringing => {
                 leg.state = LegState::Settled;
+                leg.outcome = Some(outcome);
                 let still_ringing = self.ringing_devices();
                 if still_ringing.is_empty() {
-                    HangupDecision::AllDeclined
+                    HangupDecision::AllDeclined {
+                        cause: self.aggregate_cause(),
+                    }
                 } else {
                     HangupDecision::LegDeclined { still_ringing }
                 }
+            }
+        }
+    }
+
+    /// Aggregated cause once every leg settled unanswered
+    /// (see module docs). Ringing legs count as Trying,
+    /// the winner as Answered, so this is also correct
+    /// mid-fork.
+    #[must_use]
+    pub fn aggregate_cause(&self) -> CallCause {
+        let outcomes: Vec<LegOutcome> = self
+            .legs
+            .iter()
+            .map(|leg| match leg.state {
+                LegState::Winner => LegOutcome::Answered,
+                LegState::Ringing => LegOutcome::Trying,
+                LegState::Settled => leg.outcome.unwrap_or(LegOutcome::Failed),
+            })
+            .collect();
+        match aggregate_subcalls(&outcomes) {
+            SubcallAggregate::Finished { cause } => cause,
+            SubcallAggregate::Pending { .. } | SubcallAggregate::Answered { .. } => {
+                CallCause::Unavailable
             }
         }
     }
@@ -213,6 +276,7 @@ impl CallFork {
             .find(|leg| leg.device_id == device_id && leg.state == LegState::Ringing)
         {
             leg.state = LegState::Settled;
+            leg.outcome = Some(LegOutcome::Failed);
         }
         self.ringing_devices()
     }
@@ -282,7 +346,12 @@ mod tests {
                 still_ringing: vec!["desktop".to_string()],
             }
         );
-        assert_eq!(fork.on_hangup("desktop"), HangupDecision::AllDeclined);
+        assert_eq!(
+            fork.on_hangup("desktop"),
+            HangupDecision::AllDeclined {
+                cause: CallCause::Declined
+            }
+        );
         assert!(fork.winner().is_none());
     }
 
@@ -300,7 +369,12 @@ mod tests {
         );
 
         let mut single = CallFork::new("identity", &["identity".to_string()]);
-        assert_eq!(single.on_hangup("identity"), HangupDecision::AllDeclined);
+        assert_eq!(
+            single.on_hangup("identity"),
+            HangupDecision::AllDeclined {
+                cause: CallCause::Declined
+            }
+        );
     }
 
     #[test]
@@ -317,5 +391,45 @@ mod tests {
         assert_eq!(fork.on_leg_failed("phone"), vec!["tablet".to_string()]);
         assert_eq!(fork.on_leg_failed("tablet"), Vec::<String>::new());
         assert_eq!(fork.hangup_targets().len(), 0);
+    }
+
+    #[test]
+    fn busy_and_decline_aggregate_by_subcall_rules() {
+        // Every leg busy: account is Busy.
+        let mut fork = fork();
+        assert!(matches!(
+            fork.on_busy("phone"),
+            HangupDecision::LegDeclined { .. }
+        ));
+        assert!(matches!(
+            fork.on_busy("tablet"),
+            HangupDecision::LegDeclined { .. }
+        ));
+        assert_eq!(
+            fork.on_busy("desktop"),
+            HangupDecision::AllDeclined {
+                cause: CallCause::Busy
+            }
+        );
+        // One busy + one failed + one decline: the explicit
+        // decline surfaces, busy does not claim the account.
+        let mut fork = fork();
+        let _ = fork.on_busy("phone");
+        let _ = fork.on_leg_failed("tablet");
+        assert_eq!(
+            fork.on_decline("desktop"),
+            HangupDecision::AllDeclined {
+                cause: CallCause::Declined
+            }
+        );
+        // Busy + failed only: Unavailable, never Busy.
+        let mut fork = CallFork::new("identity", &["phone".into(), "tablet".into()]);
+        let _ = fork.on_busy("phone");
+        assert_eq!(
+            fork.on_terminal("tablet", LegOutcome::Failed),
+            HangupDecision::AllDeclined {
+                cause: CallCause::Unavailable
+            }
+        );
     }
 }

@@ -888,6 +888,7 @@ fn subtitle(state: &AppState, record: &CallRecord) -> String {
     let head = match record.outcome {
         CallOutcome::Missed => tr(state, "Missed", "মিসড").to_string(),
         CallOutcome::Declined => tr(state, "Declined", "প্রত্যাখ্যাত").to_string(),
+        CallOutcome::Busy => tr(state, "Busy", "ব্যস্ত").to_string(),
         CallOutcome::AnsweredElsewhere => {
             tr(state, "Answered on another device", "অন্য ডিভাইসে ধরা হয়েছে").to_string()
         }

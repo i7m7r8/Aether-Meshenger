@@ -134,6 +134,7 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
     "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
     "android.permission.MANAGE_OWN_CALLS",
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
     "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
     "android.permission.CAMERA",
     "android.permission.RECORD_AUDIO",
@@ -202,6 +203,10 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     // is the normal permission Android requires for that type.
     "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
     "android.permission.MANAGE_OWN_CALLS",
+    // WakeService dataSync type on API 29-33 (shortService on
+    // API 34+ needs no typed permission).
+    "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
     // CallService's bounded partial wake lock (ringing + active calls).
     "android.permission.WAKE_LOCK",
     // Incoming-call vibration in vibrate ringer mode.
@@ -962,6 +967,78 @@ pub fn wait_for_call_permissions(video: bool) -> bool {
     } else {
         &[RECORD_AUDIO_PERMISSION]
     };
+    wait_for_permissions(wanted)
+}
+
+/// Request the microphone and wait for the decision (voice
+/// note tap): granting in the system dialog starts the same
+/// recording instead of failing it first. The old voice path
+/// fired the async request and opened the capture device
+/// immediately, so first use always errored before the user
+/// could answer the dialog. Blocking: worker threads only.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn wait_for_mic_permission() -> bool {
+    wait_for_permissions(&[RECORD_AUDIO_PERMISSION])
+}
+
+/// Desktop: no runtime permission model, always allowed.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn wait_for_mic_permission() -> bool {
+    true
+}
+
+/// Whether the microphone is granted right now, without
+/// requesting anything (voice-note pre-check).
+#[must_use]
+pub fn mic_permission_granted() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_app().is_some_and(|app| runtime_permission_granted(&app, RECORD_AUDIO_PERMISSION))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
+
+/// Request the camera and wait for the decision (video-note /
+/// QR-scan tap): granting in the system dialog starts the
+/// same capture instead of failing it first. Video notes
+/// previously never requested CAMERA at all, so first use
+/// always died in `create_camera_back`. Blocking: worker
+/// threads only.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn wait_for_camera_permission() -> bool {
+    wait_for_permissions(&[CAMERA_PERMISSION])
+}
+
+/// Desktop: no runtime permission model, always allowed.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn wait_for_camera_permission() -> bool {
+    true
+}
+
+/// Whether the camera is granted right now, without
+/// requesting anything (video-note / QR-scan pre-check).
+#[must_use]
+pub fn camera_permission_granted() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_app().is_some_and(|app| runtime_permission_granted(&app, CAMERA_PERMISSION))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "android")]
+#[must_use]
+fn wait_for_permissions(wanted: &[&'static str]) -> bool {
     let Some(app) = android_app() else {
         return false;
     };
@@ -975,12 +1052,19 @@ pub fn wait_for_call_permissions(video: bool) -> bool {
         .iter()
         .map(|permission| permission_rationale(permission))
         .collect();
-    request_call_permissions(video);
-    // 30 s: enough to read and answer the system dialog;
-    // a permanent denial (no dialog) must not hang the
-    // call screen longer than that before the Settings
-    // repair path is offered.
-    for _ in 0..150 {
+    request_permissions_on_demand(wanted);
+    // The system permission dialog is a separate activity:
+    // while it is up this activity loses window focus, and
+    // focus returns when the user answers. That transition
+    // is the only reliable denial signal for a repeat denial
+    // (rationale was already true, so it never flips) and
+    // for a permanent denial no dialog ever takes focus.
+    // Without it both cases hung the full 30 s with nothing
+    // on screen — read by the user as "permission not
+    // working" (device report 2026-12-21).
+    let mut dialog_seen = false;
+    // 30 s: enough to read and answer the system dialog.
+    for tick in 0..150 {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if wanted
             .iter()
@@ -1001,8 +1085,54 @@ pub fn wait_for_call_permissions(video: bool) -> bool {
         {
             return false;
         }
+        if activity_has_window_focus() {
+            if dialog_seen {
+                // Dialog was up and is gone, still not
+                // granted: the user denied (or dismissed).
+                return false;
+            }
+            // No dialog within ~4 s of the request: a
+            // permanent denial shows none at all, so stop
+            // waiting and let the caller offer the Settings
+            // repair path instead of hanging 30 s.
+            if tick >= 20 {
+                return false;
+            }
+        } else {
+            dialog_seen = true;
+        }
     }
     false
+}
+
+/// Whether this activity's window currently has focus.
+/// The system permission dialog takes focus while shown,
+/// so a focus loss followed by a regain is how a denial
+/// is observed from Rust (the result callback belongs to
+/// the Java activity and is never forwarded). `true` when
+/// the activity is not published or the JNI call fails:
+/// an unknown focus state must never fake a denial.
+#[cfg(target_os = "android")]
+fn activity_has_window_focus() -> bool {
+    let Some(app) = android_app() else {
+        return true;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return true;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, non-owning borrow.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        env.call_method(
+            &activity,
+            jni::jni_str!("hasWindowFocus"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()
+    })
+    .unwrap_or(true)
 }
 
 /// Desktop: no runtime permission model, always allowed.
@@ -1223,10 +1353,12 @@ fn request_permissions_on_ui_thread(
 // [`LocationFixError::Unavailable`], so the UI falls back to
 // pasted coordinates and labels them manual, never GPS.
 
-/// Whether the fine-location permission is granted right now.
-/// Returns `false` when the activity is not published yet: the
-/// caller treats that as "not granted" and asks the user to
-/// retry, instead of starting a fix that cannot run.
+/// Whether a location permission is granted right now: fine
+/// (precise GPS) OR coarse (Android 12+ "approximate" —
+/// network-provider fix only, labelled as such). Checking
+/// fine alone looped approximate-only users through the
+/// request dialog forever. Returns `false` when the activity
+/// is not published yet.
 #[must_use]
 pub fn location_permission_granted() -> bool {
     #[cfg(target_os = "android")]
@@ -1235,11 +1367,48 @@ pub fn location_permission_granted() -> bool {
             return false;
         };
         runtime_permission_granted(&app, LOCATION_FINE_PERMISSION)
+            || runtime_permission_granted(&app, LOCATION_COARSE_PERMISSION)
     }
     #[cfg(not(target_os = "android"))]
     {
         false
     }
+}
+
+/// Request location and wait for the decision ("Use my
+/// location" tap): either precise or approximate grant
+/// counts, and granting starts the same fix instead of
+/// making the user tap again. Blocking: worker threads only.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn wait_for_location_permission() -> bool {
+    if location_permission_granted() {
+        return true;
+    }
+    let rationale_before = permission_rationale(LOCATION_FINE_PERMISSION)
+        || permission_rationale(LOCATION_COARSE_PERMISSION);
+    request_location_permission();
+    for _ in 0..150 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if location_permission_granted() {
+            return true;
+        }
+        if !rationale_before
+            && (permission_rationale(LOCATION_FINE_PERMISSION)
+                || permission_rationale(LOCATION_COARSE_PERMISSION))
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Desktop: no GPS source; the fix itself reports
+/// Unavailable, so never claim a grant here.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn wait_for_location_permission() -> bool {
+    false
 }
 
 /// Request the location permissions (fine + coarse) for a fix.
@@ -4083,6 +4252,41 @@ mod tests {
                 "{permission} is relied on at install time but not declared in the manifest list"
             );
         }
+    }
+
+    #[test]
+    fn manifest_list_matches_manifest_xml_and_cargo_metadata() {
+        // The three permission lists (this const, the XML
+        // manifest cargo-apk2 copies verbatim, and the Cargo
+        // metadata mirror) must never drift: FOREGROUND_
+        // SERVICE_DATA_SYNC/SPECIAL_USE were declared in XML
+        // + Cargo but missing here, so no test could see
+        // them. Parse both files and compare exact sets.
+        fn extract(text: &str, marker: &str) -> std::collections::HashSet<String> {
+            text.lines()
+                .filter(|line| line.contains(marker))
+                .filter_map(|line| {
+                    let start = line.find("android.permission.")?;
+                    let rest = &line[start..];
+                    let end = rest.find(['"', '\''])?;
+                    Some(rest[..end].to_string())
+                })
+                .collect()
+        }
+        let xml = extract(
+            include_str!("../android/AndroidManifest.xml"),
+            "<uses-permission",
+        );
+        let cargo = extract(
+            include_str!("../Cargo.toml"),
+            "name = \"android.permission.",
+        );
+        let declared: std::collections::HashSet<String> = MANIFEST_PERMISSIONS
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        assert_eq!(declared, xml, "MANIFEST_PERMISSIONS vs AndroidManifest.xml");
+        assert_eq!(declared, cargo, "MANIFEST_PERMISSIONS vs Cargo.toml");
     }
 
     #[test]

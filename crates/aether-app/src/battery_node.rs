@@ -206,6 +206,20 @@ pub struct NodeSchedule {
     /// others) when such help is implemented. A policy gate,
     /// not a claim that any given help path exists yet.
     pub may_help_peers: bool,
+    /// Whether this node may volunteer for the *signalling*
+    /// relay tier: first-contact bootstrap, contact
+    /// request/accept and small sealed messaging frames under
+    /// a hard-capped relay policy (see `relay_forward_app`).
+    /// This tier stays on over metered links and in Saver —
+    /// a bootstrap exchange is a few KiB, and gating it off
+    /// on mobile data meant no phone on a carrier network
+    /// ever volunteered, so the public relay swarm was empty
+    /// exactly where CGNAT makes it necessary. It still
+    /// stops for the user's explicit battery-saver, a
+    /// critical battery, or offline. Bulk/call-media
+    /// volunteering remains [`Self::may_help_peers`] only.
+    #[serde(default)]
+    pub may_help_signalling: bool,
     /// Whether bulk transfers (large files, media backfill)
     /// should wait for better conditions. Small messages are
     /// never deferred by this flag.
@@ -505,6 +519,12 @@ impl BatteryNodePolicy {
         let may_help_peers = !context.metered
             && !context.power_saver
             && (mode == NodeMode::Full || (mode == NodeMode::Balanced && context.charging));
+        // Signalling tier: metered and Saver still help (the
+        // relay policy caps make the cost a few KiB per
+        // session); explicit battery-saver, critical battery
+        // and offline do not.
+        let may_help_signalling = !context.power_saver
+            && matches!(mode, NodeMode::Full | NodeMode::Balanced | NodeMode::Saver);
 
         NodeSchedule {
             mode,
@@ -515,6 +535,7 @@ impl BatteryNodePolicy {
             candidate_refresh_interval: candidate_refresh,
             max_concurrent_dials: dials,
             may_help_peers,
+            may_help_signalling,
             defer_bulk_transfers: defer_bulk,
             reasons,
         }
@@ -591,12 +612,16 @@ mod tests {
         assert_eq!(schedule_for(&context(Some(90))).mode, NodeMode::Full);
         assert_eq!(schedule_for(&context(Some(40))).mode, NodeMode::Balanced);
         assert_eq!(schedule_for(&context(Some(25))).mode, NodeMode::Saver);
+        // Low battery (not saver mode) still helps signalling.
+        assert!(schedule_for(&context(Some(25))).may_help_signalling);
+        assert!(!schedule_for(&context(Some(25))).may_help_peers);
         assert_eq!(schedule_for(&context(Some(10))).mode, NodeMode::Critical);
         // Critical still announces within the TTL invariant.
         let critical = schedule_for(&context(Some(5)));
         assert_eq!(critical.announce_interval, MAX_ANNOUNCE_INTERVAL);
         assert_eq!(critical.max_concurrent_dials, 1);
         assert!(!critical.may_help_peers);
+        assert!(!critical.may_help_signalling);
         assert!(critical.defer_bulk_transfers);
     }
 
@@ -612,6 +637,8 @@ mod tests {
         let schedule = schedule_for(&ctx);
         assert_eq!(schedule.mode, NodeMode::Saver);
         assert!(!schedule.may_help_peers);
+        // Explicit battery-saver stops even signalling help.
+        assert!(!schedule.may_help_signalling);
         assert!(schedule.reasons.contains(&NodePolicyReason::PowerSaver));
     }
 
@@ -624,6 +651,9 @@ mod tests {
         assert_eq!(schedule.mode, NodeMode::Balanced);
         assert!(schedule.defer_bulk_transfers);
         assert!(!schedule.may_help_peers);
+        // Metered still volunteers for capped signalling
+        // relay: mobile data is where CGNAT needs it most.
+        assert!(schedule.may_help_signalling);
         assert!(schedule.max_concurrent_dials <= 2);
         // Background metered heartbeat is stretched.
         assert_eq!(schedule.heartbeat_interval, Duration::from_secs(120));
@@ -733,6 +763,7 @@ mod tests {
         assert_eq!(schedule.mode, NodeMode::Offline);
         assert_eq!(schedule.max_concurrent_dials, 0);
         assert!(!schedule.may_help_peers);
+        assert!(!schedule.may_help_signalling);
         assert!(schedule.reasons.contains(&NodePolicyReason::Offline));
     }
 
