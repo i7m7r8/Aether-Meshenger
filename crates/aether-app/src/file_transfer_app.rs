@@ -194,6 +194,29 @@ impl DiskReassembler {
         u64::try_from(self.received.len()).unwrap_or(u64::MAX) == u64::from(self.total)
     }
 
+    /// Restore the persisted received bitmap after a
+    /// restart: indexes already spooled are not rewritten
+    /// or double-counted. `received_bytes` is recomputed
+    /// from the spool file length capped at the declared
+    /// size by the caller.
+    pub fn restore_received(&mut self, indexes: &[u32], received_bytes: u64) {
+        self.received = indexes
+            .iter()
+            .copied()
+            .filter(|index| *index < self.total)
+            .collect();
+        self.received_bytes = received_bytes;
+    }
+
+    /// Sorted received chunk indexes (persisted by the
+    /// waiting book for resume).
+    #[must_use]
+    pub fn received_indexes(&self) -> Vec<u32> {
+        let mut indexes: Vec<u32> = self.received.iter().copied().collect();
+        indexes.sort_unstable();
+        indexes
+    }
+
     /// Bytes received so far (first copy of each chunk).
     #[must_use]
     pub fn received_bytes(&self) -> u64 {
@@ -233,7 +256,7 @@ impl DiskReassembler {
                     .write(true)
                     .read(true)
                     .create(true)
-                    .truncate(true)
+                    .truncate(false)
                     .open(&self.spool_path)
                     .map_err(|e| format!("could not open spool file: {e}"))?,
             );
@@ -409,18 +432,11 @@ impl<H> TransferPool<H> {
     }
 
     /// Pool spooling chunks under `spool_dir` (the app passes
-    /// `<data_dir>/transfer-spool`). Stale spool files from a
-    /// previous run are swept: in-flight state does not
-    /// survive restart, so their bytes are unreachable.
+    /// `<data_dir>/transfer-spool`). Spool files survive
+    /// restart for waiting-book resume; expiry there owns
+    /// sweeping orphans.
     #[must_use]
     pub fn in_dir(spool_dir: PathBuf, soft_budget_bytes: u64) -> Self {
-        if let Ok(entries) = std::fs::read_dir(&spool_dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "partial") {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
         Self {
             transfers: HashMap::new(),
             buffered_bytes: 0,
@@ -433,6 +449,35 @@ impl<H> TransferPool<H> {
     #[must_use]
     pub fn with_dir(dir: PathBuf) -> Self {
         Self::in_dir(dir, soft_budget_for(available_memory_bytes()))
+    }
+
+    /// Restore a waiting transfer after restart with its
+    /// persisted received bitmap. Existing live entry wins.
+    pub fn restore(
+        &mut self,
+        peer_id: &str,
+        transfer_id: Uuid,
+        total_chunks: u32,
+        header: Option<H>,
+        received: &[u32],
+        received_bytes: u64,
+        now: Instant,
+    ) {
+        if total_chunks == 0 || self.transfers.contains_key(&transfer_id) {
+            return;
+        }
+        let mut reassembler = DiskReassembler::new(transfer_id, total_chunks, &self.spool_dir);
+        reassembler.restore_received(received, received_bytes);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(received_bytes);
+        self.transfers.insert(
+            transfer_id,
+            InFlight {
+                reassembler,
+                header,
+                peer_id: peer_id.to_string(),
+                last_activity: now,
+            },
+        );
     }
 
     /// Take a transfer out of the pool unconditionally

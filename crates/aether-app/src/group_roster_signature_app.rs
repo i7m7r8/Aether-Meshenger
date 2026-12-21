@@ -516,6 +516,23 @@ impl SignedGroupSignal {
                 write_field(&mut out, b"screen_share");
                 write_field(&mut out, &[u8::from(*sharing)]);
             }
+            GroupCallSignal::MediaState {
+                muted,
+                video_on,
+                hand_raised,
+                recording,
+            } => {
+                write_field(&mut out, b"media_state");
+                write_field(
+                    &mut out,
+                    &[
+                        u8::from(*muted),
+                        u8::from(*video_on),
+                        u8::from(*hand_raised),
+                        u8::from(*recording),
+                    ],
+                );
+            }
         }
         write_u64(&mut out, self.issued_millis);
         write_u64(&mut out, self.expires_millis);

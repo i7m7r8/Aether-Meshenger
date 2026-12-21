@@ -1653,6 +1653,15 @@ impl GroupCallManager {
             if participant.muted {
                 line.push_str(" · muted");
             }
+            if !participant.video_on && session.kind() == GroupCallKind::Video {
+                line.push_str(" · camera off");
+            }
+            if participant.hand_raised {
+                line.push_str(" · hand raised");
+            }
+            if participant.recording {
+                line.push_str(" · recording");
+            }
             if active.as_deref() == Some(peer_id.as_str()) {
                 line.push_str(" · speaking");
             }
@@ -2624,6 +2633,51 @@ async fn send_frame_to_identity(
         .lock()
         .map_or_else(|_| identity_id.to_string(), |m| m.fork_resolve(identity_id));
     send_frame(state, &device, frame).await
+}
+
+/// Announce the local participant's media/presence state
+/// (mute / camera / hand / recording) to every roster
+/// identity's joined device, after a local toggle. Updates
+/// the local roster entry first so our own tile badges and
+/// the broadcast can never disagree. No live group call =
+/// no-op. Best effort per recipient (signed roster signal;
+/// a lost copy is healed by the next toggle's announce).
+pub fn broadcast_local_media_state(state: &Arc<AppState>, muted: bool, video_on: bool) {
+    let (call_id, signal, recipients) = {
+        let Ok(mut manager) = state.group_call.lock() else {
+            return;
+        };
+        let Some(session) = manager.session_mut() else {
+            return;
+        };
+        if session.is_ended() {
+            return;
+        }
+        let local_id = session.local_id().to_string();
+        let _ = session.set_media_flags(&local_id, muted, video_on);
+        let Some(signal) = session.local_media_state_signal() else {
+            return;
+        };
+        let recipients: Vec<String> = session
+            .remote_peers()
+            .iter()
+            .map(|participant| participant.peer_id.clone())
+            .collect();
+        (session.id(), signal, recipients)
+    };
+    if recipients.is_empty() {
+        return;
+    }
+    let frame = GroupCallFrame::signal(call_id, signal);
+    let state_for_work = state.clone();
+    let runtime = state.runtime.handle().clone();
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            for recipient in &recipients {
+                send_frame_to_identity(&state_for_work, recipient, &frame).await;
+            }
+        });
+    });
 }
 
 /// Sign one invite / roster-signal frame for exactly this
@@ -4836,7 +4890,9 @@ async fn handle_leg_signal(
                 held
             }
         }
-        CallSignaling::Hangup => {
+        // Busy/Decline on a group leg mean the same as
+        // Hangup: that peer is not joining this leg.
+        CallSignaling::Hangup | CallSignaling::Busy | CallSignaling::Decline => {
             // Peer left this leg: retire its diagnostics
             // record so it can never expire into a failure.
             if let Ok(mut manager) = state.group_call.lock() {
@@ -4864,11 +4920,53 @@ async fn handle_leg_signal(
         // surface to ack. A 1:1 ringing ack on a leg is
         // meaningless and changes nothing.
         CallSignaling::Ringing => false,
+        // Hold is a 1:1 concept; a group leg has no hold
+        // surface (mute/camera state rides MediaState).
+        CallSignaling::Hold { .. } => false,
         CallSignaling::ScreenShare(sharing) => {
             if let Ok(mut manager) = state.group_call.lock() {
                 let _ = manager.apply_signal(
                     peer_id,
                     &GroupCallSignal::ScreenShare { sharing },
+                    now_millis(),
+                );
+            }
+            true
+        }
+        // A leg neighbour's decoder lost its reference
+        // frame: force a keyframe (pipeline rate-limits).
+        // This recovers our own stream on this leg; a
+        // forwarded source's keyframe still comes from its
+        // periodic keyframe or its own leg's request.
+        CallSignaling::KeyframeRequest => {
+            if let Some(pipeline) = state
+                .media_pipeline
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+            {
+                pipeline.request_local_keyframe(now_millis());
+            }
+            true
+        }
+        // Leg-level media state: fold into the roster
+        // entry (hand/recording keep their roster-signal
+        // values; this channel carries mute/camera only).
+        CallSignaling::MediaState { muted, video_on } => {
+            if let Ok(mut manager) = state.group_call.lock()
+                && let Some(session) = manager.session_mut()
+            {
+                let (hand_raised, recording) = session
+                    .participant(peer_id)
+                    .map_or((false, false), |p| (p.hand_raised, p.recording));
+                let _ = session.apply_signal(
+                    peer_id,
+                    &GroupCallSignal::MediaState {
+                        muted,
+                        video_on,
+                        hand_raised,
+                        recording,
+                    },
                     now_millis(),
                 );
             }

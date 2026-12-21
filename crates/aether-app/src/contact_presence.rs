@@ -223,6 +223,9 @@ fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
 /// pending window (and forever if the accept was lost).
 /// Pending-incoming / declined / blocked / unknown stay gated.
 pub(crate) fn peer_presence_eligible(state: &AppState, peer_id: &str) -> bool {
+    if !crate::trust_gate_app::gate_open(state, peer_id) {
+        return false;
+    }
     if peer_is_accepted_contact(state, peer_id) {
         return true;
     }
@@ -526,6 +529,7 @@ pub fn accept_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
         .accept(&state.local_peer_id, peer_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     save_contact_book(state);
+    crate::trust_gate_app::note_accepted(state, peer_id);
     state
         .push
         .cancel_contact_request_notification(&frame.conversation_id.to_string());
@@ -546,6 +550,10 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
         .decline(&state.local_peer_id, peer_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     save_contact_book(state);
+    // Arm the trust gate's discard cutoffs: a replayed
+    // pre-decline request (fresh id included) and any
+    // re-request inside the cooldown are discarded silently.
+    crate::trust_gate_app::note_declined(state, peer_id);
     // Silent decline (external-handoffs audit): the requester
     // is not told the exact decline moment, matching Signal.
     // `frame` is the local tombstone only; it is never sent
@@ -644,6 +652,26 @@ pub fn handle_frame(
     }
     match ContactFrame::from_custom_frame(custom) {
         Ok(Some(frame)) => {
+            // Trust gate admission for requests: blocked /
+            // revoked-device / identity-changed / replayed
+            // pre-decline / in-cooldown requests are discarded
+            // before the contact book (and notification) ever
+            // sees them. Accept/decline/block frames keep
+            // their existing bound-to-request checks.
+            if frame.action == aether_messaging::contact::ContactAction::Request
+                && frame.peer_id == peer
+                && !matches!(
+                    crate::trust_gate_app::admit_contact_request(state, peer, frame.created_millis),
+                    aether_messaging::trust::RequestAdmission::Admit
+                        // Already accepted: let the contact book
+                        // ignore it and re-send our lost accept.
+                        | aether_messaging::trust::RequestAdmission::Discard(
+                            aether_messaging::trust::DiscardReason::AlreadyAccepted
+                        )
+                )
+            {
+                return true;
+            }
             let outcome = state
                 .contact_book
                 .lock()
@@ -717,6 +745,7 @@ fn on_contact_outcome(
                         created_millis: now_millis(),
                     });
             }
+            crate::trust_gate_app::note_pending(state, &peer_id);
             notify_contact_request(state, &peer_id, frame.conversation_id);
         }
         ContactOutcome::Accepted {
@@ -740,6 +769,7 @@ fn on_contact_outcome(
                 send_contact_frame(state, &peer_id, &accept);
                 schedule_accept_resends(&peer_id);
             }
+            crate::trust_gate_app::note_accepted(state, &peer_id);
             ensure_conversation(state, &conversation_id.to_string(), &peer_id);
             send_presence_heartbeats_to(state, &[peer_id.clone()], current_presence_state());
             // Advertise our feature set so the peer can gate
