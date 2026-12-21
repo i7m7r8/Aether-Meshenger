@@ -480,6 +480,14 @@ struct ContactItem {
     avatar-index: int,
 }
 
+struct TransferOfferItem {
+    transfer-id: string,
+    file-name: string,
+    detail: string,
+    // offered | active | paused
+    phase: string,
+}
+
 struct PendingContactItem {
     name: string,
     peer-id: string,
@@ -893,6 +901,7 @@ export component AppWindow inherits Window {
     // call is over, only the result + diagnostics remain.
     property <bool> call-terminal:
         call-state-code == "failed" || call-state-code == "ended"
+        || call-state-code == "busy" || call-state-code == "declined"
         || call-state == "Failed" || call-state == "Ended";
     property <string> call-state-label:
         call-state-code == "incoming" ? S.incoming-call
@@ -900,6 +909,8 @@ export component AppWindow inherits Window {
         : call-state-code == "connecting" ? S.call-connecting
         : call-state-code == "connected" ? S.call-connected
         : call-state-code == "ended" ? S.call-ended
+        : call-state-code == "busy" ? S.call-busy
+        : call-state-code == "declined" ? S.call-declined
         : call-state-code == "failed" ? S.call-failed
         : call-state-code == "idle" && call-state == "Idle" ? S.call-idle
         : call-state;
@@ -909,6 +920,9 @@ export component AppWindow inherits Window {
     in-out property <bool> waiting-call: false;
     in-out property <string> waiting-call-peer: "";
     in-out property <bool> call-muted: false;
+    // 1:1 hold state (set by Rust `sync_call_ui`).
+    in-out property <bool> call-on-hold: false;
+    in-out property <bool> call-peer-on-hold: false;
     // True on Android, where calls route through AudioManager
     // (`MODE_IN_COMMUNICATION` + speakerphone); false on
     // desktop, which has no AudioManager. `call-speakerphone`
@@ -1689,6 +1703,7 @@ export component AppWindow inherits Window {
     // not in scope here (Slint rejects the reference).
     in-out property <[ContactItem]> contacts: [];
     in-out property <[PendingContactItem]> pending-contacts: [];
+    in-out property <[TransferOfferItem]> transfer-offers: [];
     // Sticker picker grid: rows of 4 cells plus the true
     // total cell count (last row may be short) for TalkBack
     // collection info, mirroring `emoji-sheet-rows`.
@@ -1807,6 +1822,11 @@ export component AppWindow inherits Window {
     callback toggle-block-contact(string);
     callback accept-contact-request(string);
     callback decline-contact-request(string);
+    callback accept-transfer-offer(string);
+    callback decline-transfer-offer(string);
+    callback pause-transfer-offer(string);
+    callback resume-transfer-offer(string);
+    callback cancel-transfer-offer(string);
     callback toggle-group-member(string);
     callback create-group(string);
     callback select-group-for-edit(string);
@@ -1874,6 +1894,7 @@ export component AppWindow inherits Window {
     callback history-open-chat(string, string);
     callback history-call(string, string, bool);
     callback toggle-mute();
+    callback toggle-hold();
     callback set-peer-volume(string, float);
     callback spatial-audio-changed(bool);
     callback toggle-camera();
@@ -2967,6 +2988,58 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+
+                    // Transfer offer / waiting-download banner:
+                    // incoming file offers with Accept/Decline,
+                    // active downloads with Pause, paused with
+                    // Resume; Cancel always. Persisted across
+                    // restart (waiting book).
+                    if transfer-offers.length > 0 && search-text == "": VerticalLayout {
+                        padding-left: 16px; padding-right: 16px; spacing: 8px;
+                        Rectangle {
+                            background: col-raised; border-radius: 16px;
+                            border-width: 1px; border-color: col-hairline;
+                            VerticalLayout {
+                                padding: 12px; spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 8px; cross-axis-alignment: center;
+                                    Icon { name: "file"; size: 18px; tint: col-accent-text; }
+                                    Text { text: S.transfer-offers; font-size: 13px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                }
+                                for offer in transfer-offers: VerticalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: offer.file-name; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
+                                        Text { text: offer.detail; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        if offer.phase == "offered": Rectangle {
+                                            height: 40px; horizontal-stretch: 1; background: col-accent; border-radius: 20px;
+                                            Text { text: S.accept; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { accessible-role: button; accessible-label: S.accept + " " + offer.file-name; accessible-action-default => { root.accept-transfer-offer(offer.transfer-id); } clicked => { root.accept-transfer-offer(offer.transfer-id); } }
+                                        }
+                                        if offer.phase == "active": Rectangle {
+                                            height: 40px; horizontal-stretch: 1; background: col-btn; border-radius: 20px;
+                                            Text { text: S.transfer-pause; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { accessible-role: button; accessible-label: S.transfer-pause + " " + offer.file-name; accessible-action-default => { root.pause-transfer-offer(offer.transfer-id); } clicked => { root.pause-transfer-offer(offer.transfer-id); } }
+                                        }
+                                        if offer.phase == "paused": Rectangle {
+                                            height: 40px; horizontal-stretch: 1; background: col-accent; border-radius: 20px;
+                                            Text { text: S.transfer-resume; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { accessible-role: button; accessible-label: S.transfer-resume + " " + offer.file-name; accessible-action-default => { root.resume-transfer-offer(offer.transfer-id); } clicked => { root.resume-transfer-offer(offer.transfer-id); } }
+                                        }
+                                        Rectangle {
+                                            height: 40px; horizontal-stretch: 1; background: col-btn; border-radius: 20px;
+                                            Text { text: offer.phase == "offered" ? S.decline : S.transfer-cancel; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { accessible-role: button; accessible-label: S.transfer-cancel + " " + offer.file-name; accessible-action-default => { if offer.phase == "offered" { root.decline-transfer-offer(offer.transfer-id); } else { root.cancel-transfer-offer(offer.transfer-id); } } clicked => { if offer.phase == "offered" { root.decline-transfer-offer(offer.transfer-id); } else { root.cancel-transfer-offer(offer.transfer-id); } } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Folder tabs: All / smart folders (Unread,
                     // Personal, Groups, Channels) / custom folders
                     // with unread badges / Archived (only when it
@@ -3799,7 +3872,7 @@ export component AppWindow inherits Window {
                     // video call, ⋯ menu. No more two-row call
                     // buttons: the 44px icon circles fit at 360px.
                     HorizontalLayout {
-                        spacing: 2px;
+                        spacing: 4px;
                         height: 56px * Theme.layout-scale;
                         cross-axis-alignment: center;
                         // ← Back: phones only, returns to the chats list.
@@ -3836,6 +3909,7 @@ export component AppWindow inherits Window {
                                 color: col-text;
                                 vertical-alignment: center;
                                 overflow: elide;
+                                min-width: 0px;
                             }
                             // Signal header: an active disappearing
                             // timer sits under the name (clock + 1d);
@@ -3844,7 +3918,12 @@ export component AppWindow inherits Window {
                                 spacing: 4px; cross-axis-alignment: center;
                                 if typing-text == "" && current-chat != "" && disappearing-timer-text != "" && disappearing-timer-text != "Off" && disappearing-timer-text != "বন্ধ": Icon { name: "clock"; size: 13px; tint: col-text2; }
                                 Text {
-                                    text: current-chat == "" ? S.pick-chat : typing-text != "" ? typing-text : disappearing-timer-text != "" && disappearing-timer-text != "Off" && disappearing-timer-text != "বন্ধ" ? disappearing-timer-text : current-chat-presence-label != "" ? current-chat-presence-label : (current-chat-verified ? S.verified : current-chat-kind == "group" ? S.group : current-chat-kind == "channel" ? S.channel : current-chat-kind == "direct" ? S.unverified : current-chat-kind) + (current-chat-path == "" ? "" : " · " + current-chat-path);
+                                    // Signal-clean subtitle: typing,
+                                    // timer, presence, or Verified —
+                                    // the long route path lives in
+                                    // the peer profile, not elided
+                                    // here ("Verified · Direct P2P…").
+                                    text: current-chat == "" ? S.pick-chat : typing-text != "" ? typing-text : disappearing-timer-text != "" && disappearing-timer-text != "Off" && disappearing-timer-text != "বন্ধ" ? disappearing-timer-text : current-chat-presence-label != "" ? current-chat-presence-label : current-chat-verified ? S.verified : current-chat-kind == "group" ? S.group : current-chat-kind == "channel" ? S.channel : current-chat-kind == "direct" ? S.unverified : current-chat-kind;
                                     font-size: 13px * Theme.font-scale;
                                     color: typing-text != "" ? col-accent-text : col-text2;
                                     vertical-alignment: center;
@@ -3854,7 +3933,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            width: 44px; height: 48px; background: transparent;
+                            width: 40px; height: 48px; background: transparent;
                             accessible-role: button;
                             accessible-label: current-chat-kind == "group" ? S.group-call + " · " + S.audio-call : S.audio-call;
                             accessible-enabled: current-chat != "";
@@ -3866,7 +3945,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            width: 44px; height: 48px; background: transparent;
+                            width: 40px; height: 48px; background: transparent;
                             accessible-role: button;
                             accessible-label: current-chat-kind == "group" ? S.group-call + " · " + S.video-call : S.video-call;
                             accessible-enabled: current-chat != "";
@@ -3878,7 +3957,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            width: 40px; height: 48px; background: transparent;
+                            width: 36px; height: 48px; background: transparent;
                             accessible-role: button;
                             accessible-label: S.more-actions;
                             accessible-expanded: chat-more-open;
@@ -4364,7 +4443,11 @@ export component AppWindow inherits Window {
                             alignment: center;
                             Rectangle {
                                 height: 24px; background: col-raised; border-radius: 12px;
-                                Text { text: msg.date-label; font-size: 12px * Theme.font-scale; font-weight: 500; color: col-text2; horizontal-alignment: center; vertical-alignment: center; }
+                                max-width: parent.width;
+                                HorizontalLayout {
+                                    padding-left: 10px; padding-right: 10px;
+                                    Text { text: msg.date-label; font-size: 12px * Theme.font-scale; font-weight: 500; color: col-text2; horizontal-alignment: center; vertical-alignment: center; overflow: elide; min-width: 0px; }
+                                }
                             }
                         }
                         // Swipe-to-reply reveal (Signal): circle
@@ -4523,6 +4606,8 @@ export component AppWindow inherits Window {
                                             font-size: 12px * Theme.font-scale;
                                             color: msg.is-mine ? col-on-accent : col-accent-text;
                                             wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
                                         }
                                     }
                                     if msg.reply-quote != "": HorizontalLayout {
@@ -4544,6 +4629,8 @@ export component AppWindow inherits Window {
                                             font-size: 12px * Theme.font-scale;
                                             font-weight: 600;
                                             color: msg.is-mine ? col-on-accent : col-text2;
+                                            overflow: elide;
+                                            min-width: 0px;
                                         }
                                         for row in msg.album-rows: HorizontalLayout {
                                             spacing: 4px;
@@ -4750,12 +4837,14 @@ export component AppWindow inherits Window {
                                     if msg.reactions != "": HorizontalLayout {
                                         alignment: start;
                                         Rectangle {
-                                            height: 24px; border-radius: 12px;
+                                            min-height: 24px; border-radius: 12px;
+                                            max-width: is-narrow ? root.width * 0.7 : 520px;
                                             background: col-surface;
                                             border-width: 1px; border-color: col-border;
                                             HorizontalLayout {
                                                 padding-left: 8px; padding-right: 8px;
-                                                Text { text: msg.reactions; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; }
+                                                padding-top: 3px; padding-bottom: 3px;
+                                                Text { text: msg.reactions; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px; }
                                             }
                                         }
                                     }
@@ -4971,18 +5060,25 @@ export component AppWindow inherits Window {
                         }
                         if msg.seen-label != "": HorizontalLayout {
                             alignment: end;
-                            Text { text: msg.seen-label; font-size: 11px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                            Text { text: msg.seen-label; font-size: 11px * Theme.font-scale; font-weight: 600; color: col-text2; max-width: parent.width; overflow: elide; horizontal-alignment: right; }
                         }
                         if msg.views-label != "": HorizontalLayout {
                             alignment: end;
                             accessible-role: text;
                             accessible-label: msg.views-label + " (" + S.channel-views-self-reported + ")";
-                            Text { text: msg.views-label; font-size: 11px * Theme.font-scale; color: col-text2; }
+                            Text { text: msg.views-label; font-size: 11px * Theme.font-scale; color: col-text2; max-width: parent.width; overflow: elide; horizontal-alignment: right; }
                         }
+                        // Retry chip: width-bound to the message
+                        // column and word-wrapped (compact labels
+                        // keep it to at most two lines at 360px);
+                        // an unconstrained pill used to run off
+                        // both screen edges with a long blocker
+                        // label. Whole chip stays the Send-now tap.
                         if msg.retry-label != "": HorizontalLayout {
                             alignment: end;
                             Rectangle {
-                                height: 24px;
+                                max-width: parent.width;
+                                min-height: 28px;
                                 background: col-surface;
                                 border-width: 1px;
                                 border-color: col-hairline;
@@ -4996,12 +5092,23 @@ export component AppWindow inherits Window {
                                     clicked => { if (selection-active) { root.toggle-message-selected(msg.id); } else { root.send-now-message(msg.id); } }
                                 }
                                 HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    spacing: 4px;
-                                    cross-axis-alignment: center;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 5px;
+                                    padding-bottom: 5px;
+                                    spacing: 6px;
+                                    cross-axis-alignment: start;
                                     Icon { name: "send"; size: 13px; tint: col-accent-text; }
-                                    Text { text: msg.retry-label + " · " + S.send-now; font-size: 11px * Theme.font-scale; font-weight: 600; color: col-accent-text; vertical-alignment: center; }
+                                    Text {
+                                        text: msg.retry-label + " · " + S.send-now;
+                                        font-size: 11px * Theme.font-scale;
+                                        font-weight: 600;
+                                        color: col-accent-text;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                    }
                                 }
                             }
                         }
@@ -8639,6 +8746,14 @@ export component AppWindow inherits Window {
                                         size: 56px;
                                         show-label: false;
                                         clicked => { root.toggle-mute(); }
+                                    }
+                                    if !group-mode && call-state-code == "connected": CallButton {
+                                        icon: call-on-hold ? "play" : "pause";
+                                        label: call-on-hold ? S.resume-call : S.hold-call;
+                                        kind: call-on-hold ? "active" : "normal";
+                                        size: 56px;
+                                        show-label: false;
+                                        clicked => { root.toggle-hold(); }
                                     }
                                     if !group-mode && call-is-video && call-controls-live: CallButton {
                                         icon: "monitor";
