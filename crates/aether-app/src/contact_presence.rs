@@ -389,6 +389,7 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
     {
         return;
     }
+    resend_due_accepts(state);
     let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
         book.pending_outgoing()
             .into_iter()
@@ -454,6 +455,68 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
     }
 }
 
+/// Accept-frame retransmission schedule: peer -> (rounds
+/// left, next round millis). The accept is a single
+/// best-effort ratchet frame; if its dial fails (peer
+/// backgrounded, stale address, session lost to a restart
+/// on either side) nothing ever re-sent it — the accepter
+/// showed Accepted, the requester stayed pending forever,
+/// and only a duplicate request (which a backgrounded
+/// requester may never send) healed it. Bounded rounds on
+/// the existing 15 s retransmit tick; duplicate accepts are
+/// ignored receiver-side.
+fn accept_resend_schedule() -> &'static std::sync::Mutex<HashMap<String, (u8, u64)>> {
+    static SCHEDULE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u8, u64)>>> =
+        std::sync::OnceLock::new();
+    SCHEDULE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn schedule_accept_resends(peer_id: &str) {
+    if let Ok(mut schedule) = accept_resend_schedule().lock() {
+        schedule.insert(peer_id.to_string(), (4, now_millis() + 15_000));
+    }
+}
+
+/// One due accept-retransmit round, called from
+/// [`resend_pending_requests`]' tick.
+fn resend_due_accepts(state: &AppState) {
+    let now = now_millis();
+    let due: Vec<String> = accept_resend_schedule()
+        .lock()
+        .map_or_default(|mut schedule| {
+            let mut due = Vec::new();
+            schedule.retain(|peer_id, (rounds, next)| {
+                if *rounds == 0 {
+                    return false;
+                }
+                if now >= *next {
+                    *rounds -= 1;
+                    *next = now + 15_000;
+                    due.push(peer_id.clone());
+                }
+                *rounds > 0
+            });
+            due
+        });
+    for peer_id in due {
+        // No session (restart since the request landed):
+        // the accept cannot be encrypted yet. Heal the
+        // session on a worker; a later round sends over it.
+        if !state.session.has_session(&peer_id) {
+            warn!("accept resend for {peer_id} waiting on a session");
+            continue;
+        }
+        if let Some(frame) = state
+            .contact_book
+            .lock()
+            .ok()
+            .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
+        {
+            send_contact_frame(state, &peer_id, &frame);
+        }
+    }
+}
+
 /// Accept a pending incoming request from the UI.
 pub fn accept_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     let frame = state
@@ -468,6 +531,7 @@ pub fn accept_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
         .cancel_contact_request_notification(&frame.conversation_id.to_string());
     ensure_conversation(state, &frame.conversation_id.to_string(), peer_id);
     send_contact_frame(state, peer_id, &frame);
+    schedule_accept_resends(peer_id);
     crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     send_presence_heartbeats_to(state, &[peer_id.to_string()], current_presence_state());
     Ok(())
@@ -659,6 +723,23 @@ fn on_contact_outcome(
             peer_id,
             conversation_id,
         } => {
+            // Crossed requests (or their accept landing):
+            // answer with our accept too. If this outcome
+            // came from their request crossing ours, they
+            // may still be pending on a request of ours
+            // that never arrived; without this reply both
+            // sides wait on the other. Duplicate accepts
+            // are ignored receiver-side.
+            if frame.action == aether_messaging::contact::ContactAction::Request
+                && let Some(accept) = state
+                    .contact_book
+                    .lock()
+                    .ok()
+                    .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
+            {
+                send_contact_frame(state, &peer_id, &accept);
+                schedule_accept_resends(&peer_id);
+            }
             ensure_conversation(state, &conversation_id.to_string(), &peer_id);
             send_presence_heartbeats_to(state, &[peer_id.clone()], current_presence_state());
             // Advertise our feature set so the peer can gate
