@@ -622,6 +622,7 @@ pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uu
             crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
         }
     }
+}
 
 /// Retransmit every still-pending outgoing contact request
 /// (throttled to one round per 15 s, called from the node
@@ -732,7 +733,8 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                         .store
                         .settings()
                         .map_or_default(|settings| settings.display_name);
-                    book.request(&state.local_peer_id, &peer_id, Some(&display_name), None).ok()
+                    book.request(&state.local_peer_id, &peer_id, Some(&display_name), None)
+                        .ok()
                 }) {
                     let _ = send_contact_frame(&state, &peer_id, &frame);
                 }
@@ -876,13 +878,33 @@ fn resend_due_accepts(state: &Arc<AppState>) {
                 actions.push((peer_id, action));
             }
         }
-        if let Some(frame) = state
-            .contact_book
-            .lock()
-            .ok()
-            .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
-        {
-            let _ = send_contact_frame(state, &peer_id, &frame);
+        save_accept_resend_schedule(&state.store, &schedule);
+        actions
+    };
+
+    for (peer_id, action) in actions {
+        match action {
+            AcceptResendAction::HealSession => {
+                let state = Arc::clone(state);
+                let peer_id = peer_id.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::establish_peer_session(&state, &peer_id) {
+                        warn!("accept resend session setup for {peer_id} deferred: {e}");
+                    }
+                });
+            }
+            AcceptResendAction::Send => {
+                if let Some(frame) = state
+                    .contact_book
+                    .lock()
+                    .ok()
+                    .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
+                {
+                    let _ = send_contact_frame(state, &peer_id, &frame);
+                }
+            }
+            AcceptResendAction::Wait | AcceptResendAction::Drop => {}
+        }
     }
 }
 
@@ -1280,7 +1302,8 @@ fn on_contact_outcome(
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
             {
                 let _ = send_contact_frame(state, &peer_id, &accept);
-                schedule_accept_resends(&peer_id);
+                schedule_accept_resends(state, &peer_id);
+            }
             crate::trust_gate_app::note_accepted(state, &peer_id);
             crate::refresh_inbound_trust_cache(state);
             crate::warm_pool_app::schedule_punch(
