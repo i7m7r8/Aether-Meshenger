@@ -728,7 +728,7 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                 // Session landed: refresh candidates and send
                 // the request over the fresh session now.
                 let _ = state.lookup_peer_via_dht(&peer_id);
-                if let Ok(Some(frame)) = state.contact_book.lock().ok().and_then(|mut book| {
+                if let Some(frame) = state.contact_book.lock().ok().and_then(|mut book| {
                     let display_name = state
                         .store
                         .settings()

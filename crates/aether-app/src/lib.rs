@@ -14587,7 +14587,9 @@ fn send_text_part_to_conversation(
         else {
             anyhow::bail!("could not persist message locally");
         };
-        contact_presence::request_contact(state, &peer_id, conversation_id);
+        if let Some(state_arc) = state.arc_self() {
+            contact_presence::request_contact(&state_arc, &peer_id, conversation_id);
+        }
         if let Err(e) = establish_peer_session(state, &peer_id) {
             info!("message queued; session setup for {peer_id} deferred: {e}");
         }
@@ -18046,6 +18048,7 @@ fn startup_with_store(
     let story_book = stories_app::load_story_book(&store, &data_dir);
     let call_history = calls_app::load_call_history(&store);
     let relay_forward = relay_forward_app::RelayForwardState::load(&store);
+    let peer_candidates = load_peer_candidates(&store);
     let incoming_dir = data_dir.join("incoming");
     let state = Arc::new(AppState {
         store,
@@ -18070,7 +18073,7 @@ fn startup_with_store(
         group_call: Mutex::new(group_call_app::GroupCallManager::new()),
         mesh_vpn: Mutex::new(None),
         known_peers: Mutex::new(known_peers),
-        peer_candidates: Mutex::new(load_peer_candidates(&store)),
+        peer_candidates: Mutex::new(peer_candidates),
         peer_identities: Mutex::new(peer_identities),
         expected_fingerprints: Mutex::new(expected_fingerprints),
         pending_handshake_frames: Mutex::new(HashMap::new()),
@@ -18625,7 +18628,6 @@ pub(crate) fn warm_call_for_peer(state: &Arc<AppState>, peer_id: &str) {
                 // round trips overlap instead of the video
                 // offer waiting on the audio gather.
                 let build = |kind: MediaKind| {
-                    let state = state.clone();
                     let ice = ice.clone();
                     async move {
                         let (signalling_tx, signalling_rx) =
@@ -26270,7 +26272,7 @@ fn due_redial_tick(state: &Arc<AppState>, node: &Arc<Node>) {
         eligible.extend(pending.into_iter().map(|record| record.peer_id));
     }
     if let Ok(pending) = state.store.list_pending_group_deliveries() {
-        eligible.extend(pending.into_iter().map(|record| record.member_id));
+        eligible.extend(pending.into_iter().map(|record| record.member_id.clone()));
     }
     let mut spawned = 0usize;
     for peer in due {

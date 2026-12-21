@@ -3642,6 +3642,12 @@ const AUDIO_MODE_NORMAL: i32 = slice12::AUDIO_MODE_NORMAL;
 #[cfg(target_os = "android")]
 static SAVED_AUDIO_STATE: std::sync::Mutex<Option<(i32, bool)>> = std::sync::Mutex::new(None);
 
+/// Whether reading the pre-call audio state failed. Kept separately
+/// from `SAVED_AUDIO_STATE` so restore can avoid overwriting unknown
+/// speaker state while still returning Android to normal call mode.
+#[cfg(target_os = "android")]
+static AUDIO_SAVE_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// `AudioDeviceInfo` types for the built-in earpiece and
 /// loudspeaker (`TYPE_BUILTIN_EARPIECE` = 1,
 /// `TYPE_BUILTIN_SPEAKER` = 2, API 23+), used by the API 31+
