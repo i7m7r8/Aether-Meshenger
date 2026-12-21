@@ -14583,7 +14583,8 @@ fn send_text_part_to_conversation(
         // would be lost — and an establishment error must not
         // lose it either: the queued flush heals the session
         // and sends it once the handshake lands.
-        let Some(record) = queue_text_locally(state, conversation_id, text, expires_at, None) else {
+        let Some(record) = queue_text_locally(state, conversation_id, text, expires_at, None)
+        else {
             anyhow::bail!("could not persist message locally");
         };
         contact_presence::request_contact(state, &peer_id, conversation_id);
