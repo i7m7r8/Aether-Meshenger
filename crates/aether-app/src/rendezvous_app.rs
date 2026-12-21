@@ -1257,12 +1257,21 @@ fn merged_candidate_addr(
         local_ipv4,
     );
     fresh.truncate(MAX_CANDIDATES_PER_PEER);
-    let merged = aether_p2p::endpoints::merge_ranked(
+    let mut merged = aether_p2p::endpoints::merge_ranked(
         fresh,
         known,
         aether_p2p::endpoints::AddrSource::Dht,
         local_ipv4,
     );
+    // Cap the *merged* set, not only the fresh half: the
+    // known set unioned forever (up to 128 stale globals),
+    // and a dial set that large spends the whole connect
+    // budget probing dead addresses — the fresh candidate
+    // merged ahead of them still never got a path probe.
+    // Fresh (<=8) plus the best few known fallbacks is the
+    // whole useful set; older churn falls off here instead
+    // of accumulating in the persisted known-peer entry.
+    merged.truncate(MAX_CANDIDATES_PER_PEER * 2);
     if merged.is_empty() {
         return None;
     }
@@ -1470,7 +1479,24 @@ async fn refresh_peer_candidates(
             let Ok((peer_id, endpoint_id, candidates, announcing, lookup_error)) = joined else {
                 continue;
             };
-            if candidates.is_empty() {
+            // A pending contact (request sent, no session)
+            // must keep trying to establish even when this
+            // round found no candidates: the known invite
+            // address plus the relay fallback inside
+            // identity/handshake send are still routes, and
+            // skipping here left "Waiting for secure
+            // session — contact request retrying" parked
+            // forever while both peers showed DHT Connected.
+            let pending_contact = state.contact_book.lock().is_ok_and(|book| {
+                matches!(
+                    book.state(&peer_id),
+                    Some(
+                        aether_messaging::contact::ContactState::PendingOutgoing
+                            | aether_messaging::contact::ContactState::PendingIncoming
+                    )
+                )
+            });
+            if candidates.is_empty() && !pending_contact {
                 if let Some(e) = lookup_error {
                     warn!("rendezvous lookup for {peer_id} failed: {e}");
                 }
@@ -1501,9 +1527,21 @@ async fn refresh_peer_candidates(
                 // initiator only (no glare); worker thread
                 // because establishment blocks on the node
                 // task this tick runs on.
-                if announcing
+                // Pending contacts initiate regardless of
+                // the deterministic-initiator tiebreak and
+                // regardless of `announcing`: the receiver
+                // has not added the requester, so it never
+                // refreshes or initiates toward them — if
+                // the requester's id sorts after the
+                // receiver's, the tiebreak meant *nobody*
+                // initiated and the request never left.
+                // Glare is already handled on receipt, and
+                // signed-record candidates without an
+                // announcement still dial (identity +
+                // handshake relay-fall-back on failure).
+                if (announcing || pending_contact)
                     && !state.session.has_session(&peer_id)
-                    && state.local_peer_id.as_str() < peer_id.as_str()
+                    && (pending_contact || state.local_peer_id.as_str() < peer_id.as_str())
                 {
                     let state = Arc::clone(state);
                     std::thread::spawn(move || {
@@ -1522,6 +1560,19 @@ async fn refresh_peer_candidates(
                                     break;
                                 }
                                 std::thread::sleep(Duration::from_millis(100));
+                            }
+                            if !has_fetched_bundle(&state, &peer_id)
+                                && !state.session.has_session(&peer_id)
+                            {
+                                // Request went out, no verified
+                                // bundle came back in the grace
+                                // window: exact chip blocker.
+                                // Establishment below may
+                                // overwrite with its own outcome.
+                                crate::session_blocker_app::record(
+                                    &peer_id,
+                                    crate::session_blocker_app::SessionBlocker::BundleFailed,
+                                );
                             }
                         }
                         if let Err(e) = crate::establish_peer_session(&state, &peer_id) {
@@ -1577,6 +1628,10 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
     // with no bundle ever fetched. Only a request that
     // actually went out starts the spacing clock.
     let Some(addr) = state.peer_addr(peer_id) else {
+        crate::session_blocker_app::record(
+            peer_id,
+            crate::session_blocker_app::SessionBlocker::BundleFailed,
+        );
         return false;
     };
     let frame = BundleRequestFrame {
@@ -1595,6 +1650,13 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
     };
     if sent && let Ok(mut guard) = state.rendezvous.lock() {
         guard.bundle_requested_at.insert(peer_id.to_string(), now);
+    }
+    if !sent {
+        // Direct and relay both refused the bundle request.
+        crate::session_blocker_app::record(
+            peer_id,
+            crate::session_blocker_app::SessionBlocker::BundleFailed,
+        );
     }
     sent
 }
@@ -1897,6 +1959,18 @@ mod tests {
         let merged = merged_candidate_addr(endpoint_id, Some(&existing), poison, &[]).unwrap();
         assert!(merged.ip_addrs().count() <= MAX_CANDIDATES_PER_PEER + 1);
         assert!(merged.ip_addrs().any(|addr| *addr == stale));
+        // Known-set flood: 128 stale globals must not
+        // re-fill the dial set around one fresh candidate.
+        let mut flooded = iroh::EndpointAddr::new(endpoint_id);
+        for i in 0..128u16 {
+            flooded = flooded.with_ip_addr(SocketAddr::from((
+                std::net::Ipv4Addr::new(93, 184, 217, u8::try_from(i).unwrap_or(0)),
+                42420,
+            )));
+        }
+        let merged = merged_candidate_addr(endpoint_id, Some(&flooded), vec![fresh], &[]).unwrap();
+        assert!(merged.ip_addrs().count() <= MAX_CANDIDATES_PER_PEER * 2);
+        assert!(merged.ip_addrs().any(|addr| *addr == fresh));
         // Nothing dialable: no fake address remembered.
         assert!(merged_candidate_addr(endpoint_id, None, Vec::new(), &[]).is_none());
         // LAN-poison flood must not evict the live global

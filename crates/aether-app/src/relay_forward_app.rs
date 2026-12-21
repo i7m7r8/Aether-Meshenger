@@ -719,6 +719,25 @@ pub fn send_bootstrap_via_relay(state: &AppState, peer_id: &str, payload: &[u8])
     send_payload_via_relay(state, peer_id, payload, "bootstrap")
 }
 
+/// Bootstrap/signalling relay was needed but no volunteer
+/// candidate is known: make the next relay tick (node loop,
+/// ~1 s) run swarm discovery at once instead of waiting
+/// out the 30 s tick + 15 s lookup clocks. Bounded by the
+/// lookup clock itself — once a lookup starts it stamps
+/// `last_swarm_lookup_millis`, so repeated failures inside
+/// 15 s do not re-kick.
+fn kick_relay_discovery(state: &AppState) {
+    if let Ok(mut guard) = state.relay_forward.lock() {
+        let now = now_millis();
+        if guard.last_swarm_lookup_millis == 0
+            || now.saturating_sub(guard.last_swarm_lookup_millis) >= 15_000
+        {
+            guard.last_tick_millis = 0;
+            guard.last_swarm_lookup_millis = 0;
+        }
+    }
+}
+
 fn send_payload_via_relay(
     state: &AppState,
     peer_id: &str,
@@ -822,6 +841,13 @@ fn send_payload_via_relay(
             .collect();
         if warm.is_empty() { ranked } else { warm }
     };
+    if ranked.is_empty() {
+        // No volunteer known yet: discovery was on a 30 s
+        // tick, so a first-contact bootstrap failure could
+        // sit relay-less for half a minute per attempt.
+        kick_relay_discovery(state);
+        return false;
+    }
     let mut started = false;
     for candidate in ranked {
         let relay = candidate.capability.relay;

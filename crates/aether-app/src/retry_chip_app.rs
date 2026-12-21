@@ -47,7 +47,7 @@ use slint::{ComponentHandle, Model, SharedString, Weak};
 
 use crate::{
     AppState, AppWindow, NodeRequest, conversation_record, delivery_planner_app, dht_mailbox_app,
-    is_bn, now_millis,
+    is_bn, now_millis, session_blocker_app,
 };
 
 fn pick<'a>(bn: bool, en: &'a str, bn_text: &'a str) -> &'a str {
@@ -171,14 +171,45 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
     // seals under the session secret), so the honest
     // blocker is the session/contact-request handshake,
     // not the mailbox. Naming it stops the chip claiming
-    // a deposit path that cannot even start.
+    // a deposit path that cannot even start. The exact
+    // reason code recorded at the failing step rides
+    // along (NO_CANDIDATE / DIAL_FAILED /
+    // HANDSHAKE_TIMEOUT / BUNDLE_FAILED / …) with its
+    // age, so a screenshot shows which step is stuck
+    // instead of a generic "waiting" for hours.
     if others.len() == 1 && !state.session.has_session(others[0]) {
-        return pick(
-            is_bn(state),
-            "Waiting for secure session — contact request retrying",
-            "নিরাপদ সংযোগের অপেক্ষায় — যোগাযোগের অনুরোধ আবার যাচ্ছে",
-        )
-        .to_string();
+        let bn = is_bn(state);
+        return format!(
+            "{} · {}",
+            pick(
+                bn,
+                "Waiting for secure session — contact request retrying",
+                "নিরাপদ সংযোগের অপেক্ষায় — যোগাযোগের অনুরোধ আবার যাচ্ছে",
+            ),
+            session_blocker_app::chip_suffix(others[0], bn)
+        );
+    }
+    if others.len() == 1 {
+        // Session exists. Still pending acceptance is its
+        // own exact blocker; accepted clears any stale
+        // establishment code so it can never resurface.
+        let pending = state.contact_book.lock().is_ok_and(|book| {
+            matches!(
+                book.state(others[0]),
+                Some(aether_messaging::contact::ContactState::PendingOutgoing)
+            )
+        });
+        if pending {
+            let bn = is_bn(state);
+            let blocker = session_blocker_app::SessionBlocker::ContactPending;
+            return format!(
+                "{} · {} — {}",
+                pick(bn, "Queued", "অপেক্ষমাণ"),
+                blocker.code(),
+                blocker.explain(bn)
+            );
+        }
+        session_blocker_app::clear(others[0]);
     }
     chip_label(others.len(), &gates, is_bn(state))
 }
