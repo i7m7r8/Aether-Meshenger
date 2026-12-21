@@ -54,7 +54,7 @@ pub mod ratchet;
 pub mod secret_string;
 pub mod sig;
 
-pub use aead::{AeadError, decrypt, derive_key, encrypt};
+pub use aead::{AeadError, decrypt, derive_key, derive_passphrase_key, encrypt};
 pub use hash::{Blake3Hasher, blake3_hex, blake3_hex_reader, fingerprint_hex, safety_number};
 pub use identity::{Identity, PublicIdentity};
 pub use kem::{HybridKemKeypair, HybridKemPublicKey};

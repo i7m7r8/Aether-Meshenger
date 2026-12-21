@@ -1,5 +1,6 @@
 //! ChaCha20-Poly1305 AEAD and HKDF-SHA-256 key derivation.
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
@@ -23,6 +24,31 @@ pub fn derive_key(ikm: &[u8], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     // `expand` only fails for an over-long output; 32 bytes cannot fail.
     let _ = hk.expand(info, &mut *out);
     out
+}
+
+/// Derive a 32-byte key from a human passphrase with Argon2id
+/// at the strong profile (64 MiB, t=3, p=1 — same as the
+/// encrypted store's passphrase mode). Use for every
+/// passphrase-sealed file that leaves the device (backup,
+/// chat export): those are offline brute-force targets, so
+/// the OWASP-minimum profile is not enough. Callers must
+/// version their container so legacy files sealed with
+/// weaker parameters stay readable.
+///
+/// # Errors
+/// Returns an error if the Argon2 parameters or hashing fail.
+pub fn derive_passphrase_key(
+    passphrase: &str,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, AeadError> {
+    let params = Params::new(65_536, 3, 1, Some(32))
+        .map_err(|e| CryptoError::Other(format!("argon2 parameters rejected: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut *out)
+        .map_err(|e| CryptoError::Other(format!("argon2 hashing failed: {e}")))?;
+    Ok(out)
 }
 
 /// Encrypt `plaintext` under `key`, binding `associated_data` (AAD).
