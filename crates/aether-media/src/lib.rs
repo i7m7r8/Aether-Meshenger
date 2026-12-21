@@ -69,7 +69,11 @@
 //!   opened only at the final receiver; forwarders copy
 //!   ciphertext and cannot re-attribute a stream. Optional
 //!   per-frame `Ed25519` authorship signatures stop a roster
-//!   member forging another member's stream.
+//!   member forging another member's stream. Direct 1:1
+//!   calls seal the same way under a secret derived from
+//!   the hybrid session when both peers negotiate it, so
+//!   media confidentiality does not rest on classical
+//!   DTLS key exchange alone.
 //! - Spatial audio rooms (`spatial.rs`): group-call
 //!   participants seated on a stereo arc (equal-power
 //!   pan + interaural delay), rendered in the mixer.
@@ -153,10 +157,11 @@ pub use audio_quality::{
     Playout, PushOutcome, apply_gain_ramp, clamp_gain,
 };
 pub use auth_signaling::{
-    AuthenticatedSignaling, MAX_CLOCK_SKEW_MILLIS, MAX_ICE_BYTES, MAX_SDP_BYTES,
-    MAX_SIGNALING_LIFETIME_MILLIS, SIGNALING_VERSION, SignalingKey, SignalingReceiver,
-    SignalingSender, SignalingSigner, SignalingVerifier, VerifiedSignaling, offer_binding_hash,
-    sdp_dtls_fingerprint,
+    AuthenticatedSignaling, DIRECT_PQ_MEDIA_SDP_ATTRIBUTE, MAX_CLOCK_SKEW_MILLIS, MAX_ICE_BYTES,
+    MAX_SDP_BYTES, MAX_SIGNALING_LIFETIME_MILLIS, SIGNALING_VERSION, SignalingKey,
+    SignalingReceiver, SignalingSender, SignalingSigner, SignalingVerifier, VerifiedSignaling,
+    offer_binding_hash, sdp_advertises_direct_pq_media, sdp_dtls_fingerprint,
+    sdp_with_direct_pq_media,
 };
 pub use call::{
     CallDirection, CallId, CallSession, CallState, GlareDecision, MediaKind, RING_TIMEOUT_MILLIS,
@@ -207,7 +212,8 @@ pub use sframe::{
     MAX_FRAMES_PER_EPOCH, MAX_PREVIOUS_EPOCH_PACKETS, MAX_SFRAME_PLAINTEXT_BYTES,
     MAX_SFRAME_SEALED_BYTES, MAX_SFRAME_SOURCE_ID_BYTES, SFRAME_AUTHORSHIP_SIG_LEN,
     SFRAME_HEADER_LEN, SFRAME_MAGIC, SFRAME_OVERHEAD, SFRAME_REPLAY_WINDOW, SFRAME_SIGNED_OVERHEAD,
-    SFRAME_TAG_LEN, SframeAuthorshipConfig, SframeContext, SframeError, is_sealed,
+    SFRAME_TAG_LEN, SframeAuthorshipConfig, SframeContext, SframeError, derive_direct_call_secret,
+    is_sealed,
 };
 pub use spatial::{
     MAX_ITD_SAMPLES, MAX_SEAT_ANGLE_DEG, Seat, SpatialVoice, equal_power_gains, seat_for,

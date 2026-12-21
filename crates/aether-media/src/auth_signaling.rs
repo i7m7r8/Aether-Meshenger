@@ -807,6 +807,64 @@ pub fn offer_binding_hash(
     *hasher.finalize().as_bytes()
 }
 
+/// Session-level SDP attribute negotiating direct (1:1)
+/// post-quantum media sealing (`SFrame` under a secret
+/// derived from the hybrid session; see
+/// `sframe::derive_direct_call_secret`). It rides inside
+/// the hybrid-signed, MAC-authenticated SDP, so stripping
+/// or injecting it breaks signalling authentication —
+/// there is no silent downgrade by a third party. The
+/// caller adds it to an offer only when the callee's
+/// advertised capabilities say it is supported (an older
+/// peer never sees it and the call stays plain
+/// DTLS-SRTP); the callee echoes it in the answer only
+/// when the offer carried it, and each side arms sealing
+/// exactly when the peer's SDP carried it. The WebRTC
+/// stack never sees the line: `sanitize_remote_sdp`
+/// strips it before `set_remote_description`.
+pub const DIRECT_PQ_MEDIA_SDP_ATTRIBUTE: &str = "a=x-aether-pq-media:1";
+
+/// Whether `sdp` advertises direct post-quantum media
+/// sealing: exactly one attribute line, exactly the v1
+/// value. Duplicates or another version do not count —
+/// the call then stays on plain DTLS-SRTP rather than
+/// guessing at a negotiation this build does not speak.
+#[must_use]
+pub fn sdp_advertises_direct_pq_media(sdp: &str) -> bool {
+    sdp.lines()
+        .filter(|line| line.trim() == DIRECT_PQ_MEDIA_SDP_ATTRIBUTE)
+        .count()
+        == 1
+}
+
+/// Return `sdp` with the direct post-quantum media
+/// attribute inserted in the session section (before the
+/// first `m=` line). Idempotent: an SDP already carrying
+/// the attribute is returned unchanged, so a re-sealed
+/// offer can never accumulate duplicates.
+#[must_use]
+pub fn sdp_with_direct_pq_media(sdp: &str) -> String {
+    if sdp_advertises_direct_pq_media(sdp) {
+        return sdp.to_string();
+    }
+    let mut out = String::with_capacity(sdp.len() + DIRECT_PQ_MEDIA_SDP_ATTRIBUTE.len() + 2);
+    let mut inserted = false;
+    for line in sdp.lines() {
+        if !inserted && line.trim_start().starts_with("m=") {
+            out.push_str(DIRECT_PQ_MEDIA_SDP_ATTRIBUTE);
+            out.push_str("\r\n");
+            inserted = true;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    if !inserted {
+        out.push_str(DIRECT_PQ_MEDIA_SDP_ATTRIBUTE);
+        out.push_str("\r\n");
+    }
+    out
+}
+
 /// Extract and normalise the DTLS fingerprint
 /// (`a=fingerprint:sha-256 AA:BB:...`) from SDP. Returns the
 /// lowercase hex without colons, or `None` if absent/malformed.
@@ -1139,6 +1197,44 @@ mod tests {
         let sender = SignalingSender::new(SECRET, call_id, "alice", "bob").unwrap();
         let receiver = SignalingReceiver::new(SECRET, call_id, "alice", "bob").unwrap();
         (call_id, sender, receiver)
+    }
+
+    #[test]
+    fn direct_pq_media_sdp_attribute_negotiation() {
+        let offer = sdp("offer", "AA");
+        assert!(!sdp_advertises_direct_pq_media(&offer.sdp));
+        let advertised = sdp_with_direct_pq_media(&offer.sdp);
+        assert!(sdp_advertises_direct_pq_media(&advertised));
+        // Session section: before the first m= line.
+        assert!(
+            advertised.find(DIRECT_PQ_MEDIA_SDP_ATTRIBUTE).unwrap()
+                < advertised.find("m=audio").unwrap()
+        );
+        // Idempotent, and an advertised offer still seals
+        // and verifies (the attribute is inside the MAC +
+        // signature canonical bytes via the SDP).
+        assert_eq!(sdp_with_direct_pq_media(&advertised), advertised);
+        let (_, mut alice_tx, mut bob_rx) = pair();
+        let env = alice_tx
+            .seal(
+                CallSignaling::Offer(SdpOffer {
+                    sdp_type: "offer".into(),
+                    sdp: advertised,
+                }),
+                NOW,
+            )
+            .unwrap();
+        assert!(bob_rx.verify(&env, NOW).is_ok());
+        // Duplicates and other versions do not count as
+        // negotiation.
+        let duplicated = format!(
+            "{DIRECT_PQ_MEDIA_SDP_ATTRIBUTE}\r\n{DIRECT_PQ_MEDIA_SDP_ATTRIBUTE}\r\n{}",
+            offer.sdp
+        );
+        assert!(!sdp_advertises_direct_pq_media(&duplicated));
+        assert!(!sdp_advertises_direct_pq_media(
+            "v=0\r\na=x-aether-pq-media:2\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        ));
     }
 
     #[test]

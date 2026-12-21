@@ -1,4 +1,7 @@
-//! `SFrame`-style end-to-end media encryption for group calls.
+//! `SFrame`-style end-to-end media encryption for group
+//! calls, and for 1:1 calls via
+//! [`derive_direct_call_secret`] (post-quantum media
+//! confidentiality over the classical DTLS-SRTP layer).
 //!
 //! Relay-tree forwarding (see `relay_tree`) spreads the SFU
 //! job over the participants: every hop is DTLS-SRTP, but a
@@ -75,7 +78,13 @@
 //!   a signed payload opened by a receiver with no pin (and
 //!   no requirement) fails AEAD, it does not silently
 //!   downgrade. See `docs/audit/sframe-authorship.md` for
-//!   the option audit (checkpoint/TESLA/BLS/pairwise MAC).
+//!   the option audit (checkpoint/TESLA/BLS/pairwise MAC)
+//!   and `docs/audit/pq-group-call-media.md` for the
+//!   epoch-level hybrid-attestation evaluation: the
+//!   authorship-key announcement is already hybrid-signed
+//!   per call, and a hybrid-signed frame-hash checkpoint
+//!   would add after-the-fact detection, not prevention —
+//!   forged media is heard before any checkpoint lands.
 //! - A relay participant is still a participant: with the
 //!   secret it *can* decrypt what it forwards, exactly as it
 //!   could decode its own copy. What it cannot do is make
@@ -155,6 +164,71 @@ pub const MAX_PREVIOUS_EPOCH_PACKETS: u64 = 4096;
 const AUTHORSHIP_CONTEXT: &[u8] = b"aether sframe authorship v1";
 const KEY_CONTEXT: &str = "aether sframe sender key v1";
 const SALT_CONTEXT: &str = "aether sframe sender salt v1";
+const DIRECT_CALL_SECRET_CONTEXT: &str = "aether direct call media secret v1";
+
+/// Derive the per-call `SFrame` secret for a 1:1 call from
+/// the pairwise session secret (the hybrid-handshake hash,
+/// itself bound to the ML-KEM-768 + `X25519` shared secret —
+/// see `aether-crypto` `noise.rs`).
+///
+/// Why this layer exists: 1:1 media otherwise rides only
+/// DTLS-SRTP, whose key exchange is classical ECDHE. The
+/// DTLS fingerprint is bound into hybrid-signed signalling,
+/// so an active quantum attacker cannot substitute it, but
+/// a recorded DTLS handshake is harvest-now-decrypt-later
+/// material. Sealing codec payloads under this secret
+/// (epoch 1, per-sender keys as usual) keeps media
+/// confidentiality post-quantum even if the DTLS layer is
+/// later broken; DTLS-SRTP stays as the transport layer.
+///
+/// Both sides derive the identical secret from the shared
+/// session secret, the signalling call id and the two peer
+/// ids (sorted, so caller/callee agree without a role
+/// flag); nothing secret travels on the wire. `None` for
+/// unusable input (short/all-zero session secret, nil call
+/// id, empty/oversized/NUL-bearing or identical peer ids):
+/// the caller must then leave the call on plain DTLS-SRTP
+/// and say so, never seal under a guessed secret.
+#[must_use]
+pub fn derive_direct_call_secret(
+    session_secret: &[u8],
+    call_id: [u8; 16],
+    local_id: &str,
+    peer_id: &str,
+) -> Option<Zeroizing<[u8; 32]>> {
+    if session_secret.len() < 32
+        || session_secret.iter().all(|byte| *byte == 0)
+        || call_id == [0_u8; 16]
+        || !valid_source_id(local_id)
+        || !valid_source_id(peer_id)
+        || local_id == peer_id
+    {
+        return None;
+    }
+    let (first, second) = if local_id < peer_id {
+        (local_id, peer_id)
+    } else {
+        (peer_id, local_id)
+    };
+    let mut hasher = blake3::Hasher::new_derive_key(DIRECT_CALL_SECRET_CONTEXT);
+    for field in [
+        session_secret,
+        call_id.as_slice(),
+        first.as_bytes(),
+        second.as_bytes(),
+    ] {
+        hasher.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(field);
+    }
+    let mut hash = hasher.finalize();
+    let secret = Zeroizing::new(*hash.as_bytes());
+    hasher.zeroize();
+    hash.zeroize();
+    // A derived all-zero secret would be refused by `seal`;
+    // report it as unusable here instead of arming a
+    // context that can never seal.
+    (*secret != [0_u8; 32]).then_some(secret)
+}
 
 /// Why a sealed payload was refused. Every variant means
 /// "drop the packet, decode nothing, forward nothing new" —
@@ -1248,6 +1322,44 @@ mod tests {
         let mut fresh = context(1, 9);
         assert_eq!(duplicate.apply(&mut fresh), Err(SframeError::InvalidInput));
         assert!(!fresh.authorship_pinned("alice"));
+    }
+
+    #[test]
+    fn direct_call_secret_agrees_both_sides_and_binds_call() {
+        let session = [42_u8; 32];
+        let alice_side = derive_direct_call_secret(&session, CALL, "alice", "bob").unwrap();
+        let bob_side = derive_direct_call_secret(&session, CALL, "bob", "alice").unwrap();
+        assert_eq!(alice_side, bob_side);
+        // A different call, peer pair or session derives a
+        // different secret: a recorded call cannot be
+        // re-keyed from another call's material.
+        assert_ne!(
+            alice_side,
+            derive_direct_call_secret(&session, [8; 16], "alice", "bob").unwrap()
+        );
+        assert_ne!(
+            alice_side,
+            derive_direct_call_secret(&session, CALL, "alice", "carol").unwrap()
+        );
+        assert_ne!(
+            alice_side,
+            derive_direct_call_secret(&[43_u8; 32], CALL, "alice", "bob").unwrap()
+        );
+        // End to end: contexts armed with the derived
+        // secret seal/open each other's media at epoch 1.
+        let mut alice = SframeContext::new(CALL, 1, alice_side);
+        let mut bob = SframeContext::new(CALL, 1, bob_side);
+        let sealed = alice.seal("alice", AUDIO, b"direct opus").unwrap();
+        assert_eq!(bob.open("alice", AUDIO, &sealed).unwrap(), b"direct opus");
+        let reply = bob.seal("bob", AUDIO, b"reply opus").unwrap();
+        assert_eq!(alice.open("bob", AUDIO, &reply).unwrap(), b"reply opus");
+        // Unusable input never derives a secret.
+        assert!(derive_direct_call_secret(&[1_u8; 31], CALL, "alice", "bob").is_none());
+        assert!(derive_direct_call_secret(&[0_u8; 32], CALL, "alice", "bob").is_none());
+        assert!(derive_direct_call_secret(&session, [0; 16], "alice", "bob").is_none());
+        assert!(derive_direct_call_secret(&session, CALL, "alice", "alice").is_none());
+        assert!(derive_direct_call_secret(&session, CALL, "", "bob").is_none());
+        assert!(derive_direct_call_secret(&session, CALL, "al\0ice", "bob").is_none());
     }
 
     #[test]

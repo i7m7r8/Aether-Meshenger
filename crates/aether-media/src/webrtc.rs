@@ -1419,6 +1419,14 @@ fn sanitize_remote_sdp(sdp: &str) -> Result<String> {
             // metadata addresses the candidate check refused.
             continue;
         }
+        if trimmed.starts_with("a=x-aether-pq-media:") {
+            // Direct post-quantum media negotiation (see
+            // `auth_signaling::DIRECT_PQ_MEDIA_SDP_ATTRIBUTE`):
+            // signalling metadata for the app, already read
+            // from the authenticated SDP — the WebRTC stack
+            // must never see an attribute it does not speak.
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("c=") {
             // The connection address can be synthesised into
             // a default candidate by some stacks: rewrite it

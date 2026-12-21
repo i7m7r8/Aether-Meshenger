@@ -494,6 +494,15 @@ struct RelayState {
     /// armed, so key-distribution order cannot silently
     /// leave authorship off.
     sframe_authorship: Option<SframeAuthorshipConfig>,
+    /// Direct (1:1) `SFrame` mode: `(local_id, peer_id)`
+    /// when this pipeline seals/opens untagged payloads
+    /// under a secret derived from the pairwise hybrid
+    /// session (see `sframe::derive_direct_call_secret`).
+    /// Mutually exclusive with relay-tree mode on one
+    /// pipeline: group and direct arming refuse each
+    /// other's state rather than sealing one call's media
+    /// under another call's key or source id.
+    direct: Option<(String, String)>,
 }
 
 /// One extra video track in the group fan-out, with its own
@@ -992,6 +1001,12 @@ impl MediaPipeline {
             return;
         }
         if let Ok(mut relay) = self.relay.lock() {
+            if relay.direct.is_some() {
+                // One pipeline, one call mode: a direct
+                // (1:1) pipeline must never start tagging /
+                // forwarding as a relay tree mid-call.
+                return;
+            }
             relay.local_id = local_id.to_string();
             relay.neighbors = neighbors
                 .iter()
@@ -1094,6 +1109,9 @@ impl MediaPipeline {
         let Ok(mut relay) = self.relay.lock() else {
             return false;
         };
+        if relay.direct.is_some() {
+            return false;
+        }
         if let Some(context) = relay.sframe.as_mut() {
             if context.is_current(call_id, epoch, &secret) {
                 return true;
@@ -1133,6 +1151,78 @@ impl MediaPipeline {
         self.relay.lock().is_ok_and(|relay| relay.sframe.is_some())
     }
 
+    /// Arm direct (1:1) `SFrame` sealing: local payloads
+    /// seal untagged under `secret` (derived from the
+    /// pairwise hybrid session by
+    /// `sframe::derive_direct_call_secret`, epoch 1) and
+    /// remote payloads must open under the peer's sender
+    /// key — plaintext, relay-tagged, tampered and
+    /// replayed payloads are dropped, never decoded.
+    /// This is the post-quantum media layer over the
+    /// classical DTLS-SRTP transport; the app arms it only
+    /// when the peer negotiated it in hybrid-signed
+    /// signalling, so an older peer's call stays plain
+    /// DTLS-SRTP instead of breaking.
+    ///
+    /// Re-arming the exact same `(local, peer, call,
+    /// secret)` is a no-op (counters/replay state must not
+    /// reset under one sender key). Anything else —
+    /// relay-tree mode already armed, a group `SFrame`
+    /// context or authorship config present, a different
+    /// peer/call/secret on this pipeline, unusable ids —
+    /// is refused and installs nothing: switching mode or
+    /// peer mid-pipeline would seal one call's media
+    /// under another call's key. Returns whether direct
+    /// sealing is armed for exactly this call afterwards.
+    pub fn arm_direct_sframe(
+        &self,
+        local_id: &str,
+        peer_id: &str,
+        call_id: [u8; 16],
+        secret: zeroize::Zeroizing<[u8; 32]>,
+    ) -> bool {
+        if call_id == [0_u8; 16]
+            || *secret == [0_u8; 32]
+            || local_id == peer_id
+            || !peer_id_ok(local_id)
+            || !peer_id_ok(peer_id)
+            || local_id.len() > crate::sframe::MAX_SFRAME_SOURCE_ID_BYTES
+            || peer_id.len() > crate::sframe::MAX_SFRAME_SOURCE_ID_BYTES
+            || local_id.as_bytes().contains(&0)
+            || peer_id.as_bytes().contains(&0)
+        {
+            return false;
+        }
+        let Ok(mut relay) = self.relay.lock() else {
+            return false;
+        };
+        if let Some((local, peer)) = &relay.direct {
+            return local == local_id
+                && peer == peer_id
+                && relay
+                    .sframe
+                    .as_ref()
+                    .is_some_and(|context| context.is_current(call_id, 1, &secret));
+        }
+        if !relay.local_id.is_empty() || relay.sframe.is_some() || relay.sframe_authorship.is_some()
+        {
+            return false;
+        }
+        relay.sframe = Some(SframeContext::new(call_id, 1, secret));
+        relay.direct = Some((local_id.to_string(), peer_id.to_string()));
+        drop(relay);
+        self.set_primary_peer(peer_id);
+        true
+    }
+
+    /// Whether direct (1:1) `SFrame` sealing is armed.
+    #[must_use]
+    pub fn direct_sframe_armed(&self) -> bool {
+        self.relay
+            .lock()
+            .is_ok_and(|relay| relay.direct.is_some() && relay.sframe.is_some())
+    }
+
     /// Arm per-frame Ed25519 authorship (see
     /// `sframe::SframeAuthorshipConfig`): local payloads
     /// are signed, payloads from pinned authors must carry
@@ -1147,6 +1237,13 @@ impl MediaPipeline {
         let Ok(mut relay) = self.relay.lock() else {
             return false;
         };
+        if relay.direct.is_some() {
+            // Direct mode has exactly one possible author
+            // per direction and no authorship signature on
+            // the wire; arming one here would make every
+            // genuine packet fail at the peer.
+            return false;
+        }
         if let Some(context) = relay.sframe.as_mut() {
             if config.apply(context).is_err() {
                 return false;
@@ -1165,15 +1262,30 @@ impl MediaPipeline {
 
     /// Tag a locally captured payload with our own id in
     /// relay mode, sealing it with `SFrame` first when armed;
-    /// unchanged bytes otherwise (1:1 calls stay plain
-    /// Opus / VP8 inside DTLS-SRTP). `None` means drop the
-    /// packet: sealing/tagging failed and sending it
-    /// plaintext or untagged would leak or misattribute it.
+    /// seal it untagged in direct (1:1) mode; unchanged
+    /// bytes otherwise (an unnegotiated 1:1 call stays
+    /// plain Opus / VP8 inside DTLS-SRTP). `None` means
+    /// drop the packet: sealing/tagging failed and sending
+    /// it plaintext or untagged would leak or
+    /// misattribute it.
     #[must_use]
     pub fn tag_local_payload(&self, kind: u8, payload: &Bytes) -> Option<Bytes> {
         let Ok(mut relay) = self.relay.lock() else {
             return None;
         };
+        if let Some((local_id, _)) = relay.direct.clone() {
+            let context = relay.sframe.as_mut()?;
+            return match context.seal(&local_id, kind, payload) {
+                Ok(sealed) => {
+                    self.sframe_sealed_packets.fetch_add(1, Ordering::Release);
+                    Some(Bytes::from(sealed))
+                }
+                Err(_) => {
+                    self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+                    None
+                }
+            };
+        }
         if relay.local_id.is_empty() {
             return Some(payload.clone());
         }
@@ -1210,6 +1322,30 @@ impl MediaPipeline {
         let Ok(mut relay) = self.relay.lock() else {
             return None;
         };
+        if let Some((_, peer_id)) = relay.direct.clone() {
+            // Direct mode: exactly one author exists. A
+            // relay-tagged payload (`source` naming someone
+            // other than the leg peer) is an injection
+            // attempt, and an untagged payload must open
+            // under the peer's sender key — plaintext from
+            // a downgraded/broken peer is dropped, never
+            // decoded.
+            if source != leg_peer {
+                self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+                return None;
+            }
+            let context = relay.sframe.as_mut()?;
+            return match context.open(&peer_id, kind, codec) {
+                Ok(plaintext) => {
+                    self.sframe_opened_packets.fetch_add(1, Ordering::Release);
+                    Some(std::borrow::Cow::Owned(plaintext))
+                }
+                Err(_) => {
+                    self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+                    None
+                }
+            };
+        }
         // Source gate, before any per-source state is
         // allocated downstream (Opus decoder + jitter buffer
         // per audio source, VP8 assembler + decode task per
@@ -3769,6 +3905,71 @@ mod tests {
             pipeline
                 .open_remote_codec("peer-a", "invented-2", SFRAME_KIND_AUDIO, &[1, 2, 3])
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn direct_sframe_seals_untagged_and_refuses_plaintext() {
+        let call = [7_u8; 16];
+        let session = [42_u8; 32];
+        let alice = MediaPipeline::new_for_test();
+        let bob = MediaPipeline::new_for_test();
+        let alice_secret =
+            crate::sframe::derive_direct_call_secret(&session, call, "alice", "bob").unwrap();
+        let bob_secret =
+            crate::sframe::derive_direct_call_secret(&session, call, "bob", "alice").unwrap();
+        assert!(alice.arm_direct_sframe("alice", "bob", call, alice_secret.clone()));
+        assert!(bob.arm_direct_sframe("bob", "alice", call, bob_secret));
+        assert!(alice.direct_sframe_armed() && bob.direct_sframe_armed());
+        // Re-arming the identical call is a no-op, not a
+        // counter reset; a different peer/call is refused.
+        assert!(alice.arm_direct_sframe("alice", "bob", call, alice_secret));
+        assert!(!alice.arm_direct_sframe(
+            "alice",
+            "carol",
+            call,
+            crate::sframe::derive_direct_call_secret(&session, call, "alice", "carol").unwrap()
+        ));
+        // Group arming on a direct pipeline is refused.
+        assert!(!alice.arm_sframe(call, 1, zeroize::Zeroizing::new([9_u8; 32])));
+        alice.set_relay_neighbors("alice", &["bob".to_string()]);
+        assert!(!alice.relay_enabled());
+
+        // Sealed, untagged, opens only as the peer.
+        let sealed = alice
+            .tag_local_payload(SFRAME_KIND_AUDIO, &Bytes::from_static(b"opus-frame"))
+            .unwrap();
+        assert!(crate::sframe::is_sealed(&sealed));
+        assert_eq!(
+            bob.open_remote_codec("alice", "alice", SFRAME_KIND_AUDIO, &sealed)
+                .unwrap()
+                .as_ref(),
+            b"opus-frame"
+        );
+        // Replay, plaintext downgrade and relay-tagged
+        // injection are all dropped.
+        assert!(
+            bob.open_remote_codec("alice", "alice", SFRAME_KIND_AUDIO, &sealed)
+                .is_none()
+        );
+        assert!(
+            bob.open_remote_codec("alice", "alice", SFRAME_KIND_AUDIO, b"raw-opus")
+                .is_none()
+        );
+        assert!(
+            bob.open_remote_codec("alice", "mallory", SFRAME_KIND_AUDIO, &sealed)
+                .is_none()
+        );
+        // Reply direction works under bob's sender key.
+        let reply = bob
+            .tag_local_payload(SFRAME_KIND_AUDIO, &Bytes::from_static(b"reply"))
+            .unwrap();
+        assert_eq!(
+            alice
+                .open_remote_codec("bob", "bob", SFRAME_KIND_AUDIO, &reply)
+                .unwrap()
+                .as_ref(),
+            b"reply"
         );
     }
 
