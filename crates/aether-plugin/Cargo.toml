@@ -1,0 +1,27 @@
+# slice14: WASM-only plugin runtime. wasmi 2.0.6 is the latest
+# stable (2026-12-11); pure-Rust interpreter, no native code, no
+# JIT. Default features are trimmed on purpose: no `wat` text
+# parser in the shipped binary, no memory64, no SIMD; validation
+# stays ON (untrusted modules), portable dispatch keeps execution
+# identical on host and aarch64 Android, and the deterministic
+# profile removes float nondeterminism. Verified 2026-12-21:
+# host run + `cargo check --target aarch64-linux-android` pass.
+[package]
+name = "aether-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sandboxed WASM plugins for aether: signed packages, capability grants, fuel/memory-capped wasmi runtime"
+
+[dependencies]
+aether-crypto = { path = "../aether-crypto" }
+aether-messaging = { path = "../aether-messaging" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "portable-dispatch", "deterministic"] }
+
+[lints]
+workspace = true
