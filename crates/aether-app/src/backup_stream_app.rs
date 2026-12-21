@@ -48,7 +48,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use aether_crypto::Blake3Hasher;
-use aether_crypto::aead::{decrypt, encrypt};
+use aether_crypto::aead::{decrypt, derive_passphrase_key, encrypt};
 use aether_store::records::SettingsRecord;
 use aether_store::{BackupRowWriter, Store};
 use rand::{TryRng, rngs::SysRng};
@@ -66,6 +66,11 @@ use crate::{
 /// a legacy file that did collide would fail AEAD verification
 /// loudly rather than restore wrong data.
 pub(crate) const MAGIC: &[u8; 16] = b"AETHER-BACKUP-V4";
+/// V5: identical stream, but the passphrase key uses the
+/// strong Argon2id profile (64 MiB, t=3) instead of the
+/// OWASP-minimum profile v4 inherited from `derive_store_key`.
+/// New exports are always v5; v4 files stay readable.
+pub(crate) const MAGIC_V5: &[u8; 16] = b"AETHER-BACKUP-V5";
 
 /// Plaintext bytes per AEAD chunk. The frame-length bound on
 /// read is derived from this, so a hostile file cannot force a
@@ -112,9 +117,9 @@ struct BackupEnd {
     media_bytes: u64,
 }
 
-fn chunk_aad(salt: &[u8; 16], seq: u64, is_final: bool) -> Vec<u8> {
+fn chunk_aad(magic: &[u8; 16], salt: &[u8; 16], seq: u64, is_final: bool) -> Vec<u8> {
     let mut aad = Vec::with_capacity(16 + 16 + 8 + 1);
-    aad.extend_from_slice(MAGIC);
+    aad.extend_from_slice(magic);
     aad.extend_from_slice(salt);
     aad.extend_from_slice(&seq.to_be_bytes());
     aad.push(u8::from(is_final));
@@ -136,8 +141,8 @@ impl<W: Write> ChunkWriter<W> {
         SysRng
             .try_fill_bytes(&mut salt)
             .expect("OS random source unavailable");
-        let key = derive_store_key(passphrase, &salt)?;
-        inner.write_all(MAGIC)?;
+        let key = derive_passphrase_key(passphrase, &salt).map_err(|e| anyhow::anyhow!("{e}"))?;
+        inner.write_all(MAGIC_V5)?;
         inner.write_all(&salt)?;
         Ok(Self {
             inner,
@@ -152,7 +157,7 @@ impl<W: Write> ChunkWriter<W> {
         let ciphertext = encrypt(
             &self.key,
             plaintext,
-            &chunk_aad(&self.salt, self.seq, is_final),
+            &chunk_aad(MAGIC_V5, &self.salt, self.seq, is_final),
         )
         .map_err(|e| anyhow::anyhow!("backup encryption failed: {e}"))?;
         let len = u32::try_from(ciphertext.len()).expect("chunk frame fits u32");
@@ -206,6 +211,7 @@ impl<W: Write> Write for ChunkWriter<W> {
 /// Plaintext reader that opens one sealed chunk at a time and
 /// refuses truncated, reordered or extended streams.
 struct ChunkReader<R: Read> {
+    magic: &'static [u8; 16],
     inner: R,
     key: zeroize::Zeroizing<[u8; 32]>,
     salt: [u8; 16],
@@ -221,15 +227,24 @@ impl<R: Read> ChunkReader<R> {
         inner
             .read_exact(&mut magic)
             .map_err(|_| anyhow::anyhow!("backup file is too short to be valid"))?;
-        if &magic != MAGIC {
-            anyhow::bail!("not a streaming (v4) backup");
-        }
+        let magic: &'static [u8; 16] = if &magic == MAGIC_V5 {
+            MAGIC_V5
+        } else if &magic == MAGIC {
+            MAGIC
+        } else {
+            anyhow::bail!("not a streaming (v4/v5) backup");
+        };
         let mut salt = [0u8; 16];
         inner
             .read_exact(&mut salt)
             .map_err(|_| anyhow::anyhow!("backup file is too short to be valid"))?;
-        let key = derive_store_key(passphrase, &salt)?;
+        let key = if magic == MAGIC_V5 {
+            derive_passphrase_key(passphrase, &salt).map_err(|e| anyhow::anyhow!("{e}"))?
+        } else {
+            derive_store_key(passphrase, &salt)?
+        };
         Ok(Self {
+            magic,
             inner,
             key,
             salt,
@@ -265,13 +280,13 @@ impl<R: Read> ChunkReader<R> {
         let plain = decrypt(
             &self.key,
             &ciphertext,
-            &chunk_aad(&self.salt, self.seq, false),
+            &chunk_aad(self.magic, &self.salt, self.seq, false),
         )
         .or_else(|_| {
             decrypt(
                 &self.key,
                 &ciphertext,
-                &chunk_aad(&self.salt, self.seq, true),
+                &chunk_aad(self.magic, &self.salt, self.seq, true),
             )
             .inspect(|_| self.saw_final = true)
         })
@@ -1286,7 +1301,7 @@ pub(crate) fn is_streaming_backup(path: &Path) -> anyhow::Result<bool> {
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0u8; 16];
     match file.read_exact(&mut magic) {
-        Ok(()) => Ok(&magic == MAGIC),
+        Ok(()) => Ok(&magic == MAGIC || &magic == MAGIC_V5),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -1356,7 +1371,7 @@ mod tests {
         .unwrap();
         assert_eq!(summary.media_files, 1);
         assert_eq!(summary.media_bytes, media_bytes.len() as u64);
-        assert!(bytes.starts_with(MAGIC));
+        assert!(bytes.starts_with(MAGIC_V5));
         // No base64 inflation: file is close to raw media size.
         assert!(bytes.len() < media_bytes.len() + 64 * 1024);
 

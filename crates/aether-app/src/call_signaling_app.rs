@@ -378,6 +378,17 @@ impl CallSignalingBook {
 }
 
 impl CallSignalingBook {
+    /// Signalling call id of the current call with
+    /// `peer_id`, when one exists. Both sides hold the
+    /// same id for the same call (the caller's outgoing
+    /// id, or the winning offer's id after glare), which
+    /// is what direct post-quantum media key derivation
+    /// binds to (`sframe::derive_direct_call_secret`).
+    #[must_use]
+    pub fn current_call_id(&self, peer_id: &str) -> Option<Uuid> {
+        self.peers.get(peer_id).map(|entry| entry.current.call_id())
+    }
+
     /// Seal one outgoing signalling message for `peer_id`.
     /// An offer starts a fresh call id (retiring the previous
     /// one); anything else must belong to the current call

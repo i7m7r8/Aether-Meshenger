@@ -81,6 +81,10 @@ const MIN_EXPORT_PASSPHRASE_CHARS: usize = 12;
 /// substitution are all detected, exactly like backup v4.
 /// A terminating empty final chunk is required, then EOF.
 const ENC_MAGIC: &[u8] = b"AETHER-CHAT-EXPORT-ENC-V1";
+/// V2: same container, strong Argon2id profile (64 MiB,
+/// t=3) instead of v1's OWASP-minimum profile. New exports
+/// are v2; v1 files stay readable.
+const ENC_MAGIC_V2: &[u8] = b"AETHER-CHAT-EXPORT-ENC-V2";
 const ENC_CHUNK_BYTES: usize = 256 * 1024;
 /// `nonce (12) || tag (16)` overhead of one sealed chunk.
 const ENC_FRAME_OVERHEAD: usize = 28;
@@ -123,9 +127,15 @@ impl EncryptedInnerKind {
     }
 }
 
-fn enc_aad(salt: &[u8; 16], kind: EncryptedInnerKind, seq: u64, is_final: bool) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(ENC_MAGIC.len() + 16 + 1 + 8 + 1);
-    aad.extend_from_slice(ENC_MAGIC);
+fn enc_aad(
+    magic: &[u8],
+    salt: &[u8; 16],
+    kind: EncryptedInnerKind,
+    seq: u64,
+    is_final: bool,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(magic.len() + 16 + 1 + 8 + 1);
+    aad.extend_from_slice(magic);
     aad.extend_from_slice(salt);
     aad.push(kind.code());
     aad.extend_from_slice(&seq.to_be_bytes());
@@ -165,8 +175,9 @@ fn encrypt_export_file(
     SysRng
         .try_fill_bytes(&mut salt)
         .map_err(|error| format!("OS random source unavailable: {error}"))?;
-    let key = derive_store_key(passphrase, &salt).map_err(|error| error.to_string())?;
-    writer.write_all(ENC_MAGIC).map_err(|e| e.to_string())?;
+    let key = aether_crypto::derive_passphrase_key(passphrase, &salt)
+        .map_err(|error| error.to_string())?;
+    writer.write_all(ENC_MAGIC_V2).map_err(|e| e.to_string())?;
     writer.write_all(&salt).map_err(|e| e.to_string())?;
     writer
         .write_all(&[kind.code()])
@@ -189,7 +200,7 @@ fn encrypt_export_file(
         let ciphertext = aether_crypto::aead::encrypt(
             &key,
             &buffer[..filled],
-            &enc_aad(&salt, kind, seq, false),
+            &enc_aad(ENC_MAGIC_V2, &salt, kind, seq, false),
         )
         .map_err(|error| error.to_string())?;
         let len = u32::try_from(ciphertext.len()).expect("chunk frame fits u32");
@@ -203,8 +214,9 @@ fn encrypt_export_file(
         }
     }
     zeroize::Zeroize::zeroize(&mut *buffer);
-    let ciphertext = aether_crypto::aead::encrypt(&key, &[], &enc_aad(&salt, kind, seq, true))
-        .map_err(|error| error.to_string())?;
+    let ciphertext =
+        aether_crypto::aead::encrypt(&key, &[], &enc_aad(ENC_MAGIC_V2, &salt, kind, seq, true))
+            .map_err(|error| error.to_string())?;
     let len = u32::try_from(ciphertext.len()).expect("chunk frame fits u32");
     writer
         .write_all(&len.to_be_bytes())
@@ -229,9 +241,13 @@ fn decrypt_export_file(
     reader
         .read_exact(&mut magic)
         .map_err(|_| FAIL.to_string())?;
-    if magic != ENC_MAGIC {
+    let magic: &'static [u8] = if magic == ENC_MAGIC_V2 {
+        ENC_MAGIC_V2
+    } else if magic == ENC_MAGIC {
+        ENC_MAGIC
+    } else {
         return Err(FAIL.to_string());
-    }
+    };
     let mut salt = [0_u8; 16];
     reader.read_exact(&mut salt).map_err(|_| FAIL.to_string())?;
     let mut kind_byte = [0_u8; 1];
@@ -239,7 +255,12 @@ fn decrypt_export_file(
         .read_exact(&mut kind_byte)
         .map_err(|_| FAIL.to_string())?;
     let kind = EncryptedInnerKind::from_code(kind_byte[0]).ok_or_else(|| FAIL.to_string())?;
-    let key = derive_store_key(passphrase, &salt).map_err(|error| error.to_string())?;
+    let key = if magic == ENC_MAGIC_V2 {
+        aether_crypto::derive_passphrase_key(passphrase, &salt)
+            .map_err(|error| error.to_string())?
+    } else {
+        derive_store_key(passphrase, &salt).map_err(|error| error.to_string())?
+    };
     let destination = scratch_dir.join(kind.file_name());
     let result = (|| -> Result<(), String> {
         let mut writer = std::io::BufWriter::new(
@@ -264,7 +285,7 @@ fn decrypt_export_file(
             let (plain, is_final) = match aether_crypto::aead::decrypt(
                 &key,
                 &ciphertext,
-                &enc_aad(&salt, kind, seq, false),
+                &enc_aad(magic, &salt, kind, seq, false),
             ) {
                 Ok(plain) => (Zeroizing::new(plain), false),
                 Err(_) => (
@@ -272,7 +293,7 @@ fn decrypt_export_file(
                         aether_crypto::aead::decrypt(
                             &key,
                             &ciphertext,
-                            &enc_aad(&salt, kind, seq, true),
+                            &enc_aad(magic, &salt, kind, seq, true),
                         )
                         .map_err(|_| FAIL.to_string())?,
                     ),
@@ -1239,7 +1260,7 @@ mod encrypted_export_tests {
         .into_bytes();
         let (dir, sealed) = round_trip(EncryptedInnerKind::Text, &plain);
         let sealed_bytes = std::fs::read(&sealed).unwrap();
-        assert!(sealed_bytes.starts_with(ENC_MAGIC));
+        assert!(sealed_bytes.starts_with(ENC_MAGIC_V2));
         assert!(
             !sealed_bytes
                 .windows(plain.len().min(64))
@@ -1264,7 +1285,7 @@ mod encrypted_export_tests {
         assert!(!dir.path().join(CHAT_EXPORT_BUNDLE_FILE_NAME).exists());
         // Tamper with the inner-kind byte: AAD-bound, fails.
         let mut bytes = std::fs::read(&sealed).unwrap();
-        let kind_at = ENC_MAGIC.len() + 16;
+        let kind_at = ENC_MAGIC_V2.len() + 16;
         bytes[kind_at] = EncryptedInnerKind::Text.code();
         let tampered = dir.path().join("tampered.aetherenc");
         std::fs::write(&tampered, &bytes).unwrap();

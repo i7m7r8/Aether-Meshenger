@@ -19,10 +19,13 @@
 //!   any media exists, so pending states say exactly that
 //!   and that media is not connected yet.
 //! - A connected 1:1 call is DTLS-SRTP with the DTLS
-//!   fingerprint bound into the signed signalling; the
-//!   identity claim still depends on the safety-number
-//!   comparison, so verified and unverified read
-//!   differently.
+//!   fingerprint bound into the signed signalling, plus
+//!   post-quantum `SFrame` media sealing when the peer
+//!   negotiated it (`pq_media` — the label names it only
+//!   while actually armed, never for a plain-DTLS call
+//!   with an older peer); the identity claim still
+//!   depends on the safety-number comparison, so
+//!   verified and unverified read differently.
 //! - A group call claims end-to-end (`SFrame`) media
 //!   encryption only while a media key is held for the
 //!   live session; before that it names the per-leg
@@ -48,8 +51,9 @@ pub enum CallSecurityPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallSecurityKind {
     /// 1:1 call; `verified` is the stored safety-number
-    /// comparison flag for this peer.
-    Direct { verified: bool },
+    /// comparison flag for this peer, `pq_media` whether
+    /// direct post-quantum media sealing is armed.
+    Direct { verified: bool, pq_media: bool },
     /// Group call; `sframe_armed` is whether a media key
     /// is held for the live session (`SFrame` sealing on).
     Group { sframe_armed: bool },
@@ -69,17 +73,17 @@ pub fn call_security_status(
         CallSecurityPhase::Pending => (
             "pending",
             match (bn, kind) {
-                (false, CallSecurityKind::Direct { verified: true }) => {
+                (false, CallSecurityKind::Direct { verified: true, .. }) => {
                     "Encrypted signalling · verified contact · media not connected yet".to_string()
                 }
-                (true, CallSecurityKind::Direct { verified: true }) => {
+                (true, CallSecurityKind::Direct { verified: true, .. }) => {
                     "এনক্রিপ্ট করা সিগন্যালিং · যাচাইকৃত যোগাযোগ · মিডিয়া এখনো সংযুক্ত হয়নি".to_string()
                 }
-                (false, CallSecurityKind::Direct { verified: false }) => {
+                (false, CallSecurityKind::Direct { verified: false, .. }) => {
                     "Encrypted signalling · identity not verified · media not connected yet"
                         .to_string()
                 }
-                (true, CallSecurityKind::Direct { verified: false }) => {
+                (true, CallSecurityKind::Direct { verified: false, .. }) => {
                     "এনক্রিপ্ট করা সিগন্যালিং · পরিচয় যাচাই হয়নি · মিডিয়া এখনো সংযুক্ত হয়নি".to_string()
                 }
                 (false, CallSecurityKind::Group { .. }) => {
@@ -91,20 +95,86 @@ pub fn call_security_status(
             },
         ),
         CallSecurityPhase::Connected => match (bn, kind) {
-            (false, CallSecurityKind::Direct { verified: true }) => (
+            (
+                false,
+                CallSecurityKind::Direct {
+                    verified: true,
+                    pq_media: true,
+                },
+            ) => (
+                "verified",
+                "End-to-end encrypted · post-quantum media · safety number verified".to_string(),
+            ),
+            (
+                true,
+                CallSecurityKind::Direct {
+                    verified: true,
+                    pq_media: true,
+                },
+            ) => (
+                "verified",
+                "এন্ড-টু-এন্ড এনক্রিপ্টেড · পোস্ট-কোয়ান্টাম মিডিয়া · সেফটি নম্বর যাচাইকৃত".to_string(),
+            ),
+            (
+                false,
+                CallSecurityKind::Direct {
+                    verified: true,
+                    pq_media: false,
+                },
+            ) => (
                 "verified",
                 "End-to-end encrypted · safety number verified".to_string(),
             ),
-            (true, CallSecurityKind::Direct { verified: true }) => (
+            (
+                true,
+                CallSecurityKind::Direct {
+                    verified: true,
+                    pq_media: false,
+                },
+            ) => (
                 "verified",
                 "এন্ড-টু-এন্ড এনক্রিপ্টেড · সেফটি নম্বর যাচাইকৃত".to_string(),
             ),
-            (false, CallSecurityKind::Direct { verified: false }) => (
+            (
+                false,
+                CallSecurityKind::Direct {
+                    verified: false,
+                    pq_media: true,
+                },
+            ) => (
+                "unverified",
+                "End-to-end encrypted · post-quantum media · identity not verified — compare the safety number"
+                    .to_string(),
+            ),
+            (
+                true,
+                CallSecurityKind::Direct {
+                    verified: false,
+                    pq_media: true,
+                },
+            ) => (
+                "unverified",
+                "এন্ড-টু-এন্ড এনক্রিপ্টেড · পোস্ট-কোয়ান্টাম মিডিয়া · পরিচয় যাচাই হয়নি — সেফটি নম্বর মেলান"
+                    .to_string(),
+            ),
+            (
+                false,
+                CallSecurityKind::Direct {
+                    verified: false,
+                    pq_media: false,
+                },
+            ) => (
                 "unverified",
                 "End-to-end encrypted · identity not verified — compare the safety number"
                     .to_string(),
             ),
-            (true, CallSecurityKind::Direct { verified: false }) => (
+            (
+                true,
+                CallSecurityKind::Direct {
+                    verified: false,
+                    pq_media: false,
+                },
+            ) => (
                 "unverified",
                 "এন্ড-টু-এন্ড এনক্রিপ্টেড · পরিচয় যাচাই হয়নি — সেফটি নম্বর মেলান".to_string(),
             ),
@@ -148,7 +218,10 @@ mod tests {
             let (code, text) = call_security_status(
                 bn,
                 CallSecurityPhase::None,
-                CallSecurityKind::Direct { verified: true },
+                CallSecurityKind::Direct {
+                    verified: true,
+                    pq_media: false,
+                },
             );
             assert_eq!(code, "");
             assert_eq!(text.len(), 0);
@@ -159,8 +232,14 @@ mod tests {
     fn pending_never_claims_media_encryption() {
         for bn in [false, true] {
             for kind in [
-                CallSecurityKind::Direct { verified: true },
-                CallSecurityKind::Direct { verified: false },
+                CallSecurityKind::Direct {
+                    verified: true,
+                    pq_media: false,
+                },
+                CallSecurityKind::Direct {
+                    verified: false,
+                    pq_media: false,
+                },
                 CallSecurityKind::Group { sframe_armed: true },
             ] {
                 let (code, text) = call_security_status(bn, CallSecurityPhase::Pending, kind);
@@ -176,25 +255,53 @@ mod tests {
         let (code, text) = call_security_status(
             false,
             CallSecurityPhase::Connected,
-            CallSecurityKind::Direct { verified: true },
+            CallSecurityKind::Direct {
+                verified: true,
+                pq_media: false,
+            },
         );
         assert_eq!(code, "verified");
         assert!(text.contains("safety number verified"), "{text}");
         let (code, text) = call_security_status(
             false,
             CallSecurityPhase::Connected,
-            CallSecurityKind::Direct { verified: false },
+            CallSecurityKind::Direct {
+                verified: false,
+                pq_media: false,
+            },
         );
         assert_eq!(code, "unverified");
         assert!(text.contains("not verified"), "{text}");
         let (code, text) = call_security_status(
             true,
             CallSecurityPhase::Connected,
-            CallSecurityKind::Direct { verified: false },
+            CallSecurityKind::Direct {
+                verified: false,
+                pq_media: false,
+            },
         );
         assert_eq!(code, "unverified");
         assert!(text.contains("যাচাই হয়নি"), "{text}");
         assert!(!text.contains("not verified"), "{text}");
+        // Post-quantum media is named only while armed.
+        let (_, text) = call_security_status(
+            false,
+            CallSecurityPhase::Connected,
+            CallSecurityKind::Direct {
+                verified: true,
+                pq_media: true,
+            },
+        );
+        assert!(text.contains("post-quantum media"), "{text}");
+        let (_, text) = call_security_status(
+            false,
+            CallSecurityPhase::Connected,
+            CallSecurityKind::Direct {
+                verified: true,
+                pq_media: false,
+            },
+        );
+        assert!(!text.contains("post-quantum"), "{text}");
     }
 
     #[test]
