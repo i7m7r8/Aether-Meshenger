@@ -11,6 +11,7 @@ zeroize = { workspace = true }
 aether-crypto = { path = "../aether-crypto" }
 aether-p2p = { path = "../aether-p2p" }
 aether-store = { path = "../aether-store" }
+anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
