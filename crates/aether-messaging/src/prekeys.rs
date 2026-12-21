@@ -31,11 +31,14 @@
 //! the hybrid signature ~3.4 KiB, so a bundle with 20 one-time
 //! prekeys is ~32 KiB. That does **not** fit a mainline DHT mutable
 //! item (BEP 44 values are ~1 KiB), and this module does not pretend
-//! otherwise. The DHT's job here is rendezvous only (below): it
-//! tells a contact where to find you this epoch, while you are
-//! online. The bundle itself travels only over the direct peer
-//! connection that rendezvous enables — online-only, never
-//! published to the DHT or deposited for later fetch.
+//! otherwise. A full bundle with one-time prekeys therefore
+//! travels only over the direct peer connection rendezvous
+//! enables. The one exception (2026-12-21, CGNAT first contact):
+//! a *signed-only* bundle (no one-time prekeys, ~8.6 KiB) is
+//! published chunked over BEP 44 as the identity record in
+//! `crate::first_contact_dht`, so a requester who cannot dial
+//! can still encapsulate and deposit a sealed contact request.
+//! Sessions from that record are flagged signed-only.
 //!
 //! One-time prekey allocation matters: if the same bundle copy is
 //! handed to two initiators, both may pick the same one-time
@@ -76,7 +79,8 @@
 //!
 //! Wired end to end: the DHT half is `crate::prekey_dht` over
 //! `aether_p2p::rendezvous` (rotating-infohash announce/lookup
-//! for online peers only; no advertisement record is stored),
+//! for online peers) plus `crate::first_contact_dht` (chunked
+//! signed-only identity record + sealed first-contact deposit),
 //! the app lifecycle (`aether-app` `rendezvous_app`) drives
 //! announce timers,
 //! bundle fetch over the direct connection, and encapsulation at
@@ -1127,7 +1131,8 @@ fn read_stored_signed(reader: &mut Reader<'_>) -> Result<StoredSignedPrekey> {
 /// What a rendezvous announcement is for. Purposes are
 /// domain-separated, so announcing presence does not reveal the
 /// prekey rendezvous point, and vice versa. There is no mailbox
-/// purpose: Aether is online-only.
+/// rendezvous purpose: mailbox/first-contact records are BEP 44
+/// items, not announce infohashes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RendezvousPurpose {
     /// "I am online at this address" presence announcement.

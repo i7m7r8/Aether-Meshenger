@@ -34,9 +34,11 @@ pub mod channels_v2;
 pub mod chat_export;
 pub mod chat_organization;
 pub mod contact;
+pub mod conversation_dag;
 pub mod cover;
 pub mod delete;
 pub mod delivery_planner;
+pub mod device_membership_dht;
 pub mod dht_mailbox;
 pub mod dht_seed_keeper;
 pub mod dht_storage_check;
@@ -45,6 +47,7 @@ pub mod drafts;
 pub mod edit;
 pub mod envelope;
 pub mod ephemeral_room;
+pub mod first_contact_dht;
 pub mod folders;
 pub mod forward;
 pub mod group;
@@ -79,7 +82,11 @@ pub mod sos;
 pub mod sos_mailbox;
 pub mod stories;
 pub mod story_dht_mailbox;
+pub mod swarm_transport;
+pub mod sync_watermark;
 pub mod transfer;
+pub mod transfer_control;
+pub mod trust;
 pub mod types;
 pub mod typing;
 pub mod unread_reminders;
@@ -218,9 +225,18 @@ pub use stories::{
     StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy,
     StoryReply, StoryRing, story_chunk_b64, story_chunk_bytes,
 };
+pub use sync_watermark::{
+    MAX_SYNC_DEVICE_ID_LEN, MAX_SYNC_TRACKED_DEVICES, SyncDomain, SyncPlan, SyncWatermarkBook,
+};
 pub use transfer::{
     CHUNK_SIZE, Chunk, ChunkReader, DownloadState, FileTransfer, Reassembler, ResumeState,
     TransferProgress, chunk_media, reassemble_media, reassemble_media_to_writer,
+};
+pub use trust::{
+    DeviceDecision, DeviceListOutcome, DiscardReason, MAX_REVOKED_DEVICES_PER_IDENTITY,
+    MAX_TRUST_FINGERPRINT_LEN, MAX_TRUST_ID_LEN, MAX_TRUST_RECORDS, ObserveOutcome,
+    RequestAdmission, RevokedDevice, TRUST_REQUEST_MAX_FUTURE_SKEW_MILLIS, TrustBook, TrustLevel,
+    TrustRecord,
 };
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,

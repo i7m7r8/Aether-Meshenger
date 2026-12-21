@@ -1,0 +1,1693 @@
+//! First-contact DHT bootstrap: signed identity/prekey record +
+//! sealed contact-request deposit on the public mainline DHT
+//! (BEP 44 chunked records), so two phones behind hard CGNAT
+//! can establish a session with **no direct dial and no
+//! volunteer relay**.
+//!
+//! # Why this exists
+//!
+//! An invite carries only the endpoint id and the identity
+//! fingerprint — no keys. Before this module, identity exchange
+//! and the Noise/PQXDH handshake needed a live dial (or a third
+//! volunteer relay), and the contact request is ratchet-encrypted
+//! so it cannot precede the session. A CGNAT pair with no
+//! volunteer therefore never exchanged keys, never handshaked,
+//! and the request sat queued forever ("DIAL_FAILED — dial to
+//! peer failed") while both phones showed DHT Connected. The
+//! pairwise DHT mailbox cannot help pre-session: its secret is
+//! the session handshake hash.
+//!
+//! # Design
+//!
+//! Two record families, both chunked over BEP 44 mutable items
+//! (values ≤ [`MAX_RECORD_VALUE_BYTES`]) under slot keys derived
+//! deterministically from the owner's identity fingerprint +
+//! kind + daily epoch + slot + chunk index. Anyone who knows a
+//! fingerprint can derive the slots — that is the point: the
+//! requester knows nothing else. Slot keys are therefore public
+//! knowledge and authenticate nothing; authenticity is inner:
+//!
+//! 1. **Identity record** (owner-published, refreshed while
+//!    online): the owner's *signed-only* prekey bundle (identity
+//!    keys + signed prekey, no one-time prekeys — a public bundle
+//!    cannot allocate one-time prekeys per requester, so the
+//!    session is flagged signed-only, never silent) plus the
+//!    endpoint id, hybrid-signed by the owner. A fetcher verifies
+//!    the bundle signature, that the bundle fingerprint equals
+//!    the invite fingerprint, and freshness before encapsulating.
+//! 2. **Inbox deposit** (requester-published into one of
+//!    [`INBOX_SLOTS`] slots of the recipient, chosen by
+//!    sender/recipient fingerprint hash so retries overwrite the
+//!    sender's own slot): a sealed payload carrying the sender's
+//!    public identity, endpoint id, the handshake Initiate frame
+//!    (with its PQXDH prekey trailer) and the contact-request
+//!    frame JSON. Sealed under a fresh encapsulation to the
+//!    recipient's signed prekey (separate from the session
+//!    trailer encapsulation), hybrid-signed by the sender inside
+//!    the seal. The recipient polls its own slots, unseals,
+//!    verifies, installs the responder session via the normal
+//!    `accept_session` path, surfaces the contact request through
+//!    the normal contact gate, and deposits the Respond frame
+//!    back into the requester's inbox (sealed to the requester's
+//!    identity KEM key) so the requester completes the session
+//!    with no dial either. After that both sides hold the
+//!    handshake hash and the ordinary pairwise mailbox carries
+//!    the request/accept/message traffic.
+//!
+//! # Honest limits
+//!
+//! - Slot squatting: anyone knowing a fingerprint can publish
+//!   garbage into its slots with a newer seq. Garbage fails the
+//!   inner signature/hash checks and is reported `Invalid`, never
+//!   trusted; daily epoch rotation bounds a squat to the current
+//!   epoch and fetch/poll always also tries the previous epoch.
+//!   A determined squatter who re-squats every epoch can deny
+//!   this bootstrap path (availability only — never impersonate:
+//!   the identity record must verify against the invite
+//!   fingerprint and deposits must unseal + verify). Direct dial
+//!   and volunteer relay remain parallel paths.
+//! - DHT retention is best-effort: records churn out within
+//!   hours. The owner republishes the identity record while
+//!   online; the requester republishes its deposit while the
+//!   request is pending. A deposit whose sender goes offline for
+//!   good and whose recipient returns after the epoch window
+//!   (current + previous day) is gone — the request then needs
+//!   the sender back online, exactly like a Signal prekey fetch
+//!   against a dead server, except there is no server.
+//! - Privacy: publishing an identity record reveals the owner's
+//!   identity keys + endpoint id to anyone who learns the
+//!   fingerprint (they could already confirm presence via
+//!   rendezvous announce), and deposit timing/sizes are visible
+//!   to storing nodes. Deposit contents are sealed; the sender's
+//!   identity is inside the seal, not in the clear. Nothing here
+//!   runs with DHT discovery off in Settings.
+//! - Spam: anyone can seal garbage to a signed prekey; the
+//!   recipient spends one decapsulation + AEAD open per deposit
+//!   slot per poll. Bounded by [`INBOX_SLOTS`] × 2 epochs and
+//!   deposit-id dedupe in the app; a deposit that unseals still
+//!   faces the blocked check and the contact-request gate
+//!   (pending-incoming until the user accepts).
+
+use std::time::Duration;
+
+use aether_crypto::aead::{decrypt, derive_key, encrypt};
+use aether_crypto::kem::HybridKemPublicKey;
+use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
+use aether_crypto::{Identity, PublicIdentity};
+use aether_p2p::{
+    HandshakeFrame, MAX_RECORD_VALUE_BYTES, RecordLookup, RecordReceipt, RendezvousDht,
+};
+use ed25519_dalek::SigningKey;
+use futures::stream::{FuturesUnordered, StreamExt};
+use zeroize::Zeroizing;
+
+use crate::prekeys::{PrekeyBundle, PrekeyEncapsulation, encapsulate_to_bundle};
+
+/// Slot-key epoch: records rotate daily; fetch/poll tries the
+/// current and previous epoch.
+pub const FIRST_CONTACT_EPOCH_MILLIS: u64 = 24 * 60 * 60 * 1000;
+/// Inbox slots per recipient per epoch. A sender's slot is a
+/// deterministic hash of the sender/recipient fingerprint pair,
+/// so distinct senders spread and one sender's retries overwrite
+/// its own deposit instead of flooding slots.
+pub const INBOX_SLOTS: u8 = 8;
+/// Deposit lifetime. The sender republishes into the current
+/// epoch while pending; past this the deposit is refused.
+pub const DEPOSIT_TTL_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Identity-record lifetime cap (the signed prekey's own expiry
+/// may cut it shorter). The owner republishes while online.
+pub const IDENTITY_RECORD_TTL_MILLIS: u64 = 2 * 24 * 60 * 60 * 1000;
+/// Clock skew tolerated on record/deposit timestamps.
+pub const FIRST_CONTACT_MAX_SKEW_MILLIS: u64 = 5 * 60 * 1000;
+/// Largest chunked-record payload accepted (identity record
+/// ~13 KiB, deposit ~16 KiB; the bound stops a squatter manifest
+/// claiming megabytes of chunk fetches).
+pub const MAX_FIRST_CONTACT_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Concurrent BEP 44 chunk operations in flight.
+const DHT_WINDOW: usize = 8;
+
+const MANIFEST_MAGIC: &[u8; 6] = b"AEFC01";
+const IDENTITY_MAGIC: &[u8; 6] = b"AEFI01";
+const DEPOSIT_MAGIC: &[u8; 6] = b"AEFD01";
+const PLAINTEXT_MAGIC: &[u8; 6] = b"AEFP01";
+const VERSION: u8 = 1;
+const SLOT_CONTEXT: &str = "aether first contact slot v1";
+const IDENTITY_SIGNATURE_DOMAIN: &[u8] = b"aether first contact identity record v1";
+const DEPOSIT_SIGNATURE_DOMAIN: &[u8] = b"aether first contact deposit v1";
+const DEPOSIT_SEAL_INFO: &[u8] = b"aether first contact deposit seal v1";
+/// Serialised hybrid signature length (Ed25519 + ML-DSA-65).
+const SIGNATURE_LEN: usize = 3_373;
+/// Longest endpoint id / contact JSON accepted in a deposit.
+const MAX_ENDPOINT_ID_BYTES: usize = 128;
+const MAX_CONTACT_JSON_BYTES: usize = 64 * 1024;
+
+/// Errors from first-contact DHT operations.
+#[derive(Debug, thiserror::Error)]
+pub enum FirstContactError {
+    /// Caller input or a fetched record failed validation.
+    #[error("invalid first-contact data: {0}")]
+    Invalid(String),
+    /// Sealing/unsealing or signature verification failed.
+    #[error("first-contact crypto failed: {0}")]
+    Crypto(String),
+    /// The DHT operation itself failed.
+    #[error("first-contact DHT transport failed: {0}")]
+    Transport(String),
+}
+
+/// Result type for this module.
+pub type Result<T> = std::result::Result<T, FirstContactError>;
+
+fn invalid(message: impl Into<String>) -> FirstContactError {
+    FirstContactError::Invalid(message.into())
+}
+
+impl From<aether_p2p::P2pError> for FirstContactError {
+    fn from(error: aether_p2p::P2pError) -> Self {
+        Self::Transport(error.to_string())
+    }
+}
+
+impl From<aether_crypto::CryptoError> for FirstContactError {
+    fn from(error: aether_crypto::CryptoError) -> Self {
+        Self::Crypto(error.to_string())
+    }
+}
+
+impl From<crate::prekeys::PrekeyError> for FirstContactError {
+    fn from(error: crate::prekeys::PrekeyError) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
+/// Epoch index for `now_millis`.
+#[must_use]
+pub fn first_contact_epoch(now_millis: u64) -> u64 {
+    now_millis / FIRST_CONTACT_EPOCH_MILLIS
+}
+
+/// Parse a 64-hex identity fingerprint into its 32 bytes.
+fn fingerprint_bytes(fingerprint_hex: &str) -> Result<[u8; 32]> {
+    let hex = fingerprint_hex.trim().to_ascii_lowercase();
+    if hex.len() != 64 {
+        return Err(invalid("fingerprint must be 64 hex chars"));
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| invalid("fingerprint is not hex"))?;
+    }
+    Ok(out)
+}
+
+/// Which record family a chunked slot set belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstContactRecordKind {
+    /// Owner-published signed identity/prekey record (slot 0).
+    Identity,
+    /// Sender-published sealed deposit in a recipient inbox slot.
+    Inbox,
+    /// Owner-published signed device-membership record (slot 0):
+    /// current device ids + primary flag only, so peers learn
+    /// link/revocation with no live session (Jami device
+    /// announce / revocation-list mechanism). See
+    /// [`crate::device_membership_dht`].
+    Devices,
+}
+
+impl FirstContactRecordKind {
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Identity => 1,
+            Self::Inbox => 2,
+            Self::Devices => 3,
+        }
+    }
+    fn from_byte(byte: u8) -> Result<Self> {
+        match byte {
+            1 => Ok(Self::Identity),
+            2 => Ok(Self::Inbox),
+            3 => Ok(Self::Devices),
+            other => Err(invalid(format!(
+                "unknown first-contact record kind {other}"
+            ))),
+        }
+    }
+}
+
+/// BEP 44 signing seed for one chunk slot. Publicly derivable
+/// from the fingerprint by design (see module docs); the inner
+/// signatures are the authentication.
+fn slot_seed(
+    fingerprint: &[u8; 32],
+    kind: FirstContactRecordKind,
+    epoch: u64,
+    slot: u8,
+    chunk_index: u16,
+) -> Zeroizing<[u8; 32]> {
+    let mut material = Vec::with_capacity(32 + 1 + 8 + 1 + 2);
+    material.extend_from_slice(fingerprint);
+    material.push(kind.to_byte());
+    material.extend_from_slice(&epoch.to_be_bytes());
+    material.push(slot);
+    material.extend_from_slice(&chunk_index.to_be_bytes());
+    Zeroizing::new(blake3::derive_key(SLOT_CONTEXT, &material))
+}
+
+fn slot_public_key(
+    fingerprint: &[u8; 32],
+    kind: FirstContactRecordKind,
+    epoch: u64,
+    slot: u8,
+    chunk_index: u16,
+) -> [u8; 32] {
+    SigningKey::from_bytes(&slot_seed(fingerprint, kind, epoch, slot, chunk_index))
+        .verifying_key()
+        .to_bytes()
+}
+
+/// Manifest describing one chunked payload (the chunk-0 value).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkManifest {
+    /// Record family.
+    pub kind: FirstContactRecordKind,
+    /// Inbox slot (0 for identity records).
+    pub slot: u8,
+    /// Epoch the record was published under.
+    pub epoch: u64,
+    /// Total payload length.
+    pub total_len: u32,
+    /// Payload chunk records (indexes 1..=chunk_count).
+    pub chunk_count: u16,
+    /// When sealed/built, Unix millis.
+    pub created_millis: u64,
+    /// When the record stops being valid, Unix millis.
+    pub expires_millis: u64,
+    /// BLAKE3 of the whole payload.
+    pub payload_hash: [u8; 32],
+}
+
+impl ChunkManifest {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(71);
+        out.extend_from_slice(MANIFEST_MAGIC);
+        out.push(VERSION);
+        out.push(self.kind.to_byte());
+        out.push(self.slot);
+        out.extend_from_slice(&self.epoch.to_be_bytes());
+        out.extend_from_slice(&self.total_len.to_be_bytes());
+        out.extend_from_slice(&self.chunk_count.to_be_bytes());
+        out.extend_from_slice(&self.created_millis.to_be_bytes());
+        out.extend_from_slice(&self.expires_millis.to_be_bytes());
+        out.extend_from_slice(&self.payload_hash);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 71 || &bytes[..6] != MANIFEST_MAGIC || bytes[6] != VERSION {
+            return Err(invalid("bad first-contact manifest magic/version/length"));
+        }
+        let read_u64 = |range: std::ops::Range<usize>| {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&bytes[range]);
+            u64::from_be_bytes(buf)
+        };
+        let mut payload_hash = [0u8; 32];
+        payload_hash.copy_from_slice(&bytes[39..71]);
+        let manifest = Self {
+            kind: FirstContactRecordKind::from_byte(bytes[7])?,
+            slot: bytes[8],
+            epoch: read_u64(9..17),
+            total_len: u32::from_be_bytes([bytes[17], bytes[18], bytes[19], bytes[20]]),
+            chunk_count: u16::from_be_bytes([bytes[21], bytes[22]]),
+            created_millis: read_u64(23..31),
+            expires_millis: read_u64(31..39),
+            payload_hash,
+        };
+        // Geometry cross-check before any chunk fetch: counts
+        // must exactly cover the length, the length is bounded,
+        // and the lifetime is sane. A squatter manifest claiming
+        // a huge payload must not turn into a fetch storm.
+        let expected_chunks = (manifest.total_len as usize).div_ceil(MAX_RECORD_VALUE_BYTES);
+        if manifest.total_len == 0
+            || manifest.total_len as usize > MAX_FIRST_CONTACT_PAYLOAD_BYTES
+            || manifest.chunk_count as usize != expected_chunks
+            || manifest.expires_millis <= manifest.created_millis
+            || manifest.expires_millis - manifest.created_millis
+                > DEPOSIT_TTL_MILLIS.max(IDENTITY_RECORD_TTL_MILLIS)
+        {
+            return Err(invalid("first-contact manifest geometry inconsistent"));
+        }
+        Ok(manifest)
+    }
+
+    /// Whether live at `now_millis` (with skew tolerance).
+    #[must_use]
+    pub fn is_live(&self, now_millis: u64) -> bool {
+        self.expires_millis > now_millis
+            && self.created_millis <= now_millis.saturating_add(FIRST_CONTACT_MAX_SKEW_MILLIS)
+    }
+}
+
+/// Split a payload into (manifest value, chunk values).
+fn encode_chunk_values(
+    kind: FirstContactRecordKind,
+    slot: u8,
+    epoch: u64,
+    payload: &[u8],
+    created_millis: u64,
+    expires_millis: u64,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    if payload.is_empty() || payload.len() > MAX_FIRST_CONTACT_PAYLOAD_BYTES {
+        return Err(invalid("first-contact payload size out of range"));
+    }
+    let chunks: Vec<Vec<u8>> = payload
+        .chunks(MAX_RECORD_VALUE_BYTES)
+        .map(<[u8]>::to_vec)
+        .collect();
+    let manifest = ChunkManifest {
+        kind,
+        slot,
+        epoch,
+        total_len: u32::try_from(payload.len()).map_err(|_| invalid("payload too large"))?,
+        chunk_count: u16::try_from(chunks.len()).map_err(|_| invalid("too many chunks"))?,
+        created_millis,
+        expires_millis,
+        payload_hash: *blake3::hash(payload).as_bytes(),
+    };
+    Ok((manifest.encode(), chunks))
+}
+
+/// Reassemble + hash-verify a payload from its chunk values.
+fn decode_chunk_values(manifest: &ChunkManifest, chunks: &[Vec<u8>]) -> Result<Vec<u8>> {
+    if chunks.len() != manifest.chunk_count as usize {
+        return Err(invalid("first-contact chunk count mismatch"));
+    }
+    let mut payload = Vec::with_capacity(manifest.total_len as usize);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let last = index + 1 == chunks.len();
+        if chunk.is_empty()
+            || chunk.len() > MAX_RECORD_VALUE_BYTES
+            || (!last && chunk.len() != MAX_RECORD_VALUE_BYTES)
+        {
+            return Err(invalid("first-contact chunk size inconsistent"));
+        }
+        payload.extend_from_slice(chunk);
+    }
+    if payload.len() != manifest.total_len as usize
+        || *blake3::hash(&payload).as_bytes() != manifest.payload_hash
+    {
+        return Err(invalid("first-contact payload hash mismatch"));
+    }
+    Ok(payload)
+}
+
+/// Publish one chunked record: chunks first (parallel window),
+/// manifest last as the commit point. `seq` is the publish
+/// millis; a republish must use a newer seq than any previous
+/// version of the same slots. Returns the weakest receipt
+/// (`stored_at == 0` = reached nobody, retry — never report as
+/// published).
+///
+/// # Errors
+/// Bad fingerprint/payload, or a chunk publish transport failure
+/// (manifest is then not published, so no dangling manifest
+/// points at chunks this attempt never stored).
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_chunked(
+    dht: &RendezvousDht,
+    fingerprint_hex: &str,
+    kind: FirstContactRecordKind,
+    slot: u8,
+    epoch: u64,
+    payload: &[u8],
+    created_millis: u64,
+    expires_millis: u64,
+    seq_millis: u64,
+) -> Result<RecordReceipt> {
+    let fingerprint = fingerprint_bytes(fingerprint_hex)?;
+    let (manifest_value, chunks) =
+        encode_chunk_values(kind, slot, epoch, payload, created_millis, expires_millis)?;
+    let seq = i64::try_from(seq_millis).map_err(|_| invalid("seq out of range"))?;
+    let mut weakest: Option<RecordReceipt> = None;
+    let mut note = |receipt: RecordReceipt| {
+        if weakest.is_none_or(|w| receipt.stored_at < w.stored_at) {
+            weakest = Some(receipt);
+        }
+    };
+    // Chunks in a sliding window: one slow storing node must not
+    // serialise the whole record behind it.
+    let mut pending = FuturesUnordered::new();
+    let mut next = 0usize;
+    loop {
+        while next < chunks.len() && pending.len() < DHT_WINDOW {
+            let index = next;
+            next += 1;
+            let seed = slot_seed(
+                &fingerprint,
+                kind,
+                epoch,
+                slot,
+                u16::try_from(index + 1).map_err(|_| invalid("chunk index overflow"))?,
+            );
+            let value = chunks[index].clone();
+            pending.push(async move { dht.publish_record(&seed, None, &value, seq).await });
+        }
+        match pending.next().await {
+            Some(Ok(receipt)) => note(receipt),
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        }
+    }
+    let manifest_seed = slot_seed(&fingerprint, kind, epoch, slot, 0);
+    let receipt = dht
+        .publish_record(&manifest_seed, None, &manifest_value, seq)
+        .await?;
+    note(receipt);
+    Ok(weakest.expect("at least the manifest receipt"))
+}
+
+/// Outcome of fetching one chunked record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChunkedFetch {
+    /// Verified payload (hash-checked; inner signature checks
+    /// are the caller's layer).
+    Found {
+        /// The manifest that described the payload.
+        manifest: ChunkManifest,
+        /// Payload bytes.
+        payload: Vec<u8>,
+    },
+    /// DHT answered: no record in this slot/epoch.
+    NotFound,
+    /// Bytes present but failed validation (squatter garbage,
+    /// expired, incomplete chunks) — distinct from absent.
+    Invalid,
+    /// No answer in time; says nothing about existence.
+    TimedOut,
+}
+
+/// Fetch one chunked record by fingerprint/kind/slot/epoch.
+///
+/// # Errors
+/// Only a malformed fingerprint; DHT outcomes are values.
+pub async fn fetch_chunked(
+    dht: &RendezvousDht,
+    fingerprint_hex: &str,
+    kind: FirstContactRecordKind,
+    slot: u8,
+    epoch: u64,
+    now_millis: u64,
+    timeout: Duration,
+) -> Result<ChunkedFetch> {
+    let fingerprint = fingerprint_bytes(fingerprint_hex)?;
+    let manifest_key = slot_public_key(&fingerprint, kind, epoch, slot, 0);
+    let manifest = match dht.lookup_record(&manifest_key, None, timeout).await {
+        RecordLookup::Found(record) => match ChunkManifest::decode(&record.value) {
+            Ok(manifest)
+                if manifest.kind == kind
+                    && manifest.slot == slot
+                    && manifest.epoch == epoch
+                    && manifest.is_live(now_millis) =>
+            {
+                manifest
+            }
+            _ => return Ok(ChunkedFetch::Invalid),
+        },
+        RecordLookup::NotFound => return Ok(ChunkedFetch::NotFound),
+        RecordLookup::TimedOut => return Ok(ChunkedFetch::TimedOut),
+    };
+    // Chunks in parallel; a missing chunk is an incomplete
+    // (invalid) record, a timed-out chunk is unknown.
+    let mut pending = FuturesUnordered::new();
+    for index in 0..manifest.chunk_count {
+        let key = slot_public_key(&fingerprint, kind, epoch, slot, index + 1);
+        pending.push(async move { (index, dht.lookup_record(&key, None, timeout).await) });
+    }
+    let mut chunks: Vec<Option<Vec<u8>>> = vec![None; manifest.chunk_count as usize];
+    let mut timed_out = false;
+    while let Some((index, outcome)) = pending.next().await {
+        match outcome {
+            RecordLookup::Found(record) => chunks[index as usize] = Some(record.value),
+            RecordLookup::NotFound => return Ok(ChunkedFetch::Invalid),
+            RecordLookup::TimedOut => timed_out = true,
+        }
+    }
+    if timed_out {
+        return Ok(ChunkedFetch::TimedOut);
+    }
+    let chunks: Vec<Vec<u8>> = chunks
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    match decode_chunk_values(&manifest, &chunks) {
+        Ok(payload) => Ok(ChunkedFetch::Found { manifest, payload }),
+        Err(_) => Ok(ChunkedFetch::Invalid),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity record
+// ---------------------------------------------------------------------------
+
+/// A verified owner identity record fetched from the DHT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityRecord {
+    /// Owner endpoint id (iroh) at publish time.
+    pub endpoint_id: String,
+    /// Signed-only prekey bundle (identity + signed prekey).
+    pub bundle: PrekeyBundle,
+    /// When built, Unix millis.
+    pub created_millis: u64,
+    /// When it stops being valid, Unix millis.
+    pub expires_millis: u64,
+}
+
+fn write_field(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(field);
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| invalid("truncated first-contact record"))?;
+        let slice = &self.bytes[self.offset..end];
+        self.offset = end;
+        Ok(slice)
+    }
+    fn magic(&mut self, magic: &[u8; 6]) -> Result<()> {
+        if self.take(6)? != magic || self.take(1)? != [VERSION] {
+            return Err(invalid("bad first-contact magic/version"));
+        }
+        Ok(())
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u64(&mut self) -> Result<u64> {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(self.take(8)?);
+        Ok(u64::from_be_bytes(buf))
+    }
+    fn field(&mut self, max_len: usize) -> Result<Vec<u8>> {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(self.take(4)?);
+        let len = u32::from_be_bytes(buf) as usize;
+        if len > max_len {
+            return Err(invalid("first-contact field too large"));
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+    fn field_exact(&mut self, len: usize) -> Result<Vec<u8>> {
+        let field = self.field(len)?;
+        if field.len() != len {
+            return Err(invalid("first-contact field has wrong length"));
+        }
+        Ok(field)
+    }
+    fn finish(&self) -> Result<()> {
+        if self.offset != self.bytes.len() {
+            return Err(invalid("trailing bytes in first-contact record"));
+        }
+        Ok(())
+    }
+}
+
+/// Build the identity-record payload for `identity` + its
+/// signed-only `bundle`. The bundle must belong to the identity,
+/// carry no one-time prekeys (a public record cannot allocate
+/// them per requester), and verify fresh at `now_millis`.
+///
+/// # Errors
+/// Bundle/identity mismatch, one-time prekeys present, stale
+/// bundle, or a bad endpoint id.
+pub fn build_identity_record(
+    identity: &Identity,
+    bundle: &PrekeyBundle,
+    endpoint_id: &str,
+    now_millis: u64,
+) -> Result<Vec<u8>> {
+    if endpoint_id.is_empty() || endpoint_id.len() > MAX_ENDPOINT_ID_BYTES {
+        return Err(invalid("endpoint id size out of range"));
+    }
+    if bundle.fingerprint() != identity.fingerprint() {
+        return Err(invalid("prekey bundle belongs to a different identity"));
+    }
+    if !bundle.one_time_prekeys.is_empty() {
+        return Err(invalid(
+            "identity record bundle must be signed-only (no one-time prekeys)",
+        ));
+    }
+    bundle.verify(now_millis, Some(&identity.fingerprint()))?;
+    let expires_millis = now_millis
+        .saturating_add(IDENTITY_RECORD_TTL_MILLIS)
+        .min(bundle.signed_prekey.expires_at_millis);
+    let bundle_bytes = bundle.to_bytes();
+    let mut signed = Vec::new();
+    signed.extend_from_slice(IDENTITY_SIGNATURE_DOMAIN);
+    write_field(&mut signed, endpoint_id.as_bytes());
+    signed.extend_from_slice(&now_millis.to_be_bytes());
+    signed.extend_from_slice(&expires_millis.to_be_bytes());
+    signed.extend_from_slice(blake3::hash(&bundle_bytes).as_bytes());
+    let signature = identity.sign(&signed).to_bytes();
+    let mut out = Vec::new();
+    out.extend_from_slice(IDENTITY_MAGIC);
+    out.push(VERSION);
+    write_field(&mut out, endpoint_id.as_bytes());
+    out.extend_from_slice(&now_millis.to_be_bytes());
+    out.extend_from_slice(&expires_millis.to_be_bytes());
+    write_field(&mut out, &bundle_bytes);
+    write_field(&mut out, &signature);
+    Ok(out)
+}
+
+/// Parse + verify an identity-record payload against the
+/// expected invite fingerprint. Never encapsulate to a bundle
+/// that has not passed this (or `PrekeyBundle::verify` with the
+/// same expected fingerprint).
+///
+/// # Errors
+/// Malformed record, fingerprint mismatch, expired record or
+/// bundle, one-time prekeys present, or signature failure.
+pub fn parse_identity_record(
+    bytes: &[u8],
+    expected_fingerprint: &str,
+    now_millis: u64,
+) -> Result<IdentityRecord> {
+    let mut reader = Reader::new(bytes);
+    reader.magic(IDENTITY_MAGIC)?;
+    let endpoint_id = String::from_utf8(reader.field(MAX_ENDPOINT_ID_BYTES)?)
+        .map_err(|_| invalid("endpoint id is not UTF-8"))?;
+    if endpoint_id.is_empty() {
+        return Err(invalid("empty endpoint id in identity record"));
+    }
+    let created_millis = reader.u64()?;
+    let expires_millis = reader.u64()?;
+    let bundle_bytes = reader.field(MAX_FIRST_CONTACT_PAYLOAD_BYTES)?;
+    let signature = reader.field_exact(SIGNATURE_LEN)?;
+    reader.finish()?;
+    if expires_millis <= now_millis
+        || created_millis > now_millis.saturating_add(FIRST_CONTACT_MAX_SKEW_MILLIS)
+        || expires_millis <= created_millis
+        || expires_millis - created_millis > IDENTITY_RECORD_TTL_MILLIS
+    {
+        return Err(invalid("identity record expired or not yet valid"));
+    }
+    let bundle = PrekeyBundle::from_bytes(&bundle_bytes)?;
+    if !bundle.one_time_prekeys.is_empty() {
+        return Err(invalid(
+            "identity record bundle carries one-time prekeys (refused)",
+        ));
+    }
+    bundle.verify(now_millis, Some(expected_fingerprint))?;
+    let mut signed = Vec::new();
+    signed.extend_from_slice(IDENTITY_SIGNATURE_DOMAIN);
+    write_field(&mut signed, endpoint_id.as_bytes());
+    signed.extend_from_slice(&created_millis.to_be_bytes());
+    signed.extend_from_slice(&expires_millis.to_be_bytes());
+    signed.extend_from_slice(blake3::hash(&bundle_bytes).as_bytes());
+    let verifying = HybridVerifyingKey::from_bytes(&bundle.identity.signing_public)?;
+    let signature = HybridSignature::from_bytes(&signature)?;
+    HybridSigningKeypair::verify(&verifying, &signed, &signature)?;
+    Ok(IdentityRecord {
+        endpoint_id,
+        bundle,
+        created_millis,
+        expires_millis,
+    })
+}
+
+/// Publish (or refresh) our identity record under the current
+/// epoch. Returns the weakest chunk receipt.
+///
+/// # Errors
+/// As [`build_identity_record`] / [`publish_chunked`].
+pub async fn publish_identity_record(
+    dht: &RendezvousDht,
+    identity: &Identity,
+    bundle: &PrekeyBundle,
+    endpoint_id: &str,
+    now_millis: u64,
+) -> Result<RecordReceipt> {
+    let payload = build_identity_record(identity, bundle, endpoint_id, now_millis)?;
+    let expires_millis = now_millis
+        .saturating_add(IDENTITY_RECORD_TTL_MILLIS)
+        .min(bundle.signed_prekey.expires_at_millis);
+    publish_chunked(
+        dht,
+        &identity.fingerprint(),
+        FirstContactRecordKind::Identity,
+        0,
+        first_contact_epoch(now_millis),
+        &payload,
+        now_millis,
+        expires_millis,
+        now_millis,
+    )
+    .await
+}
+
+/// Outcome of fetching a peer's identity record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityRecordFetch {
+    /// Verified record (bundle fingerprint == queried fingerprint).
+    Found(Box<IdentityRecord>),
+    /// No record in the current or previous epoch.
+    NotFound,
+    /// Records present but none verified (squatter/expired).
+    Invalid,
+    /// No conclusive answer in time.
+    TimedOut,
+}
+
+/// Fetch + verify the identity record for `fingerprint_hex`
+/// (current epoch, then previous). This is the prekey fetch a
+/// CGNAT requester runs instead of dialling: the returned
+/// bundle is verified against the invite fingerprint, so a
+/// squatter can deny but never impersonate.
+///
+/// # Errors
+/// Only a malformed fingerprint.
+pub async fn fetch_identity_record(
+    dht: &RendezvousDht,
+    fingerprint_hex: &str,
+    now_millis: u64,
+    timeout: Duration,
+) -> Result<IdentityRecordFetch> {
+    let epoch = first_contact_epoch(now_millis);
+    let mut saw_invalid = false;
+    let mut saw_timeout = false;
+    for candidate in [epoch, epoch.saturating_sub(1)] {
+        match fetch_chunked(
+            dht,
+            fingerprint_hex,
+            FirstContactRecordKind::Identity,
+            0,
+            candidate,
+            now_millis,
+            timeout,
+        )
+        .await?
+        {
+            ChunkedFetch::Found { payload, .. } => {
+                match parse_identity_record(&payload, fingerprint_hex, now_millis) {
+                    Ok(record) => return Ok(IdentityRecordFetch::Found(Box::new(record))),
+                    Err(_) => saw_invalid = true,
+                }
+            }
+            ChunkedFetch::NotFound => {}
+            ChunkedFetch::Invalid => saw_invalid = true,
+            ChunkedFetch::TimedOut => saw_timeout = true,
+        }
+        if candidate == 0 {
+            break;
+        }
+    }
+    Ok(if saw_invalid {
+        IdentityRecordFetch::Invalid
+    } else if saw_timeout {
+        IdentityRecordFetch::TimedOut
+    } else {
+        IdentityRecordFetch::NotFound
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Inbox deposit
+// ---------------------------------------------------------------------------
+
+/// What a deposit carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepositKind {
+    /// Requester → recipient: handshake Initiate + contact request.
+    Initiate,
+    /// Recipient → requester: handshake Respond.
+    Respond,
+}
+
+impl DepositKind {
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Initiate => 1,
+            Self::Respond => 2,
+        }
+    }
+    fn from_byte(byte: u8) -> Result<Self> {
+        match byte {
+            1 => Ok(Self::Initiate),
+            2 => Ok(Self::Respond),
+            other => Err(invalid(format!("unknown deposit kind {other}"))),
+        }
+    }
+}
+
+/// How a deposit payload was sealed (outer header, in the clear;
+/// contents stay sealed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DepositSeal {
+    /// Fresh encapsulation to the recipient's signed prekey
+    /// (Initiate deposits). The recipient decapsulates it with
+    /// its prekey store to derive the seal key.
+    SignedPrekey(PrekeyEncapsulation),
+    /// KEM ciphertext to the recipient's long-term identity KEM
+    /// key (Respond deposits; the responder knows the requester's
+    /// identity keys from the Initiate deposit but not its
+    /// prekey bundle).
+    IdentityKem(Vec<u8>),
+}
+
+/// Outer deposit header: everything the recipient needs to
+/// unseal, nothing about the sender.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositHeader {
+    /// Initiate or Respond.
+    pub kind: DepositKind,
+    /// Seal mode + public encapsulation/ciphertext.
+    pub seal: DepositSeal,
+    /// When sealed, Unix millis.
+    pub created_millis: u64,
+    /// When it stops being valid, Unix millis.
+    pub expires_millis: u64,
+    /// BLAKE3 of the whole sealed payload (dedupe key).
+    pub deposit_id: [u8; 32],
+}
+
+/// An unsealed, signature-verified deposit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstContactDeposit {
+    /// Initiate or Respond.
+    pub kind: DepositKind,
+    /// Sender endpoint id (iroh).
+    pub sender_endpoint_id: String,
+    /// Sender public identity (fingerprint derived from it).
+    pub sender_identity: PublicIdentity,
+    /// Handshake frame bytes (`HandshakeFrame::to_bytes`).
+    pub handshake_frame: Vec<u8>,
+    /// Contact-request frame JSON (Initiate deposits only).
+    pub contact_frame_json: Option<String>,
+    /// When sealed, Unix millis.
+    pub created_millis: u64,
+    /// When it stops being valid, Unix millis.
+    pub expires_millis: u64,
+}
+
+impl FirstContactDeposit {
+    /// Sender identity fingerprint.
+    #[must_use]
+    pub fn sender_fingerprint(&self) -> String {
+        self.sender_identity.fingerprint()
+    }
+}
+
+/// A sealed deposit ready to publish into the recipient inbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedDeposit {
+    /// Chunked-record payload bytes.
+    pub payload: Vec<u8>,
+    /// BLAKE3 of `payload` (dedupe/republish identity).
+    pub deposit_id: [u8; 32],
+    /// When sealed, Unix millis.
+    pub created_millis: u64,
+    /// When it stops being valid, Unix millis.
+    pub expires_millis: u64,
+}
+
+/// Inbox slot for a sender→recipient pair: deterministic, so a
+/// sender's retries/republishes overwrite its own slot and
+/// distinct senders spread across slots.
+#[must_use]
+pub fn inbox_slot(sender_fingerprint: &str, recipient_fingerprint: &str) -> u8 {
+    let mut material = Vec::with_capacity(64);
+    material.extend_from_slice(sender_fingerprint.as_bytes());
+    material.extend_from_slice(recipient_fingerprint.as_bytes());
+    let hash = blake3::derive_key("aether first contact inbox slot v1", &material);
+    hash[0] % INBOX_SLOTS
+}
+
+fn deposit_plaintext(
+    sender: &Identity,
+    sender_endpoint_id: &str,
+    recipient_fingerprint: &str,
+    kind: DepositKind,
+    handshake_frame: &[u8],
+    contact_frame_json: Option<&str>,
+    created_millis: u64,
+    expires_millis: u64,
+) -> Result<Vec<u8>> {
+    // The handshake frame kind must match the deposit kind, so a
+    // deposit can never smuggle a Respond into the Initiate path
+    // (or vice versa) past the app's dispatch.
+    match (kind, HandshakeFrame::from_bytes(handshake_frame)) {
+        (DepositKind::Initiate, Ok(HandshakeFrame::Initiate(_)))
+        | (DepositKind::Respond, Ok(HandshakeFrame::Respond(_))) => {}
+        _ => return Err(invalid("handshake frame kind does not match deposit kind")),
+    }
+    if sender_endpoint_id.is_empty() || sender_endpoint_id.len() > MAX_ENDPOINT_ID_BYTES {
+        return Err(invalid("sender endpoint id size out of range"));
+    }
+    if contact_frame_json.is_some_and(|json| json.len() > MAX_CONTACT_JSON_BYTES) {
+        return Err(invalid("contact frame JSON too large"));
+    }
+    if kind == DepositKind::Respond && contact_frame_json.is_some() {
+        return Err(invalid("respond deposit must not carry a contact frame"));
+    }
+    let public = sender.to_public_identity();
+    let mut out = Vec::new();
+    out.extend_from_slice(PLAINTEXT_MAGIC);
+    out.push(VERSION);
+    out.push(kind.to_byte());
+    write_field(&mut out, sender_endpoint_id.as_bytes());
+    write_field(&mut out, &public.signing_public);
+    write_field(&mut out, &public.kem_public);
+    write_field(&mut out, handshake_frame);
+    match contact_frame_json {
+        Some(json) => {
+            out.push(1);
+            write_field(&mut out, json.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&created_millis.to_be_bytes());
+    out.extend_from_slice(&expires_millis.to_be_bytes());
+    // Signature over the whole plaintext prefix, bound to the
+    // recipient fingerprint so a deposit cannot be replayed into
+    // a third party's inbox as if addressed to them.
+    let mut signed = Vec::new();
+    signed.extend_from_slice(DEPOSIT_SIGNATURE_DOMAIN);
+    write_field(&mut signed, recipient_fingerprint.as_bytes());
+    signed.extend_from_slice(&out);
+    let signature = sender.sign(&signed).to_bytes();
+    write_field(&mut out, &signature);
+    Ok(out)
+}
+
+fn seal_deposit_payload(
+    kind: DepositKind,
+    seal: &DepositSeal,
+    secret: &Zeroizing<[u8; 32]>,
+    recipient_fingerprint: &str,
+    plaintext: &[u8],
+    created_millis: u64,
+    expires_millis: u64,
+) -> Result<SealedDeposit> {
+    let key = derive_key(
+        &**secret,
+        recipient_fingerprint.as_bytes(),
+        DEPOSIT_SEAL_INFO,
+    );
+    let mut aad = DEPOSIT_SIGNATURE_DOMAIN.to_vec();
+    aad.extend_from_slice(recipient_fingerprint.as_bytes());
+    aad.push(kind.to_byte());
+    let ciphertext =
+        encrypt(&key, plaintext, &aad).map_err(|e| FirstContactError::Crypto(e.to_string()))?;
+    let mut out = Vec::new();
+    out.extend_from_slice(DEPOSIT_MAGIC);
+    out.push(VERSION);
+    out.push(kind.to_byte());
+    match seal {
+        DepositSeal::SignedPrekey(encapsulation) => {
+            out.push(1);
+            write_field(&mut out, &encapsulation.to_bytes());
+        }
+        DepositSeal::IdentityKem(ciphertext_bytes) => {
+            out.push(2);
+            write_field(&mut out, ciphertext_bytes);
+        }
+    }
+    out.extend_from_slice(&created_millis.to_be_bytes());
+    out.extend_from_slice(&expires_millis.to_be_bytes());
+    write_field(&mut out, &ciphertext);
+    if out.len() > MAX_FIRST_CONTACT_PAYLOAD_BYTES {
+        return Err(invalid("sealed deposit exceeds payload bound"));
+    }
+    Ok(SealedDeposit {
+        deposit_id: *blake3::hash(&out).as_bytes(),
+        payload: out,
+        created_millis,
+        expires_millis,
+    })
+}
+
+/// Seal an Initiate deposit (handshake Initiate + contact
+/// request) to the recipient's verified signed-only bundle. The
+/// seal encapsulation is fresh and separate from the session
+/// trailer encapsulation inside the Initiate frame.
+///
+/// # Errors
+/// Bundle verification failure, one-time prekeys in the bundle
+/// (identity-record bundles are signed-only), or bad inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_initiate_deposit(
+    sender: &Identity,
+    sender_endpoint_id: &str,
+    recipient_bundle: &PrekeyBundle,
+    handshake_frame: &[u8],
+    contact_frame_json: &str,
+    now_millis: u64,
+) -> Result<SealedDeposit> {
+    if !recipient_bundle.one_time_prekeys.is_empty() {
+        return Err(invalid(
+            "initiate deposit bundle must be signed-only (identity record)",
+        ));
+    }
+    let recipient_fingerprint = recipient_bundle.fingerprint();
+    let (secret, encapsulation) =
+        encapsulate_to_bundle(recipient_bundle, now_millis, Some(&recipient_fingerprint))?;
+    let expires_millis = now_millis.saturating_add(DEPOSIT_TTL_MILLIS);
+    let plaintext = deposit_plaintext(
+        sender,
+        sender_endpoint_id,
+        &recipient_fingerprint,
+        DepositKind::Initiate,
+        handshake_frame,
+        Some(contact_frame_json),
+        now_millis,
+        expires_millis,
+    )?;
+    seal_deposit_payload(
+        DepositKind::Initiate,
+        &DepositSeal::SignedPrekey(encapsulation),
+        &secret,
+        &recipient_fingerprint,
+        &plaintext,
+        now_millis,
+        expires_millis,
+    )
+}
+
+/// Seal a Respond deposit (handshake Respond) to the requester's
+/// identity KEM key, learned from its Initiate deposit.
+///
+/// # Errors
+/// Bad recipient identity keys or inputs.
+pub fn seal_respond_deposit(
+    sender: &Identity,
+    sender_endpoint_id: &str,
+    recipient_identity: &PublicIdentity,
+    handshake_frame: &[u8],
+    now_millis: u64,
+) -> Result<SealedDeposit> {
+    let recipient_fingerprint = recipient_identity.fingerprint();
+    let kem_public = HybridKemPublicKey::from_bytes(&recipient_identity.kem_public)?;
+    let (secret, kem_ciphertext) = Identity::encapsulate_to(&kem_public)?;
+    let expires_millis = now_millis.saturating_add(DEPOSIT_TTL_MILLIS);
+    let plaintext = deposit_plaintext(
+        sender,
+        sender_endpoint_id,
+        &recipient_fingerprint,
+        DepositKind::Respond,
+        handshake_frame,
+        None,
+        now_millis,
+        expires_millis,
+    )?;
+    seal_deposit_payload(
+        DepositKind::Respond,
+        &DepositSeal::IdentityKem(kem_ciphertext),
+        &secret,
+        &recipient_fingerprint,
+        &plaintext,
+        now_millis,
+        expires_millis,
+    )
+}
+
+/// Parse a sealed deposit's outer header (no unsealing). The
+/// recipient uses `header.seal` to derive the unseal secret:
+/// `SignedPrekey` via its prekey store `decapsulate`, or
+/// `IdentityKem` via its identity `decapsulate`.
+///
+/// # Errors
+/// Malformed or expired deposit payload.
+pub fn parse_deposit_header(payload: &[u8], now_millis: u64) -> Result<DepositHeader> {
+    let (header, _) = parse_deposit_outer(payload)?;
+    if header.expires_millis <= now_millis
+        || header.created_millis > now_millis.saturating_add(FIRST_CONTACT_MAX_SKEW_MILLIS)
+    {
+        return Err(invalid("deposit expired or not yet valid"));
+    }
+    Ok(header)
+}
+
+fn parse_deposit_outer(payload: &[u8]) -> Result<(DepositHeader, Vec<u8>)> {
+    if payload.len() > MAX_FIRST_CONTACT_PAYLOAD_BYTES {
+        return Err(invalid("deposit payload exceeds bound"));
+    }
+    let mut reader = Reader::new(payload);
+    reader.magic(DEPOSIT_MAGIC)?;
+    let kind = DepositKind::from_byte(reader.u8()?)?;
+    let seal = match reader.u8()? {
+        1 => DepositSeal::SignedPrekey(PrekeyEncapsulation::from_bytes(
+            &reader.field(MAX_FIRST_CONTACT_PAYLOAD_BYTES)?,
+        )?),
+        2 => DepositSeal::IdentityKem(reader.field(MAX_FIRST_CONTACT_PAYLOAD_BYTES)?),
+        other => return Err(invalid(format!("unknown deposit seal mode {other}"))),
+    };
+    // Seal mode and kind agree by construction; a mismatch is a
+    // crafted deposit trying the other unseal path.
+    match (kind, &seal) {
+        (DepositKind::Initiate, DepositSeal::SignedPrekey(_))
+        | (DepositKind::Respond, DepositSeal::IdentityKem(_)) => {}
+        _ => return Err(invalid("deposit seal mode does not match kind")),
+    }
+    let created_millis = reader.u64()?;
+    let expires_millis = reader.u64()?;
+    if expires_millis <= created_millis || expires_millis - created_millis > DEPOSIT_TTL_MILLIS {
+        return Err(invalid("deposit lifetime inconsistent"));
+    }
+    let ciphertext = reader.field(MAX_FIRST_CONTACT_PAYLOAD_BYTES)?;
+    reader.finish()?;
+    Ok((
+        DepositHeader {
+            kind,
+            seal,
+            created_millis,
+            expires_millis,
+            deposit_id: *blake3::hash(payload).as_bytes(),
+        },
+        ciphertext,
+    ))
+}
+
+/// Unseal + verify a deposit with the secret derived from its
+/// header seal (see [`parse_deposit_header`]). Verifies the
+/// sender hybrid signature, recipient binding, expiry, and
+/// handshake-frame kind before returning anything the app acts
+/// on. The app must still run its blocked/contact gates.
+///
+/// # Errors
+/// Malformed, expired, wrong-secret, or forged deposit.
+pub fn unseal_deposit(
+    payload: &[u8],
+    secret: &[u8; 32],
+    recipient_fingerprint: &str,
+    now_millis: u64,
+) -> Result<FirstContactDeposit> {
+    let header = parse_deposit_header(payload, now_millis)?;
+    let (_, ciphertext) = parse_deposit_outer(payload)?;
+    let key = derive_key(secret, recipient_fingerprint.as_bytes(), DEPOSIT_SEAL_INFO);
+    let mut aad = DEPOSIT_SIGNATURE_DOMAIN.to_vec();
+    aad.extend_from_slice(recipient_fingerprint.as_bytes());
+    aad.push(header.kind.to_byte());
+    let plaintext =
+        decrypt(&key, &ciphertext, &aad).map_err(|e| FirstContactError::Crypto(e.to_string()))?;
+    let mut reader = Reader::new(&plaintext);
+    reader.magic(PLAINTEXT_MAGIC)?;
+    let kind = DepositKind::from_byte(reader.u8()?)?;
+    if kind != header.kind {
+        return Err(invalid("deposit kind mismatch inside seal"));
+    }
+    let sender_endpoint_id = String::from_utf8(reader.field(MAX_ENDPOINT_ID_BYTES)?)
+        .map_err(|_| invalid("sender endpoint id is not UTF-8"))?;
+    if sender_endpoint_id.is_empty() {
+        return Err(invalid("empty sender endpoint id in deposit"));
+    }
+    let signing_public = reader.field(MAX_FIRST_CONTACT_PAYLOAD_BYTES)?;
+    let kem_public = reader.field(MAX_FIRST_CONTACT_PAYLOAD_BYTES)?;
+    // Key-shape validation before the signature check parses
+    // attacker-controlled keys any further.
+    let verifying = HybridVerifyingKey::from_bytes(&signing_public)?;
+    HybridKemPublicKey::from_bytes(&kem_public)?;
+    let handshake_frame = reader.field(MAX_FIRST_CONTACT_PAYLOAD_BYTES)?;
+    let contact_frame_json = match reader.u8()? {
+        0 => None,
+        1 => Some(
+            String::from_utf8(reader.field(MAX_CONTACT_JSON_BYTES)?)
+                .map_err(|_| invalid("contact frame JSON is not UTF-8"))?,
+        ),
+        other => return Err(invalid(format!("bad contact-frame flag {other}"))),
+    };
+    let created_millis = reader.u64()?;
+    let expires_millis = reader.u64()?;
+    let signed_len = reader.offset;
+    let signature = reader.field_exact(SIGNATURE_LEN)?;
+    reader.finish()?;
+    if created_millis != header.created_millis || expires_millis != header.expires_millis {
+        return Err(invalid("deposit timestamps mismatch inside seal"));
+    }
+    match (kind, HandshakeFrame::from_bytes(&handshake_frame)) {
+        (DepositKind::Initiate, Ok(HandshakeFrame::Initiate(_)))
+        | (DepositKind::Respond, Ok(HandshakeFrame::Respond(_))) => {}
+        _ => return Err(invalid("handshake frame kind does not match deposit kind")),
+    }
+    if kind == DepositKind::Initiate && contact_frame_json.is_none() {
+        return Err(invalid("initiate deposit carries no contact frame"));
+    }
+    if kind == DepositKind::Respond && contact_frame_json.is_some() {
+        return Err(invalid("respond deposit carries a contact frame"));
+    }
+    let mut signed = Vec::new();
+    signed.extend_from_slice(DEPOSIT_SIGNATURE_DOMAIN);
+    write_field(&mut signed, recipient_fingerprint.as_bytes());
+    signed.extend_from_slice(&plaintext[..signed_len]);
+    let signature = HybridSignature::from_bytes(&signature)?;
+    HybridSigningKeypair::verify(&verifying, &signed, &signature)?;
+    Ok(FirstContactDeposit {
+        kind,
+        sender_endpoint_id,
+        sender_identity: PublicIdentity {
+            signing_public,
+            kem_public,
+        },
+        handshake_frame,
+        contact_frame_json,
+        created_millis,
+        expires_millis,
+    })
+}
+
+/// Publish a sealed deposit into the recipient's inbox slot
+/// under the current epoch. Republishing the same deposit later
+/// (keeper refresh / epoch rollover) reuses the payload with a
+/// newer seq.
+///
+/// # Errors
+/// Bad recipient fingerprint or DHT transport failure.
+pub async fn publish_deposit(
+    dht: &RendezvousDht,
+    recipient_fingerprint: &str,
+    slot: u8,
+    deposit: &SealedDeposit,
+    now_millis: u64,
+) -> Result<RecordReceipt> {
+    publish_chunked(
+        dht,
+        recipient_fingerprint,
+        FirstContactRecordKind::Inbox,
+        slot,
+        first_contact_epoch(now_millis),
+        &deposit.payload,
+        deposit.created_millis,
+        deposit.expires_millis,
+        now_millis,
+    )
+    .await
+}
+
+/// One inbox slot fetch outcome from [`poll_inbox`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxSlotFetch {
+    /// Slot polled.
+    pub slot: u8,
+    /// Epoch polled.
+    pub epoch: u64,
+    /// Fetch outcome.
+    pub fetch: ChunkedFetch,
+}
+
+/// Poll every inbox slot for the current and previous epoch in
+/// parallel. Found payloads are hash-verified chunk assemblies;
+/// unsealing/verification is [`parse_deposit_header`] +
+/// [`unseal_deposit`] in the app (it owns the secrets).
+///
+/// # Errors
+/// Only a malformed fingerprint.
+pub async fn poll_inbox(
+    dht: &RendezvousDht,
+    own_fingerprint: &str,
+    now_millis: u64,
+    timeout: Duration,
+) -> Result<Vec<InboxSlotFetch>> {
+    // Validate once up front so a bad fingerprint is an error,
+    // not sixteen slot failures.
+    fingerprint_bytes(own_fingerprint)?;
+    let epoch = first_contact_epoch(now_millis);
+    let mut epochs = vec![epoch];
+    if epoch > 0 {
+        epochs.push(epoch - 1);
+    }
+    let mut pending = FuturesUnordered::new();
+    for epoch in epochs {
+        for slot in 0..INBOX_SLOTS {
+            pending.push(async move {
+                let fetch = fetch_chunked(
+                    dht,
+                    own_fingerprint,
+                    FirstContactRecordKind::Inbox,
+                    slot,
+                    epoch,
+                    now_millis,
+                    timeout,
+                )
+                .await
+                .unwrap_or(ChunkedFetch::Invalid);
+                InboxSlotFetch { slot, epoch, fetch }
+            });
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(fetch) = pending.next().await {
+        out.push(fetch);
+    }
+    out.sort_by_key(|fetch| (fetch.epoch, fetch.slot));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prekeys::PrekeyStore;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn signed_only_bundle(owner: &Identity) -> (PrekeyStore, PrekeyBundle) {
+        let mut store = PrekeyStore::new(owner, NOW);
+        let bundle = store.bundle(owner, NOW, 0).unwrap();
+        (store, bundle)
+    }
+
+    #[test]
+    fn chunk_codec_round_trips_and_rejects_tamper() {
+        let payload = vec![42u8; 12_345];
+        let (manifest_value, chunks) = encode_chunk_values(
+            FirstContactRecordKind::Inbox,
+            3,
+            7,
+            &payload,
+            NOW,
+            NOW + DEPOSIT_TTL_MILLIS,
+        )
+        .unwrap();
+        let manifest = ChunkManifest::decode(&manifest_value).unwrap();
+        assert_eq!(manifest.chunk_count as usize, chunks.len());
+        assert!(manifest.is_live(NOW));
+        assert_eq!(decode_chunk_values(&manifest, &chunks).unwrap(), payload);
+        let mut tampered = chunks.clone();
+        tampered[0][0] ^= 1;
+        assert!(decode_chunk_values(&manifest, &tampered).is_err());
+        assert!(decode_chunk_values(&manifest, &chunks[..chunks.len() - 1]).is_err());
+        // Oversized payload refused before chunking.
+        assert!(
+            encode_chunk_values(
+                FirstContactRecordKind::Inbox,
+                0,
+                7,
+                &vec![0u8; MAX_FIRST_CONTACT_PAYLOAD_BYTES + 1],
+                NOW,
+                NOW + 1,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn identity_record_round_trips_and_binds_fingerprint() {
+        let owner = Identity::generate();
+        let (_store, bundle) = signed_only_bundle(&owner);
+        let bytes = build_identity_record(&owner, &bundle, "endpoint-abc", NOW).unwrap();
+        let record = parse_identity_record(&bytes, &owner.fingerprint(), NOW).unwrap();
+        assert_eq!(record.endpoint_id, "endpoint-abc");
+        assert_eq!(record.bundle, bundle);
+        // Wrong expected fingerprint: a squatter record for a
+        // different identity never verifies as the invite peer.
+        let other = Identity::generate();
+        assert!(parse_identity_record(&bytes, &other.fingerprint(), NOW).is_err());
+        // Tampered endpoint breaks the owner signature.
+        let mut tampered = bytes.clone();
+        let pos = tampered.windows(8).position(|w| w == b"endpoint").unwrap();
+        tampered[pos] ^= 1;
+        assert!(parse_identity_record(&tampered, &owner.fingerprint(), NOW).is_err());
+        // Expired record refused.
+        assert!(
+            parse_identity_record(
+                &bytes,
+                &owner.fingerprint(),
+                NOW + IDENTITY_RECORD_TTL_MILLIS
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn identity_record_rejects_one_time_prekey_bundle() {
+        let owner = Identity::generate();
+        let mut store = PrekeyStore::new(&owner, NOW);
+        let bundle = store.bundle(&owner, NOW, 4).unwrap();
+        assert!(!bundle.one_time_prekeys.is_empty());
+        assert!(build_identity_record(&owner, &bundle, "endpoint-abc", NOW).is_err());
+    }
+
+    #[test]
+    fn initiate_deposit_seals_unseals_and_verifies() {
+        let sender = Identity::generate();
+        let recipient = Identity::generate();
+        let (mut recipient_store, bundle) = signed_only_bundle(&recipient);
+        let initiate = HandshakeFrame::Initiate(vec![7u8; 64]).to_bytes();
+        let sealed = seal_initiate_deposit(
+            &sender,
+            "sender-endpoint",
+            &bundle,
+            &initiate,
+            "{\"action\":\"request\"}",
+            NOW,
+        )
+        .unwrap();
+        // Sender identity is inside the seal, not in the clear.
+        assert!(!sealed.payload.windows(15).any(|w| w == b"sender-endpoint"));
+        let header = parse_deposit_header(&sealed.payload, NOW).unwrap();
+        assert_eq!(header.kind, DepositKind::Initiate);
+        assert_eq!(header.deposit_id, sealed.deposit_id);
+        let DepositSeal::SignedPrekey(encapsulation) = &header.seal else {
+            panic!("initiate deposit must seal to the signed prekey");
+        };
+        let secret = recipient_store
+            .decapsulate(encapsulation, NOW, false)
+            .unwrap();
+        let deposit =
+            unseal_deposit(&sealed.payload, &secret, &recipient.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.sender_endpoint_id, "sender-endpoint");
+        assert_eq!(deposit.sender_fingerprint(), sender.fingerprint());
+        assert_eq!(deposit.handshake_frame, initiate);
+        assert_eq!(
+            deposit.contact_frame_json.as_deref(),
+            Some("{\"action\":\"request\"}")
+        );
+        // Wrong recipient binding / wrong secret / tamper fail.
+        assert!(unseal_deposit(&sealed.payload, &secret, &sender.fingerprint(), NOW).is_err());
+        assert!(
+            unseal_deposit(&sealed.payload, &[9u8; 32], &recipient.fingerprint(), NOW).is_err()
+        );
+        let mut tampered = sealed.payload.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(unseal_deposit(&tampered, &secret, &recipient.fingerprint(), NOW).is_err());
+        // Expired deposit refused at the header.
+        assert!(parse_deposit_header(&sealed.payload, NOW + DEPOSIT_TTL_MILLIS).is_err());
+    }
+
+    #[test]
+    fn respond_deposit_seals_to_identity_kem() {
+        let responder = Identity::generate();
+        let requester = Identity::generate();
+        let respond = HandshakeFrame::Respond(vec![3u8; 64]).to_bytes();
+        let sealed = seal_respond_deposit(
+            &responder,
+            "responder-endpoint",
+            &requester.to_public_identity(),
+            &respond,
+            NOW,
+        )
+        .unwrap();
+        let header = parse_deposit_header(&sealed.payload, NOW).unwrap();
+        let DepositSeal::IdentityKem(ciphertext) = &header.seal else {
+            panic!("respond deposit must seal to the identity KEM key");
+        };
+        let secret = requester.decapsulate(ciphertext).unwrap();
+        let deposit =
+            unseal_deposit(&sealed.payload, &secret, &requester.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.kind, DepositKind::Respond);
+        assert_eq!(deposit.sender_fingerprint(), responder.fingerprint());
+        assert_eq!(deposit.handshake_frame, respond);
+        assert!(deposit.contact_frame_json.is_none());
+    }
+
+    #[test]
+    fn deposit_kind_frame_mismatch_refused() {
+        let sender = Identity::generate();
+        let recipient = Identity::generate();
+        let (_store, bundle) = signed_only_bundle(&recipient);
+        let respond = HandshakeFrame::Respond(vec![3u8; 64]).to_bytes();
+        assert!(
+            seal_initiate_deposit(&sender, "ep", &bundle, &respond, "{}", NOW).is_err(),
+            "a Respond frame must not ride an Initiate deposit"
+        );
+    }
+
+    #[test]
+    fn inbox_slot_is_deterministic_and_spreads() {
+        let a = Identity::generate().fingerprint();
+        let b = Identity::generate().fingerprint();
+        assert_eq!(inbox_slot(&a, &b), inbox_slot(&a, &b));
+        assert!(inbox_slot(&a, &b) < INBOX_SLOTS);
+        let slots: std::collections::HashSet<u8> = (0..64)
+            .map(|_| inbox_slot(&Identity::generate().fingerprint(), &b))
+            .collect();
+        assert!(slots.len() > 1, "senders must spread across slots");
+    }
+
+    /// End-to-end CGNAT first contact with no dial: identity
+    /// record -> Initiate deposit -> responder session -> Respond
+    /// deposit -> initiator session -> message both ways.
+    #[test]
+    fn deposit_handshake_establishes_session_and_messages_flow() {
+        use crate::session::MessagingSession;
+        use aether_store::Store;
+        use std::sync::Arc;
+
+        fn temp_store(name: &str) -> (Arc<Store>, std::path::PathBuf) {
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "aether-first-contact-test-{name}-{}.redb",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            (
+                Arc::new(Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap()),
+                path,
+            )
+        }
+
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let (store_a, path_a) = temp_store("alice");
+        let (store_b, path_b) = temp_store("bob");
+        let session_a = MessagingSession::new("alice-ep".into(), store_a);
+        let session_b = MessagingSession::new("bob-ep".into(), store_b);
+        session_a.set_local_identity(&alice).unwrap();
+        session_b.set_local_identity(&bob).unwrap();
+        let (bob_prekeys, bob_bundle) = signed_only_bundle(&bob);
+        session_b.set_prekey_store(bob_prekeys, Arc::new(|_| {}));
+
+        // Bob's identity record, fetched/verified by Alice from
+        // the invite fingerprint alone.
+        let record_bytes = build_identity_record(&bob, &bob_bundle, "bob-ep", NOW).unwrap();
+        let record = parse_identity_record(&record_bytes, &bob.fingerprint(), NOW).unwrap();
+
+        // Alice initiates against the record bundle and deposits.
+        let prekey = encapsulate_to_bundle(&record.bundle, NOW, Some(&bob.fingerprint())).unwrap();
+        let initiate = session_a
+            .establish_session_with_prekey(
+                "bob-ep",
+                &bob.kem_public(),
+                &bob.signing_public(),
+                Some(prekey),
+            )
+            .unwrap();
+        assert!(!session_a.has_session("bob-ep"));
+        let sealed = seal_initiate_deposit(
+            &alice,
+            "alice-ep",
+            &record.bundle,
+            &initiate.to_bytes(),
+            "{\"action\":\"request\"}",
+            NOW,
+        )
+        .unwrap();
+
+        // Bob polls, unseals, accepts: responder session installs.
+        let header = parse_deposit_header(&sealed.payload, NOW).unwrap();
+        let DepositSeal::SignedPrekey(encapsulation) = &header.seal else {
+            panic!("signed-prekey seal expected");
+        };
+        let secret = session_b
+            .with_prekey_store(|prekeys| prekeys.decapsulate(encapsulation, NOW, false))
+            .unwrap()
+            .unwrap();
+        let deposit = unseal_deposit(&sealed.payload, &secret, &bob.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.sender_fingerprint(), alice.fingerprint());
+        let initiate_frame = HandshakeFrame::from_bytes(&deposit.handshake_frame).unwrap();
+        let respond = session_b
+            .accept_session(
+                "alice-ep",
+                &alice.kem_public(),
+                &alice.signing_public(),
+                &initiate_frame,
+            )
+            .unwrap();
+        assert!(matches!(respond, HandshakeFrame::Respond(_)));
+        assert!(session_b.has_session("alice-ep"));
+        // Signed-only session is flagged, never silent.
+        assert_eq!(session_b.peer_used_one_time_prekey("alice-ep"), Some(false));
+
+        // Respond deposit back; Alice completes with no dial.
+        let sealed_respond = seal_respond_deposit(
+            &bob,
+            "bob-ep",
+            &deposit.sender_identity,
+            &respond.to_bytes(),
+            NOW,
+        )
+        .unwrap();
+        let header = parse_deposit_header(&sealed_respond.payload, NOW).unwrap();
+        let DepositSeal::IdentityKem(ciphertext) = &header.seal else {
+            panic!("identity-KEM seal expected");
+        };
+        let secret = alice.decapsulate(ciphertext).unwrap();
+        let respond_deposit =
+            unseal_deposit(&sealed_respond.payload, &secret, &alice.fingerprint(), NOW).unwrap();
+        let respond_frame = HandshakeFrame::from_bytes(&respond_deposit.handshake_frame).unwrap();
+        session_a
+            .complete_session("bob-ep", &bob.signing_public(), &respond_frame)
+            .unwrap();
+        assert!(session_a.has_session("bob-ep"));
+        assert_eq!(session_a.peer_used_one_time_prekey("bob-ep"), Some(false));
+        // Same handshake hash both sides: pairwise mailbox works.
+        assert_eq!(
+            &*session_a.session_handshake_hash("bob-ep").unwrap(),
+            &*session_b.session_handshake_hash("alice-ep").unwrap()
+        );
+        // Message flows both ways under the deposit-built ratchet.
+        let bytes = session_a
+            .encrypt_bytes_for_peer("bob-ep", b"hello via deposit")
+            .unwrap();
+        assert_eq!(
+            &*session_b
+                .decrypt_bytes_for_peer("alice-ep", &bytes)
+                .unwrap(),
+            b"hello via deposit"
+        );
+        let bytes = session_b
+            .encrypt_bytes_for_peer("alice-ep", b"reply via deposit")
+            .unwrap();
+        assert_eq!(
+            &*session_a.decrypt_bytes_for_peer("bob-ep", &bytes).unwrap(),
+            b"reply via deposit"
+        );
+        let _ = std::fs::remove_file(path_a);
+        let _ = std::fs::remove_file(path_b);
+    }
+
+    #[test]
+    fn slot_keys_are_epoch_and_kind_bound() {
+        let fingerprint = fingerprint_bytes(&Identity::generate().fingerprint()).unwrap();
+        let base = slot_public_key(&fingerprint, FirstContactRecordKind::Inbox, 10, 2, 0);
+        assert_eq!(
+            base,
+            slot_public_key(&fingerprint, FirstContactRecordKind::Inbox, 10, 2, 0)
+        );
+        assert_ne!(
+            base,
+            slot_public_key(&fingerprint, FirstContactRecordKind::Inbox, 11, 2, 0)
+        );
+        assert_ne!(
+            base,
+            slot_public_key(&fingerprint, FirstContactRecordKind::Identity, 10, 2, 0)
+        );
+        assert_ne!(
+            base,
+            slot_public_key(&fingerprint, FirstContactRecordKind::Inbox, 10, 2, 1)
+        );
+    }
+}

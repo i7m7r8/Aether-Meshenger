@@ -75,6 +75,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "live_location",
     "linked_devices",
     "call_forking",
+    "call_busy_decline_hold",
     "group_call_forking",
     "group_call_device_pinning",
     "answered_elsewhere_sync",
@@ -101,6 +102,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "screen_share",
     "mesh_vpn",
     "contact_requests",
+    "first_contact_dht_deposit",
     "presence",
     "cover_traffic",
     "whiteboard",
@@ -126,6 +128,8 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "sframe_authorship",
     "direct_pq_media",
     "group_message_hybrid_auth",
+    "transfer_control",
+    "channel_negotiation",
 ];
 
 /// Whether `id` is a well-formed capability id.

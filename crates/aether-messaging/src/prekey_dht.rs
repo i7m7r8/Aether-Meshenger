@@ -11,13 +11,14 @@
 //! [`announce_rendezvous`] / [`lookup_rendezvous`] and their
 //! secret flavours.
 //!
-//! Online-only (owner directive, 2026-12-19): no signed-prekey
-//! advertisement (or any other record) is published to the DHT
-//! for later fetch, and there is no mailbox purpose. The prekey
-//! bundle itself travels only over the direct connection the
-//! rendezvous enables, while both peers are online; the
-//! initiator verifies bundle signature, expected fingerprint
-//! and freshness before encapsulating.
+//! This module is rendezvous only. The signed-only identity
+//! record + sealed first-contact deposit that let a CGNAT pair
+//! bootstrap without a dial live in `crate::first_contact_dht`
+//! (2026-12-21, superseding the 2026-12-19 online-only rule for
+//! that record); a full one-time-prekey bundle still travels
+//! only over the direct connection rendezvous enables. Either
+//! way the initiator verifies bundle signature, expected
+//! fingerprint and freshness before encapsulating.
 //!
 //! # Privacy, stated plainly
 //!

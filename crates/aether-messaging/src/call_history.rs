@@ -80,8 +80,12 @@ pub enum CallOutcome {
     /// Incoming, never answered (caller gave up / timeout /
     /// we were busy). Red in the UI, badges the tab.
     Missed,
-    /// Incoming, we declined it ourselves.
+    /// Incoming, we declined it ourselves; outgoing, the
+    /// peer explicitly declined (their Decline signal).
     Declined,
+    /// Outgoing, the peer was already in a call (their
+    /// Busy signal). Retryable, unlike a decline.
+    Busy,
     /// Incoming, answered on another of our own linked
     /// devices (call forking: every device rang, a sibling
     /// won, this device was cancelled). Not missed: the
@@ -115,6 +119,12 @@ pub enum CallEndReason {
     PeerHangup,
     /// We pressed Decline on an incoming call / invite.
     DeclinedLocally,
+    /// The peer explicitly declined our outgoing call
+    /// (authenticated Decline signal, not a hangup guess).
+    PeerDeclined,
+    /// The peer was busy in another call (authenticated
+    /// Busy signal).
+    PeerBusy,
     /// Ring / connect timeout with no answer.
     Timeout,
     /// Setup failed before the call could ring properly
@@ -150,6 +160,8 @@ pub fn derive_outcome(
             CallEndReason::DeclinedLocally | CallEndReason::LocalHangup,
         ) => CallOutcome::Declined,
         (HistoryDirection::Incoming, _) => CallOutcome::Missed,
+        (HistoryDirection::Outgoing, CallEndReason::PeerDeclined) => CallOutcome::Declined,
+        (HistoryDirection::Outgoing, CallEndReason::PeerBusy) => CallOutcome::Busy,
         (HistoryDirection::Outgoing, _) => CallOutcome::NoAnswer,
     }
 }
@@ -273,6 +285,7 @@ pub fn record_matches_call_search(record: &CallRecord, resolved_name: &str, quer
         CallOutcome::Completed => "completed complete connected সম্পন্ন সংযুক্ত",
         CallOutcome::Missed => "missed মিসড",
         CallOutcome::Declined => "declined rejected প্রত্যাখ্যাত",
+        CallOutcome::Busy => "busy ব্যস্ত",
         CallOutcome::AnsweredElsewhere => "answered elsewhere another device অন্য ডিভাইসে ধরা",
         CallOutcome::NoAnswer => "no answer unanswered উত্তর নেই",
         CallOutcome::Failed => "failed failure ব্যর্থ",
@@ -411,6 +424,7 @@ pub fn write_call_history_csv<'a, W: std::io::Write>(
             CallOutcome::Completed => "completed",
             CallOutcome::Missed => "missed",
             CallOutcome::Declined => "declined",
+            CallOutcome::Busy => "busy",
             CallOutcome::AnsweredElsewhere => "answered_elsewhere",
             CallOutcome::NoAnswer => "no_answer",
             CallOutcome::Failed => "failed",
@@ -589,6 +603,7 @@ fn incoming_outcome_rank(outcome: CallOutcome) -> u8 {
         CallOutcome::Completed => 5,
         CallOutcome::AnsweredElsewhere => 4,
         CallOutcome::Declined => 3,
+        CallOutcome::Busy => 2,
         CallOutcome::Missed => 2,
         CallOutcome::Failed => 1,
         CallOutcome::NoAnswer => 0,

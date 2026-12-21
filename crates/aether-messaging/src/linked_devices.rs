@@ -73,13 +73,20 @@ pub const LINKED_DEVICE_KIND: &str = "linked_device";
 pub const LINK_CODE_TTL_MILLIS: u64 = 5 * 60 * 1_000;
 /// Wrong-code attempts before the pending link is burned.
 pub const LINK_CODE_MAX_ATTEMPTS: u32 = 5;
-/// Current signing domain. V2 excludes `last_active_millis`
+/// Current signing domain. V3 additionally binds each
+/// device's identity fingerprint, so the primary-signed list
+/// is the certificate that lets peers fetch that device's own
+/// signed DHT announcement (identity/prekey record) and verify
+/// it names the listed endpoint — Jami's per-device announce,
+/// over public DHT. V2 excludes `last_active_millis`
 /// from the signed bytes: activity is a local annotation the
 /// holder updates without re-signing ([`LinkedDeviceBook::note_active`]),
 /// and under v1 every such update silently invalidated the
 /// list signature. Membership, names, platforms, link times
 /// and the primary flag stay signed.
-const DEVICE_LIST_DOMAIN: &[u8] = b"aether linked-device list v2";
+const DEVICE_LIST_DOMAIN: &[u8] = b"aether linked-device list v3";
+/// Pre-v3 domain (no fingerprint binding). Verify-only.
+const DEVICE_LIST_DOMAIN_V2: &[u8] = b"aether linked-device list v2";
 /// Pre-v2 signing domain (bound `last_active_millis` too).
 /// Verify-only, so lists signed by older builds still
 /// verify; new signatures are always v2. Accepting both is
@@ -103,6 +110,15 @@ pub struct DeviceRecord {
     pub last_active_millis: u64,
     /// The primary holds the identity secret; exactly one.
     pub primary: bool,
+    /// This device's own identity fingerprint (64 hex), or
+    /// empty for records linked before announcements existed.
+    /// Primary-signed, so a peer can fetch the device's signed
+    /// DHT identity record by fingerprint and check it names
+    /// `device_id` before trusting it as that device's
+    /// announcement. Empty = no announcement fetch, never a
+    /// guessed one.
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 /// The identity-signed device list. `seq` only ever grows.
@@ -121,7 +137,7 @@ impl SignedDeviceList {
     /// except the unsigned `last_active_millis` annotation).
     #[must_use]
     pub fn signing_bytes(seq: u64, devices: &[DeviceRecord]) -> Vec<u8> {
-        Self::signing_bytes_domain(DEVICE_LIST_DOMAIN, seq, devices, false)
+        Self::signing_bytes_domain(DEVICE_LIST_DOMAIN, seq, devices, false, true)
     }
 
     fn signing_bytes_domain(
@@ -129,6 +145,7 @@ impl SignedDeviceList {
         seq: u64,
         devices: &[DeviceRecord],
         bind_last_active: bool,
+        bind_fingerprint: bool,
     ) -> Vec<u8> {
         let mut out = domain.to_vec();
         out.extend_from_slice(&seq.to_be_bytes());
@@ -138,6 +155,14 @@ impl SignedDeviceList {
                     &u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes(),
                 );
                 out.extend_from_slice(field.as_bytes());
+            }
+            if bind_fingerprint {
+                out.extend_from_slice(
+                    &u32::try_from(d.fingerprint.len())
+                        .unwrap_or(u32::MAX)
+                        .to_be_bytes(),
+                );
+                out.extend_from_slice(d.fingerprint.as_bytes());
             }
             out.extend_from_slice(&d.linked_at_millis.to_be_bytes());
             if bind_last_active {
@@ -174,10 +199,30 @@ impl SignedDeviceList {
             &signature,
         )
         .or_else(|_| {
+            // Legacy v2 form (no fingerprint binding).
+            HybridSigningKeypair::verify(
+                public,
+                &Self::signing_bytes_domain(
+                    DEVICE_LIST_DOMAIN_V2,
+                    self.seq,
+                    &self.devices,
+                    false,
+                    false,
+                ),
+                &signature,
+            )
+        })
+        .or_else(|_| {
             // Legacy v1 form (see DEVICE_LIST_DOMAIN_V1).
             HybridSigningKeypair::verify(
                 public,
-                &Self::signing_bytes_domain(DEVICE_LIST_DOMAIN_V1, self.seq, &self.devices, true),
+                &Self::signing_bytes_domain(
+                    DEVICE_LIST_DOMAIN_V1,
+                    self.seq,
+                    &self.devices,
+                    true,
+                    false,
+                ),
                 &signature,
             )
         })
@@ -198,6 +243,9 @@ impl SignedDeviceList {
                     && d.device_id.len() <= 128
                     && d.name.len() <= 128
                     && d.platform.len() <= 64
+                    && (d.fingerprint.is_empty()
+                        || (d.fingerprint.len() == 64
+                            && d.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())))
             })
             && {
                 let mut seen = BTreeSet::new();
@@ -811,6 +859,9 @@ impl LinkedDeviceBook {
             || device.device_id.len() > 128
             || device.name.len() > 128
             || device.platform.len() > 64
+            || !(device.fingerprint.is_empty()
+                || (device.fingerprint.len() == 64
+                    && device.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())))
         {
             return Err(LinkRefusal::InvalidDevice);
         }
@@ -983,6 +1034,7 @@ mod tests {
             linked_at_millis: 0,
             last_active_millis: 0,
             primary: false,
+            fingerprint: String::new(),
         }
     }
 
@@ -1090,6 +1142,7 @@ mod tests {
             7,
             &devices,
             true,
+            false,
         ));
         let legacy = SignedDeviceList {
             seq: 7,
@@ -1100,6 +1153,11 @@ mod tests {
         let mut tampered = legacy.clone();
         tampered.devices[1].device_id = "evil".into();
         assert!(tampered.verify(&identity.signing_public()).is_err());
+        // V3 binds the announcement fingerprint: swapping it
+        // under a current signature fails verification.
+        let mut current = SignedDeviceList::sign(&identity, 8, vec![device("aa")]);
+        current.devices[0].fingerprint = "ab".repeat(32);
+        assert!(current.verify(&identity.signing_public()).is_err());
         // Insane field lengths are refused structurally.
         let mut insane = legacy;
         insane.devices[0].name = "x".repeat(129);
