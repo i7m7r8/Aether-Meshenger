@@ -45,14 +45,14 @@ pub struct PushState {
     /// Firebase project id for `fcm_token`, if any.
     #[serde(default)]
     pub fcm_project_id: Option<String>,
-    /// GMS WebPush VAPID private key (base64url), generated
+    /// GMS `WebPush` VAPID private key (base64url), generated
     /// automatically on first registration attempt.
     #[serde(default)]
     pub gms_vapid_private: Option<SecretString>,
-    /// GMS WebPush subscription private key (base64url).
+    /// GMS `WebPush` subscription private key (base64url).
     #[serde(default)]
     pub gms_subscription_private: Option<SecretString>,
-    /// GMS WebPush subscription auth secret (base64url).
+    /// GMS `WebPush` subscription auth secret (base64url).
     #[serde(default)]
     pub gms_auth_secret: Option<SecretString>,
     /// GMS registration subtype (`wp:<uuid>`), stable across
