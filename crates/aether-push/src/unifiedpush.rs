@@ -183,7 +183,7 @@ pub enum WakeKind {
     /// wake exactly that peer. Wake-only and opaque: the
     /// ping names only the waker's endpoint id — no file
     /// name, size, hash, offer id or content — and the
-    /// receiver just runs the usual WakeFetch; the transfer
+    /// receiver just runs the usual `WakeFetch`; the transfer
     /// itself still moves over the sealed P2P session after
     /// the usual offer/accept gates, so a forged ping can
     /// cause at most one rate-limited fetch.
