@@ -750,6 +750,7 @@ pub(crate) fn request_contact_with_trigger(
         // the sender and Pending forever.
         let _sent = send_contact_frame(state, peer_id, &frame);
         deposit_contact_frame_copies(state, peer_id, &frame);
+        spawn_contact_frame_watcher(state, peer_id, &frame);
         crate::warm_pool_app::schedule_punch(
             state,
             peer_id,
@@ -1245,6 +1246,156 @@ fn resend_due_accepts(state: &Arc<AppState>) {
     }
 }
 
+/// Room-pattern session-landed watcher: the first contact
+/// frame is fired before a session exists and filtered out;
+/// without this, delivery waited for the 15 s retransmit
+/// tick + DHT lookup while room redeem (same transport)
+/// fired within 500 ms of session install. Polls
+/// `has_session`, sends immediately on session-ready,
+/// repeats until the book leaves the pending state.
+/// Single-flight per peer+request+action.
+pub(crate) fn spawn_contact_frame_watcher(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    frame: &ContactFrame,
+) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static ACTIVE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let key = format!("{peer_id}|{:?}|{}", frame.action, frame.request_id);
+    {
+        let Ok(mut guard) = ACTIVE.lock() else { return };
+        let set = guard.get_or_insert_with(HashSet::new);
+        if !set.insert(key.clone()) {
+            return;
+        }
+    }
+    let state = Arc::clone(state);
+    let peer_id = peer_id.to_string();
+    let frame = frame.clone();
+    std::thread::spawn(move || {
+        let mut delay = std::time::Duration::from_millis(500);
+        let deadline = now_millis().saturating_add(10 * 60 * 1000);
+        loop {
+            let book_state = state
+                .contact_book
+                .lock()
+                .ok()
+                .and_then(|book| book.state(&peer_id));
+            let still_pending = match frame.action {
+                aether_messaging::contact::ContactAction::Request => {
+                    book_state == Some(ContactState::PendingOutgoing)
+                }
+                aether_messaging::contact::ContactAction::Accept => {
+                    book_state == Some(ContactState::Accepted)
+                }
+                _ => false,
+            };
+            if !still_pending || now_millis() >= deadline {
+                break;
+            }
+            if state.session.has_session(&peer_id)
+                || crate::linked_devices_app::peer_device_ids(&state, &peer_id)
+                    .iter()
+                    .any(|device| state.session.has_session(device))
+            {
+                let _ = send_contact_frame(&state, &peer_id, &frame);
+                deposit_contact_frame_copies(&state, &peer_id, &frame);
+                // Repeat a few times like room redeem;
+                // receiver dedup makes duplicates harmless.
+                for gap_secs in [5_u64, 30, 300] {
+                    std::thread::sleep(std::time::Duration::from_secs(gap_secs));
+                    let book_state = state
+                        .contact_book
+                        .lock()
+                        .ok()
+                        .and_then(|book| book.state(&peer_id));
+                    let done = match frame.action {
+                        aether_messaging::contact::ContactAction::Request => {
+                            book_state != Some(ContactState::PendingOutgoing)
+                        }
+                        _ => book_state != Some(ContactState::Accepted),
+                    };
+                    if done {
+                        break;
+                    }
+                    let _ = send_contact_frame(&state, &peer_id, &frame);
+                }
+                break;
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(std::time::Duration::from_secs(15));
+        }
+        if let Ok(mut guard) = ACTIVE.lock()
+            && let Some(set) = guard.as_mut()
+        {
+            set.remove(&key);
+        }
+    });
+}
+
+/// Room redeem surface: a redeemed one-time room is proof
+/// the scanner holds our invite, but redeem alone created
+/// no PendingIncoming, no notification and no Accept
+/// button — the receiver could not accept at all. Synthesise
+/// the request transition through the exact contact-outcome
+/// path (book, notification with Accept/Decline, pending UI,
+/// conversation row) unless already accepted/pending/
+/// declined/blocked.
+pub fn surface_room_redeem_request(
+    state: &Arc<AppState>,
+    weak: Option<&Weak<AppWindow>>,
+    peer: &str,
+    pseudonym: &str,
+) {
+    let canonical = state.session.canonical_identity(peer);
+    let existing = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(&canonical).or_else(|| book.state(peer)));
+    match existing {
+        Some(ContactState::Accepted) => return,
+        Some(ContactState::PendingIncoming) => {
+            if let Some(conversation_id) = state
+                .contact_book
+                .lock()
+                .ok()
+                .and_then(|book| book.get(&canonical).map(|entry| entry.conversation_id))
+            {
+                notify_contact_request(state, &canonical, conversation_id);
+            }
+            refresh_ui(state, weak);
+            return;
+        }
+        Some(ContactState::Declined | ContactState::Blocked) => return,
+        _ => {}
+    }
+    let frame = ContactFrame {
+        action: aether_messaging::contact::ContactAction::Request,
+        request_id: Uuid::new_v4(),
+        peer_id: peer.to_string(),
+        conversation_id: Uuid::new_v4(),
+        display_name: Some(pseudonym.to_string()),
+        greeting: None,
+        created_millis: now_millis(),
+        crossed_request_id: None,
+        crossed_conversation_id: None,
+    };
+    let outcome = state.contact_book.lock().map(|mut book| {
+        let before = book.clone();
+        let outcome = book.apply_remote_frame_canonical(peer, &canonical, &frame);
+        let changed = *book != before;
+        (outcome, changed)
+    });
+    if let Ok((outcome, changed)) = outcome {
+        if changed {
+            save_contact_book(state);
+        }
+        on_contact_outcome(state, weak, &frame, outcome, changed);
+    }
+}
+
 /// Accept a pending incoming request from the UI.
 pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
     // Slice5 in-app Accept (contact list, banner, pending
@@ -1285,6 +1436,7 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
     }
     deposit_contact_frame_copies(state, peer_id, &frame);
     let _ = send_contact_frame(state, peer_id, &frame);
+    spawn_contact_frame_watcher(state, peer_id, &frame);
     schedule_accept_resends(state, peer_id);
     // slice2: accept is live at the accept gate at once.
     crate::refresh_inbound_trust_cache(state);
@@ -1636,6 +1788,10 @@ fn on_contact_outcome(
                     });
             }
             crate::trust_gate_app::note_pending(state, &peer_id);
+            // Signal-style entry point: pending request gets a
+            // conversation row so Accept/Decline is reachable
+            // from chats, not only contacts/banner.
+            ensure_conversation(state, &frame.conversation_id.to_string(), &peer_id);
             notify_contact_request(state, &peer_id, frame.conversation_id);
             // Receiver side of simultaneous open: dial back
             // on epoch boundaries (connection warming only,

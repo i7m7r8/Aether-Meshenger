@@ -252,6 +252,15 @@ pub fn handle_frame(
     }) {
         EphemeralRoomOutcome::Redeemed { pseudonym, .. } => {
             info!("ephemeral room {pseudonym} redeemed by {peer}; QR burned");
+            // Wire receiver UI: PendingIncoming + notification
+            // Accept/Decline + pending list/room row. Redeem
+            // alone left no accept surface at all.
+            crate::contact_presence::surface_room_redeem_request(
+                state,
+                Some(weak),
+                peer,
+                &pseudonym,
+            );
         }
         EphemeralRoomOutcome::Rejected { reason } => {
             warn!("ephemeral room redeem from {peer} rejected: {reason}");

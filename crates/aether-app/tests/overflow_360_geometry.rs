@@ -29,6 +29,7 @@ fn labelled_bounds(app: &AppWindow, label: &str) -> Option<(f32, f32, f32, f32)>
             let size = element.size();
             found = Some((position.x, position.y, size.width, size.height));
         }
+        std::ops::ControlFlow::Continue(())
     });
     found
 }
@@ -136,7 +137,7 @@ fn key_controls_fit_360px_on_every_screen() {
     app.set_language(SharedString::from("bn"));
     app.set_gallery_visible(true);
     tick(300);
-    for label in ["মিডিয়া", "লিঙ্ক", "ডকস", "অডিও"] {
+    for label in ["মিডিয়া", "লিংক", "ডকস", "অডিও"] {
         assert_inside(&app, label);
     }
     app.set_gallery_visible(false);

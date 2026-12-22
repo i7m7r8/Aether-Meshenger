@@ -33,6 +33,7 @@ fn labelled_bounds(app: &AppWindow, label: &str) -> Option<(f32, f32, f32, f32)>
             let size = element.size();
             found = Some((position.x, position.y, size.width, size.height));
         }
+        std::ops::ControlFlow::Continue(())
     });
     found
 }
