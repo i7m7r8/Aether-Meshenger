@@ -2918,25 +2918,8 @@ impl MessagingSession {
     /// delivered receipt must not erase a read tick), and
     /// failed never overwrites delivered/read.
     fn mark_status(&self, message_id: &Uuid, status: DeliveryStatus) -> Result<()> {
-        fn rank(status: &str) -> u8 {
-            match status {
-                "sent" => 1,
-                "delivered" => 2,
-                "read" => 3,
-                _ => 0, // queued / failed / unknown
-            }
-        }
-        let Some(mut record) = self.store.get_message(&message_id.to_string())? else {
-            return Ok(());
-        };
-        let new = status_str(status);
-        if rank(new) < rank(&record.status)
-            || (status == DeliveryStatus::Failed && rank(&record.status) >= 2)
-        {
-            return Ok(());
-        }
-        record.status = new.to_string();
-        self.store.put_message(&record)?;
+        self.store
+            .update_message_status(&message_id.to_string(), status_str(status))?;
         Ok(())
     }
 
