@@ -348,7 +348,12 @@ impl ProxyLink {
                 "name" if !value.is_empty() => name = value,
                 "pinned_cert" if !value.is_empty() => {
                     // Validate base64 format
-                    if base64::Engine::decode(&base64::engine::general_purpose::STANDARD, value).is_err() {
+                    if base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        value,
+                    )
+                    .is_err()
+                    {
                         return Err(TunnelError::InvalidLink(
                             "pinned_cert must be valid base64-encoded DER".into(),
                         ));
@@ -394,9 +399,12 @@ impl ProxyLink {
         timeout: Duration,
     ) -> Result<ProxyStream, TunnelError> {
         let address = Address::parse(dst_host)?;
-        let pinned = self.pinned_cert.as_deref().map(|s| {
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
-        }).flatten().map(|v| v.as_slice());
+        let pinned = self
+            .pinned_cert
+            .as_deref()
+            .map(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok())
+            .flatten()
+            .map(|v| v.as_slice());
         ProxyStream::connect_tcp(self, &address, dst_port, pinned, timeout)
     }
 
@@ -415,9 +423,12 @@ impl ProxyLink {
         timeout: Duration,
     ) -> Result<ProxyStream, TunnelError> {
         let address = Address::parse(dst_host)?;
-        let pinned = self.pinned_cert.as_deref().map(|s| {
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
-        }).flatten().map(|v| v.as_slice());
+        let pinned = self
+            .pinned_cert
+            .as_deref()
+            .map(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok())
+            .flatten()
+            .map(|v| v.as_slice());
         ProxyStream::connect_udp(self, &address, dst_port, pinned, timeout)
     }
 }
