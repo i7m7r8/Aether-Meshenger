@@ -44755,6 +44755,30 @@ mod tests {
         test_state_with_id(dir, "local-peer")
     }
 
+    #[test]
+    fn contact_request_is_visible_and_saved_before_dht_trigger() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let called = std::cell::Cell::new(false);
+        contact_presence::request_contact_with_trigger(
+            &state,
+            "peer-b",
+            Uuid::now_v7(),
+            |state, peer| {
+                called.set(true);
+                assert_eq!(
+                    state.contact_book.lock().unwrap().state(peer),
+                    Some(aether_messaging::contact::ContactState::PendingOutgoing)
+                );
+                assert_eq!(
+                    contact_presence::load_contact_book(&state.store, &state.data_dir).state(peer),
+                    Some(aether_messaging::contact::ContactState::PendingOutgoing)
+                );
+            },
+        );
+        assert!(called.get(), "the DHT trigger must run");
+    }
+
     /// slice14 e2e: stage -> confirm (disabled) -> enable ->
     /// grant -> composer transform actually runs the WASM
     /// guest through `plugin_app::transform_draft` ->
