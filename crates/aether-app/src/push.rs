@@ -94,7 +94,7 @@ pub enum PushEvent {
         /// choice, not a silent switch.
         use_distributor: Option<String>,
     },
-    /// Play services issued our GMS WebPush token
+    /// Play services issued our GMS `WebPush` token
     /// (`GmsPushReceiver` REGISTRATION answer).
     GmsToken {
         /// Registration token (endpoint suffix).
@@ -502,6 +502,62 @@ pub fn auto_register_needed(
     }
 }
 
+/// Supervisor sleep between auto-register rounds. Pure, tested.
+///
+/// The old loop slept 15 minutes whenever `UnifiedPush` was
+/// registered, even when GMS (the killed-app wake path) had no
+/// token yet — one refused REGISTER intent or `SERVICE_NOT_AVAILABLE`
+/// answer stranded Google push for a quarter hour with no
+/// manual setup to fall back on. Now a missing GMS token keeps
+/// the widening backoff cadence (capped at 5 minutes, so a
+/// no-GMS phone is not woken constantly) regardless of the
+/// `UnifiedPush` state; both registered (or notifications
+/// off — re-enabling registers immediately from Settings)
+/// sleeps the full 15 minutes.
+#[must_use]
+pub fn supervisor_sleep_secs(
+    notifications_on: bool,
+    unifiedpush_registered: bool,
+    gms_registered: bool,
+    unregistered_rounds: u32,
+    gms_unregistered_rounds: u32,
+) -> u64 {
+    if !notifications_on {
+        return 900;
+    }
+    let mut delay = 900;
+    if !unifiedpush_registered {
+        delay = delay.min(auto_register_backoff_secs(unregistered_rounds));
+    }
+    if !gms_registered {
+        delay = delay.min(auto_register_backoff_secs(gms_unregistered_rounds));
+    }
+    delay
+}
+
+/// Whether a GMS registration error may spawn a prompt retry:
+/// at most one per 5 minutes, so a persistently failing Play
+/// services cannot turn the retry into a hot loop, while a
+/// transient error still heals in a minute instead of waiting
+/// for the next supervisor round. Pure, tested.
+#[must_use]
+pub fn gms_error_retry_due(last_retry_millis: u64, now_millis: u64) -> bool {
+    last_retry_millis == 0 || now_millis.saturating_sub(last_retry_millis) >= 300_000
+}
+
+/// Whether an endpoint exchange round may run: only with a
+/// real endpoint to share. "No endpoint yet" (registration
+/// still in flight at startup / after a token rotation) is
+/// NOT "push cleared" — exchanging the empty form told every
+/// accepted contact to drop the endpoint it held, and the
+/// equal-generation stamp made that clear apply. The genuine
+/// cleared exchange is sent explicitly when notifications are
+/// turned off. Pure, tested.
+#[must_use]
+pub fn should_exchange_endpoint(exchange_setting_on: bool, has_endpoint: bool) -> bool {
+    exchange_setting_on && has_endpoint
+}
+
 /// Auto-register loop: register at startup, retry with backoff
 /// until registered, then re-check every 15 minutes so a
 /// distributor uninstall / silent unregister heals without a
@@ -515,6 +571,7 @@ async fn push_registration_supervisor(state: &Arc<AppState>) {
     #[cfg(target_os = "android")]
     {
         let mut unregistered_rounds: u32 = 0;
+        let mut gms_unregistered_rounds: u32 = 0;
         loop {
             let discovered = discover_distributors();
             let stored = state.push.registration_distributor();
@@ -532,14 +589,24 @@ async fn push_registration_supervisor(state: &Arc<AppState>) {
             if notifications_enabled(state) {
                 ensure_gms_registered(state);
             }
+            let delay = supervisor_sleep_secs(
+                notifications_enabled(state),
+                state.push.is_registered(),
+                state.push.gms_registered(),
+                unregistered_rounds,
+                gms_unregistered_rounds,
+            );
             if state.push.is_registered() {
                 unregistered_rounds = 0;
-                tokio::time::sleep(std::time::Duration::from_secs(900)).await;
             } else {
-                let delay = auto_register_backoff_secs(unregistered_rounds);
                 unregistered_rounds = unregistered_rounds.saturating_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
             }
+            if state.push.gms_registered() {
+                gms_unregistered_rounds = 0;
+            } else {
+                gms_unregistered_rounds = gms_unregistered_rounds.saturating_add(1);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         }
     }
 }
@@ -603,7 +670,7 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
     }
 }
 
-/// Auto-register with Google Play services (GMS WebPush, see
+/// Auto-register with Google Play services (GMS `WebPush`, see
 /// `aether_push::gms`): generate keys on first use, send the
 /// raw C2DM REGISTER intent, and let the `REGISTRATION`
 /// broadcast deliver the token to [`handle_push_event`]. No
@@ -841,6 +908,12 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
     state.runtime.spawn(async move {
         if notifications_enabled(&state_clone) {
             ensure_push_registered(&state_clone);
+            // GMS too: turning notifications back on cleared
+            // the GMS registration, and only the supervisor
+            // (up to 15 minutes away) re-registered it — the
+            // killed-app wake path stayed dead meanwhile.
+            #[cfg(target_os = "android")]
+            ensure_gms_registered(&state_clone);
             return;
         }
         // Notifications off: unregister from the distributor when
@@ -926,9 +999,29 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
         }
         PushEvent::GmsError { error } => {
             // Transient on most builds (SERVICE_NOT_AVAILABLE
-            // while Play services updates): the supervisor
-            // re-registers on its next round; nothing to clear.
+            // while Play services updates); nothing to clear.
+            // Retry promptly (rate-limited) instead of waiting
+            // for the next supervisor round, but only while we
+            // hold no token — a failed periodic re-register
+            // with a live token heals on the supervisor cadence.
             warn!("push: GMS registration failed: {error}; will retry");
+            if notifications_enabled(state) && !state.push.gms_registered() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST_GMS_ERROR_RETRY_MILLIS: AtomicU64 = AtomicU64::new(0);
+                let now = crate::now_millis();
+                let last = LAST_GMS_ERROR_RETRY_MILLIS.load(Ordering::Relaxed);
+                if gms_error_retry_due(last, now)
+                    && LAST_GMS_ERROR_RETRY_MILLIS
+                        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let state_clone = state.clone();
+                    state.runtime.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        ensure_gms_registered(&state_clone);
+                    });
+                }
+            }
             return;
         }
         PushEvent::GmsMessage { bytes } => {
@@ -1069,7 +1162,7 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
 
 /// Act on a decoded wake ping from any push path (UnifiedPush
 /// distributor, embedded subscription, GMS): the accepted-
-/// contact / bootstrap gate, then WakeFetch.
+/// contact / bootstrap gate, then `WakeFetch`.
 #[cfg(target_os = "android")]
 async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether_push::WakeKind) {
     // The ping is unauthenticated (anyone who learned the
@@ -3931,10 +4024,14 @@ pub fn exchange_endpoint_to_peers(state: &AppState, peers: &[String]) {
     // contacts) is disclosed in Settings and can be turned
     // off; off means contacts keep whatever endpoint they
     // already hold and rotation no longer heals them.
-    if !slice10_settings(state).3 {
+    let endpoint = our_gms_push_endpoint(state).or_else(|| our_push_endpoint(state));
+    if !should_exchange_endpoint(slice10_settings(state).3, endpoint.is_some()) {
+        // No endpoint yet (auto-registration still in flight)
+        // must not exchange the "cleared" form: contacts would
+        // drop the endpoint they hold for us. The genuine
+        // clear is exchanged explicitly on notifications-off.
         return;
     }
-    let endpoint = our_gms_push_endpoint(state).or_else(|| our_push_endpoint(state));
     let mut transport = AppExchangeTransport { state };
     let report = aether_push::drive_rotation(
         &mut transport,
@@ -4666,6 +4763,41 @@ mod tests {
             Some(aether_push::EMBEDDED_DISTRIBUTOR),
             &discovered
         ));
+    }
+
+    #[test]
+    fn supervisor_does_not_strand_gms_behind_unifiedpush() {
+        // Both registered: 15-minute re-check.
+        assert_eq!(supervisor_sleep_secs(true, true, true, 0, 0), 900);
+        // UnifiedPush fine but no GMS token yet: backoff
+        // cadence, not 15 minutes (killed-app wake path).
+        assert_eq!(supervisor_sleep_secs(true, true, false, 0, 0), 15);
+        assert_eq!(supervisor_sleep_secs(true, true, false, 0, 2), 60);
+        assert_eq!(supervisor_sleep_secs(true, true, false, 0, 99), 300);
+        // GMS fine, UnifiedPush missing: its backoff applies.
+        assert_eq!(supervisor_sleep_secs(true, false, true, 1, 0), 30);
+        // Neither: the quicker of the two cadences.
+        assert_eq!(supervisor_sleep_secs(true, false, false, 3, 0), 15);
+        // Notifications off: no registration churn (turning
+        // them on registers immediately from Settings).
+        assert_eq!(supervisor_sleep_secs(false, false, false, 0, 0), 900);
+    }
+
+    #[test]
+    fn gms_error_retry_is_prompt_but_rate_limited() {
+        assert!(gms_error_retry_due(0, 1_000));
+        assert!(!gms_error_retry_due(1_000, 61_000));
+        assert!(gms_error_retry_due(1_000, 301_000));
+    }
+
+    #[test]
+    fn pending_registration_never_exchanges_cleared_endpoint() {
+        assert!(should_exchange_endpoint(true, true));
+        // Registration in flight: no exchange round at all.
+        assert!(!should_exchange_endpoint(true, false));
+        // Setting off: never exchange, endpoint or not.
+        assert!(!should_exchange_endpoint(false, true));
+        assert!(!should_exchange_endpoint(false, false));
     }
 
     #[test]

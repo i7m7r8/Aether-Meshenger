@@ -222,6 +222,7 @@ fn global_fc() -> &'static FirstContactState {
 /// from inside that runtime (it blocks on it). A round
 /// already running for this instance coalesces to an
 /// urgent re-run flag, never a concurrent second round.
+#[cfg(test)]
 pub(crate) fn round_once(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -906,6 +907,14 @@ pub(crate) fn request_deposit_now(state: &AppState, peer_id: &str) {
 
 /// Per-instance [`request_deposit_now`] (simulation gate).
 pub(crate) fn request_deposit_now_in(fc: &FirstContactState, state: &AppState, peer_id: &str) {
+    // slice6: clear + flag BEFORE the DHT-off return.
+    // `tick` early-returns with DHT off without consuming
+    // the urgent flag, so the event survives until DHT is
+    // enabled and then runs a deposit-first round at once
+    // instead of waiting out the poll cadence from a stale
+    // last-round stamp. The exact blocker is still recorded.
+    clear_create_attempt(fc, peer_id);
+    flag_deposit_urgent(fc);
     if !state.dht_enabled() {
         warn!("first-contact deposit for {peer_id} cannot run: DHT discovery is off in Settings");
         // urgent-sender-finish2: exact DHT_OFF, not
@@ -913,8 +922,6 @@ pub(crate) fn request_deposit_now_in(fc: &FirstContactState, state: &AppState, p
         session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositDhtOff);
         return;
     }
-    clear_create_attempt(fc, peer_id);
-    flag_deposit_urgent(fc);
     info!("first-contact deposit for {peer_id} event-triggered");
 }
 
@@ -928,12 +935,21 @@ fn take_deposit_urgent(fc: &FirstContactState) -> bool {
     fc.deposit_urgent.swap(false, Ordering::SeqCst)
 }
 
-/// Clear one peer's create throttle (explicit user intent:
-/// add contact / queued message / Send now).
-fn clear_create_attempt(fc: &FirstContactState, peer_id: &str) {
+/// Clear only one peer's create throttle: a deferral is
+/// not an attempt, so it must not stamp (or keep) the
+/// 30 s throttle — but it is not user intent either, so
+/// the preliminary membership stamp stays (no refetch
+/// storm while a direct dial owns the handshake).
+fn clear_create_throttle(fc: &FirstContactState, peer_id: &str) {
     if let Ok(mut attempts) = fc.create_attempts.lock() {
         attempts.remove(peer_id);
     }
+}
+
+/// Clear one peer's create throttle (explicit user intent:
+/// add contact / queued message / Send now).
+fn clear_create_attempt(fc: &FirstContactState, peer_id: &str) {
+    clear_create_throttle(fc, peer_id);
     // urgent-sender-finish2: explicit user intent also
     // re-runs the preliminary membership fetch at once
     // (a sibling device may have appeared since the stamp).
@@ -1180,9 +1196,12 @@ pub(crate) fn persist_live_glare_back_deposit(
     if let Ok(mut active) = fc.active_deposits.lock() {
         active.entry(peer_id.to_string()).or_insert(now);
     }
+    // slice6: flag urgent even with DHT off (tick does not
+    // consume it while off), so enabling DHT publishes the
+    // marker immediately instead of at the next cadence.
+    flag_deposit_urgent(fc);
     if state.dht_enabled() {
         session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositUnpublished);
-        flag_deposit_urgent(fc);
     } else {
         session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositDhtOff);
     }
@@ -1228,7 +1247,7 @@ async fn round(state: &Arc<AppState>) {
 
 /// One full first-contact round against an explicit store
 /// and per-instance state: the exact phase order production
-/// runs, driven synchronously by [`round_once`] in the
+/// runs, driven synchronously by `round_once` in the
 /// simulation gate against the fake store.
 async fn round_with(
     state: &Arc<AppState>,
@@ -2261,6 +2280,12 @@ async fn recreate_glare_deposit(
             info!(
                 "first-contact glare recreation for {peer_id} deferred: direct handshake in flight; marker kept"
             );
+            // slice6: the drive loop stamped the create
+            // throttle before calling here; a deferral is
+            // not an attempt, so clear it — recreation
+            // retries next round once the marker clears,
+            // not 30 s after the dial already failed.
+            clear_create_throttle(fc, peer_id);
             return;
         }
         let Some(claim) = claim_deposit_pending(fc, peer_id, now) else {
@@ -2456,20 +2481,30 @@ async fn create_deposits_for_peer(
             targets.len()
         );
     }
-    for (device_id, device_fingerprint) in targets {
-        if state.session.has_session(&device_id) || deposit_pending(fc, &device_id) {
+    for (device_id, device_fingerprint) in &targets {
+        if state.session.has_session(device_id) || deposit_pending(fc, device_id) {
             continue;
         }
-        create_deposit(
-            state,
-            fc,
-            dht,
-            peer_id,
-            &device_id,
-            &device_fingerprint,
-            now,
-        )
-        .await;
+        create_deposit(state, fc, dht, peer_id, device_id, device_fingerprint, now).await;
+    }
+    // slice4 review: a target deferred behind a direct
+    // handshake must not inherit the peer-keyed throttle.
+    // Two shapes stamp it anyway: the dial marks inflight
+    // during create_deposit's identity fetch (claim
+    // segment defers after the stamp), and a sibling
+    // device's successful create stamps the shared peer
+    // key while this target deferred unstamped. Either
+    // way the deposit waited 30 s past the dial's failure
+    // — the exact bypass failure. Clearing is cheap: the
+    // next round's deferred create returns before any
+    // fetch, and the prelim membership stamp is untouched.
+    let deferred_behind_dial = targets.iter().any(|(device_id, _)| {
+        state.handshake_inflight(device_id)
+            && !state.session.has_session(device_id)
+            && !deposit_pending(fc, device_id)
+    });
+    if deferred_behind_dial {
+        clear_create_throttle(fc, peer_id);
     }
 }
 
@@ -2485,6 +2520,25 @@ async fn create_deposit(
     fingerprint: &str,
     now: u64,
 ) {
+    // slice6 deposit-bypass-dial: a direct initiation in
+    // flight owns the pending handshake, so creation must
+    // defer — but BEFORE the identity fetch and WITHOUT
+    // taking the create-throttle stamp. Previously the
+    // fetch ran first and stamped the 30 s throttle, then
+    // the claim segment deferred: when the dial failed a
+    // second later and cleared the in-flight marker, the
+    // deposit still waited out the throttle (and the
+    // urgent event was already consumed), so the deposit
+    // did not bypass the failed dial for up to ~60 s.
+    // Deferring here costs no DHT fetch and the next
+    // cadence round retries the moment the marker clears
+    // (dial failure) or expires (30 s, no Respond).
+    if state.handshake_inflight(device_id) || deposit_pending(fc, device_id) {
+        info!(
+            "first-contact deposit for {peer_id} deferred: direct handshake in flight or deposit already pending"
+        );
+        return;
+    }
     let fetched = fetch_identity_record(dht, fingerprint, now, LOOKUP_TIMEOUT).await;
     // Throttle timestamp AFTER the fetch: a transient
     // NotFound/Invalid/TimedOut retries in 30 s from the

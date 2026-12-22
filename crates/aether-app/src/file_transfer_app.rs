@@ -93,6 +93,7 @@ pub fn soft_budget_for(available_bytes: u64) -> u64 {
 /// at least 4. A scheduling hint for callers that fan work
 /// out — admission itself is never capped by it.
 #[must_use]
+#[cfg(test)]
 pub fn adaptive_concurrency(soft_budget_bytes: u64) -> usize {
     usize::try_from(soft_budget_bytes / (8 * 1024 * 1024))
         .unwrap_or(usize::MAX)
@@ -547,14 +548,6 @@ impl<H> TransferPool<H> {
         self.buffered_bytes > self.soft_budget_bytes
     }
 
-    /// Suggested parallel-transfer concurrency for this
-    /// device's memory (see [`adaptive_concurrency`]).
-    #[must_use]
-    #[expect(dead_code)] // kept for the wiring that consumes it; not yet called
-    pub fn concurrency_hint(&self) -> usize {
-        adaptive_concurrency(self.soft_budget_bytes)
-    }
-
     /// Sorted received chunk indexes for `transfer_id`
     /// (waiting-book bitmap persistence), if in flight.
     #[must_use]
@@ -581,25 +574,6 @@ impl<H> TransferPool<H> {
             }
             None => false,
         }
-    }
-
-    /// Take a transfer out of the pool when it is complete
-    /// and its header has arrived (finalization). `None`
-    /// leaves it in flight.
-    #[allow(dead_code)]
-    pub fn take_if_complete(&mut self, transfer_id: &Uuid) -> Option<InFlight<H>> {
-        let ready = self
-            .transfers
-            .get(transfer_id)
-            .is_some_and(|f| f.reassembler.is_complete() && f.header.is_some());
-        if !ready {
-            return None;
-        }
-        let flight = self.transfers.remove(transfer_id)?;
-        self.buffered_bytes = self
-            .buffered_bytes
-            .saturating_sub(flight.reassembler.received_bytes());
-        Some(flight)
     }
 
     /// Idle threshold in force right now: the full
@@ -969,7 +943,7 @@ mod tests {
             )
             .unwrap();
         }
-        let flight = pool.take_if_complete(&id).expect("complete");
+        let flight = pool.take(&id).expect("complete");
         assert_eq!(flight.reassembler.received_bytes(), payload.len() as u64);
         let dest = dir.join("out.bin");
         flight
@@ -998,7 +972,7 @@ mod tests {
         assert!(pool.authorise_holder(&id, "holder"));
         pool.accept_chunk("holder", &chunk(id, 0, 2), now).unwrap();
         pool.accept_chunk("author", &chunk(id, 1, 2), now).unwrap();
-        assert!(pool.take_if_complete(&id).is_some());
+        assert!(pool.take(&id).is_some());
         assert!(!pool.authorise_holder(&Uuid::now_v7(), "holder"));
     }
 }

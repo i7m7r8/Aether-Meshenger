@@ -815,6 +815,7 @@ impl GroupCallManager {
     ///
     /// Reason text when a call is already live or the core
     /// rejects the roster.
+    #[cfg(test)]
     pub fn start_hosting(
         &mut self,
         call_id: Uuid,
@@ -831,7 +832,7 @@ impl GroupCallManager {
     /// Start hosting with a moderator set.
     ///
     /// # Errors
-    /// Same as [`Self::start_hosting`].
+    /// Same as `start_hosting` (test helper).
     pub fn start_hosting_with_moderators(
         &mut self,
         call_id: Uuid,
@@ -1528,11 +1529,12 @@ impl GroupCallManager {
     /// excluded). The old `remote_peers` set handed every
     /// new secret to people who had never joined or had
     /// detached, so rotation excluded nobody.
+    #[cfg(test)]
     pub fn rotate_media_key(&mut self, local_id: &str) -> Option<(GroupCallFrame, Vec<String>)> {
         self.rotate_media_key_for_removal(local_id, None)
     }
 
-    /// [`Self::rotate_media_key`] for a named removal:
+    /// `rotate_media_key` for a named removal:
     /// records the removal as rotation-satisfied on this
     /// host (so a moderator retry re-sends the current
     /// epoch instead of rotating again) and clears any
@@ -4417,8 +4419,15 @@ fn stop_replaced_pipeline(
 /// or no member reachable.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String> {
-    if crate::has_live_call(state) {
-        return Err("Finish the current call first.".to_string());
+    // Whole call surface, not just a live 1:1: hosting
+    // over a ringing/waiting invite (either kind) stranded
+    // it behind the new session, and a second group dial
+    // relied on the manager rejecting it later, after
+    // readiness/history side effects.
+    if crate::call_surface_busy(state, false) {
+        return Err(
+            "Finish the current call first, or answer/decline the ringing call.".to_string(),
+        );
     }
     let conversation_id = state
         .current_conversation
@@ -4613,6 +4622,9 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
             if identity_reached {
                 reached_identities.push(invitee.clone());
             }
+        }
+        if let Ok(mut manager) = state_for_work.group_call.lock() {
+            manager.diag_note_invite_reached(reached_identities.len());
         }
         if !hosted_group_reach_ok(HostedGroupStart::Normal, &roster, &reached_identities) {
             // Nobody reached: tear the hosted session
@@ -4816,6 +4828,9 @@ pub fn host_escalated_group(
                 reached_identities.push(invitee.clone());
             }
         }
+        if let Ok(mut manager) = state_for_work.group_call.lock() {
+            manager.diag_note_invite_reached(reached_identities.len());
+        }
         if !hosted_group_reach_ok(HostedGroupStart::Escalation, &roster, &reached_identities) {
             // Current peer not reached: tear the hosted
             // session down (Leave to anyone who did get
@@ -4980,7 +4995,12 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
         // Request mic/camera and wait: granting joins this
         // same invite instead of refusing it.
         let _ = crate::android::wait_for_call_permissions(video);
-        let readiness = crate::group_call_readiness(state, &roster, video);
+        let readiness = crate::group_call_readiness_with_busy(
+            state,
+            &roster,
+            video,
+            crate::call_surface_busy_excluding(state, false, true),
+        );
         info!(
             "group join readiness: {:?} reachable {}/{} blocker={:?} warning={:?}",
             readiness.verdict,
@@ -7310,24 +7330,6 @@ pub fn set_group_presence(
         Box::pin(reconcile_legs(&state_for_work, call_id, kind, None)).await;
     });
     Ok(())
-}
-
-// slice6: joined remote identities (detach planning).
-/// Remote participants currently joined (not detached).
-#[must_use]
-pub fn joined_remote_peers(state: &AppState) -> Vec<String> {
-    state.group_call.lock().map_or_else(
-        |_| Vec::new(),
-        |manager| {
-            manager.session().map_or_else(Vec::new, |session| {
-                session
-                    .joined_peer_ids()
-                    .into_iter()
-                    .filter(|peer| peer != session.local_id())
-                    .collect()
-            })
-        },
-    )
 }
 
 /// Tile grid model for the call screen, in the core's tile

@@ -602,6 +602,7 @@ pub fn pending_cap(total: usize, expanded: bool) -> (usize, usize) {
 // ---------------------------------------------------------------------------
 
 /// What a chat row's preview line shows.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewKind {
     Typing,
@@ -611,6 +612,7 @@ pub enum PreviewKind {
     Empty,
 }
 
+#[cfg(test)]
 impl PreviewKind {
     #[must_use]
     pub const fn code(self) -> &'static str {
@@ -628,6 +630,7 @@ impl PreviewKind {
 /// then a failed own last message, then the last message.
 /// A draft never hides a live typing signal, and a failed
 /// send is never dressed up as delivered text.
+#[cfg(test)]
 #[must_use]
 pub fn preview_kind(
     typing: bool,

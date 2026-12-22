@@ -162,6 +162,7 @@ fn provenance_rank(provenance: &str) -> u8 {
 }
 
 impl VolunteerCacheEntry {
+    #[cfg(test)]
     fn from_candidate(candidate: &RelayCandidate, seen_millis: u64) -> Self {
         Self::from_candidate_prov(candidate, seen_millis, "signed-dht")
     }

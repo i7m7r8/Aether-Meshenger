@@ -35,7 +35,7 @@
 //! slots per peer: a later dial failure can no longer
 //! overwrite the deposit stage (or vice versa). Selection
 //! ([`select`]): a recorded deposit stage is primary and
-//! the session code rides along compact (`· DIAL_FAILED
+//! the session code rides along compact (`· HANDSHAKE_DIAL_FAILED
 //! (9s ago)`), except `NODE_DOWN`, which is the root cause
 //! of both and stays primary with the deposit secondary.
 //! Deposit callers record via [`record`] /
@@ -91,9 +91,6 @@ pub(crate) enum SessionBlocker {
     /// No dialable address: DHT lookup found no candidate
     /// and no invite/known address exists.
     NoCandidate,
-    /// A candidate existed but the handshake dial (direct
-    /// and relay fallback) timed out or errored.
-    DialFailed,
     /// The public-identity frame dial failed (direct and
     /// relay): the peer never got our keys, so no
     /// handshake can start. Distinct from a handshake
@@ -210,7 +207,6 @@ impl SessionBlocker {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::NoCandidate => "NO_CANDIDATE",
-            Self::DialFailed => "DIAL_FAILED",
             Self::IdentityDialFailed => "IDENTITY_DIAL_FAILED",
             Self::HandshakeDialFailed => "HANDSHAKE_DIAL_FAILED",
             Self::RelayNoCandidate => "RELAY_NO_CANDIDATE",
@@ -295,7 +291,6 @@ impl SessionBlocker {
     pub(crate) const fn to_ui_error(self) -> UiError {
         match self {
             Self::NoCandidate => UiError::NoCandidate,
-            Self::DialFailed => UiError::DialFailed,
             Self::IdentityDialFailed => UiError::IdentityDialFailed,
             Self::HandshakeDialFailed => UiError::HandshakeDialFailed,
             Self::RelayNoCandidate => UiError::RelayNoCandidate,
@@ -504,6 +499,7 @@ fn record_at(
 }
 
 /// A session (or acceptance) landed: both blockers are over.
+#[cfg(test)]
 pub(crate) fn clear(peer_id: &str) {
     if let Ok(mut guard) = registry().lock() {
         guard.remove(peer_id);
@@ -524,6 +520,8 @@ pub(crate) fn clear_establishment(peer_id: &str) {
 
 /// Deposit completed/retired but no session yet: drop only
 /// the deposit stage, keep any session blocker honest.
+#[cfg(test)]
+#[allow(dead_code)] // no caller yet; kept for deposit-retire wiring
 pub(crate) fn clear_deposit(peer_id: &str) {
     if let Ok(mut guard) = registry().lock()
         && let Some(entry) = guard.get_mut(peer_id)
@@ -533,6 +531,7 @@ pub(crate) fn clear_deposit(peer_id: &str) {
 }
 
 /// Latest recorded session/dial blocker for a peer.
+#[cfg(test)]
 pub(crate) fn current(peer_id: &str) -> Option<(SessionBlocker, u64)> {
     registry()
         .lock()
@@ -663,7 +662,7 @@ fn fresh_invite_cta(bn: bool) -> &'static str {
 /// - `NODE_DOWN` is the root cause of both paths failing,
 ///   so it stays primary with the deposit secondary.
 /// - The losing code is never dropped: it renders compact
-///   (`· DIAL_FAILED (31 min ago)`) so one screenshot
+///   (`· HANDSHAKE_DIAL_FAILED (31 min ago)`) so one screenshot
 ///   carries both stages with real ages.
 fn select(
     session: Option<Recorded>,
@@ -781,6 +780,7 @@ pub(crate) fn relay_chip_suffix(peer_id: &str, bn: bool) -> Option<String> {
 
 /// Pure chip suffix from both slots plus observed deposit
 /// facts. Split out for tests.
+#[cfg(test)]
 fn suffix_observed(
     session: Option<Recorded>,
     recorded_deposit: Option<Recorded>,
@@ -939,9 +939,8 @@ pub(crate) fn deposit_stage_shown(
 mod tests {
     use super::*;
 
-    const ALL: [SessionBlocker; 29] = [
+    const ALL: [SessionBlocker; 28] = [
         SessionBlocker::NoCandidate,
-        SessionBlocker::DialFailed,
         SessionBlocker::IdentityDialFailed,
         SessionBlocker::HandshakeDialFailed,
         SessionBlocker::RelayNoCandidate,
@@ -1029,14 +1028,14 @@ mod tests {
     #[test]
     fn deposit_stage_is_primary_over_dial_failed_with_ages() {
         let at = 1_000_000;
-        let session = Some(Recorded::new(SessionBlocker::DialFailed, at));
+        let session = Some(Recorded::new(SessionBlocker::HandshakeDialFailed, at));
         // Deposit failed after the dial: deposit primary,
         // dial compact secondary, both ages real.
         let deposit = Some(Recorded::new(SessionBlocker::DepositPutFailed, at + 60_000));
         assert_eq!(
             suffix_observed(session, deposit, false, true, at + 180_000, false),
             "DEPOSIT_PUT_FAILED — deposit not stored on DHT (2 min ago) \
- · DIAL_FAILED (3 min ago)"
+ · HANDSHAKE_DIAL_FAILED (3 min ago)"
         );
         // Deposit in progress also outranks dial failure.
         let deposit = Some(Recorded::new(
@@ -1046,16 +1045,22 @@ mod tests {
         assert_eq!(
             suffix_observed(session, deposit, false, true, at + 69_000, true),
             "DEPOSIT_WAITING_RESPONSE — deposit DHT-তে আছে, উত্তরের অপেক্ষায় \
- (৯ সেকেন্ড আগে) · DIAL_FAILED (১ মিনিট আগে)"
+ (৯ সেকেন্ড আগে) · HANDSHAKE_DIAL_FAILED (১ মিনিট আগে)"
         );
         // Dial failure recorded *after* the deposit stage
         // still cannot hide it (separate slots).
         let (primary, secondary) = select(
-            Some(Recorded::new(SessionBlocker::DialFailed, at + 600_000)),
+            Some(Recorded::new(
+                SessionBlocker::HandshakeDialFailed,
+                at + 600_000,
+            )),
             Some(Recorded::new(SessionBlocker::RecordTimeout, at)),
         );
         assert_eq!(primary.unwrap().blocker, SessionBlocker::RecordTimeout);
-        assert_eq!(secondary.unwrap().blocker, SessionBlocker::DialFailed);
+        assert_eq!(
+            secondary.unwrap().blocker,
+            SessionBlocker::HandshakeDialFailed
+        );
     }
 
     #[test]
@@ -1086,7 +1091,7 @@ mod tests {
         let at = 1_000_000;
         // Dial failed 31 min ago; suppression has paused
         // dialing since, retry due in 12 min.
-        let session = Some(Recorded::new(SessionBlocker::DialFailed, at));
+        let session = Some(Recorded::new(SessionBlocker::HandshakeDialFailed, at));
         let deposit = Some(Recorded {
             blocker: SessionBlocker::DepositSuppressed,
             at: at + 60_000,
@@ -1096,7 +1101,7 @@ mod tests {
         assert_eq!(
             suffix_observed(session, deposit, true, true, at + 31 * 60_000, false),
             "DEPOSIT_SUPPRESSED — deposit on DHT, dial paused (30 min ago) \
- · retry in 12 min · DIAL_FAILED (31 min ago)"
+ · retry in 12 min · HANDSHAKE_DIAL_FAILED (31 min ago)"
         );
         // Derived from deposit_active alone (nothing
         // recorded yet): stage + honest retry bound, no
@@ -1104,7 +1109,7 @@ mod tests {
         assert_eq!(
             suffix_observed(session, None, true, true, at + 31 * 60_000, false),
             "DEPOSIT_SUPPRESSED — deposit on DHT, dial paused \
- · retry within 30 min · DIAL_FAILED (31 min ago)"
+ · retry within 30 min · HANDSHAKE_DIAL_FAILED (31 min ago)"
         );
         // Retry time passed: stated, not a negative timer.
         let deposit = Some(Recorded {
@@ -1122,23 +1127,23 @@ mod tests {
     #[test]
     fn dial_failed_alone_never_shown_when_deposit_not_running() {
         let at = 1_000_000;
-        let session = Some(Recorded::new(SessionBlocker::DialFailed, at));
+        let session = Some(Recorded::new(SessionBlocker::HandshakeDialFailed, at));
         // No fingerprint: exact why + fresh-invite CTA.
         assert_eq!(
             suffix_observed(session, None, false, false, at + 9_000, false),
             "DEPOSIT_NO_FINGERPRINT — no invite fingerprint \
- · DIAL_FAILED (9s ago) · add fresh invite"
+ · HANDSHAKE_DIAL_FAILED (9s ago) · add fresh invite"
         );
         assert_eq!(
             suffix_observed(session, None, false, false, at + 9_000, true),
             "DEPOSIT_NO_FINGERPRINT — invite fingerprint নেই \
- · DIAL_FAILED (৯ সেকেন্ড আগে) · নতুন invite যোগ করুন"
+ · HANDSHAKE_DIAL_FAILED (৯ সেকেন্ড আগে) · নতুন invite যোগ করুন"
         );
         // Fingerprint held, deposit not active/recorded:
         // unpublished is the missing half of the story.
         assert_eq!(
             suffix_observed(session, None, false, true, at + 9_000, false),
-            "DEPOSIT_UNPUBLISHED — deposit not published yet · DIAL_FAILED (9s ago)"
+            "DEPOSIT_UNPUBLISHED — deposit not published yet · HANDSHAKE_DIAL_FAILED (9s ago)"
         );
         // Nothing tried yet, deposit not running either.
         assert_eq!(
@@ -1329,10 +1334,10 @@ mod tests {
         let peer = "blocker-test-peer-deposit";
         clear(peer);
         record(peer, SessionBlocker::DepositPutFailed);
-        record(peer, SessionBlocker::DialFailed);
+        record(peer, SessionBlocker::HandshakeDialFailed);
         assert_eq!(
             current(peer).map(|(blocker, _)| blocker),
-            Some(SessionBlocker::DialFailed)
+            Some(SessionBlocker::HandshakeDialFailed)
         );
         assert_eq!(
             current_deposit(peer).map(|recorded| recorded.blocker),

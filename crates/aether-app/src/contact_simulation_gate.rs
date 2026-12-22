@@ -660,3 +660,124 @@ fn sim_gate_frameless_initiate_completes_with_consent() {
         );
     }
 }
+
+// slice6: deposit must bypass a failed direct dial. A
+// direct initiation in flight defers deposit creation
+// (it owns the pending handshake), but the deferral must
+// not take the 30 s create throttle: when the dial fails
+// and clears the in-flight marker, the very next round
+// creates the deposit. Regression shape: fetch-first
+// deferral stamped the throttle, so this round created
+// nothing and the request waited ~60 s behind a dead dial.
+#[test]
+fn sim_gate_deposit_deferred_by_direct_inflight_lands_when_dial_fails() {
+    let (_fake, store) = shared_store();
+    let mut a = Instance::new();
+    let mut b = Instance::new();
+    let (a_id, b_id) = (a.peer_id(), b.peer_id());
+    add_contact(&a.state, &b.invite(), "B").expect("A adds B by invite");
+    a.dial.drain();
+    // Direct dial owns the pending handshake (add-contact /
+    // accept establish thread won the race to the round).
+    a.state.mark_handshake_inflight(&b_id);
+    a.round(&store, &b_id);
+    b.round(&store, &a_id);
+    // Cadence round, no event trigger: still deferred, and
+    // the deferral must not stamp the create throttle.
+    first_contact_app::round_once(&a.state, &a.fc, &store);
+    a.dial.drain();
+    assert!(
+        !first_contact_app::deposit_active_in(&a.fc, &b_id),
+        "no deposit while the direct handshake is in flight"
+    );
+    // Dial fails: node task clears the marker. Next round
+    // (again no event trigger to clear throttles) must
+    // create + publish the deposit at once.
+    a.state.clear_handshake_inflight(&b_id);
+    first_contact_app::round_once(&a.state, &a.fc, &store);
+    a.dial.drain();
+    assert!(
+        first_contact_app::deposit_active_in(&a.fc, &b_id),
+        "deposit must be created the round after the dial fails, \
+         not after a deferral-stamped throttle"
+    );
+    let rounds = drive(&mut a, &mut b, &store, 16, |a, b| {
+        b.contact_state(&a_id) == Some(ContactState::PendingIncoming)
+            && a.has_session(&b_id)
+            && b.has_session(&a_id)
+    });
+    assert_eq!(
+        b.contact_state(&a_id),
+        Some(ContactState::PendingIncoming),
+        "deferred deposit must still surface the request (rounds={rounds})"
+    );
+    assert!(
+        a.has_session(&b_id) && b.has_session(&a_id),
+        "Respond must complete both sessions after the deferred deposit"
+    );
+}
+
+// slice6: Respond keeper stored-nowhere. The responder
+// surfaces the request and persists the sealed Respond
+// before the first put; a put that stores nowhere must
+// keep the keeper (source consumed by keeper ownership),
+// and the keeper republish after the DHT heals completes
+// the initiator — with a fresh per-instance state, as
+// after a restart, since the keeper is persisted.
+#[test]
+fn sim_gate_respond_keeper_stored_nowhere_retries_then_completes() {
+    let (fake, store) = shared_store();
+    let mut a = Instance::new();
+    let mut b = Instance::new();
+    let (a_id, b_id) = (a.peer_id(), b.peer_id());
+    add_contact(&a.state, &b.invite(), "B").expect("A adds B by invite");
+    a.dial.drain();
+    // Identity records first, then A's Initiate deposit.
+    a.round(&store, &b_id);
+    b.round(&store, &a_id);
+    a.round(&store, &b_id);
+    assert!(
+        first_contact_app::deposit_active_in(&a.fc, &b_id),
+        "A's Initiate deposit must exist before B ingests"
+    );
+    // Every put now stores nowhere: B ingests + surfaces,
+    // its Respond put drops, the keeper must persist.
+    fake.set_drop_puts(true);
+    b.round(&store, &a_id);
+    assert_eq!(
+        b.contact_state(&a_id),
+        Some(ContactState::PendingIncoming),
+        "request surfaces even when the Respond put stores nowhere"
+    );
+    assert!(
+        keeper_respond_for(&b, &a_id),
+        "stored-nowhere Respond must persist as a keeper"
+    );
+    assert!(
+        !a.has_session(&b_id),
+        "no session may be faked while the Respond is stored nowhere"
+    );
+    // Restart shape: fresh cadence/claim state, same store.
+    b.fc = FirstContactState::new();
+    first_contact_app::clear_retry_backoffs(&b.fc, &b.state);
+    b.round(&store, &a_id);
+    assert!(
+        keeper_respond_for(&b, &a_id),
+        "keeper survives a restart-state round with puts still dropping"
+    );
+    assert!(!a.has_session(&b_id));
+    // DHT heals: keeper republishes, initiator completes.
+    fake.set_drop_puts(false);
+    first_contact_app::clear_retry_backoffs(&b.fc, &b.state);
+    b.round(&store, &a_id);
+    a.round(&store, &b_id);
+    assert!(
+        a.has_session(&b_id) && b.has_session(&a_id),
+        "keeper Respond republish must complete the initiator session"
+    );
+    // Accept is enough from here: explicit accept deposit
+    // lands on A with dialling still disabled.
+    accept_via_deposit(&mut b, &mut a, &store);
+    assert_eq!(a.contact_state(&b_id), Some(ContactState::Accepted));
+    assert_eq!(b.contact_state(&a_id), Some(ContactState::Accepted));
+}

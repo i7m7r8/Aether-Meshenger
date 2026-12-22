@@ -1258,35 +1258,6 @@ pub fn sync_call_history_clear_to_own_devices(state: &AppState, cleared_millis: 
     );
 }
 
-/// Resend the whole call-history backlog to own linked
-/// devices (link approval: a newly linked device starts
-/// with our dialled and received history). Deletions go
-/// first — clear watermark, then row tombstones — so a
-/// fresh device learns what must stay deleted before
-/// any record arrives, and a device that still holds a
-/// row the user deleted elsewhere drops it. One frame
-/// per record/tombstone, no count cap; receivers apply
-/// idempotently, so devices that already hold the rows
-/// are unaffected.
-pub fn sync_call_history_to_own_devices(state: &AppState) {
-    if own_other_devices(state).is_empty() {
-        return;
-    }
-    let (tombstones, cleared_before_millis) = crate::calls_app::call_history_deletions(state);
-    if cleared_before_millis > 0 {
-        sync_call_history_clear_to_own_devices(state, cleared_before_millis);
-    }
-    for tombstone in &tombstones {
-        sync_call_history_delete_to_own_devices(state, tombstone);
-    }
-    for record in crate::calls_app::outgoing_records(state) {
-        sync_outgoing_call_to_own_devices(state, &record);
-    }
-    for record in crate::calls_app::incoming_records(state) {
-        sync_incoming_call_to_own_devices(state, &record);
-    }
-}
-
 /// Self-sync the saved/recent search book to own linked
 /// devices as a ratchet-sealed snapshot; receivers merge
 /// per entry (LWW + tombstones), so this is safe to send
@@ -1358,22 +1329,6 @@ pub fn sync_draft_to_own_devices(state: &AppState, conversation_id: Uuid) {
     }
 }
 
-/// Resend every draft row (text + clear tombstones) to own
-/// linked devices: link approval, so a newly linked device
-/// starts with the same half-typed text — and the same
-/// cleared state — as this one. One frame per row, no
-/// count cap; receivers merge idempotently.
-pub fn sync_all_drafts_to_own_devices(state: &AppState) {
-    if own_other_devices(state).is_empty() {
-        return;
-    }
-    if let Ok(drafts) = aether_messaging::drafts::list_drafts(&state.store) {
-        for draft in &drafts {
-            sync_frame_to_own_devices(state, &draft_frame(state, draft));
-        }
-    }
-}
-
 /// Self-sync one story-draft state (text + colour, or the
 /// empty clear tombstone after posting/discarding) to own
 /// linked devices. Receivers merge last-writer-wins and
@@ -1394,16 +1349,6 @@ pub fn sync_story_draft_to_own_devices(
             updated_millis: draft.updated_millis,
         },
     );
-}
-
-/// Resend the stored story draft (or its clear tombstone)
-/// to own linked devices: link approval, so a newly
-/// linked device starts with the same half-written story
-/// — and the same cleared state — as this one.
-pub fn sync_stored_story_draft_to_own_devices(state: &AppState) {
-    if let Some(draft) = crate::stories_app::load_story_draft(&state.store) {
-        sync_story_draft_to_own_devices(state, &draft);
-    }
 }
 
 /// Self-sync the identity-level privacy settings snapshot

@@ -370,7 +370,6 @@ pub(crate) enum UiError {
     DhtUnreachable,
     PeerOffline,
     NoCandidate,
-    DialFailed,
     IdentityDialFailed,
     HandshakeDialFailed,
     RelayNoCandidate,
@@ -429,7 +428,6 @@ impl UiError {
             Self::DhtUnreachable => "DHT_UNREACHABLE",
             Self::PeerOffline => "PEER_OFFLINE",
             Self::NoCandidate => "NO_CANDIDATE",
-            Self::DialFailed => "DIAL_FAILED",
             Self::IdentityDialFailed => "IDENTITY_DIAL_FAILED",
             Self::HandshakeDialFailed => "HANDSHAKE_DIAL_FAILED",
             Self::RelayNoCandidate => "RELAY_NO_CANDIDATE",
@@ -473,7 +471,6 @@ impl UiError {
             | Self::DhtUnreachable
             | Self::PeerOffline
             | Self::NoCandidate
-            | Self::DialFailed
             | Self::IdentityDialFailed
             | Self::HandshakeDialFailed
             | Self::RelayNoCandidate
@@ -525,7 +522,6 @@ impl UiError {
             | Self::DepositWaitingResponse
             | Self::DepositSuppressed => UiAction::WaitForPeer,
             Self::NoCandidate
-            | Self::DialFailed
             | Self::IdentityDialFailed
             | Self::HandshakeDialFailed
             | Self::RelayNoCandidate
@@ -568,8 +564,6 @@ impl UiError {
             (Self::PeerOffline, true) => "পিয়ার অফলাইন",
             (Self::NoCandidate, false) => "no DHT address for peer",
             (Self::NoCandidate, true) => "peer-এর DHT address পাওয়া যায়নি",
-            (Self::DialFailed, false) => "dial failed",
-            (Self::DialFailed, true) => "peer-কে dial করা যায়নি",
             (Self::IdentityDialFailed, false) => "identity dial failed",
             (Self::IdentityDialFailed, true) => "identity dial করা যায়নি",
             (Self::HandshakeDialFailed, false) => "handshake dial failed",
@@ -644,7 +638,14 @@ impl UiError {
     /// Full one-line render: `message (CODE) — action`, with
     /// the unknown detail kept verbatim after the generic.
     pub(crate) fn render(&self, bn: bool) -> String {
-        let action = self.action().label(bn);
+        // A Retry action is only offered when retrying can
+        // plausibly help (`retryable`); other actions
+        // (settings, wait, fix input) always render.
+        let action = if self.action() == UiAction::Retry && !self.retryable() {
+            ""
+        } else {
+            self.action().label(bn)
+        };
         let mut out = format!("{} ({})", self.message(bn), self.code());
         if let Self::Unknown(detail) = self {
             let detail = detail.trim();
@@ -679,6 +680,7 @@ impl UiError {
                 Self::InvalidInput
             }
             _ if text.starts_with("permission denied") => Self::PermissionDenied,
+            _ if text.starts_with("could not save") => Self::StorageFailed,
             _ => Self::Unknown(text.to_string()),
         }
     }
@@ -893,6 +895,7 @@ pub(crate) const fn presence_shape(known: bool, online: bool) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn presence_shape_label(known: bool, online: bool, bn: bool) -> String {
     let word = match (known, online, bn) {
         (true, true, false) => "Online",
@@ -999,7 +1002,6 @@ mod tests {
             UiError::DhtUnreachable,
             UiError::PeerOffline,
             UiError::NoCandidate,
-            UiError::DialFailed,
             UiError::IdentityDialFailed,
             UiError::HandshakeDialFailed,
             UiError::RelayNoCandidate,

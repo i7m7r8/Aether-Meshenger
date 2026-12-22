@@ -46,13 +46,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 
-use aether_media::exit_forwarder::{ExitForwarder, ExitReplySink};
-use aether_media::tunnel::ProxyLink;
+use aether_media::exit_forwarder::{ExitForwarder, ExitForwarderStats, ExitReplySink};
+use aether_media::tunnel::{ProxyLink, ProxyProtocol};
 use aether_media::vpn::{
     MeshVpn, VPN_HEADER_LEN, VPN_MTU, VpnDrop, VpnOutbound, VpnPeerPolicy, VpnStats,
     virtual_ip_for_peer,
@@ -79,8 +79,104 @@ pub struct MeshVpnExitConfig {
     /// Preferred exit peer endpoint id; empty = first routable.
     pub exit_peer_id: String,
     /// Optional `VLESS`/`Trojan` TLS upstream for forwarded
-    /// exit traffic (real TLS with the SNI from the share link).
+    /// exit traffic (real TLS; SNI from the share link, or
+    /// the explicit override below when set).
     pub proxy_link: Option<ProxyLink>,
+    /// Normalised explicit SNI override (empty = none).
+    /// Already applied over `proxy_link.sni` by
+    /// [`exit_config_from_settings`], so the exit forwarder
+    /// only ever sees the effective SNI; kept here so the
+    /// UI can say the SNI came from the override, not the
+    /// link.
+    pub proxy_sni_override: String,
+}
+
+/// Validate and normalise an explicit upstream-proxy SNI
+/// override. Empty (after trimming) is valid and means "no
+/// override: use the link SNI, else the proxy host".
+/// Otherwise the value must be a DNS hostname (or an IP
+/// literal, matching what a link SNI may be): ASCII only
+/// (punycode `xn--…` for IDN), labels of 1-63
+/// letters/digits/hyphens not starting or ending with a
+/// hyphen, total at most 253 bytes, no scheme/port/path/
+/// spaces/wildcard. Normalisation mirrors the link parser
+/// (`normalize_sni` in `aether-media`): trimmed, trailing
+/// root dot stripped, lowercased — so what is persisted is
+/// exactly what is sent in the ClientHello.
+///
+/// # Errors
+///
+/// A short reason naming the problem; the caller shows it
+/// EN/BN in `mesh-sni-error` and does not persist.
+pub(crate) fn validate_sni_override(raw: &str) -> Result<String, String> {
+    let sni = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if sni.is_empty() {
+        return Ok(String::new());
+    }
+    if !sni.is_ascii() {
+        return Err(
+            "SNI must be an ASCII DNS hostname (use punycode xn--… for an international name)"
+                .to_string(),
+        );
+    }
+    if sni.len() > 253 {
+        return Err("SNI hostname is too long (253 characters at most)".to_string());
+    }
+    if sni.parse::<Ipv4Addr>().is_ok() || sni.parse::<Ipv6Addr>().is_ok() {
+        return Ok(sni);
+    }
+    let invalid = || {
+        format!(
+            "{raw:?} is not a valid DNS hostname — use a name like proxy.example.com, with no scheme, port, path, spaces or wildcard"
+        )
+    };
+    // An all-numeric final label is a malformed IPv4
+    // literal (999.1.1.1), not a DNS name rustls accepts.
+    if sni
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(invalid());
+    }
+    for label in sni.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(sni)
+}
+
+/// Apply the persisted SNI override over a parsed proxy
+/// link: the returned link's `sni` is the effective SNI
+/// the exit forwarder sends. The override is validated
+/// even with no link, so a corrupt persisted value is an
+/// explicit error instead of lying dormant until a link
+/// appears; a valid override with no link changes nothing
+/// (the UI note says so).
+///
+/// # Errors
+///
+/// The [`validate_sni_override`] reason.
+fn apply_sni_override(
+    proxy_link: Option<ProxyLink>,
+    raw_override: &str,
+) -> Result<(Option<ProxyLink>, String), String> {
+    let sni_override = validate_sni_override(raw_override)?;
+    let proxy_link = proxy_link.map(|mut link| {
+        if !sni_override.is_empty() {
+            link.sni.clone_from(&sni_override);
+        }
+        link
+    });
+    Ok((proxy_link, sni_override))
 }
 
 /// Build the exit configuration from persisted settings. An
@@ -106,11 +202,14 @@ pub(crate) fn exit_config_from_settings(state: &AppState) -> Result<MeshVpnExitC
                 .map_err(|error| format!("proxy link is invalid: {error}"))?,
         )
     };
+    let (proxy_link, proxy_sni_override) = apply_sni_override(proxy_link, &extra.proxy_sni)
+        .map_err(|error| format!("SNI override is invalid: {error}"))?;
     Ok(MeshVpnExitConfig {
         volunteer_exit: extra.volunteer_exit,
         use_exit_node: extra.use_exit_node,
         exit_peer_id: extra.exit_peer_id.clone(),
         proxy_link,
+        proxy_sni_override,
     })
 }
 
@@ -222,7 +321,7 @@ pub fn decode_vpn_frame(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Loop counters beyond the core's [`VpnStats`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VpnLoopStats {
     /// Core counters (sealed/opened/drops).
     pub core: VpnStats,
@@ -245,6 +344,14 @@ pub struct VpnLoopStats {
     /// Whether an exit peer is actually selected in the core
     /// right now (false = exit enabled but fail-closed).
     pub exit_selected: bool,
+    /// Endpoint id of the exit peer selected in the core
+    /// right now, if any. The UI resolves it to a display
+    /// name; the id itself is never shown as a name.
+    pub exit_peer_id: Option<String>,
+    /// Exit-forwarder counters (active/failed/dropped flows)
+    /// folded in here so the status line can show them
+    /// without a second, easily-forgotten accessor.
+    pub exit_forwarder: ExitForwarderStats,
     /// Whether this loop accepts exit traffic from trusted
     /// contacts (live since the last config refresh).
     pub exit_volunteer: bool,
@@ -405,6 +512,10 @@ impl MeshVpnLoop {
                 outbound: outbound.clone(),
             });
             let forwarder = Arc::new(ExitForwarder::new(exit_config.proxy_link.clone(), sink));
+            // Consent gate from the first packet: a loop
+            // started with volunteering off must not forward
+            // until set_exit_config turns it on.
+            forwarder.set_enabled(exit_config.volunteer_exit);
             Mutex::new(Inner {
                 core,
                 stats: VpnLoopStats::default(),
@@ -467,21 +578,43 @@ impl MeshVpnLoop {
             peer_id.to_string(),
             (secret_fingerprint(session_secret), policy),
         );
-        if policy.may_be_our_exit {
-            inner
-                .core
-                .set_exit_peer(Some(peer_id))
-                .map_err(|e| e.to_string())?;
+        if policy.may_be_our_exit
+            && let Err(error) = inner.core.set_exit_peer(Some(peer_id))
+        {
+            // Roll the route back: returning an error while
+            // keeping a half-configured route would let a
+            // caller that keeps the loop route to a peer it
+            // believes was rejected.
+            inner.core.remove_peer(peer_id);
+            inner.routes.remove(peer_id);
+            let forwarder = inner.exit_forwarder.clone();
+            drop(inner);
+            forwarder.revoke_peer(peer_id);
+            return Err(error.to_string());
         }
         Ok(vip)
     }
 
     /// Remove a peer route (keys zeroized in the core).
+    /// Removing the selected exit peer also clears the exit
+    /// selection in the core, so non-mesh traffic fails
+    /// closed instead of following a removed route. Used by
+    /// [`Self::sync_peers`] for stale routes and available
+    /// to the UI tab for an explicit per-peer removal.
     pub fn remove_peer(&self, peer_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.core.remove_peer(peer_id);
-            inner.routes.remove(peer_id);
-        }
+        let forwarder = match self.inner.lock() {
+            Ok(mut inner) => {
+                inner.core.remove_peer(peer_id);
+                inner.routes.remove(peer_id);
+                inner.exit_forwarder.clone()
+            }
+            Err(_) => return,
+        };
+        // Kill live exit flows too: removing the route stops
+        // new packets, but established TCP/UDP relaying would
+        // otherwise continue until idle expiry. Outside the
+        // state lock (reply threads take it to seal).
+        forwarder.revoke_peer(peer_id);
     }
 
     /// Peer ids with a live route right now, sorted. The
@@ -501,11 +634,19 @@ impl MeshVpnLoop {
     /// refresh and the forwarder's upstream proxy is swapped for
     /// flows created from now on.
     pub fn set_exit_config(&self, config: MeshVpnExitConfig) {
-        if let Ok(mut inner) = self.inner.lock() {
-            let proxy = config.proxy_link.clone();
-            inner.exit_config = config;
-            inner.exit_forwarder.set_proxy(proxy);
-        }
+        let volunteer_exit = config.volunteer_exit;
+        let forwarder = match self.inner.lock() {
+            Ok(mut inner) => {
+                let proxy = config.proxy_link.clone();
+                inner.exit_config = config;
+                inner.exit_forwarder.set_proxy(proxy);
+                inner.exit_forwarder.clone()
+            }
+            Err(_) => return,
+        };
+        // Consent toggle applies now, not on next refresh:
+        // disabling kills every live exit flow immediately.
+        forwarder.set_enabled(volunteer_exit);
     }
 
     /// Reconcile live routes with the currently routable
@@ -520,23 +661,33 @@ impl MeshVpnLoop {
     /// between refreshes.
     #[must_use]
     fn sync_peers(&self, desired: &[RoutablePeer]) -> (usize, usize) {
+        let desired_ids: BTreeSet<&str> = desired.iter().map(|p| p.peer_id.as_str()).collect();
+        // Stale routes go through `remove_peer` (the same
+        // path an explicit UI removal takes) instead of a
+        // second open-coded removal. The lock is dropped
+        // between collecting and removing; a packet for a
+        // stale peer in that window is still gated exactly
+        // as it was before this refresh started, and after
+        // removal the gate has no stored route to pass.
+        let stale: Vec<String> = match self.inner.lock() {
+            Ok(inner) => inner
+                .routes
+                .keys()
+                .filter(|peer_id| !desired_ids.contains(peer_id.as_str()))
+                .cloned()
+                .collect(),
+            Err(_) => return (0, desired.len()),
+        };
+        for peer_id in &stale {
+            self.remove_peer(peer_id);
+        }
         let Ok(mut inner) = self.inner.lock() else {
             return (0, desired.len());
         };
-        let desired_ids: BTreeSet<&str> = desired.iter().map(|p| p.peer_id.as_str()).collect();
-        let stale: Vec<String> = inner
-            .routes
-            .keys()
-            .filter(|peer_id| !desired_ids.contains(peer_id.as_str()))
-            .cloned()
-            .collect();
-        for peer_id in stale {
-            inner.core.remove_peer(&peer_id);
-            inner.routes.remove(&peer_id);
-        }
         let ids: Vec<&str> = desired.iter().map(|p| p.peer_id.as_str()).collect();
         let chosen = chosen_exit_peer(&inner.exit_config, &ids);
         let mut failed = 0usize;
+        let mut revoke: Vec<String> = Vec::new();
         for peer in desired {
             let fingerprint = secret_fingerprint(&peer.secret);
             let policy = route_policy_for(&inner.exit_config, &peer.peer_id, chosen.as_deref());
@@ -550,7 +701,13 @@ impl MeshVpnLoop {
             if unchanged {
                 continue;
             }
-            if inner.routes.contains_key(&peer.peer_id) {
+            if let Some((_, old_policy)) = inner.routes.get(&peer.peer_id).copied() {
+                // Policy lost exit use (or route is being
+                // replaced under a new secret): established
+                // flows must not outlive the old authorisation.
+                if old_policy.may_use_our_exit && !policy.may_use_our_exit {
+                    revoke.push(peer.peer_id.clone());
+                }
                 inner.core.remove_peer(&peer.peer_id);
                 inner.routes.remove(&peer.peer_id);
             }
@@ -563,9 +720,11 @@ impl MeshVpnLoop {
                     .routes
                     .insert(peer.peer_id.clone(), (fingerprint, policy));
             } else {
+                revoke.push(peer.peer_id.clone());
                 failed += 1;
             }
         }
+        let forwarder = inner.exit_forwarder.clone();
         let chosen = chosen_exit_peer(&inner.exit_config, &ids);
         if inner.core.set_exit_peer(chosen.as_deref()).is_err() {
             // The chosen exit could not be selected (for
@@ -574,7 +733,12 @@ impl MeshVpnLoop {
             // sent to the wrong peer.
             let _ = inner.core.set_exit_peer(None);
         }
-        (inner.routes.len(), failed)
+        let result = (inner.routes.len(), failed);
+        drop(inner);
+        for peer_id in &revoke {
+            forwarder.revoke_peer(peer_id);
+        }
+        result
     }
 
     /// Per-packet revocation/rekey gate for one routed
@@ -632,28 +796,15 @@ impl MeshVpnLoop {
         self.inner.lock().map_or_else(
             |_| VpnLoopStats::default(),
             |inner| {
-                let mut stats = inner.stats;
+                let mut stats = inner.stats.clone();
                 stats.core = inner.core.stats();
                 stats.exit_use = inner.exit_config.use_exit_node;
                 stats.exit_selected = inner.core.exit_peer().is_some();
+                stats.exit_peer_id = inner.core.exit_peer().map(str::to_string);
                 stats.exit_volunteer = inner.exit_config.volunteer_exit;
+                stats.exit_forwarder = inner.exit_forwarder.stats();
                 stats
             },
-        )
-    }
-
-    /// Snapshot of the exit forwarder counters (UDP/TCP flows,
-    /// failures) independent of the loop stats.
-    #[must_use]
-    pub fn exit_forwarder_stats(&self) -> aether_media::exit_forwarder::ExitForwarderStats {
-        let forwarder = self
-            .inner
-            .lock()
-            .ok()
-            .map(|inner| inner.exit_forwarder.clone());
-        forwarder.map_or_else(
-            || aether_media::exit_forwarder::ExitForwarderStats::default(),
-            |forwarder| forwarder.stats(),
         )
     }
 
@@ -789,10 +940,17 @@ fn ensure_route_current(
     };
     match gate(peer_id) {
         None => {
-            if let Ok(mut guard) = inner.lock() {
-                guard.core.remove_peer(peer_id);
-                guard.routes.remove(peer_id);
-                guard.stats.revoked_dropped = guard.stats.revoked_dropped.saturating_add(1);
+            let forwarder = match inner.lock() {
+                Ok(mut guard) => {
+                    guard.core.remove_peer(peer_id);
+                    guard.routes.remove(peer_id);
+                    guard.stats.revoked_dropped = guard.stats.revoked_dropped.saturating_add(1);
+                    Some(guard.exit_forwarder.clone())
+                }
+                Err(_) => None,
+            };
+            if let Some(forwarder) = forwarder {
+                forwarder.revoke_peer(peer_id);
             }
             false
         }
@@ -1026,14 +1184,23 @@ unsafe fn libc_dup(fd: std::os::unix::io::RawFd) -> std::os::unix::io::RawFd {
 // the next packet, and the settings refresh reconciles
 // additions/removals and lists the live routes.
 //
-// Exit node: enabled by default (both offering this phone
-// and using a selected trusted accepted contact), pure Rust
+// Exit node: the exit *settings* are enabled by default
+// (both offering this phone and using a selected trusted
+// accepted contact) and the Off status states that, but
+// the VPN itself never auto-starts: Start always goes
+// through the Android consent dialog above, and toggling
+// an exit setting while Off only persists it. Pure Rust
 // in aether-media (`vpn.rs` + `exit_forwarder.rs` +
 // `tunnel.rs` VLESS/Trojan over rustls TLS with SNI). Full
-// IPv4 + DNS route through the Android TUN; IPv6 is captured
-// and dropped, fail closed. Honest limits stated in the UI:
-// exit nodes see destination IPs/DNS, no anonymity or
-// leak-proof claim, session-static keys, IPv4 only. Desktop
+// IPv4 + DNS (1.1.1.1, via the exit peer) route through the
+// Android TUN; IPv6 is captured and dropped while exit is
+// on. Honest limits stated in the UI: exit nodes see
+// destination IPs/DNS, no anonymity claim, session-static
+// keys, IPv4 only, and no kill switch — a revoke/stop/kill
+// can send traffic direct unless the user enabled Android
+// Always-on VPN + Block connections without VPN, which
+// this app cannot set. Aether's own traffic bypasses the
+// TUN by design (`addDisallowedApplication`). Desktop
 // has no TUN glue wired, so Start there reports unavailable
 // instead of pretending.
 
@@ -1044,17 +1211,38 @@ enum MeshVpnPhase {
     Off,
     AwaitingConsent,
     Starting,
-    Running { peers: usize, own_vip: Ipv4Addr },
+    Running {
+        peers: usize,
+        own_vip: Ipv4Addr,
+    },
+    /// Stop tapped; teardown is queued/running. Claiming
+    /// Off here would lie while the TUN may still route.
+    Stopping,
     Failed(String, String),
 }
 
 impl MeshVpnPhase {
+    /// Machine-readable code for the Slint status pill
+    /// (`mesh-vpn-state-code`): `"off" | "starting" | "on"
+    /// | "error"`. Consent-wait counts as starting;
+    /// stopping counts as on, because the TUN may still
+    /// route until teardown finishes — claiming off (or
+    /// starting) there would lie about live traffic.
+    fn state_code(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AwaitingConsent | Self::Starting => "starting",
+            Self::Running { .. } | Self::Stopping => "on",
+            Self::Failed(..) => "error",
+        }
+    }
+
     /// Button shows Stop/Cancel in every non-off phase, so
     /// a stuck consent/start is always cancellable.
     fn is_active(&self) -> bool {
         matches!(
             self,
-            Self::AwaitingConsent | Self::Starting | Self::Running { .. }
+            Self::AwaitingConsent | Self::Starting | Self::Running { .. } | Self::Stopping
         )
     }
 }
@@ -1122,6 +1310,7 @@ fn generation_current(generation: u64) -> bool {
 /// loops started from now on. The lookup is cached for
 /// 250 ms per peer: revocation lands within that plus one
 /// packet, without a store read per packet.
+#[cfg(target_os = "android")]
 fn install_peer_gate(state: &Arc<AppState>) {
     let state = state.clone();
     let cache: Mutex<BTreeMap<String, (std::time::Instant, Option<zeroize::Zeroizing<Vec<u8>>>)>> =
@@ -1297,19 +1486,74 @@ fn collect_routable_peers(state: &AppState) -> (Vec<RoutablePeer>, usize) {
     select_routable(candidates, &own_canonical, own_vip)
 }
 
+/// Everything [`status_text`] needs beyond the phase, so
+/// the Off line can state the (default-on) exit settings
+/// and the Running line can name the selected exit peer
+/// and any routes that failed to sync.
+#[derive(Default)]
+struct StatusContext<'a> {
+    /// Routable accepted contacts right now (Off line).
+    routable: usize,
+    /// Accepted identities skipped (no session/collision).
+    skipped: usize,
+    /// Desired routes that failed to add on the last sync.
+    sync_failed: usize,
+    /// Live loop counters (Running line).
+    stats: Option<&'a VpnLoopStats>,
+    /// Display name of the selected exit peer, if any.
+    exit_peer_label: Option<&'a str>,
+    /// Persisted (use-exit, offer-exit) settings; `None`
+    /// when they could not be read. Both default ON (see
+    /// the migration in `lib.rs`), which the Off line must
+    /// state plainly: default-on exit settings are not
+    /// consent to run the VPN, and the VPN itself never
+    /// auto-starts.
+    exit_settings: Option<(bool, bool)>,
+}
+
+/// (EN, BN) exit-settings summary for the Off line:
+/// visible auto-enable state plus the consent boundary.
+fn exit_settings_text(settings: Option<(bool, bool)>) -> (String, String) {
+    let Some((use_exit, volunteer)) = settings else {
+        return (
+            " Exit settings could not be read; fix the problem below before starting.".to_string(),
+            " এক্সিট সেটিংস পড়া যায়নি; চালু করার আগে নিচের সমস্যাটি ঠিক করুন।".to_string(),
+        );
+    };
+    let on_off = |on: bool| if on { "ON" } else { "OFF" };
+    let on_off_bn = |on: bool| if on { "চালু" } else { "বন্ধ" };
+    (
+        format!(
+            " Exit settings: use an exit node {}, offer this phone as exit {} (both ON by default; changing them does not start the VPN). Mesh VPN never starts by itself — tap Start and approve the Android VPN consent dialog; both phones must do this.",
+            on_off(use_exit),
+            on_off(volunteer)
+        ),
+        format!(
+            " এক্সিট সেটিংস: এক্সিট নোড ব্যবহার {}, এই ফোনকে এক্সিট হিসেবে দেওয়া {} (দুটোই ডিফল্টে চালু; এগুলো বদলালে VPN চালু হয় না)। মেশ VPN নিজে থেকে কখনো চালু হয় না — চালু করুন চেপে Android VPN অনুমতির ডায়ালগে অনুমতি দিন; দুই ফোনেই এটি করতে হবে।",
+            on_off_bn(use_exit),
+            on_off_bn(volunteer)
+        ),
+    )
+}
+
 /// (EN, BN) status line for a running loop: queue/TUN
 /// counters, the three-state exit description and the honest
-/// privacy limits.
+/// TUN/DNS/kill-switch limits. "Fail closed" is only ever
+/// claimed while the TUN stays up: Android has no app-set
+/// kill switch, so a revoke/stop/process kill can send
+/// traffic direct unless the user enabled Always-on VPN +
+/// Block connections without VPN in Android settings.
 fn running_status_text(
     own_vip: Ipv4Addr,
     peers: usize,
-    stats: Option<VpnLoopStats>,
+    ctx: &StatusContext<'_>,
 ) -> (String, String) {
     // Honest labels: sealed != sent (queue-full and
     // revocation drops happen after sealing, and
     // queuing is not delivery), opened != delivered.
     // Show the queue, TUN-write and exit counters that
     // actually moved.
+    let stats = ctx.stats;
     let (
         queued,
         dropped,
@@ -1331,20 +1575,27 @@ fn running_status_text(
             s.exit_selected,
         )
     });
+    let exit_label_en = ctx
+        .exit_peer_label
+        .map_or_else(String::new, |label| format!(" ({label})"));
     let (exit_en, exit_bn) = if exit_use && exit_selected {
         (
-            "on — this phone uses a selected exit peer for non-mesh traffic",
-            "চালু — মেশ নয় এমন ট্রাফিকের জন্য এই ফোন নির্বাচিত এক্সিট পিয়ার ব্যবহার করে",
+            format!(
+                "on — this phone uses the selected exit peer{exit_label_en} for non-mesh traffic; DNS is set to 1.1.1.1 and queries travel via that exit peer, which can see them unless the app uses encrypted DNS"
+            ),
+            format!(
+                "চালু — মেশ নয় এমন ট্রাফিকের জন্য এই ফোন নির্বাচিত এক্সিট পিয়ার{exit_label_en} ব্যবহার করে; DNS 1.1.1.1 করা আছে এবং কোয়েরি ওই এক্সিট পিয়ারের মাধ্যমে যায়, অ্যাপ এনক্রিপ্ট করা DNS না ব্যবহার করলে সে তা দেখতে পায়"
+            ),
         )
     } else if exit_use {
         (
-            "enabled but no exit peer is selected right now — non-mesh traffic is blocked (fail closed), never leaked",
-            "চালু কিন্তু এখন কোনো এক্সিট পিয়ার নির্বাচিত নেই — মেশ নয় এমন ট্রাফিক বন্ধ থাকে (fail closed), কখনো লিক করে না",
+            "enabled but no exit peer is selected right now — non-mesh traffic is blocked inside the TUN while it stays up (fail closed), not sent direct".to_string(),
+            "চালু কিন্তু এখন কোনো এক্সিট পিয়ার নির্বাচিত নেই — TUN চালু থাকা পর্যন্ত মেশ নয় এমন ট্রাফিক তার ভিতরে বন্ধ থাকে (fail closed), সরাসরি পাঠানো হয় না".to_string(),
         )
     } else {
         (
-            "off — only peer mesh addresses are routed",
-            "বন্ধ — শুধু পিয়ারদের মেশ ঠিকানাই রুট হয়",
+            "off — only peer mesh addresses are routed; internet traffic, DNS and IPv6 go direct, outside the mesh".to_string(),
+            "বন্ধ — শুধু পিয়ারদের মেশ ঠিকানাই রুট হয়; ইন্টারনেট ট্রাফিক, DNS ও IPv6 মেশের বাইরে সরাসরি যায়".to_string(),
         )
     };
     let (volunteer_en, volunteer_bn) = if stats.is_some_and(|s| s.exit_volunteer) {
@@ -1355,70 +1606,215 @@ fn running_status_text(
     } else {
         ("", "")
     };
+    let forwarder = stats.map_or_else(ExitForwarderStats::default, |s| s.exit_forwarder);
+    let active_flows = forwarder.active_tcp + forwarder.active_udp;
+    let sync_en = if ctx.sync_failed > 0 {
+        format!(
+            " {} peer route(s) failed to add on the last refresh and are not routed.",
+            ctx.sync_failed
+        )
+    } else {
+        String::new()
+    };
+    let sync_bn = if ctx.sync_failed > 0 {
+        format!(
+            " শেষ হালনাগাদে {}টি পিয়ার রুট যোগ হয়নি, সেগুলো রুট হচ্ছে না।",
+            ctx.sync_failed
+        )
+    } else {
+        String::new()
+    };
     (
         format!(
-            "On. Your mesh address is {own_vip}; {peers} peer route(s). Queued {queued} packet(s) for sending ({dropped} dropped), wrote {written} received packet(s) to the mesh. Internet exit: {exit_en}.{volunteer_en} Forwarded {exit_forwarded} exit packet(s), returned {exit_replies} exit reply packet(s), refused {exit_dropped} exit packet(s). Exit nodes can see destination IPs and DNS; IPv4 only (IPv6 is dropped, never leaked); keys are session-static: recorded packets have no forward secrecy."
+            "On. Your mesh address is {own_vip}; {peers} peer route(s).{sync_en} Queued {queued} packet(s) for sending ({dropped} dropped), wrote {written} received packet(s) to the mesh. Internet exit: {exit_en}.{volunteer_en} Forwarded {exit_forwarded} exit packet(s), returned {exit_replies} exit reply packet(s), refused {exit_dropped} exit packet(s); exit forwarder: {active_flows} active flow(s), {} failed, {} dropped. No kill switch: if Android revokes, stops or kills this VPN, traffic can go direct unless you enable Always-on VPN and Block connections without VPN in Android settings (this app cannot set that). Aether's own traffic bypasses the TUN by design. Exit nodes can see destination IPs and DNS; IPv4 only (with exit on, IPv6 is captured by the TUN and dropped); keys are session-static: recorded packets have no forward secrecy.",
+            forwarder.failed, forwarder.dropped
         ),
         format!(
-            "চালু। আপনার মেশ ঠিকানা {own_vip}; {peers}টি পিয়ার রুট। পাঠানোর জন্য {queued}টি প্যাকেট সারিতে গেছে ({dropped}টি বাদ পড়েছে), পাওয়া {written}টি প্যাকেট মেশে লেখা হয়েছে। ইন্টারনেট এক্সিট: {exit_bn}।{volunteer_bn} {exit_forwarded}টি এক্সিট প্যাকেট ফরওয়ার্ড ও {exit_replies}টি এক্সিট রিপ্লাই পাঠানো হয়েছে, {exit_dropped}টি প্রত্যাখ্যাত। এক্সিট নোড গন্তব্যের IP ও DNS দেখতে পায়; শুধু IPv4 (IPv6 বাদ পড়ে, কখনো লিক করে না); কী সেশন-স্থির: রেকর্ড করা প্যাকেটের ফরওয়ার্ড সিক্রেসি নেই।"
+            "চালু। আপনার মেশ ঠিকানা {own_vip}; {peers}টি পিয়ার রুট।{sync_bn} পাঠানোর জন্য {queued}টি প্যাকেট সারিতে গেছে ({dropped}টি বাদ পড়েছে), পাওয়া {written}টি প্যাকেট মেশে লেখা হয়েছে। ইন্টারনেট এক্সিট: {exit_bn}।{volunteer_bn} {exit_forwarded}টি এক্সিট প্যাকেট ফরওয়ার্ড ও {exit_replies}টি এক্সিট রিপ্লাই পাঠানো হয়েছে, {exit_dropped}টি প্রত্যাখ্যাত; এক্সিট ফরওয়ার্ডার: {active_flows}টি সক্রিয় ফ্লো, {}টি ব্যর্থ, {}টি বাদ। কোনো kill switch নেই: Android এই VPN-এর অনুমতি তুলে নিলে, বন্ধ করলে বা মেরে ফেললে ট্রাফিক সরাসরি যেতে পারে, যদি না Android সেটিংসে Always-on VPN ও Block connections without VPN চালু করেন (এই অ্যাপ তা সেট করতে পারে না)। Aether-এর নিজের ট্রাফিক নকশা অনুযায়ী TUN-এর বাইরে যায়। এক্সিট নোড গন্তব্যের IP ও DNS দেখতে পায়; শুধু IPv4 (এক্সিট চালু থাকলে IPv6 TUN-এ ধরা হয় ও বাদ পড়ে); কী সেশনের জন্য স্থির: রেকর্ড করা প্যাকেটের ফরওয়ার্ড সিক্রেসি নেই।",
+            forwarder.failed, forwarder.dropped
         ),
     )
 }
 
-/// (EN, BN) status line for a phase. `routable`/`skipped`
-/// describe the current peer set for the Off line;
-/// `stats` is the live loop counters for the Running line.
-fn status_text(
-    phase: &MeshVpnPhase,
-    routable: usize,
-    skipped: usize,
-    stats: Option<VpnLoopStats>,
-) -> (String, String) {
+/// (EN, BN) status line for a phase.
+fn status_text(phase: &MeshVpnPhase, ctx: &StatusContext<'_>) -> (String, String) {
     match phase {
         MeshVpnPhase::Off => {
-            if routable == 0 {
-                (
-                    "Off. No accepted contact has a completed session yet, so there is no peer to route to. Message a contact first, then start Mesh VPN on both phones."
-                        .to_string(),
-                    "বন্ধ। কোনো গৃহীত যোগাযোগের সঙ্গে এখনো সম্পূর্ণ সেশন নেই, তাই রুট করার মতো পিয়ার নেই। আগে কোনো যোগাযোগকে বার্তা পাঠান, তারপর দুই ফোনেই মেশ VPN চালু করুন।"
-                        .to_string(),
-                )
-            } else {
-                let skipped_en = if skipped > 0 {
-                    format!(" {skipped} accepted contact(s) skipped (no session yet or address collision).")
-                } else {
-                    String::new()
-                };
-                let skipped_bn = if skipped > 0 {
-                    format!(" {skipped} জন গৃহীত যোগাযোগ বাদ পড়েছেন (এখনো সেশন নেই বা ঠিকানার সংঘর্ষ)।")
-                } else {
-                    String::new()
-                };
+            let (settings_en, settings_bn) = exit_settings_text(ctx.exit_settings);
+            if ctx.routable == 0 {
                 (
                     format!(
-                        "Off. {routable} accepted contact(s) can be routed. Both phones must start Mesh VPN.{skipped_en}"
+                        "Off. No accepted contact has a completed session yet, so there is no peer to route to. Message a contact first, then start Mesh VPN on both phones.{settings_en}"
                     ),
                     format!(
-                        "বন্ধ। {routable} জন গৃহীত যোগাযোগকে রুট করা যাবে। দুই ফোনেই মেশ VPN চালু করতে হবে।{skipped_bn}"
+                        "বন্ধ। কোনো গৃহীত যোগাযোগের সঙ্গে এখনো সম্পূর্ণ সেশন নেই, তাই রুট করার মতো পিয়ার নেই। আগে কোনো যোগাযোগকে বার্তা পাঠান, তারপর দুই ফোনেই মেশ VPN চালু করুন।{settings_bn}"
+                    ),
+                )
+            } else {
+                let skipped_en = if ctx.skipped > 0 {
+                    format!(
+                        " {} accepted contact(s) skipped (no session yet or address collision).",
+                        ctx.skipped
+                    )
+                } else {
+                    String::new()
+                };
+                let skipped_bn = if ctx.skipped > 0 {
+                    format!(
+                        " {} জন গৃহীত যোগাযোগ বাদ পড়েছেন (এখনো সেশন নেই বা ঠিকানার সংঘর্ষ)।",
+                        ctx.skipped
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    format!(
+                        "Off. {} accepted contact(s) can be routed. Both phones must start Mesh VPN.{skipped_en}{settings_en}",
+                        ctx.routable
+                    ),
+                    format!(
+                        "বন্ধ। {} জন গৃহীত যোগাযোগকে রুট করা যাবে। দুই ফোনেই মেশ VPN চালু করতে হবে।{skipped_bn}{settings_bn}",
+                        ctx.routable
                     ),
                 )
             }
         }
         MeshVpnPhase::AwaitingConsent => (
-            "Waiting for Android VPN consent — approve the system dialog to continue, or tap Stop to cancel."
+            "Waiting for Android VPN consent — approve the system dialog within about 2 minutes to continue, or tap Stop to cancel. Nothing is routed until you approve."
                 .to_string(),
-            "Android VPN অনুমতির অপেক্ষায় — চালিয়ে যেতে সিস্টেম ডায়ালগে অনুমতি দিন, অথবা বাতিল করতে বন্ধ করুন চাপুন।"
+            "Android VPN অনুমতির অপেক্ষায় — প্রায় ২ মিনিটের মধ্যে সিস্টেম ডায়ালগে অনুমতি দিন, অথবা বাতিল করতে বন্ধ করুন চাপুন। অনুমতি না দেওয়া পর্যন্ত কিছুই রুট হয় না।"
                 .to_string(),
         ),
         MeshVpnPhase::Starting => (
             "Starting Mesh VPN…".to_string(),
             "মেশ VPN চালু হচ্ছে…".to_string(),
         ),
+        MeshVpnPhase::Stopping => (
+            "Stopping Mesh VPN… traffic may still route until teardown finishes.".to_string(),
+            "মেশ VPN বন্ধ হচ্ছে… বন্ধ শেষ না হওয়া পর্যন্ত ট্রাফিক রুট হতে পারে।".to_string(),
+        ),
         MeshVpnPhase::Running { peers, own_vip } => {
-            running_status_text(*own_vip, *peers, stats)
+            running_status_text(*own_vip, *peers, ctx)
         }
         MeshVpnPhase::Failed(en, bn) => (en.clone(), bn.clone()),
     }
+}
+
+/// (EN, BN) exit-node status line for `mesh-exit-status`:
+/// the concise companion to the long phase line — whether
+/// this phone uses an exit peer (named when selected,
+/// fail-closed when enabled but unselected), whether it
+/// offers itself as exit, and the upstream the forwarder
+/// will use for new flows, with the effective SNI and
+/// whether it came from the explicit override. Live loop
+/// stats win over persisted settings when running; with
+/// no loop it states the settings that will apply, never
+/// claiming traffic is moving. A settings error is shown
+/// as-is instead of a fabricated status.
+fn exit_status_text(
+    config: Option<&MeshVpnExitConfig>,
+    stats: Option<&VpnLoopStats>,
+    exit_peer_label: Option<&str>,
+    exit_error: Option<&str>,
+) -> (String, String) {
+    if let Some(error) = exit_error {
+        return (
+            format!(
+                "Exit settings problem: {error}. Live exit changes are not applied until it is fixed or cleared."
+            ),
+            format!(
+                "এক্সিট সেটিংসের সমস্যা: {error}। এটি ঠিক বা মুছে না ফেলা পর্যন্ত চলমান এক্সিট পরিবর্তন কার্যকর হবে না।"
+            ),
+        );
+    }
+    let Some(config) = config else {
+        return (String::new(), String::new());
+    };
+    let label_en = exit_peer_label.map_or_else(String::new, |label| format!(" ({label})"));
+    let (use_en, use_bn) = match stats {
+        Some(stats) if stats.exit_use && stats.exit_selected => (
+            format!("Using the selected exit peer{label_en} for non-mesh traffic."),
+            format!("মেশ নয় এমন ট্রাফিকের জন্য নির্বাচিত এক্সিট পিয়ার{label_en} ব্যবহার হচ্ছে।"),
+        ),
+        Some(stats) if stats.exit_use => (
+            "Exit use is on but no exit peer is selected — non-mesh traffic is blocked (fail closed), not sent direct.".to_string(),
+            "এক্সিট ব্যবহার চালু কিন্তু কোনো এক্সিট পিয়ার নির্বাচিত নেই — মেশ নয় এমন ট্রাফিক বন্ধ থাকে (fail closed), সরাসরি পাঠানো হয় না।".to_string(),
+        ),
+        Some(_) => (
+            "Exit use is off — only peer mesh addresses are routed; internet traffic goes direct.".to_string(),
+            "এক্সিট ব্যবহার বন্ধ — শুধু পিয়ারদের মেশ ঠিকানা রুট হয়; ইন্টারনেট ট্রাফিক সরাসরি যায়।".to_string(),
+        ),
+        None if config.use_exit_node => (
+            "Exit use is on: while Mesh VPN runs, non-mesh traffic goes through a selected trusted exit peer, or is blocked (fail closed) if none is selected.".to_string(),
+            "এক্সিট ব্যবহার চালু: মেশ VPN চলার সময় মেশ নয় এমন ট্রাফিক নির্বাচিত বিশ্বস্ত এক্সিট পিয়ার দিয়ে যাবে, অথবা কেউ নির্বাচিত না থাকলে বন্ধ থাকবে (fail closed)।".to_string(),
+        ),
+        None => (
+            "Exit use is off: while Mesh VPN runs, only peer mesh addresses are routed.".to_string(),
+            "এক্সিট ব্যবহার বন্ধ: মেশ VPN চলার সময় শুধু পিয়ারদের মেশ ঠিকানাই রুট হবে।".to_string(),
+        ),
+    };
+    let volunteer = stats.map_or(config.volunteer_exit, |stats| stats.exit_volunteer);
+    let (volunteer_en, volunteer_bn) = if volunteer {
+        let flows = stats.map_or_else(String::new, |stats| {
+            let active = stats.exit_forwarder.active_tcp + stats.exit_forwarder.active_udp;
+            format!(" ({active} active forwarded flow(s))")
+        });
+        let flows_bn = stats.map_or_else(String::new, |stats| {
+            let active = stats.exit_forwarder.active_tcp + stats.exit_forwarder.active_udp;
+            format!(" ({active}টি সক্রিয় ফরওয়ার্ড ফ্লো)")
+        });
+        (
+            format!(" This phone offers itself as exit node for trusted contacts{flows}."),
+            format!(" এই ফোন বিশ্বস্ত যোগাযোগদের জন্য এক্সিট নোড হিসেবে নিজেকে দেয়{flows_bn}।"),
+        )
+    } else {
+        (
+            " This phone does not offer itself as exit node.".to_string(),
+            " এই ফোন এক্সিট নোড হিসেবে নিজেকে দেয় না।".to_string(),
+        )
+    };
+    let (upstream_en, upstream_bn) = match &config.proxy_link {
+        Some(link) => {
+            let source_en = if config.proxy_sni_override.is_empty() {
+                "from the proxy link"
+            } else {
+                "explicit SNI override"
+            };
+            let source_bn = if config.proxy_sni_override.is_empty() {
+                "প্রক্সি লিংক থেকে"
+            } else {
+                "স্পষ্ট SNI ওভাররাইড"
+            };
+            (
+                format!(
+                    " Forwarded exit traffic goes via {} for new flows. SNI source: {source_en}.",
+                    proxy_link_summary(link, &config.proxy_sni_override)
+                ),
+                format!(
+                    " নতুন ফ্লোতে ফরওয়ার্ড করা এক্সিট ট্রাফিক {} দিয়ে যাবে। SNI-এর উৎস: {source_bn}।",
+                    proxy_link_summary(link, &config.proxy_sni_override)
+                ),
+            )
+        }
+        None if !config.proxy_sni_override.is_empty() => (
+            format!(
+                " Forwarded exit traffic connects directly; the saved SNI override ({}) has no effect without an upstream proxy link.",
+                config.proxy_sni_override
+            ),
+            format!(
+                " ফরওয়ার্ড করা এক্সিট ট্রাফিক সরাসরি সংযোগ করে; আপস্ট্রিম প্রক্সি লিংক ছাড়া সংরক্ষিত SNI ওভাররাইডের ({}) কোনো প্রভাব নেই।",
+                config.proxy_sni_override
+            ),
+        ),
+        None => (
+            " Forwarded exit traffic connects directly (no upstream proxy).".to_string(),
+            " ফরওয়ার্ড করা এক্সিট ট্রাফিক সরাসরি সংযোগ করে (আপস্ট্রিম প্রক্সি নেই)।".to_string(),
+        ),
+    };
+    (
+        format!("{use_en}{volunteer_en}{upstream_en}"),
+        format!("{use_bn}{volunteer_bn}{upstream_bn}"),
+    )
 }
 
 /// Repaint the settings Mesh VPN block from the real loop
@@ -1434,11 +1830,20 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             .map_or((false, None), |vpn| (vpn.is_alive(), Some(vpn.stats())))
     });
     if matches!(current, MeshVpnPhase::Running { .. }) && !loop_alive {
-        // Dead-loop cleanup only under the lifecycle lock:
-        // if a start/stop worker is in flight it owns the
-        // loop/service, and stopping here could kill the
-        // newer VPN it is bringing up. The next refresh
-        // after that worker finishes reconciles.
+        // The displayed phase is corrected immediately: a
+        // dead loop must never keep claiming "On" just
+        // because cleanup is deferred (refresh is not
+        // periodic, so "the next refresh" might be never).
+        // Cleanup itself only runs under the lifecycle
+        // lock: if a start/stop worker is in flight it owns
+        // the loop/service, and stopping here could kill
+        // the newer VPN it is bringing up.
+        let dead = MeshVpnPhase::Failed(
+            "Mesh VPN stopped — Android revoked it or another VPN replaced it, so traffic is no longer routed through the mesh. Tap Start to try again."
+                .to_string(),
+            "মেশ VPN বন্ধ হয়ে গেছে — Android অনুমতি তুলে নিয়েছে বা অন্য VPN তার জায়গা নিয়েছে, তাই ট্রাফিক আর মেশ দিয়ে যাচ্ছে না। আবার চেষ্টা করতে চালু করুন চাপুন।"
+                .to_string(),
+        );
         if let Ok(_lifecycle) = LIFECYCLE.try_lock()
             && generation_current(generation)
             && matches!(phase(), MeshVpnPhase::Running { .. })
@@ -1446,14 +1851,10 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             let _ = crate::stop_mesh_vpn(state);
             #[cfg(target_os = "android")]
             let _ = crate::android::stop_mesh_vpn_service();
-            current = MeshVpnPhase::Failed(
-                "Mesh VPN stopped — Android revoked it or another VPN replaced it. Tap Start to try again."
-                    .to_string(),
-                "মেশ VPN বন্ধ হয়ে গেছে — Android অনুমতি তুলে নিয়েছে বা অন্য VPN তার জায়গা নিয়েছে। আবার চেষ্টা করতে চালু করুন চাপুন।"
-                    .to_string(),
-            );
-            set_phase_if_current(generation, current.clone());
+            set_phase_if_current(generation, dead.clone());
         }
+        current = dead;
+        stats = None;
     }
     let (routable, skipped) = collect_routable_peers(state);
     let exit_config = exit_config_from_settings(state);
@@ -1464,6 +1865,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     // routes the loop actually holds — the list and the route
     // set must never disagree.
     let mut route_ids: Option<Vec<String>> = None;
+    let mut sync_failed = 0usize;
     if let MeshVpnPhase::Running { own_vip, .. } = current
         && loop_alive
         && let Ok(guard) = state.mesh_vpn.lock()
@@ -1472,7 +1874,8 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
         if let Ok(config) = &exit_config {
             vpn.set_exit_config(config.clone());
         }
-        let (routes, _failed) = vpn.sync_peers(&routable);
+        let (routes, failed) = vpn.sync_peers(&routable);
+        sync_failed = failed;
         route_ids = Some(vpn.peer_ids());
         stats = Some(vpn.stats());
         if set_phase_if_current(
@@ -1561,32 +1964,405 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let routable_count = routable.len();
     // Routable secrets are Zeroizing: dropping wipes them.
     drop(routable);
-    let (en, bn) = status_text(&current, routable_count, skipped, stats);
+    // Name the selected exit peer (canonical display name,
+    // never the raw endpoint id) so "selected exit peer"
+    // is a person the user can recognise and revoke.
+    let exit_peer_label = stats
+        .as_ref()
+        .and_then(|s| s.exit_peer_id.as_deref())
+        .map(|peer_id| {
+            let canonical = state.session.canonical_identity(peer_id);
+            display_name_for(state, &canonical)
+        });
+    let ctx = StatusContext {
+        routable: routable_count,
+        skipped,
+        sync_failed,
+        stats: stats.as_ref(),
+        exit_peer_label: exit_peer_label.as_deref(),
+        exit_settings: exit_config
+            .as_ref()
+            .ok()
+            .map(|config| (config.use_exit_node, config.volunteer_exit)),
+    };
+    let (en, bn) = status_text(&current, &ctx);
+    let (exit_en, exit_bn) = exit_status_text(
+        exit_config.as_ref().ok(),
+        stats.as_ref(),
+        exit_peer_label.as_deref(),
+        exit_error.as_deref(),
+    );
     app.set_mesh_vpn_running(current.is_active());
+    app.set_mesh_vpn_state_code(SharedString::from(current.state_code()));
     app.set_mesh_vpn_status(SharedString::from(tr(state, &en, &bn).to_string()));
     app.set_mesh_vpn_peers(SharedString::from(peers_text));
+    app.set_mesh_exit_status(SharedString::from(
+        tr(state, &exit_en, &exit_bn).to_string(),
+    ));
     apply_exit_settings_ui(app, state, exit_error.as_deref());
 }
 
-/// Push persisted exit settings and any validation error into
-/// the Mesh VPN settings block.
-fn apply_exit_settings_ui(app: &AppWindow, state: &AppState, exit_error: Option<&str>) {
-    if let Ok(extra) = state.extra_settings.lock() {
-        app.set_mesh_use_exit(extra.use_exit_node);
-        app.set_mesh_exit_volunteer(extra.volunteer_exit);
-        app.set_mesh_proxy_link(SharedString::from(extra.proxy_link.clone()));
-    }
-    let proxy_error = exit_error.map_or_else(String::new, |error| {
-        let en = format!("Exit settings problem: {error}");
-        let bn = format!("এক্সিট সেটিংসের সমস্যা: {error}");
-        tr(state, &en, &bn).to_string()
-    });
-    app.set_mesh_proxy_link_error(SharedString::from(proxy_error));
+/// Last proxy-link value this module itself pushed into
+/// the text field. A field value that differs from it is
+/// an unsaved user edit: refresh must never clobber it
+/// (the old code reset the field to the persisted link on
+/// every refresh, silently eating a half-typed SNI link
+/// and clearing its validation error).
+static LAST_APPLIED_PROXY_LINK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether the field holds an unsaved edit: it differs
+/// from both the persisted link and the last value we
+/// applied. A field equal to the persisted link (modulo
+/// surrounding whitespace, trimmed on save) is saved
+/// state, however it got there.
+fn proxy_field_unsaved(last_applied: Option<&str>, field: &str, persisted: &str) -> bool {
+    field.trim() != persisted && last_applied.is_some_and(|last| last != field)
 }
 
-/// Wire the Settings -> Network Mesh VPN controls.
+/// Credential-free summary of a parsed proxy link: the
+/// protocol, host:port and the TLS SNI that will actually
+/// be sent — the explicit override when one is saved,
+/// else the link's own SNI. The credential is never
+/// echoed back.
+fn proxy_link_summary(link: &ProxyLink, sni_override: &str) -> String {
+    let protocol = match link.protocol {
+        ProxyProtocol::Vless => "VLESS",
+        ProxyProtocol::Trojan => "Trojan",
+    };
+    let sni = if sni_override.is_empty() {
+        link.sni.as_str()
+    } else {
+        sni_override
+    };
+    format!("{protocol} via {}:{}, SNI {sni}", link.host, link.port)
+}
+
+/// (EN, BN) settings-state line under the proxy field:
+/// persisted-invalid, unsaved-invalid, unsaved-valid and
+/// saved are four different states and must not collapse
+/// into one silent field. Empty saved link = direct exit
+/// forwarding (already stated in the static note), so no
+/// line. Third element: true = error line
+/// (`mesh-proxy-link-error`, amber), false = neutral info
+/// (`mesh-proxy-link-info`) for saved / unsaved-valid.
+fn proxy_link_state_text(
+    persisted: &str,
+    field: &str,
+    unsaved: bool,
+    exit_error: Option<&str>,
+    sni_override: &str,
+) -> (String, String, bool) {
+    let is_error = exit_error.is_some()
+        || (unsaved && !field.trim().is_empty() && ProxyLink::parse(field.trim()).is_err())
+        || (!unsaved && !persisted.trim().is_empty() && ProxyLink::parse(persisted).is_err());
+    let (en, bn) = proxy_link_state_text_inner(persisted, field, unsaved, exit_error, sni_override);
+    (en, bn, is_error)
+}
+
+fn proxy_link_state_text_inner(
+    persisted: &str,
+    field: &str,
+    unsaved: bool,
+    exit_error: Option<&str>,
+    sni_override: &str,
+) -> (String, String) {
+    if let Some(error) = exit_error {
+        return (
+            format!(
+                "Exit settings problem: {error}. The saved link is not used; live exit changes are not applied until it is fixed or cleared."
+            ),
+            format!(
+                "এক্সিট সেটিংসের সমস্যা: {error}। সংরক্ষিত লিংকটি ব্যবহার হচ্ছে না; এটি ঠিক বা মুছে না ফেলা পর্যন্ত চলমান এক্সিট পরিবর্তন কার্যকর হবে না।"
+            ),
+        );
+    }
+    if unsaved {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            return (
+                "Unsaved change: tap Save proxy link to clear the upstream (exit forwarding will connect directly).".to_string(),
+                "সংরক্ষণ হয়নি: আপস্ট্রিম মুছতে প্রক্সি লিংক সংরক্ষণ করুন চাপুন (এক্সিট ফরওয়ার্ডিং সরাসরি সংযোগ করবে)।".to_string(),
+            );
+        }
+        return match ProxyLink::parse(trimmed) {
+            Ok(link) => (
+                format!(
+                    "Unsaved change: tap Save proxy link to use {}. Until then the saved setting stays in effect.",
+                    proxy_link_summary(&link, sni_override)
+                ),
+                format!(
+                    "সংরক্ষণ হয়নি: {} ব্যবহার করতে প্রক্সি লিংক সংরক্ষণ করুন চাপুন। ততক্ষণ সংরক্ষিত সেটিংসই কার্যকর থাকবে।",
+                    proxy_link_summary(&link, sni_override)
+                ),
+            ),
+            Err(error) => (
+                format!("Proxy link not saved: {error}"),
+                format!("প্রক্সি লিংক সংরক্ষণ হয়নি: {error}"),
+            ),
+        };
+    }
+    if persisted.trim().is_empty() {
+        return (String::new(), String::new());
+    }
+    match ProxyLink::parse(persisted) {
+        Ok(link) => (
+            format!(
+                "Saved: {}. Used for new exit flows when this phone forwards; existing flows keep the previous upstream until they expire.",
+                proxy_link_summary(&link, sni_override)
+            ),
+            format!(
+                "সংরক্ষিত: {}। এই ফোন ফরওয়ার্ড করার সময় নতুন এক্সিট ফ্লোতে ব্যবহৃত হয়; বিদ্যমান ফ্লো মেয়াদ শেষ না হওয়া পর্যন্ত আগের আপস্ট্রিমই রাখে।",
+                proxy_link_summary(&link, sni_override)
+            ),
+        ),
+        // Unreachable when exit_error is None (same parse),
+        // but never claim a saved link we cannot describe.
+        Err(error) => (
+            format!("Exit settings problem: proxy link is invalid: {error}"),
+            format!("এক্সিট সেটিংসের সমস্যা: প্রক্সি লিংকটি অবৈধ: {error}"),
+        ),
+    }
+}
+
+/// Last SNI-override value this module itself pushed
+/// into the SNI field; same no-clobber contract as
+/// [`LAST_APPLIED_PROXY_LINK`].
+static LAST_APPLIED_MESH_SNI: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether the SNI field holds an unsaved edit. A field
+/// that normalises to the persisted override (case or a
+/// trailing root dot differ) is saved state, so refresh
+/// may normalise it in place; anything else divergent
+/// from both the persisted value and the last applied
+/// value is typing refresh must not clobber.
+fn sni_field_unsaved(last_applied: Option<&str>, field: &str, persisted: &str) -> bool {
+    if validate_sni_override(field).is_ok_and(|normalised| normalised == persisted) {
+        return false;
+    }
+    last_applied.is_some_and(|last| last != field)
+}
+
+/// (EN, BN, is_error) validation line for the SNI field:
+/// unsaved-invalid and persisted-invalid are errors
+/// (`mesh-sni-error`, amber); unsaved-valid is neutral
+/// info (`mesh-sni-info`); a saved valid override (or
+/// none) needs no line — the exit-status line names the
+/// effective SNI instead.
+fn mesh_sni_state_text(persisted: &str, field: &str, unsaved: bool) -> (String, String, bool) {
+    let is_error = if unsaved {
+        validate_sni_override(field).is_err()
+    } else {
+        validate_sni_override(persisted).is_err()
+    };
+    let (en, bn) = mesh_sni_state_text_inner(persisted, field, unsaved);
+    (en, bn, is_error)
+}
+
+fn mesh_sni_state_text_inner(persisted: &str, field: &str, unsaved: bool) -> (String, String) {
+    if unsaved {
+        return match validate_sni_override(field) {
+            Ok(normalised) if normalised.is_empty() => (
+                "Unsaved change: tap Save SNI to clear the override (the proxy link SNI will be used).".to_string(),
+                "সংরক্ষণ হয়নি: ওভাররাইড মুছতে SNI সংরক্ষণ করুন চাপুন (প্রক্সি লিংকের SNI ব্যবহৃত হবে)।".to_string(),
+            ),
+            Ok(normalised) => (
+                format!(
+                    "Unsaved change: tap Save SNI to use {normalised} as the upstream SNI. Until then the saved setting stays in effect."
+                ),
+                format!(
+                    "সংরক্ষণ হয়নি: আপস্ট্রিম SNI হিসেবে {normalised} ব্যবহার করতে SNI সংরক্ষণ করুন চাপুন। ততক্ষণ সংরক্ষিত সেটিংসই কার্যকর থাকবে।"
+                ),
+            ),
+            Err(error) => (
+                format!("SNI not saved: {error}. The saved SNI stays in effect."),
+                format!("SNI সংরক্ষণ হয়নি: {error}। সংরক্ষিত SNI-ই কার্যকর থাকবে।"),
+            ),
+        };
+    }
+    match validate_sni_override(persisted) {
+        Ok(_) => (String::new(), String::new()),
+        Err(error) => (
+            format!(
+                "Saved SNI override is invalid: {error}. Live exit changes are not applied until it is fixed or cleared."
+            ),
+            format!(
+                "সংরক্ষিত SNI ওভাররাইড অবৈধ: {error}। এটি ঠিক বা মুছে না ফেলা পর্যন্ত চলমান এক্সিট পরিবর্তন কার্যকর হবে না।"
+            ),
+        ),
+    }
+}
+
+/// Set exactly one of the proxy-link info/error lines.
+fn set_proxy_link_line(app: &AppWindow, text: SharedString, is_error: bool) {
+    if is_error {
+        app.set_mesh_proxy_link_info(SharedString::new());
+        app.set_mesh_proxy_link_error(text);
+    } else {
+        app.set_mesh_proxy_link_error(SharedString::new());
+        app.set_mesh_proxy_link_info(text);
+    }
+}
+
+/// Set exactly one of the SNI info/error lines.
+fn set_sni_line(app: &AppWindow, text: SharedString, is_error: bool) {
+    if is_error {
+        app.set_mesh_sni_info(SharedString::new());
+        app.set_mesh_sni_error(text);
+    } else {
+        app.set_mesh_sni_error(SharedString::new());
+        app.set_mesh_sni_info(text);
+    }
+}
+
+/// Push persisted exit settings, the proxy-link state and
+/// the SNI override into the Mesh VPN block, preserving
+/// any unsaved proxy-link or SNI edit.
+fn apply_exit_settings_ui(app: &AppWindow, state: &AppState, exit_error: Option<&str>) {
+    let (persisted, persisted_sni) = match state.extra_settings.lock() {
+        Ok(extra) => {
+            app.set_mesh_use_exit(extra.use_exit_node);
+            app.set_mesh_exit_volunteer(extra.volunteer_exit);
+            (extra.proxy_link.clone(), extra.proxy_sni.clone())
+        }
+        Err(_) => {
+            // Poisoned settings lock: leave the toggles as
+            // they are and say so, instead of silently
+            // presenting stale state as current.
+            let en = "Exit settings problem: settings lock poisoned";
+            let bn = "এক্সিট সেটিংসের সমস্যা: সেটিংস লক নষ্ট";
+            let text = SharedString::from(tr(state, en, bn).to_string());
+            set_proxy_link_line(app, text.clone(), true);
+            set_sni_line(app, text, true);
+            return;
+        }
+    };
+    let field = app.get_mesh_proxy_link().to_string();
+    let last_applied = LAST_APPLIED_PROXY_LINK
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let unsaved = proxy_field_unsaved(last_applied.as_deref(), &field, &persisted);
+    if !unsaved {
+        app.set_mesh_proxy_link(SharedString::from(persisted.clone()));
+        if let Ok(mut guard) = LAST_APPLIED_PROXY_LINK.lock() {
+            *guard = Some(persisted.clone());
+        }
+    }
+    let (en, bn, is_error) =
+        proxy_link_state_text(&persisted, &field, unsaved, exit_error, &persisted_sni);
+    set_proxy_link_line(
+        app,
+        SharedString::from(tr(state, &en, &bn).to_string()),
+        is_error,
+    );
+    let sni_field = app.get_mesh_sni().to_string();
+    let sni_last_applied = LAST_APPLIED_MESH_SNI
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let sni_unsaved = sni_field_unsaved(sni_last_applied.as_deref(), &sni_field, &persisted_sni);
+    if !sni_unsaved {
+        app.set_mesh_sni(SharedString::from(persisted_sni.clone()));
+        if let Ok(mut guard) = LAST_APPLIED_MESH_SNI.lock() {
+            *guard = Some(persisted_sni.clone());
+        }
+    }
+    let (en, bn, is_error) = mesh_sni_state_text(&persisted_sni, &sni_field, sni_unsaved);
+    set_sni_line(
+        app,
+        SharedString::from(tr(state, &en, &bn).to_string()),
+        is_error,
+    );
+}
+
+/// Show a settings persistence failure after repainting
+/// from persisted state, so a flipped toggle reverts to
+/// the truth and the user sees why. (The old callbacks
+/// only logged: the toggle stayed flipped until the next
+/// refresh silently reverted it, and a poisoned settings
+/// lock fell back to `ExtraSettings::default()`, which
+/// would have wiped every other setting on save.)
+/// Which field a settings failure is reported under, so
+/// an SNI save failure lands in `mesh-sni-error` (next to
+/// the field the user just saved) instead of only under
+/// the proxy link.
+#[derive(Clone, Copy)]
+enum SettingsField {
+    ProxyLink,
+    Sni,
+}
+
+fn report_settings_failure(
+    weak: &slint::Weak<AppWindow>,
+    state: &Arc<AppState>,
+    field: SettingsField,
+    error: &str,
+) {
+    warn!("mesh exit setting not persisted: {error}");
+    if let Some(app) = weak.upgrade() {
+        refresh(&app, state);
+        let en = format!("Exit setting not saved: {error}");
+        let bn = format!("এক্সিট সেটিংস সংরক্ষণ হয়নি: {error}");
+        let text = SharedString::from(tr(state, &en, &bn).to_string());
+        match field {
+            SettingsField::ProxyLink => set_proxy_link_line(app, text, true),
+            SettingsField::Sni => set_sni_line(app, text, true),
+        }
+    }
+}
+
+/// Persist one exit-settings mutation. `apply` returns
+/// `Some(route_changed)` to save, or `None` for an
+/// unknown control (ignored). Never substitutes default
+/// settings for an unreadable current state.
+fn update_exit_settings(
+    weak: &slint::Weak<AppWindow>,
+    state: &Arc<AppState>,
+    field: SettingsField,
+    apply: impl FnOnce(&mut ExtraSettings) -> Option<bool>,
+) {
+    let mut extra = match state.extra_settings.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => {
+            report_settings_failure(weak, state, field, "settings lock poisoned");
+            return;
+        }
+    };
+    let Some(route_changed) = apply(&mut extra) else {
+        return;
+    };
+    extra.mesh_exit_defaults_migrated = true;
+    if let Err(error) = save_extra_settings(&state.store, &state.data_dir, &extra) {
+        report_settings_failure(weak, state, field, &error.to_string());
+        return;
+    }
+    match state.extra_settings.lock() {
+        Ok(mut guard) => *guard = extra,
+        Err(_) => {
+            report_settings_failure(weak, state, field, "settings lock poisoned");
+            return;
+        }
+    }
+    settings_changed(weak, state, route_changed);
+}
+
+/// Wire the Mesh VPN tab and Settings -> Network Mesh
+/// VPN controls (both surfaces share the same properties
+/// and callbacks).
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     refresh(app, state);
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_mesh_vpn(move || {
+        // Tab opened: repaint running/state-code/status/
+        // peers/exit-status and the persisted SNI from the
+        // real loop and settings. Refresh preserves any
+        // unsaved proxy-link/SNI typing (see
+        // `apply_exit_settings_ui`).
+        if let Some(app) = weak.upgrade() {
+            refresh(&app, &state_clone);
+        }
+    });
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_mesh_vpn_toggle(move || {
@@ -1599,31 +2375,28 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_mesh_exit_changed(move |which, enabled| {
-        let mut extra = state_clone
-            .extra_settings
-            .lock()
-            .ok()
-            .map_or_else(ExtraSettings::default, |guard| guard.clone());
-        let route_changed = match which.as_str() {
-            "use" => {
-                extra.use_exit_node = enabled;
-                true
-            }
-            "volunteer" => {
-                extra.volunteer_exit = enabled;
-                false
-            }
-            _ => return,
-        };
-        extra.mesh_exit_defaults_migrated = true;
-        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
-            warn!("could not persist mesh exit setting: {e}");
-            return;
-        }
-        if let Ok(mut guard) = state_clone.extra_settings.lock() {
-            *guard = extra;
-        }
-        settings_changed(&weak, &state_clone, route_changed);
+        update_exit_settings(
+            &weak,
+            &state_clone,
+            SettingsField::ProxyLink,
+            |extra| match which.as_str() {
+                // Route-changing: the Android TUN route set
+                // differs, so a running VPN restarts (consent
+                // flow included) instead of half-applying.
+                "use" => {
+                    extra.use_exit_node = enabled;
+                    Some(true)
+                }
+                // Live-applied by refresh/sync_peers; toggling
+                // while Off only persists, it never starts
+                // the VPN (stated in the Off status line).
+                "volunteer" => {
+                    extra.volunteer_exit = enabled;
+                    Some(false)
+                }
+                _ => None,
+            },
+        );
     });
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -1635,27 +2408,49 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             if let Some(app) = weak.upgrade() {
                 let en = format!("Proxy link not saved: {error}");
                 let bn = format!("প্রক্সি লিংক সংরক্ষণ হয়নি: {error}");
-                app.set_mesh_proxy_link_error(SharedString::from(
-                    tr(&state_clone, &en, &bn).to_string(),
-                ));
+                set_proxy_link_line(
+                    &app,
+                    SharedString::from(tr(&state_clone, &en, &bn).to_string()),
+                    true,
+                );
             }
             return;
         }
-        let mut extra = state_clone
-            .extra_settings
-            .lock()
-            .ok()
-            .map_or_else(ExtraSettings::default, |guard| guard.clone());
-        extra.proxy_link = link;
-        extra.mesh_exit_defaults_migrated = true;
-        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
-            warn!("could not persist mesh proxy link: {e}");
-            return;
-        }
-        if let Ok(mut guard) = state_clone.extra_settings.lock() {
-            *guard = extra;
-        }
-        settings_changed(&weak, &state_clone, false);
+        update_exit_settings(&weak, &state_clone, SettingsField::ProxyLink, |extra| {
+            extra.proxy_link = link;
+            Some(false)
+        });
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_mesh_sni_changed(move |text| {
+        // Validate as a DNS hostname before persisting;
+        // an invalid value is reported EN/BN in
+        // mesh-sni-error and the field is left exactly as
+        // typed so the user can fix it. A valid value is
+        // persisted normalised and live-applied to the
+        // running loop by refresh (set_exit_config swaps
+        // the forwarder upstream for new flows; existing
+        // flows keep the previous SNI until they expire).
+        let sni = match validate_sni_override(&text) {
+            Ok(sni) => sni,
+            Err(error) => {
+                if let Some(app) = weak.upgrade() {
+                    let en = format!("SNI not saved: {error}");
+                    let bn = format!("SNI সংরক্ষণ হয়নি: {error}");
+                    set_sni_line(
+                        &app,
+                        SharedString::from(tr(&state_clone, &en, &bn).to_string()),
+                        true,
+                    );
+                }
+                return;
+            }
+        };
+        update_exit_settings(&weak, &state_clone, SettingsField::Sni, |extra| {
+            extra.proxy_sni = sni;
+            Some(false)
+        });
     });
 }
 
@@ -1687,7 +2482,10 @@ fn stop_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
     // stop->start, the newer start worker owns replacing
     // the old loop/service, and this queued stop must not
     // kill the VPN the user just turned back on.
-    let generation = begin_transition(MeshVpnPhase::Off);
+    // Stopping, not Off: teardown is queued behind any
+    // in-flight start, and the TUN may route until it
+    // finishes. The worker sets Off when it is done.
+    let generation = begin_transition(MeshVpnPhase::Stopping);
     let state_for_work = state.clone();
     let state_for_done = state.clone();
     run_in_background(
@@ -1702,6 +2500,7 @@ fn stop_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
             let _ = crate::stop_mesh_vpn(&state_for_work);
             #[cfg(target_os = "android")]
             let _ = crate::android::stop_mesh_vpn_service();
+            set_phase_if_current(generation, MeshVpnPhase::Off);
             info!("mesh VPN stopped from settings");
         },
         move |app, ()| refresh(app, &state_for_done),
@@ -2428,6 +3227,7 @@ mod tests {
             use_exit_node: true,
             exit_peer_id: String::new(),
             proxy_link: None,
+            proxy_sni_override: String::new(),
         });
         let desired = vec![
             RoutablePeer {
@@ -2455,6 +3255,7 @@ mod tests {
             use_exit_node: true,
             exit_peer_id: "missing".to_string(),
             proxy_link: None,
+            proxy_sni_override: String::new(),
         });
         assert_eq!(alice.sync_peers(&desired), (2, 0));
         let stats = alice.stats();
@@ -2466,6 +3267,7 @@ mod tests {
             use_exit_node: false,
             exit_peer_id: String::new(),
             proxy_link: None,
+            proxy_sni_override: String::new(),
         });
         assert_eq!(alice.sync_peers(&desired), (2, 0));
         let stats = alice.stats();
@@ -2477,24 +3279,47 @@ mod tests {
 
     #[test]
     fn status_text_is_honest_in_en_and_bn() {
-        // Off with no routable peer: says why, both sides.
-        let (en, bn) = status_text(&MeshVpnPhase::Off, 0, 0, None);
+        // Off with no routable peer: says why, states the
+        // default-on exit settings, and the consent
+        // boundary (the VPN never auto-starts).
+        let ctx = StatusContext {
+            exit_settings: Some((true, true)),
+            ..StatusContext::default()
+        };
+        let (en, bn) = status_text(&MeshVpnPhase::Off, &ctx);
         assert!(en.contains("no peer to route to"), "{en}");
+        assert!(en.contains("use an exit node ON"), "{en}");
+        assert!(en.contains("both ON by default"), "{en}");
+        assert!(en.contains("never starts by itself"), "{en}");
+        assert!(en.contains("Android VPN consent"), "{en}");
         assert!(bn.contains("মেশ VPN"), "{bn}");
-        // Off with peers + skipped: counts both.
-        let (en, bn) = status_text(&MeshVpnPhase::Off, 2, 1, None);
+        assert!(bn.contains("ডিফল্টে চালু"), "{bn}");
+        // Off with peers + skipped + exit settings off:
+        // counts both and shows OFF, not the default.
+        let ctx = StatusContext {
+            routable: 2,
+            skipped: 1,
+            exit_settings: Some((false, false)),
+            ..StatusContext::default()
+        };
+        let (en, bn) = status_text(&MeshVpnPhase::Off, &ctx);
         assert!(
             en.contains("2 accepted") && en.contains("1 accepted"),
             "{en}"
         );
+        assert!(en.contains("use an exit node OFF"), "{en}");
         assert!(bn.contains('2') && bn.contains('1'), "{bn}");
-        // Consent: names the system dialog and the cancel.
-        let (en, bn) = status_text(&MeshVpnPhase::AwaitingConsent, 1, 0, None);
+        // Consent: names the system dialog, the window and
+        // the cancel; nothing routes before approval.
+        let (en, bn) = status_text(&MeshVpnPhase::AwaitingConsent, &StatusContext::default());
         assert!(en.contains("consent") && en.contains("Stop"), "{en}");
+        assert!(en.contains("Nothing is routed until you approve"), "{en}");
         assert!(bn.contains("অনুমতি"), "{bn}");
-        // Running: address, routes, counters, and the
-        // exit-forwarding limit — never an internet-VPN
-        // claim.
+        // Stopping never claims Off while teardown runs.
+        let (en, _) = status_text(&MeshVpnPhase::Stopping, &StatusContext::default());
+        assert!(en.contains("may still route"), "{en}");
+        // Running: address, routes, counters, named exit
+        // peer, DNS/kill-switch honesty.
         let stats = VpnLoopStats {
             core: VpnStats {
                 sealed: 9,
@@ -2510,79 +3335,346 @@ mod tests {
             exit_replies: 6,
             exit_use: true,
             exit_selected: true,
+            exit_peer_id: Some("bob".to_string()),
+            exit_forwarder: ExitForwarderStats {
+                active_tcp: 2,
+                active_udp: 1,
+                failed: 4,
+                dropped: 5,
+                ..ExitForwarderStats::default()
+            },
             exit_volunteer: true,
             ..VpnLoopStats::default()
         };
         let vip = virtual_ip_for_peer("me");
+        let ctx = StatusContext {
+            routable: 2,
+            sync_failed: 1,
+            stats: Some(&stats),
+            exit_peer_label: Some("Bob"),
+            ..StatusContext::default()
+        };
         let (en, bn) = status_text(
             &MeshVpnPhase::Running {
                 peers: 2,
                 own_vip: vip,
             },
-            2,
-            0,
-            Some(stats),
+            &ctx,
         );
         assert!(en.contains(&vip.to_string()), "{en}");
-        // Honest labels: queued (not "sent"), dropped sum,
-        // TUN-written (not "received"), exit limit, and the
-        // session-static / no-forward-secrecy limit.
         assert!(en.contains("Queued 5"), "{en}");
         assert!(en.contains("3 dropped"), "{en}");
         assert!(en.contains("wrote 4"), "{en}");
         assert!(!en.contains("Sent 9"), "{en}");
-        assert!(en.contains("uses a selected exit peer"), "{en}");
+        assert!(en.contains("selected exit peer (Bob)"), "{en}");
+        assert!(en.contains("DNS is set to 1.1.1.1"), "{en}");
+        assert!(en.contains("1 peer route(s) failed to add"), "{en}");
         assert!(en.contains("Forwarded 7 exit packet(s)"), "{en}");
         assert!(en.contains("returned 6 exit reply packet(s)"), "{en}");
         assert!(en.contains("refused 3 exit packet(s)"), "{en}");
+        assert!(en.contains("3 active flow(s), 4 failed, 5 dropped"), "{en}");
         assert!(en.contains("accepts exit traffic"), "{en}");
+        assert!(en.contains("No kill switch"), "{en}");
+        assert!(en.contains("Block connections without VPN"), "{en}");
+        assert!(en.contains("bypasses the TUN"), "{en}");
+        assert!(!en.contains("never leaked"), "{en}");
         assert!(en.contains("no forward secrecy"), "{en}");
         assert!(en.contains("IPv4 only"), "{en}");
         assert!(bn.contains("নির্বাচিত এক্সিট পিয়ার"), "{bn}");
+        assert!(bn.contains("kill switch নেই"), "{bn}");
         assert!(bn.contains("ফরওয়ার্ড সিক্রেসি নেই"), "{bn}");
-        // Exit enabled but no peer selected: fail closed, not
-        // silently leaked.
+        // Exit enabled but no peer selected: fail closed
+        // only while the TUN stays up.
         let unselected = VpnLoopStats {
             exit_use: true,
             exit_selected: false,
             ..VpnLoopStats::default()
         };
-        let (en, bn) = status_text(
-            &MeshVpnPhase::Running {
-                peers: 1,
-                own_vip: vip,
-            },
-            1,
-            0,
-            Some(unselected),
-        );
-        assert!(en.contains("fail closed"), "{en}");
-        assert!(en.contains("never leaked"), "{en}");
-        assert!(bn.contains("fail closed"), "{bn}");
-        // Explicitly off: only mesh addresses are routed.
-        let off = VpnLoopStats {
-            exit_use: false,
-            ..VpnLoopStats::default()
+        let ctx = StatusContext {
+            routable: 1,
+            stats: Some(&unselected),
+            ..StatusContext::default()
         };
         let (en, bn) = status_text(
             &MeshVpnPhase::Running {
                 peers: 1,
                 own_vip: vip,
             },
-            1,
-            0,
-            Some(off),
+            &ctx,
+        );
+        assert!(en.contains("fail closed"), "{en}");
+        assert!(en.contains("while it stays up"), "{en}");
+        assert!(!en.contains("never leaked"), "{en}");
+        assert!(bn.contains("fail closed"), "{bn}");
+        // Explicitly off: internet/DNS/IPv6 go direct.
+        let off = VpnLoopStats {
+            exit_use: false,
+            ..VpnLoopStats::default()
+        };
+        let ctx = StatusContext {
+            routable: 1,
+            stats: Some(&off),
+            ..StatusContext::default()
+        };
+        let (en, bn) = status_text(
+            &MeshVpnPhase::Running {
+                peers: 1,
+                own_vip: vip,
+            },
+            &ctx,
         );
         assert!(en.contains("only peer mesh addresses are routed"), "{en}");
+        assert!(en.contains("DNS and IPv6 go direct"), "{en}");
         assert!(bn.contains("শুধু পিয়ারদের মেশ ঠিকানাই রুট হয়"), "{bn}");
         // Failed passes the reason through untouched.
         let (en, bn) = status_text(
             &MeshVpnPhase::Failed("nope".into(), "হয়নি".into()),
-            0,
-            0,
-            None,
+            &StatusContext::default(),
         );
         assert_eq!((en.as_str(), bn.as_str()), ("nope", "হয়নি"));
+    }
+
+    #[test]
+    fn proxy_link_state_distinguishes_saved_unsaved_and_invalid() {
+        let saved = "trojan://pw@proxy.example:443?sni=cdn.example";
+        // Saved: protocol/host/SNI shown, credential never.
+        let (en, bn, is_error) = proxy_link_state_text(saved, saved, false, None, "");
+        assert!(
+            en.contains("Saved: Trojan via proxy.example:443, SNI cdn.example"),
+            "{en}"
+        );
+        assert!(!en.contains("pw@"), "{en}");
+        assert!(en.contains("new exit flows"), "{en}");
+        assert!(bn.contains("সংরক্ষিত"), "{bn}");
+        assert!(!is_error, "saved line is info, not error");
+        // Unsaved valid edit: names what Save would apply
+        // and that the saved setting still governs.
+        let edited =
+            "vless://123e4567-e89b-12d3-a456-426614174000@exit.example:8443?sni=front.example";
+        let (en, _, _is_error) = proxy_link_state_text(saved, edited, true, None, "");
+        assert!(en.contains("Unsaved change"), "{en}");
+        assert!(
+            en.contains("VLESS via exit.example:8443, SNI front.example"),
+            "{en}"
+        );
+        assert!(en.contains("saved setting stays in effect"), "{en}");
+        // Unsaved invalid / unsaved clear / saved-empty.
+        let (en, _, _is_error) = proxy_link_state_text(saved, "https://nope", true, None, "");
+        assert!(en.contains("not saved"), "{en}");
+        let (en, _, _is_error) = proxy_link_state_text(saved, "", true, None, "");
+        assert!(en.contains("clear the upstream"), "{en}");
+        assert_eq!(
+            proxy_link_state_text("", "", false, None, ""),
+            (String::new(), String::new(), false)
+        );
+        // Persisted-invalid wins over everything and says
+        // live changes are not applied.
+        let (en, _, is_error) =
+            proxy_link_state_text("junk", "junk", false, Some("proxy link is invalid: x"), "");
+        assert!(en.contains("not applied until it is fixed"), "{en}");
+        assert!(is_error, "persisted-invalid line is an error");
+        // Field-edit detection: refresh clobbers only when
+        // the field still holds what we applied (or the
+        // persisted value); a divergent edit is preserved.
+        assert!(!proxy_field_unsaved(None, "", ""));
+        assert!(!proxy_field_unsaved(Some(saved), saved, saved));
+        assert!(!proxy_field_unsaved(Some("old"), saved, saved));
+        assert!(proxy_field_unsaved(Some(saved), edited, saved));
+        assert!(proxy_field_unsaved(Some(saved), "", saved));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_peer_clears_route_and_exit_selection() {
+        let (alice, _app_side, _rx) = socketpair_loop("alice-remove");
+        alice.set_exit_config(MeshVpnExitConfig {
+            volunteer_exit: false,
+            use_exit_node: true,
+            exit_peer_id: String::new(),
+            proxy_link: None,
+            proxy_sni_override: String::new(),
+        });
+        alice
+            .add_peer(
+                "bob",
+                &[7u8; 32],
+                VpnPeerPolicy {
+                    may_be_our_exit: true,
+                    may_use_our_exit: false,
+                },
+            )
+            .unwrap();
+        let stats = alice.stats();
+        assert!(stats.exit_selected);
+        assert_eq!(stats.exit_peer_id.as_deref(), Some("bob"));
+        alice.remove_peer("bob");
+        assert!(alice.peer_ids().is_empty());
+        let stats = alice.stats();
+        assert!(!stats.exit_selected, "exit selection cleared with route");
+        assert_eq!(stats.exit_peer_id, None);
+        // Removing an unknown peer is a no-op, not a panic.
+        alice.remove_peer("bob");
+        alice.stop();
+    }
+
+    #[test]
+    fn sni_override_validates_dns_and_wins_over_link_sni() {
+        // Empty = no override; valid names normalise like
+        // the link parser (trim, root dot, lowercase).
+        assert_eq!(validate_sni_override("").unwrap(), "");
+        assert_eq!(validate_sni_override("  ").unwrap(), "");
+        assert_eq!(
+            validate_sni_override(" CDN.Example.COM. ").unwrap(),
+            "cdn.example.com"
+        );
+        assert_eq!(validate_sni_override("proxy").unwrap(), "proxy");
+        assert_eq!(
+            validate_sni_override("xn--bcher-kva.example").unwrap(),
+            "xn--bcher-kva.example"
+        );
+        // Not DNS hostnames: scheme, port, path, spaces,
+        // wildcard, underscore, empty/hyphen-edge labels,
+        // malformed IPv4, non-ASCII, oversized label.
+        for bad in [
+            "https://cdn.example",
+            "cdn.example:443",
+            "cdn.example/path",
+            "cdn example.com",
+            "*.example.com",
+            "cdn_example.com",
+            "-cdn.example",
+            "cdn-.example",
+            "cdn..example",
+            "999.1.1.1",
+            "বাংলা.example",
+        ] {
+            assert!(validate_sni_override(bad).is_err(), "{bad}");
+        }
+        assert!(validate_sni_override(&format!("{}.example", "a".repeat(64))).is_err());
+        // Override replaces the link SNI in the effective
+        // link the exit forwarder receives; empty keeps it.
+        let link = ProxyLink::parse("trojan://pw@proxy.example:443?sni=link.example").unwrap();
+        let (effective, applied) = apply_sni_override(Some(link.clone()), "CDN.example").unwrap();
+        assert_eq!(applied, "cdn.example");
+        assert_eq!(effective.unwrap().sni, "cdn.example");
+        let (effective, applied) = apply_sni_override(Some(link), "").unwrap();
+        assert_eq!(applied, "");
+        assert_eq!(effective.unwrap().sni, "link.example");
+        // Valid override with no link: nothing to apply to,
+        // but the value is kept for the UI to explain.
+        let (effective, applied) = apply_sni_override(None, "cdn.example").unwrap();
+        assert!(effective.is_none());
+        assert_eq!(applied, "cdn.example");
+        // Invalid persisted override errors even with no
+        // link, never silently dormant.
+        assert!(apply_sni_override(None, "not a host").is_err());
+    }
+
+    #[test]
+    fn sni_field_preserves_typing_and_reports_states() {
+        // Refresh may apply/normalise only saved state.
+        assert!(!sni_field_unsaved(None, "", ""));
+        assert!(!sni_field_unsaved(
+            Some("cdn.example"),
+            "cdn.example",
+            "cdn.example"
+        ));
+        // Typed value that normalises to the persisted one
+        // is saved state (refresh normalises it in place).
+        assert!(!sni_field_unsaved(
+            Some("old.example"),
+            "CDN.example.",
+            "cdn.example"
+        ));
+        // Divergent typing is preserved, including a
+        // half-typed invalid value and an unsaved clear.
+        assert!(sni_field_unsaved(
+            Some("cdn.example"),
+            "other.example",
+            "cdn.example"
+        ));
+        assert!(sni_field_unsaved(Some("cdn.example"), "", "cdn.example"));
+        assert!(sni_field_unsaved(Some(""), "not a host", ""));
+        // State line: unsaved valid/invalid/clear, saved
+        // invalid, saved valid = silent.
+        let (en, bn, is_error) = mesh_sni_state_text("", "cdn.example", true);
+        assert!(
+            en.contains("Unsaved change") && en.contains("cdn.example"),
+            "{en}"
+        );
+        assert!(bn.contains("সংরক্ষণ হয়নি"), "{bn}");
+        assert!(!is_error, "unsaved-valid SNI line is info");
+        let (en, _, is_error) = mesh_sni_state_text("cdn.example", "not a host", true);
+        assert!(en.contains("SNI not saved"), "{en}");
+        assert!(is_error, "unsaved-invalid SNI line is an error");
+        let (en, _, _is_error) = mesh_sni_state_text("cdn.example", "", true);
+        assert!(en.contains("clear the override"), "{en}");
+        let (en, _, _is_error) = mesh_sni_state_text("not a host", "not a host", false);
+        assert!(en.contains("Saved SNI override is invalid"), "{en}");
+        assert_eq!(
+            mesh_sni_state_text("cdn.example", "cdn.example", false),
+            (String::new(), String::new(), false)
+        );
+        // Proxy summary names the effective (override) SNI.
+        let saved = "trojan://pw@proxy.example:443?sni=link.example";
+        let (en, _, _is_error) = proxy_link_state_text(saved, saved, false, None, "cdn.example");
+        assert!(en.contains("SNI cdn.example"), "{en}");
+        assert!(!en.contains("link.example"), "{en}");
+    }
+
+    #[test]
+    fn state_codes_and_exit_status_are_honest() {
+        assert_eq!(MeshVpnPhase::Off.state_code(), "off");
+        assert_eq!(MeshVpnPhase::AwaitingConsent.state_code(), "starting");
+        assert_eq!(MeshVpnPhase::Starting.state_code(), "starting");
+        assert_eq!(
+            MeshVpnPhase::Running {
+                peers: 1,
+                own_vip: virtual_ip_for_peer("me"),
+            }
+            .state_code(),
+            "on"
+        );
+        // Stopping may still route: never "off" early.
+        assert_eq!(MeshVpnPhase::Stopping.state_code(), "on");
+        assert_eq!(
+            MeshVpnPhase::Failed("x".into(), "x".into()).state_code(),
+            "error"
+        );
+        // Not running: settings stated, no traffic claimed;
+        // override without a link is called out as inert.
+        let config = MeshVpnExitConfig {
+            volunteer_exit: true,
+            use_exit_node: true,
+            proxy_sni_override: "cdn.example".to_string(),
+            ..MeshVpnExitConfig::default()
+        };
+        let (en, bn) = exit_status_text(Some(&config), None, None, None);
+        assert!(en.contains("Exit use is on"), "{en}");
+        assert!(en.contains("offers itself as exit"), "{en}");
+        assert!(
+            en.contains("has no effect without an upstream proxy link"),
+            "{en}"
+        );
+        assert!(bn.contains("এক্সিট ব্যবহার চালু"), "{bn}");
+        // With a link, the effective SNI and its source show.
+        let link = ProxyLink::parse("trojan://pw@proxy.example:443?sni=link.example").unwrap();
+        let (link, applied) = apply_sni_override(Some(link), "cdn.example").unwrap();
+        let config = MeshVpnExitConfig {
+            proxy_link: link,
+            proxy_sni_override: applied,
+            ..config
+        };
+        let (en, _) = exit_status_text(Some(&config), None, None, None);
+        assert!(
+            en.contains("Trojan via proxy.example:443, SNI cdn.example"),
+            "{en}"
+        );
+        assert!(en.contains("explicit SNI override"), "{en}");
+        assert!(!en.contains("pw@"), "{en}");
+        // Settings error wins over any fabricated status.
+        let (en, _) = exit_status_text(None, None, None, Some("SNI override is invalid: x"));
+        assert!(en.contains("Exit settings problem"), "{en}");
     }
 
     #[test]
@@ -2590,6 +3682,7 @@ mod tests {
         assert!(!MeshVpnPhase::Off.is_active());
         assert!(MeshVpnPhase::AwaitingConsent.is_active());
         assert!(MeshVpnPhase::Starting.is_active());
+        assert!(MeshVpnPhase::Stopping.is_active());
         assert!(
             MeshVpnPhase::Running {
                 peers: 1,

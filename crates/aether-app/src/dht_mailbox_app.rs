@@ -529,6 +529,7 @@ pub(crate) async fn publish_queued(
 /// simulation gate's send path. Same choke point, same
 /// keeper registration; only the store differs. Must not
 /// be called from inside `state`'s runtime.
+#[cfg(test)]
 pub(crate) fn publish_queued_once(
     state: &Arc<AppState>,
     message: &Message,
@@ -1059,6 +1060,7 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
 /// statics are bypassed because the caller is the cadence.
 /// Returns deposits landed. Must not be called from inside
 /// `state`'s runtime.
+#[cfg(test)]
 pub(crate) fn mailbox_round_once(
     state: &Arc<AppState>,
     store: &aether_p2p::SharedDhtStore,
@@ -2363,6 +2365,7 @@ pub(crate) fn deposit_contact_frame(
 /// the only production trigger for this deposit). Returns
 /// whether the deposit registered. Must not be called from
 /// inside `state`'s runtime.
+#[cfg(test)]
 pub(crate) fn deposit_contact_frame_once(
     state: &Arc<AppState>,
     peer_id: &str,

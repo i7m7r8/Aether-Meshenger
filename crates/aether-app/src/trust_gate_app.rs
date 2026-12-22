@@ -517,16 +517,6 @@ pub fn inbound_device_banned(state: &AppState, peer_id: &str) -> bool {
     false
 }
 
-/// slice4: whether this peer device's credential window
-/// has ended (for dial/call owners outside this module;
-/// fan-out, 1:1 inbound, group and node-trust gates here
-/// already enforce it).
-#[must_use]
-pub fn device_credential_expired(state: &AppState, peer_id: &str) -> bool {
-    let identity = canonical(state, peer_id);
-    load_book(state).credential_expired(&identity, peer_id, now_millis())
-}
-
 /// urgent-rx-p15: verdict for a frame-less IdentityKem
 /// Initiate deposit (glare back-deposit shape: handshake
 /// only, no contact frame). `Hold` = do not process the
@@ -592,40 +582,13 @@ pub fn frameless_initiate_gate(state: &AppState, peer_id: &str) -> FramelessInit
     frameless_initiate_consent(canonical_state, raw_state)
 }
 
-/// Node trust callback (slice4 app side; slice2 owns the
-/// node/protocol registration point): maps our trust facts
-/// onto the existing `aether_p2p::PeerTrust` type the
-/// connection manager already gates channels with.
-#[must_use]
-pub fn node_peer_trust(state: &AppState, peer_id: &str) -> aether_p2p::PeerTrust {
-    if inbound_device_banned(state, peer_id) {
-        return aether_p2p::PeerTrust::Banned;
-    }
-    if crate::linked_devices_app::own_other_device_ids(state)
-        .iter()
-        .any(|id| id == peer_id)
-    {
-        return aether_p2p::PeerTrust::OwnDevice;
-    }
-    match level(state, peer_id) {
-        TrustLevel::Tofu | TrustLevel::Verified => aether_p2p::PeerTrust::Accepted,
-        TrustLevel::Blocked => aether_p2p::PeerTrust::Banned,
-        // Pending either direction: first-contact channel
-        // only, but admitted under only-accepted-contacts.
-        TrustLevel::Pending => aether_p2p::PeerTrust::Pending,
-        // Changed/Unknown: first-contact channel only; the
-        // envelope gates shut the rest.
-        _ => aether_p2p::PeerTrust::Unknown,
-    }
-}
-
 /// Connection-ready re-check: re-run the ban/trust verdict
 /// when a connection becomes ready (and at first frame),
 /// because a ban/revocation may have landed while the dial
 /// was in flight. False = drop, do not process frames.
 #[must_use]
 pub fn connection_ready_recheck(state: &AppState, peer_id: &str) -> bool {
-    // node_peer_trust is Banned exactly when
+    // The node-trust verdict is Banned exactly when
     // inbound_device_banned holds or the level is Blocked,
     // and inbound_device_banned already covers blocked
     // identity/device facts — one check, not two book
@@ -1928,6 +1891,8 @@ pub fn ban_device_peer(state: &AppState, peer_id: &str) -> bool {
 /// devices so a stale sync cannot resurrect the ban).
 /// Owner revocation is untouched — unbanning never
 /// un-revokes.
+#[cfg(test)]
+#[allow(dead_code)] // no UI caller yet; needs an unban button + strings
 pub fn unban_device_peer(state: &AppState, peer_id: &str) -> bool {
     let identity = canonical(state, peer_id);
     let mut book = load_book(state);

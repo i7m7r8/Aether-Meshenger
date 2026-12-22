@@ -28,8 +28,8 @@
 //   * Narrow (< 680px): single column. The chats list is full
 //     width; tapping a chat opens the conversation full-screen
 //     with a ← Back button; every other page is full-screen; a
-//     60px bottom navigation bar (Chats / Contacts / Groups /
-//     Settings) sits at thumb reach on list pages. The composer
+//     60px bottom navigation bar (Chats / Calls / Stories /
+//     Mesh VPN) sits at thumb reach on list pages. The composer
 //     splits into two rows and the call controls into a 2x2 grid.
 //   * Nothing has a fixed pixel width that can overflow a
 //     360px viewport: flexible rows stretch, long text elides
@@ -64,7 +64,7 @@
 //     `current-chat` in Slint is purely a narrow-screen
 //     "back to the list" navigation step.
 //
-// Pages: "chats" | "calls" | "contacts" | "groups" | "settings" | "call"
+// Pages: "chats" | "calls" | "stories" | "vpn" | "contacts" | "groups" | "settings" | "call"
 // The Rust side (src/lib.rs) wires the callbacks below to the
 // messaging / P2P / crypto / store layers. Chat, message and contact
 // lists start empty and are filled from the encrypted store; nothing
@@ -1792,6 +1792,39 @@ export component AppWindow inherits Window {
     in-out property <bool> mesh-exit-volunteer: true;
     in-out property <string> mesh-proxy-link: "";
     in-out property <string> mesh-proxy-link-error: "";
+    // Saved / unsaved-valid proxy-link line (neutral, not
+    // an error); Rust sets exactly one of info/error.
+    in-out property <string> mesh-proxy-link-info: "";
+    // slice4 Mesh VPN tab: machine-readable connection state
+    // for the status pill, set by Rust alongside
+    // mesh-vpn-running / mesh-vpn-status. "" (not yet wired /
+    // unknown) falls back to the running flag, so the pill
+    // never claims more than Rust has reported.
+    // Codes: "" | "off" | "starting" | "on" | "error".
+    in-out property <string> mesh-vpn-state-code: "";
+    // Exit-node status line (Rust-built EN/BN, e.g. selected
+    // exit peer / fail-closed / volunteering flows); ""
+    // hides it — the toggles below still show their state.
+    in-out property <string> mesh-exit-status: "";
+    // Explicit upstream-proxy SNI override (empty = SNI from
+    // the proxy link, else the proxy host). Persisted by Rust
+    // on mesh-sni-changed; mesh-sni-error is its EN/BN
+    // validation line ("" = none).
+    in-out property <string> mesh-sni: "";
+    in-out property <string> mesh-sni-error: "";
+    // Unsaved-valid SNI line (neutral); exactly one of
+    // mesh-sni-info / mesh-sni-error is set by Rust.
+    in-out property <string> mesh-sni-info: "";
+    property <string> mesh-vpn-state-label:
+        mesh-vpn-state-code == "starting" ? S.mesh-vpn-state-starting
+        : mesh-vpn-state-code == "error" ? S.mesh-vpn-state-error
+        : (mesh-vpn-state-code == "on" || (mesh-vpn-state-code == "" && mesh-vpn-running))
+            ? S.mesh-vpn-state-on : S.mesh-vpn-state-off;
+    property <color> mesh-vpn-state-color:
+        mesh-vpn-state-code == "starting" ? col-amber
+        : mesh-vpn-state-code == "error" ? col-danger
+        : (mesh-vpn-state-code == "on" || (mesh-vpn-state-code == "" && mesh-vpn-running))
+            ? col-teal : col-muted;
     // slice8: Network page + live call route.
     in-out property <bool> upnp-enabled: true;
     in-out property <string> upnp-status: "";
@@ -2399,6 +2432,13 @@ export component AppWindow inherits Window {
     callback mesh-vpn-toggle();
     callback mesh-exit-changed(string, bool);
     callback mesh-proxy-link-changed(string);
+    // slice4: Mesh VPN tab opened (bottom nav / wide sidebar)
+    // — Rust refreshes running/state-code/status/peers/
+    // exit-status/SNI, like open-calls / open-settings.
+    callback open-mesh-vpn();
+    // SNI field saved (Enter or Save button); Rust validates,
+    // persists and reports mesh-sni-error.
+    callback mesh-sni-changed(string);
     callback link-device-start();
     callback approve-device();
     callback unlink-device(string);
@@ -4254,6 +4294,23 @@ export component AppWindow inherits Window {
                             accessible-role: button;
                             accessible-label: S.groups;
                             accessible-action-default => { current-page = "groups"; groups-error = ""; } clicked => { current-page = "groups"; groups-error = ""; } }
+                    }
+                    if !is-narrow: Rectangle {
+                        height: 56px * Theme.layout-scale;
+                        background: current-page == "vpn" ? col-raised : col-bg;
+                        Text {
+                            text: S.mesh-vpn-tab;
+                            font-size: 16px * Theme.font-scale;
+                            color: col-text;
+                            x: 16px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            accessible-role: tab;
+                            accessible-label: S.mesh-vpn-tab;
+                            accessible-item-selected: current-page == "vpn";
+                            accessible-action-default => { current-page = "vpn"; root.open-mesh-vpn(); } clicked => { current-page = "vpn"; root.open-mesh-vpn(); } }
                     }
                     if !is-narrow: Rectangle {
                         height: 56px * Theme.layout-scale;
@@ -10036,7 +10093,150 @@ export component AppWindow inherits Window {
                 }
 
 
-                // Settings / identity
+                // ---- Mesh VPN tab (slice4) ----
+                // Separate page (bottom nav / wide sidebar), same
+                // properties + callbacks as Settings -> Network,
+                // which keeps its block unchanged. Back is the
+                // generic page-to-chats step in handle-back.
+                // White/Signal-clean by default via col-* (Theme
+                // light unless the user chose dark).
+                if current-page == "vpn": Flickable {
+                    width: parent.width;
+                    height: parent.height;
+                    // Pin content to the viewport (long proxy
+                    // link / SNI values must not widen the page
+                    // past 360px; see Settings Flickable note).
+                    content-width: self.width;
+                    VerticalLayout {
+                    width: parent.width;
+                    padding: 16px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 12px; cross-axis-alignment: center; height: 48px;
+                        Rectangle {
+                            width: 44px; height: 44px; border-radius: 22px; background: col-raised;
+                            Icon { name: "shield"; size: 22px; tint: col-accent-text; x: 11px; y: 11px; }
+                        }
+                        Text { text: S.mesh-vpn-tab; font-size: 24px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                    }
+                    // Connection status card: state pill (dot +
+                    // label from mesh-vpn-state-code/running),
+                    // Rust's honest status line, Start/Stop.
+                    Text { text: S.mesh-vpn-connection-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                    Rectangle { height: 1px; background: col-hairline; }
+                    Rectangle {
+                        background: col-raised; border-radius: 16px;
+                        VerticalLayout {
+                            padding: 16px; spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px; cross-axis-alignment: center;
+                                Rectangle { width: 12px; height: 12px; border-radius: 6px; background: mesh-vpn-state-color; }
+                                Text { text: mesh-vpn-state-label; accessible-role: text; accessible-live-region: polite; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; }
+                            }
+                            if mesh-vpn-status != "": Text { text: mesh-vpn-status; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                            Rectangle {
+                                height: 48px; background: mesh-vpn-running ? col-danger : col-accent; border-radius: 12px;
+                                Text { text: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start;
+                                    accessible-action-default => { root.mesh-vpn-toggle(); }
+                                    clicked => { root.mesh-vpn-toggle(); }
+                                }
+                            }
+                        }
+                    }
+                    Text { text: S.mesh-vpn-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    Text { text: S.mesh-vpn-peers-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                    if mesh-vpn-peers != "": Text { text: mesh-vpn-peers; accessible-role: text; font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                    if mesh-vpn-peers == "": Text { text: S.mesh-vpn-peers-empty; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    // Exit node: use + volunteer toggles (same
+                    // callbacks as Settings), Rust status line,
+                    // upstream proxy link and explicit SNI.
+                    Text { text: S.mesh-exit-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                    Rectangle { height: 1px; background: col-hairline; }
+                    SettingToggle { label: S.mesh-exit-use; checked <=> mesh-use-exit; toggled(on) => { root.mesh-exit-changed("use", on); } }
+                    Text { text: S.mesh-exit-use-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    SettingToggle { label: S.mesh-exit-volunteer; checked <=> mesh-exit-volunteer; toggled(on) => { root.mesh-exit-changed("volunteer", on); } }
+                    Text { text: S.mesh-exit-volunteer-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    if mesh-exit-status != "": Text { text: S.mesh-exit-status-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                    if mesh-exit-status != "": Text { text: mesh-exit-status; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                    Text { text: S.mesh-proxy-link; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                    Rectangle {
+                        height: 48px;
+                        background: col-raised;
+                        border-width: 1px;
+                        border-color: mesh-proxy-link-field-tab.has-focus ? col-accent : col-border;
+                        border-radius: 12px;
+                        mesh-proxy-link-field-tab := TextInput {
+                            accessible-label: S.mesh-proxy-link;
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> mesh-proxy-link;
+                            accepted => { root.mesh-proxy-link-changed(mesh-proxy-link); }
+                            font-size: 13px * Theme.font-scale;
+                            color: col-text;
+                            vertical-alignment: center;
+                            selection-background-color: col-accent;
+                            selection-foreground-color: col-on-accent;
+                        }
+                    }
+                    Text { text: S.mesh-proxy-link-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    if mesh-proxy-link-info != "": Text { text: mesh-proxy-link-info; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    if mesh-proxy-link-error != "": Text { text: mesh-proxy-link-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
+                    Rectangle {
+                        height: 48px; background: col-accent; border-radius: 12px;
+                        Text { text: S.mesh-proxy-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.mesh-proxy-save;
+                            accessible-action-default => { root.mesh-proxy-link-changed(mesh-proxy-link); }
+                            clicked => { root.mesh-proxy-link-changed(mesh-proxy-link); }
+                        }
+                    }
+                    Text { text: S.mesh-sni-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                    Rectangle {
+                        height: 48px;
+                        background: col-raised;
+                        border-width: 1px;
+                        border-color: mesh-sni-field-tab.has-focus ? col-accent : col-border;
+                        border-radius: 12px;
+                        Text { text: S.mesh-sni-placeholder; x: 12px; font-size: 13px * Theme.font-scale; color: col-muted; visible: mesh-sni == ""; height: parent.height; vertical-alignment: center; }
+                        mesh-sni-field-tab := TextInput {
+                            accessible-label: S.mesh-sni-label;
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> mesh-sni;
+                            accepted => { root.mesh-sni-changed(mesh-sni); }
+                            font-size: 13px * Theme.font-scale;
+                            color: col-text;
+                            vertical-alignment: center;
+                            selection-background-color: col-accent;
+                            selection-foreground-color: col-on-accent;
+                        }
+                    }
+                    Text { text: S.mesh-sni-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    if mesh-sni-info != "": Text { text: mesh-sni-info; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    if mesh-sni-error != "": Text { text: mesh-sni-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
+                    Rectangle {
+                        height: 48px; background: col-accent; border-radius: 12px;
+                        Text { text: S.mesh-sni-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.mesh-sni-save;
+                            accessible-action-default => { root.mesh-sni-changed(mesh-sni); }
+                            clicked => { root.mesh-sni-changed(mesh-sni); }
+                        }
+                    }
+                    // Keyboard spacer: last field + button can
+                    // scroll above the virtual keyboard.
+                    Rectangle { height: 24px; }
+                    }
+                }
                 // Settings / identity — Signal-clean grouped lists:
                 // small-caps grey section headings, hairline dividers,
                 // rows with the label on the left and the control on
@@ -10854,6 +11054,8 @@ export component AppWindow inherits Window {
                         Rectangle {
                             height: 48px;
                             background: col-raised;
+                            border-width: 1px;
+                            border-color: mesh-proxy-link-field.has-focus ? col-accent : col-border;
                             border-radius: 12px;
                             mesh-proxy-link-field := TextInput {
                                 accessible-label: S.mesh-proxy-link;
@@ -10871,6 +11073,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.mesh-proxy-link-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if mesh-proxy-link-info != "": Text { text: mesh-proxy-link-info; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if mesh-proxy-link-error != "": Text { text: mesh-proxy-link-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
                         Rectangle {
                             height: 48px; background: col-accent; border-radius: 12px;
@@ -10880,6 +11083,47 @@ export component AppWindow inherits Window {
                                 accessible-label: S.mesh-proxy-save;
                                 accessible-action-default => { root.mesh-proxy-link-changed(mesh-proxy-link); }
                                 clicked => { root.mesh-proxy-link-changed(mesh-proxy-link); }
+                            }
+                        }
+                        // slice4: same exit status + explicit
+                        // SNI field as the Mesh VPN tab (shared
+                        // properties/callbacks, one source).
+                        if mesh-exit-status != "": Text { text: S.mesh-exit-status-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        if mesh-exit-status != "": Text { text: mesh-exit-status; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        Text { text: S.mesh-sni-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px;
+                            background: col-raised;
+                            border-width: 1px;
+                            border-color: mesh-sni-field-settings.has-focus ? col-accent : col-border;
+                            border-radius: 12px;
+                            Text { text: S.mesh-sni-placeholder; x: 12px; font-size: 13px * Theme.font-scale; color: col-muted; visible: mesh-sni == ""; height: parent.height; vertical-alignment: center; }
+                            mesh-sni-field-settings := TextInput {
+                                accessible-label: S.mesh-sni-label;
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                min-width: 0px;
+                                text <=> mesh-sni;
+                                accepted => { root.mesh-sni-changed(mesh-sni); }
+                                font-size: 13px * Theme.font-scale;
+                                color: col-text;
+                                vertical-alignment: center;
+                                selection-background-color: col-accent;
+                                selection-foreground-color: col-on-accent;
+                            }
+                        }
+                        Text { text: S.mesh-sni-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if mesh-sni-info != "": Text { text: mesh-sni-info; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if mesh-sni-error != "": Text { text: mesh-sni-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px; background: col-accent; border-radius: 12px;
+                            Text { text: S.mesh-sni-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.mesh-sni-save;
+                                accessible-action-default => { root.mesh-sni-changed(mesh-sni); }
+                                clicked => { root.mesh-sni-changed(mesh-sni); }
                             }
                         }
                         Rectangle { height: 1px; background: col-hairline; }
@@ -13070,6 +13314,12 @@ export component AppWindow inherits Window {
                     active: current-page == "stories";
                     badge: stories-unseen;
                     clicked => { current-page = "stories"; }
+                }
+                NavItem {
+                    horizontal-stretch: 1;
+                    icon: "shield"; label: S.mesh-vpn-tab;
+                    active: current-page == "vpn";
+                    clicked => { current-page = "vpn"; root.open-mesh-vpn(); }
                 }
             }
         }
