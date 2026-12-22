@@ -626,6 +626,8 @@ pub(crate) fn request_contact_with_trigger(
     if frame.is_some() {
         // Best effort: keep pending requests across a restart.
         save_contact_book(state);
+        // Refresh pending peer admission before triggering delivery.
+        crate::refresh_inbound_trust_cache(state);
     }
     // Publish the event only after the request is visible to the DHT
     // round. Even if persistence fails, try delivery while still online.
