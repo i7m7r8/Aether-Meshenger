@@ -375,6 +375,7 @@ mod tests {
         let mut book = ExchangeBook::new();
         assert!(book.apply("owner", 3));
         let mut peer_endpoint = Some(old.clone());
+        assert_eq!(peer_endpoint, Some(old.clone()));
 
         // Owner rotates to generation 4 and re-exchanges.
         let mut transport = MockTransport::default();

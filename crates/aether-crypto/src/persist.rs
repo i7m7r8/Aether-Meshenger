@@ -38,6 +38,7 @@
 //! the keychain test uses a unique service name per run so no stale
 //! entry from an earlier run can leak in.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -64,39 +65,53 @@ const FILE_KEY_AAD: &[u8] = b"aether identity v1";
 
 /// Which OS keychain entry, if any, may supply the identity file key.
 ///
-/// Production always uses [`KeychainScope::Default`]. The other
-/// variants exist so tests can isolate one key source from the other:
-/// a passphrase test must never see a keychain key (on a machine with
-/// a keychain, a file created under a keychain key cannot be opened
-/// with a passphrase), and a keychain test must never see another
-/// run's entry. They are `#[cfg(test)]`-only — compiled out of
-/// production builds entirely, not merely unused there — so no
-/// production caller can bypass the keychain or point the identity
-/// key at an arbitrary keychain entry.
-enum KeychainScope {
-    /// The production entry: service `"aether"`, account
-    /// `"identity-key"`.
-    Default,
-    /// Do not consult the OS keychain at all; the passphrase is the
-    /// only key source.
-    #[cfg(test)]
-    Disabled,
-    /// A caller-supplied service/account pair.
-    #[cfg(test)]
-    Scoped { service: String, account: String },
+/// Production always uses [`KeychainScope::DEFAULT`]. The other
+/// constructors exist so tests can isolate one key source from the
+/// other: a passphrase test must never see a keychain key (on a
+/// machine with a keychain, a file created under a keychain key
+/// cannot be opened with a passphrase), and a keychain test must
+/// never see another run's entry. They are `#[cfg(test)]`-only —
+/// compiled out of production builds entirely, not merely unused
+/// there — and the field is private, so no production caller can
+/// bypass the keychain or point the identity key at an arbitrary
+/// keychain entry.
+struct KeychainScope {
+    /// The service/account pair to consult, or `None` when the
+    /// keychain is disabled for this operation.
+    entry: Option<(Cow<'static, str>, Cow<'static, str>)>,
 }
 
 impl KeychainScope {
+    /// The production entry: service `"aether"`, account
+    /// `"identity-key"`.
+    const DEFAULT: Self = Self {
+        entry: Some((Cow::Borrowed(SERVICE), Cow::Borrowed(ACCOUNT))),
+    };
+
+    /// Do not consult the OS keychain at all; the passphrase is the
+    /// only key source.
+    #[cfg(test)]
+    const fn disabled() -> Self {
+        Self { entry: None }
+    }
+
+    /// A caller-supplied service/account pair.
+    #[cfg(test)]
+    fn scoped(service: &str, account: &str) -> Self {
+        Self {
+            entry: Some((
+                Cow::Owned(service.to_string()),
+                Cow::Owned(account.to_string()),
+            )),
+        }
+    }
+
     /// The service/account pair to consult, or `None` when the
     /// keychain is disabled for this operation.
     fn entry(&self) -> Option<(&str, &str)> {
-        match self {
-            KeychainScope::Default => Some((SERVICE, ACCOUNT)),
-            #[cfg(test)]
-            KeychainScope::Disabled => None,
-            #[cfg(test)]
-            KeychainScope::Scoped { service, account } => Some((service, account)),
-        }
+        self.entry
+            .as_ref()
+            .map(|(service, account)| (&**service, &**account))
     }
 }
 
@@ -307,7 +322,7 @@ impl IdentityStore {
     /// identity cannot be decrypted (wrong passphrase or keychain key,
     /// or a corrupt file), or no key source is available.
     pub fn load_or_create(dir: &Path, passphrase: Option<&str>) -> Result<Identity> {
-        Self::load_or_create_with_scope(dir, passphrase, KeychainScope::Default)
+        Self::load_or_create_with_scope(dir, passphrase, &KeychainScope::DEFAULT)
     }
 
     /// Test-only passphrase path: load or create an identity using
@@ -321,7 +336,7 @@ impl IdentityStore {
     /// test builds.
     #[cfg(test)]
     fn load_or_create_passphrase_only(dir: &Path, passphrase: Option<&str>) -> Result<Identity> {
-        Self::load_or_create_with_scope(dir, passphrase, KeychainScope::Disabled)
+        Self::load_or_create_with_scope(dir, passphrase, &KeychainScope::disabled())
     }
 
     /// Test-only keychain path under a caller-supplied service and
@@ -334,20 +349,13 @@ impl IdentityStore {
         service: &str,
         account: &str,
     ) -> Result<Identity> {
-        Self::load_or_create_with_scope(
-            dir,
-            passphrase,
-            KeychainScope::Scoped {
-                service: service.to_string(),
-                account: account.to_string(),
-            },
-        )
+        Self::load_or_create_with_scope(dir, passphrase, &KeychainScope::scoped(service, account))
     }
 
     fn load_or_create_with_scope(
         dir: &Path,
         passphrase: Option<&str>,
-        scope: KeychainScope,
+        scope: &KeychainScope,
     ) -> Result<Identity> {
         fs::create_dir_all(dir)
             .map_err(|e| CryptoError::Other(format!("could not create identity directory: {e}")))?;
@@ -366,13 +374,13 @@ impl IdentityStore {
     fn load_existing(
         bytes: &[u8],
         passphrase: Option<&str>,
-        scope: KeychainScope,
+        scope: &KeychainScope,
     ) -> Result<Identity> {
         let (salt, ciphertext) = parse_file(bytes)?;
         // The keychain key wins when it decrypts the file. When it does
         // not (for example the file was created with a passphrase before
         // a keychain became available), fall back to the passphrase.
-        if let Keychain::Key(key) = keychain_status(&scope)
+        if let Keychain::Key(key) = keychain_status(scope)
             && let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD).map(Zeroizing::new)
             && let Ok(identity) = Identity::from_bytes(&plain)
         {
@@ -400,19 +408,23 @@ impl IdentityStore {
         Identity::from_bytes(&plain)
     }
 
-    fn create_new(path: &Path, passphrase: Option<&str>, scope: KeychainScope) -> Result<Identity> {
+    fn create_new(
+        path: &Path,
+        passphrase: Option<&str>,
+        scope: &KeychainScope,
+    ) -> Result<Identity> {
         let mut salt = [0u8; SALT_LEN];
         SysRng
             .try_fill_bytes(&mut salt)
             .map_err(|e| CryptoError::Other(format!("OS random source unavailable: {e}")))?;
-        let key = match keychain_status(&scope) {
+        let key = match keychain_status(scope) {
             Keychain::Key(key) => key,
             Keychain::Empty => {
                 let mut key = Zeroizing::new([0u8; 32]);
                 SysRng.try_fill_bytes(&mut *key).map_err(|e| {
                     CryptoError::Other(format!("OS random source unavailable: {e}"))
                 })?;
-                if keychain_store_key(&key, &scope) {
+                if keychain_store_key(&key, scope) {
                     key
                 } else {
                     Self::passphrase_key(passphrase, &salt)?
