@@ -348,11 +348,8 @@ impl ProxyLink {
                 "name" if !value.is_empty() => name = value,
                 "pinned_cert" if !value.is_empty() => {
                     // Validate base64 format
-                    if base64::Engine::decode(
-                        &base64::engine::general_purpose::STANDARD,
-                        value,
-                    )
-                    .is_err()
+                    if base64::Engine::decode(&base64::engine::general_purpose::STANDARD, value)
+                        .is_err()
                     {
                         return Err(TunnelError::InvalidLink(
                             "pinned_cert must be valid base64-encoded DER".into(),
