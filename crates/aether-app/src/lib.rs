@@ -44759,10 +44759,18 @@ mod tests {
     fn contact_request_is_visible_and_saved_before_dht_trigger() {
         let dir = temp_dir();
         let state = test_state(dir.path());
+        let peer_id = iroh::SecretKey::from_bytes(&[42; 32]).public();
+        let stranger = iroh::SecretKey::from_bytes(&[43; 32]).public();
+        state.extra_settings.lock().unwrap().only_accepted_contacts = true;
+        state.inbound_trust_cache.replace(HashMap::new(), true);
+        assert_eq!(
+            state.inbound_trust_cache.admission(peer_id.as_bytes()),
+            aether_p2p::InboundAdmission::RefuseOnlyAccepted
+        );
         let called = std::cell::Cell::new(false);
         contact_presence::request_contact_with_trigger(
             &state,
-            "peer-b",
+            &peer_id.to_string(),
             Uuid::now_v7(),
             |state, peer| {
                 called.set(true);
@@ -44773,6 +44781,14 @@ mod tests {
                 assert_eq!(
                     contact_presence::load_contact_book(&state.store, &state.data_dir).state(peer),
                     Some(aether_messaging::contact::ContactState::PendingOutgoing)
+                );
+                assert_eq!(
+                    state.inbound_trust_cache.admission(peer_id.as_bytes()),
+                    aether_p2p::InboundAdmission::Allow(aether_p2p::PeerTrust::Pending)
+                );
+                assert_eq!(
+                    state.inbound_trust_cache.admission(stranger.as_bytes()),
+                    aether_p2p::InboundAdmission::RefuseOnlyAccepted
                 );
             },
         );
