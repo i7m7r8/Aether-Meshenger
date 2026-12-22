@@ -1231,7 +1231,10 @@ mod tests {
         assert!(bob.accept_frame_for("bob", "alice").is_none());
         bob.apply_remote_frame("alice", &req);
         let accept = bob.accept("bob", "alice").unwrap();
-        assert!(bob.pending_outgoing().is_empty());
+        assert_eq!(
+            bob.pending_outgoing(),
+            [] as [&crate::contact::ContactEntry; 0]
+        );
         // Lost accept: rebuilt frame echoes the same ids and
         // unlocks the requester.
         let rebuilt = bob.accept_frame_for("bob", "alice").unwrap();
@@ -1241,7 +1244,10 @@ mod tests {
             alice.apply_remote_frame("bob", &rebuilt),
             ContactOutcome::Accepted { .. }
         ));
-        assert!(alice.pending_outgoing().is_empty());
+        assert_eq!(
+            alice.pending_outgoing(),
+            [] as [&crate::contact::ContactEntry; 0]
+        );
     }
 
     /// urgent-rx-p13-surface-fix: a request deposit/frame

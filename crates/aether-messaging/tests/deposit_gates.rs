@@ -143,8 +143,14 @@ fn accepted_sessionless_peer_stays_deposit_eligible() {
     // deposits for an accepted peer whose session is gone
     // (accept lost, session wiped, fresh reinstall): it must
     // union `accepted_peers()` into its eligible set.
-    assert!(alice.pending_outgoing().is_empty());
-    assert!(bob.pending_outgoing().is_empty());
+    assert_eq!(
+        alice.pending_outgoing(),
+        [] as [&aether_messaging::ContactEntry; 0]
+    );
+    assert_eq!(
+        bob.pending_outgoing(),
+        [] as [&aether_messaging::ContactEntry; 0]
+    );
 
     // The frames a sessionless re-deposit needs are rebuildable
     // with no session: the accept frame (re-send when their
@@ -172,14 +178,14 @@ fn non_accepted_states_are_never_deposit_eligible() {
     bob.apply_remote_frame(ALICE, &request);
     assert_eq!(bob.state(ALICE), Some(ContactState::PendingIncoming));
     assert!(!bob.can_message(ALICE));
-    assert!(bob.accepted_peers().is_empty());
+    assert_eq!(bob.accepted_peers(), [] as [String; 0]);
     assert!(bob.accept_frame_for(BOB, ALICE).is_none());
 
     // Declined: no eligibility, no accept frame.
     bob.decline(BOB, ALICE).unwrap();
     assert_eq!(bob.state(ALICE), Some(ContactState::Declined));
     assert!(!bob.can_message(ALICE));
-    assert!(bob.accepted_peers().is_empty());
+    assert_eq!(bob.accepted_peers(), [] as [String; 0]);
     assert!(bob.accept_frame_for(BOB, ALICE).is_none());
 
     // Blocked: never eligible, even after a prior accept.
@@ -187,7 +193,7 @@ fn non_accepted_states_are_never_deposit_eligible() {
     alice.block(ALICE, BOB);
     assert_eq!(alice.state(BOB), Some(ContactState::Blocked));
     assert!(!alice.can_message(BOB));
-    assert!(alice.accepted_peers().is_empty());
+    assert_eq!(alice.accepted_peers(), [] as [String; 0]);
     assert!(alice.accept_frame_for(ALICE, BOB).is_none());
     assert!(
         alice.request(ALICE, BOB, None, None).is_err(),

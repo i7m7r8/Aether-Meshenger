@@ -159,8 +159,7 @@ fn channel_negotiation_refuses_malformed_names_and_disjoint_versions() {
                 assert_eq!(
                     negotiate_channel(&mismatched, 1, 1),
                     ChannelDecision::Refused,
-                    "{purpose:?} under {:?} name must refuse",
-                    other
+                    "{purpose:?} under {other:?} name must refuse"
                 );
             }
         }
@@ -712,7 +711,7 @@ fn coalesce_indexes_handles_u32_max_without_overflow() {
         vec![range(u32::MAX, u32::MAX), range(0, 0)]
     );
     let tail = coalesce_indexes(&[u32::MAX - 1, u32::MAX, u32::MAX]);
-    assert!(tail.iter().all(|r| r.start <= r.end && r.end <= u32::MAX));
+    assert!(tail.iter().all(|r| r.start <= r.end));
 }
 
 #[test]
@@ -733,7 +732,10 @@ fn transfer_planner_partitions_missing_exactly_once_and_balances() {
         },
     ];
     let (assignments, uncovered) = plan_transfer_multi_source(&missing, &holders);
-    assert!(uncovered.is_empty());
+    assert_eq!(
+        uncovered,
+        [] as [aether_messaging::transfer_control::ChunkRange; 0]
+    );
     // The holder with nothing is omitted; the two full
     // holders share the work evenly (least-loaded first).
     assert_eq!(assignments.len(), 2);
@@ -750,7 +752,10 @@ fn transfer_planner_partitions_missing_exactly_once_and_balances() {
     assert_eq!(all, (0..=9).collect::<Vec<u32>>());
     // No holders: everything is uncovered, coalesced.
     let (assignments, uncovered) = plan_transfer_multi_source(&missing, &[]);
-    assert!(assignments.is_empty());
+    assert_eq!(
+        assignments,
+        [] as [aether_messaging::transfer_control::HolderAssignment; 0]
+    );
     assert_eq!(uncovered, missing);
     // Nothing missing: no assignments, nothing uncovered,
     // even with holders present.
@@ -778,7 +783,10 @@ fn transfer_planner_partitions_missing_exactly_once_and_balances() {
         held: vec![range(0, u32::MAX)],
     }];
     let (assignments, uncovered) = plan_transfer_multi_source(&hostile, &hostile_holder);
-    assert!(assignments.is_empty());
+    assert_eq!(
+        assignments,
+        [] as [aether_messaging::transfer_control::HolderAssignment; 0]
+    );
     assert_eq!(uncovered, hostile);
 }
 
@@ -881,7 +889,10 @@ fn content_planner_respects_caps_and_partitions_missing() {
     let plan = plan_content_multi_source(&ChunkBitmap::full(12), &holders)
         .expect("full-local plan is valid");
     assert_eq!(plan.missing_chunks, 0);
-    assert!(plan.assignments.is_empty());
+    assert_eq!(
+        plan.assignments,
+        [] as [aether_messaging::content_index::HolderAssignment; 0]
+    );
     assert!(plan.is_fully_covered());
 }
 

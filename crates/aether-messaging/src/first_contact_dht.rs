@@ -518,14 +518,17 @@ pub async fn publish_chunked(
         .as_ref()
         .is_none_or(|receipt| receipt.stored_at == 0)
     {
-        return Ok(weakest.expect("at least one chunk receipt"));
+        return Ok(weakest.unwrap_or(RecordReceipt {
+            target: [0; 20],
+            stored_at: 0,
+        }));
     }
     let manifest_seed = slot_seed(&fingerprint, kind, epoch, slot, 0);
     let receipt = dht
         .publish_record(&manifest_seed, None, &manifest_value, seq)
         .await?;
     note(&mut weakest, receipt);
-    Ok(weakest.expect("at least the manifest receipt"))
+    Ok(weakest.unwrap_or(receipt))
 }
 
 /// Outcome of fetching one chunked record.
@@ -660,8 +663,8 @@ impl<'a> Reader<'a> {
         self.offset = end;
         Ok(slice)
     }
-    fn magic(&mut self, magic: &[u8; 6]) -> Result<()> {
-        if self.take(6)? != magic || self.take(1)? != [VERSION] {
+    fn magic(&mut self, magic: [u8; 6]) -> Result<()> {
+        if self.take(6)? != magic.as_slice() || self.take(1)? != [VERSION] {
             return Err(invalid("bad first-contact magic/version"));
         }
         Ok(())
@@ -760,7 +763,7 @@ pub fn parse_identity_record(
     now_millis: u64,
 ) -> Result<IdentityRecord> {
     let mut reader = Reader::new(bytes);
-    reader.magic(IDENTITY_MAGIC)?;
+    reader.magic(*IDENTITY_MAGIC)?;
     let endpoint_id = String::from_utf8(reader.field(MAX_ENDPOINT_ID_BYTES)?)
         .map_err(|_| invalid("endpoint id is not UTF-8"))?;
     if endpoint_id.is_empty() {
@@ -1274,7 +1277,7 @@ fn parse_deposit_outer(payload: &[u8]) -> Result<(DepositHeader, Vec<u8>)> {
         return Err(invalid("deposit payload exceeds bound"));
     }
     let mut reader = Reader::new(payload);
-    reader.magic(DEPOSIT_MAGIC)?;
+    reader.magic(*DEPOSIT_MAGIC)?;
     let kind = DepositKind::from_byte(reader.u8()?)?;
     let seal = match reader.u8()? {
         1 => DepositSeal::SignedPrekey(PrekeyEncapsulation::from_bytes(
@@ -1286,12 +1289,11 @@ fn parse_deposit_outer(payload: &[u8]) -> Result<(DepositHeader, Vec<u8>)> {
     // Seal mode and kind agree by construction; a mismatch is a
     // crafted deposit trying the other unseal path.
     match (kind, &seal) {
-        (DepositKind::Initiate, DepositSeal::SignedPrekey(_))
         // Glare back-deposit: the winner re-deposits its own
         // Initiate to the loser's identity KEM key, learned
         // from the loser's deposit — no bundle fetch, so it
         // works exactly when dial + record fetch cannot.
-        | (DepositKind::Initiate, DepositSeal::IdentityKem(_))
+        (DepositKind::Initiate, DepositSeal::SignedPrekey(_) | DepositSeal::IdentityKem(_))
         | (DepositKind::Respond, DepositSeal::IdentityKem(_)) => {}
         _ => return Err(invalid("deposit seal mode does not match kind")),
     }
@@ -1337,7 +1339,7 @@ pub fn unseal_deposit(
     let plaintext =
         decrypt(&key, &ciphertext, &aad).map_err(|e| FirstContactError::Crypto(e.to_string()))?;
     let mut reader = Reader::new(&plaintext);
-    reader.magic(PLAINTEXT_MAGIC)?;
+    reader.magic(*PLAINTEXT_MAGIC)?;
     let kind = DepositKind::from_byte(reader.u8()?)?;
     if kind != header.kind {
         return Err(invalid("deposit kind mismatch inside seal"));
@@ -1630,7 +1632,10 @@ mod tests {
         let owner = Identity::generate();
         let mut store = PrekeyStore::new(&owner, NOW);
         let bundle = store.bundle(&owner, NOW, 4).unwrap();
-        assert!(!bundle.one_time_prekeys.is_empty());
+        assert_ne!(
+            bundle.one_time_prekeys,
+            [] as [crate::prekeys::OneTimePrekey; 0]
+        );
         assert!(build_identity_record(&owner, &bundle, "endpoint-abc", NOW).is_err());
     }
 

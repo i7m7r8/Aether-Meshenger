@@ -105,7 +105,12 @@ impl MobileLease {
     }
 }
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(b.len() * 2);
+    for byte in b {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
@@ -210,11 +215,16 @@ impl SwarmNode {
     /// it to connected peers.
     pub fn set_own_lease(&mut self, lease: MobileLease) -> Vec<SwarmAction> {
         self.own_lease_expiry = lease.expires_millis;
-        self.maintainer
-            .connected()
+        let mut peers = self.maintainer.connected();
+        let Some(last) = peers.pop() else {
+            return Vec::new();
+        };
+        let mut actions: Vec<SwarmAction> = peers
             .into_iter()
             .map(|peer| SwarmAction::Send(peer, SwarmFrame::Lease(lease.clone())))
-            .collect()
+            .collect();
+        actions.push(SwarmAction::Send(last, SwarmFrame::Lease(lease)));
+        actions
     }
     /// slice3: clone/sync progress `(held, advertised_total)`.
     #[must_use]
@@ -389,7 +399,7 @@ impl SwarmNode {
                     peer,
                     SwarmFrame::Gossip(self.maintainer.answer_find(&target, usize::from(count))),
                 )],
-                found => {
+                found @ SwarmGossip::Found { .. } => {
                     let _ = self.maintainer.merge_found(&found, now);
                     self.maintain(now, false)
                 }
@@ -465,7 +475,7 @@ mod tests {
         assert!(n.accept_lease(l.clone(), 100, &r));
         assert_eq!(n.maintainer.mobile_members(), vec![dev]);
         n.expire_leases(10_001);
-        assert!(n.maintainer.mobile_members().is_empty());
+        assert_eq!(n.maintainer.mobile_members(), [] as [[u8; 32]; 0]);
         let mut bad = l;
         bad.expires_millis = 20_000;
         assert!(!n.accept_lease(bad, 100, &r));
@@ -536,7 +546,7 @@ mod tests {
             1_000,
             &|_| None,
         );
-        assert!(actions.is_empty());
+        assert_eq!(actions, [] as [crate::swarm_transport::SwarmAction; 0]);
         // Window roll refills.
         let actions = n.handle(
             peer,

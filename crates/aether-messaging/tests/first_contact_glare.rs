@@ -139,7 +139,10 @@ impl Party {
         // Signed-only bundle: what a public identity record
         // can carry (no one-time prekeys to allocate).
         let bundle = prekeys.bundle(&identity, now, 0).unwrap();
-        assert!(bundle.one_time_prekeys.is_empty());
+        assert_eq!(
+            bundle.one_time_prekeys,
+            [] as [aether_messaging::OneTimePrekey; 0]
+        );
         session
             .set_prekey_store(prekeys, Arc::new(|_| {}))
             .expect("installing the prekey store must succeed");

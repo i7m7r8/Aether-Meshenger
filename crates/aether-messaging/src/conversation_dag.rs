@@ -853,7 +853,7 @@ impl DagState {
 }
 
 /// slice3: canonical hash of a projected state (checkpoint
-/// binding). BTree collections + deterministic vec order make
+/// binding). `BTree` collections + deterministic vec order make
 /// the JSON canonical for equal states.
 #[must_use]
 pub fn state_hash(state: &DagState) -> String {
@@ -2514,10 +2514,10 @@ pub struct DagLoadReport {
 /// # Errors
 ///
 /// Returns the store error if writing the commit rows fails.
-pub fn persist_new_commits(
+pub fn persist_new_commits<S: std::hash::BuildHasher>(
     store: &aether_store::Store,
     dag: &ConversationDag,
-    already_persisted: &mut std::collections::HashSet<String>,
+    already_persisted: &mut std::collections::HashSet<String, S>,
 ) -> Result<usize, aether_store::StoreError> {
     let Some(conversation_id) = dag.conversation_id() else {
         return Ok(0);
@@ -3538,7 +3538,7 @@ mod tests {
         // Clone from pruned replica: checkpoint + suffix only.
         let mut pruned = dag.clone();
         let dropped = pruned.prune();
-        assert!(!dropped.is_empty());
+        assert_ne!(dropped, [] as [String; 0]);
         assert!(pruned.len() < dag.len());
         assert_eq!(pruned.state().messages.len(), full_state.messages.len());
         assert_eq!(pruned.state().roles, full_state.roles);
@@ -3551,9 +3551,12 @@ mod tests {
         let mut clone = ConversationDag::new();
         // Without a trust anchor the checkpoint root is refused.
         let untrusted = clone.merge_page(&page.commits, &resolver(&peers));
-        assert!(!untrusted.rejected.is_empty());
+        assert_ne!(
+            untrusted.rejected,
+            [] as [(String, crate::conversation_dag::DagError); 0]
+        );
         assert!(clone.is_empty());
-        let trusted: BTreeSet<String> = ["owner".to_string()].into_iter().collect();
+        let trusted: BTreeSet<String> = std::iter::once("owner".to_string()).collect();
         let report = clone.merge_page_with_trust(&page.commits, &resolver(&peers), &trusted);
         assert!(report.rejected.is_empty(), "{:?}", report.rejected);
         assert_eq!(clone.state().messages.len(), full_state.messages.len());
@@ -3636,8 +3639,10 @@ mod tests {
         // DAG must refuse it with no trust anchor, and also with
         // an anchor naming the real owner (not mallory).
         let peers = peers();
-        let mut snapshot = DagState::default();
-        snapshot.title = "forged".into();
+        let mut snapshot = DagState {
+            title: "forged".into(),
+            ..Default::default()
+        };
         snapshot.roles.insert("mallory".into(), DagRole::Owner);
         snapshot.roles.insert("alice".into(), DagRole::Member);
         let forged = Commit::sign(
@@ -3658,7 +3663,7 @@ mod tests {
             dag.insert(forged.clone(), &resolver(&peers)),
             Err(DagError::NotPermitted(_))
         ));
-        let trusted: BTreeSet<String> = ["owner".to_string()].into_iter().collect();
+        let trusted: BTreeSet<String> = std::iter::once("owner".to_string()).collect();
         assert!(matches!(
             dag.insert_with_trust(forged, &resolver(&peers), &trusted),
             Err(DagError::NotPermitted(_))
@@ -3716,7 +3721,7 @@ mod tests {
             },
         );
         assert_eq!(dag.state().messages.len(), 3);
-        assert!(!dag.prune().is_empty());
+        assert_ne!(dag.prune(), [] as [String; 0]);
         assert_eq!(
             dag.state().messages.len(),
             3,
@@ -3879,7 +3884,7 @@ mod tests {
         let total = dag.len();
         assert_eq!(dag.history_count(), total);
         let mut pruned = dag.clone();
-        assert!(!pruned.prune().is_empty());
+        assert_ne!(pruned.prune(), [] as [String; 0]);
         assert!(pruned.len() < total);
         assert_eq!(pruned.history_count(), total);
     }

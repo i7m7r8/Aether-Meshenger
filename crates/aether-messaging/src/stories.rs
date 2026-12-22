@@ -1448,6 +1448,9 @@ mod tests {
             mine.apply_remote("bob", "me", &remove, 2_200),
             StoryOutcome::Reacted
         );
-        assert!(mine.reactions_of(frame.story_id).is_empty());
+        assert_eq!(
+            mine.reactions_of(frame.story_id),
+            [] as [(String, String); 0]
+        );
     }
 }

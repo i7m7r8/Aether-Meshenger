@@ -158,7 +158,7 @@ fn forged_list_signed_by_attacker_is_refused_and_book_unchanged() {
     );
     assert_refused_unchanged(&mut book, forged, PHONE, None);
     assert!(!book.is_linked());
-    assert!(book.own_other_device_ids().is_empty());
+    assert_eq!(book.own_other_device_ids(), [] as [String; 0]);
 
     // Genuine list tampered after signing: extra device and
     // a seq bump under the primary's real signature.
@@ -199,7 +199,7 @@ fn wrong_primary_key_pinned_refuses_genuine_list_and_cannot_be_overridden() {
         Some(&genuine_public),
     );
     assert!(!book.is_linked());
-    assert!(book.own_other_device_ids().is_empty());
+    assert_eq!(book.own_other_device_ids(), [] as [String; 0]);
 }
 
 #[test]
@@ -249,9 +249,9 @@ fn corrupt_signature_encodings_and_corrupt_pinned_key_are_refused() {
         genuine_sig[..genuine_sig.len() / 2].to_string(),
         flipped,
     ] {
-        let mut list = fixture.list.clone();
-        list.signature_hex = signature_hex;
-        assert_refused_unchanged(&mut book, list, PHONE, None);
+        let mut tampered_list = fixture.list.clone();
+        tampered_list.signature_hex = signature_hex;
+        assert_refused_unchanged(&mut book, tampered_list, PHONE, None);
     }
     assert!(!book.is_linked());
 
@@ -342,7 +342,7 @@ fn first_adoption_must_name_this_device_as_secondary_from_the_primary() {
     assert_refused_unchanged(&mut book, fixture.list.clone(), EVIL, None);
     assert_refused_unchanged(&mut book, fixture.list.clone(), TABLET, None);
     assert!(!book.is_linked());
-    assert!(book.own_other_device_ids().is_empty());
+    assert_eq!(book.own_other_device_ids(), [] as [String; 0]);
 }
 
 #[test]
@@ -457,7 +457,7 @@ fn revoked_secondary_cannot_rejoin_by_replay_or_forgery() {
     assert!(book.adopt_primary_list(revoked, PHONE, None));
     assert!(book.is_revoked());
     assert!(!book.is_linked());
-    assert!(book.own_other_device_ids().is_empty());
+    assert_eq!(book.own_other_device_ids(), [] as [String; 0]);
 
     // Re-join by replaying the pre-revocation snapshot that
     // still names us: stale seq, refused, still revoked.
@@ -670,8 +670,14 @@ fn stale_snapshot_registers_do_not_roll_back_adopted_state() {
         merge_conversation_infos(&mut held, vec![info("New", "group", 20)]).len(),
         1
     );
-    assert!(merge_conversation_infos(&mut held, vec![info("Old", "group", 10)]).is_empty());
-    assert!(merge_conversation_infos(&mut held, vec![info("Forged", "dm", 30)]).is_empty());
+    assert_eq!(
+        merge_conversation_infos(&mut held, vec![info("Old", "group", 10)]),
+        [] as [aether_messaging::linked_devices::ConversationInfoSync; 0]
+    );
+    assert_eq!(
+        merge_conversation_infos(&mut held, vec![info("Forged", "dm", 30)]),
+        [] as [aether_messaging::linked_devices::ConversationInfoSync; 0]
+    );
     assert_eq!(held["g1"].title, "New");
 
     // Contact tombstone replay: an older tombstone does not

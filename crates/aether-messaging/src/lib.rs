@@ -405,7 +405,11 @@ impl MessagingError {
             Self::ReplayedInitiate { .. } | Self::GlareConverged { .. } => {
                 HandshakeFailureClass::ReplayConverged
             }
-            Self::Transient(_) | Self::Store(_) => HandshakeFailureClass::Transient,
+            Self::Transient(_)
+            | Self::Store(_)
+            | Self::Transport(aether_p2p::P2pError::Transport(_)) => {
+                HandshakeFailureClass::Transient
+            }
             // A malformed handshake frame surfaces as
             // `Transport(P2pError::Frame(..))` from
             // `HandshakeFrame::from_bytes`; that frame can
@@ -415,7 +419,6 @@ impl MessagingError {
                 | aether_p2p::P2pError::InvalidAddress(_)
                 | aether_p2p::P2pError::UnsupportedOperation(_),
             ) => HandshakeFailureClass::PermanentInvalid,
-            Self::Transport(aether_p2p::P2pError::Transport(_)) => HandshakeFailureClass::Transient,
             Self::Invalid(_) | Self::Crypto(_) | Self::Serde(_) => {
                 HandshakeFailureClass::PermanentInvalid
             }

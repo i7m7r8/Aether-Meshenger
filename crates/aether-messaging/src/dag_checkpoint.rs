@@ -457,7 +457,7 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
     }
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_value(pair[0])?;
         let lo = hex_value(pair[1])?;
         out.push((hi << 4) | lo);
@@ -892,16 +892,13 @@ impl<V> ProjectionCache<V> {
     /// access for eviction order and statistics.
     pub fn get(&mut self, commit_id: &str) -> Option<&V> {
         let sequence = self.next_sequence();
-        match self.entries.get_mut(commit_id) {
-            Some(entry) => {
-                entry.last_access = sequence;
-                self.stats.hits = self.stats.hits.saturating_add(1);
-                Some(&entry.value)
-            }
-            None => {
-                self.stats.misses = self.stats.misses.saturating_add(1);
-                None
-            }
+        if let Some(entry) = self.entries.get_mut(commit_id) {
+            entry.last_access = sequence;
+            self.stats.hits = self.stats.hits.saturating_add(1);
+            Some(&entry.value)
+        } else {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            None
         }
     }
 
@@ -939,8 +936,9 @@ impl<V> ProjectionCache<V> {
             self.invalidate_descendants(&commit_id);
         }
         let sequence = self.next_sequence();
+        let protected = commit_id.clone();
         let replaced = self.entries.insert(
-            commit_id.clone(),
+            commit_id,
             CacheEntry {
                 value,
                 parents,
@@ -948,7 +946,7 @@ impl<V> ProjectionCache<V> {
                 last_access: sequence,
             },
         );
-        self.evict_over_capacity(&commit_id);
+        self.evict_over_capacity(&protected);
         replaced.map(|entry| entry.value)
     }
 
@@ -1458,7 +1456,7 @@ mod tests {
 
     fn spec(heads: Vec<String>, covered_count: u64, lamport: u64) -> CheckpointSpec {
         CheckpointSpec {
-            conversation_id: id(0xc0ffee),
+            conversation_id: id(0x00c0_ffee),
             author: "alice".to_string(),
             heads,
             state_snapshot_hash: state_snapshot_hash(b"snapshot-v1"),

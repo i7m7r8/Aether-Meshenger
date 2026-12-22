@@ -187,14 +187,16 @@ pub fn derive_outcome(
     match (direction, reason) {
         (_, CallEndReason::AnsweredElsewhere) => CallOutcome::AnsweredElsewhere,
         (_, CallEndReason::SetupFailed) => CallOutcome::Failed,
+        // slice6: subcall decline surfaces as Declined.
         (
             HistoryDirection::Incoming,
             CallEndReason::DeclinedLocally | CallEndReason::LocalHangup,
+        )
+        | (
+            HistoryDirection::Outgoing,
+            CallEndReason::PeerDeclined | CallEndReason::SubcallDeclined,
         ) => CallOutcome::Declined,
         (HistoryDirection::Incoming, _) => CallOutcome::Missed,
-        (HistoryDirection::Outgoing, CallEndReason::PeerDeclined) => CallOutcome::Declined,
-        // slice6: subcall decline surfaces as Declined.
-        (HistoryDirection::Outgoing, CallEndReason::SubcallDeclined) => CallOutcome::Declined,
         (HistoryDirection::Outgoing, CallEndReason::PeerBusy) => CallOutcome::Busy,
         (HistoryDirection::Outgoing, _) => CallOutcome::NoAnswer,
     }
@@ -631,8 +633,7 @@ fn incoming_outcome_rank(outcome: CallOutcome) -> u8 {
         CallOutcome::Completed => 5,
         CallOutcome::AnsweredElsewhere => 4,
         CallOutcome::Declined => 3,
-        CallOutcome::Busy => 2,
-        CallOutcome::Missed => 2,
+        CallOutcome::Busy | CallOutcome::Missed => 2,
         CallOutcome::Failed => 1,
         CallOutcome::NoAnswer => 0,
     }

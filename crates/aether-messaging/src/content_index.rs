@@ -206,11 +206,16 @@ impl<'de> Deserialize<'de> for ContentHash {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
@@ -320,9 +325,7 @@ impl ChunkBitmap {
     #[must_use]
     pub fn full(total_chunks: u32) -> Self {
         let mut bitmap = Self::empty(total_chunks);
-        for word in &mut bitmap.words {
-            *word = u64::MAX;
-        }
+        bitmap.words.fill(u64::MAX);
         bitmap.mask_excess();
         bitmap
     }
@@ -754,7 +757,6 @@ impl ContentIndex {
     }
 
     /// Every record, in hash order.
-    #[must_use]
     pub fn records(&self) -> impl Iterator<Item = &BlobRecord> {
         self.records.values()
     }
@@ -1194,15 +1196,12 @@ impl HolderIndex {
     /// Fresh ads for `hash` at `now_millis`, holder order.
     #[must_use]
     pub fn ads_for(&self, hash: &ContentHash, now_millis: u64) -> Vec<&SignedHolderAdvertisement> {
-        self.ads
-            .get(hash)
-            .map(|holders| {
-                holders
-                    .values()
-                    .filter(|ad| ad.payload.is_fresh(now_millis))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.ads.get(hash).map_or_default(|holders| {
+            holders
+                .values()
+                .filter(|ad| ad.payload.is_fresh(now_millis))
+                .collect()
+        })
     }
 
     /// Planner sources for `hash` from the fresh ads.
@@ -1326,7 +1325,7 @@ pub fn plan_multi_source(
     let missing: Vec<u32> = (0..local.total_chunks)
         .filter(|index| !local.get(*index))
         .collect();
-    plan_for_missing(local.total_chunks, missing, holders)
+    plan_for_missing(local.total_chunks, &missing, holders)
 }
 
 /// [`plan_multi_source`] for an explicit missing-span set
@@ -1358,12 +1357,12 @@ pub fn plan_for_missing_spans(
         previous_end = Some(span.end_inclusive);
         missing.extend(span.start..=span.end_inclusive);
     }
-    plan_for_missing(total_chunks, missing, holders)
+    plan_for_missing(total_chunks, &missing, holders)
 }
 
 fn plan_for_missing(
     total_chunks: u32,
-    missing: Vec<u32>,
+    missing: &[u32],
     holders: &[HolderSource],
 ) -> Result<MultiSourcePlan, ContentIndexError> {
     let mut seen = BTreeSet::new();
@@ -1751,7 +1750,10 @@ mod tests {
             "peer-a"
         );
         // Expired ads neither list nor survive pruning.
-        assert!(holders.ads_for(&blob.hash, 99_000).is_empty());
+        assert_eq!(
+            holders.ads_for(&blob.hash, 99_000),
+            [] as [&crate::content_index::SignedHolderAdvertisement; 0]
+        );
         assert_eq!(holders.prune_expired(99_000), 1);
         assert!(holders.insert_verified(make_ad(3, 1_000), 99_000).is_err());
     }

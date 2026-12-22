@@ -6324,7 +6324,10 @@ mod tests {
                 &identity_b.signing_public(),
             )
             .unwrap();
-        assert!(session_a.expire_stale_pending_handshakes().is_empty());
+        assert_eq!(
+            session_a.expire_stale_pending_handshakes(),
+            [] as [String; 0]
+        );
         session_a
             .pending_handshakes
             .lock()
@@ -6621,13 +6624,14 @@ mod tests {
         // Two distinct Initiates encapsulating to the same
         // one-time prekey: the first accept consumes it, the
         // second trial-decapsulates against a missing secret.
-        let prekey1 = encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
+        let first_encapsulation =
+            encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
         let frame1 = session_a
             .establish_session_with_prekey(
                 "bob",
                 &identity_b.kem_public(),
                 &identity_b.signing_public(),
-                Some(prekey1),
+                Some(first_encapsulation),
             )
             .unwrap();
         session_b
@@ -6638,13 +6642,14 @@ mod tests {
                 &frame1,
             )
             .unwrap();
-        let prekey2 = encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
+        let second_encapsulation =
+            encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
         let frame2 = session_a
             .establish_session_with_prekey(
                 "bob",
                 &identity_b.kem_public(),
                 &identity_b.signing_public(),
-                Some(prekey2),
+                Some(second_encapsulation),
             )
             .unwrap();
         let err = session_b

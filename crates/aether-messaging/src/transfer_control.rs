@@ -1848,7 +1848,10 @@ mod tests {
                 }],
             }],
         );
-        assert!(assignments.is_empty());
+        assert_eq!(
+            assignments,
+            [] as [crate::transfer_control::HolderAssignment; 0]
+        );
         assert_eq!(uncovered.len(), 1);
         // Malformed fetch frame is refused at parse.
         let bad = TransferControl::Fetch {

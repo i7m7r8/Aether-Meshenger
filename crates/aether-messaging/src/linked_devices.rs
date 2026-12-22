@@ -1403,8 +1403,7 @@ impl LinkedDeviceBook {
             .devices
             .iter()
             .find(|d| d.device_id == self.own_device_id)
-            .map(|d| d.fingerprint.clone())
-            .unwrap_or_default();
+            .map_or_default(|d| d.fingerprint.clone());
         if !presented_fingerprint.is_empty()
             && let Some(record) = list
                 .devices
@@ -2138,7 +2137,7 @@ mod tests {
         );
         assert!(!secondary.is_primary());
         assert!(!secondary.is_linked());
-        assert!(secondary.own_other_device_ids().is_empty());
+        assert_eq!(secondary.own_other_device_ids(), [] as [String; 0]);
         // Primary-only guards on the secondary.
         assert_eq!(
             secondary.begin_link("12345678", 11),
@@ -2215,7 +2214,7 @@ mod tests {
         let revoked = primary.unlink(&primary_identity, "tablet").unwrap();
         assert!(secondary.adopt_primary_list(revoked, "phone", None));
         assert!(secondary.is_revoked());
-        assert!(secondary.own_other_device_ids().is_empty());
+        assert_eq!(secondary.own_other_device_ids(), [] as [String; 0]);
     }
 
     // slice5 completion: pending secondary book must be
@@ -2401,7 +2400,10 @@ mod tests {
             merge_conversation_infos(&mut held, vec![info("Old", 10)]).len(),
             1
         );
-        assert!(merge_conversation_infos(&mut held, vec![info("Stale", 5)]).is_empty());
+        assert_eq!(
+            merge_conversation_infos(&mut held, vec![info("Stale", 5)]),
+            [] as [crate::linked_devices::ConversationInfoSync; 0]
+        );
         assert_eq!(
             merge_conversation_infos(&mut held, vec![info("New", 20)]).len(),
             1

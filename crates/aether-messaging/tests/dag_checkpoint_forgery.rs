@@ -134,7 +134,7 @@ fn self_claimed_admin_checkpoint_rejected_with_empty_or_wrong_anchor() {
     assert_still_empty(&dag);
 
     // Expected admin set names the real owner, not mallory.
-    let expected: BTreeSet<String> = [OWNER.to_string()].into_iter().collect();
+    let expected: BTreeSet<String> = std::iter::once(OWNER.to_string()).collect();
     let mut dag = ConversationDag::new();
     assert!(
         dag.insert_with_trust(forged.clone(), &resolver(&peers), &expected)
@@ -162,7 +162,7 @@ fn trusted_signer_checkpoint_adoption_accepted() {
         OWNER,
         &[(OWNER, DagRole::Owner), (VICTIM, DagRole::Member)],
     );
-    let expected: BTreeSet<String> = [OWNER.to_string()].into_iter().collect();
+    let expected: BTreeSet<String> = std::iter::once(OWNER.to_string()).collect();
 
     let mut dag = ConversationDag::new();
     assert_eq!(
@@ -185,7 +185,7 @@ fn trusted_signer_but_not_admin_in_snapshot_rejected() {
         MALLORY,
         &[(VICTIM, DagRole::Owner), (MALLORY, DagRole::Member)],
     );
-    let expected: BTreeSet<String> = [MALLORY.to_string()].into_iter().collect();
+    let expected: BTreeSet<String> = std::iter::once(MALLORY.to_string()).collect();
 
     let mut dag = ConversationDag::new();
     assert!(

@@ -716,7 +716,10 @@ mod tests {
             10_500,
         )
         .unwrap();
-        assert!(parsed.revoked.is_empty());
+        assert_eq!(
+            parsed.revoked,
+            [] as [crate::revocation_dht::RevokedEntry; 0]
+        );
     }
 
     #[test]

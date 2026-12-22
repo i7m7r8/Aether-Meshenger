@@ -416,19 +416,18 @@ impl GroupSession {
     /// way to a new binding. Re-binding identically is a
     /// no-op success.
     pub fn bind_epoch_key(&mut self, binding: EpochKeyBinding) -> bool {
-        match &self.epoch_binding {
-            Some(existing) => *existing == binding,
-            None => {
-                let secret = self.group_key.clone();
-                self.group_key = Zeroizing::new(crate::conversation_dag::derive_epoch_key(
-                    &secret,
-                    &binding.dag_conversation_id,
-                    &binding.binding,
-                ));
-                self.epoch_secret = Some(secret);
-                self.epoch_binding = Some(binding);
-                true
-            }
+        if let Some(existing) = &self.epoch_binding {
+            *existing == binding
+        } else {
+            let secret = self.group_key.clone();
+            self.group_key = Zeroizing::new(crate::conversation_dag::derive_epoch_key(
+                &secret,
+                &binding.dag_conversation_id,
+                &binding.binding,
+            ));
+            self.epoch_secret = Some(secret);
+            self.epoch_binding = Some(binding);
+            true
         }
     }
 
@@ -464,21 +463,18 @@ impl GroupSession {
         if let Some(old_secret) = &mut self.epoch_secret {
             old_secret.zeroize();
         }
-        match binding {
-            Some(binding) => {
-                self.group_key = Zeroizing::new(crate::conversation_dag::derive_epoch_key(
-                    &secret,
-                    &binding.dag_conversation_id,
-                    &binding.binding,
-                ));
-                self.epoch_secret = Some(secret);
-                self.epoch_binding = Some(binding);
-            }
-            None => {
-                self.group_key = secret;
-                self.epoch_secret = None;
-                self.epoch_binding = None;
-            }
+        if let Some(binding) = binding {
+            self.group_key = Zeroizing::new(crate::conversation_dag::derive_epoch_key(
+                &secret,
+                &binding.dag_conversation_id,
+                &binding.binding,
+            ));
+            self.epoch_secret = Some(secret);
+            self.epoch_binding = Some(binding);
+        } else {
+            self.group_key = secret;
+            self.epoch_secret = None;
+            self.epoch_binding = None;
         }
         // Saturate, never wrap/panic: epoch is peer-influenced
         // state, and wrapping to a previously used epoch would
@@ -715,8 +711,8 @@ impl GroupSession {
     /// case the usable key is derived via
     /// `conversation_dag::derive_epoch_key` and the secret
     /// + binding are kept for onward bound redistribution.
-    /// Any other shape is refused exactly (never truncated
-    /// or guessed), as are all-zero keys/secrets/bindings.
+    ///   Any other shape is refused exactly (never truncated
+    ///   or guessed), as are all-zero keys/secrets/bindings.
     ///
     /// # Errors
     ///

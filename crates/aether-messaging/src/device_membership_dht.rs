@@ -463,12 +463,12 @@ pub fn membership_fetch_outcome(
             MembershipFetch::NotFound
         };
     };
-    let mut best: Vec<&DeviceMembership> = found.iter().filter(|m| m.seq == best_seq).collect();
+    let mut best: Vec<DeviceMembership> = found.into_iter().filter(|m| m.seq == best_seq).collect();
     let first = best.remove(0);
     if best.iter().any(|m| m.devices != first.devices) {
         return MembershipFetch::Invalid;
     }
-    MembershipFetch::Found(first.clone())
+    MembershipFetch::Found(first)
 }
 
 #[cfg(test)]

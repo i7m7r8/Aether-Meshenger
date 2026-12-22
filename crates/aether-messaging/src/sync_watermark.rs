@@ -655,10 +655,16 @@ mod tests {
             triggers.on_change(SyncDomain::Metadata, 3_000, &connected),
             TriggerDecision::DebouncedUntil(3_000 + METADATA_DEBOUNCE_MILLIS)
         );
-        assert!(triggers.due_domains(7_999).is_empty());
+        assert_eq!(
+            triggers.due_domains(7_999),
+            [] as [crate::sync_watermark::SyncDomain; 0]
+        );
         assert_eq!(triggers.due_domains(8_000), vec![SyncDomain::Metadata]);
         triggers.mark_sent(SyncDomain::Metadata);
-        assert!(triggers.due_domains(u64::MAX).is_empty());
+        assert_eq!(
+            triggers.due_domains(u64::MAX),
+            [] as [crate::sync_watermark::SyncDomain; 0]
+        );
         for domain in SyncDomain::ALL {
             let _ = domain.class();
         }
