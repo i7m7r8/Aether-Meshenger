@@ -250,7 +250,7 @@ impl InboundTrustCache {
     pub fn only_accepted_contacts(&self) -> bool {
         self.inner
             .read()
-            .is_some_and(|state| state.only_accepted_contacts)
+            .is_ok_and(|state| state.only_accepted_contacts)
     }
 
     /// Cached trust for one peer (unknown when absent or

@@ -167,8 +167,12 @@ pub enum P2pError {
     UnsupportedOperation(String),
 }
 
-/// Result type for this crate.
-pub type Result<T> = std::result::Result<T, P2pError>;
+/// Result type for this crate. The error type defaults to
+/// [`P2pError`], so `Result<T>` is the crate result while
+/// `Result<T, E>` names an explicit error type (for callers
+/// that import this alias and thereby shadow the prelude
+/// `Result`).
+pub type Result<T, E = P2pError> = std::result::Result<T, E>;
 
 /// Maximum frame payload: 64 `MiB`. A memory-safety bound only
 /// (frames are read incrementally, never pre-allocated from

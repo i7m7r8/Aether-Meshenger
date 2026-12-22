@@ -758,7 +758,7 @@ fn spawn_port_mapping(
             if !enabled.load(Ordering::SeqCst)
                 || mapped
                     .lock()
-                    .is_none_or(|slots| slots.generation() != my_generation)
+                    .map_or(true, |slots| slots.generation() != my_generation)
             {
                 return;
             }
@@ -852,7 +852,7 @@ async fn renew_port_mappings(
         if !enabled.load(Ordering::SeqCst)
             || mapped
                 .lock()
-                .is_none_or(|slots| slots.generation() != my_generation)
+                .map_or(true, |slots| slots.generation() != my_generation)
         {
             return false;
         }
@@ -1160,32 +1160,14 @@ impl Node {
         // derived `egress_ip:bound_port` candidate is exact
         // under cone / port-preserved NAT, and the samples
         // still feed a dialer's port prediction.
-        let mut published_reflexive: Vec<SocketAddr> = Vec::new();
-        let mut raw_samples = reflexive_samples.clone();
-        if raw_samples.is_empty()
-            && let Some(addr) = reflexive
-        {
-            raw_samples.push(addr);
-        }
-        // dial-p0: bound-socket samples only when the
-        // endpoint bound the probed canonical port; on
-        // ephemeral fallback the raw samples are another
-        // socket's mappings and only the derived candidate
-        // publishes.
-        let reflexive_samples_stamped = stamp_samples(
-            &raw_samples,
-            bound_port == crate::endpoints::CANONICAL_PORT,
-            now_millis(),
-        );
-        for addr in crate::endpoints::publishable_reflexive(
-            &reflexive_samples_stamped,
-            bound_port,
-            now_millis(),
-        ) {
-            endpoint.add_external_addr(addr).await;
-            published_reflexive.push(addr);
-        }
-        let reflexive_addr = published_reflexive.first().copied();
+        let (published_reflexive, reflexive_samples_stamped, reflexive_addr) =
+            Self::publish_reflexive_candidates(
+                &endpoint,
+                &reflexive_samples,
+                reflexive,
+                bound_port,
+            )
+            .await;
         // In DHT mode, attach one shared DHT node to the endpoint.
         // The endpoint's address-lookup services publish our current
         // addresses to it automatically (including on every address
@@ -1196,38 +1178,13 @@ impl Node {
         // direct dial and invites keep working, and
         // `dht_status` reports the failure honestly instead of the
         // bind failing or the DHT silently pretending to work.
-        let (dht, dht_error) = if mode == NodeMode::WithDht {
-            // slice1: gate born hidden inside construction
-            // from persisted settings — `add` below publishes
-            // immediately and must already see listen-only.
-            match DhtDiscovery::with_secret_cached_and_custom(
-                endpoint.secret_key().clone(),
-                cached_bootstrap,
-                custom_bootstrap,
-                hidden_presence,
-            ) {
-                Ok(dht) => match endpoint.address_lookup() {
-                    Ok(services) => {
-                        services.add(dht.clone());
-                        dht.publish(&endpoint_data_for(&endpoint.addr()));
-                        (Some(dht), None)
-                    }
-                    Err(e) => {
-                        let reason =
-                            format!("DHT node started but could not attach to endpoint: {e}");
-                        warn!("{reason}");
-                        (None, Some(reason))
-                    }
-                },
-                Err(e) => {
-                    let reason = format!("DHT node failed to start: {e}");
-                    warn!("{reason}");
-                    (None, Some(reason))
-                }
-            }
-        } else {
-            (None, None)
-        };
+        let (dht, dht_error) = Self::attach_dht_discovery(
+            &mode,
+            &endpoint,
+            cached_bootstrap,
+            custom_bootstrap,
+            hidden_presence,
+        );
         let reflexive_state = std::sync::Arc::new(std::sync::Mutex::new(ReflexiveState {
             addr: reflexive_addr,
             published: published_reflexive.clone(),
@@ -1329,6 +1286,94 @@ impl Node {
         })
     }
 
+    // Publish reflexive candidates for the socket the
+    // endpoint actually holds (see `bind_network`).
+    async fn publish_reflexive_candidates(
+        endpoint: &Endpoint,
+        reflexive_samples: &[SocketAddr],
+        reflexive: Option<SocketAddr>,
+        bound_port: u16,
+    ) -> (
+        Vec<SocketAddr>,
+        Vec<crate::endpoints::ReflexiveSample>,
+        Option<SocketAddr>,
+    ) {
+        let mut published_reflexive: Vec<SocketAddr> = Vec::new();
+        let mut raw_samples = reflexive_samples.to_vec();
+        if raw_samples.is_empty()
+            && let Some(addr) = reflexive
+        {
+            raw_samples.push(addr);
+        }
+        // dial-p0: bound-socket samples only when the
+        // endpoint bound the probed canonical port; on
+        // ephemeral fallback the raw samples are another
+        // socket's mappings and only the derived candidate
+        // publishes.
+        let reflexive_samples_stamped = stamp_samples(
+            &raw_samples,
+            bound_port == crate::endpoints::CANONICAL_PORT,
+            now_millis(),
+        );
+        for addr in crate::endpoints::publishable_reflexive(
+            &reflexive_samples_stamped,
+            bound_port,
+            now_millis(),
+        ) {
+            endpoint.add_external_addr(addr).await;
+            published_reflexive.push(addr);
+        }
+        let reflexive_addr = published_reflexive.first().copied();
+        (
+            published_reflexive,
+            reflexive_samples_stamped,
+            reflexive_addr,
+        )
+    }
+    // Attach the shared DHT node in DHT mode; a DHT
+    // start/attach failure still binds the node and is
+    // reported via `dht_error` (see `bind_network`).
+    fn attach_dht_discovery(
+        mode: &NodeMode,
+        endpoint: &Endpoint,
+        cached_bootstrap: &[String],
+        custom_bootstrap: &[String],
+        hidden_presence: bool,
+    ) -> (Option<DhtDiscovery>, Option<String>) {
+        let (dht, dht_error) = if *mode == NodeMode::WithDht {
+            // slice1: gate born hidden inside construction
+            // from persisted settings — `add` below publishes
+            // immediately and must already see listen-only.
+            match DhtDiscovery::with_secret_cached_and_custom(
+                endpoint.secret_key().clone(),
+                cached_bootstrap,
+                custom_bootstrap,
+                hidden_presence,
+            ) {
+                Ok(dht) => match endpoint.address_lookup() {
+                    Ok(services) => {
+                        services.add(dht.clone());
+                        dht.publish(&endpoint_data_for(&endpoint.addr()));
+                        (Some(dht), None)
+                    }
+                    Err(e) => {
+                        let reason =
+                            format!("DHT node started but could not attach to endpoint: {e}");
+                        warn!("{reason}");
+                        (None, Some(reason))
+                    }
+                },
+                Err(e) => {
+                    let reason = format!("DHT node failed to start: {e}");
+                    warn!("{reason}");
+                    (None, Some(reason))
+                }
+            }
+        } else {
+            (None, None)
+        };
+        (dht, dht_error)
+    }
     // STUN before bind (DHT mode only); see `bind_network`.
     async fn probe_bind_reflexive(
         mode: &NodeMode,
@@ -2556,7 +2601,7 @@ impl Node {
         plan: &mut DialPlan,
     ) -> Result<Connection>
     where
-        F: std::future::Future<Output = Result<Connection, E>>,
+        F: std::future::Future<Output = std::result::Result<Connection, E>>,
         E: std::fmt::Display,
     {
         let spray_dial = self.endpoint.connect(dial2, ALPN);
@@ -2954,17 +2999,22 @@ impl Node {
         // be removed while a newcomer already held the Arc,
         // letting a third caller create a second lock and dial
         // in parallel.
-        if let Ok(mut locks) = self.dial_locks.lock()
-            && Arc::strong_count(&lock) == 1
-            && locks
-                .get(&peer)
-                .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&lock)))
-        {
-            locks.remove(&peer);
-        }
+        self.prune_dial_lock(peer, &lock);
         result
     }
 
+    // Last dialer out prunes the dial-lock table entry
+    // (see `pooled_connection_inner`).
+    fn prune_dial_lock(&self, peer: EndpointId, lock: &Arc<tokio::sync::Mutex<DialSlot>>) {
+        if let Ok(mut locks) = self.dial_locks.lock()
+            && Arc::strong_count(lock) == 1
+            && locks
+                .get(&peer)
+                .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(lock)))
+        {
+            locks.remove(&peer);
+        }
+    }
     // Single-flight dial lock for `peer`, pruning dead
     // entries opportunistically (see `pooled_connection_inner`).
     fn dial_lock_for(&self, peer: EndpointId) -> Result<Arc<tokio::sync::Mutex<DialSlot>>> {
@@ -3637,7 +3687,7 @@ impl Node {
     pub fn generation_is_current(&self, generation: u64) -> bool {
         self.conn_mgr
             .lock()
-            .is_some_and(|mgr| mgr.is_current(generation))
+            .map_or(false, |mgr| mgr.is_current(generation))
     }
 
     /// NAT mapping behaviour (STUN-classified). Symmetric means

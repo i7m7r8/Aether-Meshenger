@@ -470,22 +470,7 @@ pub async fn discover_reflexive_classified(
     // DNS phase at ~300 ms, still inside the caller's
     // deadline, and answers are received throughout.
     let socket = std::sync::Arc::new(socket);
-    let mut sends = tokio::task::JoinSet::new();
-    for server in servers {
-        let socket = std::sync::Arc::clone(&socket);
-        let server = (*server).to_string();
-        sends.spawn(async move {
-            let cap = DNS_RESOLUTION_CAP
-                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-            let resolved =
-                tokio::time::timeout(cap, tokio::net::lookup_host(server.as_str())).await;
-            let Ok(Ok(mut addrs)) = resolved else {
-                return None;
-            };
-            let addr = addrs.find(SocketAddr::is_ipv4)?;
-            socket.send_to(&request, addr).await.ok().map(|_| addr)
-        });
-    }
+    let mut sends = spawn_stun_sends(&socket, servers, request, deadline);
     // Exact server addresses we queried. A binding response
     // is only accepted from one of these (RFC 5389: the
     // response comes from the address the request was sent
@@ -534,7 +519,7 @@ pub async fn discover_reflexive_classified(
         tokio::select! {
             biased;
             joined = sends.join_next(), if !sends.is_empty() => {
-                if let Ok(Some(addr)) = joined
+                if let Some(Ok(Some(addr))) = joined
                     && !queried.contains(&addr)
                 {
                     if queried.is_empty() {
@@ -585,6 +570,39 @@ pub async fn discover_reflexive_classified(
             }
         }
     }
+    reflexive_from_samples(&samples)
+}
+
+// Resolve + send the binding request to every server
+// concurrently (see `discover_reflexive_classified`).
+fn spawn_stun_sends(
+    socket: &std::sync::Arc<tokio::net::UdpSocket>,
+    servers: &[&str],
+    request: [u8; 20],
+    deadline: tokio::time::Instant,
+) -> tokio::task::JoinSet<Option<SocketAddr>> {
+    let mut sends = tokio::task::JoinSet::new();
+    for server in servers {
+        let socket = std::sync::Arc::clone(socket);
+        let server = (*server).to_string();
+        sends.spawn(async move {
+            let cap = DNS_RESOLUTION_CAP
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let resolved =
+                tokio::time::timeout(cap, tokio::net::lookup_host(server.as_str())).await;
+            let Ok(Ok(mut addrs)) = resolved else {
+                return None;
+            };
+            let addr = addrs.find(SocketAddr::is_ipv4)?;
+            socket.send_to(&request, addr).await.ok().map(|_| addr)
+        });
+    }
+    sends
+}
+
+// NAT classification + allocation inference from the
+// answering servers' samples.
+fn reflexive_from_samples(samples: &[(SocketAddr, SocketAddr)]) -> Option<Reflexive> {
     let (first_addr, _) = *samples.first()?;
     let addrs: Vec<SocketAddr> = samples.iter().map(|(a, _)| *a).collect();
     let nat = if addrs.len() < 2 {
