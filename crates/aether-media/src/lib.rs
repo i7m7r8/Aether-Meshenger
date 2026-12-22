@@ -104,6 +104,7 @@ pub mod call;
 pub mod capture;
 pub mod document_strip;
 pub mod document_strip_stream;
+pub mod exit_forwarder;
 pub mod gifs;
 pub mod group_call;
 pub mod group_mix;
@@ -124,6 +125,7 @@ pub mod vp8_reorder; // slice7:
 pub use zeroize::Zeroizing;
 pub mod spatial;
 pub mod stickers;
+pub mod tunnel;
 pub mod video;
 pub mod video_note;
 pub mod video_send;

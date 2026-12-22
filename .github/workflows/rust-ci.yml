@@ -335,6 +335,10 @@ jobs:
           cp "$LIBCXX" crates/aether-app/android/runtime-libs/arm64-v8a/libc++_shared.so
       - name: Package the release APK
         working-directory: crates/aether-app
+        # Keep dormant-code warnings visible without blocking this APK.
+        # Other warnings remain errors; this is not a zero-warning build.
+        env:
+          RUSTFLAGS: "-D warnings --force-warn dead_code"
         run: |
           # rust-cache can restore target/ with a stale APK from an
           # earlier run; never let the verify step pick that up.

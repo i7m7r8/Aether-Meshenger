@@ -14,18 +14,28 @@ import java.util.concurrent.atomic.AtomicLong;
  * that establishes the TUN interface the Rust core
  * ({@code crates/aether-media/src/vpn.rs}) routes packets over.
  *
- * Honest scope: this is a peer mesh, not an internet-exit VPN.
- * The TUN routes only 100.64.0.0/10 (peer virtual IPs); all
- * other traffic bypasses the TUN entirely. Exit-node forwarding
- * is a per-peer opt-in in the Rust core and is never enabled
- * here silently.
+ * This class is only the minimal Android platform glue
+ * required to obtain a TUN fd from the OS; all packet
+ * routing, exit forwarding, UDP NAT and userspace TCP relay
+ * run in pure Rust ({@code aether-media::vpn},
+ * {@code exit_forwarder} and {@code tunnel}).
+ *
+ * Scope: always routes 100.64.0.0/10 (peer virtual IPs).
+ * When the {@code exit_enabled} extra is true (the default-on
+ * "use exit node" mesh VPN setting), it also installs the
+ * full-tunnel IPv4 default route and DNS server, and captures
+ * IPv6 into the TUN with a default route so IPv6 is dropped
+ * fail-closed by the IPv4-only Rust core instead of leaking.
+ * The Rust core only forwards non-mesh packets when a selected
+ * accepted-contact exit peer authorises them.
  *
  * Start flow (Settings -> Network -> Start Mesh VPN, wired
  * in {@code mesh_vpn_app::wire}): Rust first calls
  * {@code VpnService.prepare(context)}; if it returns an intent,
  * it launches it for user consent, polls until granted, then
  * starts this service with extras {@code virtual_ip}
- * (String, e.g. "100.64.1.2"). Before starting, Rust stops
+ * (String, e.g. "100.64.1.2") and {@code exit_enabled}
+ * (boolean). Before starting, Rust stops
  * any previous instance and waits for {@link #tunFd()} to
  * read -1, so the fd it then polls for is the new TUN, never
  * a stale fd from the previous run (whose number the OS may
@@ -84,6 +94,8 @@ public class MeshVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String virtualIp = intent == null
                 ? null : intent.getStringExtra("virtual_ip");
+        boolean exitEnabled = intent != null
+                && intent.getBooleanExtra("exit_enabled", false);
         if (virtualIp == null || virtualIp.isEmpty()) {
             Log.e(TAG, "missing virtual_ip extra; not starting");
             stopSelf();
@@ -104,6 +116,15 @@ public class MeshVpnService extends VpnService {
                         // keeps the fd non-blocking from the
                         // first instant, before Rust dups it.
                         .setBlocking(false);
+                if (exitEnabled) {
+                    // Full-tunnel IPv4 + DNS; IPv6 is captured
+                    // into the TUN (and dropped by the IPv4-only
+                    // Rust core) so it cannot bypass the VPN.
+                    builder.addRoute("0.0.0.0", 0)
+                            .addDnsServer("1.1.1.1")
+                            .addAddress("fd00:a37e:0:1::1", 128)
+                            .addRoute("::", 0);
+                }
                 try {
                     builder.addDisallowedApplication(getPackageName());
                 } catch (PackageManager.NameNotFoundException e) {

@@ -3441,8 +3441,10 @@ pub enum MeshVpnServiceStart {
     Unavailable,
 }
 
-/// Start `org.aether.MeshVpnService` with the mesh virtual IP.
-/// Requests `VpnService.prepare` consent first when needed:
+/// Start `org.aether.MeshVpnService` with the mesh virtual IP
+/// and whether the TUN should route all IPv4 traffic (and
+/// capture IPv6 fail-closed) through the mesh. Requests
+/// `VpnService.prepare` consent first when needed:
 /// [`MeshVpnServiceStart::ConsentRequested`] while the system
 /// consent dialog is up; the caller polls
 /// [`mesh_vpn_consent_granted`] and retries once the user
@@ -3450,7 +3452,7 @@ pub enum MeshVpnServiceStart {
 /// then hand it to `crate::start_mesh_vpn`.
 #[cfg(target_os = "android")]
 #[must_use]
-pub fn start_mesh_vpn_service(virtual_ip: &str) -> MeshVpnServiceStart {
+pub fn start_mesh_vpn_service(virtual_ip: &str, exit_enabled: bool) -> MeshVpnServiceStart {
     let Some(app) = android_app() else {
         return MeshVpnServiceStart::Unavailable;
     };
@@ -3504,6 +3506,17 @@ pub fn start_mesh_vpn_service(virtual_ip: &str) -> MeshVpnServiceStart {
             &[
                 jni::objects::JValue::Object(vip_key.as_ref()),
                 jni::objects::JValue::Object(vip.as_ref()),
+            ],
+        )?
+        .l()?;
+        let exit_key = env.new_string("exit_enabled")?;
+        env.call_method(
+            &intent,
+            jni::jni_str!("putExtra"),
+            jni::jni_sig!("(Ljava/lang/String;Z)Landroid/content/Intent;"),
+            &[
+                jni::objects::JValue::Object(exit_key.as_ref()),
+                jni::objects::JValue::Bool(exit_enabled),
             ],
         )?
         .l()?;

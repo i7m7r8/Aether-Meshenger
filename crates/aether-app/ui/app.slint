@@ -1786,6 +1786,12 @@ export component AppWindow inherits Window {
     in-out property <bool> mesh-vpn-running: false;
     in-out property <string> mesh-vpn-status: "";
     in-out property <string> mesh-vpn-peers: "";
+    // Mesh VPN exit controls (on by default, persisted on
+    // tap via mesh-exit-changed / mesh-proxy-link-changed).
+    in-out property <bool> mesh-use-exit: true;
+    in-out property <bool> mesh-exit-volunteer: true;
+    in-out property <string> mesh-proxy-link: "";
+    in-out property <string> mesh-proxy-link-error: "";
     // slice8: Network page + live call route.
     in-out property <bool> upnp-enabled: true;
     in-out property <string> upnp-status: "";
@@ -2391,6 +2397,8 @@ export component AppWindow inherits Window {
     // Mesh VPN Start/Stop (Settings -> Network); Rust owns
     // consent, service, TUN loop and the status line.
     callback mesh-vpn-toggle();
+    callback mesh-exit-changed(string, bool);
+    callback mesh-proxy-link-changed(string);
     callback link-device-start();
     callback approve-device();
     callback unlink-device(string);
@@ -10838,6 +10846,42 @@ export component AppWindow inherits Window {
                         if mesh-vpn-status != "": Text { text: mesh-vpn-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if mesh-vpn-peers != "": Text { text: S.mesh-vpn-peers-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
                         if mesh-vpn-peers != "": Text { text: mesh-vpn-peers; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        SettingToggle { label: S.mesh-exit-use; checked <=> mesh-use-exit; toggled(on) => { root.mesh-exit-changed("use", on); } }
+                        Text { text: S.mesh-exit-use-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        SettingToggle { label: S.mesh-exit-volunteer; checked <=> mesh-exit-volunteer; toggled(on) => { root.mesh-exit-changed("volunteer", on); } }
+                        Text { text: S.mesh-exit-volunteer-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Text { text: S.mesh-proxy-link; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px;
+                            background: col-raised;
+                            border-radius: 12px;
+                            mesh-proxy-link-field := TextInput {
+                                accessible-label: S.mesh-proxy-link;
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                min-width: 0px;
+                                text <=> mesh-proxy-link;
+                                accepted => { root.mesh-proxy-link-changed(mesh-proxy-link); }
+                                font-size: 13px * Theme.font-scale;
+                                color: col-text;
+                                vertical-alignment: center;
+                                selection-background-color: col-accent;
+                                selection-foreground-color: col-on-accent;
+                            }
+                        }
+                        Text { text: S.mesh-proxy-link-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if mesh-proxy-link-error != "": Text { text: mesh-proxy-link-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px; background: col-accent; border-radius: 12px;
+                            Text { text: S.mesh-proxy-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.mesh-proxy-save;
+                                accessible-action-default => { root.mesh-proxy-link-changed(mesh-proxy-link); }
+                                clicked => { root.mesh-proxy-link-changed(mesh-proxy-link); }
+                            }
+                        }
                         Rectangle { height: 1px; background: col-hairline; }
                         // slice13: opt-in relay reachable from UI;
                         // consequence note + restart badge apply.

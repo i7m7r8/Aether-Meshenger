@@ -11,11 +11,14 @@
 //!   `Local` packets are written straight back;
 //! - write path: [`MeshVpnLoop::deliver_inbound`] opens a
 //!   datagram from a peer and writes the inner packet to the
-//!   TUN fd. Exit-forward packets (non-mesh destination) are
-//!   dropped and counted — exit-node forwarding to the real
-//!   network is not wired, and pretending otherwise would be
-//!   a fake VPN. The core still enforces per-peer exit
-//!   authorisation before a packet can even reach that drop.
+//!   TUN fd. Authorised exit-forward packets (non-mesh
+//!   destination) are handed to the pure-Rust
+//!   [`ExitForwarder`] (UDP NAT + userspace TCP relay, direct
+//!   or through a `VLESS`/`Trojan` TLS upstream with SNI); its
+//!   replies are sealed back through [`MeshVpn::seal_exit_reply`].
+//!   The core enforces per-peer exit authorisation and
+//!   global-IPv4-only destinations before any packet reaches
+//!   the forwarder.
 //!
 //! Peer session secrets are supplied by the caller (the
 //! session handshake hash shared with that peer). There is no
@@ -45,8 +48,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, Weak};
 
+use aether_media::exit_forwarder::{ExitForwarder, ExitReplySink};
+use aether_media::tunnel::ProxyLink;
 use aether_media::vpn::{
     MeshVpn, VPN_HEADER_LEN, VPN_MTU, VpnDrop, VpnOutbound, VpnPeerPolicy, VpnStats,
     virtual_ip_for_peer,
@@ -55,11 +61,101 @@ use slint::{ComponentHandle, SharedString};
 use tracing::{info, warn};
 
 use crate::{
-    AppState, AppWindow, display_name_for, peer_is_accepted_contact, run_in_background, tr,
+    AppState, AppWindow, ExtraSettings, display_name_for, peer_is_accepted_contact,
+    run_in_background, save_extra_settings, tr,
 };
 
 /// One sealed datagram to send to a peer over P2P transport.
 pub type VpnOutboundDatagram = (String, Vec<u8>);
+
+/// Settings snapshot that decides per-peer exit policy and the
+/// exit upstream for a running mesh VPN loop.
+#[derive(Clone, Debug, Default)]
+pub struct MeshVpnExitConfig {
+    /// Allow trusted accepted contacts to use us as exit node.
+    pub volunteer_exit: bool,
+    /// Route our non-mesh internet traffic through an exit peer.
+    pub use_exit_node: bool,
+    /// Preferred exit peer endpoint id; empty = first routable.
+    pub exit_peer_id: String,
+    /// Optional `VLESS`/`Trojan` TLS upstream for forwarded
+    /// exit traffic (real TLS with the SNI from the share link).
+    pub proxy_link: Option<ProxyLink>,
+}
+
+/// Build the exit configuration from persisted settings. An
+/// invalid proxy link is an explicit error, never silently
+/// ignored (the caller surfaces it instead of claiming exit
+/// forwarding works).
+///
+/// # Errors
+///
+/// Settings lock poisoning or an invalid `vless://` /
+/// `trojan://` share link.
+pub(crate) fn exit_config_from_settings(state: &AppState) -> Result<MeshVpnExitConfig, String> {
+    let extra = state
+        .extra_settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let proxy_link = if extra.proxy_link.trim().is_empty() {
+        None
+    } else {
+        Some(
+            ProxyLink::parse(&extra.proxy_link)
+                .map_err(|error| format!("proxy link is invalid: {error}"))?,
+        )
+    };
+    Ok(MeshVpnExitConfig {
+        volunteer_exit: extra.volunteer_exit,
+        use_exit_node: extra.use_exit_node,
+        exit_peer_id: extra.exit_peer_id.clone(),
+        proxy_link,
+    })
+}
+
+/// Choose the exit peer for the current routable set. An
+/// explicitly selected peer that is not routable yields `None`
+/// (fail closed: never silently switch the user's traffic to a
+/// different exit node). With no explicit selection, the first
+/// routable accepted contact is used.
+fn chosen_exit_peer(config: &MeshVpnExitConfig, routable_ids: &[&str]) -> Option<String> {
+    if !config.use_exit_node {
+        return None;
+    }
+    if config.exit_peer_id.is_empty() {
+        return routable_ids.first().map(|id| (*id).to_string());
+    }
+    if routable_ids.iter().any(|id| *id == config.exit_peer_id) {
+        Some(config.exit_peer_id.clone())
+    } else {
+        None
+    }
+}
+
+fn route_policy_for(
+    config: &MeshVpnExitConfig,
+    peer_id: &str,
+    chosen_exit: Option<&str>,
+) -> VpnPeerPolicy {
+    VpnPeerPolicy {
+        may_be_our_exit: config.use_exit_node && chosen_exit == Some(peer_id),
+        may_use_our_exit: config.volunteer_exit,
+    }
+}
+
+/// Per-peer policy for `peer_id` given the current exit config
+/// and the ids of all peers being routed. Used at start and on
+/// every settings refresh (`sync_peers`) so both paths agree.
+#[must_use]
+pub fn route_policy(
+    config: &MeshVpnExitConfig,
+    peer_id: &str,
+    routable_ids: &[&str],
+) -> VpnPeerPolicy {
+    let chosen = chosen_exit_peer(config, routable_ids);
+    route_policy_for(config, peer_id, chosen.as_deref())
+}
 
 /// Wire frame for VPN datagrams over the P2P envelope
 /// channel: JSON with the datagram hex-encoded (datagrams are
@@ -134,8 +230,24 @@ pub struct VpnLoopStats {
     pub tun_read: u64,
     /// Packets written to the TUN fd.
     pub tun_written: u64,
-    /// Exit-forward packets dropped (forwarding not wired).
+    /// Exit-forward packets rejected (unauthorised peer, or a
+    /// peer revoked between forwarding a packet and sealing
+    /// its reply).
     pub exit_dropped: u64,
+    /// Exit-forward packets opened from an authorised peer and
+    /// handed to the exit forwarder.
+    pub exit_forwarded: u64,
+    /// Exit replies sealed back to the peer and queued.
+    pub exit_replies: u64,
+    /// Whether this loop routes non-mesh traffic through an
+    /// exit peer (live since the last config refresh).
+    pub exit_use: bool,
+    /// Whether an exit peer is actually selected in the core
+    /// right now (false = exit enabled but fail-closed).
+    pub exit_selected: bool,
+    /// Whether this loop accepts exit traffic from trusted
+    /// contacts (live since the last config refresh).
+    pub exit_volunteer: bool,
     /// Sealed datagrams dropped because the bounded
     /// outbound queue was full (forwarder slower than the
     /// TUN; dropping beats unbounded memory growth).
@@ -178,12 +290,50 @@ fn secret_fingerprint(secret: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(secret).into()
 }
 
+/// Reply sink for the exit forwarder: seals each reply with the
+/// core (`seal_exit_reply` re-checks per-peer exit
+/// authorisation) and queues it on the P2P outbound channel.
+struct LoopExitSink {
+    inner: Weak<Mutex<Inner>>,
+    outbound: SyncSender<VpnOutboundDatagram>,
+}
+
+impl ExitReplySink for LoopExitSink {
+    fn send_reply(&self, peer_id: &str, packet: Vec<u8>) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let Ok(mut guard) = inner.lock() else {
+            return;
+        };
+        match guard.core.seal_exit_reply(peer_id, &packet) {
+            Ok(datagram) => match self.outbound.try_send((peer_id.to_string(), datagram)) {
+                Ok(()) => {
+                    guard.stats.exit_replies = guard.stats.exit_replies.saturating_add(1);
+                }
+                Err(TrySendError::Full(_)) => {
+                    guard.stats.outbound_dropped =
+                        guard.stats.outbound_dropped.saturating_add(1);
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    guard.stats.exit_dropped = guard.stats.exit_dropped.saturating_add(1);
+                }
+            },
+            Err(_) => {
+                guard.stats.exit_dropped = guard.stats.exit_dropped.saturating_add(1);
+            }
+        }
+    }
+}
+
 struct Inner {
     core: MeshVpn,
     stats: VpnLoopStats,
     /// peer id -> (secret fingerprint, policy) per route.
     routes: BTreeMap<String, ([u8; 32], VpnPeerPolicy)>,
     gate: Option<PeerGate>,
+    exit_config: MeshVpnExitConfig,
+    exit_forwarder: Arc<ExitForwarder>,
 }
 
 /// Running TUN loop. Dropping or [`MeshVpnLoop::stop`]
@@ -210,6 +360,10 @@ impl MeshVpnLoop {
     /// The fd is put in non-blocking mode (shared with the
     /// caller's duplicate) so TUN writes can never block
     /// the inbound path or `stop`/`Drop` indefinitely.
+    /// `exit_config` supplies the per-peer exit policy and
+    /// optional `VLESS`/`Trojan` upstream used by the exit
+    /// forwarder (replies are sealed and sent through the same
+    /// `outbound` channel).
     ///
     /// # Errors
     ///
@@ -219,7 +373,8 @@ impl MeshVpnLoop {
     pub fn start(
         own_id: &str,
         tun_fd: std::os::unix::io::RawFd,
-        outbound: std::sync::mpsc::SyncSender<VpnOutboundDatagram>,
+        outbound: SyncSender<VpnOutboundDatagram>,
+        exit_config: MeshVpnExitConfig,
     ) -> Result<Self, String> {
         use std::os::unix::io::FromRawFd;
         let core = MeshVpn::new(own_id).map_err(|e| e.to_string())?;
@@ -245,12 +400,24 @@ impl MeshVpnLoop {
         let tun_write_file = tun_read
             .try_clone()
             .map_err(|e| format!("could not clone the TUN fd: {e}"))?;
-        let inner = Arc::new(Mutex::new(Inner {
-            core,
-            stats: VpnLoopStats::default(),
-            routes: BTreeMap::new(),
-            gate: installed_peer_gate(),
-        }));
+        let inner: Arc<Mutex<Inner>> = Arc::new_cyclic(|weak| {
+            let sink = Arc::new(LoopExitSink {
+                inner: weak.clone(),
+                outbound: outbound.clone(),
+            });
+            let forwarder = Arc::new(ExitForwarder::new(
+                exit_config.proxy_link.clone(),
+                sink,
+            ));
+            Mutex::new(Inner {
+                core,
+                stats: VpnLoopStats::default(),
+                routes: BTreeMap::new(),
+                gate: installed_peer_gate(),
+                exit_config,
+                exit_forwarder: forwarder,
+            })
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let tun_write = Arc::new(Mutex::new(Some(tun_write_file)));
         let read_thread = {
@@ -304,6 +471,12 @@ impl MeshVpnLoop {
             peer_id.to_string(),
             (secret_fingerprint(session_secret), policy),
         );
+        if policy.may_be_our_exit {
+            inner
+                .core
+                .set_exit_peer(Some(peer_id))
+                .map_err(|e| e.to_string())?;
+        }
         Ok(vip)
     }
 
@@ -327,13 +500,28 @@ impl MeshVpnLoop {
         )
     }
 
+    /// Replace the exit settings for the running loop: peer
+    /// policies are applied on the next [`Self::sync_peers`]
+    /// refresh and the forwarder's upstream proxy is swapped for
+    /// flows created from now on.
+    pub fn set_exit_config(&self, config: MeshVpnExitConfig) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let proxy = config.proxy_link.clone();
+            inner.exit_config = config;
+            inner.exit_forwarder.set_proxy(proxy);
+        }
+    }
+
     /// Reconcile live routes with the currently routable
     /// set: routes for peers who are no longer accepted /
     /// sessionless are removed, new peers are added, and a
-    /// peer whose session rekeyed is re-added under the new
-    /// secret. Returns (live routes, peers that failed to
-    /// add). Called from the settings refresh; the per-packet
-    /// gate covers revocation between refreshes.
+    /// peer whose session rekeyed or whose exit policy changed
+    /// is re-added under the new secret/policy (drop old keys
+    /// first so counters/epochs never carry across). Also
+    /// re-selects the exit peer from the live policy. Returns
+    /// (live routes, peers that failed to add). Called from the
+    /// settings refresh; the per-packet gate covers revocation
+    /// between refreshes.
     #[must_use]
     fn sync_peers(&self, desired: &[RoutablePeer]) -> (usize, usize) {
         let Ok(mut inner) = self.inner.lock() else {
@@ -350,45 +538,44 @@ impl MeshVpnLoop {
             inner.core.remove_peer(&peer_id);
             inner.routes.remove(&peer_id);
         }
+        let ids: Vec<&str> = desired.iter().map(|p| p.peer_id.as_str()).collect();
+        let chosen = chosen_exit_peer(&inner.exit_config, &ids);
         let mut failed = 0usize;
         for peer in desired {
             let fingerprint = secret_fingerprint(&peer.secret);
-            match inner.routes.get(&peer.peer_id) {
-                Some((current, _)) if *current == fingerprint => {}
-                Some(_) => {
-                    // Rekeyed: drop the old session keys
-                    // before adding under the new secret, so
-                    // counters/epochs never carry across.
-                    inner.core.remove_peer(&peer.peer_id);
-                    inner.routes.remove(&peer.peer_id);
-                    if inner
-                        .core
-                        .add_peer(&peer.peer_id, &peer.secret, VpnPeerPolicy::default())
-                        .is_ok()
-                    {
-                        inner.routes.insert(
-                            peer.peer_id.clone(),
-                            (fingerprint, VpnPeerPolicy::default()),
-                        );
-                    } else {
-                        failed += 1;
-                    }
-                }
-                None => {
-                    if inner
-                        .core
-                        .add_peer(&peer.peer_id, &peer.secret, VpnPeerPolicy::default())
-                        .is_ok()
-                    {
-                        inner.routes.insert(
-                            peer.peer_id.clone(),
-                            (fingerprint, VpnPeerPolicy::default()),
-                        );
-                    } else {
-                        failed += 1;
-                    }
-                }
+            let policy = route_policy_for(&inner.exit_config, &peer.peer_id, chosen.as_deref());
+            let unchanged = inner
+                .routes
+                .get(&peer.peer_id)
+                .is_some_and(|(current, current_policy)| {
+                    *current == fingerprint && *current_policy == policy
+                });
+            if unchanged {
+                continue;
             }
+            if inner.routes.contains_key(&peer.peer_id) {
+                inner.core.remove_peer(&peer.peer_id);
+                inner.routes.remove(&peer.peer_id);
+            }
+            if inner
+                .core
+                .add_peer(&peer.peer_id, &peer.secret, policy)
+                .is_ok()
+            {
+                inner
+                    .routes
+                    .insert(peer.peer_id.clone(), (fingerprint, policy));
+            } else {
+                failed += 1;
+            }
+        }
+        let chosen = chosen_exit_peer(&inner.exit_config, &ids);
+        if inner.core.set_exit_peer(chosen.as_deref()).is_err() {
+            // The chosen exit could not be selected (for
+            // example its route failed to add): clear it so
+            // non-mesh traffic is dropped instead of being
+            // sent to the wrong peer.
+            let _ = inner.core.set_exit_peer(None);
         }
         (inner.routes.len(), failed)
     }
@@ -402,10 +589,11 @@ impl MeshVpnLoop {
     }
 
     /// Deliver one inbound datagram from `peer_id`: open it
-    /// in the core and write the inner packet to the TUN.
+    /// in the core, write a mesh packet to the TUN, or hand an
+    /// authorised exit-forward packet to the exit forwarder.
     /// Returns `true` when a packet reached the TUN.
-    /// Forged/replayed/spoofed datagrams and exit-forward
-    /// packets are dropped and counted, never written.
+    /// Forged/replayed/spoofed datagrams and unauthorised
+    /// exit attempts are dropped and counted, never written.
     pub fn deliver_inbound(&self, peer_id: &str, datagram: &[u8]) -> bool {
         if !self.ensure_route_current(peer_id) {
             return false;
@@ -415,25 +603,29 @@ impl MeshVpnLoop {
                 return false;
             };
             match inner.core.receive(peer_id, datagram) {
-                Ok(packet) => {
-                    if MeshVpn::is_exit_forward(&packet) {
-                        inner.stats.exit_dropped = inner.stats.exit_dropped.saturating_add(1);
-                        return false;
-                    }
-                    packet
-                }
+                Ok(packet) => packet,
                 Err(VpnDrop::ExitNotAuthorised) => {
-                    // The core rejects exit use before the
-                    // is_exit_forward check above can ever
-                    // fire (app policy never authorises exit),
-                    // so without this the exit counter was
-                    // dead and always read 0.
                     inner.stats.exit_dropped = inner.stats.exit_dropped.saturating_add(1);
                     return false;
                 }
                 Err(_) => return false,
             }
         };
+        if MeshVpn::is_exit_forward(&packet) {
+            let forwarder = {
+                let Ok(mut inner) = self.inner.lock() else {
+                    return false;
+                };
+                inner.stats.exit_forwarded = inner.stats.exit_forwarded.saturating_add(1);
+                inner.exit_forwarder.clone()
+            };
+            // Never call the forwarder under the state lock:
+            // it may spawn a relay thread or open a proxy
+            // connection, and reply threads take the same lock
+            // to seal + queue the response.
+            forwarder.forward(peer_id, &packet);
+            return false;
+        }
         self.write_tun(&packet)
     }
 
@@ -445,8 +637,26 @@ impl MeshVpnLoop {
             |inner| {
                 let mut stats = inner.stats;
                 stats.core = inner.core.stats();
+                stats.exit_use = inner.exit_config.use_exit_node;
+                stats.exit_selected = inner.core.exit_peer().is_some();
+                stats.exit_volunteer = inner.exit_config.volunteer_exit;
                 stats
             },
+        )
+    }
+
+    /// Snapshot of the exit forwarder counters (UDP/TCP flows,
+    /// failures) independent of the loop stats.
+    #[must_use]
+    pub fn exit_forwarder_stats(&self) -> aether_media::exit_forwarder::ExitForwarderStats {
+        let forwarder = self
+            .inner
+            .lock()
+            .ok()
+            .map(|inner| inner.exit_forwarder.clone());
+        forwarder.map_or_else(
+            || aether_media::exit_forwarder::ExitForwarderStats::default(),
+            |forwarder| forwarder.stats(),
         )
     }
 
@@ -819,12 +1029,16 @@ unsafe fn libc_dup(fd: std::os::unix::io::RawFd) -> std::os::unix::io::RawFd {
 // the next packet, and the settings refresh reconciles
 // additions/removals and lists the live routes.
 //
-// Honest scope, stated in the UI copy: peer virtual IPs in
-// 100.64.0.0/10 only. This is not an internet-exit VPN:
-// exit-node forwarding is not wired (the loop drops and
-// counts exit packets), all non-mesh traffic bypasses the
-// TUN, and IPv4 only. Desktop has no TUN glue wired, so
-// Start there reports unavailable instead of pretending.
+// Exit node: enabled by default (both offering this phone
+// and using a selected trusted accepted contact), pure Rust
+// in aether-media (`vpn.rs` + `exit_forwarder.rs` +
+// `tunnel.rs` VLESS/Trojan over rustls TLS with SNI). Full
+// IPv4 + DNS route through the Android TUN; IPv6 is captured
+// and dropped, fail closed. Honest limits stated in the UI:
+// exit nodes see destination IPs/DNS, no anonymity or
+// leak-proof claim, session-static keys, IPv4 only. Desktop
+// has no TUN glue wired, so Start there reports unavailable
+// instead of pretending.
 
 /// UI phase of the mesh VPN. `Failed` carries the (EN, BN)
 /// reason shown verbatim in the status line.
@@ -1086,6 +1300,74 @@ fn collect_routable_peers(state: &AppState) -> (Vec<RoutablePeer>, usize) {
     select_routable(candidates, &own_canonical, own_vip)
 }
 
+/// (EN, BN) status line for a running loop: queue/TUN
+/// counters, the three-state exit description and the honest
+/// privacy limits.
+fn running_status_text(
+    own_vip: Ipv4Addr,
+    peers: usize,
+    stats: Option<VpnLoopStats>,
+) -> (String, String) {
+    // Honest labels: sealed != sent (queue-full and
+    // revocation drops happen after sealing, and
+    // queuing is not delivery), opened != delivered.
+    // Show the queue, TUN-write and exit counters that
+    // actually moved.
+    let (
+        queued,
+        dropped,
+        written,
+        exit_dropped,
+        exit_forwarded,
+        exit_replies,
+        exit_use,
+        exit_selected,
+    ) = stats.map_or((0, 0, 0, 0, 0, 0, false, false), |s| {
+        (
+            s.queued,
+            s.outbound_dropped + s.revoked_dropped,
+            s.tun_written,
+            s.exit_dropped,
+            s.exit_forwarded,
+            s.exit_replies,
+            s.exit_use,
+            s.exit_selected,
+        )
+    });
+    let (exit_en, exit_bn) = if exit_use && exit_selected {
+        (
+            "on — this phone uses a selected exit peer for non-mesh traffic",
+            "চালু — মেশ নয় এমন ট্রাফিকের জন্য এই ফোন নির্বাচিত এক্সিট পিয়ার ব্যবহার করে",
+        )
+    } else if exit_use {
+        (
+            "enabled but no exit peer is selected right now — non-mesh traffic is blocked (fail closed), never leaked",
+            "চালু কিন্তু এখন কোনো এক্সিট পিয়ার নির্বাচিত নেই — মেশ নয় এমন ট্রাফিক বন্ধ থাকে (fail closed), কখনো লিক করে না",
+        )
+    } else {
+        (
+            "off — only peer mesh addresses are routed",
+            "বন্ধ — শুধু পিয়ারদের মেশ ঠিকানাই রুট হয়",
+        )
+    };
+    let (volunteer_en, volunteer_bn) = if stats.is_some_and(|s| s.exit_volunteer) {
+        (
+            " This phone also accepts exit traffic from trusted contacts.",
+            " এই ফোন বিশ্বস্ত যোগাযোগদের এক্সিট ট্রাফিকও গ্রহণ করে।",
+        )
+    } else {
+        ("", "")
+    };
+    (
+        format!(
+            "On. Your mesh address is {own_vip}; {peers} peer route(s). Queued {queued} packet(s) for sending ({dropped} dropped), wrote {written} received packet(s) to the mesh. Internet exit: {exit_en}.{volunteer_en} Forwarded {exit_forwarded} exit packet(s), returned {exit_replies} exit reply packet(s), refused {exit_dropped} exit packet(s). Exit nodes can see destination IPs and DNS; IPv4 only (IPv6 is dropped, never leaked); keys are session-static: recorded packets have no forward secrecy."
+        ),
+        format!(
+            "চালু। আপনার মেশ ঠিকানা {own_vip}; {peers}টি পিয়ার রুট। পাঠানোর জন্য {queued}টি প্যাকেট সারিতে গেছে ({dropped}টি বাদ পড়েছে), পাওয়া {written}টি প্যাকেট মেশে লেখা হয়েছে। ইন্টারনেট এক্সিট: {exit_bn}।{volunteer_bn} {exit_forwarded}টি এক্সিট প্যাকেট ফরওয়ার্ড ও {exit_replies}টি এক্সিট রিপ্লাই পাঠানো হয়েছে, {exit_dropped}টি প্রত্যাখ্যাত। এক্সিট নোড গন্তব্যের IP ও DNS দেখতে পায়; শুধু IPv4 (IPv6 বাদ পড়ে, কখনো লিক করে না); কী সেশন-স্থির: রেকর্ড করা প্যাকেটের ফরওয়ার্ড সিক্রেসি নেই।"
+        ),
+    )
+}
+
 /// (EN, BN) status line for a phase. `routable`/`skipped`
 /// describe the current peer set for the Off line;
 /// `stats` is the live loop counters for the Running line.
@@ -1136,28 +1418,7 @@ fn status_text(
             "মেশ VPN চালু হচ্ছে…".to_string(),
         ),
         MeshVpnPhase::Running { peers, own_vip } => {
-            // Honest labels: sealed != sent (queue-full and
-            // revocation drops happen after sealing, and
-            // queuing is not delivery), opened != delivered
-            // (exit drops open first). Show the queue and
-            // TUN-write counters that actually moved.
-            let (queued, dropped, written, exit_dropped) =
-                stats.map_or((0, 0, 0, 0), |s| {
-                    (
-                        s.queued,
-                        s.outbound_dropped + s.revoked_dropped,
-                        s.tun_written,
-                        s.exit_dropped,
-                    )
-                });
-            (
-                format!(
-                    "On. Your mesh address is {own_vip}; {peers} peer route(s). Queued {queued} packet(s) for sending ({dropped} dropped), wrote {written} received packet(s) to the mesh. Internet exit forwarding is off — only peer mesh addresses are routed ({exit_dropped} exit packet(s) dropped). Keys are session-static: recorded packets have no forward secrecy."
-                ),
-                format!(
-                    "চালু। আপনার মেশ ঠিকানা {own_vip}; {peers}টি পিয়ার রুট। পাঠানোর জন্য {queued}টি প্যাকেট সারিতে গেছে ({dropped}টি বাদ পড়েছে), পাওয়া {written}টি প্যাকেট মেশে লেখা হয়েছে। ইন্টারনেট এক্সিট ফরওয়ার্ডিং বন্ধ — শুধু পিয়ারদের মেশ ঠিকানাই রুট হয় ({exit_dropped}টি এক্সিট প্যাকেট বাদ পড়েছে)। কী সেশন-স্থির: রেকর্ড করা প্যাকেটের ফরওয়ার্ড সিক্রেসি নেই।"
-                ),
-            )
+            running_status_text(*own_vip, *peers, stats)
         }
         MeshVpnPhase::Failed(en, bn) => (en.clone(), bn.clone()),
     }
@@ -1170,7 +1431,7 @@ fn status_text(
 pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let generation = UI_GENERATION.load(Ordering::SeqCst);
     let mut current = phase();
-    let (loop_alive, stats) = state.mesh_vpn.lock().map_or((false, None), |guard| {
+    let (loop_alive, mut stats) = state.mesh_vpn.lock().map_or((false, None), |guard| {
         guard
             .as_ref()
             .map_or((false, None), |vpn| (vpn.is_alive(), Some(vpn.stats())))
@@ -1198,18 +1459,25 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
         }
     }
     let (routable, skipped) = collect_routable_peers(state);
-    // While running, reconcile live routes with the current
-    // routable set (revocations, new sessions, rekeys) and
-    // list the routes the loop actually holds — the list
-    // and the route set must never disagree.
+    let exit_config = exit_config_from_settings(state);
+    let exit_error = exit_config.as_ref().err().cloned();
+    // While running, apply the current exit settings, reconcile
+    // live routes with the current routable set (revocations,
+    // new sessions, rekeys, exit policy changes) and list the
+    // routes the loop actually holds — the list and the route
+    // set must never disagree.
     let mut route_ids: Option<Vec<String>> = None;
     if let MeshVpnPhase::Running { own_vip, .. } = current
         && loop_alive
         && let Ok(guard) = state.mesh_vpn.lock()
         && let Some(vpn) = guard.as_ref()
     {
+        if let Ok(config) = &exit_config {
+            vpn.set_exit_config(config.clone());
+        }
         let (routes, _failed) = vpn.sync_peers(&routable);
         route_ids = Some(vpn.peer_ids());
+        stats = Some(vpn.stats());
         if set_phase_if_current(
             generation,
             MeshVpnPhase::Running {
@@ -1300,9 +1568,26 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     app.set_mesh_vpn_running(current.is_active());
     app.set_mesh_vpn_status(SharedString::from(tr(state, &en, &bn).to_string()));
     app.set_mesh_vpn_peers(SharedString::from(peers_text));
+    apply_exit_settings_ui(app, state, exit_error.as_deref());
 }
 
-/// Wire the Settings -> Network Mesh VPN button.
+/// Push persisted exit settings and any validation error into
+/// the Mesh VPN settings block.
+fn apply_exit_settings_ui(app: &AppWindow, state: &AppState, exit_error: Option<&str>) {
+    if let Ok(extra) = state.extra_settings.lock() {
+        app.set_mesh_use_exit(extra.use_exit_node);
+        app.set_mesh_exit_volunteer(extra.volunteer_exit);
+        app.set_mesh_proxy_link(SharedString::from(extra.proxy_link.clone()));
+    }
+    let proxy_error = exit_error.map_or_else(String::new, |error| {
+        let en = format!("Exit settings problem: {error}");
+        let bn = format!("এক্সিট সেটিংসের সমস্যা: {error}");
+        tr(state, &en, &bn).to_string()
+    });
+    app.set_mesh_proxy_link_error(SharedString::from(proxy_error));
+}
+
+/// Wire the Settings -> Network Mesh VPN controls.
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     refresh(app, state);
     let weak = app.as_weak();
@@ -1313,6 +1598,67 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         } else {
             start_from_ui(&weak, &state_clone);
         }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_mesh_exit_changed(move |which, enabled| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .ok()
+            .map_or_else(ExtraSettings::default, |guard| guard.clone());
+        let route_changed = match which.as_str() {
+            "use" => {
+                extra.use_exit_node = enabled;
+                true
+            }
+            "volunteer" => {
+                extra.volunteer_exit = enabled;
+                false
+            }
+            _ => return,
+        };
+        extra.mesh_exit_defaults_migrated = true;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("could not persist mesh exit setting: {e}");
+            return;
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        settings_changed(&weak, &state_clone, route_changed);
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_mesh_proxy_link_changed(move |text| {
+        let link = text.trim().to_string();
+        if !link.is_empty()
+            && let Err(error) = ProxyLink::parse(&link)
+        {
+            if let Some(app) = weak.upgrade() {
+                let en = format!("Proxy link not saved: {error}");
+                let bn = format!("প্রক্সি লিংক সংরক্ষণ হয়নি: {error}");
+                app.set_mesh_proxy_link_error(SharedString::from(
+                    tr(&state_clone, &en, &bn).to_string(),
+                ));
+            }
+            return;
+        }
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .ok()
+            .map_or_else(ExtraSettings::default, |guard| guard.clone());
+        extra.proxy_link = link;
+        extra.mesh_exit_defaults_migrated = true;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("could not persist mesh proxy link: {e}");
+            return;
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        settings_changed(&weak, &state_clone, false);
     });
 }
 
@@ -1368,6 +1714,62 @@ fn stop_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
     }
 }
 
+/// Called by the settings callbacks after persisting an exit
+/// setting. A route-changing toggle (`use_exit_node`) while
+/// the VPN is active restarts it so the Android TUN route and
+/// core exit selection match the new setting immediately;
+/// other changes are applied live by [`refresh`].
+pub(crate) fn settings_changed(
+    weak: &slint::Weak<AppWindow>,
+    state: &Arc<AppState>,
+    route_changed: bool,
+) {
+    if route_changed && phase().is_active() {
+        restart_from_ui(weak, state);
+    } else if let Some(app) = weak.upgrade() {
+        refresh(&app, state);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn restart_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
+    let generation = begin_transition(MeshVpnPhase::Starting);
+    if let Some(app) = weak.upgrade() {
+        refresh(&app, state);
+    }
+    let weak_for_work = weak.clone();
+    let state_for_work = state.clone();
+    let state_for_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || {
+            {
+                let Ok(_lifecycle) = LIFECYCLE.lock() else {
+                    return;
+                };
+                if !generation_current(generation) {
+                    return;
+                }
+                let _ = crate::stop_mesh_vpn(&state_for_work);
+                let _ = crate::android::stop_mesh_vpn_service();
+                info!("mesh VPN restarting after exit setting change");
+            }
+            if !generation_current(generation) {
+                return;
+            }
+            run_start(&weak_for_work, &state_for_work, generation);
+        },
+        move |app, ()| refresh(app, &state_for_done),
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+fn restart_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
+    if let Some(app) = weak.upgrade() {
+        refresh(&app, state);
+    }
+}
+
 fn fail(generation: u64, en: String, bn: String) {
     if set_phase_if_current(generation, MeshVpnPhase::Failed(en.clone(), bn)) {
         warn!("mesh VPN start failed: {en}");
@@ -1390,6 +1792,17 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
     if !generation_current(generation) {
         return;
     }
+    let exit_config = match exit_config_from_settings(state) {
+        Ok(config) => config,
+        Err(error) => {
+            fail(
+                generation,
+                format!("Mesh VPN not started: {error}"),
+                format!("মেশ VPN চালু হয়নি: {error}"),
+            );
+            return;
+        }
+    };
     let (routable, _skipped) = collect_routable_peers(state);
     if routable.is_empty() {
         fail(
@@ -1435,7 +1848,10 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
         );
         return;
     }
-    match crate::android::start_mesh_vpn_service(&own_vip.to_string()) {
+    match crate::android::start_mesh_vpn_service(
+        &own_vip.to_string(),
+        exit_config.use_exit_node,
+    ) {
         MeshVpnServiceStart::Started => {}
         MeshVpnServiceStart::ConsentRequested => {
             if !set_phase_if_current(generation, MeshVpnPhase::AwaitingConsent) {
@@ -1456,7 +1872,10 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
                 return;
             }
             repaint(weak, state);
-            match crate::android::start_mesh_vpn_service(&own_vip.to_string()) {
+            match crate::android::start_mesh_vpn_service(
+                &own_vip.to_string(),
+                exit_config.use_exit_node,
+            ) {
                 MeshVpnServiceStart::Started => {}
                 MeshVpnServiceStart::ConsentRequested | MeshVpnServiceStart::Unavailable => {
                     fail(
@@ -1660,7 +2079,13 @@ mod tests {
         let app_side = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[1]) };
         let (tx, rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(16);
         let secret = [7u8; 32];
-        let alice = MeshVpnLoop::start("alice", tun_side.as_raw_fd(), tx).unwrap();
+        let alice = MeshVpnLoop::start(
+            "alice",
+            tun_side.as_raw_fd(),
+            tx,
+            MeshVpnExitConfig::default(),
+        )
+        .unwrap();
         let bob_vip = alice
             .add_peer("bob", &secret, VpnPeerPolicy::default())
             .unwrap();
@@ -1776,7 +2201,13 @@ mod tests {
         // SAFETY: same, second end.
         let app_side = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fds[1]) };
         let (tx, rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(16);
-        let vpn = MeshVpnLoop::start(own_id, tun_side.as_raw_fd(), tx).unwrap();
+        let vpn = MeshVpnLoop::start(
+            own_id,
+            tun_side.as_raw_fd(),
+            tx,
+            MeshVpnExitConfig::default(),
+        )
+        .unwrap();
         (vpn, app_side, rx)
     }
 
@@ -1952,8 +2383,98 @@ mod tests {
         // is refused, never routed on.
         let file = tempfile::NamedTempFile::new().unwrap();
         let (tx, _rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(1);
-        let result = MeshVpnLoop::start("alice-file", file.as_raw_fd(), tx);
+        let result =
+            MeshVpnLoop::start("alice-file", file.as_raw_fd(), tx, MeshVpnExitConfig::default());
         assert!(result.is_err(), "regular file must not start a VPN loop");
+    }
+
+    #[test]
+    fn exit_policy_selects_trusted_peer_and_fails_closed() {
+        let mut config = MeshVpnExitConfig {
+            volunteer_exit: true,
+            use_exit_node: true,
+            ..MeshVpnExitConfig::default()
+        };
+        let ids = ["bob", "carol"];
+        assert_eq!(chosen_exit_peer(&config, &ids).as_deref(), Some("bob"));
+        let bob_policy = route_policy(&config, "bob", &ids);
+        assert!(bob_policy.may_be_our_exit);
+        assert!(bob_policy.may_use_our_exit);
+        assert!(!route_policy(&config, "carol", &ids).may_be_our_exit);
+        assert!(route_policy(&config, "carol", &ids).may_use_our_exit);
+        config.exit_peer_id = "carol".to_string();
+        assert_eq!(chosen_exit_peer(&config, &ids).as_deref(), Some("carol"));
+        assert!(!route_policy(&config, "bob", &ids).may_be_our_exit);
+        assert!(route_policy(&config, "carol", &ids).may_be_our_exit);
+        // Explicit exit that is not routable: fail closed,
+        // never silently switch to another peer.
+        config.exit_peer_id = "dave".to_string();
+        assert_eq!(chosen_exit_peer(&config, &ids), None);
+        assert!(!route_policy(&config, "bob", &ids).may_be_our_exit);
+        config.use_exit_node = false;
+        config.exit_peer_id.clear();
+        assert_eq!(chosen_exit_peer(&config, &ids), None);
+        let off = route_policy(&config, "bob", &ids);
+        assert!(!off.may_be_our_exit);
+        // Offering this phone as exit is independent from using
+        // an exit.
+        assert!(off.may_use_our_exit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_peers_applies_exit_policy_and_fails_closed() {
+        let (alice, _app_side, _rx) = socketpair_loop("alice-exit-policy");
+        alice.set_exit_config(MeshVpnExitConfig {
+            volunteer_exit: true,
+            use_exit_node: true,
+            exit_peer_id: String::new(),
+            proxy_link: None,
+        });
+        let desired = vec![
+            RoutablePeer {
+                peer_id: "bob".to_string(),
+                canonical: "bob".to_string(),
+                secret: zeroize::Zeroizing::new(vec![7u8; 32]),
+                vip: virtual_ip_for_peer("bob"),
+            },
+            RoutablePeer {
+                peer_id: "carol".to_string(),
+                canonical: "carol".to_string(),
+                secret: zeroize::Zeroizing::new(vec![8u8; 32]),
+                vip: virtual_ip_for_peer("carol"),
+            },
+        ];
+        assert_eq!(alice.sync_peers(&desired), (2, 0));
+        let stats = alice.stats();
+        assert!(stats.exit_use);
+        assert!(stats.exit_selected);
+        assert!(stats.exit_volunteer);
+        // Explicit selection of a peer not in the routable set
+        // clears the exit peer (non-mesh traffic fails closed).
+        alice.set_exit_config(MeshVpnExitConfig {
+            volunteer_exit: false,
+            use_exit_node: true,
+            exit_peer_id: "missing".to_string(),
+            proxy_link: None,
+        });
+        assert_eq!(alice.sync_peers(&desired), (2, 0));
+        let stats = alice.stats();
+        assert!(stats.exit_use);
+        assert!(!stats.exit_selected);
+        assert!(!stats.exit_volunteer);
+        alice.set_exit_config(MeshVpnExitConfig {
+            volunteer_exit: true,
+            use_exit_node: false,
+            exit_peer_id: String::new(),
+            proxy_link: None,
+        });
+        assert_eq!(alice.sync_peers(&desired), (2, 0));
+        let stats = alice.stats();
+        assert!(!stats.exit_use);
+        assert!(!stats.exit_selected);
+        assert!(stats.exit_volunteer);
+        alice.stop();
     }
 
     #[test]
@@ -1987,6 +2508,11 @@ mod tests {
             revoked_dropped: 1,
             tun_written: 4,
             exit_dropped: 3,
+            exit_forwarded: 7,
+            exit_replies: 6,
+            exit_use: true,
+            exit_selected: true,
+            exit_volunteer: true,
             ..VpnLoopStats::default()
         };
         let vip = virtual_ip_for_peer("me");
@@ -2007,10 +2533,50 @@ mod tests {
         assert!(en.contains("3 dropped"), "{en}");
         assert!(en.contains("wrote 4"), "{en}");
         assert!(!en.contains("Sent 9"), "{en}");
-        assert!(en.contains("exit forwarding is off"), "{en}");
+        assert!(en.contains("uses a selected exit peer"), "{en}");
+        assert!(en.contains("Forwarded 7 exit packet(s)"), "{en}");
+        assert!(en.contains("returned 6 exit reply packet(s)"), "{en}");
+        assert!(en.contains("refused 3 exit packet(s)"), "{en}");
+        assert!(en.contains("accepts exit traffic"), "{en}");
         assert!(en.contains("no forward secrecy"), "{en}");
-        assert!(bn.contains("এক্সিট ফরওয়ার্ডিং বন্ধ"), "{bn}");
+        assert!(en.contains("IPv4 only"), "{en}");
+        assert!(bn.contains("নির্বাচিত এক্সিট পিয়ার"), "{bn}");
         assert!(bn.contains("ফরওয়ার্ড সিক্রেসি নেই"), "{bn}");
+        // Exit enabled but no peer selected: fail closed, not
+        // silently leaked.
+        let unselected = VpnLoopStats {
+            exit_use: true,
+            exit_selected: false,
+            ..VpnLoopStats::default()
+        };
+        let (en, bn) = status_text(
+            &MeshVpnPhase::Running {
+                peers: 1,
+                own_vip: vip,
+            },
+            1,
+            0,
+            Some(unselected),
+        );
+        assert!(en.contains("fail closed"), "{en}");
+        assert!(en.contains("never leaked"), "{en}");
+        assert!(bn.contains("fail closed"), "{bn}");
+        // Explicitly off: only mesh addresses are routed.
+        let off = VpnLoopStats {
+            exit_use: false,
+            ..VpnLoopStats::default()
+        };
+        let (en, bn) = status_text(
+            &MeshVpnPhase::Running {
+                peers: 1,
+                own_vip: vip,
+            },
+            1,
+            0,
+            Some(off),
+        );
+        assert!(en.contains("only peer mesh addresses are routed"), "{en}");
+        assert!(bn.contains("শুধু পিয়ারদের মেশ ঠিকানাই রুট হয়"), "{bn}");
         // Failed passes the reason through untouched.
         let (en, bn) = status_text(
             &MeshVpnPhase::Failed("nope".into(), "হয়নি".into()),

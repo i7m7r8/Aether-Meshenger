@@ -48,8 +48,18 @@ png = "0.18"
 # (`document_strip.rs` reads ZIP entries; pure-Rust backend,
 # already in the tree via aether-push).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Mesh VPN exit-node upstream: real TLS with SNI. `rustls`
+# with the pure-Rust `ring` crypto provider and bundled
+# Mozilla roots via `webpki-roots` (no system OpenSSL).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+# Trojan password digest (SHA-224) and VLESS UUID bytes.
+sha2 = { workspace = true }
 
 [dev-dependencies]
+# Self-signed TLS certificates for the tunnel/exit-forwarder
+# tests (`ring` backend, no OpenSSL, no network).
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # (BLAKE3 is a normal dependency now — see above; the
 # bundled-asset tests use it for content-hash ids.)
 # The mock-network WebRTC tests (`runtime-mock` feature): two

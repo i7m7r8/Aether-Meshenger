@@ -47,11 +47,15 @@
 //!   IP fragments are dropped (no reassembly attack surface).
 //!
 //! Honest limits (UI copy must say these): mesh = reach
-//! *peers* by virtual IP in 100.64.0.0/10, not an internet-exit
-//! VPN. Exit-node forwarding is opt-in per peer, off by
-//! default, and the exit peer sees destination IPs and can
-//! inject replies with any global source address (that is
-//! the trust an exit node is). IPv4 only in this core; IPv6
+//! *peers* by virtual IP in 100.64.0.0/10; an internet exit
+//! additionally forwards global-IPv4 traffic for explicitly
+//! authorised peers (exit use and exit volunteering are on by
+//! default, only accepted contacts with a live sealed session
+//! can use or be selected as the exit, and with no selected
+//! exit non-mesh traffic fails closed). The exit peer sees
+//! destination IPs and can inject replies with any global
+//! source address (that is the trust an exit node is). IPv4
+//! only in this core; IPv6
 //! packets are dropped, not leaked. IP fragments and IP
 //! options are dropped with no ICMP Packet-Too-Big generated,
 //! so senders must honour the 1280 TUN MTU. Replay state is
@@ -484,6 +488,12 @@ impl MeshVpn {
     #[must_use]
     pub fn peer_vip(&self, peer_id: &str) -> Option<Ipv4Addr> {
         self.vip_by_peer.get(peer_id).copied()
+    }
+
+    /// The currently selected exit peer, if any.
+    #[must_use]
+    pub fn exit_peer(&self) -> Option<&str> {
+        self.exit_peer.as_deref()
     }
 
     /// Select (or clear) the exit peer for non-mesh traffic.

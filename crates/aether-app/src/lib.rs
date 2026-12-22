@@ -1816,6 +1816,37 @@ pub struct ExtraSettings {
     // can be turned off.
     #[serde(default = "default_endpoint_exchange_share")]
     pub endpoint_exchange_share: bool,
+    /// Mesh VPN: whether this phone offers itself as an
+    /// internet exit node for trusted accepted contacts. On
+    /// by default; only accepted contacts with a live sealed
+    /// VPN session are authorised, destinations are global
+    /// IPv4 only, and this phone can see destination IPs and
+    /// DNS of forwarded traffic.
+    #[serde(default = "default_mesh_exit_on")]
+    pub volunteer_exit: bool,
+    /// Mesh VPN: whether non-mesh IPv4 traffic is routed
+    /// through a selected accepted-contact exit peer. On by
+    /// default; when no exit peer is selected it is blocked
+    /// (fail closed), never leaked outside the VPN.
+    #[serde(default = "default_mesh_exit_on")]
+    pub use_exit_node: bool,
+    /// Preferred exit peer endpoint id for the mesh VPN.
+    /// Empty selects the first routable accepted contact.
+    #[serde(default)]
+    pub exit_peer_id: String,
+    /// Optional `vless://` or `trojan://` TLS upstream link
+    /// used by this exit node (SNI from the link; empty =
+    /// direct connections).
+    #[serde(default)]
+    pub proxy_link: String,
+    /// One-time migration marker for the default-on mesh
+    /// exit settings (see [`load_extra_settings`]).
+    #[serde(default)]
+    pub mesh_exit_defaults_migrated: bool,
+}
+
+fn default_mesh_exit_on() -> bool {
+    true
 }
 
 fn default_endpoint_exchange_share() -> bool {
@@ -3266,6 +3297,11 @@ impl Default for ExtraSettings {
             presence_note: String::new(),          // slice10
             presence_note_share: false,            // slice10
             endpoint_exchange_share: true,         // slice10
+            volunteer_exit: true,
+            use_exit_node: true,
+            exit_peer_id: String::new(),
+            proxy_link: String::new(),
+            mesh_exit_defaults_migrated: true,
         }
     }
 }
@@ -3381,6 +3417,16 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
         settings.use_peer_help = true;
         settings.peer_relay_defaults_migrated = true;
     }
+    // Mesh-exit-defaults migration: exit use and offering are
+    // on by default now, so a settings file saved before those
+    // fields existed is migrated on once; the marker keeps
+    // every later explicit opt-out.
+    let pre_mesh_exit_file = !settings.mesh_exit_defaults_migrated;
+    if pre_mesh_exit_file {
+        settings.volunteer_exit = true;
+        settings.use_exit_node = true;
+        settings.mesh_exit_defaults_migrated = true;
+    }
     // slice15 R4 legacy-choice migration, independently per
     // marker: a key absent from a stored file means that
     // value predates markers and was what the user was
@@ -3420,6 +3466,7 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
     if pre_dht_file
         || pre_stun_default_file
         || pre_peer_relay_file
+        || pre_mesh_exit_file
         || pre_seed_marker_file
         || seed_changed
         || legacy
@@ -19211,20 +19258,32 @@ pub fn start_mesh_vpn(
     tun_fd: std::os::unix::io::RawFd,
     peers: &[(String, Vec<u8>)],
 ) -> Result<std::net::Ipv4Addr, String> {
-    // Bounded: the TUN loop drops+counts when full instead
-    // of queueing sealed packets without bound behind the
-    // serial forwarder below.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<mesh_vpn_app::VpnOutboundDatagram>(256);
-    let vpn = mesh_vpn_app::MeshVpnLoop::start(&state.local_peer_id, tun_fd, tx)?;
-    for (peer_id, secret) in peers {
-        // Mesh VPN routes are accepted-contact only: a TUN
-        // route is far more trust than a message.
+    let exit_config = mesh_vpn_app::exit_config_from_settings(state)?;
+    // Mesh VPN routes are accepted-contact only: a TUN route
+    // is far more trust than a message. Validate every peer
+    // before starting the loop so a rejected peer never
+    // leaves a half-started VPN.
+    for (peer_id, _) in peers {
         if !peer_is_accepted_contact(state, peer_id) {
             return Err(format!(
                 "mesh VPN peer {peer_id} is not an accepted contact"
             ));
         }
-        vpn.add_peer(peer_id, secret, aether_media::vpn::VpnPeerPolicy::default())?;
+    }
+    let ids: Vec<&str> = peers.iter().map(|(peer_id, _)| peer_id.as_str()).collect();
+    // Bounded: the TUN loop drops+counts when full instead
+    // of queueing sealed packets without bound behind the
+    // serial forwarder below.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<mesh_vpn_app::VpnOutboundDatagram>(256);
+    let vpn = mesh_vpn_app::MeshVpnLoop::start(
+        &state.local_peer_id,
+        tun_fd,
+        tx,
+        exit_config.clone(),
+    )?;
+    for (peer_id, secret) in peers {
+        let policy = mesh_vpn_app::route_policy(&exit_config, peer_id, &ids);
+        vpn.add_peer(peer_id, secret, policy)?;
     }
     let own_vip = vpn.own_vip();
     if let Ok(mut guard) = state.mesh_vpn.lock() {
@@ -41163,6 +41222,27 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             |_| default_endpoint_exchange_share(),
             |guard| guard.endpoint_exchange_share,
         ),
+        // Mesh-exit settings persist on their own callbacks; a
+        // Settings save must preserve them. Saving Settings is
+        // an explicit choice, so the default-on migration
+        // marker stays set.
+        volunteer_exit: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.volunteer_exit),
+        use_exit_node: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.use_exit_node),
+        exit_peer_id: state
+            .extra_settings
+            .lock()
+            .map_or_else(String::new, |guard| guard.exit_peer_id.clone()),
+        proxy_link: state
+            .extra_settings
+            .lock()
+            .map_or_else(String::new, |guard| guard.proxy_link.clone()),
+        mesh_exit_defaults_migrated: true,
     };
     save_extra_settings(&state.store, &state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -42246,6 +42326,11 @@ mod tests {
             presence_note: "busy".to_string(),
             presence_note_share: true,
             endpoint_exchange_share: false,
+            volunteer_exit: true,
+            use_exit_node: true,
+            exit_peer_id: "peer-exit".to_string(),
+            proxy_link: "trojan://pw@proxy.example:443?sni=proxy.example".to_string(),
+            mesh_exit_defaults_migrated: true,
         };
         let store = test_store(dir.path(), "extra.redb");
         save_extra_settings(&store, dir.path(), &settings).unwrap();
@@ -42295,6 +42380,11 @@ mod tests {
         assert!(!parsed.dht_notice_pending);
         // slice2: no only-accepted key either: off default.
         assert!(!parsed.only_accepted_contacts);
+        // Mesh exit defaults are on when absent from old files.
+        assert!(parsed.volunteer_exit);
+        assert!(parsed.use_exit_node);
+        assert!(parsed.exit_peer_id.is_empty());
+        assert!(parsed.proxy_link.is_empty());
         // No `language` key either: English default, BN opt-in.
         assert_eq!(parsed.language, "en");
         assert_eq!(settings.language, "bn");
@@ -42370,6 +42460,11 @@ mod tests {
         assert!(migrated.use_stun, "pre-change STUN off must migrate on");
         assert_eq!(stored["use_stun"], true);
         assert_eq!(stored["stun_default_migrated"], true);
+        // Mesh exit defaults migrate on once with the marker.
+        assert!(migrated.volunteer_exit && migrated.use_exit_node);
+        assert_eq!(stored["volunteer_exit"], true);
+        assert_eq!(stored["use_exit_node"], true);
+        assert_eq!(stored["mesh_exit_defaults_migrated"], true);
         // Explicit opt-out after the change: respected, no notice.
         let dir = temp_dir();
         std::fs::write(

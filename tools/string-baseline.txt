@@ -583,6 +583,13 @@ media-quality-note
 media-quality-original
 media-quality-standard
 members-hint
+mesh-exit-use
+mesh-exit-use-note
+mesh-exit-volunteer
+mesh-exit-volunteer-note
+mesh-proxy-link
+mesh-proxy-link-note
+mesh-proxy-save
 mesh-vpn-heading
 mesh-vpn-note
 mesh-vpn-peers-heading
