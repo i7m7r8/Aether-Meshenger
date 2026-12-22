@@ -19275,12 +19275,8 @@ pub fn start_mesh_vpn(
     // of queueing sealed packets without bound behind the
     // serial forwarder below.
     let (tx, rx) = std::sync::mpsc::sync_channel::<mesh_vpn_app::VpnOutboundDatagram>(256);
-    let vpn = mesh_vpn_app::MeshVpnLoop::start(
-        &state.local_peer_id,
-        tun_fd,
-        tx,
-        exit_config.clone(),
-    )?;
+    let vpn =
+        mesh_vpn_app::MeshVpnLoop::start(&state.local_peer_id, tun_fd, tx, exit_config.clone())?;
     for (peer_id, secret) in peers {
         let policy = mesh_vpn_app::route_policy(&exit_config, peer_id, &ids);
         vpn.add_peer(peer_id, secret, policy)?;

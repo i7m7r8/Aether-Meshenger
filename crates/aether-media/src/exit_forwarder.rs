@@ -596,9 +596,8 @@ impl ExitForwarder {
         }
         let fin_end = seq.wrapping_add(payload.len() as u32);
         let send_fin = flags & TCP_FIN != 0 && !conn.client_fin && fin_end == conn.rcv_nxt;
-        let duplicate_fin = flags & TCP_FIN != 0
-            && conn.client_fin
-            && fin_end.wrapping_add(1) == conn.rcv_nxt;
+        let duplicate_fin =
+            flags & TCP_FIN != 0 && conn.client_fin && fin_end.wrapping_add(1) == conn.rcv_nxt;
         if send_fin {
             // FIN occupies the sequence number after its payload.
             conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
@@ -806,8 +805,7 @@ fn udp_direct_reader_loop(
         match socket.recv(&mut buf) {
             Ok(read) => {
                 last = Instant::now();
-                let reply =
-                    build_udp_ipv4(dst_ip, dst_port, client_ip, client_port, &buf[..read]);
+                let reply = build_udp_ipv4(dst_ip, dst_port, client_ip, client_port, &buf[..read]);
                 sink.send_reply(peer_id, reply);
                 bump(&counters.udp_replies);
             }
@@ -840,19 +838,15 @@ fn udp_proxy_flow_loop(
     dst_ip: Ipv4Addr,
     dst_port: u16,
 ) {
-    let mut stream = match link.connect_stream_udp(
-        &dst_ip.to_string(),
-        dst_port,
-        None,
-        EXIT_CONNECT_TIMEOUT,
-    ) {
-        Ok(stream) => stream,
-        Err(_) => {
-            bump(&counters.failed);
-            alive.store(false, Ordering::Relaxed);
-            return;
-        }
-    };
+    let mut stream =
+        match link.connect_stream_udp(&dst_ip.to_string(), dst_port, None, EXIT_CONNECT_TIMEOUT) {
+            Ok(stream) => stream,
+            Err(_) => {
+                bump(&counters.failed);
+                alive.store(false, Ordering::Relaxed);
+                return;
+            }
+        };
     stream.set_read_timeout(Some(RELAY_POLL));
     let mut last = Instant::now();
     while alive.load(Ordering::Relaxed) {
@@ -1167,8 +1161,7 @@ fn tcp_reader_loop(
                 };
                 let now = Instant::now();
                 if now.duration_since(conn.last_retransmit) >= TCP_RETRANSMIT_AFTER {
-                    let segments: Vec<SentSeg> =
-                        conn.unacked.iter().take(4).cloned().collect();
+                    let segments: Vec<SentSeg> = conn.unacked.iter().take(4).cloned().collect();
                     let ack = conn.rcv_nxt;
                     conn.last_retransmit = now;
                     drop(conn);
@@ -1183,10 +1176,7 @@ fn tcp_reader_loop(
                             pending.flags,
                             &pending.payload,
                         );
-                        sink.send_reply(
-                            peer_id,
-                            build_ipv4_packet(dst_ip, client_ip, 6, &segment),
-                        );
+                        sink.send_reply(peer_id, build_ipv4_packet(dst_ip, client_ip, 6, &segment));
                         bump(&counters.tcp_replies);
                     }
                 } else if conn.last_activity.elapsed() > EXIT_IDLE_TIMEOUT {
@@ -1223,7 +1213,8 @@ fn tcp_reader_loop(
             }
         }
     }
-    if eof && let Ok(mut conn) = shared.lock()
+    if eof
+        && let Ok(mut conn) = shared.lock()
         && !conn.fin_sent
         && !conn.reset
     {

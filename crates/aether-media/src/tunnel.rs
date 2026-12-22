@@ -211,11 +211,10 @@ impl Address {
             return Ok((Self::V6(Ipv6Addr::from(raw)), 16));
         }
         if kind == domain_type {
-            let len = usize::from(
-                *buf.first().ok_or_else(|| {
+            let len =
+                usize::from(*buf.first().ok_or_else(|| {
                     TunnelError::InvalidRequest("truncated domain length".into())
-                })?,
-            );
+                })?);
             let raw = buf
                 .get(1..1 + len)
                 .ok_or_else(|| TunnelError::InvalidRequest("truncated domain".into()))?;
@@ -280,9 +279,9 @@ impl ProxyLink {
         };
         let (body, fragment) = rest.split_once('#').map_or((rest, ""), |(b, f)| (b, f));
         let (authority, query) = body.split_once('?').map_or((body, ""), |(a, q)| (a, q));
-        let (credential_raw, host_port) = authority.split_once('@').ok_or_else(|| {
-            TunnelError::InvalidLink("missing credential@host:port".into())
-        })?;
+        let (credential_raw, host_port) = authority
+            .split_once('@')
+            .ok_or_else(|| TunnelError::InvalidLink("missing credential@host:port".into()))?;
         if credential_raw.is_empty() {
             return Err(TunnelError::InvalidLink("empty credential".into()));
         }
@@ -541,7 +540,9 @@ pub fn parse_vless_request(buf: &[u8]) -> Result<VlessRequest, TunnelError> {
     let (address, consumed) = Address::decode(kind, &buf[cursor..], 2, 3)?;
     cursor += consumed;
     if cursor > buf.len() {
-        return Err(TunnelError::InvalidRequest("truncated VLESS address".into()));
+        return Err(TunnelError::InvalidRequest(
+            "truncated VLESS address".into(),
+        ));
     }
     Ok(VlessRequest {
         uuid,
@@ -656,7 +657,9 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// [`TunnelError::InvalidRequest`] for truncated/malformed requests.
 pub fn parse_trojan_request(password: &str, buf: &[u8]) -> Result<TrojanRequest, TunnelError> {
     if buf.len() < 56 + 2 + 1 + 1 + 2 + 2 {
-        return Err(TunnelError::InvalidRequest("truncated Trojan header".into()));
+        return Err(TunnelError::InvalidRequest(
+            "truncated Trojan header".into(),
+        ));
     }
     let expected = trojan_auth_hash(password);
     let authenticated = constant_time_eq(&buf[..56], expected.as_bytes());
@@ -938,10 +941,12 @@ pub fn accept_tls_server(
                         )));
                     }
                 }
-                let conn = accepted.into_connection(config).map_err(|(error, mut alert)| {
-                    let _ = alert.write_all(&mut tcp);
-                    TunnelError::Tls(error.to_string())
-                })?;
+                let conn = accepted
+                    .into_connection(config)
+                    .map_err(|(error, mut alert)| {
+                        let _ = alert.write_all(&mut tcp);
+                        TunnelError::Tls(error.to_string())
+                    })?;
                 let mut stream = StreamOwned::new(conn, tcp);
                 stream
                     .conn
@@ -992,13 +997,7 @@ impl ProxyStream {
         pinned_cert: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Self, TunnelError> {
-        let mut stream = connect_tls_tcp(
-            &link.host,
-            link.port,
-            &link.sni,
-            pinned_cert,
-            timeout,
-        )?;
+        let mut stream = connect_tls_tcp(&link.host, link.port, &link.sni, pinned_cert, timeout)?;
         let _ = stream.sock.set_read_timeout(Some(timeout));
         let _ = stream.sock.set_write_timeout(Some(timeout));
         let header = match link.protocol {
@@ -1037,13 +1036,7 @@ impl ProxyStream {
         pinned_cert: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Self, TunnelError> {
-        let mut stream = connect_tls_tcp(
-            &link.host,
-            link.port,
-            &link.sni,
-            pinned_cert,
-            timeout,
-        )?;
+        let mut stream = connect_tls_tcp(&link.host, link.port, &link.sni, pinned_cert, timeout)?;
         let _ = stream.sock.set_read_timeout(Some(timeout));
         let _ = stream.sock.set_write_timeout(Some(timeout));
         let header = match link.protocol {
@@ -1250,9 +1243,7 @@ mod tests {
         ));
         let no_uuid = ProxyLink::parse("vless://not-a-uuid@proxy.example:443");
         assert!(matches!(no_uuid, Err(TunnelError::InvalidLink(_))));
-        let insecure = format!(
-            "vless://{UUID}@proxy.example:443?security=tls&allowInsecure=1"
-        );
+        let insecure = format!("vless://{UUID}@proxy.example:443?security=tls&allowInsecure=1");
         assert!(matches!(
             ProxyLink::parse(&insecure),
             Err(TunnelError::InvalidLink(_))
@@ -1328,12 +1319,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let _ = accept_tls_server(
-                stream,
-                server,
-                Some(&["sni.test"]),
-                Duration::from_secs(5),
-            );
+            let _ = accept_tls_server(stream, server, Some(&["sni.test"]), Duration::from_secs(5));
         });
         // Wrong SNI: server sees the ClientHello SNI and rejects
         // before the handshake can finish.
@@ -1354,12 +1340,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let _ = accept_tls_server(
-                stream,
-                server,
-                Some(&["sni.test"]),
-                Duration::from_secs(5),
-            );
+            let _ = accept_tls_server(stream, server, Some(&["sni.test"]), Duration::from_secs(5));
         });
         let result = connect_tls_tcp(
             &addr.ip().to_string(),
@@ -1414,12 +1395,7 @@ mod tests {
             name: String::new(),
         };
         let mut stream = link
-            .connect_stream_tcp(
-                "1.2.3.4",
-                80,
-                Some(&cert),
-                Duration::from_secs(5),
-            )
+            .connect_stream_tcp("1.2.3.4", 80, Some(&cert), Duration::from_secs(5))
             .unwrap();
         stream.write_all(b"ping through vless").unwrap();
         stream.flush().unwrap();
@@ -1470,12 +1446,7 @@ mod tests {
             name: String::new(),
         };
         let mut stream = link
-            .connect_stream_tcp(
-                "example.com",
-                443,
-                Some(&cert),
-                Duration::from_secs(5),
-            )
+            .connect_stream_tcp("example.com", 443, Some(&cert), Duration::from_secs(5))
             .unwrap();
         stream.write_all(b"hello trojan").unwrap();
         stream.flush().unwrap();

@@ -312,8 +312,7 @@ impl ExitReplySink for LoopExitSink {
                     guard.stats.exit_replies = guard.stats.exit_replies.saturating_add(1);
                 }
                 Err(TrySendError::Full(_)) => {
-                    guard.stats.outbound_dropped =
-                        guard.stats.outbound_dropped.saturating_add(1);
+                    guard.stats.outbound_dropped = guard.stats.outbound_dropped.saturating_add(1);
                 }
                 Err(TrySendError::Disconnected(_)) => {
                     guard.stats.exit_dropped = guard.stats.exit_dropped.saturating_add(1);
@@ -405,10 +404,7 @@ impl MeshVpnLoop {
                 inner: weak.clone(),
                 outbound: outbound.clone(),
             });
-            let forwarder = Arc::new(ExitForwarder::new(
-                exit_config.proxy_link.clone(),
-                sink,
-            ));
+            let forwarder = Arc::new(ExitForwarder::new(exit_config.proxy_link.clone(), sink));
             Mutex::new(Inner {
                 core,
                 stats: VpnLoopStats::default(),
@@ -544,12 +540,13 @@ impl MeshVpnLoop {
         for peer in desired {
             let fingerprint = secret_fingerprint(&peer.secret);
             let policy = route_policy_for(&inner.exit_config, &peer.peer_id, chosen.as_deref());
-            let unchanged = inner
-                .routes
-                .get(&peer.peer_id)
-                .is_some_and(|(current, current_policy)| {
-                    *current == fingerprint && *current_policy == policy
-                });
+            let unchanged =
+                inner
+                    .routes
+                    .get(&peer.peer_id)
+                    .is_some_and(|(current, current_policy)| {
+                        *current == fingerprint && *current_policy == policy
+                    });
             if unchanged {
                 continue;
             }
@@ -1848,10 +1845,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
         );
         return;
     }
-    match crate::android::start_mesh_vpn_service(
-        &own_vip.to_string(),
-        exit_config.use_exit_node,
-    ) {
+    match crate::android::start_mesh_vpn_service(&own_vip.to_string(), exit_config.use_exit_node) {
         MeshVpnServiceStart::Started => {}
         MeshVpnServiceStart::ConsentRequested => {
             if !set_phase_if_current(generation, MeshVpnPhase::AwaitingConsent) {
@@ -2383,8 +2377,12 @@ mod tests {
         // is refused, never routed on.
         let file = tempfile::NamedTempFile::new().unwrap();
         let (tx, _rx) = std::sync::mpsc::sync_channel::<VpnOutboundDatagram>(1);
-        let result =
-            MeshVpnLoop::start("alice-file", file.as_raw_fd(), tx, MeshVpnExitConfig::default());
+        let result = MeshVpnLoop::start(
+            "alice-file",
+            file.as_raw_fd(),
+            tx,
+            MeshVpnExitConfig::default(),
+        );
         assert!(result.is_err(), "regular file must not start a VPN loop");
     }
 
