@@ -2158,6 +2158,14 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn update_message_status(&self, id: &str, status: &str) -> Result<bool> {
+        fn rank(value: &str) -> u8 {
+            match value {
+                "sent" => 1,
+                "delivered" => 2,
+                "read" => 3,
+                _ => 0,
+            }
+        }
         if !matches!(status, "queued" | "sent" | "delivered" | "read" | "failed") {
             return Ok(false);
         }
@@ -2173,14 +2181,6 @@ impl Store {
         };
         // Compare and write under the same transaction. A delayed
         // send result must not overwrite a newer delivery receipt.
-        fn rank(value: &str) -> u8 {
-            match value {
-                "sent" => 1,
-                "delivered" => 2,
-                "read" => 3,
-                _ => 0,
-            }
-        }
         if rank(status) < rank(&record.status) {
             return Ok(true);
         }
@@ -3383,6 +3383,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error on an unknown table or a write failure.
+    // Keep restore validation and writes together in one atomic transaction.
+    #[allow(clippy::too_many_lines)]
     pub fn import_all_tables(
         &self,
         tables: &BTreeMap<String, Vec<(String, serde_json::Value)>>,
