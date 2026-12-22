@@ -807,16 +807,23 @@ impl MessagingSession {
             .handshake_lock
             .lock()
             .map_err(|e| anyhow::anyhow!("handshake lock poisoned: {e}"))?;
+        // Lock both halves before mutating either (same
+        // store -> persist order as `with_prekey_store` /
+        // `persist_prekey_snapshot`, so no lock inversion):
+        // a poisoned persist lock must not leave a new store
+        // installed behind the old (or no) persist callback,
+        // and a concurrent `with_prekey_store` must never
+        // persist the new store's snapshot through the old
+        // callback. On error nothing is installed.
         let mut guard = self
             .prekey_store
             .lock()
             .map_err(|e| anyhow::anyhow!("prekey store lock poisoned: {e}"))?;
-        *guard = Some(store);
-        drop(guard);
         let mut persist_guard = self
             .prekey_persist
             .lock()
             .map_err(|e| anyhow::anyhow!("prekey persist lock poisoned: {e}"))?;
+        *guard = Some(store);
         *persist_guard = Some(persist);
         Ok(())
     }
@@ -2412,10 +2419,11 @@ impl MessagingSession {
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         self.persist_message(&message, DeliveryStatus::Queued)?;
-        self.queue
-            .lock()
-            .map_err(|e| lock_error(&e))?
-            .enqueue(message);
+        // Already persisted Queued: a poisoned in-memory queue
+        // lock must not error the send (the caller would mint a
+        // duplicate copy) — the store-driven flush still finds
+        // the row. `queue_message` is that best-effort enqueue.
+        self.queue_message(message);
         Ok(bytes)
     }
 
@@ -2511,12 +2519,23 @@ impl MessagingSession {
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         self.persist_message(&message, DeliveryStatus::Queued)?;
+        // Enqueue BEFORE the transport attempt, drop only after
+        // it (and the Sent mark) succeeds: a dial failure — or
+        // the caller timing this future out mid-dial, cancelling
+        // it — used to leave the row Queued in the store but
+        // absent from the in-memory retry queue, so
+        // `queued_count` (pending-outbound / urgent signals)
+        // under-reported and only the periodic store flush
+        // could ever retry it. Same id on retry; the receiver
+        // dedupes if the cancelled attempt did land.
+        self.queue_message(message.clone());
         if user_initiated {
             node.send_to_user(addr, &bytes).await?;
         } else {
             node.send_to(addr, &bytes).await?;
         }
         self.mark_status(&message.id, DeliveryStatus::Sent)?;
+        let _ = self.drop_queued(message.id);
         Ok(())
     }
 
@@ -2524,8 +2543,13 @@ impl MessagingSession {
     /// (same id, same body) over a live node, and mark it Sent.
     /// This is the offline-queue flush path: the message is NOT
     /// re-persisted as a new message, so no duplicate appears in
-    /// history. The caller drops the message from the in-memory
-    /// queue (see [`MessagingSession::drop_queued`]) on success.
+    /// history. On success this drops the message from the
+    /// in-memory queue itself (a caller's own
+    /// [`MessagingSession::drop_queued`] then no-ops); on
+    /// failure or cancellation a still-Queued row is (re-)queued
+    /// in memory, so a store-rebuilt flush candidate is never
+    /// invisible to `queued_count` between attempts. A row
+    /// already Sent (unreceipted resend) is not re-queued.
     ///
     /// # Errors
     ///
@@ -2539,10 +2563,18 @@ impl MessagingSession {
         message: &Message,
     ) -> Result<()> {
         let peer_id = addr.id.to_string();
+        let still_queued = self
+            .store
+            .get_message(&message.id.to_string())?
+            .is_none_or(|record| record.status == "queued");
+        if still_queued {
+            self.queue_message(message.clone());
+        }
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         node.send_to(addr, &bytes).await?;
         self.mark_status(&message.id, DeliveryStatus::Sent)?;
+        let _ = self.drop_queued(message.id);
         Ok(())
     }
 
@@ -2580,6 +2612,13 @@ impl MessagingSession {
     }
 
     /// Send a handshake frame to a peer over a live node.
+    /// A handshake is always first-contact / user intent
+    /// (initiate, respond, or glare re-send), never background
+    /// plumbing, so it forces past reconnect backoff via
+    /// [`Node::send_handshake_user`]: the background variant
+    /// let a stale backoff from an earlier failed dial strand
+    /// the very handshake that would have cleared it, and the
+    /// contact request / queued mail behind it never left.
     ///
     /// # Errors
     ///
@@ -2590,7 +2629,7 @@ impl MessagingSession {
         addr: EndpointAddr,
         frame: &HandshakeFrame,
     ) -> Result<()> {
-        node.send_handshake(addr, frame).await?;
+        node.send_handshake_user(addr, frame).await?;
         Ok(())
     }
 
@@ -3436,14 +3475,18 @@ impl MessagingSession {
         conversation_id: Uuid,
     ) -> Result<PinStateFrame> {
         let frame = crate::pins::current_pin_state(&self.store, conversation_id)?;
-        if let Ok(mut watermarks) = self.pin_watermarks.lock() {
-            let entry = watermarks.entry(conversation_id).or_insert(0);
-            *entry = (*entry).max(frame.updated_millis);
-        }
         let peer_id = addr.id.to_string();
         let envelope = Envelope::for_pin_state(self.local_peer_id.clone(), frame.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         node.send_to(addr, &bytes).await?;
+        // Watermark only once the frame actually left: advancing
+        // it before encrypt/send let a failed attempt poison the
+        // replay guard, dropping the peer's next (older-stamped)
+        // pin list even though ours never reached them.
+        if let Ok(mut watermarks) = self.pin_watermarks.lock() {
+            let entry = watermarks.entry(conversation_id).or_insert(0);
+            *entry = (*entry).max(frame.updated_millis);
+        }
         Ok(frame)
     }
 
@@ -4546,6 +4589,69 @@ mod tests {
         cleanup(&path_b);
     }
 
+    #[tokio::test]
+    async fn failed_or_cancelled_node_send_stays_in_retry_queue() {
+        let (store_a, path_a) = temp_store("send-fail-queue-a");
+        let (store_b, path_b) = temp_store("send-fail-queue-b");
+        let node_a = Node::bind_local().await.unwrap();
+        let node_b = Node::bind_local().await.unwrap();
+        let a_id = node_a.id().to_string();
+        let b_id = node_b.id().to_string();
+        let b_addr = node_b.addr();
+        let identity_a = Identity::generate();
+        let identity_b = Identity::generate();
+        let session_a = MessagingSession::new(a_id.clone(), Arc::clone(&store_a));
+        let session_b = MessagingSession::new(b_id.clone(), Arc::clone(&store_b));
+        session_a.set_local_identity(&identity_a).unwrap();
+        session_b.set_local_identity(&identity_b).unwrap();
+        let frame1 = session_a
+            .establish_session(
+                &b_id,
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let frame2 = session_b
+            .accept_session(
+                &a_id,
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        session_a
+            .complete_session(&b_id, &identity_b.signing_public(), &frame2)
+            .unwrap();
+        let conv = session_a.create_direct_conversation(&b_id, "chat").unwrap();
+        // Peer gone before the send: the dial fails outright or
+        // the caller's timeout cancels it mid-dial — either way
+        // the persisted Queued row must also sit in the
+        // in-memory retry queue (same id, same body), never
+        // store-only where `queued_count` cannot see it.
+        node_b.shutdown().await.unwrap();
+        let sent = timeout(
+            Duration::from_secs(3),
+            session_a.send_via_node(&node_a, b_addr, conv.id, "are you there"),
+        )
+        .await;
+        assert!(
+            !matches!(sent, Ok(Ok(()))),
+            "send to a shut-down peer must not report success"
+        );
+        assert_eq!(session_a.queued_count(), 1);
+        let queued = session_a.queued_messages();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text_body(), Some("are you there"));
+        assert_eq!(stored_status(&session_a, conv.id, queued[0].id), "queued");
+        node_a.shutdown().await.unwrap();
+        drop(session_a);
+        drop(session_b);
+        drop(store_a);
+        drop(store_b);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
     fn stored_status(session: &MessagingSession, conv: Uuid, id: Uuid) -> String {
         session
             .history(conv)
@@ -5473,7 +5579,9 @@ mod tests {
         let mut prekeys = PrekeyStore::new(&identity_b, now);
         let bundle = prekeys.bundle(&identity_b, now, 3).unwrap();
         assert_eq!(bundle.one_time_prekeys.len(), 3);
-        session_b.set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}));
+        session_b
+            .set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}))
+            .expect("installing the prekey store must succeed");
         let prekey = encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
         let frame1 = session_a
             .establish_session_with_prekey(
@@ -5859,16 +5967,27 @@ mod tests {
             .complete_session("bob", &identity_b.signing_public(), &respond)
             .unwrap();
         assert!(session_a.has_session("bob") && session_b.has_session("alice"));
+        // Typed, not just `is_err`: a Transient/Invalid here
+        // would mask a glare-bookkeeping regression and could
+        // make the caller retry a frame that must be dropped.
+        let err = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap_err();
         assert!(
-            session_a
-                .accept_session(
-                    "bob",
-                    &identity_b.kem_public(),
-                    &identity_b.signing_public(),
-                    &initiate_b,
-                )
-                .is_err(),
-            "refused Initiate after convergence must not reinstall"
+            matches!(
+                &err,
+                crate::MessagingError::GlareConverged { peer_id } if peer_id == "bob"
+            ),
+            "refused Initiate after convergence must be typed GlareConverged, got: {err:?}"
+        );
+        assert_eq!(
+            err.handshake_failure_class(),
+            crate::HandshakeFailureClass::ReplayConverged
         );
         let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
         assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
@@ -6210,7 +6329,9 @@ mod tests {
             crate::HandshakeFailureClass::Transient
         );
         assert!(!session_b.has_session("alice"));
-        session_b.set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}));
+        session_b
+            .set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}))
+            .expect("installing the prekey store must succeed");
         let respond = session_b
             .accept_session(
                 "alice",
@@ -6234,7 +6355,9 @@ mod tests {
         let now = now_millis();
         let mut prekeys = PrekeyStore::new(&identity_b, now);
         let bundle = prekeys.bundle(&identity_b, now, 3).unwrap();
-        session_b.set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}));
+        session_b
+            .set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}))
+            .expect("installing the prekey store must succeed");
         // Two distinct Initiates encapsulating to the same
         // one-time prekey: the first accept consumes it, the
         // second trial-decapsulates against a missing secret.

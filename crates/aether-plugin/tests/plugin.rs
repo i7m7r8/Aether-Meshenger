@@ -415,12 +415,14 @@ fn unknown_import_disables_and_bad_host_pointers_are_refused() {
             data: standard_data(),
         };
         let bytes = package(&keypair, SEND_CAPS, &guest);
-        let mut registry = registry();
-        registry.install(&bytes, false, 1000).unwrap();
-        registry
+        // Not `registry`: the outer binding of that name
+        // shadows the `registry()` constructor fn (E0618).
+        let mut fuzz_registry = registry();
+        fuzz_registry.install(&bytes, false, 1000).unwrap();
+        fuzz_registry
             .set_enabled("org.example.test", true, 1000)
             .unwrap();
-        registry
+        fuzz_registry
             .grant(
                 "org.example.test",
                 PluginCapability::ChatSend,
@@ -429,7 +431,7 @@ fn unknown_import_disables_and_bad_host_pointers_are_refused() {
                 1000,
             )
             .unwrap();
-        let outcome = registry
+        let outcome = fuzz_registry
             .run_event("org.example.test", &event, 1000)
             .unwrap();
         assert_eq!(outcome.guest_status, -3, "ptr={ptr} len={len}");

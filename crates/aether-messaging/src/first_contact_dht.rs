@@ -1753,7 +1753,9 @@ mod tests {
         session_a.set_local_identity(&alice).unwrap();
         session_b.set_local_identity(&bob).unwrap();
         let (bob_prekeys, bob_bundle) = signed_only_bundle(&bob);
-        session_b.set_prekey_store(bob_prekeys, Arc::new(|_| {}));
+        session_b
+            .set_prekey_store(bob_prekeys, Arc::new(|_| {}))
+            .expect("installing the prekey store must succeed");
 
         // Bob's identity record, fetched/verified by Alice from
         // the invite fingerprint alone.
