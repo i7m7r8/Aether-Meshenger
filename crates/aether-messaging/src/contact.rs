@@ -1243,7 +1243,7 @@ mod tests {
         let mut book = seed(ContactState::Accepted, req, conv);
         let outcome =
             book.apply_remote_frame_canonical("alice-tablet", "alice", &sibling_request(req, conv));
-        assert!(matches!(outcome, ContactOutcome::Ignored { peer_id, .. } if peer_id == "alice"));
+        assert!(matches!(&outcome, ContactOutcome::Ignored { peer_id, .. } if peer_id == "alice"));
         assert!(
             book.get("alice-tablet").is_none(),
             "no spurious device entry"
@@ -1255,7 +1255,7 @@ mod tests {
             "alice",
             &sibling_request(req2, conv2),
         );
-        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert!(matches!(&outcome, ContactOutcome::Ignored { .. }));
         assert!(book.get("alice-tablet").is_none());
         assert_eq!(
             book.get("alice").and_then(|e| e.peer_request_id),
@@ -1268,7 +1268,7 @@ mod tests {
         let mut book = seed(ContactState::PendingIncoming, req, conv);
         let outcome =
             book.apply_remote_frame_canonical("alice-tablet", "alice", &sibling_request(req, conv));
-        assert!(matches!(outcome, ContactOutcome::Ignored { peer_id, .. } if peer_id == "alice"));
+        assert!(matches!(&outcome, ContactOutcome::Ignored { peer_id, .. } if peer_id == "alice"));
         assert!(book.get("alice-tablet").is_none());
         assert_eq!(book.state("alice"), Some(ContactState::PendingIncoming));
         assert_eq!(book.pending_incoming().len(), 1);
@@ -1282,7 +1282,7 @@ mod tests {
             &sibling_request(req2, conv2),
         );
         assert!(
-            matches!(outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"),
+            matches!(&outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"),
             "crossed accept must land, got {outcome:?}"
         );
         assert!(book.get("alice-tablet").is_none());
@@ -1294,7 +1294,7 @@ mod tests {
         let mut book = seed(ContactState::Declined, req, conv);
         let outcome =
             book.apply_remote_frame_canonical("alice-tablet", "alice", &sibling_request(req, conv));
-        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert!(matches!(&outcome, ContactOutcome::Ignored { .. }));
         assert!(book.get("alice-tablet").is_none());
         assert_eq!(book.state("alice"), Some(ContactState::Declined));
         let outcome = book.apply_remote_frame_canonical(
@@ -1303,7 +1303,7 @@ mod tests {
             &sibling_request(req2, conv2),
         );
         assert!(
-            matches!(outcome, ContactOutcome::RequestReceived { peer_id } if peer_id == "alice")
+            matches!(&outcome, ContactOutcome::RequestReceived { peer_id } if peer_id == "alice")
         );
         assert!(book.get("alice-tablet").is_none());
         assert_eq!(book.state("alice"), Some(ContactState::PendingIncoming));
@@ -1315,7 +1315,7 @@ mod tests {
             "alice",
             &sibling_request(req2, conv2),
         );
-        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert!(matches!(&outcome, ContactOutcome::Ignored { .. }));
         assert!(book.get("alice-tablet").is_none());
         assert_eq!(book.state("alice"), Some(ContactState::Blocked));
 
@@ -1325,7 +1325,7 @@ mod tests {
         let mut forged = sibling_request(req2, conv2);
         forged.peer_id = "mallory".into();
         let outcome = book.apply_remote_frame_canonical("alice-tablet", "alice", &forged);
-        assert!(matches!(outcome, ContactOutcome::Ignored { .. }));
+        assert!(matches!(&outcome, ContactOutcome::Ignored { .. }));
         assert_eq!(book.state("alice"), Some(ContactState::PendingOutgoing));
         assert!(book.get("alice-tablet").is_none());
         assert!(book.get("mallory").is_none());
@@ -1341,7 +1341,7 @@ mod tests {
             "alice",
             &sibling_request(req2, conv2),
         );
-        assert!(matches!(outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"));
+        assert!(matches!(&outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"));
         assert!(book.get("alice-tablet").is_none(), "device entry migrated");
         assert_eq!(book.state("alice"), Some(ContactState::Accepted));
     }
