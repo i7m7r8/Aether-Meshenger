@@ -69,29 +69,32 @@ const FILE_KEY_AAD: &[u8] = b"aether identity v1";
 /// a passphrase test must never see a keychain key (on a machine with
 /// a keychain, a file created under a keychain key cannot be opened
 /// with a passphrase), and a keychain test must never see another
-/// run's entry.
-#[derive(Clone, Copy)]
-// `Disabled` and `Scoped` are only constructed by the `#[cfg(test)]`
-// helpers below, so non-test builds would otherwise warn dead code.
-#[cfg_attr(not(test), expect(dead_code))]
-enum KeychainScope<'a> {
+/// run's entry. They are `#[cfg(test)]`-only — compiled out of
+/// production builds entirely, not merely unused there — so no
+/// production caller can bypass the keychain or point the identity
+/// key at an arbitrary keychain entry.
+enum KeychainScope {
     /// The production entry: service `"aether"`, account
     /// `"identity-key"`.
     Default,
     /// Do not consult the OS keychain at all; the passphrase is the
     /// only key source.
+    #[cfg(test)]
     Disabled,
     /// A caller-supplied service/account pair.
-    Scoped { service: &'a str, account: &'a str },
+    #[cfg(test)]
+    Scoped { service: String, account: String },
 }
 
-impl<'a> KeychainScope<'a> {
+impl KeychainScope {
     /// The service/account pair to consult, or `None` when the
     /// keychain is disabled for this operation.
-    fn entry(self) -> Option<(&'a str, &'a str)> {
+    fn entry(&self) -> Option<(&str, &str)> {
         match self {
             KeychainScope::Default => Some((SERVICE, ACCOUNT)),
+            #[cfg(test)]
             KeychainScope::Disabled => None,
+            #[cfg(test)]
             KeychainScope::Scoped { service, account } => Some((service, account)),
         }
     }
@@ -110,7 +113,7 @@ enum Keychain {
 /// Read the identity file key from the OS keychain, without creating
 /// an entry. Any failure is reported as [`Keychain::Unavailable`],
 /// except a working-but-empty keychain, which is [`Keychain::Empty`].
-fn keychain_status(scope: KeychainScope<'_>) -> Keychain {
+fn keychain_status(scope: &KeychainScope) -> Keychain {
     let Some((service, account)) = scope.entry() else {
         return Keychain::Unavailable;
     };
@@ -136,7 +139,7 @@ fn keychain_status(scope: KeychainScope<'_>) -> Keychain {
 /// store succeeded. With a disabled scope there is nowhere to store
 /// the key, so this returns `false` and the caller falls back to the
 /// passphrase-derived key.
-fn keychain_store_key(key: &[u8; 32], scope: KeychainScope<'_>) -> bool {
+fn keychain_store_key(key: &[u8; 32], scope: &KeychainScope) -> bool {
     let Some((service, account)) = scope.entry() else {
         return false;
     };
@@ -331,13 +334,20 @@ impl IdentityStore {
         service: &str,
         account: &str,
     ) -> Result<Identity> {
-        Self::load_or_create_with_scope(dir, passphrase, KeychainScope::Scoped { service, account })
+        Self::load_or_create_with_scope(
+            dir,
+            passphrase,
+            KeychainScope::Scoped {
+                service: service.to_string(),
+                account: account.to_string(),
+            },
+        )
     }
 
     fn load_or_create_with_scope(
         dir: &Path,
         passphrase: Option<&str>,
-        scope: KeychainScope<'_>,
+        scope: KeychainScope,
     ) -> Result<Identity> {
         fs::create_dir_all(dir)
             .map_err(|e| CryptoError::Other(format!("could not create identity directory: {e}")))?;
@@ -356,13 +366,13 @@ impl IdentityStore {
     fn load_existing(
         bytes: &[u8],
         passphrase: Option<&str>,
-        scope: KeychainScope<'_>,
+        scope: KeychainScope,
     ) -> Result<Identity> {
         let (salt, ciphertext) = parse_file(bytes)?;
         // The keychain key wins when it decrypts the file. When it does
         // not (for example the file was created with a passphrase before
         // a keychain became available), fall back to the passphrase.
-        if let Keychain::Key(key) = keychain_status(scope)
+        if let Keychain::Key(key) = keychain_status(&scope)
             && let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD).map(Zeroizing::new)
             && let Ok(identity) = Identity::from_bytes(&plain)
         {
@@ -390,23 +400,19 @@ impl IdentityStore {
         Identity::from_bytes(&plain)
     }
 
-    fn create_new(
-        path: &Path,
-        passphrase: Option<&str>,
-        scope: KeychainScope<'_>,
-    ) -> Result<Identity> {
+    fn create_new(path: &Path, passphrase: Option<&str>, scope: KeychainScope) -> Result<Identity> {
         let mut salt = [0u8; SALT_LEN];
         SysRng
             .try_fill_bytes(&mut salt)
             .map_err(|e| CryptoError::Other(format!("OS random source unavailable: {e}")))?;
-        let key = match keychain_status(scope) {
+        let key = match keychain_status(&scope) {
             Keychain::Key(key) => key,
             Keychain::Empty => {
                 let mut key = Zeroizing::new([0u8; 32]);
                 SysRng.try_fill_bytes(&mut *key).map_err(|e| {
                     CryptoError::Other(format!("OS random source unavailable: {e}"))
                 })?;
-                if keychain_store_key(&key, scope) {
+                if keychain_store_key(&key, &scope) {
                     key
                 } else {
                     Self::passphrase_key(passphrase, &salt)?

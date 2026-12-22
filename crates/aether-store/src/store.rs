@@ -574,7 +574,11 @@ fn body_contains_needle(body: &str, needle: &str) -> bool {
 pub struct Store {
     db: Database,
     key: std::sync::RwLock<[u8; 32]>,
-    #[expect(dead_code)]
+    /// Database file this store was opened from (see
+    /// [`Store::path`]). Retained so callers — diagnostics,
+    /// storage accounting, backup/restore checks — can ask the
+    /// store itself instead of tracking the path separately and
+    /// risking it drifting from the file actually open.
     path: PathBuf,
     /// Bumped after every successful contact write/delete
     /// and backup restore (see [`Store::contacts_generation`]).
@@ -630,6 +634,26 @@ impl Store {
         store.migrate_typo_index_v1()?;
         drop(key);
         Ok(store)
+    }
+
+    /// Path of the database file this store was opened from, as
+    /// passed to [`Store::open`] or [`Store::open_with_passphrase`]
+    /// (not canonicalised).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Current on-disk size of the database file in bytes, for
+    /// storage accounting and diagnostics. This is the file
+    /// length, so it includes any free pages redb is holding for
+    /// reuse, not just live records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be stat'ed (for
+    /// example it was deleted out from under the open store).
+    pub fn file_size_bytes(&self) -> Result<u64> {
+        Ok(std::fs::metadata(&self.path)?.len())
     }
 
     /// Open the database file and create tables, without key
@@ -3942,6 +3966,17 @@ mod tests {
             forwarded_from: None,
             expires_at_millis: None,
         }
+    }
+
+    #[test]
+    fn store_reports_its_path_and_file_size() {
+        let (_dir, path) = temp_db("path-and-size");
+        let store = Store::open(&path, zeroize::Zeroizing::new([42u8; 32])).unwrap();
+        assert_eq!(store.path(), path.as_path());
+        assert!(
+            store.file_size_bytes().unwrap() > 0,
+            "an opened store's database file must have a nonzero size"
+        );
     }
 
     #[test]
