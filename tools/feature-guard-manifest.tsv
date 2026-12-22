@@ -58,7 +58,7 @@ crates/aether-app/src/call_security_app.rs	163
 crates/aether-app/src/call_signaling_app.rs	540
 crates/aether-app/src/call_waiting_app.rs	94
 crates/aether-app/src/calls_app.rs	701
-crates/aether-app/src/capabilities_app.rs	69
+crates/aether-app/src/capabilities_app.rs	91
 crates/aether-app/src/changelog_app.rs	65
 crates/aether-app/src/channel_app.rs	219
 crates/aether-app/src/channel_dht_app.rs	258

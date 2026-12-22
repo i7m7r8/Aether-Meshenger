@@ -794,7 +794,6 @@ fn safe_story_ext(file_name: &str, fallback: &str) -> String {
 ///
 /// Returns an error when stories are hidden, the file is not
 /// a photo/video, it is empty, or a photo does not decode.
-#[allow(dead_code)]
 pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow::Result<usize> {
     post_media_story_trim(state, path, caption, None)
 }
@@ -1107,7 +1106,17 @@ fn post_staged_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: Str
                     "আসল ছবি/ভিডিওটি আপনার অন্য ডিভাইসে আছে — সেখান থেকে পোস্ট করুন, অথবা এখানে সরিয়ে আবার বেছে নিন।",
                 ))
             })?;
-            post_media_story_trim(&state_work, &path, &caption, media.trim_range_ms())?;
+            // Untrimmed media posts through the plain entry
+            // point; only a real trim range needs the trim
+            // variant. Both land in the same fan-out.
+            match media.trim_range_ms() {
+                Some(trim) => {
+                    post_media_story_trim(&state_work, &path, &caption, Some(trim))?;
+                }
+                None => {
+                    post_media_story(&state_work, &path, &caption)?;
+                }
+            }
             Ok(())
         },
         move |app, result| match result {
@@ -1198,7 +1207,7 @@ fn render_player_weak(weak: &Weak<AppWindow>, control: &Arc<PlayerControl>) {
 
 /// Resample interleaved PCM to the speaker's rate/channels
 /// (linear; story audio, not call audio).
-#[cfg_attr(not(target_os = "android"), expect(dead_code))]
+#[cfg(any(target_os = "android", test))]
 fn resample_pcm(
     pcm: &[i16],
     rate: u32,
@@ -2625,6 +2634,24 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resample_pcm_converts_rate_and_channels() {
+        // Identity rate/channels: samples pass through.
+        assert_eq!(
+            resample_pcm(&[1, -2, 3, -4], 48_000, 2, 48_000, 2),
+            [1, -2, 3, -4]
+        );
+        // Mono -> stereo duplicates the channel; 2x rate
+        // doubles the frame count (nearest-frame linear map).
+        assert_eq!(
+            resample_pcm(&[10, 20], 24_000, 1, 48_000, 2),
+            [10, 10, 10, 10, 20, 20, 20, 20]
+        );
+        // Degenerate input stays empty, never panics.
+        assert!(resample_pcm(&[], 48_000, 2, 48_000, 2).is_empty());
+        assert!(resample_pcm(&[1, 2], 0, 2, 48_000, 2).is_empty());
+    }
 
     #[test]
     fn book_persists_in_encrypted_store_and_sweeps_expired() {

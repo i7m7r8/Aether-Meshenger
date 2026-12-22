@@ -101,8 +101,13 @@ impl Guest {
         }
         // Function section: on_event type 0.
         section(3, &[1, 0], &mut out);
-        // Memory section: 1 page min, 128 pages max.
-        section(5, &[1, 0x01, 1, 128], &mut out);
+        // Memory section: 1 page min, 128 pages max. The max
+        // must be LEB128 (128 = 0x80 0x01); a raw 128 byte is
+        // a continuation bit and corrupts every later section
+        // ("module rejected: unexpected end-of-file").
+        let mut memory = vec![1u8, 0x01, 1];
+        leb_u32(128, &mut memory);
+        section(5, &memory, &mut out);
         // Export section.
         let mut exports = vec![2u8];
         name("memory", &mut exports);
@@ -378,9 +383,14 @@ fn unknown_import_disables_and_bad_host_pointers_are_refused() {
         data: Vec::new(),
     };
     let bytes = package(&keypair, &[], &guest);
-    let mut registry = registry();
-    registry.install(&bytes, false, 1000).unwrap();
-    registry
+    // Not `registry`: that binding would shadow the
+    // `registry()` constructor fn for the fuzz loop below,
+    // which needs a fresh registry per case (E0618).
+    let mut unknown_import_registry = registry();
+    unknown_import_registry
+        .install(&bytes, false, 1000)
+        .unwrap();
+    unknown_import_registry
         .set_enabled("org.example.test", true, 1000)
         .unwrap();
     let event = PluginEvent {
@@ -389,10 +399,15 @@ fn unknown_import_disables_and_bad_host_pointers_are_refused() {
         payload: Vec::new(),
     };
     assert!(matches!(
-        registry.run_event("org.example.test", &event, 1000),
+        unknown_import_registry.run_event("org.example.test", &event, 1000),
         Err(PluginError::Trapped(_))
     ));
-    assert!(!registry.get("org.example.test").unwrap().enabled);
+    assert!(
+        !unknown_import_registry
+            .get("org.example.test")
+            .unwrap()
+            .enabled
+    );
 
     // Host-boundary fuzz: wild pointers/lengths return
     // BAD_INPUT (-3) to the guest, never panic the host.
@@ -415,8 +430,6 @@ fn unknown_import_disables_and_bad_host_pointers_are_refused() {
             data: standard_data(),
         };
         let bytes = package(&keypair, SEND_CAPS, &guest);
-        // Not `registry`: the outer binding of that name
-        // shadows the `registry()` constructor fn (E0618).
         let mut fuzz_registry = registry();
         fuzz_registry.install(&bytes, false, 1000).unwrap();
         fuzz_registry
@@ -476,6 +489,18 @@ fn prefs_and_storage_are_encrypted_and_uninstall_deletes_all() {
         .grant(
             "org.example.test",
             PluginCapability::Prefs,
+            None,
+            None,
+            1000,
+        )
+        .unwrap();
+    // The guest also imports compose_result; a known import
+    // for an ungranted capability is Denied at load, even if
+    // this body never calls it.
+    registry
+        .grant(
+            "org.example.test",
+            PluginCapability::ComposeTransform,
             None,
             None,
             1000,

@@ -521,7 +521,6 @@ pub(crate) fn clear_establishment(peer_id: &str) {
 /// Deposit completed/retired but no session yet: drop only
 /// the deposit stage, keep any session blocker honest.
 #[cfg(test)]
-#[allow(dead_code)] // no caller yet; kept for deposit-retire wiring
 pub(crate) fn clear_deposit(peer_id: &str) {
     if let Ok(mut guard) = registry().lock()
         && let Some(entry) = guard.get_mut(peer_id)

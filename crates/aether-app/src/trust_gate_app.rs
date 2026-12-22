@@ -1886,13 +1886,14 @@ pub fn ban_device_peer(state: &AppState, peer_id: &str) -> bool {
     banned
 }
 
-/// slice4: lift a local device ban (UI counterpart of
+/// slice4: lift a local device ban (counterpart of
 /// `ban_device_peer`; the unban tombstone syncs to own
 /// devices so a stale sync cannot resurrect the ban).
 /// Owner revocation is untouched — unbanning never
-/// un-revokes.
+/// un-revokes. Test-only until the safety screen grows an
+/// unban button + strings (the ban button's static label
+/// must not silently toggle).
 #[cfg(test)]
-#[allow(dead_code)] // no UI caller yet; needs an unban button + strings
 pub fn unban_device_peer(state: &AppState, peer_id: &str) -> bool {
     let identity = canonical(state, peer_id);
     let mut book = load_book(state);
@@ -2086,5 +2087,44 @@ mod slice4_completion_tests {
             vec!["bob".to_string()]
         );
         assert!(primary_only_target("tablet", "bob", &[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod unban_device_peer_tests {
+    use super::{ban_device_peer, load_book, unban_device_peer};
+    use crate::tests::{temp_dir, test_state};
+
+    #[test]
+    fn unban_device_peer_lifts_ban_and_stamps_tombstone() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer = "peer-device-1";
+        assert!(ban_device_peer(&state, peer));
+        assert!(
+            load_book(&state)
+                .records()
+                .any(|record| record.banned_devices.contains_key(peer)),
+            "ban persisted in the trust book"
+        );
+        assert!(unban_device_peer(&state, peer));
+        let book = load_book(&state);
+        assert!(
+            book.records()
+                .all(|record| !record.banned_devices.contains_key(peer)),
+            "ban lifted"
+        );
+        assert!(
+            book.records()
+                .any(|record| record.unbanned_devices.contains_key(peer)),
+            "unban tombstone stamped so a stale own-device sync cannot resurrect the ban"
+        );
+        // Second unban: nothing left to lift, tombstone stays.
+        assert!(!unban_device_peer(&state, peer));
+        assert!(
+            load_book(&state)
+                .records()
+                .any(|record| record.unbanned_devices.contains_key(peer))
+        );
     }
 }

@@ -39,8 +39,8 @@ pub(crate) fn enabled(state: &AppState) -> bool {
 
 /// Whether a recorded peer-typing entry may be shown: only
 /// while the toggle is on (reciprocity) and the entry is
-/// still fresh. Pure, for tests.
-#[allow(dead_code)]
+/// still fresh. The canonical display gate: `peer_is_typing`
+/// in `lib.rs` routes every typing surface through it.
 pub(crate) fn should_show(enabled: bool, elapsed: Duration, ttl: Duration) -> bool {
     enabled && elapsed <= ttl
 }

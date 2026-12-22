@@ -38,7 +38,7 @@ static VIEW_ONCE_NEXT: AtomicBool = AtomicBool::new(false);
 /// In-memory book, loaded once from the encrypted store.
 static BOOK: Mutex<Option<ViewOnceBook>> = Mutex::new(None);
 
-fn with_book<R>(state: &AppState, f: impl FnOnce(&mut ViewOnceBook) -> R) -> R {
+fn locked_book(state: &AppState) -> std::sync::MutexGuard<'static, Option<ViewOnceBook>> {
     let mut guard = BOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -52,12 +52,25 @@ fn with_book<R>(state: &AppState, f: impl FnOnce(&mut ViewOnceBook) -> R) -> R {
                 .unwrap_or_default(),
         );
     }
+    guard
+}
+
+fn with_book<R>(state: &AppState, f: impl FnOnce(&mut ViewOnceBook) -> R) -> R {
+    let mut guard = locked_book(state);
     let book = guard.as_mut().expect("book just loaded");
     let result = f(book);
     if let Err(e) = state.store.put_app_state(APP_STATE_VIEW_ONCE_BOOK, book) {
         warn!("view-once book could not be persisted: {e}");
     }
     result
+}
+
+/// Read-only book access: no store write. The bubble hint
+/// and thumbnail gate run per message row on every refresh,
+/// so they must never persist the book just to look at it.
+fn with_book_read<R>(state: &AppState, f: impl FnOnce(&ViewOnceBook) -> R) -> R {
+    let guard = locked_book(state);
+    f(guard.as_ref().expect("book just loaded"))
 }
 
 /// Set/clear the composer view-once toggle.
@@ -129,9 +142,8 @@ pub fn register_incoming(
 /// Bubble hint for a view-once message ("View once" /
 /// "Opened"), or `None` for ordinary messages. Reuses the
 /// expiry-hint line so no Slint struct change is needed.
-#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn hint_for(state: &AppState, message_id: &str) -> Option<String> {
-    with_book(state, |book| {
+    with_book_read(state, |book| {
         book.entry(message_id).map(|entry| match entry.state {
             ViewOnceState::Unopened => tr(state, "View once", "একবার দেখা যাবে").to_string(),
             ViewOnceState::Opened { .. } => tr(state, "Opened", "খোলা হয়েছে").to_string(),
@@ -142,7 +154,7 @@ pub fn hint_for(state: &AppState, message_id: &str) -> Option<String> {
 /// Whether the bubble may show a thumbnail. View-once never
 /// does — a preview would defeat the point.
 pub fn suppress_thumbnail(state: &AppState, message_id: &str) -> bool {
-    with_book(state, |book| book.is_view_once(message_id))
+    with_book_read(state, |book| book.is_view_once(message_id))
 }
 
 /// What opening a message means for view-once.
@@ -158,7 +170,7 @@ pub enum OpenGate {
 
 /// Gate the media viewer for one message.
 pub fn open_gate(state: &AppState, message_id: &str) -> OpenGate {
-    with_book(state, |book| {
+    with_book_read(state, |book| {
         if !book.is_view_once(message_id) {
             OpenGate::Normal
         } else if book.can_open(message_id) {
@@ -203,14 +215,13 @@ pub fn burn_after_open(state: &Arc<AppState>, message_id: &str) -> bool {
 /// directory (downloads). Anything else is left alone.
 pub fn remove_under_data_dir(state: &AppState, path: &str) {
     let path = PathBuf::from(path);
-    if path.starts_with(&state.data_dir) {
+    if under_data_dir(state, &path) {
         let _ = std::fs::remove_file(&path);
     }
 }
 
 /// Whether a path is inside the app data directory.
 #[must_use]
-#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn under_data_dir(state: &AppState, path: &Path) -> bool {
     path.starts_with(&state.data_dir)
 }
