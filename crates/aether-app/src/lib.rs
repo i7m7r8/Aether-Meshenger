@@ -36936,7 +36936,7 @@ fn call_readiness_text(state: &AppState, report: &call_readiness_app::ReadinessR
             ),
         }
     };
-    match report.verdict {
+    let mut text = match report.verdict {
         Verdict::Ready => tr(state, "Ready to call", "কলের জন্য প্রস্তুত").to_string(),
         Verdict::ReadyWithWarnings => {
             let warn = report.top_warning.map_or("", detail);
@@ -36952,7 +36952,27 @@ fn call_readiness_text(state: &AppState, report: &call_readiness_app::ReadinessR
                 tr(state, "Call cannot start", "কল শুরু করা যাচ্ছে না")
             )
         }
+    };
+    // The full checklist behind the verdict: how many of
+    // the pre-flight checks actually passed, so a warning
+    // pill never hides whether it was one check or five.
+    let passed = report
+        .checks
+        .iter()
+        .filter(|result| result.status == call_readiness_app::CheckStatus::Pass)
+        .count();
+    text.push_str(&format!(
+        " · {passed}/{} {}",
+        report.checks.len(),
+        tr(state, "checks passed", "চেক পাস")
+    ));
+    if report.suggest_audio_only {
+        text.push_str(&format!(
+            " · {}",
+            tr(state, "audio-only is recommended", "শুধু অডিও সুপারিশ করা হচ্ছে")
+        ));
     }
+    text
 }
 
 /// Gather the group-call readiness report from local facts
@@ -37040,7 +37060,7 @@ fn group_call_readiness_text(
         report.reachable,
         report.total
     );
-    match report.verdict {
+    let mut text = match report.verdict {
         Verdict::Ready => format!(
             "{} · {counts}",
             tr(state, "Ready for group call", "গ্রুপ কলের জন্য প্রস্তুত")
@@ -37110,7 +37130,14 @@ fn group_call_readiness_text(
                 tr(state, "Group call cannot start", "গ্রুপ কল শুরু করা যাচ্ছে না")
             )
         }
+    };
+    if report.suggest_audio_only {
+        text.push_str(&format!(
+            " · {}",
+            tr(state, "audio-only is recommended", "শুধু অডিও সুপারিশ করা হচ্ছে")
+        ));
     }
+    text
 }
 
 /// Fail-fast error for a blocked group readiness verdict,
@@ -40435,10 +40462,8 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                                     &data_dir_for_pick,
                                     space,
                                 )
-                                .map(|(required, available)| {
-                                    backup_stream_app::insufficient_space_message(
-                                        required, available,
-                                    )
+                                .map(|(_required, available)| {
+                                    backup_stream_app::insufficient_space_message(space, available)
                                 })
                             };
                             if !verify_only {
@@ -40471,17 +40496,17 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                         let space_warning = if verify_only {
                             None
                         } else {
-                            backup_stream_app::restore_space_shortfall(
+                            let estimate = legacy_restore_space_estimate(
+                                &payload,
+                                &summary,
                                 &data_dir_for_pick,
-                                legacy_restore_space_estimate(
-                                    &payload,
-                                    &summary,
-                                    &data_dir_for_pick,
-                                ),
-                            )
-                            .map(|(required, available)| {
-                                backup_stream_app::insufficient_space_message(required, available)
-                            })
+                            );
+                            backup_stream_app::restore_space_shortfall(&data_dir_for_pick, estimate)
+                                .map(|(_required, available)| {
+                                    backup_stream_app::insufficient_space_message(
+                                        estimate, available,
+                                    )
+                                })
                         };
                         if !verify_only {
                             if let Ok(mut slot) = PENDING_STREAMING_BACKUP.lock() {
