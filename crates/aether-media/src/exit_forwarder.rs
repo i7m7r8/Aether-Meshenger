@@ -40,7 +40,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::tunnel::{Address, ProxyLink, ProxyStream};
+use crate::tunnel::{ProxyLink, ProxyStream};
 use crate::vpn::{VPN_MTU, build_ipv4_packet, parse_ipv4};
 
 /// Maximum concurrent relayed TCP connections through one exit.
@@ -839,7 +839,7 @@ fn udp_proxy_flow_loop(
     dst_port: u16,
 ) {
     let mut stream =
-        match link.connect_stream_udp(&dst_ip.to_string(), dst_port, None, EXIT_CONNECT_TIMEOUT) {
+        match link.connect_stream_udp(&dst_ip.to_string(), dst_port, EXIT_CONNECT_TIMEOUT) {
             Ok(stream) => stream,
             Err(_) => {
                 bump(&counters.failed);
