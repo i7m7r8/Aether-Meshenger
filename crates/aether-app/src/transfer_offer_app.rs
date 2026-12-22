@@ -534,7 +534,7 @@ pub fn dht_download_wanted(state: &AppState, transfer_id: Uuid) -> bool {
 /// devices always download; a known entry downloads only
 /// when Active.
 #[must_use]
-pub(crate) fn dht_download_decision(
+fn dht_download_decision(
     entry_phase: Option<Phase>,
     manifest_media_kind: Option<&str>,
     gate: aether_messaging::capabilities::CapabilityGate,

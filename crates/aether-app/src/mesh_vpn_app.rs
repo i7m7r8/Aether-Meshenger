@@ -335,7 +335,7 @@ impl MeshVpnLoop {
     /// add). Called from the settings refresh; the per-packet
     /// gate covers revocation between refreshes.
     #[must_use]
-    pub(crate) fn sync_peers(&self, desired: &[RoutablePeer]) -> (usize, usize) {
+    fn sync_peers(&self, desired: &[RoutablePeer]) -> (usize, usize) {
         let Ok(mut inner) = self.inner.lock() else {
             return (0, desired.len());
         };

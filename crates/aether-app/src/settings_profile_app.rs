@@ -837,10 +837,7 @@ pub(crate) fn seal_identity_export(state: &AppState, passphrase: &str) -> anyhow
 ///
 /// # Errors
 /// Bad magic, wrong passphrase, or malformed payload.
-pub(crate) fn open_identity_export(
-    bytes: &[u8],
-    passphrase: &str,
-) -> anyhow::Result<IdentityExport> {
+fn open_identity_export(bytes: &[u8], passphrase: &str) -> anyhow::Result<IdentityExport> {
     let Some(rest) = bytes.strip_prefix(b"AETHERID1") else {
         anyhow::bail!("not an identity export");
     };
