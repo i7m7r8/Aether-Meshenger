@@ -1553,28 +1553,6 @@ pub fn retry_waiting_for_peer(state: &Arc<AppState>, peer_id: &str) {
     }
 }
 
-// slice9: in-bubble transfer label: phase/mode/conflict
-// + rate/ETA. Empty when no waiting entry (done/legacy
-// landed). EN/BN parity.
-#[must_use]
-pub fn bubble_label(state: &AppState, transfer_id: &str) -> String {
-    let Ok(transfer_id) = Uuid::parse_str(transfer_id) else {
-        return String::new();
-    };
-    let entries = entries_for(state, transfer_id);
-    let Some(entry) = entries
-        .iter()
-        .find(|entry| entry.phase != Phase::Ended)
-        .or_else(|| entries.first())
-    else {
-        return String::new();
-    };
-    bubble_label_for_entry(state, entry, transfer_id)
-}
-
-/// ANR slice E: bubble labels for a whole message page with
-/// ONE waiting-book load. `refresh_messages` used to call
-/// [`bubble_label`] per row, and each call re-read +
 /// decrypted the whole book from the store (plus a possible
 /// expiry save / spool delete inside `load`) — 60 rows meant
 /// 60 book decrypts on the UI thread per refresh, text rows
