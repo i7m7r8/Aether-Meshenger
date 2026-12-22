@@ -5768,12 +5768,29 @@ impl AppState {
         intent: aether_p2p::DialIntent,
     ) -> SendOutcome {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let request = NodeRequest::SendPurpose {
-            addr: addr.clone(),
-            payload: payload.to_vec(),
-            purpose,
-            intent,
-            done: done_tx,
+        // The generic messaging/user envelope funnel above is
+        // exactly `NodeRequest::Send`: its node-task arm calls
+        // `send_to_user`, which is `send_to_with` classified
+        // `Messaging`/`User`. Route that case through `Send`
+        // in production; every other classification keeps
+        // `SendPurpose` so signalling/bulk/plugin reserves
+        // and background intent are unchanged.
+        let request = if purpose == aether_p2p::ChannelPurpose::Messaging
+            && intent == aether_p2p::DialIntent::User
+        {
+            NodeRequest::Send {
+                addr: addr.clone(),
+                payload: payload.to_vec(),
+                done: done_tx,
+            }
+        } else {
+            NodeRequest::SendPurpose {
+                addr: addr.clone(),
+                payload: payload.to_vec(),
+                purpose,
+                intent,
+                done: done_tx,
+            }
         };
         if self.node_tx.send(request).await.is_err() {
             return SendOutcome::NodeGone;
@@ -10981,7 +10998,18 @@ fn refresh_connectivity_and_queue(
             guard.observe(candidate, now_millis())
         });
     app.set_connectivity_state(SharedString::from(shown.code()));
-    app.set_queue_summary(SharedString::from(counts.summary(is_bn(state))));
+    // Typed cause for the debounced state, rendered with
+    // its code + action (CheckConnection for device/DHT
+    // offline, WaitForPeer for peer offline) on the queue
+    // strip under the banner; online shows the queue alone.
+    let bn = is_bn(state);
+    let queue = counts.summary(bn);
+    let summary = match shown.cause() {
+        Some(cause) if queue.is_empty() => cause.render(bn),
+        Some(cause) => format!("{} · {queue}", cause.render(bn)),
+        None => queue,
+    };
+    app.set_queue_summary(SharedString::from(summary));
 }
 
 /// slice15: wire the 2 s connectivity observation timer.
@@ -32103,9 +32131,27 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
 
 fn wire_telegram_search(app: &AppWindow, state: &Arc<AppState>) {
     // -- global DHT search ----------------------------------------------
+    // Pre-search default, wired from the typed state (the
+    // Slint property default is the same "idle" code).
+    app.set_peer_lookup_state(SharedString::from(
+        navigation_app::LookupState::default().code(),
+    ));
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_search_peer(move |text| {
+        if text.trim().is_empty() {
+            // Cleared/empty query: back to idle, not a
+            // failed lookup.
+            if let Some(app) = weak.upgrade() {
+                app.set_peer_search_status(SharedString::from(""));
+                app.set_peer_search_result(SharedString::from(""));
+                app.set_peer_search_invite(SharedString::from(""));
+                app.set_peer_lookup_state(SharedString::from(
+                    navigation_app::LookupState::default().code(),
+                ));
+            }
+            return;
+        }
         let Some(peer_id) = aether_p2p::parse_endpoint_id(text.as_str()) else {
             if let Some(app) = weak.upgrade() {
                 app.set_peer_search_status(SharedString::from(localise_ui(
@@ -48598,7 +48644,7 @@ mod tests {
     #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn delete_for_me_local_sync_and_parked_arrival() {
         use aether_messaging::linked_devices::{
-            DeviceRecord, LinkedDeviceBook, LinkedDeviceFrame, SignedDeviceList,
+            DeviceRecord, DeviceRole, LinkedDeviceBook, LinkedDeviceFrame, SignedDeviceList,
         };
         let dir = temp_dir();
         let state = test_state(dir.path());
@@ -48662,7 +48708,7 @@ mod tests {
                 vec![device("local-peer", true), device("tablet", false)],
             ),
             pending: None,
-            role: aether_messaging::DeviceRole::Primary,
+            role: DeviceRole::Primary,
             own_device_id: "local-peer".to_string(),
         };
         state.store.put_app_state("linked_devices", &book).unwrap();
