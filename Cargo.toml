@@ -91,8 +91,20 @@ debug = true
 # opt-level "z" made generic code (sort/iterator-heavy list building)
 # ~4.6x slower in a proxy bench for only ~2.8% smaller binary.
 # Fat LTO + one codegen unit + strip keep the size cost bounded.
+# Composition/compression audit: docs/audit/compression.md. The APK is
+# ~99.6% native libraries; assets/resources/dex together are <0.5%, so
+# size work belongs in the .so (linker flags in crates/aether-app/
+# build.rs, dead runtime libs), not in resource shrinking.
+# panic stays "unwind": catch_unwind sites exist (aether-media camera
+# callbacks, aether-p2p DHT, aether-push sender) and "abort" would
+# turn recoverable panics into process death for a size saving.
 opt-level = 2
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
-strip = true
+strip = "symbols"
+# Explicit, not just defaults: no debuginfo or incremental artifacts
+# may ever leak into the shipped .so if the profile is edited later.
+debug = 0
+split-debuginfo = "off"
+incremental = false

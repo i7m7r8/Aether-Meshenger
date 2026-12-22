@@ -305,6 +305,7 @@ dependencies = [
  "aether-crypto",
  "aether-p2p",
  "aether-store",
+ "anyhow",
  "blake3",
  "ed25519-dalek",
  "futures",
