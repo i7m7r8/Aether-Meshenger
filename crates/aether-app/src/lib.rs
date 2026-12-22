@@ -21077,19 +21077,19 @@ async fn flush_queued_messages_pass(
         // recording it as a flush failure would gate (and
         // eventually breaker-park) the peer for our own
         // reconnect backoff, not for a route failure.
-        let backoff_deferred = matches!(&resend, Ok(Err(e))
-            if aether_messaging::delivery_planner::backoff_deferred_until(&e.to_string())
-                .is_some());
-        if !backoff_deferred {
-            delivery_planner_app::record_flush_outcome(
-                state,
-                &peer_id,
-                matches!(resend, Ok(Ok(()))),
-                u64::try_from(flush_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                bulk_size >= battery_node::BULK_TRANSFER_THRESHOLD_BYTES,
-                state.bulk_deferred(battery_node::BULK_TRANSFER_THRESHOLD_BYTES),
-            );
-        }
+        let flush_error = match &resend {
+            Ok(Err(e)) => Some(e.to_string()),
+            _ => None,
+        };
+        delivery_planner_app::record_flush_outcome(
+            state,
+            &peer_id,
+            matches!(resend, Ok(Ok(()))),
+            u64::try_from(flush_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            bulk_size >= battery_node::BULK_TRANSFER_THRESHOLD_BYTES,
+            state.bulk_deferred(battery_node::BULK_TRANSFER_THRESHOLD_BYTES),
+            flush_error.as_deref(),
+        );
         // Per-message hop record: this attempt, as it ended.
         route_hops_app::record(
             state,
@@ -26094,7 +26094,7 @@ fn handle_chunk_frame(state: &Arc<AppState>, peer: &iroh::EndpointId, chunk: &Ch
             warn!("transfer pool accounting drift: outcome {buffered} != pool {pool_buffered}");
         }
         warn!(
-            "transfer pool over soft memory budget: {buffered} buffered              (budget {soft_budget}) across {active} in-flight transfers;              stale pruning tightened, admission unchanged"
+            "transfer pool over soft memory budget: {buffered} buffered (budget {soft_budget}) across {active} in-flight transfers; stale pruning tightened, admission unchanged"
         );
     }
     transfer_offer_app::note_chunk(state, transfer_id, chunk.index, done_bytes);
