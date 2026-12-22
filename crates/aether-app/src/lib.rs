@@ -41233,11 +41233,11 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
         exit_peer_id: state
             .extra_settings
             .lock()
-            .map_or_else(String::new, |guard| guard.exit_peer_id.clone()),
+            .map_or_else(|_| String::new(), |guard| guard.exit_peer_id.clone()),
         proxy_link: state
             .extra_settings
             .lock()
-            .map_or_else(String::new, |guard| guard.proxy_link.clone()),
+            .map_or_else(|_| String::new(), |guard| guard.proxy_link.clone()),
         mesh_exit_defaults_migrated: true,
     };
     save_extra_settings(&state.store, &state.data_dir, &extra)?;
