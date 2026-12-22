@@ -141,7 +141,6 @@ pub enum GroupCallFrame {
 impl GroupCallFrame {
     /// Call id this frame belongs to.
     #[must_use]
-    #[allow(dead_code)]
     pub fn call_id(&self) -> Uuid {
         match self {
             Self::Invite { invite } | Self::RosterGossip { invite } => invite.call_id,
@@ -598,6 +597,7 @@ impl GroupCallManager {
             Some(local_peer_id),
         );
         if let GossipVerdict::Equivocation(proof) = &verdict {
+            warn!("{}", proof.warning_text());
             let (only_first, only_second) = proof.differing_members();
             self.equivocation_warning = Some(EquivocationWarning {
                 host_id: proof.host_id.clone(),
@@ -623,7 +623,6 @@ impl GroupCallManager {
 
     /// Whether this `(call, host)` already equivocated.
     #[must_use]
-    #[expect(dead_code)] // kept for the wiring that consumes it; not yet called
     pub fn roster_equivocated(&self, call_id: Uuid, host_id: &str) -> bool {
         self.roster_gossip.is_equivocated(call_id, host_id)
     }
@@ -3326,9 +3325,16 @@ fn sign_frame_for(
             // roster identity named once (see
             // `SignedGroupInvite::sign_for_device`).
             let recipient_identity = canonical(state, peer_id);
-            if let Err(e) =
+            // A recipient whose device is its identity
+            // needs no fork binding; sign the plain
+            // recipient-bound copy. A linked device gets
+            // the forked copy naming its identity.
+            let signed = if recipient_identity == peer_id {
+                invite.sign_for(&identity, peer_id, now_millis())
+            } else {
                 invite.sign_for_device(&identity, peer_id, &recipient_identity, now_millis())
-            {
+            };
+            if let Err(e) = signed {
                 warn!("group invite to {peer_id} not sent: {e}");
                 return None;
             }
@@ -3433,13 +3439,22 @@ fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) ->
                 warn!("rejected group invite from {peer_id}: no session signing key");
                 return false;
             };
-            if let Err(e) = invite.verify_for_device(
-                &public,
-                &invite.host_id,
-                &state.local_peer_id,
-                &own_identity(state),
-                now_millis(),
-            ) {
+            // When this device is the identity, the plain
+            // recipient-bound verify is the exact check; a
+            // linked device must also match its identity.
+            let own = own_identity(state);
+            let verified = if own == state.local_peer_id {
+                invite.verify(&public, &invite.host_id, &state.local_peer_id, now_millis())
+            } else {
+                invite.verify_for_device(
+                    &public,
+                    &invite.host_id,
+                    &state.local_peer_id,
+                    &own,
+                    now_millis(),
+                )
+            };
+            if let Err(e) = verified {
                 warn!("rejected group invite from {peer_id}: {e}");
                 return false;
             }
@@ -5366,6 +5381,7 @@ pub async fn handle_group_call_frame(
     if !verify_frame_from(state, peer_id, &frame) {
         return false;
     }
+    let frame_call_id = frame.call_id();
     match frame {
         GroupCallFrame::Invite { invite } => {
             // Second layer of the accepted-contact gate
@@ -5376,6 +5392,22 @@ pub async fn handle_group_call_frame(
             if !group_invite_may_ring(state, peer_id, &invite) {
                 info!("group invite from {peer_id} dropped: not an accepted contact");
                 return false;
+            }
+            // A host already proven to have equivocated on
+            // this call never rings us again, even if the
+            // gossip cross-check below cannot run (host key
+            // unavailable): the tombstone alone refuses.
+            if state
+                .group_call
+                .lock()
+                .is_ok_and(|manager| manager.roster_equivocated(frame_call_id, &invite.host_id))
+            {
+                warn!(
+                    "group invite from {peer_id} dropped: host equivocated on roster {frame_call_id}"
+                );
+                let decline = GroupCallFrame::signal(frame_call_id, GroupCallSignal::Decline);
+                send_frame(state, peer_id, &decline).await;
+                return true;
             }
             // Roster gossip: cross-check our copy against
             // every gossiped copy for this call, then forward

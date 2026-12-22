@@ -82,7 +82,6 @@ pub fn candidate_kind(json: &str) -> &str {
 /// call is live or ended normally (hangup / decline are
 /// not failures and never show the diagnostics panel).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum FailureStage {
     /// Pre-call readiness gate refused the dial (no
     /// address, no session, permission, blocked, relay
@@ -223,6 +222,21 @@ impl CallDiag {
         if self.ended_millis.is_none() {
             self.ended_millis = Some(now_millis);
         }
+    }
+
+    /// Record transport/media loss. The stage depends on
+    /// whether media ever connected: a path that died
+    /// before connect is an ICE failure, one that dropped
+    /// a live call is not — conflating them sends the
+    /// user (and the bug report) after NAT fixes for a
+    /// call that had already connected fine.
+    pub fn fail_transport_loss(&mut self, error: Option<String>, now_millis: u64) {
+        let stage = if self.connected_millis.is_some() {
+            FailureStage::DroppedAfterConnect
+        } else {
+            FailureStage::IceNeverConnected
+        };
+        self.fail(stage, error, now_millis);
     }
 
     /// Whether the diagnostics panel should show: only a
@@ -1367,6 +1381,22 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("blocker=Session"), "{report}");
+    }
+
+    #[test]
+    fn transport_loss_stage_depends_on_whether_it_connected() {
+        // Died before connect: ICE failure.
+        let mut diag = CallDiag::new(true, false, 0);
+        diag.answer_millis = Some(3_000);
+        diag.fail_transport_loss(Some("transport lost".to_string()), 9_000);
+        assert_eq!(diag.failure, Some(FailureStage::IceNeverConnected));
+        // Dropped a live call: not an ICE/NAT failure.
+        let mut diag = CallDiag::new(true, false, 0);
+        diag.connected_millis = Some(4_000);
+        diag.fail_transport_loss(Some("transport lost".to_string()), 64_000);
+        assert_eq!(diag.failure, Some(FailureStage::DroppedAfterConnect));
+        let (cause, _) = diag.cause_and_next(false);
+        assert!(cause.contains("connected, then"), "{cause}");
     }
 
     #[test]

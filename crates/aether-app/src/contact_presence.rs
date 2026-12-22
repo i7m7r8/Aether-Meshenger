@@ -1729,7 +1729,6 @@ fn send_heartbeats(
 
 /// Contact state label for diagnostics/UI, EN/BN.
 #[must_use]
-#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn contact_state_label(state: &AppState, peer_id: &str) -> String {
     match state
         .contact_book

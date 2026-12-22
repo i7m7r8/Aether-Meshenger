@@ -226,7 +226,6 @@ impl DiskReassembler {
 
     /// Spool file path (may not exist before the first chunk).
     #[must_use]
-    #[allow(dead_code)]
     pub fn spool_path(&self) -> &std::path::Path {
         &self.spool_path
     }
@@ -295,7 +294,13 @@ impl DiskReassembler {
     ///
     /// # Errors
     /// Incomplete, size/hash mismatch, or I/O failure.
-    #[allow(dead_code)]
+    ///
+    /// Test-only: production finalization
+    /// (`finalize_partial_inner` in `lib.rs`) additionally
+    /// chooses the save-as destination and persists the
+    /// media/message records, so it streams from
+    /// [`Self::into_partial_path`] instead of renaming here.
+    #[cfg(test)]
     pub fn finalize_to(
         mut self,
         dest: &std::path::Path,
@@ -381,7 +386,6 @@ impl<H> InFlight<H> {
 
 /// Outcome of an accepted chunk.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct ChunkOutcome {
     /// Bytes buffered for this transfer so far.
     pub received_bytes: u64,
@@ -421,9 +425,11 @@ impl<H> Default for TransferPool<H> {
 
 impl<H> TransferPool<H> {
     /// An empty pool with a soft budget derived from this
-    /// device's available RAM.
+    /// device's available RAM. Test-only: the production
+    /// pool spools under the app data directory via
+    /// [`Self::with_dir`] so transfers survive restart.
     #[must_use]
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -515,28 +521,24 @@ impl<H> TransferPool<H> {
 
     /// Transfers currently in flight. Unbounded.
     #[must_use]
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.transfers.len()
     }
 
     /// Whether no transfer is in flight.
     #[must_use]
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.transfers.is_empty()
     }
 
     /// Bytes buffered across every in-flight transfer.
     #[must_use]
-    #[allow(dead_code)]
     pub fn buffered_bytes(&self) -> u64 {
         self.buffered_bytes
     }
 
     /// The soft memory budget this pool adapts to.
     #[must_use]
-    #[allow(dead_code)]
     pub fn soft_budget_bytes(&self) -> u64 {
         self.soft_budget_bytes
     }

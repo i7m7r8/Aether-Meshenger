@@ -310,7 +310,6 @@ impl SignedGroupInvite {
     /// # Errors
     ///
     /// Returns the reason on any failed check.
-    #[allow(dead_code)]
     pub fn verify_evidence(&self, public: &HybridVerifyingKey) -> Result<(), String> {
         self.validate_roster()?;
         if self.expires_millis <= self.issued_millis
@@ -375,7 +374,6 @@ impl SignedGroupInvite {
     ///
     /// Returns the reason when the roster itself is invalid;
     /// the caller must not send anything in that case.
-    #[allow(dead_code)]
     pub fn sign_for(
         &mut self,
         identity: &Identity,
@@ -426,7 +424,6 @@ impl SignedGroupInvite {
     ///
     /// Returns the reason on any failed check; the caller drops
     /// the invite and does not ring.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn verify(
         &self,
         public: &HybridVerifyingKey,

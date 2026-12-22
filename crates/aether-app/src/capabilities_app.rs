@@ -48,9 +48,31 @@ pub(crate) fn gate(state: &AppState, peer: &str, feature: &str) -> CapabilityGat
 
 /// Peer's advertised app version, if known (honest UI:
 /// "peer is on an older version" instead of a guess).
-#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
+/// Advertisements are recorded under the sending device
+/// and its canonical identity, so try both. The string is
+/// peer-controlled: only a short version-shaped value is
+/// ever handed to the UI, anything else reads as unknown.
 pub(crate) fn peer_app_version(state: &AppState, peer: &str) -> Option<String> {
-    load_book(state).get(peer).map(|f| f.app_version.clone())
+    let book = load_book(state);
+    let frame = book
+        .get(peer)
+        .or_else(|| book.get(&state.session.canonical_identity(peer)))?;
+    displayable_version(&frame.app_version)
+}
+
+/// A peer-advertised version safe to show: bounded length,
+/// version characters only, at least one digit. A hostile
+/// or buggy peer cannot put arbitrary text in our UI by
+/// advertising it as its "version".
+fn displayable_version(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    (!raw.is_empty()
+        && raw.len() <= 32
+        && raw.bytes().any(|b| b.is_ascii_digit())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_')))
+    .then(|| raw.to_string())
 }
 
 /// Send this build's advertisement to a peer in a
@@ -126,7 +148,23 @@ pub(crate) fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFra
 
 #[cfg(test)]
 mod tests {
+    use super::displayable_version;
     use aether_messaging::capabilities::LOCAL_CAPABILITIES;
+
+    #[test]
+    fn peer_version_shown_only_when_version_shaped() {
+        assert_eq!(displayable_version("1.2").as_deref(), Some("1.2"));
+        assert_eq!(
+            displayable_version(" 2.0.7-beta+3 ").as_deref(),
+            Some("2.0.7-beta+3")
+        );
+        // Peer-controlled text must not reach the UI raw.
+        assert_eq!(displayable_version(""), None);
+        assert_eq!(displayable_version("tap here to update"), None);
+        assert_eq!(displayable_version("vX.Y"), None);
+        assert_eq!(displayable_version(&"1".repeat(33)), None);
+        assert_eq!(displayable_version("1.2\nspoofed"), None);
+    }
 
     #[test]
     fn local_set_covers_gated_features() {

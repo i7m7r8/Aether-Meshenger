@@ -180,7 +180,6 @@ impl GroupForkBook {
 
     /// Whether this book enforces joining-device pinning.
     #[must_use]
-    #[allow(dead_code)]
     pub fn is_pinned(&self) -> bool {
         self.pinned
     }
@@ -190,7 +189,7 @@ impl GroupForkBook {
     /// (nothing was pinned) and for unknown identities.
     #[must_use]
     pub fn is_pinned_device(&self, identity_id: &str, device_id: &str) -> bool {
-        self.pinned
+        self.is_pinned()
             && self
                 .fork(identity_id)
                 .is_some_and(|fork| fork.devices.iter().any(|leg| leg.device_id == device_id))
@@ -226,7 +225,6 @@ impl GroupForkBook {
 
     /// Devices of `identity_id` still ringing.
     #[must_use]
-    #[allow(dead_code)]
     pub fn ringing_devices(&self, identity_id: &str) -> Vec<String> {
         self.fork(identity_id).map_or_else(Vec::new, |fork| {
             fork.devices
@@ -262,12 +260,7 @@ impl GroupForkBook {
             {
                 out.push(winner.device_id.clone());
             } else {
-                out.extend(
-                    fork.devices
-                        .iter()
-                        .filter(|leg| leg.state == DeviceState::Ringing)
-                        .map(|leg| leg.device_id.clone()),
-                );
+                out.extend(self.ringing_devices(&fork.identity_id));
             }
         }
         out
@@ -288,7 +281,7 @@ impl GroupForkBook {
         if !invited {
             return JoinDecision::NotInvited;
         }
-        if self.pinned && !self.is_pinned_device(identity_id, device_id) {
+        if self.is_pinned() && !self.is_pinned_device(identity_id, device_id) {
             return JoinDecision::UnpinnedDevice;
         }
         if self.fork(identity_id).is_none() {

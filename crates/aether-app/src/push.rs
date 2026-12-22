@@ -54,9 +54,9 @@ pub enum PushEvent {
         token: SecretString,
         /// Endpoint URL.
         endpoint: String,
-        /// Message id to ack, if the distributor sent one (the
-        /// ACK is already sent from Java; this is informational).
-        #[expect(dead_code)]
+        /// Message id, if the distributor sent one (the ACK
+        /// is already sent from Java; the id dedupes
+        /// at-least-once redelivery in the handler).
         id: Option<String>,
     },
     /// A push message arrived: the raw POST body the sender sent
@@ -66,9 +66,9 @@ pub enum PushEvent {
         token: SecretString,
         /// Raw message bytes.
         bytes: Vec<u8>,
-        /// Message id to ack, if the distributor sent one (the
-        /// ACK is already sent from Java; this is informational).
-        #[expect(dead_code)]
+        /// Message id, if the distributor sent one (the ACK
+        /// is already sent from Java; the id dedupes
+        /// at-least-once redelivery in the handler).
         id: Option<String>,
     },
     /// The distributor refused the registration.
@@ -288,6 +288,7 @@ pub fn platform_ringtone() -> Arc<dyn RingtonePlayer> {
 /// Pick the distributor to register with: the stored one when it
 /// is still installed, else the first discovered one, else none.
 /// Pure, so the choice is unit-tested here.
+#[cfg(any(target_os = "android", test))]
 #[must_use]
 pub fn choose_distributor(stored: Option<&str>, discovered: &[String]) -> Option<String> {
     if let Some(stored) = stored
@@ -461,6 +462,7 @@ pub fn start_push(state: &Arc<AppState>) {
 /// unregistered rounds: quick at first (distributor still
 /// starting / just installed), then capped so a phone with no
 /// distributor at all is not woken constantly. Pure, tested.
+#[cfg(any(target_os = "android", test))]
 #[must_use]
 pub fn auto_register_backoff_secs(unregistered_rounds: u32) -> u64 {
     match unregistered_rounds {
@@ -477,6 +479,7 @@ pub fn auto_register_backoff_secs(unregistered_rounds: u32) -> u64 {
 /// distributor we registered with is no longer installed
 /// (its endpoint is dead even though it is still stored).
 /// Pure, tested.
+#[cfg(any(target_os = "android", test))]
 #[must_use]
 pub fn auto_register_needed(
     notifications_on: bool,
@@ -514,6 +517,7 @@ pub fn auto_register_needed(
 /// `UnifiedPush` state; both registered (or notifications
 /// off — re-enabling registers immediately from Settings)
 /// sleeps the full 15 minutes.
+#[cfg(any(target_os = "android", test))]
 #[must_use]
 pub fn supervisor_sleep_secs(
     notifications_on: bool,
@@ -540,6 +544,7 @@ pub fn supervisor_sleep_secs(
 /// services cannot turn the retry into a hot loop, while a
 /// transient error still heals in a minute instead of waiting
 /// for the next supervisor round. Pure, tested.
+#[cfg(any(target_os = "android", test))]
 #[must_use]
 pub fn gms_error_retry_due(last_retry_millis: u64, now_millis: u64) -> bool {
     last_retry_millis == 0 || now_millis.saturating_sub(last_retry_millis) >= 300_000
@@ -1039,6 +1044,28 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
     }
 }
 
+/// Bounded at-least-once dedupe for distributor event ids:
+/// returns `true` when `key` was already seen (a redelivery
+/// the handler must not act on twice — a duplicate wake ping
+/// would re-dial, a duplicate endpoint event would
+/// re-publish/re-exchange), otherwise records it. Events
+/// without an id are never deduped. Pure, tested.
+#[cfg(any(target_os = "android", test))]
+#[must_use]
+fn push_event_id_seen(seen: &mut std::collections::VecDeque<String>, key: Option<&str>) -> bool {
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return false;
+    };
+    if seen.iter().any(|held| held.as_str() == key) {
+        return true;
+    }
+    seen.push_back(key.to_string());
+    while seen.len() > 64 {
+        seen.pop_front();
+    }
+    false
+}
+
 /// Handle one UnifiedPush distributor event, on the runtime.
 #[cfg(target_os = "android")]
 async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
@@ -1062,6 +1089,26 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
     };
     if current_token.as_deref() != Some(event_token.expose_secret()) {
         warn!("push: ignoring distributor event for an unknown token");
+        return;
+    }
+    // At-least-once redelivery dedupe by distributor message
+    // id, after the token check (an event ignored for a stale
+    // token must not burn its id for the real registration).
+    // Kind-prefixed: ids are only unique within their kind.
+    static SEEN_EVENT_IDS: Mutex<std::collections::VecDeque<String>> =
+        Mutex::new(std::collections::VecDeque::new());
+    let dedupe_key = if let PushEvent::NewEndpoint { id, .. } = &event {
+        id.as_ref().map(|id| format!("endpoint:{id}"))
+    } else if let PushEvent::Message { id, .. } = &event {
+        id.as_ref().map(|id| format!("message:{id}"))
+    } else {
+        None
+    };
+    if SEEN_EVENT_IDS
+        .lock()
+        .is_ok_and(|mut seen| push_event_id_seen(&mut seen, dedupe_key.as_deref()))
+    {
+        info!("push: ignoring redelivered distributor event (duplicate message id)");
         return;
     }
     match event {
@@ -1459,6 +1506,7 @@ pub fn incoming_call_notification_shown(
 /// caller hangs up, a different call starts ringing, and
 /// the queued tap must not answer (or decline) the new
 /// call. Pure, so it is unit-tested.
+#[cfg(any(target_os = "android", test))]
 #[must_use]
 pub fn incoming_call_action_matches(
     ringing_peer_id: &str,
@@ -4607,6 +4655,31 @@ pub fn wire_slice10(app: &crate::AppWindow, state: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distributor_event_id_dedupe_is_bounded_and_id_optional() {
+        let mut seen = std::collections::VecDeque::new();
+        // No id: never deduped, nothing recorded.
+        assert!(!push_event_id_seen(&mut seen, None));
+        assert!(!push_event_id_seen(&mut seen, Some("")));
+        assert!(seen.is_empty());
+        // First sighting acts, redelivery is dropped; kinds
+        // are namespaced by the caller's prefix.
+        assert!(!push_event_id_seen(&mut seen, Some("message:1")));
+        assert!(push_event_id_seen(&mut seen, Some("message:1")));
+        assert!(!push_event_id_seen(&mut seen, Some("endpoint:1")));
+        // Bounded: the oldest id is evicted past the cap, so
+        // a very late redelivery acts again rather than the
+        // ledger growing without bound.
+        for n in 2..66 {
+            assert!(!push_event_id_seen(
+                &mut seen,
+                Some(&format!("message:{n}"))
+            ));
+        }
+        assert_eq!(seen.len(), 64);
+        assert!(!push_event_id_seen(&mut seen, Some("endpoint:1")));
+    }
 
     #[test]
     fn missed_call_suppression_matrix() {

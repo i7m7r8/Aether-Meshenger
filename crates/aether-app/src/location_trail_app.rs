@@ -51,8 +51,9 @@ use crate::{
 /// How often our own GPS share re-fixes and sends an update.
 /// Only while a share is live; stopping/expiring ends the loop.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(30);
-/// Default arrival-alert radius from the panel, metres.
-#[allow(dead_code)]
+/// Default arrival-alert radius from the panel, metres:
+/// the preselected chip, and the fallback when the panel
+/// reports no chip selected.
 pub(crate) const ARRIVAL_RADIUS_M: f64 = 250.0;
 
 /// Encrypted-store key for the receiver-only geofence book.
@@ -647,9 +648,11 @@ pub(crate) struct GeofenceEditor {
 }
 
 /// Parse the editor fields honestly: an empty label falls
-/// back to "here", a non-empty custom radius overrides the
-/// chip and must parse and meet the core minimum (below
-/// 25 m GPS noise makes arrival a coin flip), and an
+/// back to "here", no chip selected (non-positive) falls
+/// back to [`ARRIVAL_RADIUS_M`], a non-empty custom radius
+/// overrides the chip and must parse and meet the core
+/// minimum (below 25 m GPS noise makes arrival a coin
+/// flip), and an
 /// unknown trigger code is refused rather than guessed.
 /// Errors are user-facing EN/BN status text.
 pub(crate) fn parse_geofence_editor(
@@ -666,7 +669,11 @@ pub(crate) fn parse_geofence_editor(
         label.to_string()
     };
     let radius_m = if radius_custom.trim().is_empty() {
-        f64::from(radius_chip_m)
+        if radius_chip_m > 0 {
+            f64::from(radius_chip_m)
+        } else {
+            ARRIVAL_RADIUS_M
+        }
     } else {
         radius_custom.trim().parse::<f64>().map_err(|_| {
             if bn {
@@ -2358,6 +2365,10 @@ mod tests {
         assert_eq!(editor.label, "here");
         assert_eq!(editor.radius_m, ARRIVAL_RADIUS_M);
         assert_eq!(editor.trigger, GeofenceTrigger::Both);
+        // No chip selected: the panel default, not an error
+        // for a radius the user never entered.
+        let editor = parse_geofence_editor("", 0, "", 0, false).unwrap();
+        assert_eq!(editor.radius_m, ARRIVAL_RADIUS_M);
         // Custom label/radius/trigger, custom overrides chip,
         // no upper cap on radius.
         let editor = parse_geofence_editor(" বাসা ", 250, " 50000 ", 0, true).unwrap();

@@ -153,7 +153,9 @@ pub struct CallCoach {
 }
 
 impl CallCoach {
-    #[allow(dead_code)]
+    /// Clear all smoothing/ring state for the next call:
+    /// no grade, quiet count or ring level may leak from
+    /// the previous episode into a fresh one.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -233,7 +235,10 @@ pub fn sample_shared(input: Option<&CoachInput>) -> (CoachAdvice, f32) {
     if let Some(input) = input {
         guard.get_or_insert_with(CallCoach::default).sample(input)
     } else {
-        *guard = None;
+        // Call ended: reset in place so the next episode
+        // starts from a clean coach, not this call's
+        // grade/quiet/ring state.
+        guard.get_or_insert_with(CallCoach::default).reset();
         (
             CoachAdvice {
                 grade: CoachGrade::Measuring,
@@ -332,5 +337,12 @@ mod tests {
             last = coach.sample(&quiet).1;
         }
         assert_eq!(last, 0.0);
+        // Reset (call ended): the next episode grades from
+        // its own first sample, with no hysteresis or ring
+        // carried over from the previous call.
+        coach.reset();
+        let (advice, ring) = coach.sample(&fair);
+        assert_eq!(advice.grade, CoachGrade::Fair);
+        assert_eq!(ring, 0.0);
     }
 }

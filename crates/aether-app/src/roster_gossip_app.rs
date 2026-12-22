@@ -247,7 +247,6 @@ impl EquivocationProof {
     /// this stays one line, no emoji (icons are drawn, not
     /// typed, in this UI).
     #[must_use]
-    #[allow(dead_code)]
     pub fn warning_text(&self) -> String {
         let (a, b) = self.commitment_pair();
         format!("host sent different rosters for this call ({a} vs {b})")
@@ -494,7 +493,6 @@ impl TrackedCall {
     }
 }
 
-#[derive(Default)]
 pub struct RosterGossipBook {
     copies: HashMap<(Uuid, String), TrackedCall>,
     proofs: Vec<EquivocationProof>,
@@ -516,18 +514,27 @@ pub struct RosterGossipBook {
     next_seq: u64,
 }
 
+impl Default for RosterGossipBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RosterGossipBook {
-    /// Empty book.
+    /// Empty book. Production construction reaches this
+    /// through [`Default`] (`GroupCallManager::new` ->
+    /// derived `Default` -> this book).
     #[must_use]
-    #[allow(dead_code)]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            copies: HashMap::new(),
+            proofs: Vec::new(),
+            equivocated: HashMap::new(),
+            seen_copies: HashMap::new(),
+            next_seq: 0,
+        }
     }
 
-    /// Observe one copy (our own invite, or a member's
-    /// gossiped copy). The copy is verified as evidence
-    /// against the host key first — an unverifiable copy is
-    /// rejected and proves nothing about anyone.
     /// Whether this exact copy was already observed and is
     /// still inside its replay horizon. Callers check this
     /// *before* the hybrid signature verification so a
@@ -544,7 +551,15 @@ impl RosterGossipBook {
             .is_some_and(|(retain_until, _)| *retain_until > now_millis)
     }
 
-    #[allow(dead_code)]
+    /// Observe one copy without a local peer id (no
+    /// admission tiering). Test-only: production always
+    /// knows the local identity and must use
+    /// [`Self::observe_for_local`] so foreign gossip can
+    /// never evict our own pinned invite. The copy is
+    /// verified as evidence against the host key first —
+    /// an unverifiable copy is rejected and proves nothing
+    /// about anyone.
+    #[cfg(test)]
     pub fn observe(
         &mut self,
         invite: SignedGroupInvite,

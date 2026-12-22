@@ -162,22 +162,15 @@ pub fn matching_messages(
     messages
 }
 
-/// Conversations holding at least one matching message —
-/// derived from [`matching_messages`] so the chat rows and
-/// the snippet results can never disagree.
+/// Conversations holding at least one matching message,
+/// derived from the [`matching_messages`] result the caller
+/// already resolved — one resolver pass, so the chat rows
+/// and the snippet results can never disagree and the store
+/// is never scanned twice per keystroke.
 #[must_use]
-#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
-pub fn matching_conversation_ids(
-    store: &Store,
-    query: &str,
-    sender: &str,
-    date: &str,
-    kind: &str,
-    local_peer_id: &str,
-    now_millis: u64,
-) -> HashSet<String> {
-    matching_messages(store, query, sender, date, kind, local_peer_id, now_millis)
-        .into_iter()
+pub fn matching_conversation_ids(messages: &[MessageRecord]) -> HashSet<String> {
+    messages
+        .iter()
         .map(|message| message.conversation_id.clone())
         .collect()
 }
@@ -330,6 +323,17 @@ mod tests {
             ME,
             NOW
         ));
+    }
+
+    #[test]
+    fn matching_conversation_ids_dedupes_resolved_messages() {
+        let mut other = message("peer-a", "text", NOW);
+        other.conversation_id = "conv-2".to_string();
+        let ids = matching_conversation_ids(&[message(ME, "text", NOW), other.clone(), other]);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("conv-1"));
+        assert!(ids.contains("conv-2"));
+        assert!(matching_conversation_ids(&[]).is_empty());
     }
 
     #[test]

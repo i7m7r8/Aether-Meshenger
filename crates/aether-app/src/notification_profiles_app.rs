@@ -442,7 +442,7 @@ pub(crate) fn refresh_profiles_ui(app: &AppWindow, state: &AppState) {
         })
         .collect();
     app.set_notif_profiles(ModelRc::new(VecModel::from(items)));
-    app.set_notif_profile_sync(load_sync_state(state).opt_in);
+    app.set_notif_profile_sync(sync_opted_in(state));
 
     // Editor follows the selected profile; a deleted profile
     // closes the editor instead of editing a ghost.
@@ -544,7 +544,6 @@ fn save_sync_state(state: &AppState, sync: &ProfileSyncState) {
 
 /// Whether the user turned profile sync on on this device.
 #[must_use]
-#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub(crate) fn sync_opted_in(state: &AppState) -> bool {
     load_sync_state(state).opt_in
 }

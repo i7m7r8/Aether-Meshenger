@@ -123,7 +123,6 @@ impl CallFork {
 
     /// Whether this fork rings more than one device.
     #[must_use]
-    #[allow(dead_code)]
     pub fn is_forked(&self) -> bool {
         self.legs.len() > 1
     }

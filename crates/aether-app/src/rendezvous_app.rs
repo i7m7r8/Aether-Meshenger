@@ -36,8 +36,8 @@ use aether_messaging::prekey_dht::{
     rendezvous_reannounce_delay_millis, // dial-p0
 };
 use aether_messaging::prekeys::{
-    PrekeyBundle, PrekeyEncapsulation, PrekeyStore, RENDEZVOUS_EPOCH_MILLIS, RendezvousPurpose,
-    encapsulate_to_bundle,
+    ONE_TIME_ALLOCATION_TTL_MILLIS, PrekeyBundle, PrekeyEncapsulation, PrekeyStore,
+    RENDEZVOUS_EPOCH_MILLIS, RendezvousPurpose, encapsulate_to_bundle,
 };
 use aether_messaging::username::{Username, UsernamePrivacy};
 use aether_messaging::username_dht::{
@@ -255,10 +255,20 @@ struct BundleResponseFrame {
 
 /// A fetched, verified peer bundle, held until the next
 /// session initiation consumes it.
-#[allow(dead_code)]
 struct FetchedBundle {
     bundle: PrekeyBundle,
     fetched_at_millis: u64,
+}
+
+/// Whether a held bundle is too old to encapsulate to: past
+/// the one-time-prekey allocation TTL the peer may have
+/// recycled its one-time prekeys to another initiator, so
+/// using the held copy could collide with that initiation.
+/// A stale bundle is dropped and re-requested instead of
+/// silently reusing possibly-recycled one-time prekeys.
+#[must_use]
+fn fetched_bundle_stale(fetched_at_millis: u64, now: u64) -> bool {
+    now.saturating_sub(fetched_at_millis) >= ONE_TIME_ALLOCATION_TTL_MILLIS
 }
 
 /// Rendezvous lifecycle state, owned by `AppState`.
@@ -368,8 +378,9 @@ impl RendezvousState {
         }
     }
 
+    /// Last honest rendezvous status line (Settings surface,
+    /// via [`status_text`]).
     #[must_use]
-    #[allow(dead_code)]
     pub fn status(&self) -> &str {
         &self.status
     }
@@ -520,7 +531,22 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
 #[must_use]
 pub fn status_text(state: &AppState) -> (String, String) {
     let now = now_millis();
-    format_status(&status_snapshot(state, now), now)
+    let (en, bn) = format_status(&status_snapshot(state, now), now);
+    // The rendezvous lifecycle's own honest status line rides
+    // along: "rendezvous off / DHT failed to start / ..." is
+    // exactly what Settings must not hide behind prekey counts.
+    let rendezvous = state
+        .rendezvous
+        .lock()
+        .map(|guard| guard.status().to_string())
+        .unwrap_or_default();
+    if rendezvous.is_empty() {
+        return (en, bn);
+    }
+    (
+        format!("{en}\nRendezvous: {rendezvous}"),
+        format!("{bn}\nরঁদেভু: {rendezvous}"),
+    )
 }
 
 /// Load the own prekey store from the encrypted store, or create
@@ -2075,10 +2101,21 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
 /// the flagged legacy root merely because the bundle
 /// response was still in flight.
 pub fn has_fetched_bundle(state: &AppState, peer_id: &str) -> bool {
-    state
-        .rendezvous
-        .lock()
-        .is_ok_and(|guard| guard.fetched.contains_key(peer_id))
+    let now = now_millis();
+    state.rendezvous.lock().is_ok_and(|mut guard| {
+        // A stale held bundle does not count as held (its
+        // one-time prekeys may have been recycled): prune it
+        // so the caller's re-request path runs instead of
+        // waiting on a bundle initiation would refuse.
+        if guard
+            .fetched
+            .get(peer_id)
+            .is_some_and(|held| fetched_bundle_stale(held.fetched_at_millis, now))
+        {
+            guard.fetched.remove(peer_id);
+        }
+        guard.fetched.contains_key(peer_id)
+    })
 }
 
 /// Handle a bundle request/response frame. Returns `true` when
@@ -2260,6 +2297,19 @@ pub fn take_encapsulation(
         let mut guard = state.rendezvous.lock().ok()?;
         guard.fetched.remove(peer_id)?
     };
+    if fetched_bundle_stale(fetched.fetched_at_millis, now) {
+        // Held past the one-time allocation TTL: the peer may
+        // have recycled those one-time prekeys, so this copy
+        // must not be encapsulated to. Drop it and ask for a
+        // fresh bundle; the caller falls back for this
+        // initiation exactly as with no bundle held.
+        warn!(
+            "held prekey bundle from {peer_id} stale ({} ms old); requesting fresh bundle",
+            now.saturating_sub(fetched.fetched_at_millis)
+        );
+        request_bundle(state, peer_id);
+        return None;
+    }
     let expected = state.expected_fingerprint(peer_id);
     match encapsulate_to_bundle(&fetched.bundle, now, expected.as_deref()) {
         Ok(pair) => {
@@ -2535,6 +2585,22 @@ mod tests {
             self_probe_interval_millis(true, NodeMode::Critical),
             20 * 60_000
         );
+    }
+
+    #[test]
+    fn fetched_bundle_stale_at_one_time_allocation_ttl() {
+        let fetched = 1_000_000;
+        assert!(!fetched_bundle_stale(fetched, fetched));
+        assert!(!fetched_bundle_stale(
+            fetched,
+            fetched + ONE_TIME_ALLOCATION_TTL_MILLIS - 1
+        ));
+        assert!(fetched_bundle_stale(
+            fetched,
+            fetched + ONE_TIME_ALLOCATION_TTL_MILLIS
+        ));
+        // Clock skew backwards never marks a fresh bundle stale.
+        assert!(!fetched_bundle_stale(fetched, fetched - 1));
     }
 
     #[test]

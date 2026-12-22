@@ -118,7 +118,6 @@ impl EncryptedInnerKind {
             Self::Zip => CHAT_EXPORT_BUNDLE_FILE_NAME,
         }
     }
-    #[allow(dead_code)]
     fn mime(self) -> &'static str {
         match self {
             Self::Text => CHAT_EXPORT_MIME,
@@ -1117,9 +1116,14 @@ fn decrypt_chat_export(
                     }
                 }
                 Ok(Some((path, kind))) => {
+                    // Android hands the MIME to shared storage;
+                    // desktop names it in the status, so the
+                    // user knows whether a transcript or a
+                    // media bundle came out of the container.
+                    let mime = kind.mime();
                     #[cfg(target_os = "android")]
                     {
-                        match crate::android::export_received_file(&path, kind.mime()) {
+                        match crate::android::export_received_file(&path, mime) {
                             Ok(location) => {
                                 let _ = std::fs::remove_dir_all(&scratch_dir);
                                 if bn {
@@ -1141,11 +1145,10 @@ fn decrypt_chat_export(
                     }
                     #[cfg(not(target_os = "android"))]
                     {
-                        let _ = kind;
                         if bn {
-                            format!("রপ্তানি খোলা হয়েছে: {}", path.display())
+                            format!("রপ্তানি খোলা হয়েছে: {} ({mime})", path.display())
                         } else {
-                            format!("Export decrypted: {}", path.display())
+                            format!("Export decrypted: {} ({mime})", path.display())
                         }
                     }
                 }
@@ -1270,6 +1273,8 @@ mod encrypted_export_tests {
         let (opened, kind) =
             decrypt_export_file(&sealed, dir.path(), "correct horse battery").unwrap();
         assert_eq!(kind, EncryptedInnerKind::Text);
+        assert_eq!(kind.mime(), CHAT_EXPORT_MIME);
+        assert_eq!(EncryptedInnerKind::Zip.mime(), CHAT_EXPORT_BUNDLE_MIME);
         assert_eq!(opened.file_name().unwrap(), CHAT_EXPORT_FILE_NAME);
         assert_eq!(std::fs::read(opened).unwrap(), plain);
     }
