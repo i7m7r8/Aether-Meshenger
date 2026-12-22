@@ -1533,6 +1533,10 @@ impl RendezvousDht {
     }
 
     /// The uncached iterative `get_peers` query.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear iterative query: seed, walk, filter, cache"
+    )]
     async fn lookup_peers_uncached(
         &self,
         infohash: [u8; 20],
@@ -2507,6 +2511,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cohesive testnet round-trip scenario"
+    )]
     async fn announce_lookup_and_record_round_trip_via_testnet() {
         if !loopback_udp_works() {
             eprintln!("skipping rendezvous testnet test: unconnected UDP sendto blocked here");

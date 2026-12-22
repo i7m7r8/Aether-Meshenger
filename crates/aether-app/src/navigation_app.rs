@@ -539,12 +539,21 @@ pub fn sanitise_share_text(raw: &str) -> SharePreview {
 /// State of the Add-by-ID lookup row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookupState {
+    /// Pre-search default: no lookup submitted yet (or the
+    /// query was cleared). Wired as the initial
+    /// `peer-lookup-state` in `wire_telegram_search`.
     Idle,
     Searching,
     Found,
     NoResults,
     Offline,
     Failed,
+}
+
+impl Default for LookupState {
+    fn default() -> Self {
+        Self::Idle
+    }
 }
 
 impl LookupState {
@@ -1417,6 +1426,9 @@ mod tests {
 
     #[test]
     fn lookup_states_are_honest() {
+        // Pre-search default is idle, never a result claim.
+        assert_eq!(LookupState::default(), LookupState::Idle);
+        assert_eq!(LookupState::default().code(), "idle");
         // Submitted non-ID: failed, no directory implied.
         assert_eq!(
             lookup_state(false, false, false, false, true),

@@ -775,6 +775,12 @@ fn ensure_embedded_registered(state: &Arc<AppState>) {
                 warn!("push: could not generate the built-in push endpoint");
                 return;
             };
+            // Replacing a stored endpoint (a distributor that
+            // is no longer installed, or a stale embedded
+            // topic) rotates it: contacts holding the old one
+            // must be re-exchanged, not left pinging it until
+            // the periodic round.
+            let old_endpoint = our_push_endpoint(state);
             let token: SecretString = Uuid::new_v4().to_string().into();
             match state.push.set_unifiedpush_registration(
                 &token,
@@ -782,6 +788,7 @@ fn ensure_embedded_registered(state: &Arc<AppState>) {
                 &endpoint,
             ) {
                 Ok(published) => {
+                    on_endpoint_rotated(state, old_endpoint.as_ref(), Some(&published));
                     info!(
                         "push: auto-registered built-in push ({})",
                         published.describe()
@@ -946,24 +953,15 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
         // endpoint: revoke leases + exchange the cleared
         // endpoint before clearing local state.
         send_key_watch_revoke(&state_clone);
-        {
-            let old_endpoint =
-                our_gms_push_endpoint(&state_clone).or_else(|| our_push_endpoint(&state_clone));
-            if old_endpoint.is_some() {
-                let _ = state_clone.push.bump_endpoint_generation();
-                let peers = accepted_peer_ids(&state_clone);
-                let mut transport = AppExchangeTransport {
-                    state: &state_clone,
-                };
-                let _ = aether_push::drive_rotation(
-                    &mut transport,
-                    &peers,
-                    state_clone.push.endpoint_generation(),
-                    None,
-                    crate::now_millis(),
-                );
-            }
-        }
+        // Rotation-to-cleared: bumps the generation and
+        // exchanges the cleared form before local state is
+        // cleared below (no-op when no endpoint was held).
+        // Runs on every platform, not just Android: a stored
+        // endpoint from an earlier Android registration must
+        // still be withdrawn when notifications go off.
+        let old_endpoint =
+            our_gms_push_endpoint(&state_clone).or_else(|| our_push_endpoint(&state_clone));
+        on_endpoint_rotated(&state_clone, old_endpoint.as_ref(), None);
         if let Err(e) = state_clone.push.clear_gms_registration() {
             warn!("push: could not clear the GMS registration: {e}");
         }
@@ -4110,6 +4108,10 @@ pub fn on_contact_accepted(state: &AppState, peer_id: &str) {
 /// re-issue / cleared): bump the generation and re-exchange
 /// with every accepted contact, so nobody keeps pinging the
 /// dead token. No-op when nothing actually changed.
+/// Android-only: both callers are the Android-gated push
+/// event handlers (`handle_push_event` /
+/// `handle_distributor_event`); desktop has no GMS or
+/// UnifiedPush distributor that could rotate an endpoint.
 pub fn on_endpoint_rotated(
     state: &Arc<AppState>,
     old: Option<&PushEndpoint>,
@@ -4123,6 +4125,35 @@ pub fn on_endpoint_rotated(
         Err(e) => warn!("push: could not persist endpoint generation: {e}"),
     }
     let peers = accepted_peer_ids(state);
+    if new.is_none() {
+        // Genuine clear (notifications off): exchange the
+        // cleared form explicitly. `exchange_endpoint_to_peers`
+        // refuses a missing endpoint (that guard stops a
+        // still-registering startup from telling contacts to
+        // drop a live endpoint) and re-reads current state,
+        // which still holds the old endpoint at this point —
+        // either would leave contacts pinging the dead token.
+        // The clear also bypasses the exchange-share setting:
+        // a contact who received the endpoint while sharing
+        // was on must still learn it is gone. No lease
+        // refresh: the caller revokes leases, and re-sending
+        // one here would resurrect what it just revoked.
+        let mut transport = AppExchangeTransport { state };
+        let report = aether_push::drive_rotation(
+            &mut transport,
+            &peers,
+            state.push.endpoint_generation(),
+            None,
+            crate::now_millis(),
+        );
+        if report.exchanged > 0 || report.failed > 0 {
+            info!(
+                "push: cleared endpoint exchange queued to {} peer(s), {} failed",
+                report.exchanged, report.failed
+            );
+        }
+        return;
+    }
     exchange_endpoint_to_peers(state, &peers);
     // A lease naming the old endpoint is stale: refresh it
     // in the same round when the owner opted in.

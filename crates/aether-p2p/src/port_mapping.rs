@@ -596,13 +596,14 @@ pub fn parse_igd_control_url(description_xml: &str) -> Option<(String, String)> 
             {
                 // slice8 R2: relative controlURL
                 // resolves against <URLBase> when present.
-                if !url.starts_with("http://") && !url.starts_with('/') {
-                    if let Some(base) = parse_url_base(description_xml) {
-                        return Some((
-                            service.to_string(),
-                            format!("{}/{}", base.trim_end_matches('/'), url),
-                        ));
-                    }
+                if !url.starts_with("http://")
+                    && !url.starts_with('/')
+                    && let Some(base) = parse_url_base(description_xml)
+                {
+                    return Some((
+                        service.to_string(),
+                        format!("{}/{}", base.trim_end_matches('/'), url),
+                    ));
                 }
                 return Some((service.to_string(), url));
             }
@@ -650,7 +651,7 @@ pub fn soap_get_external_ip(service: &str) -> String {
 }
 
 // slice8: AddAnyPortMapping (IGDv2) + SOAP fault codes.
-/// SOAP body for `AddAnyPortMapping` (UDP, IGDv2): the router
+/// SOAP body for `AddAnyPortMapping` (UDP, `IGDv2`): the router
 /// picks a free external port and returns it — the conflict
 /// escape hatch when the requested port is taken (718).
 #[must_use]
@@ -814,6 +815,60 @@ pub async fn igd_map(
     .await
 }
 
+/// Conflict fallback for [`igd_map_suggested`]: `AddAnyPortMapping`
+/// on `IGDv2`, then shifted external ports on `IGDv1`.
+async fn igd_conflict_fallback(
+    igd: &IgdControl,
+    internal_client: Ipv4Addr,
+    internal_port: u16,
+    suggested_external: u16,
+    effective_lease: u32,
+    deadline: Instant,
+) -> Option<u16> {
+    let mut assigned: Option<u16> = None;
+    if igd.service.ends_with(":2") {
+        let any = soap_add_any_port_mapping(
+            &igd.service,
+            internal_port,
+            internal_client,
+            effective_lease,
+            "AetherMesh",
+        );
+        if let Some((status, reply)) = soap_post(igd, "AddAnyPortMapping", &any, deadline).await
+            && soap_succeeded(status, &reply, "AddAnyPortMapping")
+        {
+            assigned = parse_reserved_port(&reply);
+        }
+    }
+    if assigned.is_none() {
+        for shift in [1u16, 16, 256, 1024] {
+            let Some(external_port) = suggested_external.checked_add(shift) else {
+                continue;
+            };
+            let add = soap_add_port_mapping(
+                &igd.service,
+                external_port,
+                internal_port,
+                internal_client,
+                effective_lease,
+                "AetherMesh",
+            );
+            let Some((status, reply)) = soap_post(igd, "AddPortMapping", &add, deadline).await
+            else {
+                break;
+            };
+            if soap_succeeded(status, &reply, "AddPortMapping") {
+                assigned = Some(external_port);
+                break;
+            }
+            if !is_port_conflict(soap_error_code(&reply)) {
+                break;
+            }
+        }
+    }
+    assigned
+}
+
 // slice8: renewal re-asks assigned port.
 /// [`igd_map`] asking for a specific external port first.
 /// Renewal passes the currently assigned port (as PCP and
@@ -875,46 +930,15 @@ pub async fn igd_map_suggested(
         }
     }
     if assigned.is_none() && is_port_conflict(soap_error_code(&reply)) {
-        if igd.service.ends_with(":2") {
-            let any = soap_add_any_port_mapping(
-                &igd.service,
-                internal_port,
-                internal_client,
-                effective_lease,
-                "AetherMesh",
-            );
-            if let Some((status, reply)) = soap_post(igd, "AddAnyPortMapping", &any, deadline).await
-                && soap_succeeded(status, &reply, "AddAnyPortMapping")
-            {
-                assigned = parse_reserved_port(&reply);
-            }
-        }
-        if assigned.is_none() {
-            for shift in [1u16, 16, 256, 1024] {
-                let Some(external_port) = suggested_external.checked_add(shift) else {
-                    continue;
-                };
-                let add = soap_add_port_mapping(
-                    &igd.service,
-                    external_port,
-                    internal_port,
-                    internal_client,
-                    effective_lease,
-                    "AetherMesh",
-                );
-                let Some((status, reply)) = soap_post(igd, "AddPortMapping", &add, deadline).await
-                else {
-                    break;
-                };
-                if soap_succeeded(status, &reply, "AddPortMapping") {
-                    assigned = Some(external_port);
-                    break;
-                }
-                if !is_port_conflict(soap_error_code(&reply)) {
-                    break;
-                }
-            }
-        }
+        assigned = igd_conflict_fallback(
+            igd,
+            internal_client,
+            internal_port,
+            suggested_external,
+            effective_lease,
+            deadline,
+        )
+        .await;
     }
     let external_port = assigned?;
     let get = soap_get_external_ip(&igd.service);
@@ -1370,7 +1394,7 @@ impl MappingSlots {
 
 /// Ports worth mapping beyond the QUIC bound port: the DHT
 /// socket, the rendezvous socket, and the relay-discovery
-/// socket (volunteer probes), plus any WebRTC media ports
+/// socket (volunteer probes), plus any `WebRTC` media ports
 /// the caller has bound. Mapping them makes DHT/relay/media
 /// reachable at a stable public address on home Wi-Fi
 /// instead of only the message socket. (slice8)

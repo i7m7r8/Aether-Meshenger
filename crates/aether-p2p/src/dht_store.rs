@@ -89,11 +89,11 @@ pub trait DhtRecordStore: Send + Sync {
 
     /// Read a BEP 44 immutable item by target; see
     /// [`RendezvousDht::lookup_immutable`].
-    fn lookup_immutable<'a>(
-        &'a self,
+    fn lookup_immutable(
+        &self,
         target: [u8; 20],
         timeout: Duration,
-    ) -> DhtStoreFuture<'a, ImmutableLookup>;
+    ) -> DhtStoreFuture<'_, ImmutableLookup>;
 }
 
 impl DhtRecordStore for RendezvousDht {
@@ -133,11 +133,11 @@ impl DhtRecordStore for RendezvousDht {
         Box::pin(RendezvousDht::publish_immutable(self, value))
     }
 
-    fn lookup_immutable<'a>(
-        &'a self,
+    fn lookup_immutable(
+        &self,
         target: [u8; 20],
         timeout: Duration,
-    ) -> DhtStoreFuture<'a, ImmutableLookup> {
+    ) -> DhtStoreFuture<'_, ImmutableLookup> {
         Box::pin(RendezvousDht::lookup_immutable(self, target, timeout))
     }
 }
@@ -439,11 +439,11 @@ impl DhtRecordStore for FakeDhtStore {
         })
     }
 
-    fn lookup_immutable<'a>(
-        &'a self,
+    fn lookup_immutable(
+        &self,
         target: [u8; 20],
         _timeout: Duration,
-    ) -> DhtStoreFuture<'a, ImmutableLookup> {
+    ) -> DhtStoreFuture<'_, ImmutableLookup> {
         Box::pin(async move {
             let Ok(mut inner) = self.inner.lock() else {
                 return ImmutableLookup::Unresolved;

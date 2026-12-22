@@ -8,8 +8,8 @@
 //! into a different claim. The surfaces migrated here (retry
 //! chip / session blocker, the main per-page error lines via
 //! `show_error`, the connectivity banner and the global queued
-//! surface) instead carry a typed [`UiError`] (the
-//! `StatusCause` alias in tests): a stable machine code,
+//! surface) instead carry a typed [`UiError`] (alias
+//! `StatusCause` for status surfaces): a stable machine code,
 //! whether retrying can help, the one action the user can
 //! take, and exhaustive EN/BN
 //! arms — adding a variant without both translations does not
@@ -351,8 +351,17 @@ pub(crate) const fn localized(key: StringKey, bn: bool) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// The one action a typed error offers the user.
+///
+/// Public (not `pub(crate)`): this module is `pub mod` in
+/// `lib.rs` so its contracts are integration-testable, and
+/// the action a cause offers is part of that contract —
+/// `CheckConnection` is constructed in production by
+/// [`UiError::action`] for the device-offline /
+/// DHT-unreachable causes (built by [`Connectivity::cause`]
+/// and by [`UiError::classify_legacy`]) and rendered on the
+/// queue strip / error line, never a test-only variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UiAction {
+pub enum UiAction {
     /// Try the same operation again.
     Retry,
     /// Check the device connection / network settings.
@@ -390,16 +399,13 @@ impl UiAction {
 /// pending) and an error line differ in severity, not in the
 /// shape of the explanation they owe the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum UiError {
-    // Connectivity causes: the production banner is Slint
-    // text keyed by `Connectivity::code`; these typed causes
-    // are exercised only by the connectivity tests, so they
-    // are test-only rather than dead production variants.
-    #[cfg(test)]
+pub enum UiError {
+    // Connectivity causes, constructed in production by
+    // `Connectivity::cause` from the debounced banner state
+    // and rendered (code + action) on the queue strip in
+    // `refresh_connectivity_and_queue` (lib.rs).
     DeviceOffline,
-    #[cfg(test)]
     DhtUnreachable,
-    #[cfg(test)]
     PeerOffline,
     NoCandidate,
     IdentityDialFailed,
@@ -448,22 +454,17 @@ pub(crate) enum UiError {
     Unknown(String),
 }
 
-/// Alias: status surfaces share the typed-cause shape.
-/// Test-only: its only production-shaped user was
-/// `Connectivity::cause`, itself test-only (see there).
-#[cfg(test)]
-pub(crate) type StatusCause = UiError;
+/// Alias: status surfaces share the typed-cause shape;
+/// `Connectivity::cause` returns it for the banner state.
+pub type StatusCause = UiError;
 
 impl UiError {
     /// Stable machine code, shown verbatim in both languages.
     /// Never rename a shipped code.
     pub(crate) fn code(&self) -> Cow<'_, str> {
         Cow::Borrowed(match self {
-            #[cfg(test)]
             Self::DeviceOffline => "DEVICE_OFFLINE",
-            #[cfg(test)]
             Self::DhtUnreachable => "DHT_UNREACHABLE",
-            #[cfg(test)]
             Self::PeerOffline => "PEER_OFFLINE",
             Self::NoCandidate => "NO_CANDIDATE",
             Self::IdentityDialFailed => "IDENTITY_DIAL_FAILED",
@@ -505,7 +506,6 @@ impl UiError {
     /// Whether retrying the same operation can plausibly help.
     pub(crate) const fn retryable(&self) -> bool {
         match self {
-            #[cfg(test)]
             Self::DeviceOffline | Self::DhtUnreachable | Self::PeerOffline => true,
             Self::NoCandidate
             | Self::IdentityDialFailed
@@ -550,9 +550,7 @@ impl UiError {
     /// The one action offered alongside this cause.
     pub(crate) const fn action(&self) -> UiAction {
         match self {
-            #[cfg(test)]
             Self::DeviceOffline | Self::DhtUnreachable => UiAction::CheckConnection,
-            #[cfg(test)]
             Self::PeerOffline => UiAction::WaitForPeer,
             Self::HandshakeWaiting
             | Self::IdentityWaiting
@@ -595,17 +593,11 @@ impl UiError {
     /// Human explanation, exhaustive EN/BN arms.
     pub(crate) fn message(&self, bn: bool) -> Cow<'_, str> {
         Cow::Borrowed(match (self, bn) {
-            #[cfg(test)]
             (Self::DeviceOffline, false) => "This device is offline",
-            #[cfg(test)]
             (Self::DeviceOffline, true) => "এই ডিভাইস অফলাইন",
-            #[cfg(test)]
             (Self::DhtUnreachable, false) => "The public DHT cannot be reached",
-            #[cfg(test)]
             (Self::DhtUnreachable, true) => "পাবলিক DHT পাওয়া যাচ্ছে না",
-            #[cfg(test)]
             (Self::PeerOffline, false) => "The peer is offline",
-            #[cfg(test)]
             (Self::PeerOffline, true) => "পিয়ার অফলাইন",
             (Self::NoCandidate, false) => "no DHT address for peer",
             (Self::NoCandidate, true) => "peer-এর DHT address পাওয়া যায়নি",
@@ -715,6 +707,28 @@ impl UiError {
     pub(crate) fn classify_legacy(message: &str) -> Self {
         let text = message.trim();
         match text {
+            // Connectivity causes reaching `show_error` as
+            // legacy text (the exact banner / status
+            // sentences this app itself emits): classify to
+            // the typed cause so the error line renders its
+            // code and action — `CheckConnection` for
+            // device-offline / DHT-unreachable, `WaitForPeer`
+            // for peer-offline — instead of `E_UNKNOWN`.
+            // Exact sentences only; a peer/file name merely
+            // containing "offline" never maps here.
+            "This device is offline" | "■ Device offline — messages stay queued on this phone" => {
+                Self::DeviceOffline
+            }
+            "The public DHT cannot be reached"
+            | "▲ DHT unreachable — direct delivery may still work" => Self::DhtUnreachable,
+            "The peer is offline"
+            | "Peer offline — retrying"
+            | "○ Peer offline — queued messages deliver when they return" => Self::PeerOffline,
+            // The node-bind failure sentence `lib.rs` shows
+            // when the P2P node cannot bind: the node is
+            // down, which is not a claim that the device
+            // itself is offline.
+            "Offline — P2P bind failed, messages will queue" => Self::NodeDown,
             "Call media is not running — try calling again." => Self::CallMediaDown,
             "no conversation open" | "select a chat first" => Self::InvalidInput,
             _ if text.starts_with("invalid ")
@@ -740,7 +754,7 @@ impl UiError {
 /// causes, different user actions, and different delivery
 /// consequences, so collapsing them into "offline" misleads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Connectivity {
+pub enum Connectivity {
     Online,
     /// This device has no network at all.
     DeviceOffline,
@@ -776,9 +790,11 @@ impl Connectivity {
         }
     }
 
-    /// Typed cause for this state. Test-only, for the same
-    /// reason as [`Connectivity::banner`].
-    #[cfg(test)]
+    /// Typed cause for this state: production renders it
+    /// (code + [`UiAction`]) beside the queue summary, so
+    /// `DeviceOffline`/`DhtUnreachable` genuinely offer
+    /// `UiAction::CheckConnection` and `PeerOffline`
+    /// offers `UiAction::WaitForPeer`. `Online` has none.
     pub(crate) const fn cause(self) -> Option<StatusCause> {
         match self {
             Self::Online => None,
@@ -1134,6 +1150,44 @@ mod tests {
             UiError::classify_legacy("invalid group id"),
             UiError::InvalidInput
         );
+        // Connectivity legacy sentences classify to the
+        // typed causes, whose production action is
+        // CheckConnection (device/DHT) / WaitForPeer (peer):
+        // this is a production construction path for those
+        // variants through `show_error`, alongside
+        // `Connectivity::cause` on the queue strip.
+        for (text, cause, action) in [
+            (
+                "■ Device offline — messages stay queued on this phone",
+                UiError::DeviceOffline,
+                UiAction::CheckConnection,
+            ),
+            (
+                "▲ DHT unreachable — direct delivery may still work",
+                UiError::DhtUnreachable,
+                UiAction::CheckConnection,
+            ),
+            (
+                "Peer offline — retrying",
+                UiError::PeerOffline,
+                UiAction::WaitForPeer,
+            ),
+        ] {
+            let classified = UiError::classify_legacy(text);
+            assert_eq!(classified, cause, "{text}");
+            assert_eq!(classified.action(), action, "{text}");
+            assert!(classified.render(false).contains(action.label(false)));
+        }
+        assert_eq!(
+            UiError::classify_legacy("Offline — P2P bind failed, messages will queue"),
+            UiError::NodeDown
+        );
+        // …but "offline" inside a longer, different sentence
+        // (e.g. a peer name) is never guessed into a cause.
+        assert!(matches!(
+            UiError::classify_legacy("Opened offline fan club"),
+            UiError::Unknown(_)
+        ));
         // A peer named "permission denied fan" must not become
         // a permission error: only the exact pattern maps.
         assert!(matches!(
@@ -1180,6 +1234,28 @@ mod tests {
             assert_ne!(state.banner(false), state.banner(true));
             assert!(state.cause().is_some());
         }
+        // Production action mapping rendered beside the
+        // queue summary: device/DHT offline offer
+        // CheckConnection, peer offline offers WaitForPeer,
+        // online has no cause at all.
+        assert_eq!(
+            Connectivity::DeviceOffline.cause().map(|c| c.action()),
+            Some(UiAction::CheckConnection)
+        );
+        assert_eq!(
+            Connectivity::DhtUnreachable.cause().map(|c| c.action()),
+            Some(UiAction::CheckConnection)
+        );
+        assert_eq!(
+            Connectivity::PeerOffline.cause().map(|c| c.action()),
+            Some(UiAction::WaitForPeer)
+        );
+        assert_eq!(Connectivity::Online.cause(), None);
+        assert!(
+            Connectivity::DeviceOffline
+                .cause()
+                .is_some_and(|c| c.render(false).contains("Check your connection"))
+        );
     }
 
     #[test]

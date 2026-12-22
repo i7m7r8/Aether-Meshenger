@@ -7,8 +7,8 @@
 //! frame length):
 //! ```text
 //! stream = purpose_header || frame*
-//! purpose_header = "AEP2" || purpose_byte (see ChannelPurpose)
-//! frame = length_u32_be (payload length, max 64 MiB) || payload
+//! purpose_header = "AEP2" || purpose_byte (see `ChannelPurpose`)
+//! frame = length_u32_be (payload length, max 64 `MiB`) || payload
 //! payload = JSON envelope (see aether-messaging) or raw media bytes,
 //!           already end-to-end encrypted by the crypto layer
 //! ```

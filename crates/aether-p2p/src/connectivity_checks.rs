@@ -116,10 +116,10 @@ impl Candidate {
     /// classic 32-bit formula so freshness ranking cannot
     /// overflow into the type field.
     #[must_use]
-    pub const fn priority(self) -> u64 {
-        let type_part = (self.kind.type_preference() as u64) << 48;
-        let local_part = (self.local_preference as u64) << 16;
-        let component_part = (256 - self.component as u64) & 0xff;
+    pub fn priority(self) -> u64 {
+        let type_part = u64::from(self.kind.type_preference()) << 48;
+        let local_part = u64::from(self.local_preference) << 16;
+        let component_part = (256 - u64::from(self.component)) & 0xff;
         type_part | local_part | component_part
     }
 }

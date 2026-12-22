@@ -1209,6 +1209,11 @@ unsafe fn libc_dup(fd: std::os::unix::io::RawFd) -> std::os::unix::io::RawFd {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MeshVpnPhase {
     Off,
+    /// Android VPN consent dialog is up. Android-only in
+    /// production (desktop has no TUN/consent flow and
+    /// `run_start` fails honestly there); kept in test
+    /// builds so the status/state-code contract for the
+    /// consent wait stays pinned on host.
     AwaitingConsent,
     Starting,
     Running {
@@ -1231,7 +1236,8 @@ impl MeshVpnPhase {
     fn state_code(&self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::AwaitingConsent | Self::Starting => "starting",
+            Self::AwaitingConsent => "starting",
+            Self::Starting => "starting",
             Self::Running { .. } | Self::Stopping => "on",
             Self::Failed(..) => "error",
         }
@@ -1240,10 +1246,10 @@ impl MeshVpnPhase {
     /// Button shows Stop/Cancel in every non-off phase, so
     /// a stuck consent/start is always cancellable.
     fn is_active(&self) -> bool {
-        matches!(
-            self,
-            Self::AwaitingConsent | Self::Starting | Self::Running { .. } | Self::Stopping
-        )
+        if matches!(self, Self::AwaitingConsent) {
+            return true;
+        }
+        matches!(self, Self::Starting | Self::Running { .. } | Self::Stopping)
     }
 }
 
@@ -2572,6 +2578,43 @@ fn fail(generation: u64, en: String, bn: String) {
     }
 }
 
+/// Put the start into the phase its platform consent gate
+/// dictates — the one mapping both platform start paths
+/// share, so the phase means the same thing everywhere and
+/// [`MeshVpnPhase::AwaitingConsent`] stays part of the
+/// production state machine on every build, not
+/// Android-only code the host compiler rightly calls dead.
+/// Android maps `MeshVpnServiceStart` onto it
+/// (`ConsentRequested` -> awaiting, `Started` -> granted,
+/// `Unavailable` -> reason); desktop has no TUN/consent
+/// mechanism in this build, so its gate always carries the
+/// unavailable reason. Returns whether the start may
+/// continue (granted/awaiting and still the current
+/// generation); an unavailable gate fails the start with
+/// its honest per-platform (EN, BN) reason — Android
+/// service missing vs desktop TUN not wired are different
+/// failures and must not share a message.
+fn apply_consent_gate(
+    generation: u64,
+    awaiting_user: bool,
+    unavailable: Option<(String, String)>,
+) -> bool {
+    let phase = if let Some((en, bn)) = unavailable {
+        MeshVpnPhase::Failed(en, bn)
+    } else if awaiting_user {
+        MeshVpnPhase::AwaitingConsent
+    } else {
+        MeshVpnPhase::Starting
+    };
+    match phase {
+        MeshVpnPhase::Failed(en, bn) => {
+            fail(generation, en, bn);
+            false
+        }
+        phase => set_phase_if_current(generation, phase),
+    }
+}
+
 /// Worker-thread start sequence. See the section docs for
 /// the flow and the generation-cancellation contract. The
 /// whole sequence runs under [`LIFECYCLE`]: a stop or newer
@@ -2647,7 +2690,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
     match crate::android::start_mesh_vpn_service(&own_vip.to_string(), exit_config.use_exit_node) {
         MeshVpnServiceStart::Started => {}
         MeshVpnServiceStart::ConsentRequested => {
-            if !set_phase_if_current(generation, MeshVpnPhase::AwaitingConsent) {
+            if !apply_consent_gate(generation, true, None) {
                 return;
             }
             repaint(weak, state);
@@ -2661,7 +2704,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
                 );
                 return;
             }
-            if !set_phase_if_current(generation, MeshVpnPhase::Starting) {
+            if !apply_consent_gate(generation, false, None) {
                 return;
             }
             repaint(weak, state);
@@ -2683,11 +2726,14 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
             }
         }
         MeshVpnServiceStart::Unavailable => {
-            fail(
+            apply_consent_gate(
                 generation,
-                "Mesh VPN not started: the Android VPN service is unavailable on this device."
-                    .to_string(),
-                "মেশ VPN চালু হয়নি: এই ডিভাইসে Android VPN সার্ভিস পাওয়া যাচ্ছে না।".to_string(),
+                false,
+                Some(
+                    "Mesh VPN not started: the Android VPN service is unavailable on this device."
+                        .to_string(),
+                    "মেশ VPN চালু হয়নি: এই ডিভাইসে Android VPN সার্ভিস পাওয়া যাচ্ছে না।".to_string(),
+                ),
             );
             return;
         }
@@ -2809,17 +2855,23 @@ fn wait_for_consent(generation: u64) -> bool {
 }
 
 /// Desktop has no TUN glue wired: say so, never fake it.
+/// Routed through the same consent gate as Android — the
+/// gate is `Unavailable` here because there is no desktop
+/// TUN/consent mechanism to grant or await.
 #[cfg(not(target_os = "android"))]
 fn run_start(_weak: &slint::Weak<AppWindow>, _state: &Arc<AppState>, generation: u64) {
     let Ok(_lifecycle) = LIFECYCLE.lock() else {
         return;
     };
-    fail(
+    apply_consent_gate(
         generation,
-        "Mesh VPN is Android-only in this build: no desktop TUN interface is wired, so nothing was started."
-            .to_string(),
-        "এই বিল্ডে মেশ VPN শুধু Android-এর জন্য: ডেস্কটপ TUN ইন্টারফেস যুক্ত নেই, তাই কিছুই চালু হয়নি।"
-            .to_string(),
+        false,
+        Some(
+            "Mesh VPN is Android-only in this build: no desktop TUN interface is wired, so nothing was started."
+                .to_string(),
+            "এই বিল্ডে মেশ VPN শুধু Android-এর জন্য: ডেস্কটপ TUN ইন্টারফেস যুক্ত নেই, তাই কিছুই চালু হয়নি।"
+                .to_string(),
+        ),
     );
 }
 

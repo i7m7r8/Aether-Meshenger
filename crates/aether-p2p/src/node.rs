@@ -502,7 +502,7 @@ pub struct Node {
     mapped: Arc<Mutex<crate::port_mapping::MappingSlots>>,
     /// `UPnP`/NAT-PMP/PCP user toggle (Network settings).
     port_mapping_enabled: Arc<AtomicBool>,
-    /// WebRTC media ports to map alongside (set by app when
+    /// `WebRTC` media ports to map alongside (set by app when
     /// a call binds media sockets; empty otherwise).
     media_mapping_ports: Arc<Mutex<Vec<u16>>>,
     /// slice8 R2: volunteer relay addrs fed by app discovery
@@ -732,7 +732,7 @@ async fn refresh_reflexive(
 
 /// Background router-mapping lifecycle (slice8): PCP /
 /// NAT-PMP / `UPnP` for the bound port plus auxiliary ports
-/// (DHT, rendezvous, relay-discovery, WebRTC media).
+/// (DHT, rendezvous, relay-discovery, `WebRTC` media).
 /// Only a *public* bound-port mapping is published via
 /// `add_external_addr`; a private/CGNAT external address
 /// (double NAT) is kept in the slot for status/demoted
@@ -921,6 +921,19 @@ struct DialPlan {
     exact: Vec<SocketAddr>,
 }
 
+/// The remote address sets one dial plan is built from:
+/// ranked candidates, the exact dial set (canonical-port
+/// variants included), predicted spray addresses, the
+/// peer's mapped address when provenance is known, and
+/// consented relay addresses (last resort).
+struct RemoteDialSets<'a> {
+    ranked: &'a [SocketAddr],
+    candidates: &'a [SocketAddr],
+    predicted: &'a [SocketAddr],
+    mapped_remote: Option<SocketAddr>,
+    relay_addrs: &'a [SocketAddr],
+}
+
 /// Order `addrs` by the check pairs the plan selected
 /// (remote address, pair-priority order), appending any
 /// address the plan did not pair (no local candidate to
@@ -1017,11 +1030,7 @@ fn build_dial_plan(
     local_id: &[u8],
     remote_id: &[u8],
     local: &[crate::connectivity_checks::Candidate],
-    ranked: &[SocketAddr],
-    candidates: &[SocketAddr],
-    predicted: &[SocketAddr],
-    mapped_remote: Option<SocketAddr>, // slice8 R2
-    relay_addrs: &[SocketAddr],        // slice8 R2
+    remote: &RemoteDialSets<'_>,
     now_millis: u64,
 ) -> DialPlan {
     use crate::connectivity_checks::{CheckSession, FallbackPlan, form_pairs, role_for};
@@ -1038,15 +1047,19 @@ fn build_dial_plan(
     // variant right behind the exact head it derives
     // from. `ranked` is the fallback when no exact set
     // was built.
-    let remote_set = if candidates.is_empty() {
-        ranked
+    let remote_set = if remote.candidates.is_empty() {
+        remote.ranked
     } else {
-        candidates
+        remote.candidates
     };
-    let remote =
-        crate::endpoints::unify_candidates(remote_set, mapped_remote, predicted, relay_addrs); // slice8 R2
-    let pairs = form_pairs(role, local, &remote, 96);
-    let mut exact: Vec<SocketAddr> = candidates.to_vec();
+    let remote_candidates = crate::endpoints::unify_candidates(
+        remote_set,
+        remote.mapped_remote,
+        remote.predicted,
+        remote.relay_addrs,
+    ); // slice8 R2
+    let pairs = form_pairs(role, local, &remote_candidates, 96);
+    let mut exact: Vec<SocketAddr> = remote.candidates.to_vec();
     let best_priority = |addr: &SocketAddr| {
         pairs
             .iter()
@@ -1132,19 +1145,7 @@ impl Node {
         trust_gate: Option<InboundTrustGate>, // slice2
         hidden_presence: bool,                // slice1
     ) -> Result<Self> {
-        let (handler, receiver) = AetherProtocol::new(128);
-        // slice2: gate installed before the router spawns
-        // (handler clones share it), so no inbound
-        // connection can slip in ungated during bind.
-        if let Some(gate) = trust_gate {
-            handler.set_trust_gate(gate);
-        }
-        // Validate the relay URL before any network contact, so
-        // a malformed URL fails without probing anything.
-        let relay_url = match &mode {
-            NodeMode::CustomRelay { url } => Some(relay_map_for(url)?),
-            _ => None,
-        };
+        let (handler, receiver, relay_url) = Self::bind_handler(&mode, trust_gate)?;
         let (nat_kind, port_allocation, reflexive_samples, reflexive) =
             Self::probe_bind_reflexive(&mode).await;
         let (endpoint, bound_port) =
@@ -1193,69 +1194,15 @@ impl Node {
             port_allocation,
             generation: 0,
         }));
-        let mut reflexive_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-        // One-shot bind-time STUN is not enough: a cold DNS
-        // lookup past the 1.5 s budget used to leave a
-        // private/CGNAT-only DHT record for the whole session
-        // (online on the rendezvous DHT, undialable by QUIC,
-        // contact requests never arriving). Retry in the
-        // background from an ephemeral socket — the endpoint
-        // holds the canonical port now, so an exact re-probe
-        // cannot bind — and publish the derived candidates
-        // the moment a probe answers. Bounded attempts; the
-        // network-change hook re-probes after that.
-        if mode == NodeMode::WithDht && published_reflexive.is_empty() {
-            reflexive_tasks.push(Self::spawn_reflexive_retry(
-                &endpoint,
-                &reflexive_state,
-                bound_port,
-            ));
-        }
-        // Periodic reflexive refresh: bind-time STUN samples
-        // were the only ones ever published, but a carrier
-        // NAT mapping idles out in 30-120 s and the allocator
-        // moves on — minutes after launch the DHT record and
-        // every rendezvous announce carried sample ports no
-        // mapping backed any more, so a peer's exact dial and
-        // its port-prediction window both aimed at where the
-        // allocator *was*, not where it is (DIAL_FAILED with
-        // both phones online). Re-probe every 60 s so the
-        // published egress/step samples stay inside one
-        // mapping lifetime of reality. Six small UDP probes a
-        // minute; DHT mode only, like every STUN contact.
-        if mode == NodeMode::WithDht {
-            let endpoint = endpoint.clone();
-            let reflexive_state = reflexive_state.clone();
-            reflexive_tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    refresh_reflexive(&endpoint, &reflexive_state, bound_port, "periodic").await;
-                }
-            }));
-        }
-        // Router port mapping (UPnP IGD / NAT-PMP), DHT mode
-        // only like STUN: on home Wi-Fi this publishes a
-        // stable public candidate (`egress:42420` the router
-        // actually forwards) instead of relying on
-        // hole-punch timing against a cone NAT we own. The
-        // task renews before lease expiry and re-discovers
-        // after failure; network change fences it by
-        // generation. CGNAT/mobile data finds no IGD and
-        // honestly publishes nothing extra.
-        // slice8: slot store + toggle + media ports.
-        let mapped: Arc<Mutex<crate::port_mapping::MappingSlots>> =
-            Arc::new(Mutex::new(crate::port_mapping::MappingSlots::new()));
-        let port_mapping_enabled = Arc::new(AtomicBool::new(port_mapping_enabled));
-        let media_mapping_ports: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
-        if mode == NodeMode::WithDht && port_mapping_enabled.load(Ordering::SeqCst) {
-            spawn_port_mapping(
-                endpoint.clone(),
-                Arc::clone(&mapped),
-                Arc::clone(&port_mapping_enabled),
-                Arc::clone(&media_mapping_ports),
-                bound_port,
-            );
-        }
+        let reflexive_tasks = Self::spawn_reflexive_tasks(
+            &mode,
+            &endpoint,
+            &reflexive_state,
+            bound_port,
+            published_reflexive.is_empty(),
+        );
+        let (mapped, port_mapping_enabled, media_mapping_ports) =
+            Self::bind_port_mapping(&mode, &endpoint, bound_port, port_mapping_enabled);
         let router = Router::builder(endpoint.clone())
             .accept(ALPN, handler.clone())
             .spawn();
@@ -1284,6 +1231,125 @@ impl Node {
             peer_candidates: Mutex::new(HashMap::new()),
             _reflexive_tasks: AbortOnDrop(reflexive_tasks),
         })
+    }
+
+    // Protocol handler with the trust gate installed before
+    // the router spawns, plus the validated custom relay map
+    // (see `bind_network`).
+    fn bind_handler(
+        mode: &NodeMode,
+        trust_gate: Option<InboundTrustGate>,
+    ) -> Result<(
+        AetherProtocol,
+        mpsc::Receiver<IncomingFrame>,
+        Option<RelayMap>,
+    )> {
+        let (handler, receiver) = AetherProtocol::new(128);
+        // slice2: gate installed before the router spawns
+        // (handler clones share it), so no inbound
+        // connection can slip in ungated during bind.
+        if let Some(gate) = trust_gate {
+            handler.set_trust_gate(gate);
+        }
+        // Validate the relay URL before any network contact, so
+        // a malformed URL fails without probing anything.
+        let relay_url = match mode {
+            NodeMode::CustomRelay { url } => Some(relay_map_for(url)?),
+            _ => None,
+        };
+        Ok((handler, receiver, relay_url))
+    }
+
+    // Router port-mapping slot store + toggle + media ports,
+    // spawning the mapping task in DHT mode when enabled
+    // (see `bind_network`).
+    fn bind_port_mapping(
+        mode: &NodeMode,
+        endpoint: &Endpoint,
+        bound_port: u16,
+        enabled: bool,
+    ) -> (
+        Arc<Mutex<crate::port_mapping::MappingSlots>>,
+        Arc<AtomicBool>,
+        Arc<Mutex<Vec<u16>>>,
+    ) {
+        // Router port mapping (UPnP IGD / NAT-PMP), DHT mode
+        // only like STUN: on home Wi-Fi this publishes a
+        // stable public candidate (`egress:42420` the router
+        // actually forwards) instead of relying on
+        // hole-punch timing against a cone NAT we own. The
+        // task renews before lease expiry and re-discovers
+        // after failure; network change fences it by
+        // generation. CGNAT/mobile data finds no IGD and
+        // honestly publishes nothing extra.
+        // slice8: slot store + toggle + media ports.
+        let mapped: Arc<Mutex<crate::port_mapping::MappingSlots>> =
+            Arc::new(Mutex::new(crate::port_mapping::MappingSlots::new()));
+        let port_mapping_enabled = Arc::new(AtomicBool::new(enabled));
+        let media_mapping_ports: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+        if *mode == NodeMode::WithDht && port_mapping_enabled.load(Ordering::SeqCst) {
+            spawn_port_mapping(
+                endpoint.clone(),
+                Arc::clone(&mapped),
+                Arc::clone(&port_mapping_enabled),
+                Arc::clone(&media_mapping_ports),
+                bound_port,
+            );
+        }
+        (mapped, port_mapping_enabled, media_mapping_ports)
+    }
+
+    // Spawn the bind-time reflexive background tasks: the
+    // one-shot retry when nothing was published, plus the
+    // periodic refresh (see `bind_network`).
+    fn spawn_reflexive_tasks(
+        mode: &NodeMode,
+        endpoint: &Endpoint,
+        reflexive_state: &Arc<Mutex<ReflexiveState>>,
+        bound_port: u16,
+        published_empty: bool,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut reflexive_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        // One-shot bind-time STUN is not enough: a cold DNS
+        // lookup past the 1.5 s budget used to leave a
+        // private/CGNAT-only DHT record for the whole session
+        // (online on the rendezvous DHT, undialable by QUIC,
+        // contact requests never arriving). Retry in the
+        // background from an ephemeral socket — the endpoint
+        // holds the canonical port now, so an exact re-probe
+        // cannot bind — and publish the derived candidates
+        // the moment a probe answers. Bounded attempts; the
+        // network-change hook re-probes after that.
+        if *mode == NodeMode::WithDht && published_empty {
+            reflexive_tasks.push(Self::spawn_reflexive_retry(
+                endpoint,
+                reflexive_state,
+                bound_port,
+            ));
+        }
+        // Periodic reflexive refresh: bind-time STUN samples
+        // were the only ones ever published, but a carrier
+        // NAT mapping idles out in 30-120 s and the allocator
+        // moves on — minutes after launch the DHT record and
+        // every rendezvous announce carried sample ports no
+        // mapping backed any more, so a peer's exact dial and
+        // its port-prediction window both aimed at where the
+        // allocator *was*, not where it is (DIAL_FAILED with
+        // both phones online). Re-probe every 60 s so the
+        // published egress/step samples stay inside one
+        // mapping lifetime of reality. Six small UDP probes a
+        // minute; DHT mode only, like every STUN contact.
+        if *mode == NodeMode::WithDht {
+            let endpoint = endpoint.clone();
+            let reflexive_state = reflexive_state.clone();
+            reflexive_tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    refresh_reflexive(&endpoint, &reflexive_state, bound_port, "periodic").await;
+                }
+            }));
+        }
+        reflexive_tasks
     }
 
     // Publish reflexive candidates for the socket the
@@ -1743,7 +1809,6 @@ impl Node {
     // state before the router spawns.
     /// # Errors
     /// Returns an error if the endpoint cannot bind.
-    #[allow(clippy::too_many_arguments)]
     pub async fn bind_with_dht_network_hidden_and_trust_gate(
         secret: SecretKey,
         cached_bootstrap: &[String],
@@ -2451,19 +2516,22 @@ impl Node {
         // re-ordered by pair priority, spray timing follows
         // the role (controlled bursts first), and the stage
         // reached is recorded for diagnostics.
+        let relay_addrs = self.relay_candidate_addrs();
         let mut plan = build_dial_plan(
             self.id().as_bytes(),
             addr.id.as_bytes(),
             &self.local_candidates(),
-            &ranked,
-            &candidates,
-            &predicted,
-            // slice8 R2: remote mapped provenance is not in
-            // the announce record (peer announces mapped first
-            // among reflexive, indistinguishable) — None is
-            // honest; local mapped is real in local_candidates.
-            None,
-            &self.relay_candidate_addrs(),
+            &RemoteDialSets {
+                ranked,
+                candidates,
+                predicted,
+                // slice8 R2: remote mapped provenance is not in
+                // the announce record (peer announces mapped first
+                // among reflexive, indistinguishable) — None is
+                // honest; local mapped is real in local_candidates.
+                mapped_remote: None,
+                relay_addrs: &relay_addrs,
+            },
             now_millis(),
         );
         // slice8: deadline-driven plan executed for real —
@@ -3406,7 +3474,7 @@ impl Node {
         }
     }
 
-    /// Register WebRTC media ports for router mapping
+    /// Register `WebRTC` media ports for router mapping
     /// (call binds ephemeral media sockets; mapping them
     /// gives media a stable public path on home Wi-Fi).
     /// Re-discovers so new ports map without waiting for
@@ -3557,11 +3625,11 @@ impl Node {
                 iroh::TransportAddr::Ip(addr) => Some(*addr),
                 _ => None,
             });
-        if let Some(remote) = winning {
-            // dial-p0: proven route leaves the negative cache.
-            if let Ok(mut negative) = self.negative_candidates.lock() {
-                negative.note_success(&peer.to_string(), remote);
-            }
+        // dial-p0: proven route leaves the negative cache.
+        if let Some(remote) = winning
+            && let Ok(mut negative) = self.negative_candidates.lock()
+        {
+            negative.note_success(&peer.to_string(), remote);
         }
         if let Some(remote) = winning
             && let Some(pair) = plan
@@ -3769,12 +3837,13 @@ impl Node {
         )
         .await
         {
-            Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(P2pError::Transport(format!("peer refused the stream: {e}"))),
             Err(_) if payload_len <= DRAIN_CONFIRM_MAX_BYTES => Err(P2pError::Transport(
                 "peer did not confirm frame receipt (dead path?)".to_string(),
             )),
-            Err(_) => Ok(()),
+            // Clean EOF, or a drain timeout on a large frame
+            // (confirmation is only required for small ones).
+            _ => Ok(()),
         }
     }
 
@@ -3951,7 +4020,9 @@ impl Node {
                 }
             }
         }
-        Err(last_err.expect("two attempts always record an error"))
+        Err(last_err.unwrap_or_else(|| {
+            P2pError::Transport("send failed without a recorded error".to_string())
+        }))
     }
 
     /// Send one handshake frame to a peer over a fresh stream.
@@ -4109,11 +4180,13 @@ mod tests {
             b"aaa",
             b"bbb",
             &local,
-            &ranked,
-            &ranked,
-            &[],
-            None,
-            &[],
+            &RemoteDialSets {
+                ranked: &ranked,
+                candidates: &ranked,
+                predicted: &[],
+                mapped_remote: None,
+                relay_addrs: &[],
+            },
             1_700_000_000_000,
         );
         assert_eq!(plan.session.elapsed_millis(1_700_000_001_000), 1_000);
@@ -4166,11 +4239,13 @@ mod tests {
             b"aaa",
             b"bbb",
             &local,
-            &ranked,
-            &candidates,
-            &[],
-            None,
-            &[],
+            &RemoteDialSets {
+                ranked: &ranked,
+                candidates: &candidates,
+                predicted: &[],
+                mapped_remote: None,
+                relay_addrs: &[],
+            },
             1_000,
         );
         // The 42420 variant of the global head outranks the
@@ -4200,28 +4275,15 @@ mod tests {
             "192.168.1.50:42420".parse().unwrap(),
         ];
         let predicted: Vec<SocketAddr> = vec!["93.184.216.7:50001".parse().unwrap()];
-        let ours = build_dial_plan(
-            b"aaa",
-            b"bbb",
-            &local,
-            &ranked,
-            &ranked,
-            &predicted,
-            None,
-            &[],
-            1_000,
-        );
-        let theirs = build_dial_plan(
-            b"bbb",
-            b"aaa",
-            &local,
-            &ranked,
-            &ranked,
-            &predicted,
-            None,
-            &[],
-            1_000,
-        );
+        let remote = RemoteDialSets {
+            ranked: &ranked,
+            candidates: &ranked,
+            predicted: &predicted,
+            mapped_remote: None,
+            relay_addrs: &[],
+        };
+        let ours = build_dial_plan(b"aaa", b"bbb", &local, &remote, 1_000);
+        let theirs = build_dial_plan(b"bbb", b"aaa", &local, &remote, 1_000);
         assert_eq!(ours.role, Role::Controlling);
         assert_eq!(theirs.role, Role::Controlled);
         // Controlled bursts first (simultaneous open).
@@ -4809,11 +4871,13 @@ mod tests {
             b"aaa",
             b"bbb",
             &local,
-            &ranked,
-            &ranked,
-            &[],
-            Some("93.184.216.8:42420".parse().unwrap()),
-            &relay,
+            &RemoteDialSets {
+                ranked: &ranked,
+                candidates: &ranked,
+                predicted: &[],
+                mapped_remote: Some("93.184.216.8:42420".parse().unwrap()),
+                relay_addrs: &relay,
+            },
             1_000,
         );
         let counts = plan.session.session().remote_counts();

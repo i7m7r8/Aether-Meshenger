@@ -1259,12 +1259,14 @@ pub fn unify_candidates(
         }
     };
     if let Some(addr) = mapped {
-        let kind = match addr.ip() {
-            IpAddr::V4(ip) if crate::port_mapping::classify_external(ip).is_publishable() => {
-                CandidateKind::Mapped
-            }
-            IpAddr::V6(_) => CandidateKind::Mapped,
-            _ => CandidateKind::MappedDemoted,
+        let publishable = match addr.ip() {
+            IpAddr::V6(_) => true,
+            IpAddr::V4(ip) => crate::port_mapping::classify_external(ip).is_publishable(),
+        };
+        let kind = if publishable {
+            CandidateKind::Mapped
+        } else {
+            CandidateKind::MappedDemoted
         };
         push(addr, kind, 0, &mut out);
     }
@@ -1274,10 +1276,11 @@ pub fn unify_candidates(
             // learned via DHT is not our LAN host — ranking it
             // Host put a dead foreign-LAN address first. Demote
             // (same-LAN peer still reachable at spray stage).
-            Scope::PrivateV4 | Scope::Loopback | Scope::LinkLocal | Scope::UlaV6 => {
-                CandidateKind::MappedDemoted
-            }
-            Scope::CgnatV4 => CandidateKind::MappedDemoted,
+            Scope::PrivateV4
+            | Scope::Loopback
+            | Scope::LinkLocal
+            | Scope::UlaV6
+            | Scope::CgnatV4 => CandidateKind::MappedDemoted,
             _ => CandidateKind::Reflexive,
         };
         push(*addr, kind, index, &mut out);

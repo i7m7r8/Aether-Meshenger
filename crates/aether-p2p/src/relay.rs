@@ -2289,6 +2289,19 @@ fn evict_oldest<K: Copy + Eq + std::hash::Hash, V>(
     }
 }
 
+/// One bind decision's inputs, grouped so `bind` stays a
+/// single cohesive check rather than a long argument list.
+#[derive(Clone, Copy)]
+struct BindRequest {
+    initiator: EndpointId,
+    session_id: RelaySessionId,
+    target: EndpointId,
+    requested_bytes_per_sec: u32,
+    requested_session_bytes: u64,
+    features: RelayFeatures,
+    now: Instant,
+}
+
 /// The volunteer relay engine. Transport-agnostic: feed it
 /// control frames and datagrams with the transport-authenticated
 /// sender id and a monotonic `now`; send back the returned
@@ -2694,15 +2707,15 @@ impl RelayService {
                 requested_bytes_per_sec,
                 requested_session_bytes,
                 features,
-            } => self.bind(
-                peer,
+            } => self.bind(BindRequest {
+                initiator: peer,
                 session_id,
                 target,
                 requested_bytes_per_sec,
                 requested_session_bytes,
                 features,
                 now,
-            ),
+            }),
             RelayControl::Accept { session_id } => self.accept(peer, session_id, now),
             RelayControl::Reject { session_id, .. } => self.decline(peer, session_id, now),
             RelayControl::Closed { session_id, .. } => self.close(peer, session_id, now),
@@ -2771,17 +2784,16 @@ impl RelayService {
         }]
     }
 
-    #[expect(clippy::too_many_arguments)] // one cohesive bind decision
-    fn bind(
-        &mut self,
-        initiator: EndpointId,
-        session_id: RelaySessionId,
-        target: EndpointId,
-        requested_bytes_per_sec: u32,
-        requested_session_bytes: u64,
-        features: RelayFeatures,
-        now: Instant,
-    ) -> Vec<RelayAction> {
+    fn bind(&mut self, request: BindRequest) -> Vec<RelayAction> {
+        let BindRequest {
+            initiator,
+            session_id,
+            target,
+            requested_session_bytes,
+            features,
+            now,
+            ..
+        } = request;
         let policy = self.consent.policy;
         if self
             .closed_sessions
@@ -2851,46 +2863,60 @@ impl RelayService {
             self.presence.remove(&target);
             return self.reject(initiator, session_id, RelayRejectReason::TargetOffline);
         }
+        self.create_pending_invite(&request, policy)
+    }
+
+    // Clamp caps, store the pending session and invite the
+    // target (tail of `bind`, after every rejection check).
+    fn create_pending_invite(
+        &mut self,
+        request: &BindRequest,
+        policy: RelayPolicy,
+    ) -> Vec<RelayAction> {
         // Clamp requested caps to policy; 0 means "policy default".
-        let granted_bytes_per_sec = if requested_bytes_per_sec == 0 {
+        let granted_bytes_per_sec = if request.requested_bytes_per_sec == 0 {
             policy.bytes_per_sec_per_session
         } else {
-            requested_bytes_per_sec.min(policy.bytes_per_sec_per_session)
+            request
+                .requested_bytes_per_sec
+                .min(policy.bytes_per_sec_per_session)
         };
-        let granted_session_bytes = if requested_session_bytes == 0 {
+        let granted_session_bytes = if request.requested_session_bytes == 0 {
             policy.max_session_bytes
         } else {
-            requested_session_bytes.min(policy.max_session_bytes)
+            request
+                .requested_session_bytes
+                .min(policy.max_session_bytes)
         };
         let bucket = TokenBucket::new(
             u64::from(granted_bytes_per_sec),
             u64::from(policy.burst_bytes),
-            now,
+            request.now,
         );
         self.sessions.insert(
-            session_id,
+            request.session_id,
             RelaySession {
-                initiator,
-                target,
+                initiator: request.initiator,
+                target: request.target,
                 state: SessionState::Pending,
                 granted_bytes_per_sec,
                 granted_session_bytes,
                 bytes_forwarded: 0,
                 buckets: [bucket, bucket],
                 replay: [ReplayWindow::default(), ReplayWindow::default()],
-                created_at: now,
-                expires_at: instant_after(now, policy.pending_ttl),
-                last_activity: now,
+                created_at: request.now,
+                expires_at: instant_after(request.now, policy.pending_ttl),
+                last_activity: request.now,
             },
         );
         vec![RelayAction::SendTo {
-            peer: target,
+            peer: request.target,
             frame: RelayFrame::Control(RelayControl::Invite {
-                session_id,
-                initiator,
+                session_id: request.session_id,
+                initiator: request.initiator,
                 granted_bytes_per_sec,
                 granted_session_bytes,
-                features,
+                features: request.features,
             }),
         }]
     }
@@ -3357,6 +3383,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cohesive bind wire and feature-gate scenario"
+    )]
     fn call_media_bind_wire_and_presence_feature_gate() {
         let initiator = peer();
         let target = peer();
@@ -4014,6 +4044,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cohesive caps, rate, size and clamping scenario"
+    )]
     fn relay_caps_rate_bytes_size_and_clamping() {
         let now = Instant::now();
         let (initiator, target) = (peer(), peer());

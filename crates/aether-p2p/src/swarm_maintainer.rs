@@ -151,7 +151,7 @@ impl MaintainPlan {
     /// True when the swarm needs no action this tick.
     #[must_use]
     pub fn is_settled(&self) -> bool {
-        self.dial.is_empty() && self.drop.is_empty()
+        self.dial.is_empty() && self.drop.is_empty() && self.notify_mobile.is_empty()
     }
 }
 
@@ -337,10 +337,10 @@ impl SwarmMaintainer {
         // Drops: mobile-but-connected (defensive; learn()
         // already clears) and over-target buckets keep the
         // closest BUCKET_CONNECTED_TARGET.
-        for (bucket, mut connected) in buckets.clone() {
+        for connected in buckets.values() {
+            let mut connected = connected.clone();
             connected.sort_by_key(|id| xor_distance(&self.me, id));
             for extra in connected.iter().skip(BUCKET_CONNECTED_TARGET) {
-                let _ = bucket;
                 plan.drop.push(*extra);
             }
         }

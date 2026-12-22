@@ -1020,7 +1020,7 @@ fn degraded_publish_retry_delay(consecutive_degraded: u32) -> Duration {
 /// retained set as if current). Past this bound the data
 /// is dropped and the published record expires on its TTL
 /// until a fresh `publish()` observation re-arms it.
-const MAX_PENDING_OBSERVATION_AGE_MILLIS: u64 = (DHT_RECORD_TTL_SECS as u64) * 1000;
+const MAX_PENDING_OBSERVATION_AGE_MILLIS: u64 = u64::from(DHT_RECORD_TTL_SECS) * 1000;
 
 /// Whether pending data observed at `observed_at_millis`
 /// is too old to re-sign at `now_millis`. A backwards clock
@@ -3242,7 +3242,14 @@ mod tests {
             DhtLookup::Unavailable("no peers".to_string()).into_endpoint_addr(),
             None
         );
-        let _ = unknown;
+        // A Found lookup carries exactly the published id, and
+        // only Found reports an address at all.
+        let found = DhtLookup::Found(EndpointAddr::new(unknown), 0);
+        assert!(found.is_found());
+        assert_eq!(
+            found.into_endpoint_addr().map(|addr| addr.id),
+            Some(unknown)
+        );
     }
 
     #[test]
@@ -3435,6 +3442,12 @@ mod tests {
             "expected published address {published_socket} in {:?}",
             found.ip_addrs().collect::<Vec<_>>()
         );
+        assert_round_trip_diagnostics(&resolver, &publisher);
+    }
+
+    // The round-trip left honest diagnostics on both handles
+    // (see `dht_publish_lookup_round_trip_via_testnet`).
+    fn assert_round_trip_diagnostics(resolver: &DhtDiscovery, publisher: &DhtDiscovery) {
         assert_eq!(resolver.status(), DhtStatus::Ready);
         // The round-trip left honest diagnostics: the resolver
         // counted its lookups (at least the one that found the
