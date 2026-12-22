@@ -125,30 +125,32 @@ mod android;
 
 /// QR code PNG for the invite link (`src/invite_qr.rs`): pure-Rust
 /// `qrcode` matrix + `png` encoding. Declared unconditionally so
-/// its tests run on host; the UI fixer renders the bytes (see
+/// its tests run on host; the UI renders the bytes (see
 /// [`invite_qr_png`]).
-#[allow(dead_code)]
 mod invite_qr;
 
 /// Camera QR scanner (`src/qr_scan.rs`): pure-Rust `rqrr`
 /// decoding of camera frames (RGBA -> grayscale -> invite text),
-/// plus the PNG decode used by its round-trip tests. The scan
-/// loop that owns the camera is [`wire_qr_scan`] below; this
-/// module is only the frame-to-text step. Declared
-/// unconditionally so its tests run on host; `decode_qr_png` is
-/// test-only (no "scan from file" feature yet), so dead-code
-/// warnings are allowed here as for `mod invite_qr` above.
-#[allow(dead_code)]
+/// plus the PNG decode [`invite_qr_png`] uses to self-verify
+/// every QR it hands the UI. The scan loop that owns the camera
+/// is [`wire_qr_scan`] below; this module is only the
+/// frame-to-text step. Declared unconditionally so its tests
+/// run on host.
 mod qr_scan;
 
 /// Call-screen geometry (`src/call_screen_geometry.rs`): stable
 /// camera-tile size + safe-area marking, pure and headlessly
-/// tested. Declared unconditionally so its tests run on host;
-/// the Slint layout mirrors these constants, so dead-code
-/// warnings are allowed here as for `mod invite_qr` above.
+/// tested. Test-only: the Slint layout owns the real PiP
+/// geometry today (96x128 narrow / 120x160 wide, 680px
+/// breakpoint — this module's 64x84 / 80x100 / 700px spec is
+/// not what ships), and no Slint property exists for Rust to
+/// drive tile placement, so compiling it into production
+/// would be dead weight pretending to be wiring. Kept under
+/// `cfg(test)` as the tested spec until the UI exposes tile
+/// placement properties.
 /// (Found orphaned — file present, never declared — by the
 /// feature-tombstone guard audit, 2026-12-19.)
-#[allow(dead_code)]
+#[cfg(test)]
 mod call_screen_geometry;
 
 /// libc++ `__hash_memory` compatibility shim (`src/libcxx_hash_memory.rs`):
@@ -169,7 +171,15 @@ mod libcxx_hash_memory;
 /// and the incoming-call ringtone. Declared unconditionally so
 /// its pure parts (distributor choice, wake throttle) are tested
 /// on host; the JNI bridges are Android-gated inside the module.
-#[allow(dead_code)]
+/// Six pure helpers in that file (`choose_distributor`,
+/// `auto_register_backoff_secs`, `auto_register_needed`,
+/// `supervisor_sleep_secs`, `gms_error_retry_due`,
+/// `incoming_call_action_matches`) are only called from
+/// Android-gated code and their host tests — no desktop
+/// production caller exists for distributor/GMS policy or
+/// shade-action matching — so they carry
+/// `#[cfg(any(target_os = "android", test))]` in `push.rs`
+/// itself rather than a dead-code allowance here.
 #[allow(unsafe_code)] // JNI activity bridge
 mod push;
 
@@ -2023,7 +2033,10 @@ pub(crate) fn mark_conversation_read(state: &Arc<AppState>, conversation_id: Uui
 /// it would sit in the shade forever). The screen-lock gate
 /// runs before this, so a locked tap never reaches either
 /// cancel: the notification stays until unlock + re-tap.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+// Android-only: the sole caller is the shade-action handler in
+// `push.rs` (`handle_notification_action`, itself Android-gated);
+// desktop notifications (`notify-send`) carry no tap actions.
+#[cfg(target_os = "android")]
 pub(crate) fn open_conversation_from_notification(state: &Arc<AppState>, conversation_id: Uuid) {
     let Some(record) = conversation_record(state, conversation_id) else {
         state.push.cancel_notification(conversation_id);
@@ -2051,7 +2064,7 @@ pub(crate) fn open_conversation_from_notification(state: &Arc<AppState>, convers
 /// Open the Calls tab from a missed-call notification tap:
 /// missed calls become seen, their notifications cancel, and
 /// the UI switches to the tab (Signal behaviour).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub(crate) fn open_calls_from_notification(state: &Arc<AppState>) {
     calls_app::mark_missed_seen(state, "", None);
     state.push.cancel_all_missed_calls();
@@ -2071,7 +2084,7 @@ pub(crate) fn open_calls_from_notification(state: &Arc<AppState>) {
 /// tap must land on it — before this it only brought the app
 /// forward wherever it happened to be, and the request was
 /// nowhere to be seen.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>) {
     let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
     let Some(weak) = weak else { return };
@@ -2088,7 +2101,7 @@ pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>) {
 /// A contact request was settled from the notification shade:
 /// repaint the banner, contacts and chat list in place (no
 /// page switch — the user may be mid-conversation).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub(crate) fn refresh_contacts_from_notification(state: &Arc<AppState>) {
     let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
     let Some(weak) = weak else { return };
@@ -2107,7 +2120,7 @@ pub(crate) fn refresh_contacts_from_notification(state: &Arc<AppState>) {
 /// with the same media kind (group rows restart the group
 /// call). Runs on the notification-action thread, like the
 /// Calls-tab call-back.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub(crate) fn call_back_from_notification(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -2144,7 +2157,7 @@ pub(crate) fn call_back_from_notification(
 
 /// "Message" from a missed-call notification: settle the
 /// missed badge + notification and open that chat.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
 pub(crate) fn message_from_missed_call(state: &Arc<AppState>, peer_id: &str, group_id: &str) {
     let group = group_id.parse::<Uuid>().ok();
     calls_app::mark_missed_seen(state, peer_id, group);
@@ -4341,10 +4354,11 @@ enum NodeRequest {
     /// peer flush its queue to us), then flushes our own queued
     /// mail to them. Fire-and-forget.
     /// Constructed only on Android (the wake ping arrives
-    /// through the Android push channel, see `handle_push_event`
-    /// in push.rs), so the host build would otherwise warn that
-    /// the variant is never constructed.
-    #[cfg_attr(not(target_os = "android"), expect(dead_code))]
+    /// through the Android push channel, see `handle_wake_ping`
+    /// in push.rs); desktop has no push wake source, so the
+    /// variant and its node-task arm are Android-gated rather
+    /// than carried as dead code on host builds.
+    #[cfg(target_os = "android")]
     WakeFetch {
         peer_id: String,
     },
@@ -10832,10 +10846,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     } else {
         Vec::new()
     };
-    let matching_conversations: std::collections::HashSet<String> = matching_messages
-        .iter()
-        .map(|message| message.conversation_id.clone())
-        .collect();
+    let matching_conversations = search_filters_app::matching_conversation_ids(&matching_messages);
     // Snippet rows: chat title/avatar from the conversation,
     // sender name, highlighted snippet, time. Built before
     // the folder/search retain below narrows `conversations`.
@@ -12105,11 +12116,27 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
         if chat_record.is_none() {
             app.set_profile_chat_kind(SharedString::from("direct"));
         }
-        app.set_profile_path(SharedString::from(localise_ui(if path.is_empty() {
+        // Contact state (request sent / wants to connect /
+        // connected / declined / blocked) rides the profile
+        // path line — presence above stays heartbeat-only,
+        // so an accepted-but-offline peer never reads online.
+        let contact_label = if peer_id.is_empty() {
+            String::new()
+        } else {
+            contact_presence::contact_state_label(&state_clone, &peer_id)
+        };
+        let path = if path.is_empty() {
             "Direct P2P · no relay".to_string()
         } else {
             path
-        })));
+        };
+        app.set_profile_path(SharedString::from(localise_ui(
+            if contact_label.is_empty() {
+                path
+            } else {
+                format!("{path} · {contact_label}")
+            },
+        )));
         app.set_profile_visible(true);
     });
 }
@@ -12313,7 +12340,17 @@ fn message_item_for(
     // disappearing countdown, download progress and the
     // voice-note waveform for this message.
     let forwarded_from = forwarded_from_text(record);
-    let expiry_hint = expiry_hint_text(record.expires_at_millis, now_millis());
+    // View-once state ("View once" / "Opened") rides the
+    // expiry-hint line; a message that is both view-once
+    // and disappearing shows both, neither replaces the other.
+    let expiry_hint = match (
+        view_once_app::hint_for(state, &record.id),
+        expiry_hint_text(record.expires_at_millis, now_millis()),
+    ) {
+        (Some(view_once), expiry) if expiry.is_empty() => view_once,
+        (Some(view_once), expiry) => format!("{view_once} \u{b7} {expiry}"),
+        (None, expiry) => expiry,
+    };
     let download_progress = download_progress_for(state, &record.id);
     let (voice_waveform, voice_chapters, voice_chapter_note, voice_chapters_ready) =
         if record.kind == "voice" {
@@ -16776,11 +16813,18 @@ fn send_chunks_reader_to<R: std::io::Read>(
     true
 }
 
-/// Async twin of [`send_chunks_reader_to`] for the node task (the
-/// offline-queue flush resending a queued transfer's
-/// chunks): same lazy frames, awaited sends.
+/// Async in-memory-bytes twin of [`send_chunks_reader_to`]:
+/// same lazy frames, awaited sends. Test-only for now: both
+/// production async callers stream from a local file through
+/// [`send_chunks_reader_async`] (the queue flush must also pass
+/// the node handle, which this wrapper hard-codes to `None`),
+/// and the in-memory production path is the synchronous
+/// `send_chunks_reader_to`. Kept under `cfg(test)` — with a
+/// fail-closed test below — as the ready-made entry point for
+/// a future async in-memory send, instead of compiling a
+/// wrapper no production caller uses.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
-#[allow(dead_code)]
 async fn send_chunks_async(
     state: &AppState,
     addr: &iroh::EndpointAddr,
@@ -20101,9 +20145,31 @@ fn copy_text_to_clipboard(text: &str) -> bool {
 /// Some("png")).unwrap_or_default())` once this returns `Some`.
 /// Returns `None` when the text is empty or does not fit in a QR
 /// code.
+///
+/// Every PNG is self-verified before it reaches the UI: it is
+/// decoded back with the scanner's own decoder
+/// (`qr_scan::decode_qr_png`), and a decode that yields
+/// *different* text is proven corruption — the PNG is refused
+/// (`None`, callers already clear/skip the image) rather than
+/// showing a code that would add the wrong peer. A decode that
+/// yields nothing (a very dense invite `rqrr` cannot read back
+/// from the synthetic image, though a phone camera might) is
+/// only logged: unverifiable is not proven wrong, and blanking
+/// a possibly-good QR would be the worse failure.
 #[must_use]
 pub fn invite_qr_png(invite_text: &str) -> Option<Vec<u8>> {
-    invite_qr::invite_qr_png(invite_text)
+    let png = invite_qr::invite_qr_png(invite_text)?;
+    match qr_scan::decode_qr_png(&png) {
+        Some(decoded) if decoded != invite_text => {
+            warn!("invite QR self-verify failed: decoded text differs; refusing to show it");
+            None
+        }
+        Some(_) => Some(png),
+        None => {
+            warn!("invite QR could not be self-verified by the local decoder; showing it anyway");
+            Some(png)
+        }
+    }
 }
 
 /// Answer an incoming call offer: create a peer connection with
@@ -20443,7 +20509,7 @@ async fn flush_early_ice(state: &Arc<AppState>, peer_id: &str) {
     if state
         .early_ice
         .lock()
-        .is_ok_and(|buffer| buffer.len(peer_id) == 0)
+        .is_ok_and(|buffer| buffer.is_empty(peer_id))
     {
         return;
     }
@@ -22266,11 +22332,20 @@ fn request_add_video_locally(state: &Arc<AppState>) {
     if capabilities_app::gate(state, &peer_id, "call_media_change_consent")
         != aether_messaging::capabilities::CapabilityGate::Supported
     {
-        set_call_notice(
-            state,
-            "Their app version cannot add video to a call yet.",
-            "তাঁদের অ্যাপ সংস্করণে এখনো কলে ভিডিও যোগ করা যায় না।",
-        );
+        // Name the advertised version when known (honest
+        // UI: which build lacks it, not a guess); the
+        // accessor only returns version-shaped strings.
+        let (en, bn) = match capabilities_app::peer_app_version(state, &peer_id) {
+            Some(version) => (
+                format!("Their app version ({version}) cannot add video to a call yet."),
+                format!("তাঁদের অ্যাপ সংস্করণ ({version})-এ এখনো কলে ভিডিও যোগ করা যায় না।"),
+            ),
+            None => (
+                "Their app version cannot add video to a call yet.".to_string(),
+                "তাঁদের অ্যাপ সংস্করণে এখনো কলে ভিডিও যোগ করা যায় না।".to_string(),
+            ),
+        };
+        set_call_notice(state, &en, &bn);
         return;
     }
     let request_id = state.call.lock().ok().and_then(|mut guard| {
@@ -24351,14 +24426,12 @@ fn conversation_members(state: &AppState, conversation_id: Uuid) -> Vec<String> 
 /// just as ours is never sent. Every display site goes
 /// through here so the surfaces cannot drift apart.
 fn peer_is_typing(state: &AppState, conversation_id: Uuid) -> bool {
-    if !typing_indicators_app::enabled(state) {
-        return false;
-    }
+    let enabled = typing_indicators_app::enabled(state);
     state.peer_typing.lock().is_ok_and(|guard| {
         guard.get(&conversation_id).is_some_and(|typers| {
-            typers
-                .values()
-                .any(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+            typers.values().any(|(_, _, when)| {
+                typing_indicators_app::should_show(enabled, when.elapsed(), TYPING_INDICATOR_TTL)
+            })
         })
     })
 }
@@ -24831,7 +24904,7 @@ fn handle_chunk_frame(state: &Arc<AppState>, peer: &iroh::EndpointId, chunk: &Ch
         return false;
     }
     let total = chunk.total;
-    let (done_bytes, total_bytes, pruned) = {
+    let (done_bytes, total_bytes, pruned, pressure) = {
         let Ok(mut guard) = state.reassemblers.lock() else {
             return false;
         };
@@ -24850,7 +24923,24 @@ fn handle_chunk_frame(state: &Arc<AppState>, peer: &iroh::EndpointId, chunk: &Ch
                 || u64::from(total) * FILE_CHUNK_BYTES as u64,
                 |header| header.size_bytes,
             );
-        (outcome.received_bytes, total_bytes, outcome.pruned)
+        // Memory-pressure report (never a rejection: the
+        // chunk was admitted; pressure only tightens stale
+        // pruning in the pool). The pool's own buffered
+        // total must agree with the outcome snapshot.
+        let pressure = outcome.over_soft_budget.then(|| {
+            (
+                outcome.buffered_bytes,
+                guard.buffered_bytes(),
+                guard.soft_budget_bytes(),
+                guard.len(),
+            )
+        });
+        (
+            outcome.received_bytes,
+            total_bytes,
+            outcome.pruned,
+            pressure,
+        )
     };
     if !pruned.is_empty()
         && let Ok(mut downloads) = state.downloads.lock()
@@ -24876,6 +24966,16 @@ fn handle_chunk_frame(state: &Arc<AppState>, peer: &iroh::EndpointId, chunk: &Ch
             entry.3 = now;
             should_refresh = true;
         }
+    }
+    // Throttled with the progress refresh (500 ms per
+    // transfer) so a flooding sender cannot flood the log.
+    if should_refresh && let Some((buffered, pool_buffered, soft_budget, active)) = pressure {
+        if buffered != pool_buffered {
+            warn!("transfer pool accounting drift: outcome {buffered} != pool {pool_buffered}");
+        }
+        warn!(
+            "transfer pool over soft memory budget: {buffered} buffered              (budget {soft_budget}) across {active} in-flight transfers;              stale pruning tightened, admission unchanged"
+        );
     }
     transfer_offer_app::note_chunk(state, transfer_id, chunk.index, done_bytes);
     if try_finalize_transfer(state, peer, transfer_id) {
@@ -24957,7 +25057,7 @@ fn try_finalize_transfer(
     // Chunks were spilled to a partial file on disk as they
     // arrived (no fixed file-size cap, no RAM buffering);
     // finalisation streams the hash and the copy.
-    let (partial_path, received_bytes, header) = {
+    let (partial_path, received_bytes, header, spool_path, pool_empty) = {
         let Ok(mut guard) = state.reassemblers.lock() else {
             return false;
         };
@@ -24971,14 +25071,25 @@ fn try_finalize_transfer(
             // All chunks are in but the header has not arrived yet.
             return false;
         };
+        // The reassembler's own spool path, so the
+        // empty-file branch below never reconstructs (and
+        // can never disagree with) the pool's spool layout.
+        let spool_path = flight.reassembler.spool_path().to_path_buf();
         let Some(flight) = guard.take(&transfer_id) else {
             return false;
         };
+        let pool_empty = guard.is_empty();
         let (_header, partial_path, received_bytes) = flight.into_parts();
-        (partial_path, received_bytes, header)
+        (partial_path, received_bytes, header, spool_path, pool_empty)
     };
     if let Ok(mut downloads) = state.downloads.lock() {
         downloads.remove(&transfer_id);
+        if pool_empty {
+            // Nothing in flight: any remaining progress row
+            // is stale (its transfer was pruned/finalized);
+            // a new chunk recreates its row on arrival.
+            downloads.clear();
+        }
     }
     let Some(partial_path) = partial_path else {
         // Complete with no bytes on disk can only be the
@@ -24987,10 +25098,7 @@ fn try_finalize_transfer(
             warn!("file transfer {} has no partial file", header.transfer_id);
             return false;
         }
-        let empty = state
-            .data_dir
-            .join("incoming")
-            .join(format!("{transfer_id}.partial"));
+        let empty = spool_path;
         if let Some(parent) = empty.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -26161,11 +26269,11 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
             replay_pending_in_call(state, Some(&peer_id));
         }
         if let Some((peer_id, end_reason)) = transport_failed_peer {
-            diag_fail(
-                state,
-                call_diagnostics_app::FailureStage::IceNeverConnected,
-                Some("transport/media lost after connect".to_string()),
-            );
+            // Stage by whether media ever connected
+            // (pre-connect death vs dropped live call).
+            diag_with(state, |diag| {
+                diag.fail_transport_loss(Some("transport/media lost".to_string()), now_millis());
+            });
             calls_app::finish_peer(state, &peer_id, end_reason);
             if let Ok(mut book) = state.pending_in_call.lock() {
                 if let Some(call_id) = state
@@ -27085,6 +27193,7 @@ async fn node_task(
                         }
                         let _ = done.send(found);
                     }
+                    #[cfg(target_os = "android")]
                     NodeRequest::WakeFetch { peer_id } => {
                         // The sender may have deposited to the DHT
                         // mailbox and gone offline: poll it now
@@ -33007,20 +33116,29 @@ fn pick_file_to_send(
 /// Files chosen for an album pick, with their handles kept
 /// alive: on Android each pick is a cache temp copy deleted
 /// when this value drops, so staging must finish before
-/// it does.
-#[allow(dead_code)]
+/// it does. Each variant exists only on the platforms whose
+/// picker constructs it (see `pick_files_to_send`), so no
+/// variant is dead code on any build.
 pub(crate) enum PickedFiles {
     /// Desktop multi-select: real paths, nothing to clean.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     Paths(Vec<PathBuf>),
-    /// Single-file picker platforms: temp-copy handles
-    /// that must outlive staging.
+    /// Single-file picker platforms (and the Android
+    /// single-file fallback): temp-copy handles that must
+    /// outlive staging.
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     Local(Vec<robius_file_picker::LocalFile>),
     /// Android multi-select (`MultiPickActivity`): temp
     /// copies in the app cache dir, deleted on drop once
     /// staging has copied them.
+    #[cfg(target_os = "android")]
     TempPaths(Vec<PathBuf>),
 }
 
+/// Only the Android temp copies need drop cleanup; desktop
+/// paths are the user's real files and `LocalFile` handles
+/// clean up after themselves.
+#[cfg(target_os = "android")]
 impl Drop for PickedFiles {
     fn drop(&mut self) {
         if let Self::TempPaths(paths) = self {
@@ -33038,14 +33156,22 @@ impl Drop for PickedFiles {
 impl PickedFiles {
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
         match self {
-            Self::Paths(paths) | Self::TempPaths(paths) => paths.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Self::Paths(paths) => paths.clone(),
+            #[cfg(target_os = "android")]
+            Self::TempPaths(paths) => paths.clone(),
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Self::Local(files) => files.iter().map(|file| file.path().to_path_buf()).collect(),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         match self {
-            Self::Paths(paths) | Self::TempPaths(paths) => paths.is_empty(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Self::Paths(paths) => paths.is_empty(),
+            #[cfg(target_os = "android")]
+            Self::TempPaths(paths) => paths.is_empty(),
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Self::Local(files) => files.is_empty(),
         }
     }
@@ -37155,7 +37281,17 @@ fn send_call_offer(
     // its leg to claim first-answer-wins.
     let device_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
     if let Ok(mut fork) = state.call_fork.lock() {
-        *fork = Some(call_fork_app::CallFork::new(&call.peer_id, &device_ids));
+        let new_fork = call_fork_app::CallFork::new(&call.peer_id, &device_ids);
+        if new_fork.is_forked() {
+            // Diagnostics: a forked ring is the first thing
+            // to know when a call rings a tablet the user
+            // forgot, or a leg settles unexpectedly.
+            info!(
+                "call fork: ringing {} devices of {peer_name}; first answer wins",
+                new_fork.ringing_devices().len()
+            );
+        }
+        *fork = Some(new_fork);
     }
     let mut any_reachable = false;
     for (device_id, addr) in targets {
@@ -42066,7 +42202,7 @@ mod tests {
         assert_eq!(runtime.metrics().num_workers(), workers);
     }
 
-    fn temp_dir() -> tempfile::TempDir {
+    pub(crate) fn temp_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
 
@@ -44905,8 +45041,35 @@ mod tests {
         assert_eq!(session.search("zzz-no-match").unwrap().len(), 0);
     }
 
-    fn test_state(dir: &Path) -> Arc<AppState> {
+    pub(crate) fn test_state(dir: &Path) -> Arc<AppState> {
         test_state_with_id(dir, "local-peer")
+    }
+
+    /// The async in-memory chunk send fails closed without a
+    /// ratchet session: the header cannot be sealed, so nothing
+    /// is sent (never a plaintext fallback) and the caller sees
+    /// `false`, leaving the message queued for the flush.
+    #[test]
+    fn send_chunks_async_without_session_sends_nothing() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_id = iroh::SecretKey::from_bytes(&[44; 32]).public();
+        let addr = iroh::EndpointAddr::new(peer_id);
+        let sent = state.runtime.block_on(send_chunks_async(
+            &state,
+            &addr,
+            &peer_id.to_string(),
+            Uuid::now_v7(),
+            b"hello",
+            "hello.txt",
+            "file",
+            "00",
+            Uuid::now_v7(),
+            false,
+            None,
+            &MediaSendMeta::default(),
+        ));
+        assert!(!sent, "no session must mean no chunk send");
     }
 
     #[test]
