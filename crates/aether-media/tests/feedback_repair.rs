@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aether_media::vp8_reorder::{ReorderOutput, Vp8ReorderAssembler, Vp8ReorderConfig};
 use aether_media::{
-    IceConfig, PeerConnection, SdpOffer, add_audio_track, add_video_track, create_answer,
-    create_offer, create_peer_connection_configured, handle_answer,
+    IceConfig, SdpOffer, add_audio_track, add_video_track, create_answer, create_offer,
+    create_peer_connection_configured, handle_answer,
 };
 use webrtc::runtime::{Runtime as _, TokioRuntime};
 
