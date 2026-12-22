@@ -340,28 +340,43 @@ fn capture(
 
     // Archives: every conversation row's flag. Entries for
     // conversations deleted here stay in the book (the row
-    // may still exist on a sibling).
+    // may still exist on a sibling). Own identity and the
+    // hint's key resolve once, not per row: `key_for`
+    // reloads the linked-device book (see
+    // `key_for_with_own`), and the hint key is the same
+    // for every row.
+    let own = crate::linked_devices_app::own_identity_id(state);
+    let hint_key = match hint {
+        Some(OrgHint::Mute(id, _) | OrgHint::Archive(id, _)) => {
+            Some(key_for_id(state, &id.to_string(), &conversations))
+        }
+        _ => None,
+    };
+    let archive_hint = match hint {
+        Some(OrgHint::Archive(_, archived)) => Some(*archived),
+        _ => None,
+    };
     for record in &conversations {
-        let key = key_for(state, record);
+        let key = key_for_with_own(state, record, &own);
         // The hint's archived flag is authoritative for its
         // row: the caller just wrote it, and a row read that
         // raced that write must not re-stamp the old state
         // as the newest sync entry.
-        let hinted_archived = archive_hint_for(state, hint, &key, &conversations);
+        let hint_matches = hint_key.as_deref() == Some(key.as_str());
+        let hinted_archived = if hint_matches { archive_hint } else { None };
         let archived = hinted_archived.unwrap_or(record.archived);
         if let Some(entry) = book.archives.iter_mut().find(|entry| entry.key == key) {
             if entry.archived != archived {
                 entry.archived = archived;
                 entry.updated_millis = next_stamp(changed_at, entry.updated_millis);
-            } else if changed_at.is_some() && hint_key_matches(state, hint, &key, &conversations) {
+            } else if changed_at.is_some() && hint_matches {
                 entry.updated_millis = next_stamp(changed_at, entry.updated_millis);
             }
         } else {
             // Only archived rows and hinted rows need an
             // entry; an unarchived row with no entry is
             // the default everywhere.
-            let hinted =
-                hinted_archived.is_some() || hint_key_matches(state, hint, &key, &conversations);
+            let hinted = hint_matches;
             if archived || hinted {
                 book.archives.push(SyncedArchive {
                     key,
@@ -383,20 +398,6 @@ fn hint_key_matches(
         return false;
     };
     key_for_id(state, &id.to_string(), conversations) == key
-}
-
-/// Archived state an `Archive` hint asserts for `key`, if
-/// the hint names that conversation.
-fn archive_hint_for(
-    state: &AppState,
-    hint: Option<&OrgHint>,
-    key: &str,
-    conversations: &[ConversationRecord],
-) -> Option<bool> {
-    let Some(OrgHint::Archive(id, archived)) = hint else {
-        return None;
-    };
-    (key_for_id(state, &id.to_string(), conversations) == key).then_some(*archived)
 }
 
 /// Baseline capture at startup: record pre-existing

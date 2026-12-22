@@ -88,8 +88,7 @@
 //! a clear warning, and an existing file key is migrated into the
 //! Keystore on load when it becomes available. On Android that
 //! file lives in the app-private internal data directory resolved
-//! in step 1, never on shared storage; see
-//! `store_key_fallback_path`. The store itself, the identity file
+//! in step 1, never on shared storage. The store itself, the identity file
 //! and backups stay ChaCha20-Poly1305 encrypted under keys derived
 //! from that store key, exactly as on desktop.
 //!
@@ -1873,9 +1872,9 @@ pub fn transcode_video_file(
     transcode_video_file_trim(input, output, plan, job_id, cancel, on_progress, 0, 0)
 }
 
-/// `transcode_video_file_trim` keeping only
-/// `[trim_start_us, trim_end_us)` of the source (0 end =
-/// to the end); output timestamps restart at zero.
+/// Transcode keeping only `[trim_start_us, trim_end_us)`
+/// of the source (0 end = to the end); output timestamps
+/// restart at zero.
 #[must_use]
 pub fn transcode_video_file_trim(
     input: &Path,

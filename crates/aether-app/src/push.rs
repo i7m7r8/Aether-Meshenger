@@ -4430,10 +4430,11 @@ pub fn on_contact_accepted(state: &AppState, peer_id: &str) {
 /// re-issue / cleared): bump the generation and re-exchange
 /// with every accepted contact, so nobody keeps pinging the
 /// dead token. No-op when nothing actually changed.
-/// Android-only: both callers are the Android-gated push
-/// event handlers (`handle_push_event` /
-/// `handle_distributor_event`); desktop has no GMS or
-/// UnifiedPush distributor that could rotate an endpoint.
+/// Callers are the Android-gated push event handlers
+/// (`handle_push_event` / `handle_distributor_event`), the
+/// embedded-registration path, and the notifications-off
+/// clear in `apply_notifications_setting` (every platform,
+/// so a stored endpoint is withdrawn even off Android).
 pub fn on_endpoint_rotated(
     state: &Arc<AppState>,
     old: Option<&PushEndpoint>,

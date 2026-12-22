@@ -597,7 +597,11 @@ mod tests {
         primary.fingerprint = "AB".repeat(32);
         let list = SignedDeviceList::sign(&identity, 9, vec![primary]);
         let epoch_millis = crate::first_contact_dht::FIRST_CONTACT_EPOCH_MILLIS;
-        let base = 1_800_000_000_000u64;
+        // Anchor to real now too: publish_stamp takes
+        // max(caller, real), so a fixed past `late` would
+        // publish into the real epoch once wall time passes
+        // it and the fetch window below would miss.
+        let base = 1_800_000_000_000u64.max(crate::now_millis());
         let late = (base / epoch_millis + 1) * epoch_millis - 1_000;
         let store = aether_p2p::FakeDhtStore::new();
         let receipt = tokio::runtime::Builder::new_current_thread()

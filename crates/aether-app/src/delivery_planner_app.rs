@@ -64,12 +64,23 @@ pub(crate) fn record_flush_outcome(
     latency_millis: u64,
     bulk_payload: bool,
     constrained_link: bool,
-) {
+    error_message: Option<&str>,
+) -> bool {
     let mut book = load(state);
     #[expect(clippy::cast_possible_wrap)]
     let now = now_millis() as i64;
-    book.planner
-        .record_outcome(peer_id, RouteKind::Direct, success, latency_millis, now);
+    // Backoff deferral = no dial happened: record nothing,
+    // do not advance attempt/gate (see record_attempt_outcome).
+    if !book.planner.record_attempt_outcome(
+        peer_id,
+        RouteKind::Direct,
+        success,
+        latency_millis,
+        now,
+        error_message,
+    ) {
+        return false;
+    }
     if success {
         book.next_retry_millis.remove(peer_id);
         book.attempts.remove(peer_id);
@@ -91,6 +102,7 @@ pub(crate) fn record_flush_outcome(
         book.next_retry_millis.insert(peer_id.to_string(), next);
     }
     save(state, &book);
+    true
 }
 
 /// Record one live relay route outcome in the learned book.

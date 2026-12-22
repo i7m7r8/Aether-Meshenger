@@ -1255,8 +1255,16 @@ fn lookup_infohashes_from_ikm(
     // epoch's endpoint (port/IP churn makes the old one dead).
     // Next epoch second (early-announce window / clock skew),
     // previous last as the skew fallback.
-    let mut epochs = vec![epoch, epoch.saturating_add(1), epoch.saturating_sub(1)];
-    epochs.dedup();
+    // Order-preserving dedup: at epoch 0 the saturating
+    // previous epoch equals the current one but is not
+    // adjacent to it, so `Vec::dedup` would keep a duplicate
+    // lookup (and a duplicate dial) of epoch 0.
+    let mut epochs: Vec<u64> = Vec::with_capacity(3);
+    for candidate in [epoch, epoch.saturating_add(1), epoch.saturating_sub(1)] {
+        if !epochs.contains(&candidate) {
+            epochs.push(candidate);
+        }
+    }
     epochs
         .into_iter()
         .map(|e| (e, derive_infohash(ikm, e, purpose)))
@@ -1620,6 +1628,12 @@ mod tests {
         assert_eq!(lookups[0].0, epoch);
         assert_eq!(lookups[1].0, epoch + 1);
         assert_eq!(lookups[2].0, epoch - 1);
+        // Epoch 0: previous saturates to current; no duplicate.
+        let epoch_zero = lookup_infohashes(&fingerprint, 0, RendezvousPurpose::Presence).unwrap();
+        assert_eq!(
+            epoch_zero.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
         // Mid-epoch: announce current only.
         let mid_epoch = epoch * RENDEZVOUS_EPOCH_MILLIS + RENDEZVOUS_EPOCH_MILLIS / 2;
         assert_eq!(

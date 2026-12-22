@@ -744,7 +744,8 @@ impl MessagingSession {
     /// cooldown) instead of consuming it.
     fn elicitation_suppressed(peer_id: &str) -> crate::MessagingError {
         crate::MessagingError::Transient(format!(
-            "duplicate initiate from peer {peer_id} already elicited a handshake reply;              re-elicitation suppressed until cooldown"
+            "duplicate initiate from peer {peer_id} already elicited a handshake reply; \
+             re-elicitation suppressed until cooldown"
         ))
     }
 
@@ -1563,11 +1564,16 @@ impl MessagingSession {
                 .map_err(|e| lock_error(&e))?
                 .get(peer_id)
                 .is_some_and(|hash| *hash == respond_hash);
+            // A stale pending is not a newer live handshake:
+            // it must not turn the duplicate into an
+            // expired-pending error (and a fresh-handshake
+            // churn) when the completed session is live.
             let pending_live = self
                 .pending_handshakes
                 .lock()
                 .map_err(|e| lock_error(&e))?
-                .contains_key(peer_id);
+                .get(peer_id)
+                .is_some_and(|entry| !pending_handshake_stale(entry.created_millis, now_millis()));
             if duplicate && !pending_live && self.has_session(peer_id) {
                 return Ok(());
             }
@@ -2790,10 +2796,14 @@ impl MessagingSession {
         message: &Message,
     ) -> Result<()> {
         let peer_id = addr.id.to_string();
+        // Only an existing Queued row earns user intent and
+        // re-queueing: a missing row (deleted while a flush
+        // candidate was in flight) must not be resurrected
+        // into the retry queue or force past backoff.
         let still_queued = self
             .store
             .get_message(&message.id.to_string())?
-            .is_none_or(|record| record.status == "queued");
+            .is_some_and(|record| record.status == "queued");
         if still_queued {
             self.queue_message(message.clone());
         }

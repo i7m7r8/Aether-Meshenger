@@ -679,7 +679,10 @@ fn update_deposits(
     fc: &FirstContactState,
     update: impl FnOnce(&mut Vec<PendingDeposit>),
 ) {
-    let _guard = fc.deposits_vec_lock.lock();
+    let _guard = fc
+        .deposits_vec_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut deposits = load_deposits(state);
     update(&mut deposits);
     save_deposits(state, &deposits);
@@ -746,7 +749,10 @@ fn record_processed(state: &AppState, fc: &FirstContactState, deposit_id_hex: &s
     // Load-modify-save under lock: concurrent ingest /
     // keeper-confirm paths overwrote each other's processed
     // ids, resurrecting already-consumed deposits.
-    let _guard = fc.processed_vec_lock.lock();
+    let _guard = fc
+        .processed_vec_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let now = now_millis();
     let mut processed = load_processed(state);
     if processed.iter().any(|(id, _)| id == deposit_id_hex) {
@@ -882,6 +888,18 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
         }
         let _guard = RoundGuard(generation);
         let mut urgent = urgent;
+        // Bound consecutive urgent re-runs: a deposit that
+        // keeps deferring (or no DHT client at all, which
+        // re-flags urgent in `round`/`deposit_retry_round`)
+        // otherwise loops this task forever at the retry
+        // cadence, holding `round_running` and refreshing
+        // the round stamps so neither stale detection nor
+        // the tick cadence ever takes over. Each re-run
+        // already includes the 12x3 s deposit retries, so
+        // three cover the in-flight marker many times over;
+        // past that the cadence round (which also drives
+        // deposits) and the resend tick own the retry.
+        let mut urgent_reruns = 0u8;
         loop {
             round(&state, urgent).await;
             if !take_deposit_urgent(fc) {
@@ -915,6 +933,17 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
                 deposit_still_urgent = true;
             }
             if !deposit_still_urgent && !fc.deposit_urgent.load(Ordering::SeqCst) {
+                break;
+            }
+            urgent_reruns = urgent_reruns.saturating_add(1);
+            if urgent_reruns > 3 {
+                // Consume the flag too: leaving it set makes
+                // the next tick start this loop again at
+                // once. The cadence round still deposits.
+                let _ = take_deposit_urgent(fc);
+                warn!(
+                    "first-contact urgent re-runs exhausted; deposit retry falls back to cadence"
+                );
                 break;
             }
             // Every re-run is an urgent re-run: deposit-first,
@@ -3119,7 +3148,10 @@ fn update_pending_responds(
     fc: &FirstContactState,
     update: impl FnOnce(&mut Vec<PendingRespond>),
 ) {
-    let _guard = fc.pending_responds_vec_lock.lock();
+    let _guard = fc
+        .pending_responds_vec_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut pending = load_pending_responds(state);
     update(&mut pending);
     save_pending_responds(state, &pending);

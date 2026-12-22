@@ -1553,8 +1553,11 @@ pub fn retry_waiting_for_peer(state: &Arc<AppState>, peer_id: &str) {
     }
 }
 
-/// decrypted the whole book from the store (plus a possible
-/// expiry save / spool delete inside `load`) — 60 rows meant
+/// slice9 in-bubble transfer labels (phase/mode/conflict +
+/// rate/ETA) for many transfers from one book load. The
+/// per-row predecessor decrypted the whole book from the
+/// store (plus a possible expiry save / spool delete inside
+/// `load`) — 60 rows meant
 /// 60 book decrypts on the UI thread per refresh, text rows
 /// included. Ids with no waiting entry are absent from the
 /// map (label is empty, as before).

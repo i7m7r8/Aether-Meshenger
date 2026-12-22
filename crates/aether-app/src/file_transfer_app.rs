@@ -527,6 +527,7 @@ impl<H> TransferPool<H> {
 
     /// Whether no transfer is in flight.
     #[must_use]
+    #[allow(dead_code)] // no caller yet; -D warnings in CI
     pub fn is_empty(&self) -> bool {
         self.transfers.is_empty()
     }

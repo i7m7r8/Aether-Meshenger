@@ -2281,13 +2281,6 @@ fn apply_exit_settings_ui(app: &AppWindow, state: &AppState, exit_error: Option<
     );
 }
 
-/// Show a settings persistence failure after repainting
-/// from persisted state, so a flipped toggle reverts to
-/// the truth and the user sees why. (The old callbacks
-/// only logged: the toggle stayed flipped until the next
-/// refresh silently reverted it, and a poisoned settings
-/// lock fell back to `ExtraSettings::default()`, which
-/// would have wiped every other setting on save.)
 /// Which field a settings failure is reported under, so
 /// an SNI save failure lands in `mesh-sni-error` (next to
 /// the field the user just saved) instead of only under
@@ -2298,6 +2291,13 @@ enum SettingsField {
     Sni,
 }
 
+/// Show a settings persistence failure after repainting
+/// from persisted state, so a flipped toggle reverts to
+/// the truth and the user sees why. (The old callbacks
+/// only logged: the toggle stayed flipped until the next
+/// refresh silently reverted it, and a poisoned settings
+/// lock fell back to `ExtraSettings::default()`, which
+/// would have wiped every other setting on save.)
 fn report_settings_failure(
     weak: &slint::Weak<AppWindow>,
     state: &Arc<AppState>,

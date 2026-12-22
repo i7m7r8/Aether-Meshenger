@@ -2060,13 +2060,19 @@ mod tests {
             use aether_p2p::FakeDhtStore;
             let store = FakeDhtStore::new();
             let owner = Identity::generate();
-            let (_prekeys, bundle) = signed_only_bundle(&owner);
             // Publish in the last second of an epoch; fetch
             // two epochs later, one second before the signed
             // expiry, owner offline the whole time. The old
             // current+previous window read NotFound here and
-            // the deposit create never happened.
-            let late = (NOW / FIRST_CONTACT_EPOCH_MILLIS + 1) * FIRST_CONTACT_EPOCH_MILLIS - 1_000;
+            // the deposit create never happened. Anchor to
+            // real now as well as NOW: publish_stamp takes
+            // max(caller, real), so a fixed past `late` would
+            // publish into the real epoch once wall time
+            // passes it and the fetch window would miss.
+            let base = NOW.max(crate::now_millis());
+            let late = (base / FIRST_CONTACT_EPOCH_MILLIS + 1) * FIRST_CONTACT_EPOCH_MILLIS - 1_000;
+            let mut prekeys = PrekeyStore::new(&owner, late);
+            let bundle = prekeys.bundle(&owner, late, 0).unwrap();
             let receipt = publish_identity_record(&store, &owner, &bundle, "endpoint-abc", late)
                 .await
                 .unwrap();

@@ -2545,7 +2545,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let (tls, _) = accept_tls_server(
+            let (mut tls, _) = accept_tls_server(
                 stream,
                 server_config,
                 Some(&["alpn.test"]),
@@ -2553,6 +2553,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(tls.conn.alpn_protocol(), Some(&b"http/1.1"[..]));
+            // Read the Trojan request header before dropping the
+            // socket: closing with it unread can RST the client
+            // while its connect is still writing the header.
+            // hash(56) CRLF cmd atyp len "example.com" port CRLF.
+            let mut header = vec![0u8; 56 + 2 + 1 + 1 + 1 + 11 + 2 + 2];
+            tls.read_exact(&mut header).unwrap();
+            assert_eq!(
+                parse_trojan_request("pw", &header).unwrap().command,
+                TROJAN_CMD_TCP
+            );
         });
         let mut link = pinned_link(ProxyProtocol::Trojan, "pw", addr, "alpn.test", &cert);
         link.alpn = vec!["http/1.1".to_string()];

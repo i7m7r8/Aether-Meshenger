@@ -480,10 +480,12 @@ pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     //   stale high sample unioned into the set (allocator
     //   wrapped, old network, old probe): the window then
     //   sprayed around a port the allocator left long ago.
-    //   Samples are now anchored on the freshest sample
-    //   for the egress IP (input order is freshness order)
-    //   and only samples within one allocator neighbourhood
-    //   of it join step/base inference.
+    //   Samples are now anchored on the densest cluster
+    //   for the egress IP (see
+    //   `predicted_variants_per_group`): only samples
+    //   within one allocator neighbourhood of that cluster
+    //   join step/base inference, so a lone stale sample
+    //   ahead of the fresh cluster cannot anchor the spray.
     // - Caps: predicted variants are capped at
     //   `MAX_SPRAY_PATHS` total, round-robin across egress
     //   groups, so one NAT-pool group cannot consume the

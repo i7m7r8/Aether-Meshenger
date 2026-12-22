@@ -83,9 +83,8 @@ public class WakeService extends Service {
      * not to ring) — {@code callWake=false} shows a generic
      * checking notice with no full-screen intent, so a
      * fetch wake never looks or behaves like a call.
-     */
-    /**
-     * True when the system accepted the start. Callers must
+     *
+     * <p>True when the system accepted the start. Callers must
      * not consume their raise rate-limit, and must fall back
      * to a user-visible notification, when this is false —
      * otherwise a refused FGS start (API 31+ background

@@ -142,8 +142,15 @@ impl OnlineRetryQueue {
                     conv_bytes += bytes;
                 }
             }
+            // A single message may exceed the per-conversation
+            // byte cap (up to the global cap): evicting its own
+            // conversation's entries cannot make it fit, so the
+            // byte overflow is only actionable when the incoming
+            // entry itself fits the per-conversation cap. The
+            // count cap still applies either way.
             let conv_overflow = conv_count >= MAX_QUEUED_PER_CONVERSATION
-                || conv_bytes + incoming_bytes > MAX_QUEUED_BYTES_PER_CONVERSATION;
+                || (incoming_bytes <= MAX_QUEUED_BYTES_PER_CONVERSATION
+                    && conv_bytes + incoming_bytes > MAX_QUEUED_BYTES_PER_CONVERSATION);
             let global_overflow = self.messages.len() + usize::from(is_new) > MAX_QUEUED_MESSAGES
                 || total_bytes + incoming_bytes > MAX_QUEUED_BYTES;
             if !conv_overflow && !global_overflow {
@@ -411,6 +418,24 @@ mod tests {
         q.enqueue(msg_in(Uuid::new_v4(), now_millis(), &body));
         assert_eq!(q.len(), 2);
         assert!(q.snapshot().iter().any(|m| m.id == other_id));
+        assert!(q.queued_bytes() <= MAX_QUEUED_BYTES);
+    }
+
+    #[test]
+    fn single_large_message_does_not_evict_own_conversation() {
+        let mut q = OnlineRetryQueue::new();
+        let conversation = Uuid::new_v4();
+        let small = msg_in(conversation, now_millis(), "hi");
+        let small_id = small.id;
+        q.enqueue(small);
+        // Twice the per-conversation byte cap in the SAME
+        // conversation: evicting the small retry cannot make
+        // it fit the per-conversation cap, so both stay (the
+        // global cap is the only bound that applies).
+        let body = "x".repeat(MAX_QUEUED_BYTES_PER_CONVERSATION * 2);
+        q.enqueue(msg_in(conversation, now_millis(), &body));
+        assert_eq!(q.len(), 2);
+        assert!(q.snapshot().iter().any(|m| m.id == small_id));
         assert!(q.queued_bytes() <= MAX_QUEUED_BYTES);
     }
 

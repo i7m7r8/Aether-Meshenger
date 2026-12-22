@@ -71,14 +71,19 @@ fn sorted(mut ids: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
 
 #[test]
 fn channel_allowed_full_trust_matrix() {
-    // The whole 4 x 7 policy as explicit allowed-lists:
-    // banned opens nothing, unknown may only make first
-    // contact, accepted opens everything except own-device
-    // sync, own device opens everything.
-    let matrix: [(PeerTrust, &[ChannelPurpose]); 4] = [
+    // The whole 5 x 7 policy as explicit allowed-lists:
+    // banned opens nothing, unknown/pending may only make
+    // first contact and use a volunteer relay, accepted
+    // opens everything except own-device sync, own device
+    // opens everything.
+    let matrix: [(PeerTrust, &[ChannelPurpose]); 5] = [
         (PeerTrust::Banned, &[]),
         (
             PeerTrust::Unknown,
+            &[ChannelPurpose::Messaging, ChannelPurpose::Relay],
+        ),
+        (
+            PeerTrust::Pending,
             &[ChannelPurpose::Messaging, ChannelPurpose::Relay],
         ),
         (
@@ -116,6 +121,7 @@ fn open_channel_agrees_with_channel_allowed_everywhere() {
     for trust in [
         PeerTrust::Banned,
         PeerTrust::Unknown,
+        PeerTrust::Pending,
         PeerTrust::Accepted,
         PeerTrust::OwnDevice,
     ] {
