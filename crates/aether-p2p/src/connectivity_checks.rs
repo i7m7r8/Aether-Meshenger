@@ -57,7 +57,7 @@ use std::time::Duration;
 pub enum CandidateKind {
     /// Interface address, directly reachable.
     Host,
-    /// Router-mapped (UPnP IGD / NAT-PMP): a stable public
+    /// Router-mapped (`UPnP` IGD / NAT-PMP): a stable public
     /// mapping the router forwards to us. Beats reflexive:
     /// no mapping-expiry or filtering guesswork.
     Mapped,

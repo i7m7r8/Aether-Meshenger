@@ -77,7 +77,10 @@ fn channel_allowed_full_trust_matrix() {
     // sync, own device opens everything.
     let matrix: [(PeerTrust, &[ChannelPurpose]); 4] = [
         (PeerTrust::Banned, &[]),
-        (PeerTrust::Unknown, &[ChannelPurpose::Messaging]),
+        (
+            PeerTrust::Unknown,
+            &[ChannelPurpose::Messaging, ChannelPurpose::Relay],
+        ),
         (
             PeerTrust::Accepted,
             &[

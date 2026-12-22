@@ -67,7 +67,9 @@ pub fn bucket_index(me: &MemberId, member: &MemberId) -> Option<usize> {
     let distance = xor_distance(me, member);
     for (byte_index, byte) in distance.iter().enumerate() {
         if *byte != 0 {
-            return Some(byte_index * 8 + byte.leading_zeros() as usize);
+            return Some(
+                byte_index * 8 + usize::try_from(byte.leading_zeros()).unwrap_or(usize::MAX),
+            );
         }
     }
     None
@@ -101,16 +103,16 @@ impl SwarmGossip {
     /// # Errors
     /// [`SwarmError::GossipTooLarge`] beyond the bounds.
     pub fn validate(&self) -> Result<(), SwarmError> {
-        match self {
-            Self::Find { count, .. } if usize::from(*count) > MAX_GOSSIP_ANSWER => {
-                Err(SwarmError::GossipTooLarge)
+        let too_large = match self {
+            Self::Find { count, .. } => usize::from(*count) > MAX_GOSSIP_ANSWER,
+            Self::Found { members, mobile } => {
+                members.len() > MAX_GOSSIP_ANSWER || mobile.len() > members.len()
             }
-            Self::Found { members, mobile }
-                if members.len() > MAX_GOSSIP_ANSWER || mobile.len() > members.len() =>
-            {
-                Err(SwarmError::GossipTooLarge)
-            }
-            _ => Ok(()),
+        };
+        if too_large {
+            Err(SwarmError::GossipTooLarge)
+        } else {
+            Ok(())
         }
     }
 }

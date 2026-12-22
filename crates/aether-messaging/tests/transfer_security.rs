@@ -75,7 +75,7 @@ fn purpose_gate_refuses_bulk_transfer_for_unknown_and_banned_peers() {
         assert!(!channel_allowed(PeerTrust::Banned, purpose));
         assert_eq!(
             channel_allowed(PeerTrust::Unknown, purpose),
-            purpose == ChannelPurpose::Messaging
+            matches!(purpose, ChannelPurpose::Messaging | ChannelPurpose::Relay)
         );
     }
     assert!(!channel_allowed(

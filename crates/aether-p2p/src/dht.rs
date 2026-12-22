@@ -140,7 +140,7 @@
 //! [pkarr]: https://pkarr.org
 
 use std::net::SocketAddrV4;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
@@ -433,6 +433,19 @@ pub fn is_valid_bootstrap_entry(entry: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|p| p != 0)
 }
 
+/// Per-process bootstrap rotation seed, fixed on first use.
+/// Re-seeding from the clock on every call (the old code)
+/// made the stride rotation meaningless: successive windows
+/// landed wherever the millisecond clock put them, so two
+/// clients could draw the same window and a rebuild could
+/// re-join through the exact routers that just failed.
+static BOOTSTRAP_SEED: OnceLock<usize> = OnceLock::new();
+
+fn bootstrap_seed() -> usize {
+    *BOOTSTRAP_SEED
+        .get_or_init(|| usize::try_from(now_millis() ^ u64::from(std::process::id())).unwrap_or(0))
+}
+
 /// The bootstrap window for the next default DHT client: a
 /// rotating [`DHT_BOOTSTRAP_WINDOW`] of [`DHT_BOOTSTRAP_NODES`],
 /// health-ordered with repeatedly-failing routers swapped out
@@ -441,13 +454,13 @@ pub fn is_valid_bootstrap_entry(entry: &str) -> bool {
 /// (pkarr discovery + rendezvous) together cover all nine, and a
 /// rebuild after a failed join tries a different window instead
 /// of hammering the same possibly-blocked hostnames. The starting
-/// offset is seeded from time and pid so the worldwide fleet
-/// spreads across routers instead of synchronising on one.
+/// offset is seeded once per process from time and pid
+/// ([`bootstrap_seed`]) so the worldwide fleet spreads
+/// across routers instead of synchronising on one.
 #[must_use]
 pub fn rotated_bootstrap_nodes() -> Vec<String> {
-    let seed = usize::try_from(now_millis() ^ u64::from(std::process::id())).unwrap_or(0);
     let turn = BOOTSTRAP_ROTATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let offset = seed + turn * DHT_BOOTSTRAP_STRIDE;
+    let offset = bootstrap_seed().wrapping_add(turn * DHT_BOOTSTRAP_STRIDE);
     select_bootstrap_window(&lock(&BOOTSTRAP_HEALTH)[..], offset, now_millis())
 }
 
@@ -898,12 +911,14 @@ pub const DHT_RECORD_TTL_SECS: u32 = 3600;
 /// the peer left an hour ago, which is why the iroh
 /// address-lookup path used to bypass the cache entirely
 /// and pay a full DHT query on every connect. Bounding
-/// cache freshness to 60 s makes cache-first safe to use
-/// everywhere: repeat resolves inside a minute (presence
-/// refresh, queue flush, call setup all resolving the
-/// same peer) answer instantly, and anything older goes
-/// back to the network. The published record TTL is
-/// unchanged — this bounds only our own cache.
+/// cache freshness to 60 s bounds cache-first info/push
+/// resolves: repeat resolves inside a minute answer
+/// instantly, and anything older goes back to the
+/// network. Dial lookups bypass the cache entirely
+/// (`NetworkOnly`) regardless — even 60 s-old addresses
+/// win first-arrival against fresher dial sources. The
+/// published record TTL is unchanged — this bounds only
+/// our own cache.
 pub const DHT_CACHE_MAX_TTL_SECS: u32 = 60;
 
 /// Clock skew tolerated on a resolved record's authored
@@ -965,6 +980,55 @@ pub fn publish_retry_delay(consecutive_failures: u32, interval: Duration) -> Dur
         .min(interval)
 }
 
+/// Fewest DHT nodes a publish must store on to count as a
+/// healthy publish (status `Ready`, full republish cadence).
+/// A BEP 44 put targets the ~20 closest nodes; a record
+/// stored on only 1-4 of them is one churn event from
+/// vanishing, so that outcome is degraded — retried soon
+/// (see [`degraded_publish_retry_delay`]) and never claimed
+/// as `Ready`. `Ok(0)` stored nowhere and is a plain
+/// failure, not a success of any kind.
+const MIN_HEALTHY_PUBLISH_NODES: u32 = 5;
+
+/// Whether a publish stored on `nodes` nodes is degraded:
+/// stored somewhere, but on too few nodes to trust.
+fn publish_is_degraded(nodes: u32) -> bool {
+    (1..MIN_HEALTHY_PUBLISH_NODES).contains(&nodes)
+}
+
+/// Delay before re-publishing after a degraded publish
+/// (stored on 1-4 nodes): 60 s, then 120 s, capped there.
+/// Waiting the full 15-30 minute cadence left a record
+/// that might already be gone unrefreshed for most of its
+/// TTL; retrying on the failure backoff (2-15 s) would
+/// hammer a DHT that did answer. Pure, for tests.
+fn degraded_publish_retry_delay(consecutive_degraded: u32) -> Duration {
+    if consecutive_degraded <= 1 {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(120)
+    }
+}
+
+/// Oldest endpoint-data observation the republish task may
+/// re-sign with a fresh timestamp: one record TTL. The
+/// pending slot used to carry no observation time, so the
+/// task re-signed the same addresses forever — long after
+/// a silent network/NAT change made them somebody else's,
+/// each republish minted a fresh-looking record for stale
+/// addresses (and unhiding after hours republished the
+/// retained set as if current). Past this bound the data
+/// is dropped and the published record expires on its TTL
+/// until a fresh `publish()` observation re-arms it.
+const MAX_PENDING_OBSERVATION_AGE_MILLIS: u64 = u64::from(DHT_RECORD_TTL_SECS) * 1000;
+
+/// Whether pending data observed at `observed_at_millis`
+/// is too old to re-sign at `now_millis`. A backwards clock
+/// step reads as age zero, never as stale. Pure, for tests.
+fn pending_observation_is_stale(observed_at_millis: u64, now_millis: u64) -> bool {
+    now_millis.saturating_sub(observed_at_millis) > MAX_PENDING_OBSERVATION_AGE_MILLIS
+}
+
 /// Debounce before the first publish in the background task, so a
 /// burst of endpoint-data updates only publishes the latest state.
 const PUBLISH_DEBOUNCE_DELAY: Duration = Duration::from_millis(50);
@@ -1011,7 +1075,7 @@ impl ClientHealth {
     }
 
     /// Record one resolve outcome. `answered` covers Found,
-    /// NotFound and Invalid — all three prove the DHT path
+    /// `NotFound` and Invalid — all three prove the DHT path
     /// answered; only Unreachable counts against the client.
     fn note_resolve(&mut self, answered: bool, now_millis: u64) -> bool {
         if answered {
@@ -1342,7 +1406,7 @@ struct Inner {
     secret_key: Option<SecretKey>,
     status: Mutex<DhtStatus>,
     /// Last time the DHT demonstrably answered (lookup Found/
-    /// NotFound or a publish stored on >=1 node). One timed-out
+    /// `NotFound` or a publish stored on >=1 node). One timed-out
     /// lookup must not latch Unavailable over a recent success:
     /// on mobile/CGNAT a single query wave can miss while the
     /// DHT path is fine (screenshot: rendezvous + mailbox on
@@ -1360,16 +1424,19 @@ struct Inner {
     /// known to answer on this network right now.
     cached_bootstrap: Mutex<Vec<String>>,
     health: Mutex<ClientHealth>,
-    /// JoinHandle, not AbortHandle: a publish task that
+    /// `JoinHandle`, not `AbortHandle`: a publish task that
     /// panicked or returned must be respawnable by the next
     /// `publish()` instead of leaving a dead slot that
     /// silently never publishes again.
     publish_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Latest endpoint data awaiting publish. `publish()` only
-    /// replaces this slot and wakes the single publish task, so an
+    /// Latest endpoint data awaiting publish, with the Unix
+    /// millis it was observed. `publish()` only replaces
+    /// this slot and wakes the single publish task, so an
     /// address-change burst can never abort a PUT already in
     /// flight (the old abort/replace starved publishing).
-    pending_publish: Mutex<Option<EndpointData>>,
+    /// The observation time bounds re-signing: see
+    /// [`pending_observation_is_stale`].
+    pending_publish: Mutex<Option<(EndpointData, u64)>>,
     publish_notify: tokio::sync::Notify,
     /// Battery-policy republish cadence in millis (see
     /// [`DhtDiscovery::set_republish_interval`]).
@@ -1382,7 +1449,10 @@ struct Inner {
     /// slice1: hidden-presence gate. While hidden the
     /// endpoint record is not published/refreshed
     /// (listen-only); the latest data stays in
-    /// `pending_publish` so unhiding republishes at once.
+    /// `pending_publish` so unhiding republishes at once
+    /// — unless its observation aged past
+    /// [`MAX_PENDING_OBSERVATION_AGE_MILLIS`] meanwhile, in
+    /// which case it is dropped, not re-signed stale.
     publish_gate: PublishGate,
 }
 
@@ -1465,7 +1535,7 @@ impl DhtDiscovery {
     /// pkarr builder would otherwise silently drop every
     /// failed hostname and cache a permanently isolated
     /// client for the whole session (the rendezvous client
-    /// already refuses this; Jami/OpenDHT likewise re-joins
+    /// already refuses this; Jami/`OpenDHT` likewise re-joins
     /// instead of trusting a dead-at-launch table).
     fn default_bootstrap_with_cached(cached: &[String]) -> crate::Result<Vec<String>> {
         let window = Self::default_bootstrap();
@@ -1488,8 +1558,9 @@ impl DhtDiscovery {
             builder.bootstrap(&bootstrap);
             builder.dht_request_timeout(DHT_REQUEST_TIMEOUT);
             // Bound local-cache freshness (see
-            // `DHT_CACHE_MAX_TTL_SECS`) so cache-first
-            // resolve is instant without being stale.
+            // `DHT_CACHE_MAX_TTL_SECS`) for the cache-first
+            // info/push resolves; dial lookups are
+            // NetworkOnly and never read this cache.
             builder.maximum_ttl(DHT_CACHE_MAX_TTL_SECS);
             if let Some(port) = port {
                 builder.dht(|config| {
@@ -1896,6 +1967,13 @@ impl DhtDiscovery {
         let mut diagnostics = lock(&self.inner.diagnostics);
         diagnostics.publishes_attempted = diagnostics.publishes_attempted.saturating_add(1);
         match result {
+            // `Ok(0)` stored nowhere: a failure, never a
+            // success — it must not bump the succeeded
+            // counter or stamp a last-publish time.
+            Ok(0) => {
+                diagnostics.publishes_failed = diagnostics.publishes_failed.saturating_add(1);
+                diagnostics.last_publish_error = Some("DHT publish stored on 0 nodes".to_string());
+            }
             Ok(stored) => {
                 diagnostics.publishes_succeeded = diagnostics.publishes_succeeded.saturating_add(1);
                 diagnostics.last_publish_nodes = Some(*stored);
@@ -2061,7 +2139,13 @@ impl DhtDiscovery {
     /// answered (`Found` / `NotFound`) or a permanently unusable
     /// record returns early.
     pub async fn lookup_with_timeout(&self, peer: EndpointId, timeout: Duration) -> DhtLookup {
-        let outcome = outcome_to_lookup(self.resolve_with_timeout(peer, timeout, false).await);
+        // Dial lookup: NetworkOnly, never CacheFirst. A
+        // cache hit (up to `DHT_CACHE_MAX_TTL_SECS` old)
+        // returns instantly and wins first-arrival against
+        // fresher sources, so the dialer aims at addresses
+        // the peer may already have left. Cache-first stays
+        // for the info/push lookups, which are not dialled.
+        let outcome = outcome_to_lookup(self.resolve_with_timeout(peer, timeout, true).await);
         // One finished lookup, whatever the outcome — the
         // diagnostics count attempts, not internal retries.
         self.record_lookup(&outcome);
@@ -2290,7 +2374,7 @@ impl AddressLookup for DhtDiscovery {
         // (spawned once) debounces, builds shrink-to-fit, PUTs,
         // and republishes at the battery-policy cadence with a fresh
         // packet timestamp. Bursts never abort an in-flight PUT.
-        *lock(&self.inner.pending_publish) = Some(data);
+        *lock(&self.inner.pending_publish) = Some((data, now_millis()));
         self.inner.publish_notify.notify_one();
         let mut task_slot = lock(&self.inner.publish_task);
         // Respawn a publish task that panicked or returned:
@@ -2311,141 +2395,7 @@ impl AddressLookup for DhtDiscovery {
                 return;
             }
             let this = self.clone();
-            let task = tokio::spawn(async move {
-                // Last publish attempt + consecutive failures:
-                // the wait is measured from the attempt, so a
-                // cadence change mid-sleep recomputes the
-                // deadline instead of restarting a full sleep,
-                // and a failed publish retries on a short
-                // backoff instead of the whole cadence.
-                let mut last_attempt: Option<tokio::time::Instant> = None;
-                let mut consecutive_failures: u32 = 0;
-                loop {
-                    let interval = this.republish_interval();
-                    let effective = publish_retry_delay(consecutive_failures, interval);
-                    let wait = last_attempt.map_or(Duration::ZERO, |attempt| {
-                        effective.saturating_sub(attempt.elapsed())
-                    });
-                    enum Wake {
-                        Data,
-                        CadenceChanged,
-                        Tick,
-                    }
-                    let wake = tokio::select! {
-                        () = this.inner.publish_notify.notified() => Wake::Data,
-                        () = this.inner.republish_notify.notified() => Wake::CadenceChanged,
-                        () = tokio::time::sleep(wait) => Wake::Tick,
-                    };
-                    match wake {
-                        Wake::Data => {
-                            tokio::time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
-                        }
-                        // Recompute the deadline under the new
-                        // cadence; publish now only if it has
-                        // already passed.
-                        Wake::CadenceChanged => continue,
-                        Wake::Tick => {}
-                    }
-                    let Some(data) = lock(&this.inner.pending_publish).clone() else {
-                        // Nothing publishable: park on the
-                        // cadence clock (data arrival wakes via
-                        // publish_notify) instead of spinning
-                        // on an already-passed deadline.
-                        last_attempt = Some(tokio::time::Instant::now());
-                        consecutive_failures = 0;
-                        continue;
-                    };
-                    // slice1: hidden presence = listen-only.
-                    // Checked here, immediately before the
-                    // PUT: a flip that lands before this
-                    // check parks the publish (mid-debounce /
-                    // mid-sleep toggles included). Honest
-                    // TOCTOU limit: a flip landing after this
-                    // check, while the PUT below is in
-                    // flight, cannot recall that one publish;
-                    // it expires on its TTL. Data stays pending;
-                    // unhiding wakes this task and republishes
-                    // it. Not a failure: no diagnostics, no
-                    // health accounting, no retry backoff.
-                    if !this
-                        .inner
-                        .publish_gate
-                        .may_publish(DhtValueClass::EndpointRecord, PublishKind::Refresh)
-                    {
-                        debug!("DHT publish parked: listen-only (hidden presence)");
-                        last_attempt = Some(tokio::time::Instant::now());
-                        consecutive_failures = 0;
-                        continue;
-                    }
-                    let Some(secret) = this.inner.secret_key.clone() else {
-                        return;
-                    };
-                    let mut local_build_error = false;
-                    let result = match build_shrink_to_fit_packet(&secret, &data) {
-                        // Bounded: a hung PUT must not wedge
-                        // the single publish task forever while
-                        // address updates queue behind it.
-                        Ok(packet) => match tokio::time::timeout(
-                            Duration::from_mins(1),
-                            this.client().publish(&packet),
-                        )
-                        .await
-                        {
-                            Ok(Ok(stored)) => {
-                                debug!("published DHT record, stored on {stored:?} DHT nodes");
-                                Ok(stored)
-                            }
-                            Ok(Err(e)) => {
-                                warn!("DHT publish failed: {e}");
-                                Err(e.to_string())
-                            }
-                            Err(_) => {
-                                warn!("DHT publish timed out");
-                                Err("DHT publish timed out".to_string())
-                            }
-                        },
-                        Err(reason) => {
-                            // Local failure: rebuilding the
-                            // DHT client cannot fix it, so it
-                            // must not count toward a rebuild.
-                            local_build_error = true;
-                            warn!("failed to build signed DHT record: {reason}");
-                            Err(reason)
-                        }
-                    };
-                    last_attempt = Some(tokio::time::Instant::now());
-                    // Stored on at least one node is the only
-                    // real success: `Ok(0)` stored nowhere and
-                    // must keep the short retry backoff, not
-                    // reset it to the full republish cadence.
-                    let stored = matches!(&result, Ok(nodes) if *nodes > 0);
-                    consecutive_failures = if stored {
-                        0
-                    } else {
-                        consecutive_failures.saturating_add(1)
-                    };
-                    this.record_publish(&result);
-                    if !local_build_error {
-                        let due = lock(&this.inner.health).note_publish(stored, now_millis());
-                        this.maybe_rebuild_client(due);
-                    }
-                    if stored {
-                        // A publish the DHT stored proves the
-                        // path works again. Status used to move
-                        // only on lookups, so one timed-out
-                        // lookup latched "Unavailable" (offline
-                        // pill) forever even while publishes
-                        // succeeded every cadence — the DHT
-                        // never came back online by itself.
-                        // Publish failure deliberately does not
-                        // flip Ready -> Unavailable: lookups
-                        // remain the failure authority, so one
-                        // failed PUT cannot flap the status.
-                        *lock(&this.inner.last_success) = Some(std::time::Instant::now());
-                        this.set_status(DhtStatus::Ready);
-                    }
-                }
-            });
+            let task = tokio::spawn(dht_publish_task_loop(this));
             *task_slot = Some(task);
         }
     }
@@ -2460,18 +2410,16 @@ impl AddressLookup for DhtDiscovery {
             // a single-shot resolve would fail iroh's connect
             // on the first transient bootstrap hiccup, while
             // an unbounded one would leave it waiting on the
-            // DHT with no deadline of ours. Cache-first:
-            // the client's cache freshness is bounded to
-            // `DHT_CACHE_MAX_TTL_SECS`, so a hit is at most
-            // a minute old — dialling it instantly beats
-            // paying a full iterative query on every
-            // connect, and a miss/expired entry still goes
-            // to the network (with the invalid-cache retry
-            // bypassing the cache once). This used to be
-            // network-only because the pkarr default cache
-            // could serve an hour-old record.
+            // DHT with no deadline of ours. NetworkOnly,
+            // never CacheFirst: this is the dial path, iroh
+            // merges lookup services first-arrival, and a
+            // cache hit (up to `DHT_CACHE_MAX_TTL_SECS` old)
+            // returns instantly — beating fresher sources
+            // and aiming the dial at addresses the peer may
+            // already have left. The iterative query is the
+            // price of dialling current addresses.
             let outcome = this
-                .resolve_with_timeout(endpoint_id, DEFAULT_DHT_LOOKUP_TIMEOUT, false)
+                .resolve_with_timeout(endpoint_id, DEFAULT_DHT_LOOKUP_TIMEOUT, true)
                 .await;
             match outcome {
                 ResolveOutcome::Found(info, _) => {
@@ -2513,6 +2461,201 @@ impl AddressLookup for DhtDiscovery {
         .filter_map(|item| async move { item })
         .boxed();
         Some(stream)
+    }
+}
+
+// The single DHT publish task: debounce, shrink-to-fit,
+// PUT, republish at the battery-policy cadence with a
+// fresh packet timestamp. Bursts never abort an
+// in-flight PUT; they coalesce into the pending slot.
+async fn dht_publish_task_loop(this: DhtDiscovery) {
+    // Last publish attempt + consecutive failures:
+    // the wait is measured from the attempt, so a
+    // cadence change mid-sleep recomputes the
+    // deadline instead of restarting a full sleep,
+    // and a failed publish retries on a short
+    // backoff instead of the whole cadence.
+    let mut last_attempt: Option<tokio::time::Instant> = None;
+    let mut consecutive_failures: u32 = 0;
+    // Consecutive degraded publishes (stored on 1-4
+    // nodes): retry on the 60-120 s degraded delay, not
+    // the full cadence and not the failure backoff.
+    let mut consecutive_degraded: u32 = 0;
+    loop {
+        let interval = this.republish_interval();
+        let effective = if consecutive_degraded > 0 {
+            degraded_publish_retry_delay(consecutive_degraded)
+        } else {
+            publish_retry_delay(consecutive_failures, interval)
+        };
+        let wait = last_attempt.map_or(Duration::ZERO, |attempt| {
+            effective.saturating_sub(attempt.elapsed())
+        });
+        enum Wake {
+            Data,
+            CadenceChanged,
+            Tick,
+        }
+        let wake = tokio::select! {
+            () = this.inner.publish_notify.notified() => Wake::Data,
+            () = this.inner.republish_notify.notified() => Wake::CadenceChanged,
+            () = tokio::time::sleep(wait) => Wake::Tick,
+        };
+        match wake {
+            Wake::Data => {
+                tokio::time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
+            }
+            // Recompute the deadline under the new
+            // cadence; publish now only if it has
+            // already passed.
+            Wake::CadenceChanged => continue,
+            Wake::Tick => {}
+        }
+        let Some((data, observed_at_millis)) = lock(&this.inner.pending_publish).clone() else {
+            // Nothing publishable: park on the
+            // cadence clock (data arrival wakes via
+            // publish_notify) instead of spinning
+            // on an already-passed deadline.
+            last_attempt = Some(tokio::time::Instant::now());
+            consecutive_failures = 0;
+            consecutive_degraded = 0;
+            continue;
+        };
+        // Never re-sign stale addresses: past the
+        // observation-age bound the pending set is dropped
+        // (only if it is still the same observation — a
+        // fresher publish may have landed meanwhile) and
+        // the published record expires on its TTL until a
+        // fresh observation re-arms publishing.
+        if pending_observation_is_stale(observed_at_millis, now_millis()) {
+            let mut pending = lock(&this.inner.pending_publish);
+            if pending
+                .as_ref()
+                .is_some_and(|(_, observed)| *observed == observed_at_millis)
+            {
+                *pending = None;
+            }
+            drop(pending);
+            warn!(
+                "DHT republish skipped: pending addresses observed over {}s ago; \
+                 not re-signing stale addresses",
+                MAX_PENDING_OBSERVATION_AGE_MILLIS / 1000
+            );
+            last_attempt = Some(tokio::time::Instant::now());
+            consecutive_failures = 0;
+            consecutive_degraded = 0;
+            continue;
+        }
+        // slice1: hidden presence = listen-only.
+        // Checked here, immediately before the
+        // PUT: a flip that lands before this
+        // check parks the publish (mid-debounce /
+        // mid-sleep toggles included). Honest
+        // TOCTOU limit: a flip landing after this
+        // check, while the PUT below is in
+        // flight, cannot recall that one publish;
+        // it expires on its TTL. Data stays pending;
+        // unhiding wakes this task and republishes
+        // it. Not a failure: no diagnostics, no
+        // health accounting, no retry backoff.
+        if !this
+            .inner
+            .publish_gate
+            .may_publish(DhtValueClass::EndpointRecord, PublishKind::Refresh)
+        {
+            debug!("DHT publish parked: listen-only (hidden presence)");
+            last_attempt = Some(tokio::time::Instant::now());
+            consecutive_failures = 0;
+            consecutive_degraded = 0;
+            continue;
+        }
+        let Some(secret) = this.inner.secret_key.clone() else {
+            return;
+        };
+        let mut local_build_error = false;
+        let result = match build_shrink_to_fit_packet(&secret, &data) {
+            // Bounded: a hung PUT must not wedge
+            // the single publish task forever while
+            // address updates queue behind it.
+            Ok(packet) => {
+                match tokio::time::timeout(Duration::from_mins(1), this.client().publish(&packet))
+                    .await
+                {
+                    Ok(Ok(stored)) => {
+                        debug!("published DHT record, stored on {stored:?} DHT nodes");
+                        Ok(stored)
+                    }
+                    Ok(Err(e)) => {
+                        warn!("DHT publish failed: {e}");
+                        Err(e.to_string())
+                    }
+                    Err(_) => {
+                        warn!("DHT publish timed out");
+                        Err("DHT publish timed out".to_string())
+                    }
+                }
+            }
+            Err(reason) => {
+                // Local failure: rebuilding the
+                // DHT client cannot fix it, so it
+                // must not count toward a rebuild.
+                local_build_error = true;
+                warn!("failed to build signed DHT record: {reason}");
+                Err(reason)
+            }
+        };
+        last_attempt = Some(tokio::time::Instant::now());
+        // Three outcomes, not two. Healthy: stored on at
+        // least `MIN_HEALTHY_PUBLISH_NODES` nodes — full
+        // cadence, status Ready. Degraded: stored on 1-4
+        // nodes — the record exists but is fragile, so
+        // retry in 60-120 s and do not claim Ready.
+        // Failure: an error, or `Ok(0)` stored nowhere —
+        // short failure backoff, never a success.
+        let stored_nodes = match &result {
+            Ok(nodes) => *nodes,
+            Err(_) => 0,
+        };
+        let stored = stored_nodes > 0;
+        let degraded = publish_is_degraded(stored_nodes);
+        let healthy = stored_nodes >= MIN_HEALTHY_PUBLISH_NODES;
+        consecutive_failures = if stored {
+            0
+        } else {
+            consecutive_failures.saturating_add(1)
+        };
+        consecutive_degraded = if degraded {
+            consecutive_degraded.saturating_add(1)
+        } else {
+            0
+        };
+        if degraded {
+            warn!(
+                "DHT publish degraded: stored on only {stored_nodes} node(s); \
+                 retrying in {:?}, not claiming Ready",
+                degraded_publish_retry_delay(consecutive_degraded)
+            );
+        }
+        this.record_publish(&result);
+        if !local_build_error {
+            let due = lock(&this.inner.health).note_publish(stored, now_millis());
+            this.maybe_rebuild_client(due);
+        }
+        if healthy {
+            // A publish the DHT stored proves the
+            // path works again. Status used to move
+            // only on lookups, so one timed-out
+            // lookup latched "Unavailable" (offline
+            // pill) forever even while publishes
+            // succeeded every cadence — the DHT
+            // never came back online by itself.
+            // Publish failure deliberately does not
+            // flip Ready -> Unavailable: lookups
+            // remain the failure authority, so one
+            // failed PUT cannot flap the status.
+            *lock(&this.inner.last_success) = Some(std::time::Instant::now());
+            this.set_status(DhtStatus::Ready);
+        }
     }
 }
 
@@ -3483,5 +3626,40 @@ mod tests {
             publish_retry_delay(9, Duration::from_secs(3)),
             Duration::from_secs(3)
         );
+    }
+
+    #[test]
+    fn degraded_publish_is_1_to_4_nodes_and_retries_60_to_120s() {
+        // Ok(0) is a failure, not degraded; >=5 is healthy.
+        assert!(!publish_is_degraded(0));
+        for nodes in 1..MIN_HEALTHY_PUBLISH_NODES {
+            assert!(publish_is_degraded(nodes), "{nodes} nodes is degraded");
+        }
+        assert!(!publish_is_degraded(MIN_HEALTHY_PUBLISH_NODES));
+        assert!(!publish_is_degraded(20));
+        assert_eq!(degraded_publish_retry_delay(1), Duration::from_secs(60));
+        assert_eq!(degraded_publish_retry_delay(2), Duration::from_secs(120));
+        assert_eq!(degraded_publish_retry_delay(9), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn pending_observation_age_bound_stops_resigning_stale_addresses() {
+        let observed = 1_000_000;
+        assert!(!pending_observation_is_stale(observed, observed));
+        assert!(!pending_observation_is_stale(
+            observed,
+            observed + MAX_PENDING_OBSERVATION_AGE_MILLIS
+        ));
+        assert!(pending_observation_is_stale(
+            observed,
+            observed + MAX_PENDING_OBSERVATION_AGE_MILLIS + 1
+        ));
+        // Backwards clock step is never stale.
+        assert!(!pending_observation_is_stale(observed, observed - 1));
+    }
+
+    #[test]
+    fn bootstrap_seed_is_fixed_for_the_process() {
+        assert_eq!(bootstrap_seed(), bootstrap_seed());
     }
 }

@@ -66,7 +66,7 @@ pub const MAX_INBOUND_STREAMS: usize = 8192;
 /// Peers kept in the observed-address map. The map is keyed
 /// by unauthenticated-at-admission endpoint id, so it must
 /// evict (least recently observed first) instead of growing
-/// forever; 8192 entries is a few hundred KiB.
+/// forever; 8192 entries is a few hundred `KiB`.
 pub const MAX_OBSERVED_PEERS: usize = 8192;
 /// An admitted connection that opens no stream for this long
 /// (and has none active) is closed, freeing its admission
@@ -86,17 +86,24 @@ pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Observed peer addresses kept per peer (freshest first).
 const MAX_OBSERVED_PER_PEER: usize = 32;
-/// Global inbound payload byte budget, in 64 KiB units
-/// (4096 units = 256 MiB). Stream/connection count caps alone
+/// How long an observed route stays dialable without
+/// re-observation. Matches the `Observed` provenance TTL
+/// in `crate::endpoints`: past this the NAT mapping the
+/// peer opened toward us is gone or reassigned, and
+/// dialing it first only burns the connect budget (and
+/// can land on a stranger now holding the mapping).
+pub const OBSERVED_ROUTE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Global inbound payload byte budget, in 64 `KiB` units
+/// (4096 units = 256 `MiB`). Stream/connection count caps alone
 /// do not bound memory: 8192 admitted streams could each buffer
-/// a 64 MiB frame. Permits are acquired incrementally as frame
+/// a 64 `MiB` frame. Permits are acquired incrementally as frame
 /// bytes actually arrive (never for the claimed length, so a
 /// header alone cannot reserve the budget) and held until the
 /// frame is queued to the application; excess senders get
 /// honest backpressure/reset instead of unbounded buffering.
 pub const MAX_INBOUND_BUFFERED_BYTES: usize = 256 * 1024 * 1024;
 const BUDGET_UNIT_BYTES: usize = 64 * 1024;
-/// Handshake frames carry one Noise/KEM message (~5 KiB);
+/// Handshake frames carry one Noise/KEM message (~5 `KiB`);
 /// anything near this bound is not a handshake, and routing it
 /// to the handshake parser would waste its work on garbage.
 pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 1024 * 1024;
@@ -470,7 +477,10 @@ impl IncomingFrame {
 /// Protocol handler installed in the iroh `Router`. It accepts
 /// bidirectional streams, reads length-prefixed frames and forwards
 /// them to the application over an mpsc channel.
-type ObservedAddrs = Arc<Mutex<HashMap<EndpointId, (Instant, Vec<SocketAddr>)>>>;
+/// Per peer, freshest first; each address carries its own
+/// last-seen instant so a fresh route never extends the
+/// life of a stale sibling from an older connection.
+type ObservedAddrs = Arc<Mutex<HashMap<EndpointId, Vec<(Instant, SocketAddr)>>>>;
 
 #[derive(Clone)]
 pub struct AetherProtocol {
@@ -627,17 +637,63 @@ impl AetherProtocol {
         }
     }
 
+    /// Drop every observed route (network change: mappings
+    /// peers opened toward our old egress do not admit
+    /// traffic from the new one, so keeping them only
+    /// heads the next dial with dead paths).
+    pub fn clear_observed(&self) {
+        if let Ok(mut map) = self.observed.lock() {
+            map.clear();
+        }
+    }
+
+    /// Unexpired observed routes for `peer`, freshest
+    /// first, pruning expired entries (and the peer entry
+    /// itself once empty) so stale routes neither dial
+    /// nor linger in the bounded map.
+    fn fresh_observed(&self, peer: &EndpointId) -> Vec<(Instant, SocketAddr)> {
+        let Ok(mut map) = self.observed.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let Some(entry) = map.get_mut(peer) else {
+            return Vec::new();
+        };
+        entry.retain(|(seen, _)| now.duration_since(*seen) < OBSERVED_ROUTE_TTL);
+        let fresh = entry.clone();
+        if fresh.is_empty() {
+            map.remove(peer);
+        }
+        fresh
+    }
+
     /// Freshest observed remote addresses for `peer` (empty when
-    /// the peer has never connected to us).
+    /// the peer has never connected to us, or every route
+    /// it opened toward us has expired).
     #[must_use]
     pub fn observed_addrs(&self, peer: &EndpointId) -> Vec<SocketAddr> {
-        self.observed.lock().map_or_else(
-            |_| Vec::new(),
-            |map| {
-                map.get(peer)
-                    .map_or_else(Vec::new, |(_, addrs)| addrs.clone())
-            },
-        )
+        self.fresh_observed(peer)
+            .into_iter()
+            .map(|(_, addr)| addr)
+            .collect()
+    }
+
+    /// Unexpired observed routes with their real last-seen
+    /// time as epoch millis, freshest first. Ranking must
+    /// stamp this, not dial time: re-stamping a 9-minute
+    /// route as just-observed made it outrank genuinely
+    /// fresh routes and live a second TTL in the ranker.
+    #[must_use]
+    pub fn observed_routes(&self, peer: &EndpointId, now_millis: u64) -> Vec<(SocketAddr, u64)> {
+        let now = Instant::now();
+        self.fresh_observed(peer)
+            .into_iter()
+            .map(|(seen, addr)| {
+                let age_millis =
+                    u64::try_from(now.duration_since(seen).as_millis()).unwrap_or(u64::MAX);
+                (addr, now_millis.saturating_sub(age_millis))
+            })
+            .collect()
     }
 
     fn note_observed(&self, peer: EndpointId, connection: &Connection) {
@@ -657,29 +713,35 @@ impl AetherProtocol {
             return;
         }
         if let Ok(mut map) = self.observed.lock() {
-            // Bound the map: a new peer at capacity evicts the
-            // least recently observed entry, never a fresh route.
-            if !map.contains_key(&peer)
-                && map.len() >= MAX_OBSERVED_PEERS
-                && let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, (seen, _))| *seen)
-                    .map(|(id, _)| *id)
-            {
-                map.remove(&oldest);
+            let now = Instant::now();
+            // Bound the map: a new peer at capacity first
+            // sheds fully-expired entries, then evicts the
+            // least recently observed entry, never a fresh
+            // route.
+            if !map.contains_key(&peer) && map.len() >= MAX_OBSERVED_PEERS {
+                map.retain(|_, entry| {
+                    entry
+                        .iter()
+                        .any(|(seen, _)| now.duration_since(*seen) < OBSERVED_ROUTE_TTL)
+                });
+                if map.len() >= MAX_OBSERVED_PEERS
+                    && let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.first().map(|(seen, _)| *seen))
+                        .map(|(id, _)| *id)
+                {
+                    map.remove(&oldest);
+                }
             }
-            let entry = &mut map
-                .entry(peer)
-                .or_insert_with(|| (Instant::now(), Vec::new()))
-                .1;
+            let entry = map.entry(peer).or_default();
+            // Expired siblings die here too: this connection
+            // re-proves only the addresses it arrived on.
+            entry.retain(|(seen, _)| now.duration_since(*seen) < OBSERVED_ROUTE_TTL);
             for addr in addrs {
-                entry.retain(|a| *a != addr);
-                entry.insert(0, addr);
+                entry.retain(|(_, a)| *a != addr);
+                entry.insert(0, (now, addr));
             }
             entry.truncate(MAX_OBSERVED_PER_PEER);
-            if let Some((seen, _)) = map.get_mut(&peer) {
-                *seen = Instant::now();
-            }
         }
     }
 
@@ -1130,7 +1192,7 @@ async fn read_frame_inner(
             P2pError::Frame(e.to_string())
         }
     })?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
     if len > max_frame_bytes {
         return Err(P2pError::Frame(format!(
             "frame too large: {len} bytes (max {max_frame_bytes})"
@@ -1357,6 +1419,48 @@ mod tests {
         let map = handler.observed.lock().unwrap();
         assert_eq!(map.len(), MAX_OBSERVED_PEERS, "map stays bounded");
         assert!(map.contains_key(&extra), "newest route kept");
+    }
+
+    #[test]
+    fn observed_routes_expire_per_address_and_clear() {
+        let (handler, _receiver) = AetherProtocol::new(8);
+        let peer = peer_id(9);
+        let fresh: SocketAddr = "192.0.2.1:42420".parse().unwrap();
+        let stale: SocketAddr = "192.0.2.2:50000".parse().unwrap();
+        handler.note_observed_addrs(peer, vec![stale, fresh]);
+        // Backdate only the stale sibling past the TTL: the
+        // fresh route must survive, the stale one must not
+        // be served (or kept) on the fresh one's credit.
+        let Some(expired) = Instant::now().checked_sub(OBSERVED_ROUTE_TTL + Duration::from_secs(1))
+        else {
+            return; // monotonic clock younger than the TTL
+        };
+        {
+            let mut map = handler.observed.lock().unwrap();
+            for (seen, addr) in map.get_mut(&peer).unwrap() {
+                if *addr == stale {
+                    *seen = expired;
+                }
+            }
+        }
+        assert_eq!(handler.observed_addrs(&peer), vec![fresh]);
+        assert_eq!(handler.observed.lock().unwrap()[&peer].len(), 1);
+        // Real seen-at: a route observed a minute ago
+        // reports ~a minute ago, never dial time.
+        let Some(minute_ago) = Instant::now().checked_sub(Duration::from_secs(60)) else {
+            return;
+        };
+        handler.observed.lock().unwrap().get_mut(&peer).unwrap()[0].0 = minute_ago;
+        let routes = handler.observed_routes(&peer, 1_000_000);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].0, fresh);
+        assert!(
+            (939_000..=940_000).contains(&routes[0].1),
+            "seen_at is real: {}",
+            routes[0].1
+        );
+        handler.clear_observed();
+        assert!(handler.observed_addrs(&peer).is_empty());
     }
 
     #[tokio::test]

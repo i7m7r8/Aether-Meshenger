@@ -8,7 +8,7 @@
 //!    locally (in `aether-store`) with their last-known direct addresses.
 //! 3. **Public DHT** — worldwide lookup by endpoint id over the
 //!    BitTorrent mainline DHT (see `crate::dht` / `crate::rendezvous`).
-//!    There is no LAN/mDNS discovery: the app is online-only.
+//!    There is no LAN/`mDNS` discovery: the app is online-only.
 //!
 //! `Discovery::find` returns only peers it actually knows about;
 //! nothing here is faked.
@@ -90,9 +90,9 @@ pub struct PeerInfo {
     /// Display name the peer gave us (unverified, user-editable).
     pub display_name: Option<String>,
     /// Identity fingerprint of the peer (BLAKE3 of its hybrid signing
-    /// + KEM public keys), when shared via a v2 invite.
-    ///   `None` means no fingerprint was exchanged yet, so no safety
-    ///   number can be computed for this peer.
+    /// plus KEM public keys), when shared via a v2 invite.
+    /// `None` means no fingerprint was exchanged yet, so no safety
+    /// number can be computed for this peer.
     #[serde(default)]
     pub identity_fingerprint: Option<String>,
     /// Unix millis when this peer was last seen.
@@ -385,6 +385,16 @@ impl KnownPeerCache {
             }
             (false, None) => None,
         };
+        let addr = Self::parse_invite_addr(main)?;
+        Ok(ParsedInvite {
+            addr,
+            identity_fingerprint,
+            push_endpoint,
+        })
+    }
+
+    // Endpoint id + optional `@addr,addr` tail of an invite.
+    fn parse_invite_addr(main: &str) -> crate::Result<EndpointAddr> {
         let (id_part, addrs_part) = match main.split_once('@') {
             Some((id, addrs)) => (id, Some(addrs)),
             None => (main, None),
@@ -418,11 +428,7 @@ impl KnownPeerCache {
                 addr = addr.with_ip_addr(socket);
             }
         }
-        Ok(ParsedInvite {
-            addr,
-            identity_fingerprint,
-            push_endpoint,
-        })
+        Ok(addr)
     }
 
     /// Build an invite string for `addr`. With a fingerprint this

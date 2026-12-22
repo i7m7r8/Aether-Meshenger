@@ -378,7 +378,9 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xc3d2_e1f0,
     ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let bit_len = u64::try_from(data.len())
+        .unwrap_or(u64::MAX)
+        .wrapping_mul(8);
     let mut msg = data.to_vec();
     msg.push(0x80);
     while msg.len() % 64 != 56 {
@@ -759,9 +761,10 @@ fn diversify_bootstrap_sample(nodes: Vec<String>) -> Vec<String> {
     if nodes.len() <= BOOTSTRAP_SAMPLE_POOL {
         return nodes;
     }
-    let stride = nodes.len() as f64 / BOOTSTRAP_SAMPLE_POOL as f64;
+    // Integer stride: floor(index * len / pool), the exact
+    // form of the float stride without precision loss.
     (0..BOOTSTRAP_SAMPLE_POOL)
-        .map(|index| nodes[(index as f64 * stride) as usize].clone())
+        .map(|index| nodes[index * nodes.len() / BOOTSTRAP_SAMPLE_POOL].clone())
         .collect()
 }
 
@@ -1054,7 +1057,7 @@ impl RendezvousDht {
             // Vary the in-bucket target every sweep so the
             // refresh explores the whole bucket range instead
             // of re-asking for the same neighbourhood.
-            let seed = (start + step) as u64 ^ u64::from(distance) << 32;
+            let seed = u64::try_from(start + step).unwrap_or(u64::MAX) ^ u64::from(distance) << 32;
             targets.push(Id::from(bucket_refresh_target(
                 own_id.as_bytes(),
                 distance,
@@ -1771,7 +1774,7 @@ impl RendezvousDht {
         // dial-p0: first positive (index, elapsed); a stale
         // epoch's positive cannot cut the primary epoch.
         let mut first_positive: Option<(usize, Duration)> = None;
-        while pending.len() > 0 {
+        while !pending.is_empty() {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
@@ -1792,8 +1795,7 @@ impl RendezvousDht {
                         deadline = hard_deadline.min(query_start + offset);
                     }
                 }
-                Ok(None) => break,
-                Err(_) => break,
+                Ok(None) | Err(_) => break,
             }
         }
         // Epochs cut off by the grace deadline: detach them so

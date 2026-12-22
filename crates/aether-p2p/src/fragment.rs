@@ -5,10 +5,10 @@
 //! message size silently killed every handshake (4592 B). Rules here:
 //! - Payloads up to [`MAX_UNFRAGMENTED_BYTES`] are never fragmented:
 //!   one whole frame, zero reassembly state (fast path). That covers
-//!   handshakes (~4.6 KiB) and ordinary envelopes.
+//!   handshakes (~4.6 `KiB`) and ordinary envelopes.
 //! - Larger payloads split into [`FRAGMENT_CHUNK_BYTES`] chunks.
 //!   The fragment count uses the full wire field
-//!   ([`MAX_FRAGMENTS`] = `u16::MAX`, ~2 GiB per message), so no
+//!   ([`MAX_FRAGMENTS`] = `u16::MAX`, ~2 `GiB` per message), so no
 //!   legitimate text or media envelope is ever cap-rejected;
 //!   the only remaining bounds are memory-safety budgets.
 //! - Reassembly memory is bounded per peer and globally
@@ -34,14 +34,14 @@ pub const FRAGMENT_MAGIC: &[u8; 6] = b"YZFRv1";
 /// hybrid handshake, and large enough that ordinary envelopes
 /// (including long text and small media) never fragment at all.
 pub const MAX_UNFRAGMENTED_BYTES: usize = 256 * 1024;
-/// Bytes of payload per fragment. Kept at 32 KiB for wire
+/// Bytes of payload per fragment. Kept at 32 `KiB` for wire
 /// compatibility with receivers that validate chunk size.
 pub const FRAGMENT_CHUNK_BYTES: usize = 32 * 1024;
 /// Max fragments per message: the full `u16` wire field.
-/// `65_535` * 32 KiB ≈ 2 GiB per message — a protocol ceiling,
+/// `65_535` * 32 `KiB` ≈ 2 `GiB` per message — a protocol ceiling,
 /// not a usage limit.
 pub const MAX_FRAGMENTS: u16 = u16::MAX;
-/// Max reassembled message size (~2 GiB; see [`MAX_FRAGMENTS`]).
+/// Max reassembled message size (~2 `GiB`; see [`MAX_FRAGMENTS`]).
 /// In practice a single in-flight message is bounded by the
 /// buffered-bytes budgets below, and senders chunk large
 /// media at the application layer well under either bound.
@@ -64,7 +64,7 @@ pub const MAX_BUFFERED_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BUFFERED_BYTES_PER_PEER: usize = 384 * 1024 * 1024;
 /// Incomplete reassemblies idle (no fragment arrived) for
 /// longer than this are dropped. Sliding, not from start: a
-/// multi-hundred-MiB transfer over a slow link may take far
+/// multi-hundred-`MiB` transfer over a slow link may take far
 /// longer than this in total and must not expire mid-flight.
 pub const REASSEMBLY_TTL: Duration = Duration::from_secs(600);
 /// Header: magic(6) + id(8) + index(2) + total(2).
@@ -214,8 +214,8 @@ pub struct ReassemblyPool<K: Eq + std::hash::Hash + Clone> {
     buffered_bytes: usize,
     /// Buffered bytes / partial count per peer, maintained
     /// incrementally: recomputing them by scanning every
-    /// partial on every fragment made a 2 GiB message pay
-    /// O(partials) per 32 KiB chunk.
+    /// partial on every fragment made a 2 `GiB` message pay
+    /// O(partials) per 32 `KiB` chunk.
     peer_buffered: HashMap<K, usize>,
     peer_partials: HashMap<K, usize>,
     /// Recently completed (peer, id): late duplicate fragments
@@ -372,28 +372,7 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
             return Ok(None);
         }
         let key = (peer.clone(), fragment.id);
-        if !self.partials.contains_key(&key) {
-            // Admit by eviction, not rejection: sacrifice the
-            // least-progressed partials (this peer's first for
-            // its own concurrency bound, then anyone's for the
-            // global bound) so the newcomer always starts.
-            while self.peer_partials.get(peer).copied().unwrap_or(0) >= MAX_REASSEMBLIES_PER_PEER
-                && self.evict_least_progressed(&key, Some(peer))
-            {}
-            while self.partials.len() >= MAX_REASSEMBLIES_GLOBAL
-                && self.evict_least_progressed(&key, None)
-            {}
-            self.partials.insert(
-                key.clone(),
-                Partial {
-                    total: fragment.total,
-                    chunks: HashMap::new(),
-                    buffered: 0,
-                    last_seen: now,
-                },
-            );
-            *self.peer_partials.entry(peer.clone()).or_insert(0) += 1;
-        }
+        self.admit_partial(peer, &key, &fragment, now);
         {
             let Some(partial) = self.partials.get_mut(&key) else {
                 return Ok(None);
@@ -480,6 +459,33 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         }
         Ok(Some(out))
     }
+
+    // Admit a new partial by eviction, not rejection (see
+    // `accept_at`); a no-op when the partial already exists.
+    fn admit_partial(&mut self, peer: &K, key: &(K, u64), fragment: &Fragment, now: Instant) {
+        if !self.partials.contains_key(key) {
+            // Admit by eviction, not rejection: sacrifice the
+            // least-progressed partials (this peer's first for
+            // its own concurrency bound, then anyone's for the
+            // global bound) so the newcomer always starts.
+            while self.peer_partials.get(peer).copied().unwrap_or(0) >= MAX_REASSEMBLIES_PER_PEER
+                && self.evict_least_progressed(key, Some(peer))
+            {}
+            while self.partials.len() >= MAX_REASSEMBLIES_GLOBAL
+                && self.evict_least_progressed(key, None)
+            {}
+            self.partials.insert(
+                key.clone(),
+                Partial {
+                    total: fragment.total,
+                    chunks: HashMap::new(),
+                    buffered: 0,
+                    last_seen: now,
+                },
+            );
+            *self.peer_partials.entry(peer.clone()).or_insert(0) += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -551,7 +557,7 @@ mod tests {
         assert!(pool.accept(&1, good[0].clone()).unwrap().is_none());
         // A flood of new ids from another peer is admitted by
         // evicting its own least-progressed partials…
-        for id in 0..(MAX_REASSEMBLIES_PER_PEER as u64 + 64) {
+        for id in 0..(u64::try_from(MAX_REASSEMBLIES_PER_PEER).unwrap_or(u64::MAX) + 64) {
             let flood = split(&payload(300_000), 100 + id).unwrap().unwrap();
             assert!(pool.accept(&2, flood[0].clone()).is_ok());
         }

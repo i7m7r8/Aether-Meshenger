@@ -1,4 +1,4 @@
-//! Endpoint ranking / filtering / caps (NEW FILE: crates/yzchat-p2p/src/endpoints.rs)
+//! Endpoint ranking / filtering / caps (NEW FILE: `crates/yzchat-p2p/src/endpoints.rs`)
 //!
 //! Kotlin v1.2.0 lessons encoded here:
 //! - frag-cap drop killer  -> every size-capped container (pkarr/BEP44
@@ -52,7 +52,7 @@ pub const MAX_DIAL_ADDRS: usize = 128;
 /// Most exact candidates one connect probes.
 pub const MAX_EXACT_DIAL_PATHS: usize = 24;
 /// Most ranked candidates one dial considers (exact head
-/// + spray evidence). Storage cap, not 128: a 128 ranked
+/// plus spray evidence). Storage cap, not 128: a 128 ranked
 /// set resurrected stale addresses the 16-candidate
 /// merge had evicted and starved canonical variants
 /// behind exact paths that were never probed.
@@ -64,13 +64,17 @@ pub const MAX_SPRAY_EXACT_HEAD: usize = 8;
 /// Most egress IPs sprayed for one peer (NAT-pool fairness:
 /// one group must not consume the whole spray cap).
 pub const MAX_SPRAY_GROUPS: usize = 4;
-/// How long a STUN reflexive sample stays publishable.
-/// Carrier NAT mappings idle out in 30-120 s and the
+/// How long a raw STUN reflexive sample stays publishable:
+/// 150 s. Carrier NAT mappings idle out in 30-120 s and the
 /// allocator moves on; a sample older than this is where
 /// the allocator *was*, and publishing it (or basing spray
-/// on it) aims dials at a dead mapping. The periodic
-/// re-probe (60 s) keeps a live sample well inside this.
-pub const REFLEXIVE_SAMPLE_TTL_MILLIS: u64 = 15 * 60 * 1000;
+/// on it) aims dials at a dead mapping. The old 15 min TTL
+/// kept dead mappings publishable for ~7 idle-outs. The
+/// periodic re-probe (60 s) keeps a live sample well
+/// inside 150 s (two missed re-probes expire it), and the
+/// derived `egress:bound_port` candidate shares this TTL
+/// via `CandidateProvenance::Derived`.
+pub const REFLEXIVE_SAMPLE_TTL_MILLIS: u64 = 150 * 1000;
 /// How long a dial-failed exact candidate is demoted
 /// (negative cache): long enough that the retry loop does
 /// not re-probe the same dead set first, short enough that
@@ -515,6 +519,49 @@ pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
             }
         }
     }
+    let mut per_group = predicted_variants_per_group(addrs, groups);
+    // Round-robin across groups under the spray path cap:
+    // every egress gets its nearest variants before any
+    // group gets its far window.
+    let mut sprayed = 0usize;
+    while sprayed < MAX_SPRAY_PATHS {
+        let mut progressed = false;
+        for (weight, variants) in &mut per_group {
+            for _ in 0..*weight {
+                if sprayed >= MAX_SPRAY_PATHS {
+                    break;
+                }
+                if let Some(variant) = variants.pop_front() {
+                    progressed = true;
+                    if seen.insert(variant) {
+                        out.push(variant);
+                        sprayed += 1;
+                    }
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    // Remaining exact addresses behind the predicted window.
+    for addr in addrs {
+        if out.len() >= MAX_DIAL_ADDRS {
+            break;
+        }
+        if seen.insert(*addr) {
+            out.push(*addr);
+        }
+    }
+    out
+}
+
+// Per-group predicted variants, nearest-first, with the
+// evidence weight used to share the spray cap.
+fn predicted_variants_per_group(
+    addrs: &[SocketAddr],
+    groups: Vec<(std::net::Ipv4Addr, Vec<u16>)>,
+) -> Vec<(usize, std::collections::VecDeque<SocketAddr>)> {
     // Per-group predicted variants, nearest-first.
     let mut per_group: Vec<(usize, std::collections::VecDeque<SocketAddr>)> = Vec::new(); // dial-p0: (evidence weight, variants)
     for (ip, ports) in groups {
@@ -566,40 +613,7 @@ pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         // lone stale samples when sharing the spray cap.
         per_group.push((near.len().clamp(1, 4), variants));
     }
-    // Round-robin across groups under the spray path cap:
-    // every egress gets its nearest variants before any
-    // group gets its far window.
-    let mut sprayed = 0usize;
-    while sprayed < MAX_SPRAY_PATHS {
-        let mut progressed = false;
-        for (weight, variants) in &mut per_group {
-            for _ in 0..*weight {
-                if sprayed >= MAX_SPRAY_PATHS {
-                    break;
-                }
-                if let Some(variant) = variants.pop_front() {
-                    progressed = true;
-                    if seen.insert(variant) {
-                        out.push(variant);
-                        sprayed += 1;
-                    }
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-    // Remaining exact addresses behind the predicted window.
-    for addr in addrs {
-        if out.len() >= MAX_DIAL_ADDRS {
-            break;
-        }
-        if seen.insert(*addr) {
-            out.push(*addr);
-        }
-    }
-    out
+    per_group
 }
 
 // dial-p0: candidate provenance / age / corroboration.
@@ -622,7 +636,7 @@ pub enum CandidateProvenance {
     /// Seen as the remote address of a live inbound
     /// connection from this peer: proven reachable now.
     Observed = 0,
-    /// Router-mapped (UPnP/NAT-PMP/PCP) public mapping.
+    /// Router-mapped (`UPnP`/NAT-PMP/PCP) public mapping.
     Mapped = 1,
     /// The peer's bound/canonical port on a known egress.
     BoundCanonical = 2,
@@ -651,12 +665,11 @@ impl CandidateProvenance {
         match self {
             Self::Observed => Some(10 * 60 * 1000),
             Self::Mapped | Self::BoundCanonical => None,
-            // Signed records republish on a cadence; past
-            // this the peer has churned or gone offline.
-            Self::SignedRecord => Some(30 * 60 * 1000),
-            // Announce entries expire on storing nodes in
-            // ~30 min; a claim older than that is a memory.
-            Self::Rendezvous => Some(30 * 60 * 1000),
+            // Signed records republish on a cadence and
+            // announce entries expire on storing nodes in
+            // ~30 min; past that the peer has churned or
+            // gone offline.
+            Self::SignedRecord | Self::Rendezvous => Some(30 * 60 * 1000),
             Self::Stored => Some(7 * 24 * 60 * 60 * 1000),
             Self::Derived => Some(REFLEXIVE_SAMPLE_TTL_MILLIS),
             Self::Predicted => Some(2 * 60 * 1000),
@@ -1631,6 +1644,9 @@ mod tests {
 
     #[test]
     fn reflexive_samples_ephemeral_spray_evidence_and_expired_never_publish() {
+        // Raw-sample TTL is 150 s, not the old 15 min: a
+        // carrier mapping idle-times-out long before that.
+        assert_eq!(REFLEXIVE_SAMPLE_TTL_MILLIS, 150_000);
         let now = 10_000_000u64;
         let sample = |addr: &str, age: u64, bound: bool| ReflexiveSample {
             addr: sa(addr),

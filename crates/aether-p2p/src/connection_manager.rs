@@ -37,7 +37,7 @@ pub const MAX_CHANNELS_PER_PEER: usize = 64;
 /// Canonical purpose type for the whole workspace
 /// (slice2: `aether-messaging::transfer_control` re-exports
 /// this enum instead of defining a second one). Serialised
-/// names are stable snake_case; the two legacy
+/// names are stable `snake_case`; the two legacy
 /// transfer-control names (`file_transfer`, `call_data`)
 /// still parse via serde aliases, but new serialisation
 /// emits `bulk_transfer` / `call_signalling` — a documented
@@ -119,12 +119,9 @@ impl ChannelPurpose {
     pub const fn max_streams_per_connection(self) -> usize {
         match self {
             Self::Messaging => 64,
-            Self::CallSignalling => 32,
+            Self::CallSignalling | Self::SwarmSync | Self::Relay => 32,
             Self::BulkTransfer => 128,
-            Self::SwarmSync => 32,
-            Self::DeviceSync => 16,
-            Self::Relay => 32,
-            Self::Plugin => 16,
+            Self::DeviceSync | Self::Plugin => 16,
         }
     }
 
@@ -133,21 +130,18 @@ impl ChannelPurpose {
     #[must_use]
     pub const fn max_streams_global(self) -> usize {
         match self {
-            Self::Messaging => 4096,
-            Self::CallSignalling => 1024,
-            Self::BulkTransfer => 4096,
-            Self::SwarmSync => 1024,
-            Self::DeviceSync => 512,
-            Self::Relay => 1024,
-            Self::Plugin => 512,
+            Self::Messaging | Self::BulkTransfer => 4096,
+            Self::CallSignalling | Self::SwarmSync | Self::Relay => 1024,
+            Self::DeviceSync | Self::Plugin => 512,
         }
     }
 }
 
 /// Trust the app has in a peer, as the connection manager
 /// needs it. Mirrors the ICE-request gate: unknown peers
-/// may not open anything except a first-contact messaging
-/// channel; banned peers may open nothing at all.
+/// may open only first-contact messaging and bounded
+/// volunteer-relay channels; banned peers may open
+/// nothing at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerTrust {
     /// Never seen / not accepted yet.
@@ -156,7 +150,7 @@ pub enum PeerTrust {
     /// user (outgoing) or the surfaced request (incoming)
     /// already authorised first-contact messaging, so
     /// "only accepted contacts" must not close the punch /
-    /// identity / accept path; every other purpose and the
+    /// identity / accept path; every other non-relay purpose and the
     /// tight unknown budgets still apply until accept.
     Pending,
     /// Accepted contact.
@@ -176,10 +170,14 @@ pub const fn channel_allowed(trust: PeerTrust, purpose: ChannelPurpose) -> bool 
         PeerTrust::Banned => false,
         PeerTrust::OwnDevice => true,
         PeerTrust::Accepted => !matches!(purpose, ChannelPurpose::DeviceSync),
-        // First contact must be able to arrive; everything
+        // First contact must be able to arrive, and a
+        // volunteer relay must be usable before acceptance
+        // (relay peers are strangers by design); Relay is
+        // bounded by its per-connection/global stream caps
+        // and the tight unknown-tier budgets. Everything
         // else waits for acceptance.
         PeerTrust::Unknown | PeerTrust::Pending => {
-            matches!(purpose, ChannelPurpose::Messaging)
+            matches!(purpose, ChannelPurpose::Messaging | ChannelPurpose::Relay)
         }
     }
 }
@@ -252,7 +250,7 @@ impl InboundTrustCache {
     pub fn only_accepted_contacts(&self) -> bool {
         self.inner
             .read()
-            .map_or(false, |state| state.only_accepted_contacts)
+            .is_some_and(|state| state.only_accepted_contacts)
     }
 
     /// Cached trust for one peer (unknown when absent or
@@ -568,7 +566,7 @@ impl ConnectionManager {
             return false;
         };
         let total: u32 = link.channels.values().sum();
-        if total as usize >= MAX_CHANNELS_PER_PEER {
+        if usize::try_from(total).unwrap_or(usize::MAX) >= MAX_CHANNELS_PER_PEER {
             return false;
         }
         *link.channels.entry(purpose).or_insert(0) += 1;
@@ -774,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn punch_pending_trust_admitted_under_only_accepted_messaging_only() {
+    fn punch_pending_trust_admitted_under_only_accepted_messaging_and_relay() {
         let cache = InboundTrustCache::new();
         let pending = [9u8; 32];
         cache.replace(HashMap::from([(pending, PeerTrust::Pending)]), true);
@@ -790,7 +788,14 @@ mod tests {
             PeerTrust::Pending,
             ChannelPurpose::CallSignalling
         ));
-        assert!(!channel_allowed(PeerTrust::Pending, ChannelPurpose::Relay));
+        // Relay is allowed pre-acceptance (bounded caps +
+        // tight budgets); other purposes still wait.
+        assert!(channel_allowed(PeerTrust::Pending, ChannelPurpose::Relay));
+        assert!(channel_allowed(PeerTrust::Unknown, ChannelPurpose::Relay));
+        assert!(!channel_allowed(
+            PeerTrust::Unknown,
+            ChannelPurpose::SwarmSync
+        ));
     }
 
     #[test]

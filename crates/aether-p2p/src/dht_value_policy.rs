@@ -1,6 +1,6 @@
 //! DHT value-type / expiry / listen policy (pure state, no I/O).
 //!
-//! Clean-room mechanism map from Jami/OpenDHT behaviour: every
+//! Clean-room mechanism map from Jami/`OpenDHT` behaviour: every
 //! DHT value belongs to a *type* carrying an expiration; a
 //! `permanent` put is retained by the node and re-published on
 //! reconnect/refresh before it expires; `listen` delivers both
@@ -234,7 +234,7 @@ impl DhtValuePolicy {
     /// Permanent-put refresh decision: due when never
     /// published (`last_publish_millis == 0`), when the
     /// cadence elapsed, or immediately on reconnect
-    /// (`force`, the OpenDHT permanent-put retry) — a failed
+    /// (`force`, the `OpenDHT` permanent-put retry) — a failed
     /// or pre-disconnect publish is never silently lost.
     #[must_use]
     pub const fn refresh_due(

@@ -133,7 +133,7 @@ pub const MAX_DHT_USER_DATA_BYTES: usize = 245;
 
 /// Ceiling for a volunteered per-session rate: the largest
 /// value the capability wire format can advertise
-/// (u16 KiB/s). This is a wire-format bound, not a product
+/// (u16 `KiB`/s). This is a wire-format bound, not a product
 /// cap — the volunteer's own [`RelayPolicy`] (conservative
 /// by default, opt-in, revocable) is the real limit, and a
 /// volunteer on fast unmetered Wi-Fi may offer all of it.
@@ -146,7 +146,7 @@ pub const MAX_POLICY_SESSIONS: usize = 4_096;
 
 /// Ceiling for one relay session's total forwarded bytes:
 /// the largest value the capability wire format can
-/// advertise (u16 MiB).
+/// advertise (u16 `MiB`).
 pub const MAX_POLICY_SESSION_BYTES: u64 = 65_535 * 1024 * 1024;
 
 /// Ceiling for one relay session's lifetime (365 days; the
@@ -155,7 +155,7 @@ pub const MAX_POLICY_SESSION_BYTES: u64 = 65_535 * 1024 * 1024;
 pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_hours(365 * 24);
 
 /// Largest sealed datagram the relay will forward (header +
-/// ciphertext): 1 MiB, a per-datagram memory bound only.
+/// ciphertext): 1 `MiB`, a per-datagram memory bound only.
 /// Messaging frames fragment above this in the caller (see
 /// `crate::fragment`); whole media envelopes and call frames
 /// fit comfortably, and the volunteer's rate buckets bound
@@ -252,13 +252,21 @@ fn b64url_encode(data: &[u8]) -> String {
             *chunk.get(2).unwrap_or(&0),
         ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(char::from(B64_ALPHABET[(n >> 18) as usize & 63]));
-        out.push(char::from(B64_ALPHABET[(n >> 12) as usize & 63]));
+        out.push(char::from(
+            B64_ALPHABET[usize::try_from((n >> 18) & 63).unwrap_or(0)],
+        ));
+        out.push(char::from(
+            B64_ALPHABET[usize::try_from((n >> 12) & 63).unwrap_or(0)],
+        ));
         if chunk.len() > 1 {
-            out.push(char::from(B64_ALPHABET[(n >> 6) as usize & 63]));
+            out.push(char::from(
+                B64_ALPHABET[usize::try_from((n >> 6) & 63).unwrap_or(0)],
+            ));
         }
         if chunk.len() > 2 {
-            out.push(char::from(B64_ALPHABET[n as usize & 63]));
+            out.push(char::from(
+                B64_ALPHABET[usize::try_from(n & 63).unwrap_or(0)],
+            ));
         }
     }
     out
@@ -429,7 +437,7 @@ impl RelayCapability {
     /// chars: 21 binary bytes base64url). Binary layout:
     /// version(1) features(1) `rate_kib_s`(2 BE) `session_mib`(2 BE)
     /// load(1) `valid_until_unix`(4 BE) reserved(10, zero) — rate
-    /// and session cap are advertised at KiB/MiB granularity; the
+    /// and session cap are advertised at `KiB`/`MiB` granularity; the
     /// exact granted caps come back in `Bound`.
     #[must_use]
     pub fn to_user_data_segment(&self) -> String {
@@ -679,8 +687,8 @@ impl Default for RelayPolicy {
     /// Generous consent-based defaults: relaying is opt-in,
     /// revocable, audience-scoped and off on metered links by
     /// default, so the defaults no longer strangle legitimate
-    /// use — 64 sessions, 4 MiB/s each, 16 MiB/s aggregate,
-    /// 8 GiB and 24 h per session. A volunteer who wants
+    /// use — 64 sessions, 4 `MiB`/s each, 16 `MiB`/s aggregate,
+    /// 8 `GiB` and 24 h per session. A volunteer who wants
     /// tighter limits sets them deliberately; the ceilings
     /// (`MAX_POLICY_*`) allow far more.
     fn default() -> Self {
@@ -1902,7 +1910,7 @@ impl RelayControl {
             Self::Accept { session_id } | Self::Keepalive { session_id } => {
                 writer.session(session_id);
             }
-            Self::Reject { session_id, reason } => {
+            Self::Reject { session_id, reason } | Self::Closed { session_id, reason } => {
                 writer.session(session_id);
                 writer.u8(reason.to_byte());
             }
@@ -1916,10 +1924,6 @@ impl RelayControl {
                 writer.u32(*granted_bytes_per_sec);
                 writer.u64(*granted_session_bytes);
                 writer.u32(*ttl_secs);
-            }
-            Self::Closed { session_id, reason } => {
-                writer.session(session_id);
-                writer.u8(reason.to_byte());
             }
         }
     }
@@ -2072,7 +2076,7 @@ impl RelayFrame {
 /// with whole-token integer refill, a peer retrying faster than
 /// one token's refill period reset the refill clock on every
 /// attempt and the bucket starved forever. A single amount
-/// larger than `burst` (e.g. a 1 MiB datagram against a small
+/// larger than `burst` (e.g. a 1 `MiB` datagram against a small
 /// burst/global rate) may overdraft a *full* bucket, going into
 /// debt that refill must repay first — sustained rate is still
 /// capped, but the datagram is not permanently unforwardable.
@@ -3020,7 +3024,7 @@ impl RelayService {
     /// pre-decode check, so a flood of unknown-session /
     /// not-a-party / replay / rate-limited datagrams is dropped
     /// from the header alone — before the router copies up to
-    /// 1 MiB of ciphertext out of the wire frame. (Bucket
+    /// 1 `MiB` of ciphertext out of the wire frame. (Bucket
     /// refill timestamps advance; that is not consumption.
     /// Expired / no-longer-permitted sessions are removed, as
     /// in `handle_datagram`.) On success returns the recipient,

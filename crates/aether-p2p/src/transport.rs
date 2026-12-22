@@ -5,7 +5,7 @@
 //! application, not for a phone messenger that is mostly
 //! small sealed frames with occasional unlimited-size file
 //! transfers over lossy mobile / CGNAT paths. The audit
-//! (docs/audit/quic-transport-tuning.md) compared every
+//! (`docs/audit/quic-transport-tuning.md`) compared every
 //! default against that workload; this is the result.
 //!
 //! Principles, per the owner's unlimited directive: no
@@ -42,18 +42,18 @@ pub const MAX_UNI_STREAMS: u32 = 0;
 /// brief network switch / doze wake without a redial,
 /// while a dead peer is still reaped in a minute.
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Per-stream receive window: 4 MiB. The noq default
-/// (~1.25 MiB, sized for 100 Mbps at 100 ms) caps a single
-/// file stream at ~33 Mbps on a 300 ms path; 4 MiB keeps
+/// Per-stream receive window: 4 `MiB`. The noq default
+/// (~1.25 `MiB`, sized for 100 Mbps at 100 ms) caps a single
+/// file stream at ~33 Mbps on a 300 ms path; 4 `MiB` keeps
 /// over 100 Mbps possible at that RTT, beyond phone uplinks,
 /// so flow control never throttles a legitimate transfer.
 pub const STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
-/// Whole-connection receive window: 16 MiB, so several
+/// Whole-connection receive window: 16 `MiB`, so several
 /// parallel streams (media chunks + messages) are not
 /// starved by one bulk stream, while worst-case buffered
 /// memory per connection stays bounded.
 pub const RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
-/// Send window: 16 MiB of unacknowledged data. The 10 MiB
+/// Send window: 16 `MiB` of unacknowledged data. The 10 `MiB`
 /// default is close, but matching the receive window
 /// keeps a fast LAN peer from ever waiting on us.
 pub const SEND_WINDOW: u64 = 16 * 1024 * 1024;
@@ -79,7 +79,7 @@ pub const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 /// relay "datagrams" are sealed frames on streams), so
 /// this only needs to exist, not to be large. Incoming
 /// datagrams are disabled outright in the config below,
-/// saving the default ~1.25 MiB per-connection buffer.
+/// saving the default ~1.25 `MiB` per-connection buffer.
 pub const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
 
 /// The tuned transport config every aether endpoint binds
@@ -96,7 +96,7 @@ pub const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
 /// - multipath paths (8) and NAT-traversal addresses
 ///   (32): iroh's overrides, already generous.
 /// - GSO segmentation offload on, persistent-congestion
-///   threshold 3, crypto buffer 16 KiB: correct defaults.
+///   threshold 3, crypto buffer 16 `KiB`: correct defaults.
 ///
 /// # Panics
 ///
@@ -229,7 +229,10 @@ mod tests {
     fn stream_bound_matches_app_layer() {
         // The transport must never be the tighter bound:
         // the app semaphore is the admission policy.
-        assert_eq!(MAX_BIDI_STREAMS as usize, MAX_STREAMS_PER_CONNECTION);
+        assert_eq!(
+            usize::try_from(MAX_BIDI_STREAMS).unwrap_or(usize::MAX),
+            MAX_STREAMS_PER_CONNECTION
+        );
         assert_eq!(MAX_UNI_STREAMS, 0);
     }
 

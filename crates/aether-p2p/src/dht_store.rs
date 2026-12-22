@@ -343,9 +343,11 @@ impl DhtRecordStore for FakeDhtStore {
             }
             let stored = match inner.records.get(&key) {
                 None => true,
-                Some(existing) if seq > existing.seq => true,
-                // Idempotent re-put of the identical version.
-                Some(existing) => seq == existing.seq && existing.value == value,
+                // Newer version, or idempotent re-put of the
+                // identical version.
+                Some(existing) => {
+                    seq > existing.seq || (seq == existing.seq && existing.value == value)
+                }
             };
             if stored {
                 inner.records.insert(

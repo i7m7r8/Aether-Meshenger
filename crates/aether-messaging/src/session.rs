@@ -151,6 +151,27 @@ fn status_str(status: DeliveryStatus) -> &'static str {
     }
 }
 
+/// Dial intent for retrying an already-persisted message
+/// ([`MessagingSession::send_existing_via_node`]). A row
+/// still Queued is user-composed mail that has never left
+/// this device: the user's send intent stands until it
+/// delivers or fails, so the retry forces past reconnect
+/// backoff like the original tap
+/// ([`aether_p2p::DialIntent::User`]) instead of being
+/// deferred as background plumbing — deferred retries
+/// were then recorded as route failures, parking the very
+/// route the queued mail needed. A row already Sent
+/// (unreceipted resend of possibly-delivered mail) stays
+/// Background and respects backoff: it must not hammer a
+/// peer for a receipt that may simply have been lost.
+fn retry_dial_intent(still_queued: bool) -> aether_p2p::DialIntent {
+    if still_queued {
+        aether_p2p::DialIntent::User
+    } else {
+        aether_p2p::DialIntent::Background
+    }
+}
+
 fn lock_error<T>(err: &std::sync::PoisonError<T>) -> crate::MessagingError {
     // urgent-rx-p13: a poisoned lock is a local condition,
     // not a property of the peer's frame — typed Transient
@@ -2551,6 +2572,18 @@ impl MessagingSession {
     /// invisible to `queued_count` between attempts. A row
     /// already Sent (unreceipted resend) is not re-queued.
     ///
+    /// A still-Queued row retries with
+    /// [`aether_p2p::DialIntent::User`] and refreshes the
+    /// node's user-intent mark for the peer (see
+    /// `retry_dial_intent`): the original send tap's intent
+    /// window is long gone by flush time, and a Background
+    /// retry was deferred by reconnect backoff without
+    /// dialling at all. The planner's retry gate in the
+    /// app remains the throttle on flush frequency; this
+    /// only stops the connection manager double-gating a
+    /// flush the planner already approved. An already-Sent
+    /// resend stays Background.
+    ///
     /// # Errors
     ///
     /// Returns an error if there is no ratchet session for the
@@ -2572,7 +2605,18 @@ impl MessagingSession {
         }
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
-        node.send_to(addr, &bytes).await?;
+        let intent = retry_dial_intent(still_queued);
+        if intent == aether_p2p::DialIntent::User {
+            // Refresh after encryption, as late as possible:
+            // background plumbing dialling for this peer on
+            // behalf of the queued mail (session heal,
+            // device copies, receipts) forces past backoff
+            // for the node's user-intent window too, not
+            // just this frame.
+            node.note_user_intent(addr.id);
+        }
+        node.send_to_with(addr, &bytes, aether_p2p::ChannelPurpose::Messaging, intent)
+            .await?;
         self.mark_status(&message.id, DeliveryStatus::Sent)?;
         let _ = self.drop_queued(message.id);
         Ok(())
@@ -4549,6 +4593,15 @@ mod tests {
         assert!(decoded.message.is_none());
         cleanup(&path_a);
         cleanup(&path_b);
+    }
+
+    #[test]
+    fn queued_retry_is_user_intent_sent_resend_is_background() {
+        // Still-Queued user mail forces past reconnect
+        // backoff; an already-Sent unreceipted resend
+        // respects it.
+        assert_eq!(retry_dial_intent(true), aether_p2p::DialIntent::User);
+        assert_eq!(retry_dial_intent(false), aether_p2p::DialIntent::Background);
     }
 
     #[test]

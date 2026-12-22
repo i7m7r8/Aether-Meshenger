@@ -129,6 +129,15 @@ pub const DEFAULT_STUN_SERVERS: [&str; 6] = [
     "stun.ekiga.net:3478",
 ];
 
+/// Per-server DNS resolution cap for a STUN probe: one
+/// slow name must not hold the probe hostage. Resolution
+/// is parallel, so this bounds the whole DNS phase; a
+/// name that cannot resolve inside it is dropped for this
+/// probe and the next periodic re-probe retries it
+/// (resolver cache usually warm by then). The caller's
+/// overall deadline still wins when it is shorter.
+const DNS_RESOLUTION_CAP: Duration = Duration::from_millis(300);
+
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS: u16 = 0x0101;
@@ -287,8 +296,12 @@ pub enum PortAllocation {
     Unknown,
 }
 
-/// Infer allocation behaviour from reflexive samples (answer
-/// order). Samples on different egress IPs are a NAT pool:
+/// Infer allocation behaviour from reflexive samples.
+/// Answer order is a network race (parallel DNS + UDP), not
+/// allocation order, so ports are sorted before diffing: a
+/// sequential allocator whose answers arrive out of order
+/// is still sequential. Samples on different egress IPs
+/// are a NAT pool:
 /// prediction across pool members is meaningless, so that is
 /// `Random` unless every sample is identical (cone).
 #[must_use]
@@ -309,11 +322,13 @@ pub fn infer_allocation(samples: &[SocketAddr]) -> PortAllocation {
     if uniq.iter().any(|a| a.ip() != uniq[0].ip()) {
         return PortAllocation::Random;
     }
-    let ports: Vec<i32> = uniq.iter().map(|a| i32::from(a.port())).collect();
+    let mut ports: Vec<i32> = uniq.iter().map(|a| i32::from(a.port())).collect();
+    ports.sort_unstable();
     let diffs: Vec<i32> = ports.windows(2).map(|w| w[1] - w[0]).collect();
-    // Sequential allocators advance monotonically (other apps
-    // on the same NAT consume ports between our probes, so
-    // diffs are positive multiples of the step).
+    // Sorted diffs of distinct ports on one IP are positive;
+    // a sequential allocator's diffs are multiples of its
+    // step (other apps on the same NAT consume ports
+    // between our probes).
     if diffs.iter().all(|d| *d > 0) {
         let step = diffs.iter().copied().min().unwrap_or(0);
         if (1..=64).contains(&step) && diffs.iter().all(|d| d % step == 0) {
@@ -377,6 +392,26 @@ fn is_plausible_reflexive(addr: SocketAddr) -> bool {
         && !matches!(o, [192, 0, 0, 0..=7])
 }
 
+/// Record one distinct server's sample; the first sample
+/// starts the short grace window for the rest.
+fn record_sample(
+    samples: &mut Vec<(SocketAddr, SocketAddr)>,
+    deadline: &mut tokio::time::Instant,
+    addr: SocketAddr,
+    from: SocketAddr,
+) {
+    if samples.iter().any(|(_, f)| *f == from) {
+        return;
+    }
+    if samples.is_empty() {
+        // Short grace for more servers' samples
+        // (classification + allocation step); never
+        // hold bind hostage for them.
+        *deadline = (*deadline).min(tokio::time::Instant::now() + Duration::from_millis(600));
+    }
+    samples.push((addr, from));
+}
+
 /// Probe STUN servers from a socket bound to `local_port`
 /// (the canonical port in production) and return the reflexive
 /// address. Servers are resolved and probed in parallel; the
@@ -423,31 +458,27 @@ pub async fn discover_reflexive_classified(
     let mut txid = [0u8; 12];
     txid.copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..12]);
     let request = binding_request(txid);
-    // Exact server addresses we queried. A binding response is
-    // only accepted from one of these (RFC 5389: the response
-    // comes from the address the request was sent to); without
-    // this check any host that learns or guesses the txid can
-    // race the real server and poison the published address.
-    // Resolve + send to every server concurrently. The old
+    // Resolve + send to every server concurrently, receiving
+    // answers while resolution is still in flight (below). The old
     // sequential loop gave each name only `remaining / count`
     // (250 ms of a 1.5 s budget for six servers): a cold
     // Android DNS lookup routinely exceeds that, so the first
     // servers were skipped before they were ever queried and
     // the probe often reached only the last names — or none,
     // leaving no reflexive address to announce. Parallel
-    // resolution bounds the whole phase by the slowest single
-    // lookup, still inside the caller's deadline.
+    // resolution plus the per-server cap below bounds the
+    // DNS phase at ~300 ms, still inside the caller's
+    // deadline, and answers are received throughout.
     let socket = std::sync::Arc::new(socket);
     let mut sends = tokio::task::JoinSet::new();
     for server in servers {
         let socket = std::sync::Arc::clone(&socket);
         let server = (*server).to_string();
         sends.spawn(async move {
-            let resolved = tokio::time::timeout(
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                tokio::net::lookup_host(server.as_str()),
-            )
-            .await;
+            let cap = DNS_RESOLUTION_CAP
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let resolved =
+                tokio::time::timeout(cap, tokio::net::lookup_host(server.as_str())).await;
             let Ok(Ok(mut addrs)) = resolved else {
                 return None;
             };
@@ -455,66 +486,70 @@ pub async fn discover_reflexive_classified(
             socket.send_to(&request, addr).await.ok().map(|_| addr)
         });
     }
+    // Exact server addresses we queried. A binding response
+    // is only accepted from one of these (RFC 5389: the
+    // response comes from the address the request was sent
+    // to); without this check any host that learns or
+    // guesses the txid can race the real server and poison
+    // the published address.
     let mut queried: Vec<SocketAddr> = Vec::new();
-    while let Some(joined) = sends.join_next().await {
-        if let Ok(Some(addr)) = joined
-            && !queried.contains(&addr)
-        {
-            queried.push(addr);
-        }
-    }
-    if queried.is_empty() {
-        return None;
-    }
-    let mut buf = [0u8; 512];
     // (reflexive, server) per distinct answering server, in
-    // answer order: several samples are what let us (and, via
-    // the published record, the dialer) infer the NAT's port
-    // allocation step for prediction.
+    // answer order: several samples are what let us (and,
+    // via the published record, the dialer) infer the NAT's
+    // port allocation step for prediction.
     let mut samples: Vec<(SocketAddr, SocketAddr)> = Vec::new();
+    // Plausible answers received before their send task's
+    // completion was polled (the reply beat the `JoinSet`):
+    // held untrusted until the sender is confirmed as a
+    // queried address, then promoted. Bounded; anything
+    // still unconfirmed when sending finishes is dropped.
+    let mut early: Vec<(SocketAddr, SocketAddr)> = Vec::new();
+    let mut buf = [0u8; 512];
     // Retransmit until the deadline (RFC 5389 §7.2.1): a
     // single UDP packet lost on a mobile path previously
-    // meant no reflexive address at all for the whole session,
-    // and later servers' samples are needed for allocation
-    // inference, not just the first answer.
+    // meant no reflexive address at all for the whole
+    // session, and later servers' samples are needed for
+    // allocation inference, not just the first answer.
     let mut next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
+
+    // Receive concurrently with DNS resolution/sending.
+    // The old shape awaited every send task before the
+    // first recv, so one stalled lookup delayed answers
+    // from servers that had already replied — past the
+    // grace deadline, losing them. `biased` polls send
+    // completions and timers before packets, so a junk
+    // packet flood cannot starve queried-set growth,
+    // retransmits, or the deadline.
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || samples.len() >= 4 {
+        if samples.len() >= 4
+            || tokio::time::Instant::now() >= deadline
+            || (sends.is_empty()
+                && (queried.is_empty()
+                    || queried
+                        .iter()
+                        .all(|addr| samples.iter().any(|(_, from)| from == addr))))
+        {
             break;
         }
-        let wait =
-            remaining.min(next_resend.saturating_duration_since(tokio::time::Instant::now()));
-        if wait.is_zero() {
-            for addr in &queried {
-                if !samples.iter().any(|(_, from)| from == addr) {
-                    let _ = socket.send_to(&request, *addr).await;
+        tokio::select! {
+            biased;
+            joined = sends.join_next(), if !sends.is_empty() => {
+                if let Ok(Some(addr)) = joined
+                    && !queried.contains(&addr)
+                {
+                    if queried.is_empty() {
+                        next_resend =
+                            tokio::time::Instant::now() + Duration::from_millis(250);
+                    }
+                    queried.push(addr);
+                    if let Some(index) = early.iter().position(|(_, from)| *from == addr) {
+                        let (reflexive, from) = early.swap_remove(index);
+                        record_sample(&mut samples, &mut deadline, reflexive, from);
+                    }
                 }
             }
-            next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
-            continue;
-        }
-        match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, from))) => {
-                if !queried.contains(&from) || samples.iter().any(|(_, f)| *f == from) {
-                    continue;
-                }
-                if let Some(addr) = parse_binding_response(&buf[..n], &txid) {
-                    if !is_plausible_reflexive(addr) {
-                        continue;
-                    }
-                    if samples.is_empty() {
-                        // Short grace for more servers' samples
-                        // (classification + allocation step);
-                        // never hold bind hostage for them.
-                        deadline =
-                            deadline.min(tokio::time::Instant::now() + Duration::from_millis(600));
-                    }
-                    samples.push((addr, from));
-                }
-            }
-            Err(_) => {
-                // Resend tick (or deadline, rechecked at loop top).
+            () = tokio::time::sleep_until(deadline) => break,
+            () = tokio::time::sleep_until(next_resend), if !queried.is_empty() => {
                 for addr in &queried {
                     if !samples.iter().any(|(_, from)| from == addr) {
                         let _ = socket.send_to(&request, *addr).await;
@@ -522,7 +557,32 @@ pub async fn discover_reflexive_classified(
                 }
                 next_resend = tokio::time::Instant::now() + Duration::from_millis(250);
             }
-            _ => break,
+            received = socket.recv_from(&mut buf) => {
+                match received {
+                    Ok((n, from)) => {
+                        if samples.iter().any(|(_, f)| *f == from) {
+                            continue;
+                        }
+                        let Some(addr) = parse_binding_response(&buf[..n], &txid) else {
+                            continue;
+                        };
+                        if !is_plausible_reflexive(addr) {
+                            continue;
+                        }
+                        if queried.contains(&from) {
+                            record_sample(&mut samples, &mut deadline, addr, from);
+                        } else if !sends.is_empty()
+                            && early.len() < 16
+                            && !early.iter().any(|(_, f)| *f == from)
+                        {
+                            early.push((addr, from));
+                        }
+                    }
+                    // Recv error: keep samples so far
+                    // (previous behaviour), never spin.
+                    Err(_) => break,
+                }
+            }
         }
     }
     let (first_addr, _) = *samples.first()?;
@@ -550,7 +610,7 @@ pub async fn discover_reflexive_classified(
 /// Probe from an ephemeral local port. This is the only
 /// probe possible while the iroh endpoint already holds the
 /// canonical port: binding a second socket to 42420 fails
-/// `EADDRINUSE` (neither tokio nor iroh sets SO_REUSEPORT),
+/// `EADDRINUSE` (neither tokio nor iroh sets `SO_REUSEPORT`),
 /// so a canonical re-probe after bind can never succeed.
 /// The samples still reveal the current egress IP and the
 /// allocator's port step; the caller derives the dialable
@@ -664,7 +724,18 @@ mod tests {
             infer_allocation(&[sa(5000), sa(5016), sa(5032)]),
             PortAllocation::Sequential(16)
         );
-        // Non-monotonic / pool egress: unpredictable.
+        // Answer order is a race, not allocation order:
+        // out-of-order sequential answers still infer the
+        // step (sorted ports before diffing).
+        assert_eq!(
+            infer_allocation(&[sa(5003), sa(5000), sa(5004)]),
+            PortAllocation::Sequential(1)
+        );
+        assert_eq!(
+            infer_allocation(&[sa(5032), sa(5000), sa(5016)]),
+            PortAllocation::Sequential(16)
+        );
+        // Widely scattered / pool egress: unpredictable.
         assert_eq!(
             infer_allocation(&[sa(5000), sa(61000), sa(5200)]),
             PortAllocation::Random
@@ -698,6 +769,48 @@ mod tests {
             assert_eq!(addr, "93.184.216.9:42420".parse::<SocketAddr>().unwrap());
         } else {
             eprintln!("skipping loopback STUN test: UDP unavailable here");
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_dns_name_does_not_block_fast_server_answer() {
+        // Receive runs concurrently with resolution and each
+        // name is capped (~300 ms): an unresolvable first
+        // server must not delay or lose the loopback
+        // server's answer. Skip where UDP is blocked.
+        let Ok(server) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let server_addr = server.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            // Answer every retransmit until aborted.
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                if n == 20 {
+                    let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+                    let response = xor_response([93, 184, 216, 9], 42420, txid);
+                    let _ = server.send_to(&response, from).await;
+                }
+            }
+        });
+        let server_name = server_addr.to_string();
+        let started = tokio::time::Instant::now();
+        let found = discover_reflexive(
+            &["nonexistent.invalid:3478", server_name.as_str()],
+            0,
+            Duration::from_secs(5),
+        )
+        .await;
+        handle.abort();
+        if let Some(addr) = found {
+            assert_eq!(addr, "93.184.216.9:42420".parse::<SocketAddr>().unwrap());
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "fast answer waited on slow DNS: {:?}",
+                started.elapsed()
+            );
+        } else {
+            eprintln!("skipping concurrent STUN test: UDP unavailable here");
         }
     }
 

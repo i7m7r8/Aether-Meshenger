@@ -611,10 +611,13 @@ fn snapshot_replay_of_old_device_list_frame_is_refused() {
         let frame = LinkedDeviceFrame::DeviceList { list: replay };
         let custom = frame.to_custom_frame().unwrap();
         let parsed = LinkedDeviceFrame::from_custom_frame(&custom).unwrap();
-        let LinkedDeviceFrame::DeviceList { list } = parsed else {
+        // Match by reference and clone the list out:
+        // `LinkedDeviceFrame` implements `Drop` (it zeroizes
+        // sync bodies), so moving a field out of it is E0509.
+        let LinkedDeviceFrame::DeviceList { list } = &parsed else {
             panic!("frame variant changed in round-trip");
         };
-        assert_refused_unchanged(&mut book, list, PHONE, None);
+        assert_refused_unchanged(&mut book, list.clone(), PHONE, None);
     }
     assert_eq!(book.list.seq, 3);
     assert_eq!(book.list.devices[1].name, "Kitchen tablet");

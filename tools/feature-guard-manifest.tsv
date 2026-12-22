@@ -20,7 +20,7 @@ crates/aether-app/android/java/org/aether/CallPlatform.java	343
 crates/aether-app/android/java/org/aether/CallService.java	296
 crates/aether-app/android/java/org/aether/DeepLinkActivity.java	39
 crates/aether-app/android/java/org/aether/GmsPushConnector.java	54
-crates/aether-app/android/java/org/aether/GmsPushReceiver.java	100
+crates/aether-app/android/java/org/aether/GmsPushReceiver.java	144
 crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
 crates/aether-app/android/java/org/aether/ImeInsetsHelper.java	73
 crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
@@ -31,8 +31,8 @@ crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	129
 crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	49
 crates/aether-app/android/java/org/aether/PushConnector.java	108
 crates/aether-app/android/java/org/aether/PushNotifications.java	630
-crates/aether-app/android/java/org/aether/PushReceiver.java	110
-crates/aether-app/android/java/org/aether/PushWatchService.java	62
+crates/aether-app/android/java/org/aether/PushReceiver.java	155
+crates/aether-app/android/java/org/aether/PushWatchService.java	89
 crates/aether-app/android/java/org/aether/RaiseToForegroundService.java	19
 crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java	137
 crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	492
@@ -69,7 +69,7 @@ crates/aether-app/src/chat_organization_app.rs	245
 crates/aether-app/src/clipboard_app.rs	233
 crates/aether-app/src/constellation_app.rs	172
 crates/aether-app/src/contact_presence.rs	1342
-crates/aether-app/src/contact_simulation_gate.rs	331
+crates/aether-app/src/contact_simulation_gate.rs	425
 crates/aether-app/src/cover_traffic_app.rs	63
 crates/aether-app/src/delivery_planner_app.rs	155
 crates/aether-app/src/dht_mailbox_app.rs	1230
@@ -221,7 +221,7 @@ crates/aether-messaging/src/conversation_dag.rs	1777
 crates/aether-messaging/src/cover.rs	149
 crates/aether-messaging/src/dag_checkpoint.rs	974
 crates/aether-messaging/src/delete.rs	295
-crates/aether-messaging/src/delivery_planner.rs	271
+crates/aether-messaging/src/delivery_planner.rs	377
 crates/aether-messaging/src/device_membership_dht.rs	287
 crates/aether-messaging/src/dht_mailbox.rs	1656
 crates/aether-messaging/src/dht_seed_keeper.rs	94

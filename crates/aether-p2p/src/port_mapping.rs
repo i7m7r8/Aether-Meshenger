@@ -1,8 +1,8 @@
-//! Router port mapping (UPnP IGD + NAT-PMP) in pure Rust.
+//! Router port mapping (`UPnP` IGD + NAT-PMP) in pure Rust.
 //!
 //! Clean-room mechanism note (Jami/dhtnet analysis, 2026-12-21):
 //! Jami's ICE transport gathers host, server-reflexive (STUN),
-//! relayed (TURN) and UPnP/NAT-PMP mapped candidates, with a
+//! relayed (TURN) and `UPnP`/NAT-PMP mapped candidates, with a
 //! mapping state machine (pending → in-progress → open/failed),
 //! lease renewal before expiry, and release on shutdown.
 //! Aether already has STUN reflexive discovery (`stun`) and a
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 /// How a mapping was obtained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingProtocol {
-    /// UPnP Internet Gateway Device (SSDP + SOAP).
+    /// `UPnP` Internet Gateway Device (SSDP + SOAP).
     UpnpIgd,
     /// NAT-PMP (RFC 6886), also spoken by many PCP gateways
     /// for the basic mapping request.
@@ -242,7 +242,7 @@ pub fn parse_natpmp_external_response(bytes: &[u8]) -> Option<Ipv4Addr> {
 
 /// Ask the default gateway for a NAT-PMP UDP mapping.
 /// `gateway` is the LAN default route; callers that cannot
-/// determine it skip this path (UPnP discovery needs no
+/// determine it skip this path (`UPnP` discovery needs no
 /// gateway knowledge). Retransmits with RFC 6886 backoff,
 /// bounded by `timeout`.
 pub async fn natpmp_map(
@@ -487,12 +487,12 @@ fn pcp_nonce(internal_port: u16) -> [u8; 12] {
     h.write_u64(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64),
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
     );
     nonce[..8].copy_from_slice(&h.finish().to_be_bytes());
     let mut h2 = RandomState::new().build_hasher();
     h2.write_u32(std::process::id());
-    nonce[8..].copy_from_slice(&(h2.finish() as u32).to_be_bytes());
+    nonce[8..].copy_from_slice(&h2.finish().to_be_bytes()[4..]);
     nonce
 }
 
@@ -618,7 +618,7 @@ pub fn parse_url_base(description_xml: &str) -> Option<String> {
     (base.starts_with("http://") && base.len() <= 512).then_some(base)
 }
 
-/// SOAP body for AddPortMapping (UDP).
+/// SOAP body for `AddPortMapping` (UDP).
 #[must_use]
 pub fn soap_add_port_mapping(
     service: &str,
@@ -633,7 +633,7 @@ pub fn soap_add_port_mapping(
     )
 }
 
-/// SOAP body for DeletePortMapping (UDP).
+/// SOAP body for `DeletePortMapping` (UDP).
 #[must_use]
 pub fn soap_delete_port_mapping(service: &str, external_port: u16) -> String {
     format!(
@@ -641,7 +641,7 @@ pub fn soap_delete_port_mapping(service: &str, external_port: u16) -> String {
     )
 }
 
-/// SOAP body for GetExternalIPAddress.
+/// SOAP body for `GetExternalIPAddress`.
 #[must_use]
 pub fn soap_get_external_ip(service: &str) -> String {
     format!(
@@ -650,7 +650,7 @@ pub fn soap_get_external_ip(service: &str) -> String {
 }
 
 // slice8: AddAnyPortMapping (IGDv2) + SOAP fault codes.
-/// SOAP body for AddAnyPortMapping (UDP, IGDv2): the router
+/// SOAP body for `AddAnyPortMapping` (UDP, IGDv2): the router
 /// picks a free external port and returns it — the conflict
 /// escape hatch when the requested port is taken (718).
 #[must_use]
@@ -666,7 +666,7 @@ pub fn soap_add_any_port_mapping(
     )
 }
 
-/// Extract `<NewReservedPort>` (AddAnyPortMapping's assigned
+/// Extract `<NewReservedPort>` (`AddAnyPortMapping`'s assigned
 /// external port) from a SOAP reply.
 #[must_use]
 pub fn parse_reserved_port(xml: &str) -> Option<u16> {
@@ -674,7 +674,7 @@ pub fn parse_reserved_port(xml: &str) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
-/// SOAP/UPnP fault errorCode (718 = mapping conflict,
+/// SOAP/`UPnP` fault `errorCode` (718 = mapping conflict,
 /// 725/728 = only permanent / external-port conflicts...).
 #[must_use]
 pub fn soap_error_code(xml: &str) -> Option<u16> {
@@ -682,7 +682,7 @@ pub fn soap_error_code(xml: &str) -> Option<u16> {
 }
 
 /// Whether a fault means "external port taken, retry with
-/// another / AddAny" rather than "mapping refused".
+/// another / `AddAny`" rather than "mapping refused".
 #[must_use]
 pub const fn is_port_conflict(code: Option<u16>) -> bool {
     matches!(code, Some(718 | 724 | 728 | 729))
@@ -722,7 +722,7 @@ pub struct IgdControl {
 }
 
 /// Discover an IGD via SSDP and fetch its description.
-/// Bounded by `timeout`; `None` on any failure (CGNAT, UPnP
+/// Bounded by `timeout`; `None` on any failure (CGNAT, `UPnP`
 /// disabled, no router) — the caller just skips this candidate.
 pub async fn discover_igd(timeout: Duration) -> Option<IgdControl> {
     let deadline = Instant::now() + timeout.min(Duration::from_secs(30));
@@ -1203,7 +1203,7 @@ impl ManagedMapping {
 
 /// Try every router-mapping route for `internal_port` and
 /// keep the control state for renewal/unmap: NAT-PMP via
-/// the gateway first (one round trip), then UPnP IGD
+/// the gateway first (one round trip), then `UPnP` IGD
 /// discovery. `None` means no mapping candidate — the
 /// normal CGNAT/mobile-data outcome, not an error.
 pub async fn map_port_managed(
@@ -1276,7 +1276,7 @@ pub async fn map_port_managed(
 }
 
 /// Try every router-mapping route for `internal_port`:
-/// NAT-PMP via the gateway first (one round trip), then UPnP
+/// NAT-PMP via the gateway first (one round trip), then `UPnP`
 /// IGD discovery. `None` means no mapping candidate — the
 /// normal CGNAT/mobile-data outcome, not an error.
 pub async fn map_port(
@@ -1345,7 +1345,7 @@ impl MappingSlots {
             false
         }
     }
-    /// Bump the generation (network change / UPnP toggled
+    /// Bump the generation (network change / `UPnP` toggled
     /// off) and take every live mapping out atomically.
     pub fn advance_generation(&mut self) -> (u64, Vec<ManagedMapping>) {
         self.generation = self.generation.wrapping_add(1);
@@ -1497,7 +1497,7 @@ pub fn lan_client_for(gateway: Option<Ipv4Addr>, local_ipv4: &[Ipv4Addr]) -> Opt
     let private: Vec<Ipv4Addr> = local_ipv4
         .iter()
         .copied()
-        .filter(|ip| ip.is_private())
+        .filter(Ipv4Addr::is_private)
         .collect();
     if let Some(gateway) = gateway
         && let Some(same_subnet) = private

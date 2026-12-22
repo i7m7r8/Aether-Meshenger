@@ -196,6 +196,38 @@ pub struct DeliveryPlanner {
     peers: BTreeMap<String, BTreeMap<RouteKind, RouteHealth>>,
 }
 
+/// Deadline of a reconnect-backoff deferral
+/// (`DialDecision::BackoffUntil` in the connection
+/// manager), if `error_message` is that deferral: the
+/// background dial was refused locally and *no dial
+/// happened*, so the error proves nothing about the
+/// route and must never be learned as a route failure —
+/// doing so parked the direct route in the breaker and
+/// pushed the retry gate out on every deferred flush, a
+/// self-reinforcing stall for queued mail.
+///
+/// The deferral reaches this layer only as error text
+/// (the node flattens it to a transport error string:
+/// `reconnect backoff until {deadline} (background dial
+/// deferred; user send/call forces)`, possibly wrapped
+/// in `transport error:` prefixes), so this matches that
+/// exact shape — marker, decimal deadline, deferral
+/// suffix — and nothing looser: an unrelated error that
+/// merely mentions backoff is a real failure.
+#[must_use]
+pub fn backoff_deferred_until(error_message: &str) -> Option<u64> {
+    let rest = error_message.split_once("reconnect backoff until ")?.1;
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let (digits, tail) = rest.split_at(digits_len);
+    if !tail.starts_with(" (background dial deferred") {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 impl DeliveryPlanner {
     /// Empty planner (static order until outcomes arrive).
     #[must_use]
@@ -203,8 +235,43 @@ impl DeliveryPlanner {
         Self::default()
     }
 
+    /// Record one flush attempt's outcome, unless it never
+    /// dialled: a failed attempt whose error is a
+    /// reconnect-backoff deferral (see
+    /// [`backoff_deferred_until`]) records nothing — no
+    /// failure streak, no breaker park, no EWMA sample —
+    /// and returns `false`. The caller must likewise not
+    /// advance its retry gate or attempt count for a
+    /// `false` return (parking the gate at the deferral
+    /// deadline itself is fine; learning a failure is
+    /// not). Every other outcome records exactly like
+    /// [`DeliveryPlanner::record_outcome`] and returns
+    /// `true`. `error_message` is the attempt error's
+    /// text, `None` on success or timeout.
+    pub fn record_attempt_outcome(
+        &mut self,
+        peer_id: &str,
+        route: RouteKind,
+        success: bool,
+        latency_millis: u64,
+        now_millis: i64,
+        error_message: Option<&str>,
+    ) -> bool {
+        if !success
+            && error_message.is_some_and(|message| backoff_deferred_until(message).is_some())
+        {
+            return false;
+        }
+        self.record_outcome(peer_id, route, success, latency_millis, now_millis);
+        true
+    }
+
     /// Record one real attempt outcome. `latency_millis` is the
     /// measured attempt duration (success or timeout).
+    /// Callers holding an attempt error should prefer
+    /// [`DeliveryPlanner::record_attempt_outcome`], so a
+    /// backoff deferral (no dial) is never learned as a
+    /// route failure.
     pub fn record_outcome(
         &mut self,
         peer_id: &str,
@@ -603,5 +670,86 @@ mod tests {
         assert_eq!(direct.rank, None);
         assert_eq!(direct.failure_streak, 3);
         assert!(direct.parked_remaining_ms > 0);
+    }
+
+    #[test]
+    fn backoff_deferral_parses_only_the_exact_node_shape() {
+        // As wrapped by the messaging/p2p error Displays.
+        assert_eq!(
+            backoff_deferred_until(
+                "transport error: transport error: reconnect backoff until 1735689600000 \
+                 (background dial deferred; user send/call forces)"
+            ),
+            Some(1_735_689_600_000)
+        );
+        // Mentions of backoff without the deferral shape
+        // are real failures, never deferrals.
+        assert_eq!(backoff_deferred_until("dial failed: backoff"), None);
+        assert_eq!(
+            backoff_deferred_until("reconnect backoff until soon (background dial deferred)"),
+            None
+        );
+        assert_eq!(
+            backoff_deferred_until("reconnect backoff until 123 (peer unreachable)"),
+            None
+        );
+        assert_eq!(backoff_deferred_until("connection refused"), None);
+    }
+
+    #[test]
+    fn backoff_deferred_attempt_records_no_planner_failure() {
+        let deferred = "transport error: reconnect backoff until 999999 \
+                        (background dial deferred; user send/call forces)";
+        let mut planner = DeliveryPlanner::new();
+        // Repeated deferrals: no sample, no streak, no park.
+        for i in 0..5 {
+            assert!(!planner.record_attempt_outcome(
+                "peer-a",
+                RouteKind::Direct,
+                false,
+                0,
+                i * 1_000,
+                Some(deferred),
+            ));
+        }
+        assert!(planner.health("peer-a", RouteKind::Direct).is_none());
+        let plan = planner.plan("peer-a", ALL, PlanConstraints::default(), 0, 10_000);
+        assert_eq!(plan.routes, vec![RouteKind::Direct, RouteKind::Relay]);
+
+        // A deferral after real outcomes leaves them intact.
+        planner.record_outcome("peer-a", RouteKind::Direct, true, 500, 10_000);
+        assert!(!planner.record_attempt_outcome(
+            "peer-a",
+            RouteKind::Direct,
+            false,
+            0,
+            11_000,
+            Some(deferred),
+        ));
+        let health = planner.health("peer-a", RouteKind::Direct).unwrap();
+        assert_eq!(health.samples, 1);
+        assert_eq!(health.failure_streak, 0);
+        assert_eq!(health.parked_until_millis, 0);
+
+        // Real failures and timeouts still record.
+        assert!(planner.record_attempt_outcome(
+            "peer-a",
+            RouteKind::Direct,
+            false,
+            10_000,
+            12_000,
+            Some("transport error: connection refused"),
+        ));
+        assert!(planner.record_attempt_outcome(
+            "peer-a",
+            RouteKind::Direct,
+            false,
+            10_000,
+            13_000,
+            None,
+        ));
+        let health = planner.health("peer-a", RouteKind::Direct).unwrap();
+        assert_eq!(health.samples, 3);
+        assert_eq!(health.failure_streak, 2);
     }
 }

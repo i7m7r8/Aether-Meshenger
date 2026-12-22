@@ -127,7 +127,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_millis(900);
 const BATCH_QUIET: Duration = Duration::from_millis(200);
 
 /// Largest KRPC datagram accepted. A `get_peers` answer with
-/// 20 nodes6 + values is ~1.5 KiB; 8 KiB bounds a hostile
+/// 20 nodes6 + values is ~1.5 `KiB`; 8 `KiB` bounds a hostile
 /// sender's allocation without dropping real answers.
 const MAX_KRPC_BYTES: usize = 8192;
 
@@ -186,17 +186,14 @@ pub fn parse_compact_nodes(bytes: &[u8], ipv6: bool) -> Vec<Dht6Node> {
 pub fn encode_compact_nodes(nodes: &[Dht6Node], ipv6: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for node in nodes {
+        let mut push = |octets: &[u8], port: u16| {
+            out.extend_from_slice(&node.id);
+            out.extend_from_slice(octets);
+            out.extend_from_slice(&port.to_be_bytes());
+        };
         match node.addr {
-            SocketAddr::V6(addr) if ipv6 => {
-                out.extend_from_slice(&node.id);
-                out.extend_from_slice(&addr.ip().octets());
-                out.extend_from_slice(&addr.port().to_be_bytes());
-            }
-            SocketAddr::V4(addr) if !ipv6 => {
-                out.extend_from_slice(&node.id);
-                out.extend_from_slice(&addr.ip().octets());
-                out.extend_from_slice(&addr.port().to_be_bytes());
-            }
+            SocketAddr::V6(addr) if ipv6 => push(&addr.ip().octets(), addr.port()),
+            SocketAddr::V4(addr) if !ipv6 => push(&addr.ip().octets(), addr.port()),
             _ => {}
         }
     }
@@ -260,8 +257,12 @@ pub fn is_global_ipv6(ip: Ipv6Addr) -> bool {
             // benchmarking 2001:2::/48, AMT 2001:3::/32,
             // AS112 2001:4:112::/48, ORCHID 2001:10::/28 and
             // 2001:20::/28, drone remote ID 2001:4f::/32-ish.
-            0x0000 | 0x0002 | 0x0003 | 0x0004 | 0x004f => return false,
-            s if s & 0xfff0 == 0x0010 || s & 0xfff0 == 0x0020 => return false,
+            s if matches!(s, 0x0000 | 0x0002 | 0x0003 | 0x0004 | 0x004f)
+                || s & 0xfff0 == 0x0010
+                || s & 0xfff0 == 0x0020 =>
+            {
+                return false;
+            }
             _ => {}
         }
     }
