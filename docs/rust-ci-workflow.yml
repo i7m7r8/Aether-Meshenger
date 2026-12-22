@@ -180,26 +180,37 @@ jobs:
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - name: Cache Android NDK and platform
+      - name: Cache Android NDK, build-tools and platform
         uses: actions/cache@v5
         with:
-          path: ~/aether-android-sdk
+          path: |
+            ~/aether-android-sdk/ndk/${{ env.NDK_VERSION }}
+            ~/aether-android-sdk/build-tools/${{ env.BUILD_TOOLS }}
+            ~/aether-android-sdk/platforms/${{ env.ANDROID_PLATFORM_PACKAGE }}
+            ~/aether-android-sdk/licenses
           key: android-sdk-home-v2-ndk${{ env.NDK_VERSION }}-bt${{ env.BUILD_TOOLS }}-${{ env.ANDROID_PLATFORM_PACKAGE }}
       - name: Install Android NDK
         run: |
-          SDK_ROOT="$HOME/aether-android-sdk"
-          mkdir -p "$SDK_ROOT"
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           fi
-          if [ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ] || [ ! -f "$SDK_ROOT/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" ]; then
-            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;$NDK_VERSION" "platforms;$ANDROID_PLATFORM_PACKAGE"
+          export ANDROID_HOME="$HOME/aether-android-sdk"
+          mkdir -p "$ANDROID_HOME"
+          # Skip the sdkmanager download entirely on cache hit.
+          if [ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] && [ -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ] && [ -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" ]; then
+            echo "Android SDK/NDK restored from cache; skipping sdkmanager"
+          else
+            yes | "$SDKMANAGER" --sdk_root="$HOME/aether-android-sdk" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$HOME/aether-android-sdk" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;$ANDROID_PLATFORM_PACKAGE"
           fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - name: Point cc-rs at the NDK toolchain
         run: |
-          NDK="$HOME/aether-android-sdk/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
           echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
@@ -208,7 +219,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/java-check"
           javac -Xlint:all -Werror \
-            -cp "$HOME/aether-android-sdk/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" \
+            -cp "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" \
             -d "$RUNNER_TEMP/java-check" \
             crates/aether-app/android/java/org/aether/*.java
       - run: cargo check --workspace --all-targets --exclude aether-desktop --target aarch64-linux-android
@@ -242,43 +253,44 @@ jobs:
       - name: Cache Android NDK, build-tools and platform
         uses: actions/cache@v5
         with:
-          # Cache under $HOME, never the root-owned
-          # /usr/local/lib/android/sdk: tar restore there fails
-          # Cannot utime/chmod (raw log CI680).
-          path: ~/aether-android-sdk
+          path: |
+            ~/aether-android-sdk/ndk/${{ env.NDK_VERSION }}
+            ~/aether-android-sdk/build-tools/${{ env.BUILD_TOOLS }}
+            ~/aether-android-sdk/platforms/${{ env.ANDROID_PLATFORM_PACKAGE }}
+            ~/aether-android-sdk/licenses
           key: android-sdk-home-v2-ndk${{ env.NDK_VERSION }}-bt${{ env.BUILD_TOOLS }}-${{ env.ANDROID_PLATFORM_PACKAGE }}
       - name: Install Android NDK, build-tools and platform
         run: |
-          SDK_ROOT="$HOME/aether-android-sdk"
-          mkdir -p "$SDK_ROOT"
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           fi
+          export ANDROID_HOME="$HOME/aether-android-sdk"
+          mkdir -p "$ANDROID_HOME"
           # Skip the sdkmanager download entirely on cache hit.
-          if [ -d "$SDK_ROOT/ndk/$NDK_VERSION" ] && [ -d "$SDK_ROOT/build-tools/$BUILD_TOOLS" ] && [ -f "$SDK_ROOT/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" ]; then
+          if [ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] && [ -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ] && [ -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" ]; then
             echo "Android SDK/NDK restored from cache; skipping sdkmanager"
           else
-            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;$ANDROID_PLATFORM_PACKAGE"
+            yes | "$SDKMANAGER" --sdk_root="$HOME/aether-android-sdk" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$HOME/aether-android-sdk" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;$ANDROID_PLATFORM_PACKAGE"
           fi
-          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_JAR=$SDK_ROOT/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" >> "$GITHUB_ENV"
           echo "ANDROID_PLATFORM=android-37" >> "$GITHUB_ENV"
-          test -f "$SDK_ROOT/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar"
+          test -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar"
           # cargo-apk2/ndk-build2 may derive platforms/android-37/
           # from integer targetSdkVersion 37; bridge the minor-version
           # package dir so that lookup cannot fail.
-          if [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
-            ln -s "$ANDROID_PLATFORM_PACKAGE" "$SDK_ROOT/platforms/android-37"
+          if [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s "$ANDROID_PLATFORM_PACKAGE" "$ANDROID_HOME/platforms/android-37"
           fi
-          test -f "$SDK_ROOT/platforms/android-37/android.jar"
+          test -f "$ANDROID_HOME/platforms/android-37/android.jar"
       - name: Point cc-rs at the NDK toolchain
         run: |
-          NDK="$HOME/aether-android-sdk/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
           echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
