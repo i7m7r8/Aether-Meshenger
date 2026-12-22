@@ -6705,6 +6705,7 @@ fn peer_keys(
 ///
 /// Returns an error when the peer's keys are unknown or the
 /// handshake cannot be started.
+#[cfg(test)]
 fn initiate_handshake(state: &AppState, peer_id: &str) -> anyhow::Result<HandshakeFrame> {
     let prepared = prepare_handshake(state, peer_id)?;
     initiate_prepared_handshake(state, peer_id, prepared)

@@ -2264,6 +2264,7 @@ pub fn our_gms_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
 /// a restart re-registers and re-learns it if it persists.
 static LAST_GMS_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+#[cfg(target_os = "android")]
 fn set_last_gms_error(error: Option<String>) {
     if let Ok(mut guard) = LAST_GMS_ERROR.lock() {
         *guard = error;

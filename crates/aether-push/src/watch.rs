@@ -720,10 +720,12 @@ mod tests {
         assert!(watcher.accept_lease(lease(&owner, NOW + 3_000, 2), NOW + 3_000));
         // Expiry prunes from the poll plan on its own.
         assert_eq!(watcher.poll_plan(NOW + 3_000).len(), 1);
-        assert!(
+        assert_eq!(
             watcher
                 .poll_plan(NOW + 3_000 + KEY_WATCH_LEASE_TTL_MILLIS + 1)
-                .is_empty()
+                .len(),
+            0,
+            "expired lease must prune from poll plan"
         );
     }
 
