@@ -531,7 +531,41 @@ mod whiteboard_export_app;
 /// entities refused, unsupported elements counted honestly.
 mod whiteboard_import_app;
 
-slint::include_modules!();
+/// Slint-generated UI types (`ui/app.slint`, compiled by
+/// `build.rs`). The generated module carries hundreds of
+/// component/struct helpers that only the generated code
+/// itself uses; at crate root they flooded CI with
+/// `dead_code` warnings (216 in the APK job) that drowned
+/// real dormant-code warnings. Scoping the allowance to
+/// this module only — hand-written code stays under the
+/// crate's normal `-D warnings` — and re-exporting exactly
+/// the generated types the hand-written code (and the
+/// integration tests, via `aether::…`) name keeps the
+/// public surface identical where it is used. When the UI
+/// gains a struct/component that Rust starts naming, add it
+/// to the re-export list below; an unlisted name fails to
+/// resolve at its use site, never silently. Note the APK
+/// job's `--force-warn dead_code` overrides every
+/// `allow(dead_code)` (including the generated module's
+/// own), so that flag must go for these to stay silent
+/// there; with it gone, real dead code errors again.
+#[allow(dead_code)]
+mod ui_generated {
+    slint::include_modules!();
+}
+
+pub use ui_generated::{
+    AlbumCellItem, AlbumRowItem, AppWindow, AssetItem, AssetRowItem, AudioRouteItem,
+    CallHistoryItem, CanvasItem, ChannelPersonItem, ChatItem, ConstellationNodeItem, ContactItem,
+    DeviceItem, EmojiCellItem, EmojiRowItem, EmojiSetItem, EphemeralRoomItem, FolderItem,
+    GalleryFileItem, GalleryLinkItem, GalleryRow, GalleryTile, GeofenceItem, GroupItem,
+    GroupMemberItem, GroupTileItem, JourneyStepItem, LinkedDeviceItem, LiveLocationItem,
+    MediaCaptionItem, MessageItem, PendingContactItem, PinnedItem, PollOptionItem, ProfileChatItem,
+    ProfileDayItem, ProfileItem, RelayHelperItem, RouteRowItem, SavedTrailItem, ScheduledItem,
+    SearchHistoryItem, SearchResultItem, StickerPackItem, StorageCategoryItem, StorageChatItem,
+    StoryItem, TransferOfferItem, TranslateChipItem, TranslateRowItem, TrustRowItem,
+    VoiceChapterItem,
+};
 
 /// How long a DHT lookup triggered from the app (add-by-ID,
 /// dial-by-ID, call-by-ID) may take before it reports "not found
@@ -6262,17 +6296,25 @@ impl AppState {
 
     /// Hand a handshake frame to the node task for sending. The
     /// node task owns the node, so the UI thread never dials.
+    /// `try_send`, never `blocking_send`: establishment is also
+    /// driven from async contexts (first-contact deposit ingest),
+    /// where `blocking_send` panics inside the runtime. A full
+    /// queue is surfaced distinctly (`Err(true)`) from a closed
+    /// channel (`Err(false)`) so the caller can trigger the
+    /// first-contact deposit instead of losing the handshake.
     fn send_handshake_via_node_task(
         &self,
         addr: &iroh::EndpointAddr,
         frame: HandshakeFrame,
-    ) -> bool {
-        self.node_tx
-            .blocking_send(NodeRequest::SendHandshake {
-                addr: addr.clone(),
-                frame,
-            })
-            .is_ok()
+    ) -> Result<(), bool> {
+        match self.node_tx.try_send(NodeRequest::SendHandshake {
+            addr: addr.clone(),
+            frame,
+        }) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(true),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(false),
+        }
     }
 }
 
@@ -7164,6 +7206,16 @@ fn establish_peer_session_inner(
                 session_blocker_app::SessionBlocker::IdentityDialFailed
             },
         );
+        if !identity_sent && !state.session.has_session(peer_endpoint_id) {
+            // Identity dial failed direct and relay and we
+            // cannot handshake without their keys: the
+            // first-contact DHT deposit is the path that
+            // needs no dial, so event-drive it now instead
+            // of waiting for the deposit cadence. (When the
+            // identity is current the handshake proceeds and
+            // its own dial-failure branch triggers this.)
+            first_contact_app::request_deposit_now(state, peer_endpoint_id);
+        }
         return Ok(());
     }
     // Recheck + establish + inflight mark under the same
@@ -7181,8 +7233,23 @@ fn establish_peer_session_inner(
         state.mark_handshake_inflight(peer_endpoint_id);
         frame
     };
-    if !state.send_handshake_via_node_task(&addr, frame) {
+    if let Err(queue_full) = state.send_handshake_via_node_task(&addr, frame) {
         state.clear_handshake_inflight(peer_endpoint_id);
+        if queue_full {
+            // Node queue full: the Initiate never left. Name
+            // it and event-drive the first-contact deposit,
+            // which needs no dial, instead of waiting for a
+            // retry that may hit the same full queue.
+            warn!("handshake for {peer_endpoint_id} not queued: node task queue full");
+            session_blocker_app::record(
+                peer_endpoint_id,
+                session_blocker_app::SessionBlocker::HandshakeDialFailed,
+            );
+            if !state.session.has_session(peer_endpoint_id) {
+                first_contact_app::request_deposit_now(state, peer_endpoint_id);
+            }
+            anyhow::bail!("P2P node task queue is full; first-contact deposit triggered");
+        }
         session_blocker_app::record(
             peer_endpoint_id,
             session_blocker_app::SessionBlocker::NodeDown,
@@ -7307,6 +7374,109 @@ fn heal_peer_route_and_session_inner(state: &Arc<AppState>, peer_id: &str, force
     });
 }
 
+/// Persist a live Respond whose direct and relay dials both
+/// failed as a pending-Respond keeper entry, exactly the
+/// shape `first_contact_app`'s deposit path persists
+/// (`first_contact_pending_responds`): sealed to the peer's
+/// identity, republished by the first-contact round until
+/// stored confirmed. Before, only the glare-winning Initiate
+/// got a keeper; a plain Respond existed only in the failed
+/// dial, so a CGNAT initiator re-initiated forever while our
+/// responder session sat installed. The deterministic source
+/// id mirrors the live-glare marker (no source deposit; the
+/// Initiate arrived live). Load-modify-save is verified by
+/// reload and retried once, since the keeper's own merge
+/// uses a lock this module cannot take.
+fn persist_live_respond_keeper(state: &Arc<AppState>, peer_id: &str, respond_frame: &[u8]) {
+    if is_blocked(state, peer_id) {
+        return;
+    }
+    let Some(public) = state.peer_public_identity(peer_id) else {
+        warn!("live respond keeper for {peer_id} skipped: peer identity not held");
+        return;
+    };
+    let identity = match state.identity.identity() {
+        Ok(identity) => identity,
+        Err(e) => {
+            warn!("live respond keeper skipped, identity unavailable: {e}");
+            return;
+        }
+    };
+    let now = now_millis();
+    let sealed = match aether_messaging::first_contact_dht::seal_respond_deposit(
+        &identity,
+        &state.local_peer_id,
+        &public,
+        respond_frame,
+        now,
+    ) {
+        Ok(sealed) => sealed,
+        Err(e) => {
+            warn!("live respond keeper seal for {peer_id} failed: {e}");
+            return;
+        }
+    };
+    let recipient_fingerprint = public.fingerprint();
+    let slot =
+        aether_messaging::first_contact_dht::inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    let payload_hex = hex_encode(&sealed.payload);
+    let mut material = Vec::with_capacity(peer_id.len() + respond_frame.len() + 16);
+    material.extend_from_slice(b"live-respond:");
+    material.extend_from_slice(peer_id.as_bytes());
+    material.push(0);
+    material.extend_from_slice(respond_frame);
+    let entry = serde_json::json!({
+        "peer_id": peer_id,
+        "recipient_fingerprint": recipient_fingerprint,
+        "slot": slot,
+        "payload_hex": payload_hex,
+        "source_deposit_id_hex": aether_crypto::blake3_hex(&material),
+        "created_millis": sealed.created_millis,
+        "expires_millis": sealed.expires_millis,
+        "last_attempt_millis": 0,
+        "publish_failures": 0,
+        "confirmed_stored": false,
+        "last_published_millis": 0,
+        "publish_attempts": 0,
+    });
+    for _ in 0..2 {
+        let mut pending: Vec<serde_json::Value> = state
+            .store
+            .get_app_state("first_contact_pending_responds")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // Newest Respond wins: it answers the newest Initiate.
+        pending.retain(|old| old.get("peer_id").and_then(|value| value.as_str()) != Some(peer_id));
+        pending.push(entry.clone());
+        if let Err(e) = state
+            .store
+            .put_app_state("first_contact_pending_responds", &pending)
+        {
+            warn!("live respond keeper for {peer_id} persist failed: {e}");
+            return;
+        }
+        let persisted = state
+            .store
+            .get_app_state::<Vec<serde_json::Value>>("first_contact_pending_responds")
+            .ok()
+            .flatten()
+            .is_some_and(|entries| {
+                entries.iter().any(|old| {
+                    old.get("peer_id").and_then(|value| value.as_str()) == Some(peer_id)
+                        && old.get("payload_hex").and_then(|value| value.as_str())
+                            == Some(payload_hex.as_str())
+                })
+            });
+        if persisted {
+            info!("live respond keeper persisted for {peer_id}; first-contact round will publish");
+            first_contact_app::wake_poll(state);
+            return;
+        }
+    }
+    warn!("live respond keeper for {peer_id} did not persist after retry");
+}
+
 /// Handle one incoming handshake frame from a peer (the node task
 /// owns the node, so replies go out over it directly). An Initiate
 /// is accepted and its Respond frame sent back with
@@ -7412,6 +7582,13 @@ async fn handle_incoming_handshake(
                                 &peer_id,
                                 &reply.to_bytes(),
                             );
+                        } else {
+                            // Plain Respond, dial+relay both
+                            // failed: persist the pending-
+                            // Respond keeper like the deposit
+                            // path, instead of losing it with
+                            // the failed dial.
+                            persist_live_respond_keeper(state, &peer_id, &reply.to_bytes());
                         }
                         session_blocker_app::record(
                             &peer_id,
@@ -7447,6 +7624,13 @@ async fn handle_incoming_handshake(
                                 &peer_id,
                                 &reply.to_bytes(),
                             );
+                        } else {
+                            // Plain Respond, dial+relay both
+                            // failed: persist the pending-
+                            // Respond keeper like the deposit
+                            // path, instead of losing it with
+                            // the failed dial.
+                            persist_live_respond_keeper(state, &peer_id, &reply.to_bytes());
                         }
                         session_blocker_app::record(
                             &peer_id,
@@ -7664,6 +7848,15 @@ fn queue_text_locally(
     };
     match state.store.put_message(&record) {
         Ok(()) => {
+            // Enqueue in memory too, not only in the store:
+            // `queued_count` (pending-outbound / urgent
+            // signals, battery urgency) and the flush's
+            // in-memory view must see this row at once, not
+            // only when a later store scan rebuilds it. The
+            // queue dedupes by message id.
+            if let Some(message) = Message::from_record(&record) {
+                state.session.queue_message(message);
+            }
             // slice6: queued during a live call -> replay
             // across leg changes toward the current leg.
             if let Ok(message_id) = record.id.parse::<Uuid>() {
@@ -10531,6 +10724,29 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
         }
     }
     Image::default()
+}
+
+/// Whether a peer is reachable now for a delivery attempt:
+/// online heartbeat OR a fresh socket sighting ("reachable"
+/// in `presence_for`, which reports it as known-but-not-
+/// online). Delivery gates must use reachability, not
+/// online-only: a backgrounded-but-connected peer can
+/// receive and re-receipt right now.
+fn peer_reachable_now(state: &AppState, peer_id: &str) -> bool {
+    if presence_for(state, peer_id).1 {
+        return true;
+    }
+    let socket_at = state
+        .socket_presence
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(peer_id).copied());
+    aether_p2p::fuse_presence(
+        aether_p2p::HeartbeatPresence::Unknown,
+        socket_at,
+        now_millis(),
+        true,
+    ) == aether_p2p::FusedPresence::Reachable
 }
 
 /// Real-source presence for one peer: `(known, online, label)`
@@ -19742,18 +19958,32 @@ async fn flush_queued_messages_forced(
                 continue;
             }
         }
-        if unreceipted_sent && !forced_early && !presence_for(state, &peer_id).1 {
-            // Peer not present now: do not dial into the void
-            // for a message that may already be delivered
-            // with only its receipt lost. Deposit to the DHT
-            // mailbox immediately instead of waiting out the
-            // online window — the recipient dedupes a
-            // duplicate and acks, so a lost receipt can no
-            // longer strand the row on a single tick if
-            // presence never fires again. Already-published
-            // deposits no-op inside `publish_queued`.
-            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
-            continue;
+        // Set when the unreceipted-resend deposit below
+        // stored nowhere: this flush must fall through to
+        // the live dial (past the planner gate and the
+        // direct-parked route switch, which would otherwise
+        // re-deposit and park it again).
+        let mut deposit_failed_fallthrough = false;
+        if unreceipted_sent && !forced_early && !peer_reachable_now(state, &peer_id) {
+            // Peer not reachable now (not merely not
+            // "online": a fresh socket sighting counts): do
+            // not dial into the void for a message that may
+            // already be delivered with only its receipt
+            // lost. Deposit to the DHT mailbox immediately
+            // instead of waiting out the online window — the
+            // recipient dedupes a duplicate and acks, so a
+            // lost receipt can no longer strand the row on a
+            // single tick if presence never fires again.
+            // Already-published deposits no-op inside
+            // `publish_queued`.
+            if dht_mailbox_app::publish_queued(state, &message, &peer_id).await {
+                continue;
+            }
+            // Deposit stored nowhere (DHT off, slots full,
+            // seal failed): parking here strands the row
+            // with no copy anywhere. Fall through to the
+            // live dial below instead.
+            deposit_failed_fallthrough = true;
         }
         let Some(addr) = state.peer_addr(&peer_id) else {
             // No live address: publish to the public DHT
@@ -19764,7 +19994,9 @@ async fn flush_queued_messages_forced(
             // so the next flush can dial them live instead of
             // depositing forever.
             heal_peer_route_and_session(state, &peer_id);
-            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
+            if !deposit_failed_fallthrough {
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
+            }
             continue;
         };
         let forced = force_conversation == Some(message.conversation_id);
@@ -19772,7 +20004,10 @@ async fn flush_queued_messages_forced(
         // failed is not re-dialled until its learned retry
         // time; the record stays queued meanwhile. A forced
         // (Send now) conversation dials anyway.
-        if !forced && !delivery_planner_app::may_flush_now(state, &peer_id) {
+        if !forced
+            && !deposit_failed_fallthrough
+            && !delivery_planner_app::may_flush_now(state, &peer_id)
+        {
             // The gate parks the live dial, never the DHT
             // mailbox: deposit now so a gated peer still
             // gets the sealed copy on their next online
@@ -19930,7 +20165,9 @@ async fn flush_queued_messages_forced(
         // direct too (the user asked for an attempt now).
         if media_action != queued_media_app::QueuedMediaAction::ResendChunks {
             match delivery_planner_app::route_switch(state, &peer_id) {
-                delivery_planner_app::RouteSwitch::RelayOnlyDirectParked if !forced => {
+                delivery_planner_app::RouteSwitch::RelayOnlyDirectParked
+                    if !forced && !deposit_failed_fallthrough =>
+                {
                     // Direct is breaker-parked after repeated
                     // failures: relay + DHT mailbox carry this
                     // flush, the row stays queued, and the
@@ -19961,14 +20198,23 @@ async fn flush_queued_messages_forced(
             state.session.send_existing_via_node(node, addr, &message),
         )
         .await;
-        delivery_planner_app::record_flush_outcome(
-            state,
-            &peer_id,
-            matches!(resend, Ok(Ok(()))),
-            u64::try_from(flush_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            bulk_size >= battery_node::BULK_TRANSFER_THRESHOLD_BYTES,
-            state.bulk_deferred(battery_node::BULK_TRANSFER_THRESHOLD_BYTES),
-        );
+        // A backoff-deferred dial was never attempted:
+        // recording it as a flush failure would gate (and
+        // eventually breaker-park) the peer for our own
+        // reconnect backoff, not for a route failure.
+        let backoff_deferred = matches!(&resend, Ok(Err(e))
+            if aether_messaging::delivery_planner::backoff_deferred_until(&e.to_string())
+                .is_some());
+        if !backoff_deferred {
+            delivery_planner_app::record_flush_outcome(
+                state,
+                &peer_id,
+                matches!(resend, Ok(Ok(()))),
+                u64::try_from(flush_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                bulk_size >= battery_node::BULK_TRANSFER_THRESHOLD_BYTES,
+                state.bulk_deferred(battery_node::BULK_TRANSFER_THRESHOLD_BYTES),
+            );
+        }
         // Per-message hop record: this attempt, as it ended.
         route_hops_app::record(
             state,
@@ -23515,7 +23761,9 @@ async fn handle_incoming_frame(
                 };
             }
             rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
-                if !purpose_ok(&frame, FrameClass::SwarmKind) {
+                // Prekey bundle = pre-session messaging
+                // bootstrap, not swarm sync.
+                if !purpose_ok(&frame, FrameClass::MessagingKind) {
                     return FrameOutcome::Ignored; // slice2
                 }
                 return FrameOutcome::legacy(
@@ -25877,7 +26125,13 @@ fn sweep_disappearing_if_due(state: &Arc<AppState>) -> bool {
 /// republish cadence now, heartbeat/LAN cadence via the stored
 /// schedule, peer-helping via the relay consent gate. Returns
 /// the schedule in force.
-fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_node::NodeSchedule {
+/// Returns the schedule and whether this tick is a return
+/// to the foreground (the caller flushes queued mail at
+/// once and clears planner gates on that flip).
+fn refresh_battery_node_schedule(
+    state: &Arc<AppState>,
+    node: &Node,
+) -> (battery_node::NodeSchedule, bool) {
     let now = now_millis();
     let last = state
         .last_battery_check_millis
@@ -25910,7 +26164,7 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
             // path (the node may be newer than the last
             // evaluation).
             node.set_max_concurrent_dials(usize::from(schedule.max_concurrent_dials));
-            return schedule;
+            return (schedule, false);
         }
     }
     if let Ok(mut guard) = state.last_battery_check_millis.lock() {
@@ -25962,7 +26216,7 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
         // the next consent/settings change.
         let _ = relay_forward_app::apply_consent(state);
     }
-    schedule
+    (schedule, foreground_flipped && foreground_now)
 }
 
 /// Network fingerprint the connection watchdog compares:
@@ -26420,7 +26674,7 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
         first_contact_app::wake_poll(state);
     }
     // Battery policy first: it sets this tick's cadences.
-    let schedule = refresh_battery_node_schedule(state, node);
+    let (schedule, foreground_returned) = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, &schedule).await;
     // Online in the foreground, away in the background: the
     // state change itself heartbeats immediately, so peers
@@ -26431,7 +26685,7 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
         contact_presence::send_presence_heartbeats_with_interval(
             state,
             contact_presence::current_presence_state(),
-            if network_changed {
+            if network_changed || foreground_returned {
                 0
             } else {
                 u64::try_from(schedule.heartbeat_interval.as_millis()).unwrap_or(45_000)
@@ -26491,10 +26745,47 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     // slice3: swarm maintenance (dial/drop/notify, wake
     // closest-2, lease renewal, FIND refresh, checkpoint).
     group_dag_app::tick(state);
+    // Returning to the foreground is a delivery event: the
+    // user is looking at the clock icons, and background
+    // planner gates learned on a stretched cadence must not
+    // park the flush they are waiting on. Clear the gate
+    // for every peer with queued or unreceipted mail
+    // (flip-only store scan; the flush below scans anyway).
+    if foreground_returned {
+        let mut gated_peers: Vec<String> = Vec::new();
+        if let Ok(records) = state.store.list_messages() {
+            for record in records.iter().filter(|record| {
+                record.sender_id == state.local_peer_id
+                    && (record.status == "queued"
+                        || (record.status == "sent" && record.kind == "text"))
+            }) {
+                if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id)
+                    && let Ok(peer_id) = state.session.peer_of_conversation(conversation_id)
+                    && !gated_peers.contains(&peer_id)
+                {
+                    gated_peers.push(peer_id);
+                }
+            }
+        }
+        for peer_id in &gated_peers {
+            delivery_planner_app::clear_gate(state, peer_id);
+        }
+    }
     // Offline-queue flush, at most once every 15 s — but a
-    // network change flushes at once: queued messages were
-    // waiting on exactly this path coming back.
-    if flush_if_due(state, node, if network_changed { 0 } else { 15_000 }).await {
+    // network change or a foreground return flushes at
+    // once: queued messages were waiting on exactly this
+    // path coming back / the user returning.
+    if flush_if_due(
+        state,
+        node,
+        if network_changed || foreground_returned {
+            0
+        } else {
+            15_000
+        },
+    )
+    .await
+    {
         messages_changed = true;
     }
     (call_changed, messages_changed)
@@ -26843,6 +27134,15 @@ async fn node_task(
                                 session_blocker_app::SessionBlocker::HandshakeDialFailed,
                             );
                             state.clear_handshake_inflight(&peer_id);
+                            // Direct and relay both failed:
+                            // event-drive the first-contact
+                            // deposit (no dial needed) now
+                            // that no handshake is in flight
+                            // for it to overwrite, instead of
+                            // waiting for the deposit cadence.
+                            if !state.session.has_session(&peer_id) {
+                                first_contact_app::request_deposit_now(&state, &peer_id);
+                            }
                         }
                     }
                     NodeRequest::SendReaction {
@@ -45194,8 +45494,31 @@ mod tests {
         assert!(list.contains("compose_transform"), "{list}");
     }
 
-    #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn test_state_with_id(dir: &Path, local_peer_id: &str) -> Arc<AppState> {
+        test_state_with_id_inner(dir, local_peer_id, 8).0
+    }
+
+    /// Simulation-gate variant: the caller holds the node
+    /// request receiver and drains it, so dialling is
+    /// captured, never executed. Capacity is deliberately
+    /// far above production's 64: the harness drains only
+    /// between rounds, and a full queue would drop the
+    /// captured accept frame (`try_send`) or stall the
+    /// round itself (`blocking_send` / `send().await`
+    /// waiting on a drain that cannot happen mid-round).
+    pub(crate) fn test_state_with_id_and_node_rx(
+        dir: &Path,
+        local_peer_id: &str,
+    ) -> (Arc<AppState>, tokio::sync::mpsc::Receiver<NodeRequest>) {
+        test_state_with_id_inner(dir, local_peer_id, 256)
+    }
+
+    #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
+    fn test_state_with_id_inner(
+        dir: &Path,
+        local_peer_id: &str,
+        node_channel_capacity: usize,
+    ) -> (Arc<AppState>, tokio::sync::mpsc::Receiver<NodeRequest>) {
         let store = test_store(dir, "state.redb");
         let identity = PersistedIdentity::from_identity(&Identity::generate());
         let fingerprint = identity.fingerprint();
@@ -45206,7 +45529,7 @@ mod tests {
         session
             .set_local_identity(&identity.identity().unwrap())
             .unwrap();
-        let (node_tx, _node_rx) = tokio::sync::mpsc::channel(8);
+        let (node_tx, node_rx) = tokio::sync::mpsc::channel(node_channel_capacity);
         let runtime = build_runtime().unwrap();
         let push = crate::push::new_push_manager(store.clone(), dir);
         let relay_forward = relay_forward_app::RelayForwardState::load(&store);
@@ -45322,7 +45645,7 @@ mod tests {
             rendezvous: Mutex::new(rendezvous_app::RendezvousState::new()),
         });
         let _ = state.self_weak.set(Arc::downgrade(&state));
-        state
+        (state, node_rx)
     }
 
     #[test]
