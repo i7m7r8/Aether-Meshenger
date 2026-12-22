@@ -26573,10 +26573,9 @@ async fn node_task(
                         cover_traffic_app::note_real_traffic();
                         // slice2: user tap — session plumbing
                         // dials force past backoff briefly.
-                        node.note_user_intent(addr.id);
                         let outcome = state
                             .session
-                            .send_via_node_with_expiry(
+                            .send_user_message_via_node_with_expiry(
                                 &node,
                                 addr,
                                 conversation_id,
