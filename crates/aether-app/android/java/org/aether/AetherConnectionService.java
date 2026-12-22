@@ -128,6 +128,8 @@ public class AetherConnectionService extends ConnectionService {
      * call then continues on the foreground service alone,
      * exactly as before this integration existed.
      */
+    // API 37 deprecates this existing path; keep it until the Core-Telecom migration is scoped.
+    @SuppressWarnings("deprecation")
     public static boolean ensurePhoneAccount(Context context) {
         if (context == null) {
             return false;
