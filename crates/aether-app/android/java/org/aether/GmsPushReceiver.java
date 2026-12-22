@@ -31,13 +31,16 @@ import android.util.Log;
  *   <li>{@code RECEIVE}: extra {@code rawData} (byte[]) is the
  *       RFC 8291-encrypted wake ping. Java cannot decrypt it
  *       (keys live in the encrypted Rust store), so: forward to
- *       Rust when alive; when cold, queue it, post a generic
- *       notification (tap opens the app, which replays the ping
- *       and fetches over P2P), and — when the sender marked the
- *       push as a call wake via the WebPush {@code Topic}
- *       header, surfaced by GMS as {@code collapse_key} — raise
- *       the app through {@link WakeService} so the call can
- *       ring inside its window.
+ *       Rust when alive; when cold, queue it and raise the app
+ *       through {@link WakeService} by the wake kind the sender
+ *       marked via the WebPush {@code Topic} header, surfaced
+ *       by GMS as {@code collapse_key} — call wakes so the call
+ *       can ring inside its window, first-contact/transfer and
+ *       message wakes so Rust replays the ping and fetches over
+ *       P2P now instead of on the next manual open. Only an
+ *       unclassified cold push, or a message wake whose raise
+ *       is rate-limited, falls back to a generic notification
+ *       (tap opens the app, which replays the queued ping).
  * </ul>
  */
 public class GmsPushReceiver extends BroadcastReceiver {
@@ -63,6 +66,14 @@ public class GmsPushReceiver extends BroadcastReceiver {
     private static final long CALL_WAKE_MIN_INTERVAL_MILLIS = 15_000L;
     private static final String PREF_LAST_GMS_FETCH_WAKE = "last_gms_fetch_wake_millis";
     private static final long FETCH_WAKE_MIN_INTERVAL_MILLIS = 60_000L;
+    /**
+     * Cold message-wake raise: 60 s, in a bucket of its own
+     * (separate from call/fetch, and from the UnifiedPush
+     * message bucket) so a flood of one kind or transport
+     * can never consume another kind's raise.
+     */
+    private static final String PREF_LAST_GMS_MESSAGE_WAKE = "last_gms_message_wake_millis";
+    private static final long MESSAGE_WAKE_MIN_INTERVAL_MILLIS = 60_000L;
 
     private static native void nativeOnGmsToken(String token);
     private static native void nativeOnGmsError(String error);
@@ -105,6 +116,7 @@ public class GmsPushReceiver extends BroadcastReceiver {
             }
             boolean callWake = isCallWake(intent);
             boolean fetchWake = !callWake && isFetchWake(intent);
+            boolean messageWake = !callWake && !fetchWake && isMessageWake(intent);
             boolean deliveredToRust = false;
             try {
                 nativeOnGmsMessage(rawData);
@@ -131,11 +143,25 @@ public class GmsPushReceiver extends BroadcastReceiver {
                 // decrypts, replays and fetches now.
                 // Separate rate limit from the call raise.
                 raiseForFetchWake(context);
+            } else if (messageWake && !deliveredToRust) {
+                // Cold message wake: the ping is queued but
+                // no Rust/node is running to replay it, so
+                // raise like a fetch wake (generic notice,
+                // no ring) and the message is fetched now.
+                // Warm process: Rust already took the ping
+                // and fetches itself. If the raise is
+                // rate-limited, fall back to the generic
+                // notification so the wake is never silent.
+                // No content, no sender either way — the
+                // payload is encrypted and stays that way.
+                if (!raiseForMessageWake(context)) {
+                    postGenericNotification(context);
+                }
             } else if (!deliveredToRust) {
-                // Cold process, message wake: nothing fetches
-                // until the user opens the app, so say so with a
-                // generic notification. No content, no sender —
-                // the payload is encrypted and stays that way.
+                // Cold process, unclassified push (no Topic
+                // surfaced): nothing fetches until the user
+                // opens the app, so say so with a generic
+                // notification.
                 postGenericNotification(context);
             }
         }
@@ -164,28 +190,54 @@ public class GmsPushReceiver extends BroadcastReceiver {
                 || TOPIC_TRANSFER.equals(topic);
     }
 
+    /**
+     * True for a message wake. Under opaque wake-kind mode
+     * every kind is sent with this topic, so this is also
+     * what raises a killed app for those wakes.
+     */
+    private static boolean isMessageWake(Intent intent) {
+        return TOPIC_MESSAGE.equals(intent.getStringExtra("collapse_key"))
+                || TOPIC_MESSAGE.equals(intent.getStringExtra("topic"));
+    }
+
     private static void raiseForFetchWake(Context context) {
-        long now = System.currentTimeMillis();
-        SharedPreferences prefs =
-                context.getSharedPreferences(WAKE_PREFS, Context.MODE_PRIVATE);
-        long last = prefs.getLong(PREF_LAST_GMS_FETCH_WAKE, 0L);
-        if (now - last < FETCH_WAKE_MIN_INTERVAL_MILLIS) {
-            return;
-        }
-        prefs.edit().putLong(PREF_LAST_GMS_FETCH_WAKE, now).apply();
-        WakeService.start(context, false);
+        raiseRateLimited(context, PREF_LAST_GMS_FETCH_WAKE,
+                FETCH_WAKE_MIN_INTERVAL_MILLIS, false);
     }
 
     private static void raiseForCallWake(Context context) {
+        raiseRateLimited(context, PREF_LAST_GMS_CALL_WAKE,
+                CALL_WAKE_MIN_INTERVAL_MILLIS, true);
+    }
+
+    /**
+     * Raise for a cold message wake; false when rate-limited
+     * (the caller then posts the generic notification).
+     */
+    private static boolean raiseForMessageWake(Context context) {
+        return raiseRateLimited(context, PREF_LAST_GMS_MESSAGE_WAKE,
+                MESSAGE_WAKE_MIN_INTERVAL_MILLIS, false);
+    }
+
+    /**
+     * One raise per {@code minIntervalMillis} per bucket
+     * ({@code prefKey}), persisted across process deaths;
+     * true when {@link WakeService} was started. Each wake
+     * kind has its own bucket, so a flood of one kind can
+     * never consume another kind's raise.
+     */
+    private static boolean raiseRateLimited(Context context, String prefKey,
+            long minIntervalMillis, boolean callWake) {
         long now = System.currentTimeMillis();
         SharedPreferences prefs =
                 context.getSharedPreferences(WAKE_PREFS, Context.MODE_PRIVATE);
-        long last = prefs.getLong(PREF_LAST_GMS_CALL_WAKE, 0L);
-        if (now - last < CALL_WAKE_MIN_INTERVAL_MILLIS) {
-            return;
+        long last = prefs.getLong(prefKey, 0L);
+        if (now - last < minIntervalMillis) {
+            return false;
         }
-        prefs.edit().putLong(PREF_LAST_GMS_CALL_WAKE, now).apply();
-        WakeService.start(context);
+        prefs.edit().putLong(prefKey, now).apply();
+        WakeService.start(context, callWake);
+        return true;
     }
 
     private static void postGenericNotification(Context context) {

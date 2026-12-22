@@ -37,6 +37,18 @@ import java.util.Locale;
  * push subscription is exactly the long-lived connection
  * specialUse exists for. Below API 34 the untyped start is used
  * (the manifest type is ignored there).
+ *
+ * <p>{@code START_STICKY} alone would be a lie: if Android kills
+ * the process it restarts this service with a null intent, but
+ * the Rust subscription died with the old process and nothing
+ * would ever resubscribe — a "Connected" notification over a
+ * dead subscription. So a sticky restart (null intent) launches
+ * the app like {@link WakeService} does, which restarts Rust;
+ * the supervisor then re-runs the embedded registration and
+ * calls {@link #start} again (non-null intent). Until that
+ * happens the notification honestly says "Reconnecting", and
+ * its tap target is the fallback when the background launch
+ * is refused.
  */
 public class PushWatchService extends Service {
     private static final String TAG = "aether-push";
@@ -72,6 +84,11 @@ public class PushWatchService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // Null intent = START_STICKY restart after the process
+        // was killed: this service came back but Rust (and its
+        // subscription) did not. A non-null intent is Rust
+        // itself asking for the hold, i.e. it is alive.
+        boolean stickyRestart = intent == null;
         NotificationManager manager =
                 (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         boolean bengali = "bn".equals(Locale.getDefault().getLanguage());
@@ -92,9 +109,13 @@ public class PushWatchService extends Service {
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID);
         Notification notification = builder
                 .setContentTitle("AetherMesh")
-                .setContentText(bengali
-                        ? "বার্তা ও কলের জন্য সংযুক্ত"
-                        : "Connected for messages and calls")
+                .setContentText(stickyRestart
+                        ? (bengali
+                                ? "বার্তা ও কলের জন্য আবার সংযোগ হচ্ছে…"
+                                : "Reconnecting for messages and calls…")
+                        : (bengali
+                                ? "বার্তা ও কলের জন্য সংযুক্ত"
+                                : "Connected for messages and calls"))
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setContentIntent(contentIntent)
                 .setOngoing(true)
@@ -109,12 +130,46 @@ public class PushWatchService extends Service {
             }
         } catch (Exception e) {
             Log.w(TAG, "push watch startForeground failed", e);
-            stopSelf();
+            stopSelf(startId);
+            // Not sticky: promotion was refused, so a sticky
+            // restart would only loop re-claiming a hold (and
+            // a subscription) that does not exist. The next
+            // Rust supervisor round / launch retries start().
+            return START_NOT_STICKY;
+        }
+        if (stickyRestart) {
+            // Bring Rust back so it resubscribes; without this
+            // the restarted hold guards nothing. Rust calling
+            // start() again flips the notice back to
+            // "Connected" (see class doc).
+            launchApp();
         }
         // If Android kills us anyway, come back: the whole point
         // is staying subscribed. Rust stops us explicitly when
         // the embedded registration ends.
         return START_STICKY;
+    }
+
+    /**
+     * Bring the main activity up so Rust/node restart and the
+     * embedded subscription is re-held, mirroring
+     * {@link WakeService}'s launch. Refused background launches
+     * are logged, not fatal: the "Reconnecting" notification
+     * tap is the fallback.
+     */
+    private void launchApp() {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        if (launch == null) {
+            return;
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        try {
+            startActivity(launch);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "push watch sticky-restart launch refused; "
+                    + "notification tap is the fallback", e);
+        }
     }
 
     @Override

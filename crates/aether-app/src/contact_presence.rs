@@ -733,6 +733,27 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                 });
             }
         } else {
+            // Deposit livelock fix: trigger the sealed
+            // first-contact deposit BEFORE the direct
+            // establish below when identity exchange never
+            // landed (identity not held) or the last dial
+            // did not land (still no session and no handshake
+            // in flight on a retransmit round). Previously
+            // this branch only re-dialled: a dial failure
+            // never triggered a deposit, so a CGNAT pair
+            // whose direct path cannot work re-dialled every
+            // 15 s forever and the request was never
+            // deposited. The deposit is independent of dial
+            // success; if a handshake is in flight it defers
+            // behind it and re-flags urgent (first_contact),
+            // so it still lands the moment that dial fails.
+            // Identity held + handshake in flight is the one
+            // case left to the dial alone: it may yet land,
+            // and its failure is caught by the next round.
+            if state.peer_public_identity(&peer_id).is_none() || !state.handshake_inflight(&peer_id)
+            {
+                crate::first_contact_app::request_deposit_now(state, &peer_id);
+            }
             // No ratchet yet: (re)start identity exchange +
             // handshake off the tick thread (DHT lookup can
             // block). Start a watcher thread so that once the
@@ -1348,6 +1369,13 @@ fn on_contact_outcome(
                 });
             }
             ensure_conversation(state, &conversation_id.to_string(), &peer_id);
+            // slice10 parity with accept_contact: an accept
+            // landing remotely (or crossed requests) is the
+            // same newly-accepted contact — endpoint exchange
+            // + key-watch lease must run here too, or the
+            // peer never gets our wake endpoint until some
+            // later local accept that will never come.
+            crate::push::on_contact_accepted(state, &peer_id);
             send_presence_heartbeats_to(state, &[peer_id.clone()], current_presence_state());
             // Advertise our feature set so the peer can gate
             // negotiated features honestly; their reply (on

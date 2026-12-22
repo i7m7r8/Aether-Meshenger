@@ -115,8 +115,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 /// Android package name, matching `android/AndroidManifest.xml`.
+/// Test-only parity pin: production code reads the package
+/// name from the activity over JNI, never from this constant.
+#[cfg(test)]
 pub const PACKAGE_NAME: &str = "com.aethermesh.p2p.qzkxvm";
-/// Minimum Android API level (Android 8.0).
+/// Minimum Android API level (Android 8.0). Test-only parity
+/// pin against the manifest; production SDK gates compare
+/// against the live `sdk_int`, not this floor.
+#[cfg(test)]
 pub const MIN_SDK_VERSION: i32 = 26;
 /// Target Android API level, matching `android/AndroidManifest.xml`.
 pub const TARGET_SDK_VERSION: i32 = 37;
@@ -124,6 +130,10 @@ pub const TARGET_SDK_VERSION: i32 = 37;
 /// can be told apart from other requests.
 pub const PERMISSION_REQUEST_CODE: i32 = 0x797a;
 /// Every permission declared in `android/AndroidManifest.xml`.
+/// Test-only: the parity tests compare this list against the
+/// manifest and `Cargo.toml`; production requests use the
+/// per-permission constants below.
+#[cfg(test)]
 pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
@@ -193,7 +203,9 @@ pub const CAMERA_PERMISSION: &str = "android.permission.CAMERA";
 /// Microphone, requested on demand for any call / voice note.
 pub const RECORD_AUDIO_PERMISSION: &str = "android.permission.RECORD_AUDIO";
 /// Permissions granted at install time; the app can rely on them from
-/// first launch.
+/// first launch. Test-only parity pin (see
+/// `MANIFEST_PERMISSIONS`); nothing requests these at runtime.
+#[cfg(test)]
 pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
@@ -229,14 +241,18 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     // BLUETOOTH_CONNECT is runtime/on-demand, not install-time.
     "android.permission.BLUETOOTH",
 ];
-/// File name of the encrypted-file fallback for the store key, as used
-/// by `obtain_store_key` in `src/lib.rs`.
+/// File name of the encrypted-file fallback for the store key.
+/// Test-only pin: `obtain_store_key` in `src/lib.rs` currently
+/// spells the name literally instead of using this constant.
+#[cfg(test)]
 pub const STORE_KEY_FILE_NAME: &str = "store-key.bin";
 
 /// Path of the encrypted-file fallback for the store key inside the
 /// given data directory. On Android the data directory is the
 /// app-private internal data directory, so this file is never on
-/// shared storage.
+/// shared storage. Test-only for the same reason as
+/// `STORE_KEY_FILE_NAME` above.
+#[cfg(test)]
 #[must_use]
 pub fn store_key_fallback_path(data_dir: &Path) -> PathBuf {
     data_dir.join(STORE_KEY_FILE_NAME)
@@ -1070,7 +1086,7 @@ pub fn wait_for_call_permissions(video: bool) -> bool {
     } else {
         &[RECORD_AUDIO_PERMISSION]
     };
-    wait_for_permissions(wanted)
+    wait_for_permissions(wanted, || request_call_permissions(video))
 }
 
 /// Request the microphone and wait for the decision (voice
@@ -1082,13 +1098,14 @@ pub fn wait_for_call_permissions(video: bool) -> bool {
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn wait_for_mic_permission() -> bool {
-    wait_for_permissions(&[RECORD_AUDIO_PERMISSION])
+    wait_for_permissions(&[RECORD_AUDIO_PERMISSION], request_mic_permission)
 }
 
 /// Desktop: no runtime permission model, always allowed.
 #[cfg(not(target_os = "android"))]
 #[must_use]
 pub fn wait_for_mic_permission() -> bool {
+    request_mic_permission();
     true
 }
 
@@ -1115,13 +1132,14 @@ pub fn mic_permission_granted() -> bool {
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn wait_for_camera_permission() -> bool {
-    wait_for_permissions(&[CAMERA_PERMISSION])
+    wait_for_permissions(&[CAMERA_PERMISSION], request_camera_permission)
 }
 
 /// Desktop: no runtime permission model, always allowed.
 #[cfg(not(target_os = "android"))]
 #[must_use]
 pub fn wait_for_camera_permission() -> bool {
+    request_camera_permission();
     true
 }
 
@@ -1141,7 +1159,7 @@ pub fn camera_permission_granted() -> bool {
 
 #[cfg(target_os = "android")]
 #[must_use]
-fn wait_for_permissions(wanted: &[&'static str]) -> bool {
+fn wait_for_permissions(wanted: &[&'static str], request: impl FnOnce()) -> bool {
     let Some(app) = android_app() else {
         return false;
     };
@@ -1155,7 +1173,11 @@ fn wait_for_permissions(wanted: &[&'static str]) -> bool {
         .iter()
         .map(|permission| permission_rationale(permission))
         .collect();
-    request_permissions_on_demand(wanted);
+    // The caller-supplied request fires exactly here, after
+    // the rationale snapshot above and only when something is
+    // actually missing (the early return): the fire-and-forget
+    // `request_*_permission` entry points are this step.
+    request();
     // The system permission dialog is a separate activity:
     // while it is up this activity loses window focus, and
     // focus returns when the user answers. That transition
@@ -1241,7 +1263,8 @@ fn activity_has_window_focus() -> bool {
 /// Desktop: no runtime permission model, always allowed.
 #[cfg(not(target_os = "android"))]
 #[must_use]
-pub fn wait_for_call_permissions(_video: bool) -> bool {
+pub fn wait_for_call_permissions(video: bool) -> bool {
+    request_call_permissions(video);
     true
 }
 
@@ -1833,6 +1856,11 @@ fn probe_video_file_via_vm(
 /// it, so the codec loop stops cooperatively and deletes
 /// its partial output. The poller is scoped and always
 /// joined before this returns.
+/// Test-only: production always goes through the trim-aware
+/// `transcode_video_file_trim` (the UI plan carries trim
+/// bounds, 0/0 when untrimmed); this untrimmed wrapper is
+/// kept only as the desktop-`None` contract pin below.
+#[cfg(test)]
 #[must_use]
 pub fn transcode_video_file(
     input: &Path,
@@ -1845,7 +1873,7 @@ pub fn transcode_video_file(
     transcode_video_file_trim(input, output, plan, job_id, cancel, on_progress, 0, 0)
 }
 
-/// [`transcode_video_file`] keeping only
+/// `transcode_video_file_trim` keeping only
 /// `[trim_start_us, trim_end_us)` of the source (0 end =
 /// to the end); output timestamps restart at zero.
 #[must_use]
@@ -1960,7 +1988,7 @@ fn request_video_transcode_cancel(vm: &jni::JavaVM, job_id: u64) {
     }
 }
 
-/// The JNI half of [`transcode_video_file`]: call the
+/// The JNI half of `transcode_video_file_trim`: call the
 /// static `VideoTranscoder.transcode(String, String, int,
 /// int, int, int, int, long)` and decode its
 /// `long[] {outWidth, outHeight, durationUs,
@@ -2667,6 +2695,7 @@ fn set_light_system_bars_via_vm(
 /// itself is set in Java (`org.aether.IncognitoInputView`);
 /// the constant lives here so a test pins the value the Java
 /// side must agree with.
+#[cfg(test)]
 pub const IME_FLAG_NO_PERSONALIZED_LEARNING: i32 = 0x0100_0000;
 
 /// Turn Signal-style incognito keyboard on or off by
@@ -4431,7 +4460,11 @@ pub mod slice12 {
     /// (`calls` | `messages` | `sync`), mirroring
     /// `CallPlatform.CHANNEL_GROUPS`. `None` for unknown ids:
     /// an unlisted channel is left ungrouped rather than
-    /// filed under a guess.
+    /// filed under a guess. Test-only parity pin: production
+    /// grouping is done by the Java side
+    /// (`CallPlatform.CHANNEL_GROUPS`); nothing in Rust
+    /// assigns channels to groups.
+    #[cfg(test)]
     #[must_use]
     pub fn channel_group_for(channel_id: &str) -> Option<&'static str> {
         match channel_id {
@@ -4667,6 +4700,9 @@ pub use slice12::{AudioRoute, CallPlatformEvent, CallPlatformSnapshot};
 pub const BLUETOOTH_CONNECT_PERMISSION: &str = "android.permission.BLUETOOTH_CONNECT";
 /// Legacy Bluetooth permission, install-time, capped at
 /// API 30 in the manifest (SCO routing below API 31).
+/// Test-only parity pin: install-time, so production never
+/// requests or checks it (see `bluetooth_runtime_permission`).
+#[cfg(test)]
 pub const BLUETOOTH_PERMISSION: &str = "android.permission.BLUETOOTH";
 /// First API level with the Bluetooth runtime permission.
 pub const BLUETOOTH_CONNECT_PERMISSION_SDK: i32 = 31;
@@ -6200,6 +6236,34 @@ mod tests {
         assert_eq!(
             store_key_fallback_path(data_dir),
             PathBuf::from("/data/user/0/com.aethermesh.p2p.qzkxvm/files/store-key.bin")
+        );
+    }
+
+    /// Desktop has no transcoder: the untrimmed wrapper (and
+    /// the trim path it delegates to) must report `None`,
+    /// never a fabricated output size. Production calls the
+    /// trim variant directly; this pins the wrapper contract.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn transcode_video_file_is_none_on_desktop() {
+        let plan = crate::media_quality_app::VideoTranscodePlan {
+            width: 640,
+            height: 360,
+            fps: 30,
+            video_bitrate_bps: 1_000_000,
+            audio_bitrate_bps: 96_000,
+        };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            transcode_video_file(
+                Path::new("in.mp4"),
+                Path::new("out.mp4"),
+                &plan,
+                1,
+                &cancel,
+                &|_| {},
+            ),
+            None
         );
     }
 

@@ -1121,8 +1121,11 @@ pub(crate) fn handle_frame_outcome(
     ) {
         Ok(Some(linked)) => {
             info!(
-                "key-rotation gossip linked {} -> {} ({} group(s) rewritten)",
-                linked.old_peer_id, linked.new_peer_id, linked.groups_rewritten
+                "key-rotation gossip linked {} -> {} ({} group(s) rewritten, already_applied={})",
+                linked.old_peer_id,
+                linked.new_peer_id,
+                linked.groups_rewritten,
+                linked.already_applied
             );
             GossipOutcome::Landed
         }

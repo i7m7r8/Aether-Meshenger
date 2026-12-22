@@ -589,6 +589,11 @@ pub fn outgoing_bytes_allowed(
     if media_kind != "file" || is_own_device(state, peer_id) {
         return true;
     }
+    // Parked hold-until-accept (or user-paused) for this
+    // peer: no chunk moves on any flush/deposit path.
+    if is_held(state, transfer_id, peer_id) {
+        return false;
+    }
     if let Some(entry) = get_peer(state, transfer_id, peer_id)
         && entry.direction == Direction::Outgoing
     {
@@ -1482,7 +1487,12 @@ pub fn retry_waiting_for_peer(state: &Arc<AppState>, peer_id: &str) {
                     && (entry.peer_id == peer_id
                         || entry.holders.iter().any(|h| h.peer_id == peer_id)) =>
             {
-                accept_entry(state, entry, false);
+                // Re-check the waiting book before fetching:
+                // a pause/decline landing after `load` must
+                // not restart a held download.
+                if dht_download_wanted(state, entry.offer.transfer_id) {
+                    accept_entry(state, entry, false);
+                }
             }
             _ => {}
         }

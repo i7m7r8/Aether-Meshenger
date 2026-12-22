@@ -4586,12 +4586,19 @@ export component AppWindow inherits Window {
                                 min-width: 0px;
                             }
                         }
-                        if current-chat-safety != "" || current-chat-path != "": Text {
-                            text: current-chat-safety + (current-chat-safety != "" && current-chat-path != "" ? " · " : "") + current-chat-path;
-                            font-size: 11px * Theme.font-scale;
-                            color: col-muted;
-                            overflow: elide;
-                            min-width: 0px;
+                        if current-chat-safety != "" || current-chat-path != "": HorizontalLayout {
+                            // Same inset as the security line
+                            // above, so both rows of the one
+                            // banner share a left edge.
+                            padding-left: 14px; padding-right: 14px;
+                            Text {
+                                text: current-chat-safety + (current-chat-safety != "" && current-chat-path != "" ? " · " : "") + current-chat-path;
+                                font-size: 11px * Theme.font-scale;
+                                color: col-muted;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
                         }
                         }
                         TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
@@ -4833,18 +4840,15 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        // Security pill: the same honest Rust
-                        // line as the header (verified /
-                        // unverified / group-key / saved), and
-                        // hidden entirely with no chat open —
-                        // never an unconditional E2E label.
-                        if current-chat-security-code != "": HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                height: 26px; background: col-raised; border-radius: 13px; drop-shadow-blur: 4px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000010; border-width: 1px; border-color: col-accent;
-                                Text { text: current-chat-security-text; font-size: 11px * Theme.font-scale; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
-                            }
-                        }
+                        // No security pill here: the honest Rust
+                        // security line (verified / unverified /
+                        // group-key / saved) renders exactly once,
+                        // anchored under the chat header above
+                        // (with safety number + path and
+                        // tap-to-verify). A second copy in this
+                        // centred empty state duplicated the
+                        // banner mid-screen, and its unconstrained
+                        // width overflowed both screen edges.
                         if current-chat == "": HorizontalLayout {
                             alignment: center;
                             Rectangle {
@@ -5049,7 +5053,16 @@ export component AppWindow inherits Window {
                     // ListView virtualizes: only visible message
                     // rows are instantiated.
                     msg-list := ListView {
-                        vertical-stretch: 1;
+                        // Collapse while empty: the centred
+                        // empty state above owns the stretch
+                        // then, so it (and the bottom mode
+                        // card, e.g. "Request sent / Waiting…")
+                        // anchor between header and card
+                        // instead of sharing the column with a
+                        // blank half-height list.
+                        vertical-stretch: messages.length == 0 ? 0 : 1;
+                        min-height: 0px;
+                        max-height: messages.length == 0 ? 0px : 100000px;
                         // Paged-history scroll triggers (see the
                         // root properties): mirrored locally
                         // because this ListView sits under

@@ -2070,11 +2070,13 @@ pub fn request_bundle(state: &AppState, peer_id: &str) -> bool {
         // bundle fetch is pre-session bootstrap, and a
         // direct-only fetch never lands behind CGNAT.
         Ok(bytes) => {
-            // slice2: prekey-bundle swarm purpose.
+            // Prekey bundle is pre-session messaging
+            // bootstrap, not swarm sync: Messaging purpose
+            // so Unknown/Pending peers may open it.
             state.send_envelope_with(
                 &addr,
                 &bytes,
-                aether_p2p::ChannelPurpose::SwarmSync,
+                aether_p2p::ChannelPurpose::Messaging,
                 aether_p2p::DialIntent::Background,
             ) || crate::relay_forward_app::send_bootstrap_via_relay(state, peer_id, &bytes)
         }
@@ -2196,11 +2198,12 @@ pub async fn handle_frame(
                     // timeout — the bundle response never left.
                     let direct = tokio::time::timeout(
                         Duration::from_secs(8),
-                        // slice2: bundle request swarm purpose.
+                        // Bundle response: Messaging purpose
+                        // (pre-session bootstrap, as request).
                         node.send_to_with(
                             addr,
                             &bytes,
-                            aether_p2p::ChannelPurpose::SwarmSync,
+                            aether_p2p::ChannelPurpose::Messaging,
                             aether_p2p::DialIntent::Background,
                         ),
                     )

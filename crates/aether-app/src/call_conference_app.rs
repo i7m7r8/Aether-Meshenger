@@ -228,7 +228,8 @@ mod tests {
         );
         // Expiry drops the whole window.
         assert_eq!(
-            book.replay_conversations(None, 1_350 + IN_CALL_REPLAY_WINDOW_MILLIS) // slice6-falsify-fix: past the newest entry,
+            // slice6-falsify-fix: past the newest entry.
+            book.replay_conversations(None, 1_350 + IN_CALL_REPLAY_WINDOW_MILLIS),
             Vec::<Uuid>::new()
         );
         assert!(book.is_empty());

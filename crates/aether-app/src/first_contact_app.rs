@@ -242,7 +242,13 @@ pub(crate) fn round_once(
     }
     let _guard = RoundGuard(fc);
     fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
-    state.runtime.block_on(round_with(state, fc, &**store));
+    // An urgent flag raised before this round (add contact /
+    // queued message / deposit deferred behind a dial) runs
+    // deposit-first, exactly like the production tick path.
+    let urgent = take_deposit_urgent(fc);
+    state
+        .runtime
+        .block_on(round_with(state, fc, &**store, urgent));
     // An urgent flag raised mid-round is honoured by the
     // caller's next round_once / tick, not by looping here:
     // simulation rounds are explicit and countable.
@@ -783,7 +789,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     // Event-driven deposit (add/queue/Send now) outranks
     // every cadence: deposit-first round on this tick.
     if take_deposit_urgent(fc) {
-        start_round(state);
+        start_round(state, true);
         return;
     }
     let now = now_millis();
@@ -805,7 +811,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     if now.saturating_sub(fc.last_round_millis.load(Ordering::SeqCst)) < interval {
         return;
     }
-    start_round(state);
+    start_round(state, false);
 }
 
 /// Pure cadence decision (unit-tested): burst wins while its
@@ -828,17 +834,17 @@ pub(crate) fn wake_poll(state: &Arc<AppState>) {
     // are urgent; if that policy ever changes, this caller
     // follows the registry instead of open-coding a burst.
     if !aether_p2p::wake_burst_allowed(aether_p2p::DhtValueClass::FirstContactDeposit) {
-        start_round(state);
+        start_round(state, false);
         return;
     }
     global_fc().burst_until_millis.store(
         now_millis().saturating_add(BURST_WINDOW_MILLIS),
         Ordering::SeqCst,
     );
-    start_round(state);
+    start_round(state, false);
 }
 
-fn start_round(state: &Arc<AppState>) {
+fn start_round(state: &Arc<AppState>, urgent: bool) {
     let fc = global_fc();
     // urgent-rx falsification: no concurrent takeover of a
     // stale round (races on persisted stores / double
@@ -875,11 +881,15 @@ fn start_round(state: &Arc<AppState>) {
             }
         }
         let _guard = RoundGuard(generation);
+        let mut urgent = urgent;
         loop {
-            round(&state).await;
+            round(&state, urgent).await;
             if !take_deposit_urgent(fc) {
                 break;
             }
+            // Every re-run is an urgent re-run: deposit-first,
+            // never poll/respond ahead of the deposit again.
+            urgent = true;
             fc.round_started_millis
                 .store(now_millis(), Ordering::SeqCst);
             fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
@@ -1229,7 +1239,35 @@ const ROUND_ORDER: [&str; 7] = [
     "channel_descriptors",
 ];
 
-async fn round(state: &Arc<AppState>) {
+/// Urgent round order (add contact / queued message / Send
+/// now / deposit deferred behind a failed dial): deposits
+/// FIRST. The urgent flag exists because a sender deposit
+/// must land now; running the 45 s inbox poll and 60 s
+/// pending-Respond phases ahead of it starved the very
+/// deposit the event asked for behind receiver work, so a
+/// dial failure plus a slow poll left the request undeposited
+/// for minutes. Poll/respond still run in the same round,
+/// immediately after deposits; maintenance stays last.
+const URGENT_ROUND_ORDER: [&str; 7] = [
+    "deposits",
+    "inbox_poll",
+    "pending_responds",
+    "identity_record",
+    "membership_publish",
+    "membership_fetch",
+    "channel_descriptors",
+];
+
+/// Pure ordering contract (unit-tested).
+fn round_order(urgent: bool) -> &'static [&'static str; 7] {
+    if urgent {
+        &URGENT_ROUND_ORDER
+    } else {
+        &ROUND_ORDER
+    }
+}
+
+async fn round(state: &Arc<AppState>, urgent: bool) {
     let fc = global_fc();
     let Some(dht) = rendezvous_app::dht_client(state) else {
         // urgent-rx: diagnosable, throttled (dht_client also
@@ -1242,7 +1280,7 @@ async fn round(state: &Arc<AppState>) {
         return;
     };
     let store: aether_p2p::SharedDhtStore = Arc::new(dht);
-    round_with(state, fc, &*store).await;
+    round_with(state, fc, &*store, urgent).await;
 }
 
 /// One full first-contact round against an explicit store
@@ -1253,51 +1291,62 @@ async fn round_with(
     state: &Arc<AppState>,
     fc: &FirstContactState,
     dht: &dyn aether_p2p::DhtRecordStore,
+    urgent: bool,
 ) {
-    debug_assert_eq!(ROUND_ORDER[0], "inbox_poll");
+    debug_assert_eq!(
+        round_order(urgent)[0],
+        if urgent { "deposits" } else { "inbox_poll" }
+    );
     // Every phase is time-bounded: an unbounded sequential
     // round (per-peer membership fetches, chunk publishes)
     // starved deposits/poll for minutes and coalesced
     // urgent triggers behind it.
-    let phase = |name: &'static str, secs: u64| (name, Duration::from_secs(secs));
-    for (name, bound) in [phase("inbox_poll", 45)] {
-        if tokio::time::timeout(bound, poll_and_ingest(state, fc, dht))
+    // Sender/receiver head phases in contract order:
+    // urgent rounds deposit first (see URGENT_ROUND_ORDER),
+    // cadence rounds poll/respond first (see ROUND_ORDER).
+    for name in round_order(urgent)[..3].iter().copied() {
+        let timed_out = match name {
+            "inbox_poll" => {
+                tokio::time::timeout(Duration::from_secs(45), poll_and_ingest(state, fc, dht))
+                    .await
+                    .is_err()
+            }
+            "pending_responds" => tokio::time::timeout(
+                Duration::from_secs(60),
+                drive_pending_responds(state, fc, dht),
+            )
             .await
-            .is_err()
-        {
+            .is_err(),
+            _ => {
+                // urgent-rx: expire stale pending handshakes
+                // and clear their deposit state so a fresh
+                // deposit re-drives this same round instead
+                // of a dead pending winning glare /
+                // suppressing initiation forever.
+                for peer_id in state.session.expire_stale_pending_handshakes() {
+                    warn!(
+                        "first-contact pending handshake for {peer_id} expired; re-driving fresh"
+                    );
+                    state.clear_handshake_inflight(&peer_id);
+                    // Keep a glare back-deposit marker for
+                    // recreation in drive_pending_deposits
+                    // below: a PendingIncoming / never-added
+                    // glare winner is not in the ordinary
+                    // create loop, so clearing it lost the
+                    // deposit.
+                    clear_deposit(state, fc, &peer_id, true);
+                }
+                tokio::time::timeout(
+                    Duration::from_secs(120),
+                    drive_pending_deposits(state, fc, dht),
+                )
+                .await
+                .is_err()
+            }
+        };
+        if timed_out {
             warn!("first-contact round phase {name} timed out; continuing");
         }
-    }
-    if tokio::time::timeout(
-        Duration::from_secs(60),
-        drive_pending_responds(state, fc, dht),
-    )
-    .await
-    .is_err()
-    {
-        warn!("first-contact round phase pending_responds timed out; continuing");
-    }
-    // urgent-rx: expire stale pending handshakes and clear
-    // their deposit state so a fresh deposit re-drives this
-    // same round instead of a dead pending winning glare /
-    // suppressing initiation forever.
-    for peer_id in state.session.expire_stale_pending_handshakes() {
-        warn!("first-contact pending handshake for {peer_id} expired; re-driving fresh");
-        state.clear_handshake_inflight(&peer_id);
-        // Keep a glare back-deposit marker for recreation
-        // in drive_pending_deposits below: a PendingIncoming
-        // / never-added glare winner is not in the ordinary
-        // create loop, so clearing it lost the deposit.
-        clear_deposit(state, fc, &peer_id, true);
-    }
-    if tokio::time::timeout(
-        Duration::from_secs(120),
-        drive_pending_deposits(state, fc, dht),
-    )
-    .await
-    .is_err()
-    {
-        warn!("first-contact round phase deposits timed out; next round continues");
     }
     for (name, bound) in [
         ("identity_record", 60u64),
@@ -2285,7 +2334,12 @@ async fn recreate_glare_deposit(
             // not an attempt, so clear it — recreation
             // retries next round once the marker clears,
             // not 30 s after the dial already failed.
+            // Re-flag urgent for the same reason as
+            // `deferred_behind_dial`: dial failure alone
+            // never re-triggers the deposit, so without
+            // this the recreation waited out the cadence.
             clear_create_throttle(fc, peer_id);
+            flag_deposit_urgent(fc);
             return;
         }
         let Some(claim) = claim_deposit_pending(fc, peer_id, now) else {
@@ -2505,6 +2559,19 @@ async fn create_deposits_for_peer(
     });
     if deferred_behind_dial {
         clear_create_throttle(fc, peer_id);
+        // Deposit livelock fix: the urgent event that drove
+        // this round was already consumed, and a dial failure
+        // never re-triggers a deposit by itself — without
+        // re-flagging, the deferred deposit waited for the
+        // next cadence round (minutes) after the dial died,
+        // and each cadence round that again found a fresh
+        // dial in flight deferred it again. Re-flag urgent
+        // so the round loop re-runs deposit-first at once;
+        // the re-run defers again (before any DHT fetch)
+        // while the handshake is genuinely in flight and
+        // creates the deposit the moment the marker clears
+        // (dial failure) or expires, with no throttle stamp.
+        flag_deposit_urgent(fc);
     }
 }
 
@@ -4990,6 +5057,17 @@ mod tests {
         assert!(pos("deposits") < pos("channel_descriptors"));
         assert_eq!(ROUND_ORDER.len(), 7);
         assert_eq!(ROUND_ORDER[6], "channel_descriptors");
+        // Urgent rounds deposit FIRST: the event (add
+        // contact / queued message / deferred-behind-dial
+        // re-flag) must not queue behind poll/respond.
+        assert_eq!(round_order(true)[0], "deposits");
+        assert_eq!(round_order(false), &ROUND_ORDER);
+        let upos = |step: &str| URGENT_ROUND_ORDER.iter().position(|s| *s == step).unwrap();
+        assert!(upos("deposits") < upos("inbox_poll"));
+        assert!(upos("deposits") < upos("pending_responds"));
+        assert!(upos("pending_responds") < upos("identity_record"));
+        assert_eq!(URGENT_ROUND_ORDER.len(), 7);
+        assert_eq!(URGENT_ROUND_ORDER[6], "channel_descriptors");
     }
 
     /// Respond stored-nowhere retries fast; stored-once at

@@ -8,9 +8,10 @@
 //! into a different claim. The surfaces migrated here (retry
 //! chip / session blocker, the main per-page error lines via
 //! `show_error`, the connectivity banner and the global queued
-//! surface) instead carry a typed [`UiError`] /
-//! [`StatusCause`]: a stable machine code, whether retrying can
-//! help, the one action the user can take, and exhaustive EN/BN
+//! surface) instead carry a typed [`UiError`] (the
+//! `StatusCause` alias in tests): a stable machine code,
+//! whether retrying can help, the one action the user can
+//! take, and exhaustive EN/BN
 //! arms — adding a variant without both translations does not
 //! compile. Legacy free-text errors still arriving at
 //! `show_error` are classified once at that boundary
@@ -236,22 +237,37 @@ pub(crate) fn plural(
 /// surfaces read `S.<key>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringKey {
+    // Connectivity / empty-state / captions copy is rendered
+    // by Slint (`ui/strings.slint`) in production; these keys
+    // are test-only parity pins tying the Rust table to the
+    // Slint table. Only the queue keys below are read by
+    // production Rust (`QueueCounts::summary`).
+    #[cfg(test)]
     ConnDeviceOffline,
+    #[cfg(test)]
     ConnDhtUnreachable,
+    #[cfg(test)]
     ConnPeerOffline,
+    #[cfg(test)]
     ConnOnline,
     QueueLocal,
     QueueMailbox,
     QueueRelay,
     QueueWaitingTitle,
+    #[cfg(test)]
     EmptyStories,
+    #[cfg(test)]
     EmptyStoriesHint,
+    #[cfg(test)]
     EmptyCallsAction,
+    #[cfg(test)]
     CaptionsUnavailable,
 }
 
 impl StringKey {
     /// The `strings.slint` property name for this key.
+    /// Test-only: the parity test is its only caller.
+    #[cfg(test)]
     pub(crate) const fn slint_name(self) -> &'static str {
         match self {
             Self::ConnDeviceOffline => "conn-device-offline",
@@ -269,7 +285,8 @@ impl StringKey {
         }
     }
 
-    /// Every key, for the parity test and future extraction.
+    /// Every key, for the parity test. Test-only.
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 12] = [
         Self::ConnDeviceOffline,
         Self::ConnDhtUnreachable,
@@ -290,29 +307,37 @@ impl StringKey {
 /// match: a new key without both locales does not compile.
 pub(crate) const fn localized(key: StringKey, bn: bool) -> &'static str {
     let (en, bn_text) = match key {
+        #[cfg(test)]
         StringKey::ConnDeviceOffline => (
             "■ Device offline — messages stay queued on this phone",
             "■ ডিভাইস অফলাইন — বার্তা এই ফোনেই অপেক্ষমাণ থাকবে",
         ),
+        #[cfg(test)]
         StringKey::ConnDhtUnreachable => (
             "▲ DHT unreachable — direct delivery may still work",
             "▲ DHT পাওয়া যাচ্ছে না — সরাসরি পাঠানো তবু চলতে পারে",
         ),
+        #[cfg(test)]
         StringKey::ConnPeerOffline => (
             "○ Peer offline — queued messages deliver when they return",
             "○ পিয়ার অফলাইন — অপেক্ষমাণ বার্তা তারা ফিরলেই পৌঁছবে",
         ),
+        #[cfg(test)]
         StringKey::ConnOnline => ("● Online", "● অনলাইন"),
         StringKey::QueueLocal => ("{n} waiting on this device", "{n}টি এই ডিভাইসে অপেক্ষমাণ"),
         StringKey::QueueMailbox => ("{n} on DHT mailbox", "{n}টি DHT mailbox-এ"),
         StringKey::QueueRelay => ("{n} waiting for peer relay", "{n}টি পিয়ার রিলের অপেক্ষায়"),
         StringKey::QueueWaitingTitle => ("Waiting to send", "পাঠানোর অপেক্ষায়"),
+        #[cfg(test)]
         StringKey::EmptyStories => ("No stories yet", "এখনো কোনো স্টোরি নেই"),
+        #[cfg(test)]
         StringKey::EmptyStoriesHint => (
             "Stories from your contacts will show here for 24 hours. Add your own to start.",
             "যোগাযোগদের স্টোরি এখানে ২৪ ঘণ্টা দেখা যাবে। নিজেরটা যোগ করে শুরু করুন।",
         ),
+        #[cfg(test)]
         StringKey::EmptyCallsAction => ("Start a call", "কল শুরু করুন"),
+        #[cfg(test)]
         StringKey::CaptionsUnavailable => (
             "Captions are not available — this device does not transcribe speech",
             "ক্যাপশন উপলব্ধ নয় — এই ডিভাইস কথা লেখায় বদলায় না",
@@ -366,8 +391,15 @@ impl UiAction {
 /// shape of the explanation they owe the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UiError {
+    // Connectivity causes: the production banner is Slint
+    // text keyed by `Connectivity::code`; these typed causes
+    // are exercised only by the connectivity tests, so they
+    // are test-only rather than dead production variants.
+    #[cfg(test)]
     DeviceOffline,
+    #[cfg(test)]
     DhtUnreachable,
+    #[cfg(test)]
     PeerOffline,
     NoCandidate,
     IdentityDialFailed,
@@ -417,6 +449,9 @@ pub(crate) enum UiError {
 }
 
 /// Alias: status surfaces share the typed-cause shape.
+/// Test-only: its only production-shaped user was
+/// `Connectivity::cause`, itself test-only (see there).
+#[cfg(test)]
 pub(crate) type StatusCause = UiError;
 
 impl UiError {
@@ -424,8 +459,11 @@ impl UiError {
     /// Never rename a shipped code.
     pub(crate) fn code(&self) -> Cow<'_, str> {
         Cow::Borrowed(match self {
+            #[cfg(test)]
             Self::DeviceOffline => "DEVICE_OFFLINE",
+            #[cfg(test)]
             Self::DhtUnreachable => "DHT_UNREACHABLE",
+            #[cfg(test)]
             Self::PeerOffline => "PEER_OFFLINE",
             Self::NoCandidate => "NO_CANDIDATE",
             Self::IdentityDialFailed => "IDENTITY_DIAL_FAILED",
@@ -467,10 +505,9 @@ impl UiError {
     /// Whether retrying the same operation can plausibly help.
     pub(crate) const fn retryable(&self) -> bool {
         match self {
-            Self::DeviceOffline
-            | Self::DhtUnreachable
-            | Self::PeerOffline
-            | Self::NoCandidate
+            #[cfg(test)]
+            Self::DeviceOffline | Self::DhtUnreachable | Self::PeerOffline => true,
+            Self::NoCandidate
             | Self::IdentityDialFailed
             | Self::HandshakeDialFailed
             | Self::RelayNoCandidate
@@ -513,9 +550,11 @@ impl UiError {
     /// The one action offered alongside this cause.
     pub(crate) const fn action(&self) -> UiAction {
         match self {
+            #[cfg(test)]
             Self::DeviceOffline | Self::DhtUnreachable => UiAction::CheckConnection,
-            Self::PeerOffline
-            | Self::HandshakeWaiting
+            #[cfg(test)]
+            Self::PeerOffline => UiAction::WaitForPeer,
+            Self::HandshakeWaiting
             | Self::IdentityWaiting
             | Self::ContactPending
             | Self::DepositPublishing
@@ -556,11 +595,17 @@ impl UiError {
     /// Human explanation, exhaustive EN/BN arms.
     pub(crate) fn message(&self, bn: bool) -> Cow<'_, str> {
         Cow::Borrowed(match (self, bn) {
+            #[cfg(test)]
             (Self::DeviceOffline, false) => "This device is offline",
+            #[cfg(test)]
             (Self::DeviceOffline, true) => "এই ডিভাইস অফলাইন",
+            #[cfg(test)]
             (Self::DhtUnreachable, false) => "The public DHT cannot be reached",
+            #[cfg(test)]
             (Self::DhtUnreachable, true) => "পাবলিক DHT পাওয়া যাচ্ছে না",
+            #[cfg(test)]
             (Self::PeerOffline, false) => "The peer is offline",
+            #[cfg(test)]
             (Self::PeerOffline, true) => "পিয়ার অফলাইন",
             (Self::NoCandidate, false) => "no DHT address for peer",
             (Self::NoCandidate, true) => "peer-এর DHT address পাওয়া যায়নি",
@@ -717,6 +762,11 @@ impl Connectivity {
     }
 
     /// Banner text: shape glyph + words, never colour alone.
+    /// Test-only parity pin: production paints the banner in
+    /// Slint from [`Connectivity::code`]
+    /// (`ConnectivityBanner` in `ui/components.slint`), so no
+    /// production Rust caller reads this text.
+    #[cfg(test)]
     pub(crate) const fn banner(self, bn: bool) -> &'static str {
         match self {
             Self::Online => localized(StringKey::ConnOnline, bn),
@@ -726,6 +776,9 @@ impl Connectivity {
         }
     }
 
+    /// Typed cause for this state. Test-only, for the same
+    /// reason as [`Connectivity::banner`].
+    #[cfg(test)]
     pub(crate) const fn cause(self) -> Option<StatusCause> {
         match self {
             Self::Online => None,
@@ -805,6 +858,9 @@ impl ConnectivityDebouncer {
         self.shown
     }
 
+    /// Currently shown state. Test-only: production uses
+    /// the return value of [`ConnectivityDebouncer::observe`].
+    #[cfg(test)]
     pub(crate) const fn shown(&self) -> Connectivity {
         self.shown
     }
@@ -934,11 +990,14 @@ pub(crate) fn presence_shape_label(known: bool, online: bool, bn: bool) -> Strin
 /// (41px at 360px) and the inset composer field inside
 /// its >=48px whole-pill focus surface; both are pinned
 /// by the audit test below.
+#[cfg(test)]
 pub(crate) const TOUCH_TARGET_MIN_PX: u32 = 48;
 
 /// Whether a hit area meets the floor or is a documented
-/// exemption. Used by the audit test over the component
-/// geometry constants.
+/// exemption. Test-only: used by the audit test over the
+/// component geometry constants; production hit areas are
+/// Slint geometry, not Rust-computed.
+#[cfg(test)]
 pub(crate) const fn touch_target_ok(width_px: u32, height_px: u32, exempt: bool) -> bool {
     exempt || (width_px >= TOUCH_TARGET_MIN_PX && height_px >= TOUCH_TARGET_MIN_PX)
 }

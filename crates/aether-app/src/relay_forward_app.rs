@@ -1919,12 +1919,10 @@ fn inner_frame_purpose(payload: &[u8]) -> aether_p2p::ChannelPurpose {
     }
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload)
         && let Some(kind) = value.get("kind").and_then(|kind| kind.as_str())
-        && matches!(
-            kind,
-            crate::rendezvous_app::BUNDLE_REQUEST_KIND
-                | crate::rendezvous_app::BUNDLE_RESPONSE_KIND
-                | crate::group_dag_app::DAG_SYNC_KIND
-        )
+        // Prekey-bundle kinds fall through to Messaging
+        // below (pre-session bootstrap); only DAG sync
+        // is SwarmSync.
+        && kind == crate::group_dag_app::DAG_SYNC_KIND
     {
         return aether_p2p::ChannelPurpose::SwarmSync;
     }

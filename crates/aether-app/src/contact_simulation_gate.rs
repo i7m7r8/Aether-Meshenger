@@ -41,7 +41,6 @@ use crate::{
 #[derive(Default)]
 struct DialCapture {
     rx: Option<tokio::sync::mpsc::Receiver<NodeRequest>>,
-    total: usize,
     handshake: usize,
     custom_frames: Vec<(String, Uuid, CustomFrame)>,
 }
@@ -50,7 +49,6 @@ impl DialCapture {
     fn drain(&mut self) {
         let Some(rx) = self.rx.as_mut() else { return };
         while let Ok(request) = rx.try_recv() {
-            self.total += 1;
             match request {
                 NodeRequest::SendHandshake { .. } => self.handshake += 1,
                 NodeRequest::SendCustom {
@@ -780,4 +778,73 @@ fn sim_gate_respond_keeper_stored_nowhere_retries_then_completes() {
     accept_via_deposit(&mut b, &mut a, &store);
     assert_eq!(a.contact_state(&b_id), Some(ContactState::Accepted));
     assert_eq!(b.contact_state(&a_id), Some(ContactState::Accepted));
+}
+
+// Resend re-arm variant: a deposit create attempt that
+// found no identity record stamps the 30 s create
+// throttle; a cadence round inside that window creates
+// nothing even after the peer publishes. The 15 s resend
+// tick (`contact_presence::resend_pending_requests`)
+// re-arms the deposit via `request_deposit_now` when a
+// pending request still has no session — here its
+// per-instance twin `request_deposit_now_in`, since the
+// production call targets the process-global state and
+// cannot drive a simulated instance. The re-arm must
+// clear the throttle so the very next round creates the
+// deposit, with no simulated time passage.
+#[test]
+fn sim_gate_resend_rearm_clears_create_throttle_and_deposit_lands() {
+    let (_fake, store) = shared_store();
+    let mut a = Instance::new();
+    let mut b = Instance::new();
+    let (a_id, b_id) = (a.peer_id(), b.peer_id());
+    add_contact(&a.state, &b.invite(), "B").expect("A adds B by invite");
+    a.dial.drain();
+
+    // B has published nothing yet: A's first cadence round
+    // attempts the deposit, the identity fetch finds no
+    // record, and the attempt stamps the create throttle.
+    first_contact_app::round_once(&a.state, &a.fc, &store);
+    a.dial.drain();
+    assert!(
+        !first_contact_app::deposit_active_in(&a.fc, &b_id),
+        "no deposit while B's identity record is absent"
+    );
+
+    // B comes online and publishes its identity record.
+    // A's next cadence round is still inside the create
+    // throttle, so it creates nothing — the window the
+    // resend tick exists to close.
+    b.round(&store, &a_id);
+    first_contact_app::round_once(&a.state, &a.fc, &store);
+    a.dial.drain();
+    assert!(
+        !first_contact_app::deposit_active_in(&a.fc, &b_id),
+        "cadence round inside the create throttle creates nothing"
+    );
+
+    // Resend re-arm, then the next round must create the
+    // deposit at once.
+    first_contact_app::request_deposit_now_in(&a.fc, &a.state, &b_id);
+    first_contact_app::round_once(&a.state, &a.fc, &store);
+    a.dial.drain();
+    assert!(
+        first_contact_app::deposit_active_in(&a.fc, &b_id),
+        "resend re-arm must clear the throttle and create the deposit"
+    );
+
+    let rounds = drive(&mut a, &mut b, &store, 16, |a, b| {
+        b.contact_state(&a_id) == Some(ContactState::PendingIncoming)
+            && a.has_session(&b_id)
+            && b.has_session(&a_id)
+    });
+    assert_eq!(
+        b.contact_state(&a_id),
+        Some(ContactState::PendingIncoming),
+        "re-armed deposit must surface the request (rounds={rounds})"
+    );
+    assert!(
+        a.has_session(&b_id) && b.has_session(&a_id),
+        "Respond must complete both sessions after the re-armed deposit"
+    );
 }
