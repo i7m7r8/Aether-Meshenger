@@ -231,7 +231,7 @@ jobs:
       # Direct sdkmanager install (proven in the yzchat tree): do NOT
       # use android-actions/setup-android here.
       - name: Cache Android NDK, build-tools and platform
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
@@ -273,7 +273,7 @@ jobs:
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
       - name: Cache cargo-ndk and cargo-apk2 binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/bin/cargo-ndk
