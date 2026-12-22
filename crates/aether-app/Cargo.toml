@@ -173,7 +173,7 @@ libc = "0.2"
 # cargo-apk2 still needs them for the build. Keep the two in sync.
 [package.metadata.android]
 package = "com.aethermesh.p2p.qzkxvm"
-build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+build_targets = ["aarch64-linux-android"]
 manifest_override = "android/AndroidManifest.xml"
 # Java sources compiled into DEX by cargo-apk2 (no Gradle/Kotlin):
 # the foreground call service and the MediaProjection capture

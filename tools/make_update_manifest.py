@@ -16,10 +16,11 @@ client falls back to English).
 import hashlib
 import json
 import os
+import re
 import sys
 
 REPO = "i7m7r8/Aether-Meshenger"
-ABIS = ("arm64-v8a", "armeabi-v7a", "x86_64")
+ABIS = ("arm64-v8a",)
 
 
 def sha256(path):
@@ -52,9 +53,12 @@ def main(argv):
         sums.append(f"{sha256(path)}  {name}")
         if not name.endswith(".apk"):
             continue
-        abi = next((a for a in ABIS if a in name), None)
-        if abi is None:
-            continue
+        m = re.search(r"-(arm64-v8a|armeabi-v7a|x86_64|x86|universal)\.apk$", name)
+        if m is None:
+            raise SystemExit(f"APK {name} has no recognised ABI suffix; refusing silent drop")
+        abi = m.group(1)
+        if any(a["abi"] == abi for a in assets):
+            raise SystemExit(f"duplicate ABI asset {abi}")
         entry = {
             "abi": abi,
             "file": name,
