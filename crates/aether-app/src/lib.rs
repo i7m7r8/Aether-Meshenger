@@ -1839,6 +1839,17 @@ pub struct ExtraSettings {
     /// direct connections).
     #[serde(default)]
     pub proxy_link: String,
+    /// Optional explicit TLS SNI override for the upstream
+    /// proxy above. Empty = the SNI from the proxy link (or
+    /// the proxy host when the link has none). When set it
+    /// replaces the link SNI in the exit forwarder; it has
+    /// no effect without a proxy link. Validated as a DNS
+    /// hostname on save (`mesh_vpn_app::validate_sni_override`)
+    /// and again when the exit config is built, so a corrupt
+    /// persisted value is an explicit error, never silently
+    /// sent or silently dropped.
+    #[serde(default)]
+    pub proxy_sni: String,
     /// One-time migration marker for the default-on mesh
     /// exit settings (see [`load_extra_settings`]).
     #[serde(default)]
@@ -3301,6 +3312,7 @@ impl Default for ExtraSettings {
             use_exit_node: true,
             exit_peer_id: String::new(),
             proxy_link: String::new(),
+            proxy_sni: String::new(),
             mesh_exit_defaults_migrated: true,
         }
     }
@@ -4607,7 +4619,6 @@ type PeerTypingMap = HashMap<Uuid, HashMap<String, (String, TypingAction, std::t
 /// stale handler (warm PC, previous call, group primary)
 /// so its writes can never poison the live session.
 /// `load` keeps the relay tap's read working unchanged.
-#[allow(dead_code)] // slice6-falsify-fix: slot API
 pub(crate) struct OwnedBoolFlag {
     inner: Mutex<Arc<AtomicBool>>,
 }
@@ -4619,9 +4630,6 @@ impl OwnedBoolFlag {
     }
     pub(crate) fn load(&self, ordering: Ordering) -> bool {
         self.current().load(ordering)
-    }
-    pub(crate) fn store(&self, value: bool, ordering: Ordering) {
-        self.current().store(value, ordering);
     }
     pub(crate) fn current(&self) -> Arc<AtomicBool> {
         self.inner
@@ -4641,7 +4649,6 @@ impl OwnedBoolFlag {
 }
 /// slice6-falsify-fix: transport-axis twin of
 /// [`OwnedBoolFlag`] (0 Live / 1 Reconnecting / 2 Dead).
-#[allow(dead_code)] // slice6-falsify-fix: slot API
 pub(crate) struct OwnedU8Flag {
     inner: Mutex<Arc<AtomicU8>>,
 }
@@ -4651,11 +4658,9 @@ impl OwnedU8Flag {
             inner: Mutex::new(Arc::new(AtomicU8::new(0))),
         }
     }
+    #[cfg(test)]
     pub(crate) fn load(&self, ordering: Ordering) -> u8 {
         self.current().load(ordering)
-    }
-    pub(crate) fn store(&self, value: u8, ordering: Ordering) {
-        self.current().store(value, ordering);
     }
     pub(crate) fn current(&self) -> Arc<AtomicU8> {
         self.inner
@@ -5598,7 +5603,7 @@ impl AppState {
             now,
             Some(authored_millis),
         );
-        let candidates: Vec<_> = found
+        let mut candidates: Vec<_> = found
             .ip_addrs()
             .copied()
             .map(|a| {
@@ -5609,6 +5614,15 @@ impl AppState {
                 )
             })
             .collect();
+        // Persisted provenanced candidates (LAN/invite/
+        // observed) survive a DHT refresh: merge, never let
+        // one signed-record answer evict them from the store
+        // or from the dial address below.
+        for persisted in self.peer_candidates(peer_id) {
+            if !candidates.iter().any(|c| c.addr == persisted.addr) {
+                candidates.push(persisted);
+            }
+        }
         let addr = match self.peer_addr(peer_id) {
             Some(known) => {
                 let mut merged = iroh::EndpointAddr::new(found.id);
@@ -5628,6 +5642,12 @@ impl AppState {
             }
             None => found,
         };
+        let mut addr = addr;
+        for candidate in &candidates {
+            if !addr.ip_addrs().any(|a| *a == candidate.addr) {
+                addr = addr.with_ip_addr(candidate.addr);
+            }
+        }
         // dial-p0: found set is a signed-record claim,
         // aged from its authored timestamp, not lookup.
         self.remember_peer_candidates(peer_id, &addr, candidates);
@@ -6793,9 +6813,15 @@ async fn send_public_identity_async(
 ) -> bool {
     match identity_exchange_bytes(state) {
         Ok(bytes) => {
+            // User intent, not background: this reply is
+            // step zero of first contact and the requester
+            // just proved itself awake by reaching us, so a
+            // stale reconnect backoff from an earlier failed
+            // dial must not park it (`send_to` respected
+            // backoff and the exchange never completed).
             let direct = tokio::time::timeout(
                 std::time::Duration::from_secs(8),
-                node.send_to(addr.clone(), &bytes),
+                node.send_to_user(addr.clone(), &bytes),
             )
             .await
             .is_ok_and(|result| result.is_ok());
@@ -9804,6 +9830,7 @@ pub fn delete_contact_and_chat(state: &AppState, peer_id: &str) -> anyhow::Resul
     state.store.delete_contact(peer_id)?;
     for conversation in state.store.list_conversations()? {
         if conversation.kind == "direct" && conversation.members.contains(&peer_id.to_string()) {
+            linked_devices_app::note_conversation_deleted(state, &conversation.id.to_string());
             state.store.delete_conversation(&conversation.id)?;
         }
     }
@@ -17638,6 +17665,7 @@ fn bind_node_network(
     )
 }
 
+#[cfg(test)]
 fn bind_node_cached(
     runtime: &tokio::runtime::Handle,
     settings: &SettingsRecord,
@@ -20638,6 +20666,53 @@ pub(crate) fn has_live_call(state: &AppState) -> bool {
         .is_ok_and(|guard| guard.as_ref().is_some_and(CallSession::is_live))
 }
 
+/// slice6-call: the whole call surface is busy — a live
+/// 1:1, a ringing/waiting 1:1 offer, or a live/ringing/
+/// waiting group call. Dialling across kinds used to check
+/// only the same kind (a 1:1 dial ignored a live group
+/// call and overwrote its pipeline/peer connection; a
+/// group dial ignored a ringing invite), so both dial
+/// paths and both readiness reports share this one fact.
+/// Expired offers/invites do not block: the poll sweeps
+/// them as missed. `exclude_live_group` is only for
+/// detach-to-1:1 preflight, where the live group session
+/// is the call being left, not a second call;
+/// `exclude_pending_group_invite` is only for joining
+/// that invite, which must not count itself as busy.
+pub(crate) fn call_surface_busy(state: &AppState, exclude_live_group: bool) -> bool {
+    call_surface_busy_excluding(state, exclude_live_group, false)
+}
+
+pub(crate) fn call_surface_busy_excluding(
+    state: &AppState,
+    exclude_live_group: bool,
+    exclude_pending_group_invite: bool,
+) -> bool {
+    let now = now_millis();
+    let ring_timeout = settings_profile_app::ring_timeout_millis(state);
+    has_live_call(state)
+        || state.pending_call_offer.lock().is_ok_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|offer| !offer.is_expired_after(now, ring_timeout))
+        })
+        || state.waiting_call_offer.lock().is_ok_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|offer| !offer.is_expired_after(now, ring_timeout))
+        })
+        || state.group_call.lock().is_ok_and(|manager| {
+            (!exclude_live_group && manager.is_active())
+                || (!exclude_pending_group_invite
+                    && manager
+                        .pending_invite()
+                        .is_some_and(|invite| !invite.is_expired(now)))
+                || manager
+                    .waiting_invite()
+                    .is_some_and(|invite| !invite.is_expired(now))
+        })
+}
+
 /// Whether `peer_id` is the peer of the live 1:1 call (the
 /// one the stored peer connection belongs to). The call
 /// itself is keyed by the dialled identity; when a linked
@@ -22435,13 +22510,16 @@ fn detach_group_call_locally(state: &Arc<AppState>) {
     // exactly as it was (the rollback the old sequence
     // could not do after ending it).
     let peer_addr = call_peer_addr(state, &peer_id);
-    let readiness = call_readiness(
+    // Preflight excludes the live group session itself
+    // (it is being left); any other call surface blocks.
+    let readiness = call_readiness_with_busy(
         state,
         &peer_id,
         kind,
         peer_addr.is_some(),
         peer_addr.is_none(),
         false,
+        call_surface_busy(state, true),
     );
     if readiness.blocker.is_some() {
         release_claim(state);
@@ -23015,6 +23093,32 @@ async fn handle_incoming_frame(
     {
         warn!("dropped frame from blocked/banned peer {}", frame.peer);
         return FrameOutcome::Ignored;
+    }
+    // Inbound proof-of-life as dial intent, tightly gated:
+    // a Messaging frame (identity / handshake / ratchet /
+    // contact) from an accepted contact, or from a peer we
+    // ourselves sent a contact request to
+    // (PendingOutgoing), proves that peer awake right now,
+    // so background plumbing for them (queued flush,
+    // receipts, presence) forces past a stale reconnect
+    // backoff for the intent window instead of parking
+    // behind it. Strangers and pending-incoming /
+    // declined requesters get no mark: they must not be
+    // able to make us dial past backoff (battery / presence
+    // leak) by sending a frame. Bulk/relay/swarm/call
+    // purposes are excluded, so chunk floods never pay the
+    // contact check or refresh the mark.
+    if frame.purpose == aether_p2p::ChannelPurpose::Messaging {
+        let peer_id = frame.peer.to_string();
+        let pending_outgoing = state.contact_book.lock().is_ok_and(|book| {
+            matches!(
+                book.state(&peer_id),
+                Some(aether_messaging::contact::ContactState::PendingOutgoing)
+            )
+        });
+        if pending_outgoing || peer_is_accepted_contact(state, &peer_id) {
+            node.note_user_intent(frame.peer);
+        }
     }
     // Peer-relay frames route by magic prefix before any JSON
     // or ratchet path; live relay-encounter frames by kind tag.
@@ -35171,12 +35275,20 @@ fn slice12_push_snapshot(app: &AppWindow, state: &Arc<AppState>) {
             pip_aspect_width: 0,
             pip_aspect_height: 0,
         })
-    } else if let Some((host_id, group_id)) = state.group_call.lock().ok().and_then(|manager| {
-        manager
-            .pending_invite()
-            .filter(|invite| !invite.is_expired(now_millis()))
-            .map(|invite| (invite.host_id.clone(), invite.group_id))
-    }) {
+    } else if let Some((host_id, group_id, invite_video)) =
+        state.group_call.lock().ok().and_then(|manager| {
+            manager
+                .pending_invite()
+                .filter(|invite| !invite.is_expired(now_millis()))
+                .map(|invite| {
+                    (
+                        invite.host_id.clone(),
+                        invite.group_id,
+                        invite.call_kind == aether_media::GroupCallKind::Video,
+                    )
+                })
+        })
+    {
         // Ringing group invite: same Telecom ringing surface
         // as 1:1 (answer/decline route to the group invite
         // through accept/decline_pending_call).
@@ -35188,7 +35300,7 @@ fn slice12_push_snapshot(app: &AppWindow, state: &Arc<AppState>) {
             label: title,
             state_code: platform::TELECOM_RINGING,
             cause_code: 0,
-            video: false,
+            video: invite_video,
             incoming: true,
             muted: false,
             proximity: false,
@@ -35199,7 +35311,17 @@ fn slice12_push_snapshot(app: &AppWindow, state: &Arc<AppState>) {
             pip_aspect_width: 0,
             pip_aspect_height: 0,
         })
-    } else if let Some(call) = state.call.lock().ok().and_then(|guard| guard.clone()) {
+    } else if let Some(call) = state
+        .call
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        // slice6-call: a retained terminal 1:1 outcome must
+        // not shadow a live group call (sync_call_ui fixed
+        // the same ordering for the screen; Telecom/PiP/
+        // proximity kept reporting the dead 1:1).
+        .filter(|call| call.is_live() || group_call_app::group_call_ui_state(state).is_none())
+    {
         let (state_code, cause_code) = platform::telecom_state_for(
             call.state,
             call.direction,
@@ -35258,12 +35380,21 @@ fn slice12_push_snapshot(app: &AppWindow, state: &Arc<AppState>) {
         Some(crate::android::CallPlatformSnapshot {
             call_id: slice12_group_call_id(&group),
             label: tr(state, "Group call", "গ্রুপ কল").to_string(),
-            state_code: platform::TELECOM_ACTIVE,
+            // No leg connected yet is dialling, never
+            // ACTIVE: Telecom/headset must not claim a
+            // connected group call while every leg is
+            // still ringing/connecting.
+            state_code: if group.any_leg_connected {
+                platform::TELECOM_ACTIVE
+            } else {
+                platform::TELECOM_DIALING
+            },
             cause_code: 0,
             video,
             incoming: false,
             muted: group.local_muted,
-            proximity: platform::proximity_wanted(video, true, speakerphone, selected_kind),
+            proximity: group.any_leg_connected
+                && platform::proximity_wanted(video, true, speakerphone, selected_kind),
             pip_video: false,
             mute_label,
             unmute_label,
@@ -36270,15 +36401,27 @@ fn call_readiness(
     route_lookup_exhausted: bool,
     session_setup_attempted: bool,
 ) -> call_readiness_app::ReadinessReport {
+    call_readiness_with_busy(
+        state,
+        peer_id,
+        kind,
+        has_known_addr,
+        route_lookup_exhausted,
+        session_setup_attempted,
+        call_surface_busy(state, false),
+    )
+}
+
+fn call_readiness_with_busy(
+    state: &AppState,
+    peer_id: &str,
+    kind: MediaKind,
+    has_known_addr: bool,
+    route_lookup_exhausted: bool,
+    session_setup_attempted: bool,
+    already_in_call: bool,
+) -> call_readiness_app::ReadinessReport {
     let settings = state.store.settings().ok();
-    let already_in_call = state.call.lock().is_ok_and(|guard| {
-        guard.as_ref().is_some_and(|call| {
-            matches!(
-                call.state,
-                CallState::Ringing | CallState::Connecting | CallState::Connected
-            )
-        })
-    });
     #[cfg(target_os = "android")]
     let permissions_granted = Some(call_permissions_granted_for_kind(kind));
     #[cfg(not(target_os = "android"))]
@@ -36398,6 +36541,17 @@ pub(crate) fn group_call_readiness(
     members: &[String],
     video: bool,
 ) -> call_readiness_app::GroupReadinessReport {
+    group_call_readiness_with_busy(state, members, video, call_surface_busy(state, false))
+}
+
+/// Joining a pending invite passes busy excluding that
+/// invite itself; hosting passes the whole surface.
+pub(crate) fn group_call_readiness_with_busy(
+    state: &AppState,
+    members: &[String],
+    video: bool,
+    already_in_call: bool,
+) -> call_readiness_app::GroupReadinessReport {
     #[cfg(target_os = "android")]
     let kind = if video {
         MediaKind::Video
@@ -36405,14 +36559,10 @@ pub(crate) fn group_call_readiness(
         MediaKind::Audio
     };
     let settings = state.store.settings().ok();
-    let live_1_to_1 = state.call.lock().is_ok_and(|guard| {
-        guard.as_ref().is_some_and(|call| {
-            matches!(
-                call.state,
-                CallState::Ringing | CallState::Connecting | CallState::Connected
-            )
-        })
-    });
+    // Caller-supplied whole-surface busy fact (see
+    // `call_surface_busy`): hosting over a ringing invite
+    // stranded it behind the new group session.
+    let live_1_to_1 = already_in_call;
     #[cfg(target_os = "android")]
     let permissions_granted = Some(call_permissions_granted_for_kind(kind));
     #[cfg(not(target_os = "android"))]
@@ -36428,7 +36578,7 @@ pub(crate) fn group_call_readiness(
         .collect();
     call_readiness_app::assess_group(&call_readiness_app::GroupReadinessInput {
         video,
-        already_in_call: live_1_to_1 || group_call_app::group_call_live(state),
+        already_in_call: live_1_to_1,
         permissions_granted,
         always_relay: settings
             .as_ref()
@@ -36714,16 +36864,16 @@ fn start_call_with_kind(
     // overwritten by a second dial (call waiting covers
     // incoming; outgoing while busy is refused here, before
     // the duration clock or history is touched).
-    let live_call = state.call.lock().is_ok_and(|guard| {
-        guard.as_ref().is_some_and(|call| {
-            matches!(
-                call.state,
-                CallState::Ringing | CallState::Connecting | CallState::Connected
-            )
-        })
-    });
-    if live_call {
-        return Err("A call is already in progress — end it before starting another.".to_string());
+    // Cross-kind gate: a live/ringing/waiting group call
+    // or incoming offer blocks a 1:1 dial exactly like a
+    // live 1:1 does — the pipeline and peer connection are
+    // shared, so dialling through would tear the group
+    // legs down and hide the ringing offer behind the dial.
+    if call_surface_busy(state, false) {
+        return Err(
+            "A call is already in progress — end it, or answer/decline the ringing call, before starting another."
+                .to_string(),
+        );
     }
     // Mic/camera permission: request it now and wait for
     // the system dialog decision, so granting retries this
@@ -41237,6 +41387,10 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .map_or_else(|_| String::new(), |guard| guard.proxy_link.clone()),
+        proxy_sni: state
+            .extra_settings
+            .lock()
+            .map_or_else(|_| String::new(), |guard| guard.proxy_sni.clone()),
         mesh_exit_defaults_migrated: true,
     };
     save_extra_settings(&state.store, &state.data_dir, &extra)?;
@@ -42325,6 +42479,7 @@ mod tests {
             use_exit_node: true,
             exit_peer_id: "peer-exit".to_string(),
             proxy_link: "trojan://pw@proxy.example:443?sni=proxy.example".to_string(),
+            proxy_sni: "cdn.example".to_string(),
             mesh_exit_defaults_migrated: true,
         };
         let store = test_store(dir.path(), "extra.redb");
