@@ -2305,8 +2305,8 @@ fn report_settings_failure(
         let bn = format!("এক্সিট সেটিংস সংরক্ষণ হয়নি: {error}");
         let text = SharedString::from(tr(state, &en, &bn).to_string());
         match field {
-            SettingsField::ProxyLink => set_proxy_link_line(app, text, true),
-            SettingsField::Sni => set_sni_line(app, text, true),
+            SettingsField::ProxyLink => set_proxy_link_line(&app, text, true),
+            SettingsField::Sni => set_sni_line(&app, text, true),
         }
     }
 }
