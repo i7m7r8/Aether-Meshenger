@@ -184,7 +184,7 @@ fn expired_and_future_leases_are_refused_and_expiry_prunes() {
         WatchAction::None
     );
     assert_eq!(watcher.poll_plan(after - 1).len(), 1);
-    assert!(watcher.poll_plan(after).is_empty());
+    assert_eq!(watcher.poll_plan(after).len(), 0);
     assert_eq!(watcher.len(), 0);
     assert!(watcher.lease_for(&fp).is_none());
 }
@@ -392,7 +392,7 @@ fn lease_cap_holds_and_expiry_frees_slots() {
 
     // Once the held leases expire and are pruned, slots free up.
     let after = NOW + KEY_WATCH_LEASE_TTL_MILLIS + 1_000;
-    assert!(watcher.poll_plan(after).is_empty());
+    assert_eq!(watcher.poll_plan(after).len(), 0);
     assert!(watcher.accept_lease(lease(0xf0, after, 1), after));
 }
 
@@ -768,5 +768,5 @@ fn drive_rotation_reports_counts_and_sends_current_generation() {
         drive_rotation(&mut idle, &[], 10, Some(&new), NOW),
         RotationReport::default()
     );
-    assert!(idle.exchanges.is_empty());
+    assert_eq!(idle.exchanges.len(), 0);
 }
