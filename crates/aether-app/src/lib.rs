@@ -28112,7 +28112,8 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
         // public identity over P2P (`send_envelope` blocks on the
         // dial): seconds on the UI thread when the peer is slow or
         // unreachable. Run it on a worker thread; the UI thread
-        // only refreshes and clears the inputs on success.
+        // clears the inputs on success. Refresh even on error: a
+        // contact may already have been saved before a later failure.
         let weak_for_done = weak.clone();
         let state_for_done = state_clone.clone();
         let state_for_work = state_clone.clone();
@@ -28127,7 +28128,11 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
                     app.set_invite_input(SharedString::from(""));
                     app.set_contact_name_input(SharedString::from(""));
                 }
-                Err(e) => show_error(&weak_for_done, &e.to_string()),
+                Err(e) => {
+                    refresh_chats(app, &state_for_done);
+                    refresh_messages(app, &state_for_done);
+                    show_error(&weak_for_done, &e.to_string());
+                }
             },
         );
     });
