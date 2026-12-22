@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!(out.frames[0].picture_id, Some(1));
         assert_eq!(out.frames[0].timestamp, 1000);
         assert!(!out.pli_needed);
-        assert!(out.nack.is_empty());
+        assert_eq!(out.nack, Vec::<u16>::new());
 
         let delta = frame_data(false, 0xbb, 20);
         let (_, out) = feed_frame(&mut asm, seq, 3000, 2, &delta, 2, 33);
@@ -1164,7 +1164,7 @@ mod tests {
         assert_eq!(out.nack, vec![1]);
         // No repeat before the interval.
         let out = asm.poll(10 + DEFAULT_NACK_REPEAT_MS + 1);
-        assert!(out.nack.is_empty());
+        assert_eq!(out.nack, Vec::<u16>::new());
         // Retransmission inside the deadline repairs the frame.
         let out = asm.feed(1, 100, false, &payload(1, false, parts[1]), 120);
         assert_eq!(out.frames.len(), 1);

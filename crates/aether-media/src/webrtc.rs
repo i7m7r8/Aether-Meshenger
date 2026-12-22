@@ -675,7 +675,7 @@ impl Default for RemoteTrackSink {
     }
 }
 
-/// slice7: encode missing sequences as RFC 4585 NackPairs
+/// slice7: encode missing sequences as RFC 4585 `NackPairs`
 /// (base + 16-bit following bitmap), wrap-aware: a missing
 /// run crossing 65535 -> 0 groups under one base instead
 /// of splitting at the wrap. Exact cover — every missing
@@ -840,12 +840,14 @@ impl RemoteTrackSink {
     // `now_millis`; false while the previous PLI for the
     // same SSRC is inside `interval_millis`. Per-SSRC, so
     // one group leg/source cannot starve another's PLI.
+    #[must_use]
     pub fn claim_pli(
         &self,
         media_ssrc: Option<u32>,
         now_millis: u64,
         interval_millis: u64,
     ) -> bool {
+        const MAX_PLI_THROTTLE_SSRCS: usize = 16;
         let key = media_ssrc
             .filter(|ssrc| *ssrc != 0)
             .unwrap_or_else(|| self.last_video_ssrc.load(Ordering::Acquire));
@@ -858,7 +860,6 @@ impl RemoteTrackSink {
         {
             return false;
         }
-        const MAX_PLI_THROTTLE_SSRCS: usize = 16;
         if !guard.contains_key(&key) && guard.len() >= MAX_PLI_THROTTLE_SSRCS {
             guard.clear();
         }
@@ -1086,8 +1087,7 @@ impl CallEventHandler {
     fn claim_candidate(&self, candidate: &str) -> bool {
         self.signalled_candidates
             .lock()
-            .map(|mut seen| seen.insert(candidate.to_string()))
-            .unwrap_or(true)
+            .map_or(true, |mut seen| seen.insert(candidate.to_string()))
     }
 
     /// Mark the attached connected flag, if any.
@@ -1155,7 +1155,6 @@ impl PeerConnectionEventHandler for CallEventHandler {
         // that waits for room; the forwarder drains within
         // seconds, and a closed channel ends the task.
         match signalling.try_send(CallSignaling::IceCandidate(json)) {
-            Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(signal)) => {
                 let signalling = signalling.clone();
                 let deliver = async move {
@@ -1172,7 +1171,7 @@ impl PeerConnectionEventHandler for CallEventHandler {
                     }
                 }
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 
@@ -1231,6 +1230,7 @@ impl PeerConnectionEventHandler for CallEventHandler {
         // panics when the driver thread has no tokio context —
         // see the `spawn_handle` field).
         let pump = async move {
+            const MAX_RTP_PAYLOAD_BYTES: usize = 16 * 1024;
             let kind = if matches!(track.kind().await, RtpCodecKind::Audio) {
                 "audio"
             } else {
@@ -1255,7 +1255,6 @@ impl PeerConnectionEventHandler for CallEventHandler {
                     // frame this pipeline can use, and copying
                     // it into the 128-deep sink would let one
                     // peer pin megabytes per track.
-                    const MAX_RTP_PAYLOAD_BYTES: usize = 16 * 1024;
                     if packet.payload.len() > MAX_RTP_PAYLOAD_BYTES {
                         continue;
                     }
@@ -1543,6 +1542,13 @@ fn rtcp_interceptor_registry(media_engine: &mut MediaEngine) -> Result<Registry>
     ))
 }
 
+/// Create a peer connection with the given ICE config,
+/// signalling sender, remote-track sink and connected flag.
+///
+/// # Errors
+///
+/// Returns `MediaError::WebRtc` when the underlying peer
+/// connection cannot be created or configured.
 #[expect(clippy::large_futures)]
 pub async fn create_peer_connection_configured(
     signalling: Option<mpsc::Sender<CallSignaling>>,
@@ -2904,6 +2910,30 @@ mod tests {
         responder.pc.close().await.unwrap();
     }
 
+    /// PLI receive pump on a sender track, like the
+    /// pipeline's `spawn_pli_pump`: forwards each RTCP
+    /// Picture Loss Indication as a unit on the channel.
+    fn spawn_pli_observer(track: &Arc<TrackLocalStaticRTP>) -> mpsc::Receiver<()> {
+        use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
+        let (pli_tx, pli_rx) = mpsc::channel::<()>(4);
+        let track = Arc::clone(track);
+        tokio::spawn(async move {
+            while let Some(event) = track.poll().await {
+                if let TrackLocalEvent::OnRtcpPacket(packets) = event
+                    && packets.iter().any(|packet| {
+                        packet
+                            .as_any()
+                            .downcast_ref::<rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
+                            .is_some()
+                    })
+                {
+                    let _ = pli_tx.try_send(());
+                }
+            }
+        });
+        pli_rx
+    }
+
     /// slice7 e2e: assembler-style NACK repairs a lost VP8
     /// fragment via the responder cache, and a real RTCP
     /// PLI reaches the sender's local track. Mock network,
@@ -2914,7 +2944,7 @@ mod tests {
         use bytes::Bytes;
         use rtc::rtp::Packet as RtpPacket;
         use rtc::rtp::header::Header as RtpHeader;
-        use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
+        use webrtc::media_stream::track_local::TrackLocal;
 
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
         let mut initiator = make_mock_peer(&network).await;
@@ -2928,26 +2958,7 @@ mod tests {
         assert!(drive_mock_pair_dtls(&mut initiator, &mut responder).await);
         let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
 
-        // PLI receive pump on the sender track, like the
-        // pipeline's spawn_pli_pump.
-        let (pli_tx, mut pli_rx) = mpsc::channel::<()>(4);
-        {
-            let track = Arc::clone(&initiator_video);
-            tokio::spawn(async move {
-                while let Some(event) = track.poll().await {
-                    if let TrackLocalEvent::OnRtcpPacket(packets) = event
-                        && packets.iter().any(|packet| {
-                            packet
-                                .as_any()
-                                .downcast_ref::<rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication>()
-                                .is_some()
-                        })
-                    {
-                        let _ = pli_tx.try_send(());
-                    }
-                }
-            });
-        }
+        let mut pli_rx = spawn_pli_observer(&initiator_video);
 
         let ssrc = initiator_video
             .ssrcs()
@@ -3874,7 +3885,7 @@ mod tests {
         );
         // Duplicates collapse; gaps stay gaps; empty is empty.
         assert_eq!(decode(&[10, 10, 12, 40]), vec![10, 12, 40]);
-        assert!(nack_pairs(&[]).is_empty());
+        assert_eq!(nack_pairs(&[]).len(), 0);
         // Bounded report even for a crafted huge list.
         let huge: Vec<u16> = (0..5000).collect();
         assert!(decode(&huge).len() <= 512);

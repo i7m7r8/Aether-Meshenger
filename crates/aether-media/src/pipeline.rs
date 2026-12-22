@@ -749,6 +749,38 @@ impl MediaPipeline {
         Self::start_with_media_gate(runtime, audio_track, sink, config, false).await
     }
 
+    /// Open the configured speaker, falling back to the
+    /// system default (with the failure recorded) when a
+    /// chosen device is gone.
+    fn open_speaker(pipeline: &Arc<Self>, config: &PipelineConfig) -> Option<Arc<dyn SpeakerSink>> {
+        // slice13: Settings speaker choice, default fallback.
+        let speaker_result =
+            create_speaker_named(Some(config.speaker_name.as_str())).or_else(|error| {
+                if config.speaker_name.is_empty() {
+                    Err(error)
+                } else {
+                    pipeline.set_error(format!(
+                        "chosen speaker unavailable ({error}); using system default"
+                    ));
+                    create_speaker()
+                }
+            });
+        let speaker: Option<Arc<dyn SpeakerSink>> = match speaker_result {
+            Ok(speaker) => {
+                pipeline.has_speaker.store(true, Ordering::Release);
+                Some(Arc::from(speaker))
+            }
+            Err(error) => {
+                pipeline.set_error(format!("no speaker for remote audio: {error}"));
+                None
+            }
+        };
+        if let Ok(mut guard) = pipeline.speaker.lock() {
+            guard.clone_from(&speaker);
+        }
+        speaker
+    }
+
     /// slice6-falsify-fix: start with the call core's gate
     /// verdict installed BEFORE any capture thread spawns,
     /// so a flowing call does not flap and a shut call
@@ -784,31 +816,7 @@ impl MediaPipeline {
                 pipeline.spawn_pli_pump(runtime, Arc::clone(video_track));
             }
         }
-        // slice13: Settings speaker choice, default fallback.
-        let speaker_result =
-            create_speaker_named(Some(config.speaker_name.as_str())).or_else(|error| {
-                if config.speaker_name.is_empty() {
-                    Err(error)
-                } else {
-                    pipeline.set_error(format!(
-                        "chosen speaker unavailable ({error}); using system default"
-                    ));
-                    create_speaker()
-                }
-            });
-        let speaker: Option<Arc<dyn SpeakerSink>> = match speaker_result {
-            Ok(speaker) => {
-                pipeline.has_speaker.store(true, Ordering::Release);
-                Some(Arc::from(speaker))
-            }
-            Err(error) => {
-                pipeline.set_error(format!("no speaker for remote audio: {error}"));
-                None
-            }
-        };
-        if let Ok(mut guard) = pipeline.speaker.lock() {
-            guard.clone_from(&speaker);
-        }
+        let speaker = Self::open_speaker(&pipeline, &config);
         // Remote-video decode task: VP8 decode runs there, never
         // in the remote-audio loop — a slow video decode must not
         // stall the 20 ms audio frames that loop is draining (a
@@ -1223,10 +1231,10 @@ impl MediaPipeline {
     ) {
         use webrtc::media_stream::track_local::TrackLocalEvent;
         let identity = Arc::as_ptr(&track) as usize;
-        if let Ok(mut guard) = self.pli_pump_tracks.lock() {
-            if !guard.insert(identity) {
-                return;
-            }
+        if let Ok(mut guard) = self.pli_pump_tracks.lock()
+            && !guard.insert(identity)
+        {
+            return;
         }
         let pipeline = Arc::clone(self);
         runtime.spawn(async move {
@@ -1751,15 +1759,12 @@ impl MediaPipeline {
         };
         if let Some((local_id, _)) = relay.direct.clone() {
             let context = relay.sframe.as_mut()?;
-            return match context.seal(&local_id, kind, payload) {
-                Ok(sealed) => {
-                    self.sframe_sealed_packets.fetch_add(1, Ordering::Release);
-                    Some(Bytes::from(sealed))
-                }
-                Err(_) => {
-                    self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
-                    None
-                }
+            return if let Ok(sealed) = context.seal(&local_id, kind, payload) {
+                self.sframe_sealed_packets.fetch_add(1, Ordering::Release);
+                Some(Bytes::from(sealed))
+            } else {
+                self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+                None
             };
         }
         if relay.local_id.is_empty() {
@@ -1811,15 +1816,12 @@ impl MediaPipeline {
                 return None;
             }
             let context = relay.sframe.as_mut()?;
-            return match context.open(&peer_id, kind, codec) {
-                Ok(plaintext) => {
-                    self.sframe_opened_packets.fetch_add(1, Ordering::Release);
-                    Some(std::borrow::Cow::Owned(plaintext))
-                }
-                Err(_) => {
-                    self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
-                    None
-                }
+            return if let Ok(plaintext) = context.open(&peer_id, kind, codec) {
+                self.sframe_opened_packets.fetch_add(1, Ordering::Release);
+                Some(std::borrow::Cow::Owned(plaintext))
+            } else {
+                self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+                None
             };
         }
         // Source gate, before any per-source state is
@@ -1881,10 +1883,6 @@ impl MediaPipeline {
     /// marker are preserved. Packet copy only — no
     /// decode, no re-encode, exactly an SFU's job spread
     /// over the participants. Returns packets written.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single relay forwarding pass; splitting would scatter per-target sequence state"
-    )]
     pub async fn forward_relay_packet(
         &self,
         from_neighbor: &str,
@@ -2360,7 +2358,8 @@ impl MediaPipeline {
                         stats.mic_capture_errors, stats.mic_encode_errors
                     );
                     if let Some(error) = self.last_error() {
-                        clause.push_str(&format!(" · {error}"));
+                        use std::fmt::Write as _;
+                        let _ = write!(clause, " · {error}");
                     }
                     parts.push(clause);
                 } else {
@@ -2485,6 +2484,44 @@ fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 // them by value is the point, not a needless copy.
 // `pub(crate)`: the end-to-end audio tests in `webrtc.rs` drive
 // this loop directly with a fake microphone.
+/// Apply the latest adaptive bitrate/loss verdict to the
+/// Opus encoder, on change only.
+fn apply_audio_adaptation(
+    pipeline: &MediaPipeline,
+    opus: &mut OpusAudio,
+    last_loss_percent: &mut u8,
+    applied_audio: &mut Option<(u64, u8)>,
+) {
+    if let Some(adaptation) = pipeline.current_adaptation() {
+        // slice7: unknown loss holds the last measured
+        // percent (see `opus_loss_percent`); it must not
+        // reset FEC off / DTX on mid-call whenever a
+        // stats sample has no receiver report.
+        let loss_percent = opus_loss_percent(adaptation.loss_permille, *last_loss_percent);
+        *last_loss_percent = loss_percent;
+        let target = (adaptation.decision.target_audio_bitrate_bps, loss_percent);
+        if *applied_audio != Some(target) {
+            *applied_audio = Some(target);
+            let bps = u32::try_from(target.0).unwrap_or(32_000);
+            let _ = opus.set_bitrate_bps(bps);
+            let _ = opus.set_expected_loss_percent(target.1);
+        }
+    }
+}
+
+/// Count a microphone capture failure and keep the exact
+/// backend error (first failure, then every fiftieth) — a
+/// bare count cannot tell a starved `AAudio` stream from a
+/// disconnected device. Sleeps a frame so a failing mic is
+/// not spun on silently.
+fn note_mic_capture_error(pipeline: &MediaPipeline, error: &crate::MediaError) {
+    let previous = pipeline.mic_capture_errors.fetch_add(1, Ordering::Release);
+    if previous == 0 || previous % 50 == 49 {
+        pipeline.set_error(format!("microphone capture failing: {error}"));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
 #[expect(clippy::needless_pass_by_value)]
 pub(crate) fn mic_loop(
     pipeline: Arc<MediaPipeline>,
@@ -2520,37 +2557,16 @@ pub(crate) fn mic_loop(
         .map_or_else(|_| VoiceProcessingToggles::default(), |guard| *guard);
     let mut voice = VoiceProcessor::with_toggles(toggles); // slice7:
     while !pipeline.is_stopped() {
-        if let Some(adaptation) = pipeline.current_adaptation() {
-            // slice7: unknown loss holds the last measured
-            // percent (see `opus_loss_percent`); it must not
-            // reset FEC off / DTX on mid-call whenever a
-            // stats sample has no receiver report.
-            let loss_percent = opus_loss_percent(adaptation.loss_permille, last_loss_percent);
-            last_loss_percent = loss_percent;
-            let target = (adaptation.decision.target_audio_bitrate_bps, loss_percent);
-            if applied_audio != Some(target) {
-                applied_audio = Some(target);
-                let bps = u32::try_from(target.0).unwrap_or(32_000);
-                let _ = opus.set_bitrate_bps(bps);
-                let _ = opus.set_expected_loss_percent(target.1);
-            }
-        }
+        apply_audio_adaptation(
+            &pipeline,
+            &mut opus,
+            &mut last_loss_percent,
+            &mut applied_audio,
+        );
         let frame = match mic.capture_frame() {
             Ok(frame) => frame,
             Err(error) => {
-                // A failing microphone must be counted, not spun
-                // on silently: repeated capture errors with zero
-                // sent packets is the "call connects, nobody
-                // hears me" failure, and the counters are what
-                // prove it. The exact backend error is kept too
-                // (first failure, then every fiftieth) — a bare
-                // count cannot tell a starved AAudio stream from
-                // a disconnected device.
-                let previous = pipeline.mic_capture_errors.fetch_add(1, Ordering::Release);
-                if previous == 0 || previous % 50 == 49 {
-                    pipeline.set_error(format!("microphone capture failing: {error}"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                note_mic_capture_error(&pipeline, &error);
                 continue;
             }
         };
@@ -3821,19 +3837,16 @@ impl VideoTrackSender {
         }
     }
 
-    /// VP8-encode one captured frame and send it on the video
-    /// track as RFC 7741 packets (marker on the last packet of
-    /// the frame). A frame rate control skips is not an error;
-    /// an encoder failure is recorded and the send skipped.
-    fn send(
+    /// Create the encoder on first use and retarget it on a
+    /// material adaptive bitrate change. Returns the desired
+    /// bitrate, or `None` when creation failed (recorded).
+    fn ensure_encoder(
         &mut self,
         pipeline: &MediaPipeline,
         frame: &VideoFrame,
         video: &VideoConfig,
         fps: u32,
-        runtime: &tokio::runtime::Handle,
-    ) {
-        use rtc::rtp::packetizer::Payloader;
+    ) -> Option<u32> {
         if self.encoder.is_none() {
             let bitrate_bps = if video.max_bitrate_kbps == 0 {
                 2_000_000
@@ -3844,7 +3857,7 @@ impl VideoTrackSender {
                 Ok(encoder) => self.encoder = Some(encoder),
                 Err(error) => {
                     pipeline.set_error(format!("VP8 encoder could not be created: {error}"));
-                    return;
+                    return None;
                 }
             }
         }
@@ -3867,6 +3880,25 @@ impl VideoTrackSender {
                 pipeline.set_error(format!("VP8 bitrate change failed: {error}"));
             }
         }
+        Some(desired_bps)
+    }
+
+    /// VP8-encode one captured frame and send it on the video
+    /// track as RFC 7741 packets (marker on the last packet of
+    /// the frame). A frame rate control skips is not an error;
+    /// an encoder failure is recorded and the send skipped.
+    fn send(
+        &mut self,
+        pipeline: &MediaPipeline,
+        frame: &VideoFrame,
+        video: &VideoConfig,
+        fps: u32,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        use rtc::rtp::packetizer::Payloader;
+        let Some(desired_bps) = self.ensure_encoder(pipeline, frame, video, fps) else {
+            return;
+        };
         let Some(encoder) = self.encoder.as_mut() else {
             return;
         };
@@ -3893,7 +3925,7 @@ impl VideoTrackSender {
         // drop on carrier NAT). Spread is capped at one
         // frame interval, so pacing never adds a growing
         // backlog. See `rtp_pacer.rs`.
-        let frame_bytes: usize = fragments.iter().map(|fragment| fragment.len()).sum();
+        let frame_bytes: usize = fragments.iter().map(bytes::Bytes::len).sum();
         let pace_rate = pacing_rate_bps(u64::from(desired_bps), frame_bytes, fps);
         let max_spread = std::time::Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
         let mut spread = std::time::Duration::ZERO;
@@ -4196,10 +4228,10 @@ fn orient_box_to_frame(
 ) -> (u32, u32) {
     let frame_portrait = frame_height > frame_width;
     let box_portrait = box_height > box_width;
-    if frame_portrait != box_portrait {
-        (box_height, box_width)
-    } else {
+    if frame_portrait == box_portrait {
         (box_width, box_height)
+    } else {
+        (box_height, box_width)
     }
 }
 

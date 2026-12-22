@@ -128,7 +128,7 @@ impl ParticipantPresence {
 /// checked in the core before any apply: only a roster
 /// moderator (host-signed moderator set from the invite,
 /// host always included) may order, never against
-/// themselves or the host (kick), and MuteRequest is
+/// themselves or the host (kick), and `MuteRequest` is
 /// target-enforced — the target's own client mutes
 /// visibly and announces it; nobody silently mutes
 /// another participant's roster entry.
@@ -140,7 +140,7 @@ pub enum ModerationOrder {
         target: String,
     },
     /// Remove `target`: roster removal, plus epoch
-    /// rotation by the host on PeerLeft.
+    /// rotation by the host on `PeerLeft`.
     /// slice6-falsify-fix (P0-4): cryptographic exclusion
     /// is complete only once that host rotation lands; a
     /// non-host moderator's kick with the host offline
@@ -179,6 +179,10 @@ impl ModerationOrder {
 
 /// One participant in the roster.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "roster state fields are independent announced flags read across the app"
+)]
 pub struct Participant {
     /// Peer id (fingerprint hex); the local participant uses
     /// the local peer id.
@@ -302,7 +306,7 @@ pub enum GroupCallEvent {
     },
     // slice6: a mute request addressed to the local
     /// participant: the app mutes locally (visibly) and
-    /// announces MediaState; the roster entry is never
+    /// announces `MediaState`; the roster entry is never
     /// flipped by the moderator directly.
     /// Moderator asked us to mute; enforce locally.
     MuteRequested {
@@ -1305,8 +1309,8 @@ impl GroupCallSession {
     // slice6: apply an authorized order. MuteRequest on a
     /// remote target changes nothing in our roster (their
     /// client enforces + announces); addressed to us it
-    /// returns MuteRequested for local enforcement. Kick
-    /// removes the target (PeerLeft → app rotates epoch);
+    /// returns `MuteRequested` for local enforcement. Kick
+    /// removes the target (`PeerLeft` → app rotates epoch);
     /// kicked local participant returns Kicked.
     fn apply_moderation(
         &mut self,
@@ -1407,7 +1411,7 @@ impl GroupCallSession {
     /// for the pipeline roster gate. `remote_peers`
     /// includes invited/failed/stepped-away/detached peers
     /// for signalling and must never be the source gate
-    /// (it was, via roster_peer_ids).
+    /// (it was, via `roster_peer_ids`).
     ///
     /// Policy, decided explicitly:
     ///
@@ -1516,6 +1520,94 @@ impl GroupCallSession {
         }
     }
 
+    fn apply_join_signal(
+        &mut self,
+        sender: &str,
+        now_millis: u64,
+    ) -> Result<Option<GroupCallEvent>> {
+        // Join is a roster transition, never an
+        // admission: only a participant the signed
+        // invite already named (invited, or failed
+        // and retrying) may join. A stranger who
+        // learns the call id, and a decliner/leaver
+        // (Left) without a fresh invite, are refused
+        // — otherwise either could trigger the host's
+        // epoch rotation and be sent the new secret.
+        if sender == self.local_id || self.ended {
+            return Err(MediaError::Invalid(
+                "group call join from local peer or after end".into(),
+            ));
+        }
+        let participant = self
+            .participants
+            .get_mut(sender)
+            .ok_or_else(|| MediaError::Invalid("group call join from non-participant".into()))?;
+        match participant.leg {
+            LegState::Invited | LegState::Ringing | LegState::Failed => {
+                participant.leg = LegState::Connecting;
+                participant.joined_millis = now_millis;
+                Ok(Some(GroupCallEvent::PeerJoined {
+                    peer_id: sender.to_string(),
+                    we_offer: self.should_initiate_offer(sender),
+                }))
+            }
+            LegState::Connecting | LegState::Connected => Ok(None),
+            LegState::Left => Err(MediaError::Invalid(
+                "group call join after leave requires a new invite".into(),
+            )),
+        }
+    }
+
+    fn apply_ringing_signal(&mut self, sender: &str) -> Result<Option<GroupCallEvent>> {
+        if sender == self.local_id || self.ended {
+            return Err(MediaError::Invalid(
+                "group ringing ack from local peer or after end".into(),
+            ));
+        }
+        let participant = self
+            .participants
+            .get_mut(sender)
+            .ok_or_else(|| MediaError::Invalid("group ringing ack from non-participant".into()))?;
+        match participant.leg {
+            LegState::Invited | LegState::Failed => {
+                participant.leg = LegState::Ringing;
+                Ok(None)
+            }
+            // Duplicate ack, or ack racing the join:
+            // already past ringing, nothing changes.
+            LegState::Ringing | LegState::Connecting | LegState::Connected => Ok(None),
+            LegState::Left => Err(MediaError::Invalid(
+                "group ringing ack after leave requires a new invite".into(),
+            )),
+        }
+    }
+
+    fn apply_screen_share_signal(
+        &mut self,
+        sender: &str,
+        sharing: bool,
+    ) -> Result<Option<GroupCallEvent>> {
+        // A remote signal can never claim/release
+        // the *local* participant's share, and a
+        // release is only honoured from a joined
+        // participant (the claim path already
+        // requires Connected).
+        if sender == self.local_id || self.ended {
+            return Err(MediaError::Invalid(
+                "group call screen-share signal from local peer or after end".into(),
+            ));
+        }
+        if sharing {
+            Ok(Some(self.claim_screen_share(sender)?))
+        } else if self.is_joined(sender) {
+            Ok(self.release_screen_share(sender))
+        } else {
+            Err(MediaError::Invalid(
+                "group call screen-share release from non-joined peer".into(),
+            ))
+        }
+    }
+
     /// Apply a roster signal from `sender`. The app must only
     /// pass signals that arrived authenticated (group-key or
     /// ratchet channel) from a group member; this core still
@@ -1552,60 +1644,8 @@ impl GroupCallSession {
                 }
                 Ok(None)
             }
-            GroupCallSignal::Join => {
-                // Join is a roster transition, never an
-                // admission: only a participant the signed
-                // invite already named (invited, or failed
-                // and retrying) may join. A stranger who
-                // learns the call id, and a decliner/leaver
-                // (Left) without a fresh invite, are refused
-                // — otherwise either could trigger the host's
-                // epoch rotation and be sent the new secret.
-                if sender == self.local_id || self.ended {
-                    return Err(MediaError::Invalid(
-                        "group call join from local peer or after end".into(),
-                    ));
-                }
-                let participant = self.participants.get_mut(sender).ok_or_else(|| {
-                    MediaError::Invalid("group call join from non-participant".into())
-                })?;
-                match participant.leg {
-                    LegState::Invited | LegState::Ringing | LegState::Failed => {
-                        participant.leg = LegState::Connecting;
-                        participant.joined_millis = now_millis;
-                        Ok(Some(GroupCallEvent::PeerJoined {
-                            peer_id: sender.to_string(),
-                            we_offer: self.should_initiate_offer(sender),
-                        }))
-                    }
-                    LegState::Connecting | LegState::Connected => Ok(None),
-                    LegState::Left => Err(MediaError::Invalid(
-                        "group call join after leave requires a new invite".into(),
-                    )),
-                }
-            }
-            GroupCallSignal::Ringing => {
-                if sender == self.local_id || self.ended {
-                    return Err(MediaError::Invalid(
-                        "group ringing ack from local peer or after end".into(),
-                    ));
-                }
-                let participant = self.participants.get_mut(sender).ok_or_else(|| {
-                    MediaError::Invalid("group ringing ack from non-participant".into())
-                })?;
-                match participant.leg {
-                    LegState::Invited | LegState::Failed => {
-                        participant.leg = LegState::Ringing;
-                        Ok(None)
-                    }
-                    // Duplicate ack, or ack racing the join:
-                    // already past ringing, nothing changes.
-                    LegState::Ringing | LegState::Connecting | LegState::Connected => Ok(None),
-                    LegState::Left => Err(MediaError::Invalid(
-                        "group ringing ack after leave requires a new invite".into(),
-                    )),
-                }
-            }
+            GroupCallSignal::Join => self.apply_join_signal(sender, now_millis),
+            GroupCallSignal::Ringing => self.apply_ringing_signal(sender),
             GroupCallSignal::Leave | GroupCallSignal::Decline => {
                 // A remote signal can never be the local
                 // participant leaving their own call, and
@@ -1621,25 +1661,7 @@ impl GroupCallSession {
                 Ok(self.leave(sender))
             }
             GroupCallSignal::ScreenShare { sharing } => {
-                // A remote signal can never claim/release
-                // the *local* participant's share, and a
-                // release is only honoured from a joined
-                // participant (the claim path already
-                // requires Connected).
-                if sender == self.local_id || self.ended {
-                    return Err(MediaError::Invalid(
-                        "group call screen-share signal from local peer or after end".into(),
-                    ));
-                }
-                if *sharing {
-                    Ok(Some(self.claim_screen_share(sender)?))
-                } else if self.is_joined(sender) {
-                    Ok(self.release_screen_share(sender))
-                } else {
-                    Err(MediaError::Invalid(
-                        "group call screen-share release from non-joined peer".into(),
-                    ))
-                }
+                self.apply_screen_share_signal(sender, *sharing)
             }
             GroupCallSignal::MediaState {
                 muted,
@@ -2518,7 +2540,7 @@ mod tests {
         // Presence before joining is refused.
         assert!(call.apply_signal("carol", &away, 2_000).is_err());
         assert!(call.apply_signal("bob", &away, 2_000).is_ok());
-        assert!(call.media_source_peer_ids().is_empty());
+        assert_eq!(call.media_source_peer_ids(), Vec::<String>::new());
         // Stepped-away bob cannot claim screen share.
         assert!(call.claim_screen_share("bob").is_err());
         let back = GroupCallSignal::Presence {
@@ -2535,7 +2557,7 @@ mod tests {
         };
         assert!(call.apply_signal("bob", &detached, 2_300).is_ok());
         assert!(call.relay_tree(&[]).depth_of("bob").is_none());
-        assert!(call.media_source_peer_ids().is_empty());
+        assert_eq!(call.media_source_peer_ids(), Vec::<String>::new());
     }
 
     // slice6-falsify-fix (P0-3): Connecting is joined for
@@ -2627,7 +2649,7 @@ mod tests {
         );
         // Ended call: no recipients, no secret distribution.
         call.end();
-        assert!(call.epoch_recipient_peer_ids().is_empty());
-        assert!(call.media_source_peer_ids().is_empty());
+        assert_eq!(call.epoch_recipient_peer_ids(), Vec::<String>::new());
+        assert_eq!(call.media_source_peer_ids(), Vec::<String>::new());
     }
 }

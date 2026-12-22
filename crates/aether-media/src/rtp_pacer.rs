@@ -239,7 +239,7 @@ pub fn inter_packet_delay(
     }
     let pacer = RtpPacer::<()>::new(rate_bps);
     let spacing = Duration::from_micros(pacer.spacing_us(packet_bytes));
-    spacing.min(max_spread - already_spread)
+    spacing.min(max_spread.saturating_sub(already_spread))
 }
 
 #[cfg(test)]

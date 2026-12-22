@@ -60,10 +60,12 @@ impl CallState {
         use CallState::{Connected, Connecting, Ended, Failed, Idle, Ringing};
         match (self, next) {
             (_, Ended) => !matches!(self, Ended | Failed),
-            (Idle, Connecting | Ringing) => true,
-            (Connecting, Ringing | Connected | Failed) => true,
-            (Ringing, Connecting | Failed) => true,
-            (Connected, Failed) => true, // slice6: transport/media death after connect is Failed, never a fake Ended
+            // slice6: transport/media death after connect is
+            // Failed, never a fake Ended.
+            (Idle, Connecting | Ringing)
+            | (Connecting, Ringing | Connected | Failed)
+            | (Ringing, Connecting | Failed)
+            | (Connected, Failed) => true,
             _ => false,
         }
     }
@@ -126,7 +128,7 @@ pub enum GlareDecision {
 }
 
 /// Why a call ended or failed, modelled on the SIP final
-/// response classes a mature VoIP stack distinguishes
+/// response classes a mature `VoIP` stack distinguishes
 /// (busy vs decline vs timeout vs unavailable are different
 /// user outcomes and different retry decisions; collapsing
 /// them into one "Failed" was the gap). The numeric code is
@@ -509,6 +511,12 @@ pub struct EscalationPlan {
 /// adding `added` invitees. Errors when the call is not
 /// live/connected, nobody is actually added, or an added
 /// id is empty/local/the existing peer.
+///
+/// # Errors
+///
+/// Returns a message describing why escalation is not
+/// possible (call not connected, nobody added, or an
+/// invalid invitee id).
 pub fn plan_escalation(
     call: &CallSession,
     local_id: &str,
@@ -1031,7 +1039,7 @@ impl CallSession {
 
     /// Fail from transport death / media error, including
     /// from Connected. Cause is preserved exactly
-    /// (TransportLost vs MediaError/MERROR).
+    /// (`TransportLost` vs MediaError/MERROR).
     pub fn fail_transport(&mut self, cause: CallCause) -> bool {
         self.fail_with(cause)
     }

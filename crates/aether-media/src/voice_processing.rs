@@ -67,6 +67,10 @@ pub struct VoiceFrameInfo {
 /// not user-toggleable here); `ns` the noise gate, `vad`
 /// speech detection/hangover, `agc` gain control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent user settings toggles, one per processing stage"
+)]
 pub struct VoiceProcessingToggles {
     pub ns: bool,
     pub agc: bool,
@@ -242,8 +246,11 @@ pub fn frame_rms(pcm: &[i16]) -> f32 {
             v * v
         })
         .sum();
+    // Frame lengths are far below u32::MAX samples; saturate
+    // rather than cast usize (precision loss on 64-bit).
+    let count = f64::from(u32::try_from(pcm.len()).unwrap_or(u32::MAX));
     #[allow(clippy::cast_possible_truncation)]
-    let rms = (sum / pcm.len() as f64).sqrt() as f32;
+    let rms = (sum / count).sqrt() as f32;
     rms
 }
 

@@ -4,15 +4,15 @@
 //! seals back to that peer.
 //!
 //! - **UDP**: one connected `UdpSocket` per 5-tuple flow (NAT map),
-//!  or a `VLESS`/`Trojan` UDP-associate stream when an upstream
-//!  proxy link is configured. Replies are rebuilt as IPv4/UDP
-//!  packets (with real checksums) and handed to the reply sink.
+//!   or a `VLESS`/`Trojan` UDP-associate stream when an upstream
+//!   proxy link is configured. Replies are rebuilt as IPv4/UDP
+//!   packets (with real checksums) and handed to the reply sink.
 //! - **TCP**: a bounded userspace relay per connection: SYN-ACK,
-//!  sequence/acknowledgement tracking, payload forwarding, FIN/RST,
-//!  duplicate suppression, and a retransmit timer for unacked
-//!  server-to-client segments. The upstream leg is either a direct
-//!  TCP connection or a TLS `VLESS`/`Trojan` stream with the SNI from
-//!  the share link.
+//!   sequence/acknowledgement tracking, payload forwarding, FIN/RST,
+//!   duplicate suppression, and a retransmit timer for unacked
+//!   server-to-client segments. The upstream leg is either a direct
+//!   TCP connection or a TLS `VLESS`/`Trojan` stream with the SNI from
+//!   the share link.
 //!
 //! Honest limits: IPv4 only (IPv6 is dropped, never leaked), no TCP
 //! window scaling / SACK / congestion control (the local TUN link is
@@ -276,8 +276,7 @@ fn is_global_ipv4(ip: Ipv4Addr) -> bool {
         (a, b, c),
         (0 | 10 | 127, _, _)
             | (169, 254, _)
-            | (192, 168, _)
-            | (192, 0, _)
+            | (192, 168 | 0, _)
             | (192, 88, 99)
             | (198, 51, 100)
             | (203, 0, 113)
@@ -489,10 +488,6 @@ impl TcpConn {
 
 /// Exit-node data plane: UDP NAT + userspace TCP relay, direct or
 /// through a `VLESS`/`Trojan` upstream proxy.
-#[expect(
-    clippy::module_name_repetitions,
-    reason = "established public API name used by the app crate"
-)]
 pub struct ExitForwarder {
     proxy: Mutex<Option<ProxyLink>>,
     sink: Arc<dyn ExitReplySink>,
@@ -867,12 +862,11 @@ impl ExitForwarder {
             socket.set_read_timeout(Some(Duration::from_millis(100)))?;
             Ok(socket)
         });
-        let socket = match socket {
-            Ok(socket) => Arc::new(socket),
-            Err(_) => {
-                bump(&self.counters.failed);
-                return None;
-            }
+        let socket = if let Ok(socket) = socket {
+            Arc::new(socket)
+        } else {
+            bump(&self.counters.failed);
+            return None;
         };
         let ctx = UdpDirectCtx {
             socket: socket.clone(),
@@ -1352,11 +1346,11 @@ fn is_timeout(error: &io::Error) -> bool {
 }
 
 fn checksum_add(sum: &mut u32, data: &[u8]) {
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
+    let (pairs, remainder) = data.as_chunks::<2>();
+    for pair in pairs {
         *sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
-    if let Some(&odd) = chunks.remainder().first() {
+    if let Some(&odd) = remainder.first() {
         *sum += u32::from(odd) << 8;
     }
 }
@@ -1534,19 +1528,16 @@ struct UdpProxyCtx {
 }
 
 fn udp_proxy_flow_loop(ctx: &UdpProxyCtx) {
-    let mut stream = match ProxyStream::connect_udp(
+    let Ok(mut stream) = ProxyStream::connect_udp(
         &ctx.link,
         &Address::V4(ctx.endpoints.dst_ip),
         ctx.endpoints.dst_port,
         None,
         EXIT_CONNECT_TIMEOUT,
-    ) {
-        Ok(stream) => stream,
-        Err(_) => {
-            bump(&ctx.counters.failed);
-            ctx.alive.store(false, Ordering::Relaxed);
-            return;
-        }
+    ) else {
+        bump(&ctx.counters.failed);
+        ctx.alive.store(false, Ordering::Relaxed);
+        return;
     };
     stream.set_read_timeout(Some(RELAY_POLL));
     let mut last = Instant::now();
@@ -1614,21 +1605,21 @@ fn drain_udp_proxy_queue(ctx: &UdpProxyCtx, stream: &mut ProxyStream, last: &mut
 
 enum Upstream {
     Plain(TcpStream),
-    Proxy(ProxyStream),
+    Proxy(Box<ProxyStream>),
 }
 
 impl Upstream {
     fn as_write(&mut self) -> &mut (dyn Write + '_) {
         match self {
             Self::Plain(stream) => stream,
-            Self::Proxy(stream) => stream,
+            Self::Proxy(stream) => &mut **stream,
         }
     }
 
     fn as_read(&mut self) -> &mut (dyn Read + '_) {
         match self {
             Self::Plain(stream) => stream,
-            Self::Proxy(stream) => stream,
+            Self::Proxy(stream) => &mut **stream,
         }
     }
 
@@ -1656,7 +1647,7 @@ impl Upstream {
 }
 
 fn connect_upstream(
-    proxy: &Option<ProxyLink>,
+    proxy: Option<&ProxyLink>,
     dst_ip: Ipv4Addr,
     dst_port: u16,
 ) -> Result<Upstream, String> {
@@ -1676,7 +1667,7 @@ fn connect_upstream(
         // timeout, then RST the flow -- a slow-reading server
         // deadlocked downloads that were ready to flow.
         stream.set_write_timeout(Some(RELAY_POLL));
-        Ok(Upstream::Proxy(stream))
+        Ok(Upstream::Proxy(Box::new(stream)))
     } else {
         let addr = std::net::SocketAddr::from((dst_ip, dst_port));
         let stream =
@@ -1805,27 +1796,27 @@ fn send_flow_rst(
 }
 
 fn tcp_relay_thread(ctx: &TcpRelayCtx) {
-    let upstream = match connect_upstream(&ctx.proxy, ctx.endpoints.dst_ip, ctx.endpoints.dst_port)
-    {
-        Ok(upstream) => {
-            bump(&ctx.counters.tcp_connections);
-            upstream
+    let upstream = if let Ok(upstream) = connect_upstream(
+        ctx.proxy.as_ref(),
+        ctx.endpoints.dst_ip,
+        ctx.endpoints.dst_port,
+    ) {
+        bump(&ctx.counters.tcp_connections);
+        upstream
+    } else {
+        bump(&ctx.counters.failed);
+        send_flow_rst(
+            &*ctx.sink,
+            &ctx.counters,
+            &ctx.peer_id,
+            ctx.endpoints,
+            &ctx.shared,
+        );
+        if let Ok(mut conn) = ctx.shared.lock() {
+            conn.set_reset();
         }
-        Err(_) => {
-            bump(&ctx.counters.failed);
-            send_flow_rst(
-                &*ctx.sink,
-                &ctx.counters,
-                &ctx.peer_id,
-                ctx.endpoints,
-                &ctx.shared,
-            );
-            if let Ok(mut conn) = ctx.shared.lock() {
-                conn.set_reset();
-            }
-            ctx.alive.store(false, Ordering::Relaxed);
-            return;
-        }
+        ctx.alive.store(false, Ordering::Relaxed);
+        return;
     };
     let upstream = Arc::new(Mutex::new(upstream));
     let reader_done = Arc::new(AtomicBool::new(false));
@@ -2347,6 +2338,89 @@ mod tests {
 
     /// Poll the sink until the echoed payload bytes arrive.
     fn wait_for_echo(sink: &CaptureSink, expected: &[u8]) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut echoed = Vec::new();
+        while Instant::now() < deadline {
+            for (_, packet) in sink.take() {
+                let info = parse_ipv4(&packet).unwrap();
+                if info.protocol != 6 {
+                    continue;
+                }
+                let seg = &packet[20..];
+                if seg.len() > 20 && seg[13] & TCP_PSH != 0 {
+                    echoed.extend_from_slice(&seg[20..]);
+                }
+            }
+            if echoed == expected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        echoed
+    }
+
+    #[test]
+    fn tcp_forwarder_handshakes_and_relays_local_echo() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let read = stream.read(&mut buf).unwrap();
+            stream.write_all(&buf[..read]).unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let sink = CaptureSink::shared();
+        let forwarder = ExitForwarder::new(None, sink.clone());
+        forwarder.allow_non_global_for_test();
+        let client = Ipv4Addr::new(100, 64, 1, 2);
+        let client_port = 45_000_u16;
+        let server_ip = Ipv4Addr::LOCALHOST;
+        let server_port = server_addr.port();
+        forwarder.forward(
+            "bob",
+            &tcp_ipv4(
+                client,
+                client_port,
+                server_ip,
+                server_port,
+                1000,
+                0,
+                TCP_SYN,
+                &[],
+            ),
+        );
+        let syn_ack = wait_for_syn_ack(&sink);
+        let seg = &syn_ack[20..];
+        let server_seq = be_u32(&seg[4..8]);
+        assert_eq!(be_u32(&seg[8..12]), 1001);
+        forwarder.forward(
+            "bob",
+            &tcp_ipv4(
+                client,
+                client_port,
+                server_ip,
+                server_port,
+                1001,
+                server_seq.wrapping_add(1),
+                TCP_ACK,
+                &[],
+            ),
+        );
+        forwarder.forward(
+            "bob",
+            &tcp_ipv4(
+                client,
+                client_port,
+                server_ip,
+                server_port,
+                1001,
+                server_seq.wrapping_add(1),
+                TCP_PSH | TCP_ACK,
+                b"ping tcp",
+            ),
+        );
         let echoed = wait_for_echo(&sink, b"ping tcp");
         assert_eq!(echoed, b"ping tcp");
         let _ = server.join();
@@ -2370,7 +2444,7 @@ mod tests {
             Ipv4Addr::new(100, 64, 0, 1),
             Ipv4Addr::new(198, 51, 100, 1),
             Ipv4Addr::new(224, 0, 0, 1),
-            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::UNSPECIFIED,
         ] {
             forwarder.forward("bob", &udp_ipv4(client, 40_000, dst, 53, b"x"));
             forwarder.forward(
@@ -2394,7 +2468,7 @@ mod tests {
         assert_eq!(stats.blocked_destinations, 19);
         assert_eq!(stats.active_udp, 0);
         assert_eq!(stats.active_tcp, 0);
-        assert!(sink.take().is_empty());
+        assert_eq!(sink.take(), Vec::<(String, Vec<u8>)>::new());
         assert!(is_global_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
         assert!(is_global_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
     }
@@ -2466,7 +2540,7 @@ mod tests {
         assert_eq!(stats.active_tcp, 0);
         assert_eq!(stats.active_udp, 0);
         assert!(stats.dropped >= 3);
-        assert!(sink.take().is_empty());
+        assert_eq!(sink.take(), Vec::<(String, Vec<u8>)>::new());
 
         // DNS response (QR=1) toward a global resolver: dropped
         // before any socket is created.

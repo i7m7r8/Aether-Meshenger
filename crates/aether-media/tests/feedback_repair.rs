@@ -201,7 +201,7 @@ fn nack_list_drives_retransmit_and_frame_is_repaired_byte_identical() {
     // delivered a second time.
     let duplicate = sender_cache.get(&1003).expect("cached packet");
     let out = feed(&mut receiver, duplicate, 50);
-    assert!(out.frames.is_empty());
+    assert_eq!(out.frames, [] as [aether_media::AssembledFrame; 0]);
     assert_eq!(receiver.stats().duplicates, 1);
     assert_eq!(receiver.stats().frames_delivered, 1);
 }
@@ -227,11 +227,11 @@ fn pli_edges_then_repeats_until_keyframe_clears_it() {
     let delta_packets = packetise(201, 2000, 2, &delta, 64);
     assert_eq!(delta_packets.len(), 3);
     let out = feed(&mut receiver, &delta_packets[0], 33);
-    assert!(out.frames.is_empty());
+    assert_eq!(out.frames, [] as [aether_media::AssembledFrame; 0]);
     assert!(!out.pli_needed);
     let out = feed(&mut receiver, &delta_packets[2], 33);
     assert_eq!(out.nack, vec![202]);
-    assert!(out.frames.is_empty());
+    assert_eq!(out.frames, [] as [aether_media::AssembledFrame; 0]);
     assert!(!out.pli_needed, "gap alone must not raise PLI yet");
     assert!(!out.pli_requested);
 
@@ -281,9 +281,9 @@ fn pli_edges_then_repeats_until_keyframe_clears_it() {
     // dropped: it references the lost frame and would corrupt
     // the decoder. PLI stays latched (and does not re-fire
     // early just because a packet arrived).
-    let delta3 = frame_data(false, 0x43, 40);
-    let delta3_packets = packetise(204, 3000, 3, &delta3, 64);
-    let out = feed(&mut receiver, &delta3_packets[0], pli_repeat_ms + 17);
+    let dropped_delta = frame_data(false, 0x43, 40);
+    let dropped_packets = packetise(204, 3000, 3, &dropped_delta, 64);
+    let out = feed(&mut receiver, &dropped_packets[0], pli_repeat_ms + 17);
     assert!(out.frames.is_empty(), "delta after loss must be dropped");
     assert!(out.pli_needed);
     assert!(!out.pli_requested);
@@ -291,11 +291,11 @@ fn pli_edges_then_repeats_until_keyframe_clears_it() {
 
     // The sender answers PLI with a keyframe: delivered
     // byte-identical, PLI latch clears.
-    let key4 = frame_data(true, 0x54, 40);
-    let key4_packets = packetise(205, 4000, 4, &key4, 64);
-    let out = feed(&mut receiver, &key4_packets[0], pli_repeat_ms + 50);
+    let recovery_key = frame_data(true, 0x54, 40);
+    let recovery_packets = packetise(205, 4000, 4, &recovery_key, 64);
+    let out = feed(&mut receiver, &recovery_packets[0], pli_repeat_ms + 50);
     assert_eq!(out.frames.len(), 1);
-    assert_eq!(out.frames[0].data, key4);
+    assert_eq!(out.frames[0].data, recovery_key);
     assert!(out.frames[0].keyframe);
     assert!(!out.pli_needed);
     assert!(!receiver.pli_needed());
@@ -382,10 +382,10 @@ fn offer_and_answer_advertise_only_implemented_feedback() {
         // Direct-only ICE: SDP generation must not contact any
         // STUN/TURN server.
         let ice = IceConfig::direct_only();
-        let initiator = create_peer_connection_configured(None, None, None, &ice)
+        let initiator = Box::pin(create_peer_connection_configured(None, None, None, &ice))
             .await
             .expect("initiator peer connection");
-        let responder = create_peer_connection_configured(None, None, None, &ice)
+        let responder = Box::pin(create_peer_connection_configured(None, None, None, &ice))
             .await
             .expect("responder peer connection");
 

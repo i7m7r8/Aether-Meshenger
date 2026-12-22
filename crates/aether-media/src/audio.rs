@@ -100,7 +100,7 @@ pub fn opus_loss_percent(loss_permille: Option<u16>, last_percent: u8) -> u8 {
     }
 }
 
-/// slice7: AAudio route-reopen policy (pure, host-tested;
+/// slice7: `AAudio` route-reopen policy (pure, host-tested;
 /// the Android backend is not compiled on the host). A
 /// preferred-device generation change makes a reopen due,
 /// but a failed reopen must back off instead of retrying
@@ -402,6 +402,11 @@ pub fn create_mic() -> Result<Box<dyn MicSource>> {
 /// honestly. Android exposes no named routing yet and the
 /// Settings picker only offers the system default there, so
 /// a name is never set on Android.
+///
+/// # Errors
+///
+/// Returns `MediaError::AudioUnavailable` when no microphone
+/// exists or it cannot be opened.
 pub fn create_mic_named(name: Option<&str>) -> Result<Box<dyn MicSource>> {
     #[cfg(target_os = "android")]
     {
@@ -432,6 +437,11 @@ pub fn create_speaker() -> Result<Box<dyn SpeakerSink>> {
 }
 
 /// Speaker counterpart of [`create_mic_named`].
+///
+/// # Errors
+///
+/// Returns `MediaError::AudioUnavailable` when no speaker
+/// exists or it cannot be opened.
 pub fn create_speaker_named(name: Option<&str>) -> Result<Box<dyn SpeakerSink>> {
     #[cfg(target_os = "android")]
     {
