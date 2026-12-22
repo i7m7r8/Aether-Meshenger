@@ -335,10 +335,13 @@ jobs:
           cp "$LIBCXX" crates/aether-app/android/runtime-libs/arm64-v8a/libc++_shared.so
       - name: Package the release APK
         working-directory: crates/aether-app
-        # Keep dormant-code warnings visible without blocking this APK.
-        # Other warnings remain errors; this is not a zero-warning build.
+        # Dead code is an error here too: -D warnings, no force-warn.
+        # This is a zero-warning build, like every other job.
         env:
-          RUSTFLAGS: "-D warnings --force-warn dead_code"
+          RUSTFLAGS: "-D warnings"
+          # cargo-apk2 signs via apksigner (JVM): grant native access
+          # up front so JDK 24+ prints no native-access warning.
+          JAVA_TOOL_OPTIONS: "--enable-native-access=ALL-UNNAMED"
         run: |
           # rust-cache can restore target/ with a stale APK from an
           # earlier run; never let the verify step pick that up.
@@ -392,7 +395,7 @@ jobs:
           grep -q "minSdkVersion:'26'" /tmp/badging.txt || { echo "FATAL: minSdkVersion is not 26"; exit 1; }
           grep -q "native-code: 'arm64-v8a'" /tmp/badging.txt
           APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
-          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
+          JAVA_TOOL_OPTIONS="--enable-native-access=ALL-UNNAMED" "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
           # Cert must be the Kotlin-era debug cert, or install-over
           # breaks. SHA-256 read from the committed
           # debug.keystore.base64 itself (apksigner verify on a
