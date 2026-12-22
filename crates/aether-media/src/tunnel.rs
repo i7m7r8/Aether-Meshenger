@@ -1419,9 +1419,13 @@ mod tests {
             port: addr.port(),
             sni: "vless.test".to_string(),
             name: String::new(),
+            pinned_cert: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &cert,
+            )),
         };
         let mut stream = link
-            .connect_stream_tcp("1.2.3.4", 80, Some(&cert), Duration::from_secs(5))
+            .connect_stream_tcp("1.2.3.4", 80, Duration::from_secs(5))
             .unwrap();
         stream.write_all(b"ping through vless").unwrap();
         stream.flush().unwrap();
@@ -1470,9 +1474,13 @@ mod tests {
             port: addr.port(),
             sni: "trojan.test".to_string(),
             name: String::new(),
+            pinned_cert: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &cert,
+            )),
         };
         let mut stream = link
-            .connect_stream_tcp("example.com", 443, Some(&cert), Duration::from_secs(5))
+            .connect_stream_tcp("example.com", 443, Duration::from_secs(5))
             .unwrap();
         stream.write_all(b"hello trojan").unwrap();
         stream.flush().unwrap();
