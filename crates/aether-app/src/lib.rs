@@ -48915,7 +48915,7 @@ mod tests {
             let classified = state.send_envelope_with(
                 &addr,
                 b"world",
-                aether_p2p::ChannelPurpose::Bulk,
+                aether_p2p::ChannelPurpose::BulkTransfer,
                 aether_p2p::DialIntent::Background,
             );
             (plain, classified)
@@ -48932,7 +48932,7 @@ mod tests {
                 payload, purpose, ..
             }) => {
                 assert_eq!(payload, b"world");
-                assert_eq!(purpose, aether_p2p::ChannelPurpose::Bulk);
+                assert_eq!(purpose, aether_p2p::ChannelPurpose::BulkTransfer);
             }
             _ => panic!("expected queued SendPurpose"),
         }
