@@ -2438,7 +2438,8 @@ impl MessagingSession {
     }
 
     /// Like [`Self::send_via_node`], but the message carries
-    /// `expires_at_millis` (disappearing messages).
+    /// `expires_at_millis` (disappearing messages). This is the
+    /// background/default transport path and respects reconnect backoff.
     ///
     /// # Errors
     ///
@@ -2452,6 +2453,54 @@ impl MessagingSession {
         text: &str,
         expires_at_millis: Option<u64>,
     ) -> Result<()> {
+        self.send_via_node_with_expiry_intent(
+            node,
+            addr,
+            conversation_id,
+            text,
+            expires_at_millis,
+            false,
+        )
+        .await
+    }
+
+    /// Send a newly composed message in response to a user's action.
+    /// Unlike background sends, this marks only this transport attempt
+    /// as user-initiated, after encryption and persistence are complete,
+    /// so it is not lost behind a short-lived intent marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the peer,
+    /// or if the transport fails.
+    pub async fn send_user_message_via_node_with_expiry(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        text: &str,
+        expires_at_millis: Option<u64>,
+    ) -> Result<()> {
+        self.send_via_node_with_expiry_intent(
+            node,
+            addr,
+            conversation_id,
+            text,
+            expires_at_millis,
+            true,
+        )
+        .await
+    }
+
+    async fn send_via_node_with_expiry_intent(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        text: &str,
+        expires_at_millis: Option<u64>,
+        user_initiated: bool,
+    ) -> Result<()> {
         let peer_id = addr.id.to_string();
         let mut message = Message::text(
             conversation_id,
@@ -2462,7 +2511,11 @@ impl MessagingSession {
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         self.persist_message(&message, DeliveryStatus::Queued)?;
-        node.send_to(addr, &bytes).await?;
+        if user_initiated {
+            node.send_to_user(addr, &bytes).await?;
+        } else {
+            node.send_to(addr, &bytes).await?;
+        }
         self.mark_status(&message.id, DeliveryStatus::Sent)?;
         Ok(())
     }
