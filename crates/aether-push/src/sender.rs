@@ -358,6 +358,11 @@ impl PushManager {
     /// # Errors
     ///
     /// Returns an error when key generation or persistence fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if GMS keys or the subtype are unexpectedly absent
+    /// after the preceding checks.
     pub fn gms_registration_material(&self) -> Result<(String, String), PushError> {
         let mut guard = self
             .state
