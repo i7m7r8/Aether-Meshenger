@@ -611,9 +611,11 @@ pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uu
             .ok()
     });
     if let Some(frame) = frame {
+        // Keep pending requests across a restart even if the
+        // best-effort transport enqueue fails.
+        save_contact_book(state);
         let sent = send_contact_frame(state, peer_id, &frame);
         if sent {
-            save_contact_book(state);
             crate::warm_pool_app::schedule_punch(
                 state,
                 peer_id,
