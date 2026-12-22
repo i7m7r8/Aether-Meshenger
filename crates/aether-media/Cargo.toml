@@ -55,6 +55,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 # Trojan password digest (SHA-224) and VLESS UUID bytes.
 sha2 = { workspace = true }
+# Base64 encoding/decoding for pinned certificate in ProxyLink.
+base64 = "0.22"
 
 [dev-dependencies]
 # Self-signed TLS certificates for the tunnel/exit-forwarder

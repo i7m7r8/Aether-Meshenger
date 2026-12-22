@@ -926,7 +926,7 @@ fn connect_upstream(
 ) -> Result<Upstream, String> {
     if let Some(link) = proxy {
         let mut stream = link
-            .connect_stream_tcp(&dst_ip.to_string(), dst_port, None, EXIT_CONNECT_TIMEOUT)
+            .connect_stream_tcp(&dst_ip.to_string(), dst_port, EXIT_CONNECT_TIMEOUT)
             .map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(RELAY_POLL));
         Ok(Upstream::Proxy(stream))

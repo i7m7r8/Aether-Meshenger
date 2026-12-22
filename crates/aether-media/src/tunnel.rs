@@ -253,6 +253,11 @@ pub struct ProxyLink {
     pub sni: String,
     /// Optional display name from the link fragment.
     pub name: String,
+    /// Optional pinned leaf certificate (DER, base64-encoded) for
+    /// self-signed or private-CA servers. When set, the TLS
+    /// handshake validates the server's leaf certificate against
+    /// this pinned value instead of the public WebPKI roots.
+    pub pinned_cert: Option<String>,
 }
 
 impl ProxyLink {
@@ -292,6 +297,7 @@ impl ProxyLink {
         }
         let mut sni = host.clone();
         let mut name = percent_decode(fragment)?;
+        let mut pinned_cert: Option<String> = None;
         for pair in query.split('&').filter(|pair| !pair.is_empty()) {
             let (key, value) = pair.split_once('=').map_or((pair, ""), |(k, v)| (k, v));
             let value = percent_decode(value)?;
@@ -340,6 +346,15 @@ impl ProxyLink {
                     )));
                 }
                 "name" if !value.is_empty() => name = value,
+                "pinned_cert" if !value.is_empty() => {
+                    // Validate base64 format
+                    if base64::Engine::decode(&base64::engine::general_purpose::STANDARD, value).is_err() {
+                        return Err(TunnelError::InvalidLink(
+                            "pinned_cert must be valid base64-encoded DER".into(),
+                        ));
+                    }
+                    pinned_cert = Some(value);
+                }
                 _ => {}
             }
         }
@@ -360,13 +375,14 @@ impl ProxyLink {
             port,
             sni,
             name,
+            pinned_cert,
         })
     }
 
     /// Connect a TLS tunnel through this proxy to the given TCP
-    /// destination. `pinned_cert` optionally pins the proxy server's
-    /// leaf certificate (self-signed / private servers); `None`
-    /// validates against the bundled public root store.
+    /// destination. Uses the `pinned_cert` from this `ProxyLink` if
+    /// set (for self-signed / private servers); otherwise validates
+    /// against the bundled public root store.
     ///
     /// # Errors
     ///
@@ -375,15 +391,19 @@ impl ProxyLink {
         &self,
         dst_host: &str,
         dst_port: u16,
-        pinned_cert: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<ProxyStream, TunnelError> {
         let address = Address::parse(dst_host)?;
-        ProxyStream::connect_tcp(self, &address, dst_port, pinned_cert, timeout)
+        let pinned = self.pinned_cert.as_deref().map(|s| {
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
+        }).flatten().map(|v| v.as_slice());
+        ProxyStream::connect_tcp(self, &address, dst_port, pinned, timeout)
     }
 
     /// Connect a UDP-associate tunnel through this proxy to the given
-    /// destination.
+    /// destination. Uses the `pinned_cert` from this `ProxyLink` if
+    /// set (for self-signed / private servers); `None` validates
+    /// against the bundled public root store.
     ///
     /// # Errors
     ///
@@ -392,11 +412,13 @@ impl ProxyLink {
         &self,
         dst_host: &str,
         dst_port: u16,
-        pinned_cert: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<ProxyStream, TunnelError> {
         let address = Address::parse(dst_host)?;
-        ProxyStream::connect_udp(self, &address, dst_port, pinned_cert, timeout)
+        let pinned = self.pinned_cert.as_deref().map(|s| {
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
+        }).flatten().map(|v| v.as_slice());
+        ProxyStream::connect_udp(self, &address, dst_port, pinned, timeout)
     }
 }
 
