@@ -2149,8 +2149,10 @@ impl Store {
     /// message or `status` is not one of `"queued"`, `"sent"`,
     /// `"delivered"`, `"read"` or `"failed"` (a receipt for an
     /// unknown message, or with an unknown status, is dropped, not
-    /// invented). Re-storing the record keeps the conversation and
-    /// word indexes consistent.
+    /// invented). Status changes do not regress from sent to queued
+    /// or failed, or from delivered/read to an earlier state. A
+    /// stale update for an existing message returns `true` without
+    /// changing it. Status updates leave the indexes unchanged.
     ///
     /// # Errors
     ///
@@ -2169,6 +2171,19 @@ impl Store {
         else {
             return Ok(false);
         };
+        // Compare and write under the same transaction. A delayed
+        // send result must not overwrite a newer delivery receipt.
+        fn rank(value: &str) -> u8 {
+            match value {
+                "sent" => 1,
+                "delivered" => 2,
+                "read" => 3,
+                _ => 0,
+            }
+        }
+        if rank(status) < rank(&record.status) {
+            return Ok(true);
+        }
         record.status = status.to_string();
         let json = Zeroizing::new(serde_json::to_vec(&record)?);
         let mut aad = MESSAGES.name().as_bytes().to_vec();
@@ -4991,6 +5006,34 @@ mod tests {
         assert!(!store.update_message_status("nope", "read").unwrap());
         assert!(!store.update_message_status("m1", "smoke-signal").unwrap());
         assert_eq!(store.get_message("m1").unwrap().unwrap().status, "read");
+    }
+
+    #[test]
+    fn delivery_status_never_regresses_on_late_updates() {
+        let (_dir, path) = temp_db("status-no-regression");
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
+        let mut record = message("m1", "conv-a", "hello", 1);
+        record.status = "queued".into();
+        store.put_message(&record).unwrap();
+        for status in ["failed", "queued", "sent"] {
+            assert!(store.update_message_status("m1", status).unwrap());
+            assert_eq!(store.get_message("m1").unwrap().unwrap().status, status);
+        }
+        for (next, expected) in [
+            ("queued", "sent"),
+            ("failed", "sent"),
+            ("delivered", "delivered"),
+            ("sent", "delivered"),
+            ("read", "read"),
+            ("delivered", "read"),
+            ("failed", "read"),
+        ] {
+            assert!(store.update_message_status("m1", next).unwrap());
+            assert_eq!(store.get_message("m1").unwrap().unwrap().status, expected);
+        }
+        assert!(store.delete_message("m1").unwrap());
+        assert!(!store.update_message_status("m1", "sent").unwrap());
+        assert!(store.get_message("m1").unwrap().is_none());
     }
 
     #[test]
