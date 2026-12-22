@@ -2035,18 +2035,300 @@ pub(crate) fn app_weak() -> Option<Weak<AppWindow>> {
     APP_WEAK.lock().ok().and_then(|guard| guard.clone())
 }
 
+/// ANR slice E: coalesced UI refresh scheduler.
+///
+/// Before this, every frame / receipt / presence heartbeat /
+/// node-loop tick posted its own `invoke_from_event_loop`
+/// closure, and each closure ran a full store-decrypting
+/// rebuild (`refresh_chats` cascade + `refresh_messages`) on
+/// the Slint UI thread. A burst (history sync, group fan-out,
+/// receipt storm) queued N full rebuilds back to back; the
+/// event loop could not process input between them — the
+/// refresh-storm ANR. Now posters only OR surface bits into
+/// a pending mask; the first poster queues ONE event-loop
+/// run that drains the merged mask, and bits arriving while
+/// that run executes queue exactly one trailing run. A burst
+/// of any size costs at most two rebuilds, and the last one
+/// always sees the final store state (trailing edge), so no
+/// update is lost — only redundant intermediate paints are.
+mod ui_refresh {
+    pub(crate) const CHATS: u32 = 1 << 0;
+    pub(crate) const CHAT_LIST: u32 = 1 << 1;
+    pub(crate) const MESSAGES: u32 = 1 << 2;
+    pub(crate) const MESSAGES_TARGETED: u32 = 1 << 3;
+    pub(crate) const CALL: u32 = 1 << 4;
+    pub(crate) const NODE_PILL: u32 = 1 << 5;
+    pub(crate) const PRESENCE: u32 = 1 << 6;
+    pub(crate) const ARRIVAL: u32 = 1 << 7;
+    pub(crate) const GROUPS: u32 = 1 << 8;
+
+    /// Drop surfaces a wider surface in the same mask already
+    /// repaints, so one drain never rebuilds the same list
+    /// twice: full chats ⊃ chat-list-only + node pill (its
+    /// cascade), full messages ⊃ targeted, and chats+messages
+    /// together ⊃ a single-conversation arrival patch.
+    pub(crate) fn normalize(mask: u32) -> u32 {
+        let mut mask = mask;
+        if mask & CHATS != 0 {
+            mask &= !(CHAT_LIST | NODE_PILL);
+        }
+        if mask & MESSAGES != 0 {
+            mask &= !MESSAGES_TARGETED;
+        }
+        if mask & ARRIVAL != 0 && mask & (CHATS | CHAT_LIST) != 0 {
+            // A wider chat repaint in the same drain covers
+            // the arrival row patch; keep the arrival's
+            // open-conversation repaint as targeted messages.
+            // Chat-list-only does not repaint folder tabs
+            // (the arrival patch does), so it widens to the
+            // full cascade rather than losing that surface.
+            mask &= !ARRIVAL;
+            mask |= MESSAGES_TARGETED;
+            if mask & CHATS == 0 {
+                mask = (mask & !CHAT_LIST) | CHATS;
+                mask &= !NODE_PILL;
+            }
+        }
+        mask
+    }
+}
+
+static UI_REFRESH_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static UI_REFRESH_ARRIVAL: Mutex<Option<Uuid>> = Mutex::new(None);
+
+/// Queue a coalesced repaint of `mask` surfaces (see
+/// [`ui_refresh`]). Safe from any thread; never blocks.
+pub(crate) fn schedule_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>, mask: u32) {
+    let mask = ui_refresh::normalize(mask);
+    if mask == 0 {
+        return;
+    }
+    let previous = UI_REFRESH_PENDING.fetch_or(mask, Ordering::AcqRel);
+    if previous != 0 {
+        // A drain is already queued (or running and will
+        // queue its own trailing run when it sees these
+        // bits): this post only widens that drain.
+        return;
+    }
+    let weak = weak.clone();
+    let state = state.clone();
+    let posted = slint::invoke_from_event_loop(move || {
+        let mask = ui_refresh::normalize(UI_REFRESH_PENDING.swap(0, Ordering::AcqRel));
+        // Only consume the arrival slot when this drain
+        // actually carries the ARRIVAL bit: a poster may have
+        // stored the conversation id a moment before OR-ing
+        // the bit in, and an unrelated drain must not eat it.
+        let arrival = if mask & ui_refresh::ARRIVAL != 0 {
+            UI_REFRESH_ARRIVAL
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+        } else {
+            None
+        };
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        if mask & ui_refresh::PRESENCE != 0 {
+            patch_all_chat_presence(&app, &state);
+        }
+        if mask & ui_refresh::ARRIVAL != 0 {
+            if let Some(conversation_id) = arrival {
+                refresh_after_message_arrival(&app, &state, conversation_id);
+            }
+        } else if mask & ui_refresh::CHATS != 0 {
+            refresh_chats(&app, &state);
+        } else if mask & ui_refresh::CHAT_LIST != 0 {
+            refresh_chat_list_only(&app, &state);
+        }
+        if mask & ui_refresh::GROUPS != 0 {
+            refresh_groups(&app, &state);
+        }
+        if mask & ui_refresh::MESSAGES != 0 {
+            refresh_messages(&app, &state);
+        } else if mask & ui_refresh::MESSAGES_TARGETED != 0 && mask & ui_refresh::ARRIVAL == 0 {
+            refresh_messages_targeted(&app, &state);
+        }
+        if mask & ui_refresh::CALL != 0 {
+            sync_call_ui(&app, &state);
+        }
+        if mask & ui_refresh::NODE_PILL != 0 {
+            refresh_node_pill(&app, &state);
+        }
+    });
+    if posted.is_err() {
+        // No event loop (shutdown): drop the pending bits so
+        // a later loop never inherits a stale mask.
+        UI_REFRESH_PENDING.store(0, Ordering::Release);
+        if let Ok(mut guard) = UI_REFRESH_ARRIVAL.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Queue the targeted arrival patch for one conversation,
+/// coalesced: repeat arrivals in the same conversation
+/// collapse into one patch; arrivals in two different
+/// conversations before the drain escalate to the full
+/// chats+messages repaint (a single-row patch cannot cover
+/// both), still as one drain.
+pub(crate) fn schedule_message_arrival(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    conversation_id: Uuid,
+) {
+    let escalate = match UI_REFRESH_ARRIVAL.lock() {
+        Ok(mut guard) => match *guard {
+            Some(existing) if existing != conversation_id => {
+                *guard = None;
+                true
+            }
+            _ => {
+                *guard = Some(conversation_id);
+                false
+            }
+        },
+        Err(_) => true,
+    };
+    if escalate {
+        schedule_ui_refresh(state, weak, ui_refresh::CHATS | ui_refresh::MESSAGES);
+    } else {
+        schedule_ui_refresh(state, weak, ui_refresh::ARRIVAL);
+    }
+}
+
 /// Repaint chats + messages from any thread (notification
 /// actions). No-op when no window is live.
 pub(crate) fn refresh_ui_from_notification(state: &Arc<AppState>) {
     let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
     let Some(weak) = weak else { return };
-    let state = state.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = weak.upgrade() {
-            refresh_chats(&app, &state);
-            refresh_messages(&app, &state);
+    schedule_ui_refresh(state, &weak, ui_refresh::CHATS | ui_refresh::MESSAGES);
+}
+
+/// ANR slice E: quiet-period debounce for per-keystroke UI
+/// callbacks. Search fields fire `edited` per keystroke and
+/// each run decrypts lists from the store on the UI thread;
+/// typing a word queued one full rebuild per character.
+/// Each call bumps a generation and spawns a short sleeper;
+/// only the latest generation paints, reading the field's
+/// current text at paint time, so results always match the
+/// final query and intermediate keystrokes cost nothing.
+struct UiDebouncer {
+    generation: AtomicU64,
+}
+
+impl UiDebouncer {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
         }
+    }
+
+    fn schedule(
+        &'static self,
+        weak: Weak<AppWindow>,
+        state: Arc<AppState>,
+        action: fn(&AppWindow, &Arc<AppState>),
+    ) {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(90));
+            if self.generation.load(Ordering::Acquire) != generation {
+                return; // superseded by a newer keystroke
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    action(&app, &state);
+                }
+            });
+        });
+    }
+}
+
+static SEARCH_DEBOUNCER: UiDebouncer = UiDebouncer::new();
+static SEARCH_PICKER_DEBOUNCER: UiDebouncer = UiDebouncer::new();
+
+/// Search repaint without the full chat cascade: typing
+/// changes neither contacts, folders, stories, offers nor
+/// the node pill, so only the list + search history rebuild
+/// (ANR slice E; was `refresh_chats` per keystroke).
+fn refresh_search_results(app: &AppWindow, state: &Arc<AppState>) {
+    refresh_chat_list(app, state, false);
+    refresh_search_history(app, state);
+}
+
+/// Sender-picker repaint (debounced per keystroke, ANR
+/// slice E): reads the picker's current query at paint
+/// time so a superseded keystroke never paints stale rows.
+fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
+    let query = app.get_search_sender_picker_query().to_string();
+    let needle = query.to_lowercase();
+    let mut contacts = state.store.list_contacts().unwrap_or_default();
+    contacts.retain(|contact| {
+        needle.is_empty()
+            || contact.display_name.to_lowercase().contains(&needle)
+            || contact.peer_id.to_lowercase().contains(&needle)
     });
+    contacts.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+    let items: Vec<ContactItem> = contacts
+        .into_iter()
+        .map(|contact| {
+            // slice1: tri-state presence.
+            let (presence_known, _, presence_label, presence_state) =
+                presence_badge_for(state, &contact.peer_id);
+            ContactItem {
+                initial: SharedString::from(avatar_initial(&contact.display_name)),
+                avatar_index: avatar_index(&contact.peer_id),
+                name: SharedString::from(contact.display_name.clone()),
+                peer_id: SharedString::from(contact.peer_id.clone()),
+                safety_number: SharedString::from(""),
+                blocked: contact.blocked,
+                presence_known,
+                presence_state: SharedString::from(presence_state),
+                presence_label: SharedString::from(presence_label),
+                // slice4: trust level in contact rows.
+                trust_label: SharedString::from(trust_gate_app::row_label(
+                    state,
+                    &contact.peer_id,
+                    is_bn(state),
+                )),
+            }
+        })
+        .collect();
+    app.set_search_sender_contacts(ModelRc::new(VecModel::from(items)));
+    // slice11 search-or-add: Conversations section
+    // (existing chats only; no directory).
+    let mut chats: Vec<ContactItem> = if needle.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .store
+            .list_conversations()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.title.to_lowercase().contains(&needle))
+            .map(|c| ContactItem {
+                initial: SharedString::from(avatar_initial(&c.title)),
+                avatar_index: avatar_index(&c.title),
+                name: SharedString::from(c.title.clone()),
+                peer_id: SharedString::from(c.id.clone()), // slice11 R3: id, never title
+                safety_number: SharedString::from(""),
+                blocked: false,
+                trust_label: SharedString::from(""),
+                presence_known: false, // slice1
+                presence_state: SharedString::from(""),
+                presence_label: SharedString::from(""),
+            })
+            .collect()
+    };
+    chats.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    chats.truncate(20);
+    app.set_search_or_add_chats(ModelRc::new(VecModel::from(chats)));
 }
 
 /// Mark one conversation read from a notification action: clear
@@ -5703,9 +5985,61 @@ impl AppState {
         Some(addr)
     }
 
+    /// ANR slice B: queue one envelope request for the node
+    /// task without waiting for its confirmation. Returns
+    /// `true` when the request was queued.
+    fn queue_envelope_request(
+        &self,
+        addr: &iroh::EndpointAddr,
+        payload: &[u8],
+        purpose: aether_p2p::ChannelPurpose,
+        intent: aether_p2p::DialIntent,
+    ) -> bool {
+        let (done_tx, _done_rx) = tokio::sync::oneshot::channel();
+        let request = if purpose == aether_p2p::ChannelPurpose::Messaging
+            && intent == aether_p2p::DialIntent::User
+        {
+            NodeRequest::Send {
+                addr: addr.clone(),
+                payload: payload.to_vec(),
+                done: done_tx,
+            }
+        } else {
+            NodeRequest::SendPurpose {
+                addr: addr.clone(),
+                payload: payload.to_vec(),
+                purpose,
+                intent,
+                done: done_tx,
+            }
+        };
+        self.node_tx.try_send(request).is_ok()
+    }
+
     /// Send one frame over P2P from a synchronous context (the
     /// Slint UI thread). Returns `true` on success.
+    ///
+    /// ANR slice B: called from inside the runtime (the node
+    /// task's accept/session/message-ingest handlers reach
+    /// this through group-key redistribution, channel-history
+    /// and leave replies, transfer offers and similar), the
+    /// old `block_on` + wait for the node task's confirmation
+    /// deadlocked against the very task that had to process
+    /// the queued request — ingest stalled for the full 10 s
+    /// timeout per frame (and `block_on` from a runtime
+    /// worker is itself invalid). In async context the frame
+    /// is queued fire-and-forget instead, exactly like the
+    /// `SendCustom` funnel; synchronous callers (UI/worker
+    /// threads) keep the confirmed-send semantics.
     fn send_envelope(&self, addr: &iroh::EndpointAddr, payload: &[u8]) -> bool {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return self.queue_envelope_request(
+                addr,
+                payload,
+                aether_p2p::ChannelPurpose::Messaging,
+                aether_p2p::DialIntent::User,
+            );
+        }
         self.runtime
             .block_on(self.send_envelope_async(addr, payload))
     }
@@ -5750,6 +6084,13 @@ impl AppState {
         purpose: aether_p2p::ChannelPurpose,
         intent: aether_p2p::DialIntent,
     ) -> bool {
+        // ANR slice B: same async-context queueing as
+        // `send_envelope` — ingest handlers must never
+        // `block_on` a confirmation only the node task
+        // they are running on can produce.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return self.queue_envelope_request(addr, payload, purpose, intent);
+        }
         self.runtime.block_on(async {
             matches!(
                 self.send_envelope_async_outcome_with(addr, payload, purpose, intent)
@@ -6365,6 +6706,34 @@ fn peer_keys(
 /// Returns an error when the peer's keys are unknown or the
 /// handshake cannot be started.
 fn initiate_handshake(state: &AppState, peer_id: &str) -> anyhow::Result<HandshakeFrame> {
+    let prepared = prepare_handshake(state, peer_id)?;
+    initiate_prepared_handshake(state, peer_id, prepared)
+}
+
+/// ANR slice B: everything in initiation that can block on
+/// the network — peer-key lookup, prekey encapsulation, and
+/// above all the bundle request, whose send waits up to
+/// 10 s for the node task — split from the pure-crypto
+/// establish step. The direct-dial path used to run all of
+/// this under `establish_claim_lock`, so one slow bundle
+/// request held the claim lock for seconds: deposit-create
+/// and every other peer's session establishment queued
+/// behind it, and a synchronous UI establish (add contact,
+/// create group, join-as-secondary) froze on the lock —
+/// the accept/session ANR. Callers now prepare first and
+/// hold the claim lock only across the deposit recheck +
+/// establish + inflight mark.
+fn prepare_handshake(
+    state: &AppState,
+    peer_id: &str,
+) -> anyhow::Result<(
+    HybridKemPublicKey,
+    HybridVerifyingKey,
+    Option<(
+        Zeroizing<[u8; 32]>,
+        aether_messaging::prekeys::PrekeyEncapsulation,
+    )>,
+)> {
     let (kem, sig) = peer_keys(state, peer_id)?;
     // Prefer a prekey initiation when a fetched bundle is held:
     // the combined signed/one-time secret mixes into the ratchet
@@ -6378,6 +6747,25 @@ fn initiate_handshake(state: &AppState, peer_id: &str) -> anyhow::Result<Handsha
             "handshake with {peer_id} has no fetched prekey bundle yet; legacy root, bundle requested"
         );
     }
+    Ok((kem, sig, prekey))
+}
+
+/// Pure-crypto establish step of [`initiate_handshake`]:
+/// no network, no node-task wait — safe under
+/// `establish_claim_lock`.
+fn initiate_prepared_handshake(
+    state: &AppState,
+    peer_id: &str,
+    prepared: (
+        HybridKemPublicKey,
+        HybridVerifyingKey,
+        Option<(
+            Zeroizing<[u8; 32]>,
+            aether_messaging::prekeys::PrekeyEncapsulation,
+        )>,
+    ),
+) -> anyhow::Result<HandshakeFrame> {
+    let (kem, sig, prekey) = prepared;
     state
         .session
         .establish_session_with_prekey(peer_id, &kem, &sig, prekey)
@@ -7053,6 +7441,26 @@ fn establish_peer_session_inner(
     peer_endpoint_id: &str,
     force: bool,
 ) -> anyhow::Result<()> {
+    // ANR slice B: establishment blocks on the node task
+    // (DHT lookup, identity send, bundle request all
+    // `block_on` node-task confirmations). Called from
+    // inside the runtime — message-ingest handlers do this
+    // (key-rotation successor seating) — it deadlocked
+    // against the node task it was running on. Defer to a
+    // worker thread; synchronous callers are unchanged.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        if let Some(state) = state.arc_self() {
+            let peer_endpoint_id = peer_endpoint_id.to_string();
+            std::thread::spawn(move || {
+                if let Err(e) = establish_peer_session_inner(&state, &peer_endpoint_id, force) {
+                    warn!("deferred session setup for {peer_endpoint_id}: {e}");
+                }
+            });
+            return Ok(());
+        }
+        warn!("session setup for {peer_endpoint_id} deferred: async context, no owning Arc");
+        return Ok(());
+    }
     if !force
         && state.session.has_session(peer_endpoint_id)
         && !state.session.pq_rekey_due(peer_endpoint_id)
@@ -7235,6 +7643,16 @@ fn establish_peer_session_inner(
         }
         return Ok(());
     }
+    // ANR slice B: prepare (peer keys, prekey encapsulation,
+    // blocking bundle request) BEFORE the claim lock — see
+    // `prepare_handshake`. A deposit that becomes active
+    // during preparation still wins the recheck below; the
+    // prepared encapsulation is then simply dropped (the
+    // peer's one-time prekey allocation expires unused,
+    // exactly as when an establish fails after consuming
+    // it), never installed over the deposit's pending
+    // handshake.
+    let prepared = prepare_handshake(state, peer_endpoint_id)?;
     // Recheck + establish + inflight mark under the same
     // lock the deposit-create path claims with: the early
     // deposit_active check above races a deposit created
@@ -7246,7 +7664,7 @@ fn establish_peer_session_inner(
             first_contact_app::record_deposit_suppressed(peer_endpoint_id);
             return Ok(());
         }
-        let frame = initiate_handshake(state, peer_endpoint_id)?;
+        let frame = initiate_prepared_handshake(state, peer_endpoint_id, prepared)?;
         state.mark_handshake_inflight(peer_endpoint_id);
         frame
     };
@@ -10648,10 +11066,7 @@ fn cached_thumbnail(key: &str) -> Option<Image> {
         .map(Image::from_rgba8)
 }
 
-fn store_thumbnail(key: String, image: &Image) {
-    let Some(buffer) = image.to_rgba8() else {
-        return;
-    };
+fn store_thumbnail_buffer(key: String, buffer: SharedPixelBuffer<Rgba8Pixel>) {
     if let Ok(mut cache) = message_thumb_cache().lock() {
         if cache.len() >= MESSAGE_THUMB_CACHE_CAP && !cache.contains_key(&key) {
             cache.clear();
@@ -10661,8 +11076,9 @@ fn store_thumbnail(key: String, image: &Image) {
 }
 
 /// Decode image bytes downscaled to a bubble thumbnail, EXIF
-/// orientation applied. `None` on undecodable bytes.
-fn decode_thumbnail_bytes(bytes: &[u8]) -> Option<Image> {
+/// orientation applied. `None` on undecodable bytes. Returns
+/// the pixel buffer (Send) so worker threads can decode.
+fn decode_thumbnail_buffer(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let decoded = image::load_from_memory(bytes).ok()?;
     let thumb = decoded
         .thumbnail(MESSAGE_THUMB_EDGE, MESSAGE_THUMB_EDGE)
@@ -10674,13 +11090,126 @@ fn decode_thumbnail_bytes(bytes: &[u8]) -> Option<Image> {
     let orientation = aether_media::exif_orientation(bytes).unwrap_or(1);
     let (pixels, width, height) =
         aether_media::apply_orientation_rgba(thumb.as_raw(), width, height, orientation);
-    let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
-    Some(Image::from_rgba8(buffer))
+    Some(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+        &pixels, width, height,
+    ))
+}
+
+fn decode_thumbnail_bytes(bytes: &[u8]) -> Option<Image> {
+    decode_thumbnail_buffer(bytes).map(Image::from_rgba8)
+}
+
+/// ANR slice E: thumbnail decode pool. A cache miss used to
+/// read (up to 8 MiB) + decode + downscale on the UI thread
+/// inside `refresh_messages`, per image row — opening an
+/// image-heavy chat blocked the UI on every uncached thumb.
+/// Now a miss queues the decode on one of two workers and
+/// the row paints without an image for one beat; when the
+/// thumb lands, a coalesced targeted refresh repaints it.
+/// In-flight and failed keys are remembered so refresh
+/// bursts never queue the same decode twice and a corrupt
+/// file is not retried on every repaint.
+enum ThumbJob {
+    Path(PathBuf),
+    Asset(String, String),
+}
+
+fn thumb_inflight() -> &'static Mutex<HashSet<String>> {
+    static SET: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn thumb_failed() -> &'static Mutex<HashSet<String>> {
+    static SET: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn queue_thumbnail_decode(state: &AppState, key: String, job: ThumbJob) {
+    if thumb_failed()
+        .lock()
+        .is_ok_and(|failed| failed.contains(&key))
+    {
+        return;
+    }
+    if !thumb_inflight()
+        .lock()
+        .map(|mut set| set.insert(key.clone()))
+        .unwrap_or(false)
+    {
+        return; // already decoding
+    }
+    let Some(state_arc) = state.arc_self() else {
+        if let Ok(mut set) = thumb_inflight().lock() {
+            set.remove(&key);
+        }
+        return;
+    };
+    let weak = app_weak();
+    let sent = thumb_pool().try_send((key.clone(), job, state_arc, weak));
+    if sent.is_err() {
+        // Pool queue full: drop this round; the next refresh
+        // re-queues (in-flight mark cleared, not failed).
+        if let Ok(mut set) = thumb_inflight().lock() {
+            set.remove(&key);
+        }
+    }
+}
+
+type ThumbTask = (String, ThumbJob, Arc<AppState>, Option<Weak<AppWindow>>);
+
+fn thumb_pool() -> &'static std::sync::mpsc::SyncSender<ThumbTask> {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::SyncSender<ThumbTask>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ThumbTask>(128);
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let task = {
+                        let Ok(guard) = rx.lock() else { return };
+                        guard.recv()
+                    };
+                    let Ok((key, job, state, weak)) = task else {
+                        return;
+                    };
+                    let bytes = match &job {
+                        ThumbJob::Path(path) => std::fs::read(path).ok(),
+                        ThumbJob::Asset(subdir, name) => asset_bytes(subdir, name).ok(),
+                    };
+                    let buffer = bytes.as_deref().and_then(decode_thumbnail_buffer);
+                    if let Ok(mut set) = thumb_inflight().lock() {
+                        set.remove(&key);
+                    }
+                    match buffer {
+                        Some(buffer) => {
+                            store_thumbnail_buffer(key, buffer);
+                            if let Some(weak) = weak {
+                                schedule_ui_refresh(&state, &weak, ui_refresh::MESSAGES_TARGETED);
+                            }
+                        }
+                        None => {
+                            if let Ok(mut failed) = thumb_failed().lock() {
+                                if failed.len() >= 256 {
+                                    failed.clear();
+                                }
+                                failed.insert(key);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        tx
+    })
 }
 
 /// Cached bubble thumbnail for a media file. The key carries
 /// size + mtime so a replaced file never serves a stale thumb.
-fn message_thumbnail_path(path: &Path) -> Option<Image> {
+/// Cache miss queues an off-UI decode (ANR slice E) and
+/// returns `None` for this paint.
+fn message_thumbnail_path(state: &AppState, path: &Path) -> Option<Image> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
@@ -10691,22 +11220,27 @@ fn message_thumbnail_path(path: &Path) -> Option<Image> {
     if let Some(image) = cached_thumbnail(&key) {
         return Some(image);
     }
-    let bytes = std::fs::read(path).ok()?;
-    let image = decode_thumbnail_bytes(&bytes)?;
-    store_thumbnail(key, &image);
-    Some(image)
+    queue_thumbnail_decode(state, key, ThumbJob::Path(path.to_path_buf()));
+    None
 }
 
 /// Cached bubble thumbnail for a bundled GIF/sticker asset.
-fn message_thumbnail_asset(subdir: &str, name: &str, _ext: &str) -> Option<Image> {
+fn message_thumbnail_asset(
+    state: &AppState,
+    subdir: &str,
+    name: &str,
+    _ext: &str,
+) -> Option<Image> {
     let key = format!("asset:{subdir}/{name}");
     if let Some(image) = cached_thumbnail(&key) {
         return Some(image);
     }
-    let bytes = asset_bytes(subdir, name).ok()?;
-    let image = decode_thumbnail_bytes(&bytes)?;
-    store_thumbnail(key, &image);
-    Some(image)
+    queue_thumbnail_decode(
+        state,
+        key,
+        ThumbJob::Asset(subdir.to_string(), name.to_string()),
+    );
+    None
 }
 
 fn message_image(state: &AppState, record: &MessageRecord) -> Image {
@@ -10721,7 +11255,7 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
         if let Some(path) = &media.local_path {
             let path = Path::new(path);
             if media.size_bytes <= 8 * 1024 * 1024
-                && let Some(image) = message_thumbnail_path(path)
+                && let Some(image) = message_thumbnail_path(state, path)
             {
                 return image;
             }
@@ -10735,7 +11269,7 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
                 "stickers"
             };
             let ext = if record.kind == "gif" { "gif" } else { "png" };
-            if let Some(image) = message_thumbnail_asset(subdir, name, ext) {
+            if let Some(image) = message_thumbnail_asset(state, subdir, name, ext) {
                 return image;
             }
         }
@@ -10887,24 +11421,45 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
     } else {
         ("off", tr(state, "Offline", "অফলাইন").to_string())
     };
-    app.set_node_state(SharedString::from(node_state));
-    app.set_node_label(SharedString::from(localise_ui(label)));
-    app.set_constellation_summary(SharedString::from(constellation_app::summary(
-        UI_BN.load(Ordering::Relaxed),
-        node_state,
-    )));
-    constellation_app::refresh(app, state);
-    relay_map_app::refresh(app, state);
-    quic_diagnostics_app::refresh(app, state);
-    app.set_story_dht_health(SharedString::from(story_dht_app::health_summary(
-        state,
-        UI_BN.load(Ordering::Relaxed),
-    )));
-    dht_storage_health_app::refresh_summary(
-        app,
-        UI_BN.load(Ordering::Relaxed),
-        &dht_mailbox_app::storage_summary(state),
-    );
+    // ANR slice E: change-only writes. This runs on the 2 s
+    // connectivity timer and inside every chat-list cascade;
+    // re-setting identical strings still invalidates layout
+    // and re-announces live regions.
+    if app.get_node_state() != node_state {
+        app.set_node_state(SharedString::from(node_state));
+    }
+    let label = localise_ui(label);
+    if app.get_node_label() != label.as_str() {
+        app.set_node_label(SharedString::from(label));
+    }
+    // ANR slice E: the constellation / relay-map / QUIC /
+    // story-DHT / storage-health detail surfaces are only
+    // visible in the constellation overlay (story health
+    // also on Settings). Rebuilding their models — store
+    // book loads included — on every 2 s timer tick and
+    // every chat refresh, while nobody can see them, was
+    // pure UI-thread IO. Opening the overlay fires
+    // `refresh-constellation` (wired to this same function),
+    // and the 2 s timer keeps them live while visible.
+    let detail_visible = app.get_constellation_visible() || app.get_current_page() == "settings";
+    if detail_visible {
+        app.set_constellation_summary(SharedString::from(constellation_app::summary(
+            UI_BN.load(Ordering::Relaxed),
+            node_state,
+        )));
+        constellation_app::refresh(app, state);
+        relay_map_app::refresh(app, state);
+        quic_diagnostics_app::refresh(app, state);
+        app.set_story_dht_health(SharedString::from(story_dht_app::health_summary(
+            state,
+            UI_BN.load(Ordering::Relaxed),
+        )));
+        dht_storage_health_app::refresh_summary(
+            app,
+            UI_BN.load(Ordering::Relaxed),
+            &dht_mailbox_app::storage_summary(state),
+        );
+    }
     // slice15: three-state connectivity banner (debounced)
     // + global queued surface, from the same real facts.
     refresh_connectivity_and_queue(app, state, dht_ready, dht_starting);
@@ -10971,6 +11526,29 @@ fn connectivity_debouncer() -> &'static Mutex<ui_error_app::ConnectivityDebounce
     DEBOUNCER.get_or_init(|| Mutex::new(ui_error_app::ConnectivityDebouncer::default()))
 }
 
+/// ANR slice E: last computed queue counts + when, and
+/// whether a worker is already recomputing them.
+/// `queue_counts` decrypts EVERY stored message
+/// (`list_messages`) plus per-queued book loads; it used to
+/// run on the UI thread inside every `refresh_node_pill` —
+/// i.e. on the 2 s connectivity timer and inside every
+/// chat-list cascade. That is the single heaviest periodic
+/// UI-thread job in the app and grows with total history.
+/// Now the UI paints from this cache and a coalesced worker
+/// recomputes at most once per `QUEUE_RECOMPUTE_MILLIS`;
+/// the worker posts the fresh paint back. Counts can lag
+/// one timer tick, never more: the 2 s timer re-observes
+/// with the fresh cache.
+static QUEUE_CACHE: Mutex<Option<(ui_error_app::QueueCounts, bool, u64)>> = Mutex::new(None);
+static QUEUE_INFLIGHT: AtomicBool = AtomicBool::new(false);
+const QUEUE_RECOMPUTE_MILLIS: u64 = 1_500;
+
+fn queue_cache_stale(now: u64) -> bool {
+    QUEUE_CACHE.lock().map_or(true, |guard| {
+        guard.is_none_or(|(_, _, at)| now.saturating_sub(at) >= QUEUE_RECOMPUTE_MILLIS)
+    })
+}
+
 /// slice15: observe connectivity facts, debounce, and paint
 /// the banner + queued surface. Called from
 /// `refresh_node_pill` and the 2 s UI timer, so a candidate
@@ -10983,7 +11561,54 @@ fn refresh_connectivity_and_queue(
     dht_ready: bool,
     dht_starting: bool,
 ) {
-    let (counts, peer_waiting_offline) = queue_counts(state);
+    // Kick the coalesced off-UI recompute when stale. The
+    // in-flight flag bounds this to one worker however
+    // often the pill refreshes (timer + cascades + bursts).
+    if queue_cache_stale(now_millis()) && !QUEUE_INFLIGHT.swap(true, Ordering::AcqRel) {
+        match state.arc_self() {
+            Some(state_arc) => {
+                let weak = app.as_weak();
+                std::thread::spawn(move || {
+                    let (counts, peer_waiting_offline) = queue_counts(&state_arc);
+                    if let Ok(mut guard) = QUEUE_CACHE.lock() {
+                        *guard = Some((counts, peer_waiting_offline, now_millis()));
+                    }
+                    QUEUE_INFLIGHT.store(false, Ordering::Release);
+                    // Repaint the banner/queue strip with the
+                    // fresh counts; DHT flags are re-read on
+                    // the UI thread at paint time so a stale
+                    // capture cannot resurrect an old state.
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak.upgrade() {
+                            let dht_typed = state_arc.dht_typed_status();
+                            let dht_ready = state_arc.dht_enabled()
+                                && (matches!(dht_typed, DhtStatus::Ready)
+                                    || rendezvous_app::rendezvous_recently_ok(
+                                        &state_arc,
+                                        now_millis(),
+                                    ));
+                            let dht_starting = matches!(dht_typed, DhtStatus::NotStarted);
+                            refresh_connectivity_and_queue(
+                                &app,
+                                &state_arc,
+                                dht_ready,
+                                dht_starting,
+                            );
+                        }
+                    });
+                });
+            }
+            None => QUEUE_INFLIGHT.store(false, Ordering::Release),
+        }
+    }
+    let (counts, peer_waiting_offline) = QUEUE_CACHE
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .map_or_else(
+            || (ui_error_app::QueueCounts::default(), false),
+            |(counts, waiting, _)| (counts, waiting),
+        );
     let facts = android::call_platform_facts();
     let candidate = ui_error_app::connectivity_candidate(
         facts.network_kind_code,
@@ -10997,7 +11622,9 @@ fn refresh_connectivity_and_queue(
         .map_or(candidate, |mut guard| {
             guard.observe(candidate, now_millis())
         });
-    app.set_connectivity_state(SharedString::from(shown.code()));
+    if app.get_connectivity_state() != shown.code() {
+        app.set_connectivity_state(SharedString::from(shown.code()));
+    }
     // Typed cause for the debounced state, rendered with
     // its code + action (CheckConnection for device/DHT
     // offline, WaitForPeer for peer offline) on the queue
@@ -11009,7 +11636,9 @@ fn refresh_connectivity_and_queue(
         Some(cause) => format!("{} · {queue}", cause.render(bn)),
         None => queue,
     };
-    app.set_queue_summary(SharedString::from(summary));
+    if app.get_queue_summary() != summary.as_str() {
+        app.set_queue_summary(SharedString::from(summary));
+    }
 }
 
 /// slice15: wire the 2 s connectivity observation timer.
@@ -11167,10 +11796,17 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     // Pinned chats first (Signal "Pinned" section), then
     // Saved Messages, then most-recently-active first.
     let pinned_keys = chat_organization_app::pinned_keys(state);
+    // ANR slice A: resolve the own identity once — keying a
+    // row used to reload the linked-device book per row.
+    let own_identity = linked_devices_app::own_identity_id(state);
     let pinned_ids: std::collections::HashSet<String> = conversations
         .iter()
         .filter(|conversation| {
-            pinned_keys.contains(&chat_organization_app::key_for(state, conversation))
+            pinned_keys.contains(&chat_organization_app::key_for_with_own(
+                state,
+                conversation,
+                &own_identity,
+            ))
         })
         .map(|conversation| conversation.id.clone())
         .collect();
@@ -11193,23 +11829,55 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .collect();
     // Reminder labels for every live timer, one book load.
     let reminder_labels = unread_reminder_app::labels_snapshot(state);
+    // ANR slice A: every per-row fact below comes from a
+    // once-per-refresh snapshot. The row loop used to call
+    // conversation_muted + mute_label (each: mute-book load
+    // + decrypting every conversation), row_label (trust
+    // book + safety book ×2 + contact reads), get_contact
+    // for verified, and key_for (linked-device book) —
+    // O(rows²) encrypted-store work on the UI thread, so
+    // the startup frame froze on "Loading chats… /
+    // Starting…" past the ANR window.
+    let bn = is_bn(state);
+    let mute_by_id = notification_profiles_app::mute_snapshot(
+        state,
+        &conversations
+            .iter()
+            .filter_map(|conversation| Uuid::parse_str(&conversation.id).ok())
+            .collect::<Vec<_>>(),
+    );
+    let trust_labels = trust_gate_app::row_labels(
+        state,
+        &conversations
+            .iter()
+            .filter(|conversation| conversation.kind == "direct")
+            .filter_map(|conversation| {
+                conversation
+                    .members
+                    .iter()
+                    .find(|member| *member != &state.local_peer_id)
+                    .cloned()
+            })
+            .collect::<Vec<_>>(),
+        bn,
+    );
+    let verified_peers: std::collections::HashSet<String> = state
+        .store
+        .list_contacts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|contact| contact.verified)
+        .map(|contact| contact.peer_id)
+        .collect();
     let mut total_unread: i32 = 0;
-    let mut chat_id = state
-        .chat_id
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut chat_peer = state
-        .chat_peer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A plain full-list refresh rebuilds the name maps from
-    // scratch (first row wins below); a searched/filtered
-    // refresh keeps entries for chats it is not showing, so
-    // the open chat's peer resolution never breaks.
-    if !searching && folder_filter.is_empty() {
-        chat_id.clear();
-        chat_peer.clear();
-    }
+    // Name-map entries collected during the row loop and
+    // installed under the locks once, after it. Holding
+    // chat_id/chat_peer across the whole loop (store reads
+    // included) convoyed every background thread that needs
+    // chat_peer behind the full UI refresh — and any helper
+    // re-locking either map would self-deadlock the UI
+    // thread outright.
+    let mut name_entries: Vec<(String, Uuid, Option<String>)> = Vec::new();
     // Section headers only on the plain main list (Signal):
     // searching or a folder filter shows one flat list.
     let show_sections = !searching && folder_filter.is_empty();
@@ -11230,13 +11898,6 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         let Ok(id) = Uuid::parse_str(&conversation.id) else {
             continue;
         };
-        // First row wins the name key: rows are sorted most
-        // recently active first, so a duplicate empty direct
-        // chat (same title, no messages, sorted last) must not
-        // overwrite the history-carrying conversation — that
-        // overwrite opened "No messages yet" on tap. Opening
-        // then heals the duplicate away entirely.
-        chat_id.entry(conversation.title.clone()).or_insert(id);
         // First non-local member, found once: on a large
         // roster where the local peer sorts first this scan
         // is short, but deriving it twice per row per refresh
@@ -11246,11 +11907,14 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .iter()
             .find(|member| *member != &state.local_peer_id)
             .cloned();
-        if let Some(peer) = &peer_id {
-            chat_peer
-                .entry(conversation.title.clone())
-                .or_insert_with(|| peer.clone());
-        }
+        // First row wins the name key (installed after the
+        // loop): rows are sorted most recently active first,
+        // so a duplicate empty direct chat (same title, no
+        // messages, sorted last) must not overwrite the
+        // history-carrying conversation — that overwrite
+        // opened "No messages yet" on tap. Opening then
+        // heals the duplicate away entirely.
+        name_entries.push((conversation.title.clone(), id, peer_id.clone()));
         let peer_id = peer_id.unwrap_or_default();
         let unread = i32::try_from(conversation.unread_count).unwrap_or(0);
         total_unread += unread;
@@ -11261,13 +11925,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         };
         let typing = peer_is_typing(state, id);
         let typing_text = chat_row_typing_text(state, id, &conversation.kind);
-        let verified = !peer_id.is_empty()
-            && state
-                .store
-                .get_contact(&peer_id)
-                .ok()
-                .flatten()
-                .is_some_and(|contact| contact.verified);
+        let verified = verified_peers.contains(&peer_id);
         let avatar_seed = if peer_id.is_empty() {
             conversation.title.clone()
         } else {
@@ -11311,18 +11969,28 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             draft_text: SharedString::from(draft_text),     // slice11
             avatar_index: avatar_index(&avatar_seed),
             verified,
-            // slice4: trust level in chat rows (direct only).
+            // slice4: trust level in chat rows (direct only),
+            // from the once-per-refresh snapshot above.
             trust_label: SharedString::from(if conversation.kind == "direct" {
-                trust_gate_app::row_label(state, &peer_id, is_bn(state))
+                trust_labels.get(&peer_id).cloned().unwrap_or_default()
             } else {
                 String::new()
             }),
             archived: conversation.archived,
-            muted: notification_profiles_app::conversation_muted(state, id),
-            mute_label: SharedString::from(notification_profiles_app::mute_label(state, id)),
+            muted: mute_by_id.get(&id).is_some_and(|(muted, _)| *muted),
+            mute_label: SharedString::from(
+                mute_by_id
+                    .get(&id)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_default(),
+            ),
             reminder_label: SharedString::from(
                 reminder_labels
-                    .get(&chat_organization_app::key_for(state, &conversation))
+                    .get(&chat_organization_app::key_for_with_own(
+                        state,
+                        &conversation,
+                        &own_identity,
+                    ))
                     .cloned()
                     .unwrap_or_default(),
             ),
@@ -11344,8 +12012,32 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             }),
         });
     }
-    drop(chat_id);
-    drop(chat_peer);
+    // Install the name maps under one short lock hold (see
+    // `name_entries` above). A plain full-list refresh
+    // rebuilds them from scratch (first row wins); a
+    // searched/filtered refresh keeps entries for chats it
+    // is not showing, so the open chat's peer resolution
+    // never breaks.
+    {
+        let mut chat_id = state
+            .chat_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut chat_peer = state
+            .chat_peer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !searching && folder_filter.is_empty() {
+            chat_id.clear();
+            chat_peer.clear();
+        }
+        for (title, id, peer_id) in name_entries {
+            chat_id.entry(title.clone()).or_insert(id);
+            if let Some(peer) = peer_id {
+                chat_peer.entry(title).or_insert(peer);
+            }
+        }
+    }
     // Instant first paint next launch: snapshot the plain
     // (unsearched, unfiltered) list into the encrypted store.
     if !searching && folder_filter.is_empty() {
@@ -11358,8 +12050,16 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     app.set_chats_loaded(true);
     app.set_total_unread(total_unread);
     // slice4: throttled trust maintenance (credential
-    // renewal, revocation publish/cache warm).
-    trust_gate_app::tick(state);
+    // renewal, revocation publish/cache warm). ANR slice A:
+    // the first tick of a launch always runs (throttle
+    // starts empty) and does book loads/writes + credential
+    // distribution — maintenance, not paint, so it runs on
+    // a worker instead of locking the UI thread inside the
+    // startup refresh. The tick's own throttle/dedup makes
+    // concurrent spawns harmless.
+    if let Some(state_arc) = state.arc_self() {
+        std::thread::spawn(move || trust_gate_app::tick(&state_arc));
+    }
     if cascade {
         refresh_search_history(app, state);
         // Stories row model: real live stories from the book
@@ -12530,6 +13230,12 @@ fn message_item_for(
     playing_id: Option<&str>,
     video_note_playing_id: Option<&str>,
     date_label: String,
+    // ANR slice E: per-refresh caches computed once by the
+    // caller — sender display name (was one contact decrypt
+    // per row) and transfer bubble labels (was one whole
+    // waiting-book decrypt per row).
+    sender_name: String,
+    transfer_labels: &HashMap<String, String>,
 ) -> MessageItem {
     let media = record
         .media_id
@@ -12608,7 +13314,7 @@ fn message_item_for(
     let deleted = aether_messaging::delete::is_deleted(record);
     MessageItem {
         id: SharedString::from(record.id.clone()),
-        sender: SharedString::from(display_name_for(state, &record.sender_id)),
+        sender: SharedString::from(sender_name),
         text: SharedString::from(text),
         is_mine,
         time: SharedString::from(format_time(record.sent_millis)),
@@ -12628,7 +13334,9 @@ fn message_item_for(
         expiry_hint: SharedString::from(expiry_hint),
         download_progress,
         // slice9: in-bubble transfer label/rate/ETA.
-        transfer_label: SharedString::from(transfer_offer_app::bubble_label(state, &record.id)),
+        transfer_label: SharedString::from(
+            transfer_labels.get(&record.id).cloned().unwrap_or_default(),
+        ),
         voice_waveform: ModelRc::new(VecModel::from(voice_waveform)),
         voice_chapters: ModelRc::new(VecModel::from(voice_chapters)),
         voice_chapter_note: SharedString::from(voice_chapter_note),
@@ -12961,12 +13669,25 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
         .ok()
         .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()));
     let now = now_millis();
+    // ANR slice E: one waiting-book load + one contact
+    // decrypt per distinct sender for the whole page,
+    // instead of both per row (60 rows = 120 store decrypts
+    // on the UI thread per refresh before this).
+    let transfer_labels = transfer_offer_app::bubble_labels(
+        state,
+        &records.iter().map(|record| record.id.clone()).collect(),
+    );
+    let mut sender_names: HashMap<String, String> = HashMap::new();
     let mut prev_day: Option<i64> = None;
     let mut items: Vec<MessageItem> = records
         .iter()
         .map(|record| {
             let label = date_label_for(record.sent_millis, prev_day, now, is_bn(state));
             prev_day = Some(day_number(record.sent_millis));
+            let sender_name = sender_names
+                .entry(record.sender_id.clone())
+                .or_insert_with(|| display_name_for(state, &record.sender_id))
+                .clone();
             message_item_for(
                 state,
                 record,
@@ -12976,6 +13697,8 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
                 playing_id.as_deref(),
                 video_note_playing_id.as_deref(),
                 label,
+                sender_name,
+                &transfer_labels,
             )
         })
         .collect();
@@ -18186,11 +18909,15 @@ fn startup_painting_cached(
     match Store::open(&db_path, store_key.clone()) {
         Ok(store) => {
             let store = Arc::new(store);
-            let paint_store = store.clone();
+            // ANR slice A: read the cached frame here, on the
+            // startup worker; the event-loop closure only
+            // writes properties (no store I/O on the UI
+            // thread, however slow the decrypt/parse is).
+            let paint = startup_cache_app::load_cached(&store);
             let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
-                    startup_cache_app::paint_cached(&app, &paint_store);
+                    startup_cache_app::paint_cached(&app, &paint);
                 }
             });
             startup_with_store(data_dir, store_key, store)
@@ -19847,8 +20574,108 @@ async fn deposit_queued_for_conversation(state: &Arc<AppState>, conversation_id:
 /// that conversation. Every other conversation keeps its
 /// gate/deferral, and a forced attempt that fails records a
 /// fresh gate exactly like a scheduled one.
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
+/// ANR slice C: queued-flush single-flight gate.
+///
+/// `flush_if_due` claims its timestamp *before* the flush
+/// runs, and a pass is serial (up to a 10 s dial + DHT
+/// deposit per row), so a pass routinely outlives the 5 s
+/// inbound-spawn / 15 s periodic cadence. Without this gate
+/// every cadence tick spawned another concurrent pass over
+/// the same rows: unbounded stacked flushes re-dialling the
+/// same dead peers, contending on the store/ratchet and
+/// starving inbound handling — an infinite retry pileup,
+/// not one retry loop. Now at most one pass runs; extra
+/// scheduled triggers coalesce (the running pass already
+/// scans every row, and the periodic cadence re-fires), and
+/// a forced Send-now arriving mid-pass is remembered and
+/// re-run once the pass ends, capped so a tap/inbound
+/// stream cannot keep the flush running forever.
+#[derive(Default)]
+struct QueuedFlushGate {
+    running: bool,
+    pending_forced: Option<Uuid>,
+    generation: u64,
+}
+
+/// Releases the gate on drop (panic included), but only
+/// for its own claim generation.
+struct QueuedFlushClaim(u64);
+
+impl Drop for QueuedFlushClaim {
+    fn drop(&mut self) {
+        if let Ok(mut gate) = queued_flush_gate().lock()
+            && gate.generation == self.0
+        {
+            gate.running = false;
+            gate.pending_forced = None;
+        }
+    }
+}
+
+fn queued_flush_gate() -> &'static Mutex<QueuedFlushGate> {
+    static GATE: std::sync::OnceLock<Mutex<QueuedFlushGate>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(QueuedFlushGate::default()))
+}
+
+/// Claim the flush, or coalesce into the running pass
+/// (remembering a forced conversation for one re-run).
+/// Returns the claim generation when the caller owns the
+/// pass, `None` when coalesced into the running pass.
+fn claim_queued_flush(force_conversation: Option<Uuid>) -> Option<u64> {
+    let Ok(mut gate) = queued_flush_gate().lock() else {
+        return None;
+    };
+    if gate.running {
+        if force_conversation.is_some() {
+            gate.pending_forced = force_conversation;
+        }
+        return None;
+    }
+    gate.running = true;
+    gate.generation = gate.generation.wrapping_add(1);
+    Some(gate.generation)
+}
+
+/// End a pass: `Some(force)` re-runs once for a forced
+/// request that arrived mid-pass (gate stays claimed),
+/// `None` releases the gate. `reruns_left == 0` releases
+/// even with a pending forced request — the row stays
+/// queued for the periodic flush, never dropped.
+fn finish_queued_flush(reruns_left: usize) -> Option<Option<Uuid>> {
+    let Ok(mut gate) = queued_flush_gate().lock() else {
+        return None;
+    };
+    if reruns_left > 0
+        && let Some(forced) = gate.pending_forced.take()
+    {
+        return Some(Some(forced));
+    }
+    gate.running = false;
+    gate.pending_forced = None;
+    None
+}
+
 async fn flush_queued_messages_forced(
+    state: &Arc<AppState>,
+    node: &Node,
+    force_conversation: Option<Uuid>,
+) -> usize {
+    let Some(generation) = claim_queued_flush(force_conversation) else {
+        return 0;
+    };
+    let _claim = QueuedFlushClaim(generation);
+    let mut sent = flush_queued_messages_pass(state, node, force_conversation).await;
+    // At most two coalesced Send-now re-runs per claim.
+    let mut reruns_left = 2usize;
+    while let Some(forced) = finish_queued_flush(reruns_left) {
+        reruns_left -= 1;
+        sent += flush_queued_messages_pass(state, node, forced).await;
+    }
+    sent
+}
+
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
+async fn flush_queued_messages_pass(
     state: &Arc<AppState>,
     node: &Node,
     force_conversation: Option<Uuid>,
@@ -19857,6 +20684,16 @@ async fn flush_queued_messages_forced(
         return 0;
     };
     let mut sent = 0;
+    // ANR slice C: one live probe per peer per pass, and a
+    // cap on failed dials per pass. A dead peer with N
+    // queued rows used to cost N serial 10 s dials in a
+    // forced pass (the planner gate is bypassed there) and
+    // N media-chunk resends; rows past the first failure —
+    // or past the failed-dial cap — deposit to the DHT
+    // mailbox only this pass and retry live next pass.
+    let mut failed_peers: HashSet<String> = HashSet::new();
+    let mut failed_dials = 0usize;
+    const MAX_FAILED_DIALS_PER_PASS: usize = 6;
     for record in records {
         // `sent` is only transport success (frame written to a
         // dialled connection), not delivery: if the peer
@@ -20012,6 +20849,14 @@ async fn flush_queued_messages_forced(
             // with no copy anywhere. Fall through to the
             // live dial below instead.
             deposit_failed_fallthrough = true;
+        }
+        if failed_peers.contains(&peer_id)
+            || (!forced_early && failed_dials >= MAX_FAILED_DIALS_PER_PASS)
+        {
+            if !deposit_failed_fallthrough {
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
+            }
+            continue;
         }
         let Some(addr) = state.peer_addr(&peer_id) else {
             // No live address: publish to the public DHT
@@ -20174,6 +21019,8 @@ async fn flush_queued_messages_forced(
                 }],
             );
             if !resent {
+                failed_peers.insert(peer_id.clone());
+                failed_dials += 1;
                 // Direct chunks failed: deposit the media
                 // bytes to the DHT mailbox instead of
                 // retrying only the dead dial every cycle —
@@ -20265,6 +21112,8 @@ async fn flush_queued_messages_forced(
                 }
             }
             Ok(Err(e)) => {
+                failed_peers.insert(peer_id.clone());
+                failed_dials += 1;
                 warn!("queued message {} could not be flushed: {e}", message.id);
                 // Definite dial failure: invalidate cached
                 // rendezvous answer + negative-cache exact
@@ -20291,6 +21140,8 @@ async fn flush_queued_messages_forced(
                 dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             }
             Err(_) => {
+                failed_peers.insert(peer_id.clone());
+                failed_dials += 1;
                 warn!("queued message {} flush timed out", message.id);
                 heal_peer_route_and_session(state, &peer_id);
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
@@ -23869,17 +24720,17 @@ fn refresh_messages_from_event_loop_inner(
     weak: &Weak<AppWindow>,
     cascade: bool,
 ) {
-    let weak = weak.clone();
-    let state_clone = state.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = weak.upgrade() {
-            if cascade {
-                refresh_messages(&app, &state_clone);
-            } else {
-                refresh_messages_targeted(&app, &state_clone);
-            }
-        }
-    });
+    // ANR slice E: coalesced — a receipt/seen/edit burst
+    // drains as one message rebuild, not one per frame.
+    schedule_ui_refresh(
+        state,
+        weak,
+        if cascade {
+            ui_refresh::MESSAGES
+        } else {
+            ui_refresh::MESSAGES_TARGETED
+        },
+    );
 }
 
 /// What the node loop should repaint after a frame, decided
@@ -24490,13 +25341,7 @@ pub(crate) fn handle_custom_frame(
         }
         // Pending count / subscriber list changed: repaint the
         // Groups page (this handler is off the UI thread).
-        let weak_for_refresh = weak.clone();
-        let state_for_refresh = state.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak_for_refresh.upgrade() {
-                refresh_groups(&app, &state_for_refresh);
-            }
-        });
+        schedule_ui_refresh(state, weak, ui_refresh::GROUPS);
         return FrameOutcome::Handled;
     }
     if custom.kind == TYPING_ACTION_KIND {
@@ -24573,22 +25418,27 @@ pub(crate) fn handle_custom_frame(
             for (alert, _label) in &alerts {
                 location_trail_app::notify_geofence_alert(state, conversation_id, peer, *alert);
             }
-            let weak = weak.clone();
-            let state_clone = state.clone();
-            let peer_name = display_name_for(state, peer);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    if let Some((alert, label)) = alerts.first() {
+            if let Some((alert, label)) = alerts.first() {
+                let weak = weak.clone();
+                let state_clone = state.clone();
+                let peer_name = display_name_for(state, peer);
+                let alert = *alert;
+                let label = label.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
                         app.set_status_text(SharedString::from(location_trail_app::alert_text(
-                            *alert,
+                            alert,
                             &peer_name,
-                            label,
+                            &label,
                             is_bn(&state_clone),
                         )));
                     }
-                    refresh_messages(&app, &state_clone);
-                }
-            });
+                });
+            }
+            // ANR slice E: location points arrive on a
+            // cadence; coalesce the message rebuild instead
+            // of queueing one full refresh per point.
+            schedule_ui_refresh(state, weak, ui_refresh::MESSAGES);
         }
         return FrameOutcome::Handled;
     }
@@ -24609,13 +25459,7 @@ pub(crate) fn handle_custom_frame(
             {
                 tracker.stop(share_id);
             }
-            let weak = weak.clone();
-            let state_clone = state.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    refresh_messages(&app, &state_clone);
-                }
-            });
+            schedule_ui_refresh(state, weak, ui_refresh::MESSAGES);
         }
         return FrameOutcome::Handled;
     }
@@ -25597,6 +26441,39 @@ fn retry_flush_due(state: &Arc<AppState>) -> bool {
     true
 }
 
+/// Spawn one pending-reaction / pending-group-delivery
+/// retry pass off the node loop, coalescing overlapping
+/// triggers (a pass can outlive the 5 s retry cadence;
+/// stacking passes re-dialled the same members).
+fn spawn_retry_flush(state: &Arc<AppState>, node: &Arc<Node>, weak: &Weak<AppWindow>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    let state = state.clone();
+    let node = node.clone();
+    let weak = weak.clone();
+    tokio::spawn(async move {
+        let _release = Release;
+        let changed = flush_pending_reactions(&state, &node).await
+            | flush_pending_group_deliveries(&state, &node, None).await;
+        // Scheduled sends ride the same spawned pass: their
+        // text dial had no timeout wrapper and ran serially
+        // in the node loop, same inbound-starvation shape.
+        let sent = send_scheduled_if_due(&state, &node).await;
+        if changed || sent > 0 {
+            refresh_messages_from_event_loop(&state, &weak);
+        }
+    });
+}
+
 async fn flush_if_due(state: &Arc<AppState>, node: &Node, min_interval_millis: u64) -> bool {
     let now = now_millis();
     let last = state
@@ -25630,6 +26507,18 @@ fn scheduled_flush_due(state: &Arc<AppState>) -> bool {
         *guard = now;
     }
     true
+}
+
+/// Non-claiming due check for the node loop's spawn
+/// trigger; the spawned pass claims via
+/// [`scheduled_flush_due`] inside `send_scheduled_if_due`.
+fn scheduled_flush_peek_due(state: &Arc<AppState>) -> bool {
+    let last = state
+        .last_scheduled_flush_millis
+        .lock()
+        .ok()
+        .map_or(0, |guard| *guard);
+    now_millis().saturating_sub(last) >= 5_000
 }
 
 /// Media kinds a scheduled row may carry (keep in sync with
@@ -26066,13 +26955,7 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
                 finish_scheduled_attempt(&state, &record, result);
                 release_scheduled_media(&record.id);
                 if let Some(weak) = app_weak() {
-                    let state = state.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak.upgrade() {
-                            refresh_chats(&app, &state);
-                            refresh_messages(&app, &state);
-                        }
-                    });
+                    schedule_ui_refresh(&state, &weak, ui_refresh::CHATS | ui_refresh::MESSAGES);
                 }
             });
             continue;
@@ -26348,7 +27231,11 @@ fn call_transport_snapshot_valid(
         && Arc::ptr_eq(&state.call_transport.current(), &snapshot.3)
 }
 
-async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
+async fn poll_call(
+    state: &Arc<AppState>,
+    node: &Arc<Node>,
+    weak: &Weak<AppWindow>,
+) -> (bool, bool) {
     // Group leg connected / newly failed transitions
     // refresh the call screen (roster + leg panel).
     let mut call_changed = group_call_app::poll_group_legs(state);
@@ -26803,18 +27690,28 @@ async fn poll_call(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     // network change or a foreground return flushes at
     // once: queued messages were waiting on exactly this
     // path coming back / the user returning.
-    if flush_if_due(
-        state,
-        node,
-        if network_changed || foreground_returned {
+    // ANR slice C: spawned, never awaited here. This ran
+    // serially in the node loop, so one pass (10 s dial +
+    // DHT deposit per queued row, unbounded rows) blocked
+    // the loop's `select!` for minutes: inbound frames,
+    // call offers and ICE starved behind outbound retries.
+    // The single-flight gate coalesces overlapping spawns;
+    // the repaint rides the spawned task instead of
+    // `messages_changed`.
+    {
+        let state = state.clone();
+        let node = node.clone();
+        let weak = weak.clone();
+        let min_interval = if network_changed || foreground_returned {
             0
         } else {
             15_000
-        },
-    )
-    .await
-    {
-        messages_changed = true;
+        };
+        tokio::spawn(async move {
+            if flush_if_due(&state, &node, min_interval).await {
+                refresh_messages_from_event_loop(&state, &weak);
+            }
+        });
     }
     (call_changed, messages_changed)
 }
@@ -27034,6 +27931,9 @@ async fn node_task(
     // a slow cadence instead of relying on incidental full
     // refreshes to clear a stale "online".
     let mut last_presence_patch_millis = 0u64;
+    // ANR slice E cadences for UPnP status + QUIC snapshot.
+    let mut last_upnp_status_millis = 0u64;
+    let mut last_quic_snapshot_millis = 0u64;
     // slice2: trust-cache refresh + due-redial cadence,
     // peer-event action debounce.
     let mut last_trust_refresh_millis = 0u64;
@@ -27719,25 +28619,24 @@ async fn node_task(
         // ringing past the timeout -> fail it, node addresses
         // queued messages -> flush.
         // Any change refreshes the UI.
-        let (call_changed, mut messages_changed) = poll_call(&state, &node).await;
+        let (call_changed, mut messages_changed) = poll_call(&state, &node, &weak).await;
         // Retry due pending reaction deliveries and pending
         // per-member group deliveries (throttled to once per
         // `RETRY_FLUSH_INTERVAL_MILLIS`): a delivery or a
         // first failure refreshes the message list, so a
         // newly failed reaction shows its "not delivered"
         // marker (see `refresh_messages`).
-        if retry_flush_due(&state)
-            && (flush_pending_reactions(&state, &node).await
-                | flush_pending_group_deliveries(&state, &node, None).await)
-        {
-            messages_changed = true;
+        // ANR slice C: spawned + single-flight, never
+        // awaited in the loop. Serially this was up to 8 s
+        // per pending reaction row plus an unbounded
+        // `send_to` per group row before the loop could
+        // receive the next inbound frame.
+        if retry_flush_due(&state) || scheduled_flush_peek_due(&state) {
+            spawn_retry_flush(&state, &node, &weak);
         }
-        // Scheduled messages whose send time arrived go out here
-        // (throttled to once per 5 s inside), and expired
+        // Scheduled messages ride the spawned pass above
+        // (throttled to once per 5 s inside); expired
         // disappearing messages are deleted on the same cadence.
-        if send_scheduled_if_due(&state, &node).await > 0 {
-            messages_changed = true;
-        }
         if sweep_disappearing_if_due(&state) {
             messages_changed = true;
         }
@@ -27748,7 +28647,12 @@ async fn node_task(
         // capability publish, presence refresh, expiry.
         relay_forward_app::tick(&state, &node).await;
         // slice8: UPnP status (change-only) for Network page.
-        {
+        // ANR slice E: at most once per 2 s — formatting the
+        // mapping/dial strings every loop tick (50 ms while
+        // media is live) bought nothing; the status is
+        // change-only and lives on the Network page.
+        if now_millis().saturating_sub(last_upnp_status_millis) >= 2_000 {
+            last_upnp_status_millis = now_millis();
             static LAST_UPNP_STATUS: std::sync::Mutex<String> =
                 std::sync::Mutex::new(String::new());
             let mappings = node.port_mappings();
@@ -27826,25 +28730,32 @@ async fn node_task(
         }
         // QUIC/BBR3 diagnostics snapshot for the constellation
         // overlay: this task owns the live connections, the
-        // UI thread only formats the snapshot.
-        if let Ok(mut guard) = state.quic_diagnostics.lock() {
-            *guard = Some(node.quic_diagnostics());
+        // UI thread only formats the snapshot. ANR slice E:
+        // same 2 s cadence as the UPnP status above — walking
+        // every pooled connection's path stats per tick was
+        // pure churn for an overlay that may not be open.
+        if now_millis().saturating_sub(last_quic_snapshot_millis) >= 2_000 {
+            last_quic_snapshot_millis = now_millis();
+            if let Ok(mut guard) = state.quic_diagnostics.lock() {
+                *guard = Some(node.quic_diagnostics());
+            }
         }
         // DHT status can change after a lookup (starting ->
         // working / unavailable): push the new text to Settings
         // when it does, so the page never shows a stale status.
         if let Some(dht_text) = state.refresh_dht_status(&node) {
             let weak = weak.clone();
-            let state_clone = state.clone();
+            let weak_for_pill = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     app.set_dht_status(SharedString::from(localise_ui(dht_text)));
-                    // The pill latched Connecting before: status
-                    // changes repainted Settings only, never the
-                    // pill, until an unrelated chat refresh.
-                    refresh_node_pill(&app, &state_clone);
                 }
             });
+            // The pill latched Connecting before: status
+            // changes repainted Settings only, never the
+            // pill, until an unrelated chat refresh. Coalesced
+            // (ANR slice E) with any repaint already queued.
+            schedule_ui_refresh(&state, &weak_for_pill, ui_refresh::NODE_PILL);
         }
         // Same for the prekey status (throttled + change-only
         // inside): publish/pool changes reach Settings without
@@ -27871,27 +28782,17 @@ async fn node_task(
         }
         if now_millis().saturating_sub(last_presence_patch_millis) >= 30_000 {
             last_presence_patch_millis = now_millis();
-            let weak = weak.clone();
-            let state_clone = state.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    patch_all_chat_presence(&app, &state_clone);
-                    refresh_node_pill(&app, &state_clone);
-                }
-            });
+            schedule_ui_refresh(&state, &weak, ui_refresh::PRESENCE | ui_refresh::NODE_PILL);
         }
         if call_changed || messages_changed {
-            let weak = weak.clone();
-            let state_clone = state.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    if messages_changed {
-                        refresh_chats(&app, &state_clone);
-                        refresh_messages(&app, &state_clone);
-                    }
-                    sync_call_ui(&app, &state_clone);
-                }
-            });
+            // ANR slice E: coalesced with frame-driven
+            // repaints instead of a second full rebuild
+            // queued behind them.
+            let mut mask = ui_refresh::CALL;
+            if messages_changed {
+                mask |= ui_refresh::CHATS | ui_refresh::MESSAGES;
+            }
+            schedule_ui_refresh(&state, &weak, mask);
         }
         // Call video preview refresh while the call page is
         // showing, so the local preview and the remote video
@@ -27925,8 +28826,16 @@ async fn node_task(
         if remote_frame_arrived {
             last_remote_video_seq = remote_video_seq;
         }
-        let full_preview =
-            remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500;
+        // ANR slice E: no call, no preview post. Before this,
+        // `full_preview` went true every 500 ms forever (the
+        // timestamp only advanced when it fired), posting an
+        // event-loop closure twice a second for the life of
+        // the process just to discover the call page is not
+        // showing — a permanent UI wakeup storm at idle.
+        let call_live = state.call.lock().is_ok_and(|guard| guard.is_some())
+            || group_call_app::group_call_live(&state);
+        let full_preview = call_live
+            && (remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500);
         // Ring/spotlight repaint between video refreshes so
         // audio-only group calls still pulse with voices.
         let ring_tick = !full_preview
@@ -28069,31 +28978,28 @@ async fn node_task(
                     // Repaint only what the handler said
                     // changed; Handled handlers already
                     // patched their own surface.
-                    if !matches!(outcome, FrameOutcome::Handled) {
-                        let weak = weak.clone();
-                        let state_clone = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = weak.upgrade() {
-                                match outcome {
-                                    FrameOutcome::MessageArrived(conversation_id) => {
-                                        refresh_after_message_arrival(
-                                            &app,
-                                            &state_clone,
-                                            conversation_id,
-                                        );
-                                    }
-                                    FrameOutcome::CallUpdate => {
-                                        sync_call_ui(&app, &state_clone);
-                                    }
-                                    FrameOutcome::FullRefresh => {
-                                        refresh_chats(&app, &state_clone);
-                                        refresh_messages(&app, &state_clone);
-                                        sync_call_ui(&app, &state_clone);
-                                    }
-                                    FrameOutcome::Ignored | FrameOutcome::Handled => {}
-                                }
-                            }
-                        });
+                    // ANR slice E: coalesced repaint — a burst
+                    // of frames drains as one rebuild (see
+                    // `schedule_ui_refresh`), never one full
+                    // chats+messages rebuild per frame queued
+                    // back to back on the UI thread.
+                    match outcome {
+                        FrameOutcome::MessageArrived(conversation_id) => {
+                            schedule_message_arrival(&state, &weak, conversation_id);
+                        }
+                        FrameOutcome::CallUpdate => {
+                            schedule_ui_refresh(&state, &weak, ui_refresh::CALL);
+                        }
+                        FrameOutcome::FullRefresh => {
+                            schedule_ui_refresh(
+                                &state,
+                                &weak,
+                                ui_refresh::CHATS
+                                    | ui_refresh::MESSAGES
+                                    | ui_refresh::CALL,
+                            );
+                        }
+                        FrameOutcome::Ignored | FrameOutcome::Handled => {}
                     }
                 }
             } else {
@@ -28477,9 +29383,7 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_search_chats(move || {
-        if let Some(app) = weak.upgrade() {
-            refresh_chats(&app, &state_clone);
-        }
+        SEARCH_DEBOUNCER.schedule(weak.clone(), state_clone.clone(), refresh_search_results);
     });
 
     // Sender contact picker: fill the list with contacts
@@ -28487,76 +29391,12 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     // name-sorted, no cap — the ListView virtualizes).
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_search_sender_picker_query_changed(move |query| {
-        if let Some(app) = weak.upgrade() {
-            let needle = query.to_lowercase();
-            let mut contacts = state_clone.store.list_contacts().unwrap_or_default();
-            contacts.retain(|contact| {
-                needle.is_empty()
-                    || contact.display_name.to_lowercase().contains(&needle)
-                    || contact.peer_id.to_lowercase().contains(&needle)
-            });
-            contacts.sort_by(|a, b| {
-                a.display_name
-                    .to_lowercase()
-                    .cmp(&b.display_name.to_lowercase())
-                    .then_with(|| a.peer_id.cmp(&b.peer_id))
-            });
-            let items: Vec<ContactItem> = contacts
-                .into_iter()
-                .map(|contact| {
-                    // slice1: tri-state presence.
-                    let (presence_known, _, presence_label, presence_state) =
-                        presence_badge_for(&state_clone, &contact.peer_id);
-                    ContactItem {
-                        initial: SharedString::from(avatar_initial(&contact.display_name)),
-                        avatar_index: avatar_index(&contact.peer_id),
-                        name: SharedString::from(contact.display_name.clone()),
-                        peer_id: SharedString::from(contact.peer_id.clone()),
-                        safety_number: SharedString::from(""),
-                        blocked: contact.blocked,
-                        presence_known,
-                        presence_state: SharedString::from(presence_state),
-                        presence_label: SharedString::from(presence_label),
-                        // slice4: trust level in contact rows.
-                        trust_label: SharedString::from(trust_gate_app::row_label(
-                            &state_clone,
-                            &contact.peer_id,
-                            is_bn(&state_clone),
-                        )),
-                    }
-                })
-                .collect();
-            app.set_search_sender_contacts(ModelRc::new(VecModel::from(items)));
-            // slice11 search-or-add: Conversations section
-            // (existing chats only; no directory).
-            let mut chats: Vec<ContactItem> = if needle.is_empty() {
-                Vec::new()
-            } else {
-                state_clone
-                    .store
-                    .list_conversations()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| c.title.to_lowercase().contains(&needle))
-                    .map(|c| ContactItem {
-                        initial: SharedString::from(avatar_initial(&c.title)),
-                        avatar_index: avatar_index(&c.title),
-                        name: SharedString::from(c.title.clone()),
-                        peer_id: SharedString::from(c.id.clone()), // slice11 R3: id, never title
-                        safety_number: SharedString::from(""),
-                        blocked: false,
-                        trust_label: SharedString::from(""),
-                        presence_known: false, // slice1
-                        presence_state: SharedString::from(""),
-                        presence_label: SharedString::from(""),
-                    })
-                    .collect()
-            };
-            chats.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            chats.truncate(20);
-            app.set_search_or_add_chats(ModelRc::new(VecModel::from(chats)));
-        }
+    app.on_search_sender_picker_query_changed(move |_query| {
+        SEARCH_PICKER_DEBOUNCER.schedule(
+            weak.clone(),
+            state_clone.clone(),
+            refresh_search_sender_picker,
+        );
     });
 
     // Saved/recent searches. Enter commits a recent; Save
@@ -29570,6 +30410,14 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
     };
     let now = now_millis();
     let mut changed = false;
+    // ANR slice C: one dial probe per peer per pass, cap
+    // failed dials per pass. N pending rows for one dead
+    // member used to cost N serial 8 s dials every pass,
+    // rotating through rows forever; skipped rows are
+    // rescheduled with backoff, not left due.
+    let mut failed_peers: HashSet<String> = HashSet::new();
+    let mut failed_dials = 0usize;
+    const MAX_FAILED_DIALS_PER_PASS: usize = 6;
     for record in pending {
         if now.saturating_sub(record.created_millis) > NO_MISS_RETENTION_MILLIS {
             let _ = state.store.remove_pending_reaction(
@@ -29623,6 +30471,10 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
         let Some(addr) = state.peer_addr(&record.peer_id) else {
             continue;
         };
+        if failed_peers.contains(&record.peer_id) || failed_dials >= MAX_FAILED_DIALS_PER_PASS {
+            schedule_reaction_retry(state, &record, "peer unreachable this pass");
+            continue;
+        }
         let reaction_started = std::time::Instant::now();
         // Per-member timeout, like the immediate fan-out: one
         // offline member's dial must not stall the rows after
@@ -29664,6 +30516,8 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
                 changed = true;
             }
             Ok(Err(e)) => {
+                failed_peers.insert(record.peer_id.clone());
+                failed_dials += 1;
                 let first_failure = schedule_reaction_retry(state, &record, &e.to_string());
                 record_reaction_hop(
                     state,
@@ -29677,6 +30531,8 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
                 }
             }
             Err(_elapsed) => {
+                failed_peers.insert(record.peer_id.clone());
+                failed_dials += 1;
                 let first_failure =
                     schedule_reaction_retry(state, &record, "reaction send timed out");
                 record_reaction_hop(
@@ -29792,6 +30648,12 @@ async fn flush_pending_group_deliveries(
     };
     let now = now_millis();
     let mut changed = false;
+    // ANR slice C: one probe per member per pass, cap
+    // failed attempts per pass (forced group exempt from
+    // the cap, never from the one-probe rule).
+    let mut failed_members: HashSet<String> = HashSet::new();
+    let mut failed_attempts = 0usize;
+    const MAX_FAILED_ATTEMPTS_PER_PASS: usize = 6;
     for record in pending {
         if now.saturating_sub(record.created_millis) > NO_MISS_RETENTION_MILLIS {
             let _ = state.store.remove_pending_group_delivery(
@@ -29834,9 +30696,24 @@ async fn flush_pending_group_deliveries(
             changed = true;
             continue;
         }
+        let Some(addr) = state.peer_addr(&record.member_id) else {
+            // No address: reschedule with backoff instead
+            // of staying due on every 5 s pass (re-running
+            // group-key distribution each time) for a week.
+            schedule_group_delivery_retry(state, &record, "no known address");
+            continue;
+        };
+        if failed_members.contains(&record.member_id)
+            || (force_group != Some(group_id) && failed_attempts >= MAX_FAILED_ATTEMPTS_PER_PASS)
+        {
+            schedule_group_delivery_retry(state, &record, "member unreachable this pass");
+            continue;
+        }
         // The group key must reach the member first: try to
         // distribute it live now; if that fails, defer.
         if !distribute_group_key_best_effort(state, group_id, &record.member_id) {
+            failed_members.insert(record.member_id.clone());
+            failed_attempts += 1;
             let mut deferred = record.clone();
             deferred.next_retry_millis = now.saturating_add(10_000);
             if state.store.put_pending_group_delivery(&deferred).is_err() {
@@ -29844,9 +30721,6 @@ async fn flush_pending_group_deliveries(
             }
             continue;
         }
-        let Some(addr) = state.peer_addr(&record.member_id) else {
-            continue;
-        };
         // A queued comment whose permission lapsed since the
         // send (comments turned off, banned, unsubscribed)
         // must not land on retry: receivers would drop it,
@@ -29897,13 +30771,18 @@ async fn flush_pending_group_deliveries(
             continue;
         };
         let retry_started = std::time::Instant::now();
-        let retry_result = node.send_to(addr, &bytes).await;
+        // Bounded like every other flush dial: this await
+        // had no timeout, so one hung dial stalled the
+        // whole pass (and, before slice C, the node loop's
+        // inbound handling) indefinitely.
+        let retry_result =
+            tokio::time::timeout(Duration::from_secs(8), node.send_to(addr, &bytes)).await;
         // Hop record: this member's retry, as it ended. A
         // failed copy is rescheduled inside the online window, so it
         // reads Failed, not Expired.
         let retry_outcome = match &retry_result {
-            Ok(()) => aether_messaging::route_hops::HopOutcome::Sent,
-            Err(_) => aether_messaging::route_hops::HopOutcome::Failed,
+            Ok(Ok(())) => aether_messaging::route_hops::HopOutcome::Sent,
+            Ok(Err(_)) | Err(_) => aether_messaging::route_hops::HopOutcome::Failed,
         };
         route_hops_app::record_many(
             state,
@@ -29919,7 +30798,7 @@ async fn flush_pending_group_deliveries(
             }],
         );
         match retry_result {
-            Ok(()) => {
+            Ok(Ok(())) => {
                 info!(
                     "pending group message {} delivered to {} on retry",
                     record.message_id, record.member_id
@@ -29940,8 +30819,17 @@ async fn flush_pending_group_deliveries(
                 }
                 changed = true;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
+                failed_members.insert(record.member_id.clone());
+                failed_attempts += 1;
                 if schedule_group_delivery_retry(state, &record, &e.to_string()) {
+                    changed = true;
+                }
+            }
+            Err(_elapsed) => {
+                failed_members.insert(record.member_id.clone());
+                failed_attempts += 1;
+                if schedule_group_delivery_retry(state, &record, "group delivery send timed out") {
                     changed = true;
                 }
             }
@@ -29969,6 +30857,40 @@ mod slice6_falsify_fix_pending_tests {
         // Due rows flush regardless of forcing.
         assert!(group_delivery_due(100, 100, None, other));
         assert!(group_delivery_due(50, 100, Some(forced), other));
+    }
+}
+
+// ANR slice C: the queued flush is single-flight —
+// overlapping cadence triggers coalesce instead of
+// stacking concurrent passes, a forced Send-now mid-pass
+// re-runs once, and the re-run cap releases the gate.
+#[cfg(test)]
+mod anr_slice_c_flush_gate_tests {
+    use super::*;
+
+    #[test]
+    fn anr_c_queued_flush_coalesces_and_reruns_forced_once() {
+        let forced = Uuid::now_v7();
+        let generation = claim_queued_flush(None).expect("first claim owns the pass");
+        let claim = QueuedFlushClaim(generation);
+        // Scheduled triggers coalesce; forced is remembered.
+        assert!(claim_queued_flush(None).is_none());
+        assert!(claim_queued_flush(Some(forced)).is_none());
+        // Pass end re-runs for the forced conversation,
+        // gate still claimed during the re-run.
+        assert_eq!(finish_queued_flush(2), Some(Some(forced)));
+        assert!(claim_queued_flush(None).is_none());
+        // Nothing pending: gate releases, next claim works.
+        assert_eq!(finish_queued_flush(2), None);
+        drop(claim);
+        let generation = claim_queued_flush(Some(forced)).expect("released gate re-claims");
+        let claim = QueuedFlushClaim(generation);
+        assert!(claim_queued_flush(Some(Uuid::now_v7())).is_none());
+        // Re-run cap hit: release even with forced pending.
+        assert_eq!(finish_queued_flush(0), None);
+        drop(claim);
+        assert!(claim_queued_flush(None).is_some());
+        assert_eq!(finish_queued_flush(2), None);
     }
 }
 
@@ -33325,10 +34247,26 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
         // it on the contact record (and in the push manager)
         // so a queued message to them can wake their
         // distributor without a fresh DHT lookup first.
-        push_endpoint: parsed
-            .push_endpoint
+        // slice6: an invite carries only the public
+        // UnifiedPush endpoint; re-adding a contact must not
+        // overwrite a stored GMS endpoint (exchanged inside
+        // the encrypted session, the killed-app wake path)
+        // with it, or the downgrade persists across restarts.
+        push_endpoint: existing
             .as_ref()
-            .and_then(PushEndpoint::to_user_data_string)
+            .and_then(|contact| contact.push_endpoint.clone())
+            .filter(|encoded| {
+                matches!(
+                    PushEndpoint::from_contact_str(encoded),
+                    Some(PushEndpoint::Gms { .. })
+                )
+            })
+            .or_else(|| {
+                parsed
+                    .push_endpoint
+                    .as_ref()
+                    .and_then(PushEndpoint::to_user_data_string)
+            })
             .or_else(|| {
                 existing
                     .as_ref()
@@ -35577,15 +36515,44 @@ fn slice12_sync_call_platform(app: &AppWindow, state: &Arc<AppState>) {
             continue;
         }
         match event {
-            CallPlatformEvent::Answer { .. } => match accept_pending_call(state) {
-                Ok(true) => info!("slice12: answered from platform surface"),
-                Ok(false) => warn!("slice12: platform answer with no ringing call"),
-                Err(error) => warn!("slice12: platform answer failed: {error}"),
-            },
+            // Answer/decline block (`accept_pending_call`
+            // `block_on`s the WebRTC answer / group join;
+            // `decline_pending_call` dials the Hangup):
+            // this drain runs on the UI thread inside
+            // `sync_call_ui`, so both go through
+            // `run_in_background` like the in-app
+            // accept/decline buttons, and the done hop
+            // repaints (re-draining any platform event
+            // queued meanwhile).
+            CallPlatformEvent::Answer { .. } => {
+                let state_for_work = state.clone();
+                let state_for_done = state.clone();
+                run_in_background(
+                    app.as_weak(),
+                    move || accept_pending_call(&state_for_work),
+                    move |app, accepted| {
+                        match accepted {
+                            Ok(true) => info!("slice12: answered from platform surface"),
+                            Ok(false) => warn!("slice12: platform answer with no ringing call"),
+                            Err(error) => warn!("slice12: platform answer failed: {error}"),
+                        }
+                        sync_call_ui(app, &state_for_done);
+                    },
+                );
+            }
             CallPlatformEvent::Decline { .. } => {
-                if decline_pending_call(state) {
-                    info!("slice12: declined from platform surface");
-                }
+                let state_for_work = state.clone();
+                let state_for_done = state.clone();
+                run_in_background(
+                    app.as_weak(),
+                    move || decline_pending_call(&state_for_work),
+                    move |app, declined| {
+                        if declined {
+                            info!("slice12: declined from platform surface");
+                        }
+                        sync_call_ui(app, &state_for_done);
+                    },
+                );
             }
             CallPlatformEvent::Hangup { .. } => end_call_locally(state),
             CallPlatformEvent::MuteToggle { .. } => toggle_mute_locally(state),
@@ -36493,10 +37460,17 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_answer_media_change(move |accepted| {
-        answer_media_change_locally(&state_clone, accepted);
-        if let Some(app) = weak.upgrade() {
-            sync_call_ui(&app, &state_clone);
-        }
+        // Accepting upgrades local media
+        // (`upgrade_call_media_to_video` `block_on`s
+        // add-track + pipeline enable): worker thread,
+        // UI thread only repaints.
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || answer_media_change_locally(&state_for_work, accepted),
+            move |app, ()| sync_call_ui(app, &state_for_done),
+        );
     });
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -36542,18 +37516,38 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_escalate_with(move |peer_id| {
-        escalate_call_with(&state_clone, &peer_id);
-        if let Some(app) = weak.upgrade() {
-            sync_call_ui(&app, &state_clone);
-        }
+        // Escalation hosts the group call
+        // (`host_escalated_group` `block_on`s invites +
+        // leg setup): worker thread, UI thread only
+        // repaints. A second tap while one is in flight
+        // fails in `start_hosting_with_moderators`
+        // (group session already active), never a
+        // second hosted session.
+        let peer_id = peer_id.to_string();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || escalate_call_with(&state_for_work, &peer_id),
+            move |app, ()| sync_call_ui(app, &state_for_done),
+        );
     });
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_detach_group_call(move || {
-        detach_group_call_locally(&state_clone);
-        if let Some(app) = weak.upgrade() {
-            sync_call_ui(&app, &state_clone);
-        }
+        // Detach preflights (DHT route lookup), ends
+        // the group call and dials the 1:1
+        // (`start_call_with_kind` `block_on`s WebRTC
+        // setup): worker thread, UI thread only
+        // repaints. The existing `detach_claim`
+        // already refuses a second in-flight detach.
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || detach_group_call_locally(&state_for_work),
+            move |app, ()| sync_call_ui(app, &state_for_done),
+        );
     });
 
     // Screen-share toggle: flips the session flag and the
@@ -38419,13 +39413,28 @@ fn refresh_push_ui(app: &AppWindow, state: &AppState) {
     app.set_push_status(SharedString::from(localise_ui(
         crate::push::push_status_text(state),
     )));
+    // extra4: dedicated FCM-token row (already localised in
+    // push.rs; non-empty in every state, prefix only).
+    app.set_fcm_token_status(SharedString::from(crate::push::fcm_token_status_text(
+        state,
+    )));
     app.set_notification_settings_needed(crate::push::notification_settings_needed(state));
     app.set_full_screen_settings_needed(crate::push::full_screen_settings_needed(state));
     // slice12: one-time battery-optimisation repair row.
     app.set_battery_repair_needed(crate::android::battery_repair_needed());
-    let endpoint =
-        crate::push::our_push_endpoint(state).map_or_default(|endpoint| endpoint.describe());
-    app.set_push_endpoint(SharedString::from(endpoint));
+    // slice6: show BOTH endpoints (safe descriptions only).
+    // The old line showed only the UnifiedPush/embedded
+    // endpoint, so the Google (FCM/GMS) registration — the
+    // killed-app wake path — was invisible in diagnostics
+    // even when present, and its absence was invisible too.
+    let mut parts = Vec::new();
+    if let Some(endpoint) = crate::push::our_gms_push_endpoint(state) {
+        parts.push(endpoint.describe());
+    }
+    if let Some(endpoint) = crate::push::our_push_endpoint(state) {
+        parts.push(endpoint.describe());
+    }
+    app.set_push_endpoint(SharedString::from(parts.join(" · ")));
 }
 
 /// Wire the Settings-page push-notification controls: Register
@@ -38441,7 +39450,9 @@ fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_register_push(move || {
-        crate::push::ensure_push_registered(&state_clone);
+        // slice6: retry Google (FCM/GMS) registration too, not
+        // only the distributor path.
+        crate::push::register_push_now(&state_clone);
         if let Some(app) = weak.upgrade() {
             refresh_push_ui(&app, &state_clone);
             app.set_settings_status(SharedString::from(localise_ui(
@@ -39835,7 +40846,12 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_refresh_constellation(move || {
         if let Some(app) = weak.upgrade() {
-            constellation_app::refresh(&app, &state_clone);
+            // ANR slice E: detail surfaces refresh only while
+            // visible (see `refresh_node_pill`); opening the
+            // overlay is the moment they become visible, so
+            // paint the whole detail set now, not just the
+            // constellation nodes.
+            refresh_node_pill(&app, &state_clone);
         }
         constellation_app::refresh_routing(weak.clone(), &state_clone);
     });
@@ -42045,14 +43061,14 @@ fn init_app(app: &AppWindow, startup: Startup) {
         "Add a peer to compare safety numbers out of band.",
     )));
     app.set_status_text(SharedString::from(localise_ui(startup.status_text.clone())));
-    let invite_qr = invite_qr_png(&startup.invite_text);
+    // ANR slice A: the invite/username QR encodes are
+    // deferred to a queued stage after this callback
+    // returns (see the end of `init_app`) — neither card is
+    // on the first frame, and every synchronous encode here
+    // extends the frozen "Starting… / Loading chats…"
+    // frame the ANR watchdog measures.
+    let invite_text = startup.invite_text.clone();
     app.set_invite_text(SharedString::from(startup.invite_text));
-    if let Some(png) = invite_qr {
-        app.set_invite_qr_image(
-            slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-        );
-    }
-    refresh_username_ui(app, &state);
     app.set_display_name(SharedString::from(startup.settings.display_name.clone()));
     // Theme restore (Appearance, Settings): white/light is
     // the default; only an explicit chosen "dark" restores
@@ -42073,7 +43089,8 @@ fn init_app(app: &AppWindow, startup: Startup) {
     {
         warn!("could not ensure Saved Messages: {e}");
     }
-    hydrate_sticker_packs(&state);
+    // Sticker-pack hydration is deferred with the other
+    // non-first-frame work (ANR slice A, end of `init_app`).
 
     app.set_read_receipts(startup.settings.read_receipts);
     app.set_typing_indicators(startup.settings.typing_indicators);
@@ -42151,7 +43168,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
         let (en, bn) = rendezvous_app::status_text(&state);
         app.set_prekey_status(SharedString::from(tr(&state, &en, &bn).to_string()));
     }
-    linked_devices_app::refresh(app, &state);
+    // Linked-devices refresh deferred (ANR slice A).
     app.set_relay_url(SharedString::from(extra.relay_url.clone()));
     app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
     app.set_turn_username(SharedString::from(startup.settings.turn_username.clone()));
@@ -42168,14 +43185,9 @@ fn init_app(app: &AppWindow, startup: Startup) {
         )
         .unwrap_or_default(),
     ));
-    refresh_sticker_packs(app, &state);
-    refresh_emoji_sets(app, &state);
-    let gif_items = asset_items("gifs", "gif");
-    app.set_gif_total(i32::try_from(gif_items.len()).unwrap_or(i32::MAX));
-    app.set_gif_rows(ModelRc::new(VecModel::from(asset_rows(
-        gif_items,
-        GIF_GRID_COLUMNS,
-    ))));
+    // Sticker/emoji/GIF picker models deferred (ANR slice A):
+    // asset scans + model builds for surfaces the first
+    // frame does not show.
     // Platform capabilities the UI gates buttons on: Android
     // cannot open files in another app or restart itself in place.
     app.set_can_open_external(!cfg!(target_os = "android"));
@@ -42186,7 +43198,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_is_android(cfg!(target_os = "android"));
     refresh_chats(app, &state);
     refresh_messages(app, &state);
-    refresh_groups(app, &state);
+    // Groups picker/list refresh deferred (ANR slice A).
     wire_chat(app, &state);
     wire_qr_scan(app, &state);
     wire_calls(app, &state);
@@ -42239,6 +43251,50 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // distributor exists on desktop, and the notifier falls back
     // to `notify-send` / nothing).
     crate::push::start_push(&state);
+    // ANR slice A: everything above is what the first frame
+    // and the node/push startup need. The surfaces below
+    // (groups list, sticker/emoji/GIF pickers, invite +
+    // username QR cards, linked-devices page) used to run
+    // synchronously inside this same event-loop callback,
+    // so the window could not paint or answer input until
+    // all of it finished — the frozen "Starting… / Loading
+    // chats…" frame. Queued stages run after this callback
+    // returns, with paint/input in between; each surface
+    // simply fills in a frame later, and a user who
+    // navigates there instantly sees it populate.
+    {
+        let weak = app.as_weak();
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                refresh_groups(&app, &state);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                if let Some(png) = invite_qr_png(&invite_text) {
+                    app.set_invite_qr_image(
+                        slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+                    );
+                }
+                refresh_username_ui(&app, &state);
+                linked_devices_app::refresh(&app, &state);
+                hydrate_sticker_packs(&state);
+                refresh_sticker_packs(&app, &state);
+                refresh_emoji_sets(&app, &state);
+                let gif_items = asset_items("gifs", "gif");
+                app.set_gif_total(i32::try_from(gif_items.len()).unwrap_or(i32::MAX));
+                app.set_gif_rows(ModelRc::new(VecModel::from(asset_rows(
+                    gif_items,
+                    GIF_GRID_COLUMNS,
+                ))));
+            }
+        });
+    }
 }
 
 /// Show the unlock screen: the store is passphrase-protected and no
@@ -42337,6 +43393,35 @@ fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
 mod tests {
     use super::*;
     use aether_store::records::{ConversationRecord, MessageRecord};
+
+    #[test]
+    fn anr_e_ui_refresh_mask_normalize_drops_covered_surfaces() {
+        use ui_refresh::*;
+        // Full chats covers chat-list-only + node pill;
+        // full messages covers targeted.
+        assert_eq!(
+            normalize(CHATS | CHAT_LIST | NODE_PILL | MESSAGES | MESSAGES_TARGETED),
+            CHATS | MESSAGES
+        );
+        // Chats+messages together cover an arrival patch.
+        assert_eq!(normalize(CHATS | MESSAGES | ARRIVAL), CHATS | MESSAGES);
+        // Arrival + a wider chat repaint: arrival row patch
+        // is covered, its message repaint stays targeted,
+        // and chat-list-only widens to the full cascade
+        // (folder tabs).
+        assert_eq!(
+            normalize(CHAT_LIST | MESSAGES_TARGETED | ARRIVAL),
+            CHATS | MESSAGES_TARGETED
+        );
+        assert_eq!(normalize(CHATS | ARRIVAL), CHATS | MESSAGES_TARGETED);
+        // Narrow surfaces alone survive untouched.
+        assert_eq!(normalize(ARRIVAL), ARRIVAL);
+        assert_eq!(
+            normalize(PRESENCE | NODE_PILL | CALL | GROUPS),
+            PRESENCE | NODE_PILL | CALL | GROUPS
+        );
+        assert_eq!(normalize(0), 0);
+    }
 
     #[test]
     fn warm_call_entry_matches_peer_kind_and_ttl() {
@@ -47807,6 +48892,50 @@ mod tests {
         assert_eq!(outcome, SendOutcome::NodeGone);
         assert_ne!(outcome, SendOutcome::Failed);
         assert_ne!(outcome, SendOutcome::Sent);
+    }
+
+    #[test]
+    fn sync_send_from_async_context_queues_instead_of_deadlocking_node_task() {
+        // ANR slice B: accept/session/message-ingest handlers
+        // run on the node task and reach the synchronous send
+        // funnel (group-key redistribution after a handshake,
+        // channel-history/leave replies, transfer offers).
+        // The old funnel `block_on`-waited for a confirmation
+        // only that same task could produce. From async
+        // context it must queue fire-and-forget and return.
+        let dir = temp_dir();
+        let local_id = iroh::SecretKey::generate().public().to_string();
+        let (state, mut node_rx) = test_state_with_id_and_node_rx(dir.path(), &local_id);
+        let peer_secret = iroh::SecretKey::generate();
+        let addr = iroh::EndpointAddr::new(peer_secret.public());
+        let queued = state.runtime.block_on(async {
+            // Both the plain and classified synchronous
+            // funnels, exactly as ingest handlers call them.
+            let plain = state.send_envelope(&addr, b"hello");
+            let classified = state.send_envelope_with(
+                &addr,
+                b"world",
+                aether_p2p::ChannelPurpose::Bulk,
+                aether_p2p::DialIntent::Background,
+            );
+            (plain, classified)
+        });
+        assert_eq!(queued, (true, true));
+        // Both frames are queued for the node task, in order,
+        // with their classifications intact.
+        match node_rx.try_recv() {
+            Ok(NodeRequest::Send { payload, .. }) => assert_eq!(payload, b"hello"),
+            _ => panic!("expected queued Send"),
+        }
+        match node_rx.try_recv() {
+            Ok(NodeRequest::SendPurpose {
+                payload, purpose, ..
+            }) => {
+                assert_eq!(payload, b"world");
+                assert_eq!(purpose, aether_p2p::ChannelPurpose::Bulk);
+            }
+            _ => panic!("expected queued SendPurpose"),
+        }
     }
 
     #[test]
