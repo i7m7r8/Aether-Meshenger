@@ -10213,7 +10213,7 @@ fn heal_duplicate_direct_chats(state: &AppState, peer_id: &str) -> anyhow::Resul
         // An active duplicate un-archives the merged chat: the
         // user re-added / reopened this peer, so the history
         // must not stay hidden in Archived.
-        canonical.archived = canonical.archived && duplicate.archived;
+        canonical.archived &= duplicate.archived;
         state.store.delete_conversation(&duplicate.id)?;
         if let Ok(mut current) = state.current_conversation.lock()
             && current.is_some_and(|id| id.to_string() == duplicate.id)
