@@ -252,7 +252,7 @@ const MAX_SEQ_CLOCK_SKEW_MILLIS: i64 = 5 * 60 * 1000;
 
 /// Unix millis now, saturating (never panics, never wraps).
 fn hex_key(infohash: &[u8; 20]) -> String {
-    infohash.iter().map(|b| format!("{b:02x}")).collect()
+    hex_id(infohash)
 }
 
 fn now_millis_i64() -> i64 {
@@ -387,7 +387,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         padded_message.push(0);
     }
     padded_message.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded_message.chunks_exact(64) {
+    for chunk in padded_message.as_chunks::<64>().0 {
         let mut schedule = [0u32; 80];
         for word_index in 0..16 {
             schedule[word_index] = u32::from_be_bytes([
@@ -535,9 +535,9 @@ pub fn filter_candidates(candidates: impl IntoIterator<Item = SocketAddrV4>) -> 
 /// neighbourhoods agree on is likelier genuine than a
 /// lone first-batch claim. Pure, for tests.
 #[must_use]
-pub fn order_by_corroboration(
+pub fn order_by_corroboration<S: std::hash::BuildHasher>(
     peers: Vec<SocketAddrV4>,
-    counts: &HashMap<SocketAddrV4, u8>,
+    counts: &HashMap<SocketAddrV4, u8, S>,
 ) -> Vec<SocketAddrV4> {
     let mut indexed: Vec<(usize, SocketAddrV4)> = peers.into_iter().enumerate().collect();
     indexed.sort_by_key(|(index, addr)| {
@@ -998,7 +998,7 @@ impl RendezvousDht {
         let own_id = *info.id();
         let nodes = tokio::time::timeout(timeout, self.dht.find_node(own_id))
             .await
-            .map(|found| {
+            .map_or_default(|found| {
                 found
                     .iter()
                     .map(|node| DhtRoutingNode {
@@ -1010,8 +1010,7 @@ impl RendezvousDht {
                         valid_token: node.valid_token(),
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let (dht_size_estimate, dht_size_stddev) = info.dht_size_estimate();
         DhtRoutingSnapshot {
             own_id_hex: hex_id(own_id.as_bytes()),

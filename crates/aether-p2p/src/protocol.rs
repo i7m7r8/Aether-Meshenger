@@ -92,7 +92,7 @@ const MAX_OBSERVED_PER_PEER: usize = 32;
 /// peer opened toward us is gone or reassigned, and
 /// dialing it first only burns the connect budget (and
 /// can land on a stranger now holding the mapping).
-pub const OBSERVED_ROUTE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const OBSERVED_ROUTE_TTL: Duration = Duration::from_mins(10);
 /// Global inbound payload byte budget, in 64 `KiB` units
 /// (4096 units = 256 `MiB`). Stream/connection count caps alone
 /// do not bound memory: 8192 admitted streams could each buffer

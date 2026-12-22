@@ -294,7 +294,7 @@ fn invariants_hold_while_flips_race_consultations() {
     let flipper = gate.clone();
     let flips = std::thread::spawn(move || {
         for round in 0..2_000 {
-            flipper.set_hidden(round % 2 == 0);
+            let _ = flipper.set_hidden(round % 2 == 0);
         }
         flipper.set_hidden(true)
     });

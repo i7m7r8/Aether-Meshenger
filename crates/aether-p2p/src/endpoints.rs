@@ -488,9 +488,9 @@ pub fn with_predicted_port_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     //   `MAX_SPRAY_PATHS` total, round-robin across egress
     //   groups, so one NAT-pool group cannot consume the
     //   whole spray and exact+spray path count stays real.
+    const EXACT_HEAD: usize = 16;
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     let mut out: Vec<SocketAddr> = Vec::new();
-    const EXACT_HEAD: usize = 16;
     for addr in addrs.iter().take(EXACT_HEAD) {
         if seen.insert(*addr) {
             out.push(*addr);
@@ -876,24 +876,20 @@ pub fn rank_provenanced(
         if !keep {
             continue;
         }
-        match merged.iter().position(|c| c.addr == cand.addr) {
-            Some(index) => {
-                if !provenances[index].contains(&cand.provenance) {
-                    provenances[index].push(cand.provenance);
-                }
-                let existing = &mut merged[index];
-                existing.provenance = existing.provenance.min(cand.provenance);
-                existing.observed_at_millis =
-                    existing.observed_at_millis.max(cand.observed_at_millis);
-                existing.corroboration = u8::try_from(provenances[index].len())
-                    .unwrap_or(u8::MAX)
-                    .max(existing.corroboration)
-                    .max(cand.corroboration);
+        if let Some(index) = merged.iter().position(|c| c.addr == cand.addr) {
+            if !provenances[index].contains(&cand.provenance) {
+                provenances[index].push(cand.provenance);
             }
-            None => {
-                provenances.push(vec![cand.provenance]);
-                merged.push(cand);
-            }
+            let existing = &mut merged[index];
+            existing.provenance = existing.provenance.min(cand.provenance);
+            existing.observed_at_millis = existing.observed_at_millis.max(cand.observed_at_millis);
+            existing.corroboration = u8::try_from(provenances[index].len())
+                .unwrap_or(u8::MAX)
+                .max(existing.corroboration)
+                .max(cand.corroboration);
+        } else {
+            provenances.push(vec![cand.provenance]);
+            merged.push(cand);
         }
     }
     let scope_rank = |a: &SocketAddr| -> u8 {
@@ -1840,8 +1836,8 @@ mod tests {
 
     #[test]
     fn claim_age_is_announce_not_observation() {
-        let now = 10_000_000u64;
         use CandidateProvenance as P;
+        let now = 10_000_000u64;
         // Signed: authored time wins, future skew clamps.
         assert_eq!(
             ProvenancedCandidate::claim_observed_at(P::SignedRecord, now, Some(now - 3_540_000)),

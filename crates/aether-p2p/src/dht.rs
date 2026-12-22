@@ -734,16 +734,13 @@ pub(crate) fn resolve_bootstrap_fast(bootstrap: &[String]) -> Vec<String> {
         let tx = tx.clone();
         let entry = entry.clone();
         std::thread::spawn(move || {
-            let addrs: Vec<String> = entry
-                .to_socket_addrs()
-                .map(|resolved| {
-                    resolved
-                        .filter(std::net::SocketAddr::is_ipv4)
-                        .take(BOOTSTRAP_ADDRS_PER_HOST)
-                        .map(|addr| addr.to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let addrs: Vec<String> = entry.to_socket_addrs().map_or_default(|resolved| {
+                resolved
+                    .filter(std::net::SocketAddr::is_ipv4)
+                    .take(BOOTSTRAP_ADDRS_PER_HOST)
+                    .map(|addr| addr.to_string())
+                    .collect()
+            });
             let _ = tx.send((index, addrs));
         });
     }
@@ -2381,7 +2378,10 @@ impl AddressLookup for DhtDiscovery {
         // Respawn a publish task that panicked or returned:
         // a dead slot used to mean the record silently
         // expired and never republished for the session.
-        if task_slot.as_ref().is_some_and(|task| task.is_finished()) {
+        if task_slot
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
             *task_slot = None;
         }
         if task_slot.is_none() {
@@ -2601,7 +2601,7 @@ async fn attempt_dht_publish(
     last_attempt: &mut Option<tokio::time::Instant>,
 ) -> (u32, u32) {
     let mut local_build_error = false;
-    let result = match build_shrink_to_fit_packet(&secret, &data) {
+    let result = match build_shrink_to_fit_packet(secret, data) {
         // Bounded: a hung PUT must not wedge
         // the single publish task forever while
         // address updates queue behind it.

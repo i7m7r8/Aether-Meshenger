@@ -186,32 +186,28 @@ impl SwarmMaintainer {
         if member == self.me {
             return false;
         }
-        match self.members.get_mut(&member) {
-            Some(state) => {
-                state.mobile = mobile;
-                state.last_seen_millis = now_millis;
-                if mobile {
-                    state.connected = false;
-                }
-                true
+        if let Some(state) = self.members.get_mut(&member) {
+            state.mobile = mobile;
+            state.last_seen_millis = now_millis;
+            if mobile {
+                state.connected = false;
             }
-            None => {
-                if self.members.len() >= MAX_KNOWN_MEMBERS {
-                    return false;
-                }
-                self.members.insert(
-                    member,
-                    MemberState {
-                        mobile,
-                        connected: false,
-                        last_seen_millis: now_millis,
-                        dial_failures: 0,
-                        next_dial_millis: 0,
-                    },
-                );
-                true
-            }
+            return true;
         }
+        if self.members.len() >= MAX_KNOWN_MEMBERS {
+            return false;
+        }
+        self.members.insert(
+            member,
+            MemberState {
+                mobile,
+                connected: false,
+                last_seen_millis: now_millis,
+                dial_failures: 0,
+                next_dial_millis: 0,
+            },
+        );
+        true
     }
 
     /// Mark a member connected (dial succeeded / inbound

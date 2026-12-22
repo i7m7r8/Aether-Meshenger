@@ -473,6 +473,8 @@ fn pcp_nonce(internal_port: u16) -> [u8; 12] {
     // guessable, so a LAN attacker could delete/steal the
     // mapping). OS randomness via /dev/urandom (Linux/
     // Android); fallback mixes RandomState's OS-seeded keys.
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
     let mut nonce = [0u8; 12];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read as _;
@@ -480,8 +482,6 @@ fn pcp_nonce(internal_port: u16) -> [u8; 12] {
             return nonce;
         }
     }
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher as _, Hasher as _};
     let mut h = RandomState::new().build_hasher();
     h.write_u16(internal_port);
     h.write_u64(

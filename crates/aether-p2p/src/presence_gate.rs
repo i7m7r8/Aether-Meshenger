@@ -109,6 +109,7 @@ impl PublishGate {
     /// Enter/leave listen-only (hidden presence) mode.
     /// Returns true when the state actually changed, so
     /// callers can wake a parked publish task exactly once.
+    #[must_use]
     pub fn set_hidden(&self, hidden: bool) -> bool {
         self.hidden.swap(hidden, Ordering::SeqCst) != hidden
     }

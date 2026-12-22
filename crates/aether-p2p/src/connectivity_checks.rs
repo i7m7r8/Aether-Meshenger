@@ -227,7 +227,7 @@ pub fn form_pairs(
             });
         }
     }
-    pairs.sort_by(|a, b| b.priority.cmp(&a.priority));
+    pairs.sort_by_key(|pair| std::cmp::Reverse(pair.priority));
     pairs.truncate(cap);
     pairs
 }

@@ -2729,11 +2729,11 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
             apply_consent_gate(
                 generation,
                 false,
-                Some(
+                Some((
                     "Mesh VPN not started: the Android VPN service is unavailable on this device."
                         .to_string(),
                     "মেশ VPN চালু হয়নি: এই ডিভাইসে Android VPN সার্ভিস পাওয়া যাচ্ছে না।".to_string(),
-                ),
+                )),
             );
             return;
         }
@@ -2866,12 +2866,12 @@ fn run_start(_weak: &slint::Weak<AppWindow>, _state: &Arc<AppState>, generation:
     apply_consent_gate(
         generation,
         false,
-        Some(
+        Some((
             "Mesh VPN is Android-only in this build: no desktop TUN interface is wired, so nothing was started."
                 .to_string(),
             "এই বিল্ডে মেশ VPN শুধু Android-এর জন্য: ডেস্কটপ TUN ইন্টারফেস যুক্ত নেই, তাই কিছুই চালু হয়নি।"
                 .to_string(),
-        ),
+        )),
     );
 }
 
