@@ -399,7 +399,9 @@ impl ProxyLink {
         let pinned_bytes = self
             .pinned_cert
             .as_deref()
-            .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok());
+            .and_then(|s| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
+            });
         let pinned = pinned_bytes.as_deref();
         ProxyStream::connect_tcp(self, &address, dst_port, pinned, timeout)
     }
@@ -422,7 +424,9 @@ impl ProxyLink {
         let pinned_bytes = self
             .pinned_cert
             .as_deref()
-            .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok());
+            .and_then(|s| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok()
+            });
         let pinned = pinned_bytes.as_deref();
         ProxyStream::connect_udp(self, &address, dst_port, pinned, timeout)
     }
