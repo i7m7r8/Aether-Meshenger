@@ -6752,6 +6752,7 @@ mod tests {
     /// Respond must not error into a fresh handshake that
     /// churns the working ratchet.
     #[test]
+    #[allow(clippy::too_many_lines)] // one end-to-end replay scenario
     fn extra8_replayed_initiate_elicitation_is_bounded_and_duplicate_respond_idempotent() {
         // Pure bound: burst free, then one per cooldown.
         assert!(reply_elicitation_allowed(0, 1_000, 1_000));

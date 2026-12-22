@@ -1216,7 +1216,7 @@ impl NegativeCandidateCache {
     pub fn demote(&self, peer: &str, addrs: Vec<SocketAddr>, now_millis: u64) -> Vec<SocketAddr> {
         let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
         let mut run: Vec<SocketAddr> = Vec::new();
-        let mut flush = |run: &mut Vec<SocketAddr>, out: &mut Vec<SocketAddr>| {
+        let flush = |run: &mut Vec<SocketAddr>, out: &mut Vec<SocketAddr>| {
             let (untried, negative): (Vec<_>, Vec<_>) = run
                 .drain(..)
                 .partition(|a| !self.is_negative(peer, a, now_millis));
