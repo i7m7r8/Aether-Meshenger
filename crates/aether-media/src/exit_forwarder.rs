@@ -30,7 +30,17 @@
 //! a fixed timer), flows are capped and expire when idle, and the
 //! exit node necessarily sees destination IPs and DNS. The caller
 //! (mesh VPN core) authorises exit use per accepted-contact peer
-//! before a packet ever reaches this module.
+//! before a packet ever reaches this module; this module still
+//! re-checks, as defence in depth, that the source is a mesh address
+//! and the destination is globally routable (never loopback, LAN,
+//! link-local/metadata, CGNAT/mesh, documentation, or multicast),
+//! verifies transport checksums, and enforces global packet/byte/
+//! new-flow rate limits plus per-peer flow caps so one peer cannot
+//! monopolise or flood through the volunteer's connection.
+//! [`ExitForwarder::set_enabled`] / [`ExitForwarder::revoke_peer`]
+//! are the consent hooks: disabling or revoking kills live flows,
+//! not just future packets. The caller must wire its volunteer
+//! toggle and contact-revocation paths to them.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -53,6 +63,17 @@ pub const EXIT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const EXIT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upstream connect timeout (direct or through a proxy).
 pub const EXIT_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Maximum concurrent flows of one protocol for a single peer, so
+/// one peer cannot monopolise the global flow table.
+pub const EXIT_MAX_FLOWS_PER_PEER: usize = 128;
+/// Sustained inbound packet rate accepted from all peers combined.
+pub const EXIT_MAX_PACKETS_PER_SEC: u64 = 20_000;
+/// Sustained inbound+outbound payload byte rate (each direction),
+/// all peers combined: bounds the volunteer's bandwidth exposure.
+pub const EXIT_MAX_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
+/// Sustained new-flow (TCP SYN / first UDP datagram) rate, all
+/// peers combined: bounds SYN/UDP fan-out abuse through the exit.
+pub const EXIT_MAX_NEW_FLOWS_PER_SEC: u64 = 10;
 /// TCP payload bytes per segment (fits `VPN_MTU` with IPv4+TCP headers).
 const TCP_SEGMENT_PAYLOAD: usize = 1200;
 /// Advertised TCP receive window.
@@ -95,6 +116,18 @@ pub struct ExitForwarderStats {
     pub failed: u64,
     /// Packets dropped (unsupported protocol, malformed, full queue).
     pub dropped: u64,
+    /// Inbound payload bytes actually queued/sent upstream.
+    pub bytes_in: u64,
+    /// Reply payload bytes handed to the sink (TCP retransmits
+    /// included: they consume the volunteer's bandwidth too).
+    pub bytes_out: u64,
+    /// Packets/replies dropped by the rate limiter.
+    pub rate_limited: u64,
+    /// Packets dropped for a non-global destination or non-mesh
+    /// source (SSRF / LAN-pivot attempts).
+    pub blocked_destinations: u64,
+    /// Whether forwarding is currently enabled (consent toggle).
+    pub enabled: bool,
     /// Live TCP flows right now.
     pub active_tcp: usize,
     /// Live UDP flows right now.
@@ -110,6 +143,152 @@ struct ExitCounters {
     tcp_replies: AtomicU64,
     failed: AtomicU64,
     dropped: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    rate_limited: AtomicU64,
+    blocked_destinations: AtomicU64,
+}
+
+fn add(counter: &AtomicU64, amount: usize) {
+    counter.fetch_add(amount as u64, Ordering::Relaxed);
+}
+
+/// Integer token bucket (milli-tokens) so rate limiting needs no
+/// floating point and is unit-testable with injected instants.
+struct TokenBucket {
+    milli_tokens: u64,
+    capacity_milli: u64,
+    refill_milli_per_sec: u64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(per_sec: u64, burst: u64) -> Self {
+        Self {
+            milli_tokens: burst.saturating_mul(1000),
+            capacity_milli: burst.saturating_mul(1000),
+            refill_milli_per_sec: per_sec.saturating_mul(1000),
+            last: Instant::now(),
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed_ms = now.duration_since(self.last).as_millis() as u64;
+        if elapsed_ms > 0 {
+            self.last = now;
+            let refill = elapsed_ms.saturating_mul(self.refill_milli_per_sec) / 1000;
+            self.milli_tokens = self
+                .milli_tokens
+                .saturating_add(refill)
+                .min(self.capacity_milli);
+        }
+    }
+
+    fn can_take(&self, amount: u64) -> bool {
+        self.milli_tokens >= amount.saturating_mul(1000)
+    }
+
+    fn deduct(&mut self, amount: u64) {
+        self.milli_tokens -= amount.saturating_mul(1000);
+    }
+
+    fn try_take(&mut self, amount: u64, now: Instant) -> bool {
+        self.refill(now);
+        if self.can_take(amount) {
+            self.deduct(amount);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Global (all-peers) abuse limits for one exit node. Per-peer
+/// fairness beyond the flow caps is deliberately not promised:
+/// the bound that matters for consent is the volunteer's total
+/// packet/byte/new-flow exposure.
+struct RateLimiter {
+    inbound_packets: TokenBucket,
+    inbound_bytes: TokenBucket,
+    outbound_bytes: TokenBucket,
+    new_flows: TokenBucket,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self {
+            inbound_packets: TokenBucket::new(EXIT_MAX_PACKETS_PER_SEC, 4_000),
+            inbound_bytes: TokenBucket::new(EXIT_MAX_BYTES_PER_SEC, 4 * 1024 * 1024),
+            outbound_bytes: TokenBucket::new(EXIT_MAX_BYTES_PER_SEC, 4 * 1024 * 1024),
+            new_flows: TokenBucket::new(EXIT_MAX_NEW_FLOWS_PER_SEC, 60),
+        }
+    }
+
+    fn allow_inbound(&mut self, bytes: usize) -> bool {
+        let now = Instant::now();
+        // Take from both buckets or neither: charging the packet
+        // bucket for a packet the byte bucket then rejects (or
+        // vice versa) lets one flood shape drain the other
+        // bucket and deny everyone else twice over.
+        self.inbound_packets.refill(now);
+        self.inbound_bytes.refill(now);
+        if self.inbound_packets.can_take(1) && self.inbound_bytes.can_take(bytes as u64) {
+            self.inbound_packets.deduct(1);
+            self.inbound_bytes.deduct(bytes as u64);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn allow_outbound(&mut self, bytes: usize) -> bool {
+        self.outbound_bytes.try_take(bytes as u64, Instant::now())
+    }
+
+    fn allow_new_flow(&mut self) -> bool {
+        self.new_flows.try_take(1, Instant::now())
+    }
+}
+
+type SharedLimiter = Arc<Mutex<RateLimiter>>;
+
+fn outbound_allowed(limiter: &SharedLimiter, counters: &ExitCounters, bytes: usize) -> bool {
+    let allowed = limiter
+        .lock()
+        .map_or(false, |mut guard| guard.allow_outbound(bytes));
+    if !allowed {
+        bump(&counters.rate_limited);
+    }
+    allowed
+}
+
+/// Globally routable unicast IPv4 only. Mirrors (and slightly
+/// widens) the mesh core's check: exit forwarding must never
+/// touch loopback, LAN, link-local/metadata, CGNAT/mesh,
+/// documentation/benchmarking, reserved, or multicast space,
+/// even if a caller bug hands such a packet to this module.
+fn is_global_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(matches!(
+        (a, b, c),
+        (0 | 10 | 127, _, _)
+            | (169, 254, _)
+            | (192, 168, _)
+            | (192, 0, _)
+            | (192, 88, 99)
+            | (198, 51, 100)
+            | (203, 0, 113)
+    ) || (a == 100 && (64..=127).contains(&b))
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 198 && (18..=19).contains(&b))
+        || a >= 224)
+}
+
+/// Mesh virtual IPs live in 100.64.0.0/10; a reply must only ever
+/// be addressed back into that range.
+fn is_mesh_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
 }
 
 fn bump(counter: &AtomicU64) {
@@ -118,6 +297,9 @@ fn bump(counter: &AtomicU64) {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FlowKey {
+    /// Owning peer: flows are never shared across peers, and
+    /// per-peer caps / revocation key off this.
+    peer_id: String,
     client_ip: Ipv4Addr,
     client_port: u16,
     dst_ip: Ipv4Addr,
@@ -134,6 +316,9 @@ struct UdpFlow {
     alive: Arc<AtomicBool>,
     direct: Option<Arc<UdpSocket>>,
     proxy_tx: Option<SyncSender<Vec<u8>>>,
+    /// Last send *or* receive; idle expiry must not kill an
+    /// actively-sending one-way flow.
+    last_activity: Arc<Mutex<Instant>>,
 }
 
 impl UdpFlow {
@@ -169,9 +354,21 @@ impl SentSeg {
 }
 
 struct TcpConn {
+    /// Our initial sequence number (SYN retransmits must resend
+    /// the SYN-ACK with this, not the moving `snd_una`).
+    isn: u32,
+    /// Client initial sequence number, to tell a SYN retransmit
+    /// from port reuse with a fresh connection.
+    client_isn: u32,
     snd_una: u32,
     snd_nxt: u32,
     rcv_nxt: u32,
+    /// Client's advertised receive window (bytes). We send no
+    /// window-scaling option, so the field is unscaled. Sending
+    /// past it makes the client drop segments we then have to
+    /// retransmit; ignoring it (the old fixed 32k) broke peers
+    /// advertising less.
+    peer_window: usize,
     unacked: VecDeque<SentSeg>,
     last_activity: Instant,
     last_retransmit: Instant,
@@ -182,7 +379,7 @@ struct TcpConn {
 }
 
 impl TcpConn {
-    fn new(isn: u32, rcv_nxt: u32) -> Self {
+    fn new(isn: u32, rcv_nxt: u32, peer_window: usize) -> Self {
         let now = Instant::now();
         let mut unacked = VecDeque::new();
         unacked.push_back(SentSeg {
@@ -191,9 +388,12 @@ impl TcpConn {
             payload: Vec::new(),
         });
         Self {
+            isn,
+            client_isn: rcv_nxt.wrapping_sub(1),
             snd_una: isn,
             snd_nxt: isn.wrapping_add(1),
             rcv_nxt,
+            peer_window,
             unacked,
             last_activity: now,
             last_retransmit: now,
@@ -213,6 +413,14 @@ pub struct ExitForwarder {
     tcp_flows: Mutex<BTreeMap<FlowKey, TcpFlow>>,
     udp_flows: Mutex<BTreeMap<FlowKey, UdpFlow>>,
     counters: Arc<ExitCounters>,
+    limiter: SharedLimiter,
+    /// Consent toggle. Defaults on because the mesh core only
+    /// hands authorised packets here; the app must call
+    /// [`Self::set_enabled`] when the volunteer toggle changes.
+    enabled: AtomicBool,
+    /// Test-only escape hatch for loopback echo tests. Never set
+    /// in production builds (no non-test setter exists).
+    allow_non_global: AtomicBool,
 }
 
 impl ExitForwarder {
@@ -227,7 +435,93 @@ impl ExitForwarder {
             tcp_flows: Mutex::new(BTreeMap::new()),
             udp_flows: Mutex::new(BTreeMap::new()),
             counters: Arc::new(ExitCounters::default()),
+            limiter: Arc::new(Mutex::new(RateLimiter::new())),
+            enabled: AtomicBool::new(true),
+            allow_non_global: AtomicBool::new(false),
         }
+    }
+
+    /// Consent toggle: when disabled, new packets are dropped and
+    /// every live TCP/UDP flow is killed immediately (upstream
+    /// sockets close as their threads observe the stop flag), so
+    /// turning volunteering off does not leave established flows
+    /// relaying until idle expiry.
+    pub fn set_enabled(&self, enabled: bool) {
+        // Store first, then clear under the flow locks: a packet
+        // that passed its enabled check under a flow lock either
+        // inserted before the clear (and is removed here) or
+        // checks after the store (and is dropped).
+        self.enabled.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            self.kill_flows(|_| true);
+        }
+    }
+
+    /// Whether forwarding is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// Kill every live flow owned by `peer_id` (contact blocked /
+    /// trust revoked). Future packets are the caller's policy
+    /// check; this stops the already-established relaying.
+    pub fn revoke_peer(&self, peer_id: &str) {
+        self.kill_flows(|key| key.peer_id == peer_id);
+    }
+
+    fn kill_flows(&self, victim: impl Fn(&FlowKey) -> bool) {
+        if let Ok(mut flows) = self.tcp_flows.lock() {
+            flows.retain(|key, flow| {
+                if victim(key) {
+                    flow.alive.store(false, Ordering::Relaxed);
+                    let _ = flow.tx.try_send(TcpUpCmd::Reset);
+                    if let Ok(mut conn) = flow.state.lock() {
+                        conn.reset = true;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Ok(mut flows) = self.udp_flows.lock() {
+            flows.retain(|key, flow| {
+                if victim(key) {
+                    flow.alive.store(false, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn allow_non_global_for_test(&self) {
+        self.allow_non_global.store(true, Ordering::Relaxed);
+    }
+
+    fn inbound_allowed(&self, packet_len: usize) -> bool {
+        let allowed = self
+            .limiter
+            .lock()
+            .map_or(false, |mut guard| guard.allow_inbound(packet_len));
+        if !allowed {
+            bump(&self.counters.rate_limited);
+        }
+        allowed
+    }
+
+    fn new_flow_allowed(&self) -> bool {
+        let allowed = self
+            .limiter
+            .lock()
+            .map_or(false, |mut guard| guard.allow_new_flow());
+        if !allowed {
+            bump(&self.counters.rate_limited);
+        }
+        allowed
     }
 
     /// Replace the upstream proxy used by flows created from now on
@@ -246,19 +540,36 @@ impl ExitForwarder {
     /// blocks the caller: UDP replies and TCP relay I/O run on
     /// bounded per-flow threads.
     pub fn forward(&self, peer_id: &str, packet: &[u8]) {
+        if !self.is_enabled() {
+            bump(&self.counters.dropped);
+            return;
+        }
         let Ok(info) = parse_ipv4(packet) else {
             bump(&self.counters.dropped);
             return;
         };
+        if !self.allow_non_global.load(Ordering::Relaxed)
+            && (!is_mesh_ipv4(info.src) || !is_global_ipv4(info.dst))
+        {
+            bump(&self.counters.blocked_destinations);
+            return;
+        }
         let payload = &packet[20..];
         if payload.len() > VPN_MTU {
             bump(&self.counters.dropped);
             return;
         }
+        if !matches!(info.protocol, 6 | 17) {
+            bump(&self.counters.dropped);
+            return;
+        }
+        // Rate limiting happens inside forward_udp/forward_tcp
+        // after header/checksum validation: malformed packets
+        // never reach the volunteer's network, so they must not
+        // burn the packet/byte budget honest flows need.
         match info.protocol {
             17 => self.forward_udp(peer_id, &info, payload),
-            6 => self.forward_tcp(peer_id, &info, payload),
-            _ => bump(&self.counters.dropped),
+            _ => self.forward_tcp(peer_id, &info, payload),
         }
     }
 
@@ -281,6 +592,11 @@ impl ExitForwarder {
             tcp_replies: self.counters.tcp_replies.load(Ordering::Relaxed),
             failed: self.counters.failed.load(Ordering::Relaxed),
             dropped: self.counters.dropped.load(Ordering::Relaxed),
+            bytes_in: self.counters.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.counters.bytes_out.load(Ordering::Relaxed),
+            rate_limited: self.counters.rate_limited.load(Ordering::Relaxed),
+            blocked_destinations: self.counters.blocked_destinations.load(Ordering::Relaxed),
+            enabled: self.is_enabled(),
             active_tcp,
             active_udp,
         }
@@ -294,13 +610,33 @@ impl ExitForwarder {
         let src_port = u16::from_be_bytes([udp[0], udp[1]]);
         let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
         let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
-        if udp_len < 8 || udp_len > udp.len() {
+        if src_port == 0 || dst_port == 0 || udp_len < 8 || udp_len > udp.len() {
+            bump(&self.counters.dropped);
+            return;
+        }
+        // Verify the checksum when present (0 = none in IPv4): a
+        // real stack would drop a corrupt datagram, so relaying
+        // it only lets a peer inject payloads no honest client
+        // could send.
+        let checksum = u16::from_be_bytes([udp[6], udp[7]]);
+        if checksum != 0 && transport_checksum(info.src, info.dst, 17, &udp[..udp_len]) != 0 {
             bump(&self.counters.dropped);
             return;
         }
         let payload = &udp[8..udp_len];
+        // DNS: only queries may leave through the exit. Sending
+        // DNS *responses* (QR=1) at a resolver is cache-poisoning
+        // / amplification abuse, never a client's need.
+        if dst_port == 53 && (payload.len() < 12 || payload[2] & 0x80 != 0) {
+            bump(&self.counters.dropped);
+            return;
+        }
+        if !self.inbound_allowed(udp.len() + 20) {
+            return;
+        }
         bump(&self.counters.udp_packets);
         let key = FlowKey {
+            peer_id: peer_id.to_string(),
             client_ip: info.src,
             client_port: src_port,
             dst_ip: info.dst,
@@ -310,28 +646,43 @@ impl ExitForwarder {
             bump(&self.counters.dropped);
             return;
         };
+        if !self.is_enabled() {
+            bump(&self.counters.dropped);
+            return;
+        }
         flows.retain(|_, flow| flow.is_alive());
         if let Some(flow) = flows.get(&key) {
             if flow.is_alive() {
-                if let Some(socket) = &flow.direct {
-                    let _ = socket.send(payload);
-                } else if let Some(tx) = flow.proxy_tx.clone() {
-                    match tx.try_send(payload.to_vec()) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                            bump(&self.counters.dropped);
-                        }
+                let sent = if let Some(socket) = &flow.direct {
+                    socket.send(payload).is_ok()
+                } else if let Some(tx) = &flow.proxy_tx {
+                    tx.try_send(payload.to_vec()).is_ok()
+                } else {
+                    false
+                };
+                if sent {
+                    if let Ok(mut last) = flow.last_activity.lock() {
+                        *last = Instant::now();
                     }
+                    add(&self.counters.bytes_in, payload.len());
+                } else {
+                    bump(&self.counters.dropped);
                 }
                 return;
             }
             flows.remove(&key);
         }
-        if flows.len() >= EXIT_UDP_MAX_FLOWS {
+        if flows.len() >= EXIT_UDP_MAX_FLOWS
+            || flows.keys().filter(|k| k.peer_id == peer_id).count() >= EXIT_MAX_FLOWS_PER_PEER
+        {
             bump(&self.counters.dropped);
             return;
         }
+        if !self.new_flow_allowed() {
+            return;
+        }
         let alive = Arc::new(AtomicBool::new(true));
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
         if let Some(link) = self.proxy_link() {
             // Connect + TLS handshake run on the flow worker, not
             // on the packet-delivery thread: a slow upstream can
@@ -342,6 +693,7 @@ impl ExitForwarder {
             let worker_alive = alive.clone();
             let sink = self.sink.clone();
             let counters = self.counters.clone();
+            let limiter = self.limiter.clone();
             let peer = peer_id.to_string();
             let client_ip = info.src;
             let dst_ip = info.dst;
@@ -354,6 +706,7 @@ impl ExitForwarder {
                         worker_alive,
                         sink,
                         counters,
+                        limiter,
                         &peer,
                         client_ip,
                         src_port,
@@ -362,12 +715,14 @@ impl ExitForwarder {
                     );
                 });
             if spawn.is_ok() {
+                add(&self.counters.bytes_in, payload.len());
                 flows.insert(
                     key,
                     UdpFlow {
                         alive,
                         direct: None,
                         proxy_tx: Some(tx),
+                        last_activity,
                     },
                 );
             } else {
@@ -385,11 +740,12 @@ impl ExitForwarder {
         match socket {
             Ok(socket) => {
                 let socket = Arc::new(socket);
-                let _ = socket.send(payload);
                 let reader_socket = socket.clone();
                 let reader_alive = alive.clone();
+                let reader_activity = last_activity.clone();
                 let sink = self.sink.clone();
                 let counters = self.counters.clone();
+                let limiter = self.limiter.clone();
                 let peer = peer_id.to_string();
                 let client_ip = info.src;
                 let dst_ip = info.dst;
@@ -399,8 +755,10 @@ impl ExitForwarder {
                         udp_direct_reader_loop(
                             reader_socket,
                             reader_alive,
+                            reader_activity,
                             sink,
                             counters,
+                            limiter,
                             &peer,
                             client_ip,
                             src_port,
@@ -409,12 +767,21 @@ impl ExitForwarder {
                         );
                     });
                 if spawn.is_ok() {
+                    // Send only once the reader exists, so a spawn
+                    // failure never emits a datagram whose reply
+                    // nobody can receive.
+                    if socket.send(payload).is_ok() {
+                        add(&self.counters.bytes_in, payload.len());
+                    } else {
+                        bump(&self.counters.dropped);
+                    }
                     flows.insert(
                         key,
                         UdpFlow {
                             alive,
                             direct: Some(socket),
                             proxy_tx: None,
+                            last_activity,
                         },
                     );
                 } else {
@@ -440,10 +807,23 @@ impl ExitForwarder {
         let seq = be_u32(&segment[4..8]);
         let ack_num = be_u32(&segment[8..12]);
         let flags = segment[13];
+        let client_window = usize::from(u16::from_be_bytes([segment[14], segment[15]]));
         let payload = &segment[data_offset..];
+        if src_port == 0
+            || dst_port == 0
+            || transport_checksum(info.src, info.dst, 6, segment) != 0
+            || (flags & TCP_SYN != 0 && flags & TCP_FIN != 0)
+        {
+            bump(&self.counters.dropped);
+            return;
+        }
+        if !self.inbound_allowed(segment.len() + 20) {
+            return;
+        }
         bump(&self.counters.tcp_packets);
 
         let key = FlowKey {
+            peer_id: peer_id.to_string(),
             client_ip: info.src,
             client_port: src_port,
             dst_ip: info.dst,
@@ -453,6 +833,10 @@ impl ExitForwarder {
             bump(&self.counters.dropped);
             return;
         };
+        if !self.is_enabled() {
+            bump(&self.counters.dropped);
+            return;
+        }
         flows.retain(|_, flow| flow.is_alive());
         if flags & TCP_RST != 0 {
             if let Some(flow) = flows.remove(&key) {
@@ -466,17 +850,33 @@ impl ExitForwarder {
         }
         if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
             if let Some(flow) = flows.get(&key) {
-                if flow.is_alive() {
+                let same_connection = flow
+                    .state
+                    .lock()
+                    .map_or(false, |conn| conn.client_isn == seq);
+                if flow.is_alive() && !same_connection {
+                    // Port reuse: a fresh SYN for a tuple whose old
+                    // flow is still tracked. Kill the old flow and
+                    // fall through to create the new one instead
+                    // of SYN-ACKing the old sequence space forever.
+                    if let Some(old) = flows.remove(&key) {
+                        old.alive.store(false, Ordering::Relaxed);
+                        let _ = old.tx.try_send(TcpUpCmd::Reset);
+                    }
+                } else if flow.is_alive() {
                     // SYN retransmit: resend our SYN-ACK. Release
                     // the flow-map lock before the reply sink (the
                     // sink takes the mesh-loop state lock).
                     let resend = flow.state.lock().ok().map(|mut conn| {
                         conn.last_activity = Instant::now();
-                        (conn.snd_una, conn.rcv_nxt)
+                        if !conn.established {
+                            conn.peer_window = client_window;
+                        }
+                        (conn.isn, conn.client_isn.wrapping_add(1))
                     });
                     if let Some((isn, ack)) = resend {
                         drop(flows);
-                        send_ctrl(
+                        send_syn_ack(
                             &self.sink,
                             &self.counters,
                             peer_id,
@@ -493,12 +893,17 @@ impl ExitForwarder {
                 }
                 flows.remove(&key);
             }
-            if flows.len() >= EXIT_TCP_MAX_FLOWS {
+            if flows.len() >= EXIT_TCP_MAX_FLOWS
+                || flows.keys().filter(|k| k.peer_id == peer_id).count() >= EXIT_MAX_FLOWS_PER_PEER
+            {
                 bump(&self.counters.dropped);
                 return;
             }
+            if !self.new_flow_allowed() {
+                return;
+            }
             let isn = next_isn();
-            let conn = TcpConn::new(isn, seq.wrapping_add(1));
+            let conn = TcpConn::new(isn, seq.wrapping_add(1), client_window);
             let ack = conn.rcv_nxt;
             let state = Arc::new(Mutex::new(conn));
             let alive = Arc::new(AtomicBool::new(true));
@@ -506,6 +911,7 @@ impl ExitForwarder {
             let proxy = self.proxy_link();
             let sink = self.sink.clone();
             let counters = self.counters.clone();
+            let limiter = self.limiter.clone();
             let thread_state = state.clone();
             let thread_alive = alive.clone();
             let peer = peer_id.to_string();
@@ -520,6 +926,7 @@ impl ExitForwarder {
                         thread_alive,
                         sink,
                         counters,
+                        limiter,
                         &peer,
                         client_ip,
                         src_port,
@@ -537,7 +944,7 @@ impl ExitForwarder {
             // Acknowledge the handshake immediately; relay threads
             // buffer client data until the upstream connect finishes
             // and send RST if it fails.
-            send_ctrl(
+            send_syn_ack(
                 &self.sink,
                 &self.counters,
                 peer_id,
@@ -552,7 +959,39 @@ impl ExitForwarder {
             return;
         }
         let Some(flow) = flows.get(&key) else {
+            // No such connection (expired / never existed): RST so
+            // the client fails fast and can reconnect, instead of
+            // retransmitting into silence until its own timeout.
             bump(&self.counters.dropped);
+            drop(flows);
+            let payload_len = payload.len() as u32 + u32::from(flags & (TCP_SYN | TCP_FIN) != 0);
+            if flags & TCP_ACK != 0 {
+                send_ctrl(
+                    &self.sink,
+                    &self.counters,
+                    peer_id,
+                    info.dst,
+                    dst_port,
+                    info.src,
+                    src_port,
+                    ack_num,
+                    0,
+                    TCP_RST,
+                );
+            } else {
+                send_ctrl(
+                    &self.sink,
+                    &self.counters,
+                    peer_id,
+                    info.dst,
+                    dst_port,
+                    info.src,
+                    src_port,
+                    0,
+                    seq.wrapping_add(payload_len),
+                    TCP_RST | TCP_ACK,
+                );
+            }
             return;
         };
         if !flow.is_alive() {
@@ -567,8 +1006,12 @@ impl ExitForwarder {
             return;
         };
         conn.last_activity = Instant::now();
+        // Window updates arrive on pure ACKs too; without this a
+        // zero/small initial window would stall downloads forever.
+        conn.peer_window = client_window;
         if flags & TCP_ACK != 0 && seq_gt(ack_num, conn.snd_una) && seq_le(ack_num, conn.snd_nxt) {
             conn.snd_una = ack_num;
+            conn.last_retransmit = Instant::now();
             while let Some(front) = conn.unacked.front() {
                 let end = front.seq.wrapping_add(front.sequence_len());
                 if seq_le(end, ack_num) {
@@ -585,29 +1028,80 @@ impl ExitForwarder {
             return;
         }
         let had_payload = !payload.is_empty();
+        // Compute the fresh slice WITHOUT advancing rcv_nxt yet:
+        // data must only be ACKed once it is actually queued for
+        // the upstream. ACKing first and then dropping on a full
+        // queue silently holes the byte stream (the client will
+        // never retransmit what we acknowledged).
         let mut fresh: Option<Vec<u8>> = None;
         if had_payload && seq_le(seq, conn.rcv_nxt) {
             let overlap = conn.rcv_nxt.wrapping_sub(seq) as usize;
             if overlap < payload.len() {
-                let slice = &payload[overlap..];
-                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(slice.len() as u32);
-                fresh = Some(slice.to_vec());
+                fresh = Some(payload[overlap..].to_vec());
             }
         }
         let fin_end = seq.wrapping_add(payload.len() as u32);
-        let send_fin = flags & TCP_FIN != 0 && !conn.client_fin && fin_end == conn.rcv_nxt;
+        let fresh_len = fresh.as_ref().map_or(0, Vec::len);
+        let want_fin = flags & TCP_FIN != 0
+            && !conn.client_fin
+            && fin_end == conn.rcv_nxt.wrapping_add(fresh_len as u32);
         let duplicate_fin =
             flags & TCP_FIN != 0 && conn.client_fin && fin_end.wrapping_add(1) == conn.rcv_nxt;
-        if send_fin {
-            // FIN occupies the sequence number after its payload.
-            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-            conn.client_fin = true;
-        }
-        let need_ack = had_payload || send_fin || duplicate_fin;
-        let ack = conn.rcv_nxt;
         let snd = conn.snd_nxt;
+        let rcv_before = conn.rcv_nxt;
         drop(conn);
-        if need_ack {
+
+        let mut queued = true;
+        if let Some(fresh) = fresh {
+            match tx.try_send(TcpUpCmd::Data(fresh)) {
+                Ok(()) => add(&self.counters.bytes_in, fresh_len),
+                Err(TrySendError::Full(_)) => {
+                    bump(&self.counters.dropped);
+                    queued = false;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    if let Ok(mut conn) = state.lock() {
+                        conn.reset = true;
+                    }
+                    return;
+                }
+            }
+        }
+        let mut fin_queued = false;
+        if want_fin && queued {
+            match tx.try_send(TcpUpCmd::Fin) {
+                Ok(()) => fin_queued = true,
+                Err(TrySendError::Full(_)) => bump(&self.counters.dropped),
+                Err(TrySendError::Disconnected(_)) => {
+                    if let Ok(mut conn) = state.lock() {
+                        conn.reset = true;
+                    }
+                    return;
+                }
+            }
+        }
+        // Now advance the receive window for exactly what queued.
+        let ack = if let Ok(mut conn) = state.lock() {
+            // Advance only, never regress: a concurrent segment
+            // for this flow may already have moved rcv_nxt past
+            // our candidate while we were queueing.
+            let mut candidate = rcv_before;
+            if queued {
+                candidate = candidate.wrapping_add(fresh_len as u32);
+            }
+            if fin_queued {
+                // FIN occupies the sequence number after its payload.
+                candidate = candidate.wrapping_add(1);
+                conn.client_fin = true;
+            }
+            if seq_gt(candidate, conn.rcv_nxt) {
+                conn.rcv_nxt = candidate;
+            }
+            conn.rcv_nxt
+        } else {
+            rcv_before
+        };
+        if had_payload || want_fin || duplicate_fin {
             send_ctrl(
                 &self.sink,
                 &self.counters,
@@ -621,35 +1115,13 @@ impl ExitForwarder {
                 TCP_ACK,
             );
         }
-        if let Some(fresh) = fresh {
-            match tx.try_send(TcpUpCmd::Data(fresh)) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => bump(&self.counters.dropped),
-                Err(TrySendError::Disconnected(_)) => {
-                    if let Ok(mut conn) = state.lock() {
-                        conn.reset = true;
-                    }
-                }
-            }
-        }
-        if send_fin {
-            let _ = tx.try_send(TcpUpCmd::Fin);
-        }
     }
 }
 
 impl Drop for ExitForwarder {
     fn drop(&mut self) {
-        if let Ok(flows) = self.tcp_flows.lock() {
-            for flow in flows.values() {
-                flow.alive.store(false, Ordering::Relaxed);
-            }
-        }
-        if let Ok(flows) = self.udp_flows.lock() {
-            for flow in flows.values() {
-                flow.alive.store(false, Ordering::Relaxed);
-            }
-        }
+        self.enabled.store(false, Ordering::SeqCst);
+        self.kill_flows(|_| true);
     }
 }
 
@@ -674,15 +1146,19 @@ fn seq_le(left: u32, right: u32) -> bool {
 }
 
 fn next_isn() -> u32 {
+    // RandomState keys are OS-random per process, so the ISN is
+    // not predictable from wall-clock time alone (the previous
+    // time+counter mix was). SipHash output over time+counter.
+    use std::hash::{BuildHasher, Hasher};
     static NEXT_ISN: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos() as u64);
     let counter = NEXT_ISN.fetch_add(1, Ordering::Relaxed);
-    let mixed = nanos
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(counter.wrapping_mul(1_442_695_040_888_963_407));
-    (mixed >> 32) as u32
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(nanos);
+    hasher.write_u64(counter);
+    hasher.finish() as u32
 }
 
 fn is_timeout(error: &io::Error) -> bool {
@@ -720,6 +1196,7 @@ fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, segment: &[u8]
     checksum_finish(sum)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tcp_segment(
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
@@ -730,16 +1207,41 @@ fn tcp_segment(
     flags: u8,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut segment = Vec::with_capacity(20 + payload.len());
+    tcp_segment_mss(
+        src_ip, dst_ip, src_port, dst_port, seq, ack, flags, payload, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tcp_segment_mss(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    mss: Option<u16>,
+) -> Vec<u8> {
+    let header_len = if mss.is_some() { 24 } else { 20 };
+    let mut segment = Vec::with_capacity(header_len + payload.len());
     segment.extend_from_slice(&src_port.to_be_bytes());
     segment.extend_from_slice(&dst_port.to_be_bytes());
     segment.extend_from_slice(&seq.to_be_bytes());
     segment.extend_from_slice(&ack.to_be_bytes());
-    segment.push(0x50);
+    segment.push(if mss.is_some() { 0x60 } else { 0x50 });
     segment.push(flags);
     segment.extend_from_slice(&TCP_WINDOW.to_be_bytes());
     segment.extend_from_slice(&[0, 0]);
     segment.extend_from_slice(&[0, 0]);
+    if let Some(mss) = mss {
+        // Without an MSS option the client must assume 536-byte
+        // segments (RFC 9293), needlessly halving upload
+        // segment size on the mesh hop.
+        segment.extend_from_slice(&[2, 4]);
+        segment.extend_from_slice(&mss.to_be_bytes());
+    }
     segment.extend_from_slice(payload);
     let checksum = transport_checksum(src_ip, dst_ip, 6, &segment);
     segment[16..18].copy_from_slice(&checksum.to_be_bytes());
@@ -764,6 +1266,37 @@ fn send_ctrl(
     bump(&counters.tcp_replies);
 }
 
+/// SYN-ACK carrying our MSS, so the client may send full
+/// mesh-MTU segments instead of the 536-byte default.
+#[allow(clippy::too_many_arguments)]
+fn send_syn_ack(
+    sink: &Arc<dyn ExitReplySink>,
+    counters: &Arc<ExitCounters>,
+    peer_id: &str,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+) {
+    let mss = u16::try_from(TCP_SEGMENT_PAYLOAD).unwrap_or(536);
+    let segment = tcp_segment_mss(
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        &[],
+        Some(mss),
+    );
+    sink.send_reply(peer_id, build_ipv4_packet(src_ip, dst_ip, 6, &segment));
+    bump(&counters.tcp_replies);
+}
+
 fn build_udp_ipv4(
     src_ip: Ipv4Addr,
     src_port: u16,
@@ -771,7 +1304,7 @@ fn build_udp_ipv4(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let payload = &payload[..payload.len().min(MAX_UDP_PAYLOAD)];
+    debug_assert!(payload.len() <= MAX_UDP_PAYLOAD);
     let total_len = u16::try_from(8 + payload.len()).unwrap_or(u16::MAX);
     let mut udp = Vec::with_capacity(8 + payload.len());
     udp.extend_from_slice(&src_port.to_be_bytes());
@@ -791,35 +1324,56 @@ fn build_udp_ipv4(
 fn udp_direct_reader_loop(
     socket: Arc<UdpSocket>,
     alive: Arc<AtomicBool>,
+    last_activity: Arc<Mutex<Instant>>,
     sink: Arc<dyn ExitReplySink>,
     counters: Arc<ExitCounters>,
+    limiter: SharedLimiter,
     peer_id: &str,
     client_ip: Ipv4Addr,
     client_port: u16,
     dst_ip: Ipv4Addr,
     dst_port: u16,
 ) {
-    let mut buf = [0u8; MAX_UDP_PAYLOAD];
-    let mut last = Instant::now();
+    // One byte past the max so an oversized datagram is detected
+    // and dropped whole, never silently truncated into a corrupt
+    // reply (a truncated DNS answer without the TC bit is worse
+    // than a drop the resolver can retry over TCP).
+    let mut buf = vec![0u8; MAX_UDP_PAYLOAD + 1];
     while alive.load(Ordering::Relaxed) {
         match socket.recv(&mut buf) {
             Ok(read) => {
-                last = Instant::now();
+                if let Ok(mut last) = last_activity.lock() {
+                    *last = Instant::now();
+                }
+                if read > MAX_UDP_PAYLOAD {
+                    bump(&counters.dropped);
+                    continue;
+                }
+                if !alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !outbound_allowed(&limiter, &counters, read) {
+                    continue;
+                }
                 let reply = build_udp_ipv4(dst_ip, dst_port, client_ip, client_port, &buf[..read]);
                 sink.send_reply(peer_id, reply);
                 bump(&counters.udp_replies);
+                add(&counters.bytes_out, read);
             }
             Err(error) if is_timeout(&error) => {
-                if last.elapsed() >= EXIT_UDP_IDLE_TIMEOUT {
+                let idle = last_activity
+                    .lock()
+                    .map_or(true, |last| last.elapsed() >= EXIT_UDP_IDLE_TIMEOUT);
+                if idle {
                     break;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => {
-                if last.elapsed() >= EXIT_UDP_IDLE_TIMEOUT {
-                    break;
-                }
-            }
+            // e.g. ICMP port-unreachable on a connected socket:
+            // recv would return this immediately forever, so the
+            // old loop busy-spun a CPU until idle expiry. Kill the
+            // flow; the next client datagram recreates it.
+            Err(_) => break,
         }
     }
     alive.store(false, Ordering::Relaxed);
@@ -832,6 +1386,7 @@ fn udp_proxy_flow_loop(
     alive: Arc<AtomicBool>,
     sink: Arc<dyn ExitReplySink>,
     counters: Arc<ExitCounters>,
+    limiter: SharedLimiter,
     peer_id: &str,
     client_ip: Ipv4Addr,
     client_port: u16,
@@ -854,6 +1409,7 @@ fn udp_proxy_flow_loop(
             match rx.try_recv() {
                 Ok(payload) => {
                     if stream.send_udp(&payload).is_err() {
+                        bump(&counters.failed);
                         alive.store(false, Ordering::Relaxed);
                         return;
                     }
@@ -869,9 +1425,20 @@ fn udp_proxy_flow_loop(
         match stream.recv_udp() {
             Ok(payload) => {
                 last = Instant::now();
+                if payload.len() > MAX_UDP_PAYLOAD {
+                    bump(&counters.dropped);
+                    continue;
+                }
+                if !alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !outbound_allowed(&limiter, &counters, payload.len()) {
+                    continue;
+                }
                 let reply = build_udp_ipv4(dst_ip, dst_port, client_ip, client_port, &payload);
                 sink.send_reply(peer_id, reply);
                 bump(&counters.udp_replies);
+                add(&counters.bytes_out, payload.len());
             }
             Err(error) if is_timeout(&error) => {
                 if last.elapsed() >= EXIT_UDP_IDLE_TIMEOUT {
@@ -891,13 +1458,17 @@ enum Upstream {
 }
 
 impl Upstream {
-    fn write_data(&mut self, data: &[u8]) -> io::Result<()> {
+    fn write_some(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(stream) => stream.write_all(data),
-            Self::Proxy(stream) => {
-                stream.write_all(data)?;
-                stream.flush()
-            }
+            Self::Plain(stream) => stream.write(data),
+            Self::Proxy(stream) => stream.write(data),
+        }
+    }
+
+    fn flush_some(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Proxy(stream) => stream.flush(),
         }
     }
 
@@ -929,6 +1500,12 @@ fn connect_upstream(
             .connect_stream_tcp(&dst_ip.to_string(), dst_port, EXIT_CONNECT_TIMEOUT)
             .map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(RELAY_POLL));
+        // Short write timeout + retrying writer (below): a
+        // blocking write_all under the shared upstream mutex
+        // starved the reader thread for the whole connect
+        // timeout, then RST the flow -- a slow-reading server
+        // deadlocked downloads that were ready to flow.
+        stream.set_write_timeout(Some(RELAY_POLL));
         Ok(Upstream::Proxy(stream))
     } else {
         let addr = std::net::SocketAddr::from((dst_ip, dst_port));
@@ -936,8 +1513,69 @@ fn connect_upstream(
             TcpStream::connect_timeout(&addr, EXIT_CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(RELAY_POLL));
-        let _ = stream.set_write_timeout(Some(EXIT_CONNECT_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(RELAY_POLL));
         Ok(Upstream::Plain(stream))
+    }
+}
+
+/// Write all of `data` upstream in bounded slices, releasing
+/// the shared upstream mutex between slices so the reader
+/// thread keeps downloading while an upload stalls. A stall
+/// with no progress for `EXIT_IDLE_TIMEOUT`, a reset, or a
+/// killed flow aborts (caller sends RST).
+fn write_upstream_all(
+    upstream: &Arc<Mutex<Upstream>>,
+    data: &[u8],
+    alive: &AtomicBool,
+    shared: &Arc<Mutex<TcpConn>>,
+) -> bool {
+    let mut offset = 0usize;
+    let mut last_progress = Instant::now();
+    while offset < data.len() {
+        if !alive.load(Ordering::Relaxed) || shared.lock().map_or(true, |conn| conn.reset) {
+            return false;
+        }
+        let result = match upstream.lock() {
+            Ok(mut guard) => guard.write_some(&data[offset..]),
+            Err(_) => return false,
+        };
+        match result {
+            Ok(0) => return false,
+            Ok(written) => {
+                offset += written;
+                last_progress = Instant::now();
+            }
+            Err(error) if is_timeout(&error) || error.kind() == io::ErrorKind::Interrupted => {
+                if last_progress.elapsed() > EXIT_IDLE_TIMEOUT {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
+    }
+    // Flush (TLS records for the proxy leg) with the same
+    // bounded-retry shape; a timed-out flush resumes where the
+    // buffered remainder left off.
+    let flush_start = Instant::now();
+    loop {
+        if !alive.load(Ordering::Relaxed) || shared.lock().map_or(true, |conn| conn.reset) {
+            return false;
+        }
+        let result = match upstream.lock() {
+            Ok(mut guard) => guard.flush_some(),
+            Err(_) => return false,
+        };
+        match result {
+            Ok(()) => return true,
+            Err(error) if is_timeout(&error) || error.kind() == io::ErrorKind::Interrupted => {
+                if flush_start.elapsed() > EXIT_IDLE_TIMEOUT {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
     }
 }
 
@@ -948,6 +1586,7 @@ fn tcp_relay_thread(
     alive: Arc<AtomicBool>,
     sink: Arc<dyn ExitReplySink>,
     counters: Arc<ExitCounters>,
+    limiter: SharedLimiter,
     peer_id: &str,
     client_ip: Ipv4Addr,
     client_port: u16,
@@ -993,6 +1632,7 @@ fn tcp_relay_thread(
         let reader_done = reader_done.clone();
         let sink = sink.clone();
         let counters = counters.clone();
+        let limiter = limiter.clone();
         let peer = peer_id.to_string();
         std::thread::Builder::new()
             .name("aether-exit-tcp-rx".into())
@@ -1004,6 +1644,7 @@ fn tcp_relay_thread(
                     reader_done,
                     sink,
                     counters,
+                    limiter,
                     &peer,
                     client_ip,
                     client_port,
@@ -1012,6 +1653,28 @@ fn tcp_relay_thread(
                 );
             })
     };
+    if reader_handle.is_err() {
+        // No reader = server data can never return; fail the
+        // connection loudly instead of relaying one-way forever.
+        bump(&counters.failed);
+        let (seq, ack) = shared
+            .lock()
+            .map_or((0, 0), |conn| (conn.snd_nxt, conn.rcv_nxt));
+        send_ctrl(
+            &sink,
+            &counters,
+            peer_id,
+            dst_ip,
+            dst_port,
+            client_ip,
+            client_port,
+            seq,
+            ack,
+            TCP_RST | TCP_ACK,
+        );
+        alive.store(false, Ordering::Relaxed);
+        return;
+    }
     let mut upstream_fin = false;
     loop {
         if !alive.load(Ordering::Relaxed) {
@@ -1019,14 +1682,10 @@ fn tcp_relay_thread(
         }
         match rx.recv_timeout(RELAY_POLL) {
             Ok(TcpUpCmd::Data(data)) => {
-                if upstream_fin {
+                if upstream_fin || !alive.load(Ordering::Relaxed) {
                     continue;
                 }
-                let result = match upstream.lock() {
-                    Ok(mut guard) => guard.write_data(&data),
-                    Err(_) => Err(io::Error::other("upstream lock poisoned")),
-                };
-                if result.is_err() {
+                if !write_upstream_all(&upstream, &data, &alive, &shared) {
                     let (seq, ack) = shared
                         .lock()
                         .map_or((0, 0), |conn| (conn.snd_nxt, conn.rcv_nxt));
@@ -1067,14 +1726,36 @@ fn tcp_relay_thread(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        let expired = match shared.lock() {
+        let (expired, idle_rst) = match shared.lock() {
             Ok(conn) => {
-                conn.reset
-                    || conn.last_activity.elapsed() > EXIT_IDLE_TIMEOUT
-                    || (conn.fin_sent && reader_done.load(Ordering::Relaxed) && upstream_fin)
+                let idle = conn.last_activity.elapsed() > EXIT_IDLE_TIMEOUT;
+                (
+                    conn.reset
+                        || idle
+                        || (conn.fin_sent && reader_done.load(Ordering::Relaxed) && upstream_fin),
+                    // Idle expiry must tell the client: silently
+                    // dropping the flow left its socket looking
+                    // open until the next send drew an RST.
+                    (idle && !conn.reset && alive.load(Ordering::Relaxed))
+                        .then_some((conn.snd_nxt, conn.rcv_nxt)),
+                )
             }
-            Err(_) => true,
+            Err(_) => (true, None),
         };
+        if let Some((seq, ack)) = idle_rst {
+            send_ctrl(
+                &sink,
+                &counters,
+                peer_id,
+                dst_ip,
+                dst_port,
+                client_ip,
+                client_port,
+                seq,
+                ack,
+                TCP_RST | TCP_ACK,
+            );
+        }
         if expired || (upstream_fin && reader_done.load(Ordering::Relaxed)) {
             break;
         }
@@ -1089,6 +1770,57 @@ fn tcp_relay_thread(
     }
 }
 
+/// Resend the oldest unacked segments when the retransmit timer
+/// is due. Returns false when the connection state is poisoned.
+#[allow(clippy::too_many_arguments)]
+fn retransmit_unacked(
+    shared: &Arc<Mutex<TcpConn>>,
+    sink: &Arc<dyn ExitReplySink>,
+    counters: &Arc<ExitCounters>,
+    limiter: &SharedLimiter,
+    peer_id: &str,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> bool {
+    let Ok(mut conn) = shared.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if conn.unacked.is_empty() || now.duration_since(conn.last_retransmit) < TCP_RETRANSMIT_AFTER {
+        return true;
+    }
+    let segments: Vec<SentSeg> = conn.unacked.iter().take(4).cloned().collect();
+    let ack = conn.rcv_nxt;
+    conn.last_retransmit = now;
+    drop(conn);
+    for pending in segments {
+        if !pending.payload.is_empty()
+            && !outbound_allowed(limiter, counters, pending.payload.len())
+        {
+            continue;
+        }
+        let mss = (pending.flags & TCP_SYN != 0)
+            .then(|| u16::try_from(TCP_SEGMENT_PAYLOAD).unwrap_or(536));
+        let segment = tcp_segment_mss(
+            dst_ip,
+            client_ip,
+            dst_port,
+            client_port,
+            pending.seq,
+            ack,
+            pending.flags,
+            &pending.payload,
+            mss,
+        );
+        sink.send_reply(peer_id, build_ipv4_packet(dst_ip, client_ip, 6, &segment));
+        bump(&counters.tcp_replies);
+        add(&counters.bytes_out, pending.payload.len());
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tcp_reader_loop(
     upstream: Arc<Mutex<Upstream>>,
@@ -1097,6 +1829,7 @@ fn tcp_reader_loop(
     reader_done: Arc<AtomicBool>,
     sink: Arc<dyn ExitReplySink>,
     counters: Arc<ExitCounters>,
+    limiter: SharedLimiter,
     peer_id: &str,
     client_ip: Ipv4Addr,
     client_port: u16,
@@ -1106,13 +1839,44 @@ fn tcp_reader_loop(
     let mut buf = vec![0u8; TCP_SEGMENT_PAYLOAD];
     let mut eof = false;
     while alive.load(Ordering::Relaxed) {
-        if let Ok(conn) = shared.lock()
-            && conn.reset
-        {
-            break;
+        // Backpressure: never read more from upstream than the
+        // advertised client window can hold unacked. The old
+        // loop read unboundedly, sent far past the window (the
+        // client drops those segments), and silently discarded
+        // the oldest unacked segments past 1024, holing the
+        // stream. Pausing the read lets TCP flow control on the
+        // upstream leg do the buffering instead.
+        let allowed = match shared.lock() {
+            Ok(conn) => {
+                if conn.reset {
+                    break;
+                }
+                let unacked_bytes: usize = conn.unacked.iter().map(|seg| seg.payload.len()).sum();
+                conn.peer_window
+                    .saturating_sub(unacked_bytes)
+                    .min(TCP_SEGMENT_PAYLOAD)
+            }
+            Err(_) => break,
+        };
+        if allowed == 0 {
+            if !retransmit_unacked(
+                &shared,
+                &sink,
+                &counters,
+                &limiter,
+                peer_id,
+                client_ip,
+                client_port,
+                dst_ip,
+                dst_port,
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
         }
         let read_result = match upstream.lock() {
-            Ok(mut guard) => guard.read_data(&mut buf),
+            Ok(mut guard) => guard.read_data(&mut buf[..allowed]),
             Err(_) => break,
         };
         match read_result {
@@ -1147,39 +1911,38 @@ fn tcp_reader_loop(
                     flags,
                     payload,
                 });
-                if conn.unacked.len() > 1024 {
-                    conn.unacked.pop_front();
-                }
                 conn.last_retransmit = Instant::now();
                 drop(conn);
-                sink.send_reply(peer_id, build_ipv4_packet(dst_ip, client_ip, 6, &segment));
-                bump(&counters.tcp_replies);
+                if !alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Rate-limit drop is just packet loss here: the
+                // segment stays unacked and retransmit retries it.
+                if outbound_allowed(&limiter, &counters, read) {
+                    sink.send_reply(peer_id, build_ipv4_packet(dst_ip, client_ip, 6, &segment));
+                    bump(&counters.tcp_replies);
+                    add(&counters.bytes_out, read);
+                }
             }
             Err(error) if is_timeout(&error) => {
-                let Ok(mut conn) = shared.lock() else {
-                    break;
+                let idle = match shared.lock() {
+                    Ok(conn) => conn.last_activity.elapsed() > EXIT_IDLE_TIMEOUT,
+                    Err(_) => break,
                 };
-                let now = Instant::now();
-                if now.duration_since(conn.last_retransmit) >= TCP_RETRANSMIT_AFTER {
-                    let segments: Vec<SentSeg> = conn.unacked.iter().take(4).cloned().collect();
-                    let ack = conn.rcv_nxt;
-                    conn.last_retransmit = now;
-                    drop(conn);
-                    for pending in segments {
-                        let segment = tcp_segment(
-                            dst_ip,
-                            client_ip,
-                            dst_port,
-                            client_port,
-                            pending.seq,
-                            ack,
-                            pending.flags,
-                            &pending.payload,
-                        );
-                        sink.send_reply(peer_id, build_ipv4_packet(dst_ip, client_ip, 6, &segment));
-                        bump(&counters.tcp_replies);
-                    }
-                } else if conn.last_activity.elapsed() > EXIT_IDLE_TIMEOUT {
+                if idle {
+                    break;
+                }
+                if !retransmit_unacked(
+                    &shared,
+                    &sink,
+                    &counters,
+                    &limiter,
+                    peer_id,
+                    client_ip,
+                    client_port,
+                    dst_ip,
+                    dst_port,
+                ) {
                     break;
                 }
             }
@@ -1214,6 +1977,7 @@ fn tcp_reader_loop(
         }
     }
     if eof
+        && alive.load(Ordering::Relaxed)
         && let Ok(mut conn) = shared.lock()
         && !conn.fin_sent
         && !conn.reset
@@ -1333,6 +2097,7 @@ mod tests {
         });
         let sink = CaptureSink::new();
         let forwarder = ExitForwarder::new(None, sink.clone());
+        forwarder.allow_non_global_for_test();
         let client = Ipv4Addr::new(100, 64, 1, 2);
         let packet = udp_ipv4(
             client,
@@ -1363,7 +2128,10 @@ mod tests {
         assert_eq!(&udp[0..2], &echo_addr.port().to_be_bytes());
         assert_eq!(&udp[2..4], &40000u16.to_be_bytes());
         assert_eq!(&udp[8..], b"hello udp");
-        assert!(forwarder.stats().udp_replies >= 1);
+        let stats = forwarder.stats();
+        assert!(stats.udp_replies >= 1);
+        assert_eq!(stats.bytes_in, 9);
+        assert_eq!(stats.bytes_out, 9);
     }
 
     #[test]
@@ -1381,6 +2149,7 @@ mod tests {
         });
         let sink = CaptureSink::new();
         let forwarder = ExitForwarder::new(None, sink.clone());
+        forwarder.allow_non_global_for_test();
         let client = Ipv4Addr::new(100, 64, 1, 2);
         let client_port = 45000u16;
         let server_ip = Ipv4Addr::LOCALHOST;
@@ -1418,6 +2187,15 @@ mod tests {
         }
         let syn_ack = syn_ack.expect("SYN-ACK");
         let seg = &syn_ack[20..];
+        // SYN-ACK carries an MSS option (data offset 6 words),
+        // else the client must assume 536-byte segments.
+        assert_eq!(seg[12] >> 4, 6);
+        assert_eq!(&seg[20..22], &[2, 4]);
+        assert_eq!(
+            u16::from_be_bytes([seg[22], seg[23]]),
+            u16::try_from(TCP_SEGMENT_PAYLOAD).unwrap()
+        );
+        assert_eq!(transport_checksum(server_ip, client, 6, seg), 0);
         let server_seq = be_u32(&seg[4..8]);
         assert_eq!(be_u32(&seg[8..12]), 1001);
         // ACK completing the handshake.
@@ -1471,5 +2249,190 @@ mod tests {
         let stats = forwarder.stats();
         assert!(stats.tcp_connections >= 1);
         assert!(stats.tcp_replies >= 2);
+        assert_eq!(stats.bytes_in, 8);
+        assert!(stats.bytes_out >= 8);
+    }
+    #[test]
+    fn non_global_destinations_and_non_mesh_sources_are_blocked() {
+        let sink = CaptureSink::new();
+        let forwarder = ExitForwarder::new(None, sink.clone());
+        let client = Ipv4Addr::new(100, 64, 1, 2);
+        for dst in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(0, 0, 0, 0),
+        ] {
+            forwarder.forward("bob", &udp_ipv4(client, 40000, dst, 53, b"x"));
+            forwarder.forward(
+                "bob",
+                &tcp_ipv4(client, 40001, dst, 443, 1, 0, TCP_SYN, &[]),
+            );
+        }
+        // Non-mesh source to a global destination is also refused:
+        // replies must only ever go back into the mesh range.
+        forwarder.forward(
+            "bob",
+            &udp_ipv4(
+                Ipv4Addr::new(192, 168, 1, 50),
+                40000,
+                Ipv4Addr::new(8, 8, 8, 8),
+                53,
+                b"x",
+            ),
+        );
+        let stats = forwarder.stats();
+        assert_eq!(stats.blocked_destinations, 19);
+        assert_eq!(stats.active_udp, 0);
+        assert_eq!(stats.active_tcp, 0);
+        assert!(sink.take().is_empty());
+        assert!(is_global_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(is_global_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+
+    #[test]
+    fn disabled_forwarder_drops_and_kills_live_flows() {
+        let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let sink = CaptureSink::new();
+        let forwarder = ExitForwarder::new(None, sink.clone());
+        forwarder.allow_non_global_for_test();
+        let client = Ipv4Addr::new(100, 64, 1, 2);
+        let packet = udp_ipv4(client, 40000, Ipv4Addr::LOCALHOST, echo_addr.port(), b"hi");
+        forwarder.forward("bob", &packet);
+        assert_eq!(forwarder.stats().active_udp, 1);
+        forwarder.set_enabled(false);
+        assert!(!forwarder.stats().enabled);
+        assert_eq!(forwarder.stats().active_udp, 0);
+        forwarder.forward("bob", &packet);
+        assert_eq!(forwarder.stats().active_udp, 0);
+        // Revoke is per-peer: another peer's flow survives.
+        forwarder.set_enabled(true);
+        forwarder.forward("bob", &packet);
+        assert_eq!(forwarder.stats().active_udp, 1);
+        forwarder.revoke_peer("alice");
+        assert_eq!(forwarder.stats().active_udp, 1);
+        forwarder.revoke_peer("bob");
+        assert_eq!(forwarder.stats().active_udp, 0);
+    }
+
+    #[test]
+    fn bad_checksums_zero_ports_and_dns_responses_are_dropped() {
+        let sink = CaptureSink::new();
+        let forwarder = ExitForwarder::new(None, sink.clone());
+        forwarder.allow_non_global_for_test();
+        let client = Ipv4Addr::new(100, 64, 1, 2);
+        // TCP SYN with a corrupted checksum.
+        let mut syn = tcp_ipv4(
+            client,
+            45000,
+            Ipv4Addr::LOCALHOST,
+            443,
+            1000,
+            0,
+            TCP_SYN,
+            &[],
+        );
+        syn[20 + 16] ^= 0xff;
+        // Fix the IPv4 header checksum is unnecessary (payload
+        // change does not affect it); TCP checksum now invalid.
+        forwarder.forward("bob", &syn);
+        // UDP with a nonzero wrong checksum.
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&40000u16.to_be_bytes());
+        udp.extend_from_slice(&53u16.to_be_bytes());
+        udp.extend_from_slice(&9u16.to_be_bytes());
+        udp.extend_from_slice(&[0x12, 0x34]);
+        udp.push(b'x');
+        forwarder.forward(
+            "bob",
+            &build_ipv4_packet(client, Ipv4Addr::LOCALHOST, 17, &udp),
+        );
+        // Zero destination port.
+        forwarder.forward(
+            "bob",
+            &udp_ipv4(client, 40000, Ipv4Addr::LOCALHOST, 0, b"x"),
+        );
+        let stats = forwarder.stats();
+        assert_eq!(stats.active_tcp, 0);
+        assert_eq!(stats.active_udp, 0);
+        assert!(stats.dropped >= 3);
+        assert!(sink.take().is_empty());
+
+        // DNS response (QR=1) toward a global resolver: dropped
+        // before any socket is created.
+        let sink2 = CaptureSink::new();
+        let forwarder2 = ExitForwarder::new(None, sink2.clone());
+        let mut dns = vec![0u8; 12];
+        dns[2] = 0x80;
+        forwarder2.forward(
+            "bob",
+            &udp_ipv4(client, 40000, Ipv4Addr::new(8, 8, 8, 8), 53, &dns),
+        );
+        assert_eq!(forwarder2.stats().active_udp, 0);
+        assert!(forwarder2.stats().dropped >= 1);
+    }
+
+    #[test]
+    fn unknown_tcp_flow_gets_rst() {
+        let sink = CaptureSink::new();
+        let forwarder = ExitForwarder::new(None, sink.clone());
+        forwarder.allow_non_global_for_test();
+        let client = Ipv4Addr::new(100, 64, 1, 2);
+        forwarder.forward(
+            "bob",
+            &tcp_ipv4(
+                client,
+                45000,
+                Ipv4Addr::LOCALHOST,
+                443,
+                5000,
+                9000,
+                TCP_PSH | TCP_ACK,
+                b"data",
+            ),
+        );
+        let replies = sink.take();
+        assert_eq!(replies.len(), 1);
+        let seg = &replies[0].1[20..];
+        assert_ne!(seg[13] & TCP_RST, 0);
+        assert_eq!(be_u32(&seg[4..8]), 9000);
+    }
+
+    #[test]
+    fn inbound_limiter_charges_both_buckets_or_neither() {
+        let mut limiter = RateLimiter::new();
+        // Freeze refill so the test cannot flake on a
+        // scheduler pause between the two calls.
+        limiter.inbound_packets.refill_milli_per_sec = 0;
+        limiter.inbound_bytes.refill_milli_per_sec = 0;
+        // Drain the byte bucket: a rejected packet must not
+        // also burn a packet token.
+        let burst_bytes = 4 * 1024 * 1024;
+        assert!(limiter.allow_inbound(burst_bytes));
+        assert!(!limiter.allow_inbound(1));
+        // Packet bucket still holds its full burst minus the
+        // one accepted packet.
+        assert!(limiter.inbound_packets.can_take(3_999));
+        assert!(!limiter.inbound_packets.can_take(4_000));
+    }
+
+    #[test]
+    fn token_bucket_refills_and_caps() {
+        let mut bucket = TokenBucket::new(10, 5);
+        let start = Instant::now();
+        assert!(bucket.try_take(5, start));
+        assert!(!bucket.try_take(1, start));
+        // 100 ms at 10/s refills exactly one token.
+        assert!(bucket.try_take(1, start + Duration::from_millis(100)));
+        assert!(!bucket.try_take(1, start + Duration::from_millis(100)));
+        // Long idle refills only to burst capacity.
+        assert!(bucket.try_take(5, start + Duration::from_secs(3600)));
+        assert!(!bucket.try_take(1, start + Duration::from_secs(3600)));
     }
 }

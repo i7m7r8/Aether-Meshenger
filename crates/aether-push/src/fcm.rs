@@ -520,6 +520,12 @@ ckfDrS5ydmccK35nHTT69g==
         assert!(FcmToken::new("proj", "").is_err());
         assert!(FcmToken::new("proj", "bad token").is_err());
         assert!(FcmToken::new("proj:ect", "token").is_err());
+        // Real registration tokens contain a colon.
+        assert!(FcmToken::new("proj", "instance:APA91bToken").is_ok());
+        // The project id lands in the send URL path: no breakers.
+        for bad in ["a/b", "a?b", "a#b", "a%b", "../x"] {
+            assert!(FcmToken::new(bad, "token").is_err(), "{bad}");
+        }
     }
 
     /// The FCM v1 send POSTs exactly the data-only body with a

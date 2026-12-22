@@ -102,7 +102,12 @@ const LEASE_DOMAIN: &[u8] = b"aether key-watch lease v1";
 const REVOKE_DOMAIN: &[u8] = b"aether key-watch revoke v1";
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("formatting into a String is infallible");
+    }
+    out
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -482,9 +487,9 @@ impl KeyWatcher {
         }
         let revoked_at = &self.revoked_at;
         self.leases.retain(|fp, entry| {
-            !revoked_at
+            revoked_at
                 .get(fp)
-                .is_some_and(|revoked| entry.lease.issued_millis <= *revoked)
+                .is_none_or(|revoked| entry.lease.issued_millis > *revoked)
         });
     }
 

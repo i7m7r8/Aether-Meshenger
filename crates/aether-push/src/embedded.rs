@@ -124,11 +124,10 @@ pub fn is_embedded_endpoint(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let host_ok = match (parsed.scheme(), parsed.host_str()) {
-        ("https", Some("ntfy.sh")) => true,
-        ("http", Some("127.0.0.1" | "localhost" | "::1")) => true,
-        _ => false,
-    };
+    let host_ok = matches!(
+        (parsed.scheme(), parsed.host_str()),
+        ("https", Some("ntfy.sh")) | ("http", Some("127.0.0.1" | "localhost" | "::1"))
+    );
     if !host_ok || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
@@ -230,16 +229,15 @@ pub async fn run_embedded_subscription(
     let mut since = INITIAL_SINCE.to_string();
     let mut failed_rounds: u32 = 0;
     while should_continue() {
-        match stream_once(client, endpoint, &since, &mut should_continue, &mut on_ping).await {
-            Ok((last_id, saw_live)) => {
-                if let Some(id) = last_id {
-                    since = id;
-                }
-                if saw_live {
-                    failed_rounds = 0;
-                }
+        if let Ok((last_id, saw_live)) =
+            stream_once(client, endpoint, &since, &mut should_continue, &mut on_ping).await
+        {
+            if let Some(id) = last_id {
+                since = id;
             }
-            Err(()) => {}
+            if saw_live {
+                failed_rounds = 0;
+            }
         }
         if !should_continue() {
             return;
@@ -278,11 +276,10 @@ async fn stream_once(
             return Ok((last_id, saw_live));
         }
         let chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.chunk()).await;
-        let bytes = match chunk {
-            Ok(Ok(Some(bytes))) => bytes,
-            // Clean close, transport error, or idle timeout:
-            // reconnect (resuming from `last_id`) either way.
-            Ok(Ok(None) | Err(_)) | Err(_) => return Ok((last_id, saw_live)),
+        // Clean close, transport error, or idle timeout:
+        // reconnect (resuming from `last_id`) either way.
+        let Ok(Ok(Some(bytes))) = chunk else {
+            return Ok((last_id, saw_live));
         };
         buffer.extend_from_slice(&bytes);
         // Bound the line buffer: a wake ping line is a few

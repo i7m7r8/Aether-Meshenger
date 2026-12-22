@@ -345,9 +345,12 @@ impl PushManager {
     /// Whether Play services has issued us a GMS token.
     #[must_use]
     pub fn gms_registered(&self) -> bool {
+        // A stored token + keys is not enough: corrupt keys or
+        // an unusable token must not report push healthy while
+        // no endpoint can actually be formed/shared.
         self.state
             .lock()
-            .is_ok_and(|guard| guard.gms_token.is_some() && guard.gms_keys().is_some())
+            .is_ok_and(|guard| guard.our_gms_endpoint().is_some())
     }
 
     /// Our GMS registration material for the Java glue:
@@ -395,13 +398,38 @@ impl PushManager {
             .state
             .lock()
             .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        // Validate under the lock and roll back on failure:
+        // the old order stored the token unconditionally, so
+        // one malformed REGISTRATION answer poisoned the
+        // in-memory state (registered-looking, no usable
+        // endpoint) and clobbered a previously good token
+        // until the next successful registration.
+        let previous = guard.gms_token.clone();
         guard.gms_token = Some(token.into());
-        let endpoint = guard.our_gms_endpoint().ok_or_else(|| {
-            PushError::InvalidEndpoint("GMS token/keys do not form a valid endpoint".to_string())
-        })?;
+        let Some(endpoint) = guard.our_gms_endpoint() else {
+            guard.gms_token = previous;
+            return Err(PushError::InvalidEndpoint(
+                "GMS token/keys do not form a valid endpoint".to_string(),
+            ));
+        };
         let state = guard.clone();
         drop(guard);
-        (self.persist)(&state)?;
+        if let Err(e) = (self.persist)(&state) {
+            // Roll back so memory never claims a registration
+            // a restart would not see — but only if the stored
+            // token is still the one that failed to persist; a
+            // newer registration may have landed meanwhile and
+            // must not be clobbered by this one's failure.
+            if let Ok(mut guard) = self.state.lock()
+                && guard
+                    .gms_token
+                    .as_ref()
+                    .is_some_and(|stored| stored.expose_secret() == token)
+            {
+                guard.gms_token = previous;
+            }
+            return Err(e);
+        }
         Ok(endpoint)
     }
 
@@ -832,6 +860,7 @@ impl PushManager {
         // throttle above still keys on the real kind so a
         // call wake is never swallowed by a message throttle.
         let wire_kind = self.wake_kind_mode().wire_kind(kind);
+        let mut endpoint_gone = false;
         let outcome = match WakePing::encode_kind(local_endpoint_id_hex, wire_kind) {
             Some(ping) => {
                 let result = match endpoint {
@@ -863,12 +892,38 @@ impl PushManager {
                 };
                 match result {
                     Ok(()) => WakeOutcome::Pinged,
+                    Err(PushError::Rejected { status, .. }) if status == 404 || status == 410 => {
+                        // RFC 8030 / FCM: 404/410 means the
+                        // subscription/token is gone (rotated,
+                        // uninstalled, unregistered). Drop the
+                        // cached endpoint instead of pinging a
+                        // dead token on every flush forever;
+                        // the owner's rotation re-exchange (or
+                        // the next DHT/invite learn) installs
+                        // the fresh one. Only drop when the
+                        // cache still holds exactly the endpoint
+                        // that failed — a rotation frame may
+                        // have replaced it while the POST was in
+                        // flight, and that newer endpoint must
+                        // not be cleared by the old one's 410.
+                        endpoint_gone = true;
+                        if self.peer_endpoint(peer_id).as_ref() == Some(endpoint) {
+                            self.remove_peer_endpoint(peer_id);
+                        }
+                        WakeOutcome::Failed(format!(
+                            "push endpoint gone (HTTP {status}); dropped, awaiting re-exchange"
+                        ))
+                    }
                     Err(e) => WakeOutcome::Failed(e.to_string()),
                 }
             }
             None => WakeOutcome::Failed("our endpoint id is not 64 hex characters".to_string()),
         };
-        if let Ok(mut guard) = self.last_ping.lock() {
+        // A gone endpoint records no throttle: when the fresh
+        // (rotated) endpoint is re-exchanged, its first ping
+        // must go out immediately, not after a retry interval
+        // earned by the dead token.
+        if !endpoint_gone && let Ok(mut guard) = self.last_ping.lock() {
             guard.insert(
                 throttle_key,
                 (Instant::now(), outcome == WakeOutcome::Pinged),
@@ -1194,6 +1249,65 @@ mod tests {
         assert_eq!(
             manager.wake_peer_for_call("peer-up", local).await,
             WakeOutcome::Throttled
+        );
+    }
+
+    #[test]
+    fn bad_gms_token_never_poisons_or_clobbers_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        let _ = manager.gms_registration_material().unwrap();
+        // Malformed first token: nothing stored, not registered.
+        assert!(manager.set_gms_token("bad token").is_err());
+        assert!(!manager.gms_registered());
+        assert_eq!(manager.our_gms_endpoint(), None);
+        // A real (colon-bearing) token registers.
+        let endpoint = manager
+            .set_gms_token("instance123:APA91bFakeToken")
+            .unwrap();
+        assert!(manager.gms_registered());
+        assert_eq!(manager.our_gms_endpoint(), Some(endpoint.clone()));
+        // A later malformed answer must not clobber the good token.
+        assert!(manager.set_gms_token("bad/token").is_err());
+        assert!(manager.gms_registered());
+        assert_eq!(manager.our_gms_endpoint(), Some(endpoint));
+    }
+
+    #[tokio::test]
+    async fn gone_endpoint_is_dropped_not_pinged_forever() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        manager.set_peer_endpoint(
+            "peer-dead",
+            PushEndpoint::UnifiedPush {
+                url: format!("http://{addr}/push/dead").into(),
+            },
+        );
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(matches!(
+            manager.wake_peer("peer-dead", local).await,
+            WakeOutcome::Failed(ref reason) if reason.contains("endpoint gone")
+        ));
+        // Dropped: the next flush does not ping the dead token.
+        assert_eq!(manager.peer_endpoint("peer-dead"), None);
+        assert_eq!(
+            manager.wake_peer("peer-dead", local).await,
+            WakeOutcome::NoEndpoint
         );
     }
 

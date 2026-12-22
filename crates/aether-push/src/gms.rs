@@ -1,4 +1,4 @@
-//! GMS-based push: WebPush over Google Play services, with no
+//! GMS-based push: `WebPush` over Google Play services, with no
 //! Firebase project, no Firebase SDK, and no manual setup.
 //!
 //! # How it works
@@ -7,7 +7,7 @@
 //! for push without shipping the Firebase SDK:
 //!
 //! 1. The device generates a VAPID (RFC 8292) P-256 keypair and a
-//!    WebPush subscription keypair + auth secret (RFC 8291),
+//!    `WebPush` subscription keypair + auth secret (RFC 8291),
 //!    entirely on-device. Nothing is configured by the user and
 //!    no Google account / Firebase project exists.
 //! 2. The Java glue (`GmsPushConnector`) sends the raw
@@ -15,9 +15,9 @@
 //!    `com.google.android.gms` with `sender` = the VAPID public
 //!    key (base64url) and `subtype` = `wp:<uuid>`. Play services
 //!    answers with a `REGISTRATION` broadcast carrying a
-//!    registration token. The WebPush endpoint is then
+//!    registration token. The `WebPush` endpoint is then
 //!    `https://fcm.googleapis.com/fcm/send/<token>`.
-//! 3. A peer wakes this device with a regular RFC 8030 WebPush
+//! 3. A peer wakes this device with a regular RFC 8030 `WebPush`
 //!    POST to that endpoint: VAPID `Authorization` header signed
 //!    with the VAPID private key, payload encrypted with
 //!    RFC 8291 `aes128gcm` to the subscription keys. The payload
@@ -61,7 +61,7 @@ use sha2::Sha256;
 
 use crate::{PushError, WAKE_PING_TTL_SECS, WAKE_PING_URGENCY};
 
-/// Origin of the FCM WebPush endpoint; also the VAPID `aud`.
+/// Origin of the FCM `WebPush` endpoint; also the VAPID `aud`.
 pub const GMS_PUSH_ORIGIN: &str = "https://fcm.googleapis.com";
 /// Endpoint prefix: the full endpoint is this plus the GMS
 /// registration token.
@@ -107,7 +107,7 @@ fn public_b64url(key: &SecretKey) -> String {
     URL_SAFE_NO_PAD.encode(key.public_key().to_sec1_bytes())
 }
 
-/// This device's GMS WebPush keys, generated on first use and
+/// This device's GMS `WebPush` keys, generated on first use and
 /// persisted in the encrypted push state. The VAPID public key
 /// is what the Java glue hands to Play services as the
 /// registration `sender`; everything else stays secret except
@@ -223,7 +223,7 @@ pub fn vapid_authorization(vapid_private_b64url: &str, now_unix: u64) -> Result<
     let header = URL_SAFE_NO_PAD.encode(r#"{"typ":"JWT","alg":"ES256"}"#);
     let claims = serde_json::json!({
         "aud": GMS_PUSH_ORIGIN,
-        "exp": now_unix + GMS_VAPID_EXP_SECS,
+        "exp": now_unix.saturating_add(GMS_VAPID_EXP_SECS),
         "sub": GMS_VAPID_SUBJECT,
     });
     let claims =
@@ -242,7 +242,7 @@ pub fn vapid_authorization(vapid_private_b64url: &str, now_unix: u64) -> Result<
 /// Encrypt `plaintext` for a subscription (RFC 8291
 /// `aes128gcm`): ephemeral ECDH + HKDF + AES-128-GCM, with the
 /// salt / record-size / ephemeral-public-key header prepended.
-/// This is exactly the body a WebPush application server POSTs.
+/// This is exactly the body a `WebPush` application server POSTs.
 ///
 /// # Errors
 ///
@@ -391,7 +391,7 @@ impl GmsSender {
             .client
             .post(format!(
                 "{GMS_ENDPOINT_PREFIX}{}",
-                keys.token.expose_secret()
+                encode_token_path_segment(keys.token.expose_secret())
             ))
             .header("Authorization", authorization)
             .header("Content-Encoding", "aes128gcm")
@@ -427,6 +427,33 @@ impl GmsSender {
             body: body_text,
         })
     }
+}
+
+/// Percent-encode a registration token as one URL path
+/// segment. Unreserved characters and `:` (present in real
+/// Play-services tokens, and expected literally by the FCM
+/// send endpoint) pass through; everything else — `/`, `?`,
+/// `#`, `;`, `%`, whitespace — is encoded, so a token can
+/// never break out of its path segment or smuggle a query.
+/// `GmsWakeKeys` can be constructed directly, bypassing
+/// `PushEndpoint::validate_gms`, so the sender does not rely
+/// on the caller having validated.
+#[must_use]
+pub(crate) fn encode_token_path_segment(token: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(token.len());
+    for byte in token.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(char::from(byte));
+        } else {
+            // No `write!(...).expect(...)`: keep this panic-free
+            // (pedantic `missing_panics_doc` territory).
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
 }
 
 /// RFC 8030 `Topic` for a wake kind, surfaced to
@@ -495,6 +522,20 @@ mod tests {
         assert_eq!(gms_topic(crate::WakeKind::Call), "aether-call");
         assert_eq!(gms_topic(crate::WakeKind::FirstContact), "aether-fc");
         assert_eq!(gms_topic(crate::WakeKind::Transfer), "aether-transfer");
+    }
+
+    #[test]
+    fn token_path_segment_keeps_colon_and_encodes_breakers() {
+        // Real tokens: colon and base64url chars pass through.
+        assert_eq!(
+            encode_token_path_segment("bk3RNwTe3H0:APA91b-Token_123"),
+            "bk3RNwTe3H0:APA91b-Token_123"
+        );
+        // Anything that could escape the path segment is encoded.
+        assert_eq!(
+            encode_token_path_segment("a/b?c#d;e%f g"),
+            "a%2Fb%3Fc%23d%3Be%25f%20g"
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! A peer's push endpoint: where a wake-up ping goes.
 //!
-//! Two kinds, with one compact text encoding shared by the DHT
+//! Three kinds, with one compact text encoding shared by the DHT
 //! record user data, the invite push segment, and the contact
-//! record. The inner form is:
+//! record (the GMS kind is contact-record / encrypted-session
+//! only; see [`PushEndpoint::Gms`]). The public inner form is:
 //!
 //! ```text
 //! yzpush1;up=<unifiedpush-endpoint-url>
@@ -76,7 +77,7 @@ pub enum PushEndpoint {
         /// FCM registration token for the peer's device.
         token: SecretString,
     },
-    /// GMS WebPush subscription (see `gms`): Play services
+    /// GMS `WebPush` subscription (see `gms`): Play services
     /// registration token plus the keys that authorise a wake
     /// POST to it. Unlike the other kinds this carries secrets,
     /// so it is **never** published in the DHT record or an
@@ -182,9 +183,19 @@ impl PushEndpoint {
     }
 
     /// Validate an FCM registration token + project id: both
-    /// non-empty, no whitespace, no `;` or `:` (those are the
-    /// encoding separators), token at most 4096 chars (FCM tokens
-    /// are ~150 chars; the bound only rejects garbage).
+    /// non-empty, no whitespace/control or `;`, token at most
+    /// 4096 chars (FCM tokens are ~150 chars; the bound only
+    /// rejects garbage). The project id additionally refuses
+    /// URL-path breakers (`/`, `?`, `#`, `%`): it is
+    /// interpolated into the FCM v1 send URL path, so a
+    /// peer-supplied id must not redirect the credentialed
+    /// POST. A `:` is refused in the project id (it is the
+    /// encoding separator) but **allowed in the token**: real
+    /// FCM/GMS registration tokens routinely contain one
+    /// (`<instance>:APA91b…`), and rejecting it made every such
+    /// token unstorable — auto-registration could never
+    /// complete. The compact encoding splits on the *first*
+    /// `:`, so a colon-bearing token round-trips exactly.
     ///
     /// # Errors
     ///
@@ -201,21 +212,32 @@ impl PushEndpoint {
                 "FCM token must be 1–4096 characters".to_string(),
             ));
         }
-        for value in [project_id, token] {
-            if value
-                .chars()
-                .any(|c| c.is_whitespace() || c == ';' || c == ':')
-            {
-                return Err(PushError::InvalidEndpoint(
-                    "FCM project id / token must not contain whitespace, ';' or ':'".to_string(),
-                ));
-            }
+        if project_id.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, ';' | ':' | '/' | '?' | '#' | '%')
+        }) {
+            return Err(PushError::InvalidEndpoint(
+                "FCM project id must not contain whitespace/control or ';', ':', '/', '?', '#' or '%'"
+                    .to_string(),
+            ));
+        }
+        if token
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ';')
+        {
+            return Err(PushError::InvalidEndpoint(
+                "FCM token must not contain whitespace/control or ';'".to_string(),
+            ));
         }
         Ok(())
     }
 
-    /// Validate GMS WebPush parts: token non-empty without
-    /// separators/whitespace; keys base64url of the exact
+    /// Validate GMS `WebPush` parts: token non-empty, at most
+    /// 4096 chars, no whitespace/control or URL-path breakers
+    /// (`;`, `/`, `?`, `#` — the token becomes the last path
+    /// segment of the FCM send endpoint); a `:` is allowed
+    /// because real Play-services registration tokens contain
+    /// one (`<instance>:APA91b…`) and rejecting it silently
+    /// killed auto-registration. Keys base64url of the exact
     /// lengths (32-byte scalar, 65-byte point, 16-byte auth).
     ///
     /// # Errors
@@ -231,7 +253,7 @@ impl PushEndpoint {
             || token.len() > 4096
             || token
                 .chars()
-                .any(|c| c.is_whitespace() || c == ';' || c == ':')
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '/' | '?' | '#'))
         {
             return Err(PushError::InvalidEndpoint(
                 "GMS token is empty, over-long, or contains a separator".to_string(),
@@ -298,12 +320,28 @@ impl PushEndpoint {
                 auth_secret,
             } => {
                 Self::validate_gms(token, vapid_private, subscription_public, auth_secret).ok()?;
-                format!(
-                    "{PUSH_USER_DATA_PREFIX};gms={}:{}:{subscription_public}:{}",
-                    token.expose_secret(),
-                    vapid_private.expose_secret(),
-                    auth_secret.expose_secret()
-                )
+                if token.expose_secret().contains(':') {
+                    // Colon-bearing Play-services token: the
+                    // legacy `gms=` form is colon-separated, so
+                    // carry the token base64url under `gms2=`.
+                    // Older builds reject `gms2=` whole — no
+                    // regression, they rejected colon tokens
+                    // outright — and colon-free tokens keep the
+                    // legacy form every build already parses.
+                    format!(
+                        "{PUSH_USER_DATA_PREFIX};gms2={}:{}:{subscription_public}:{}",
+                        URL_SAFE_NO_PAD.encode(token.expose_secret().as_bytes()),
+                        vapid_private.expose_secret(),
+                        auth_secret.expose_secret()
+                    )
+                } else {
+                    format!(
+                        "{PUSH_USER_DATA_PREFIX};gms={}:{}:{subscription_public}:{}",
+                        token.expose_secret(),
+                        vapid_private.expose_secret(),
+                        auth_secret.expose_secret()
+                    )
+                }
             }
             _ => return self.to_user_data_string(),
         };
@@ -379,20 +417,30 @@ impl PushEndpoint {
                 token: token.into(),
             });
         }
-        if let Some(gms) = rest.strip_prefix("gms=") {
-            let mut parts = gms.split(':');
-            let (token, vapid_private, subscription_public, auth_secret) =
-                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-            if parts.next().is_some() {
-                return None;
+        // `gms2=` carries the token base64url (colon-bearing
+        // Play-services tokens); `gms=` is the legacy raw form.
+        // Check `gms2=` first: it also starts with `gms`.
+        for (prefix, token_is_b64) in [("gms2=", true), ("gms=", false)] {
+            if let Some(gms) = rest.strip_prefix(prefix) {
+                let mut parts = gms.split(':');
+                let (raw_token, vapid_private, subscription_public, auth_secret) =
+                    (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+                if parts.next().is_some() {
+                    return None;
+                }
+                let token = if token_is_b64 {
+                    String::from_utf8(URL_SAFE_NO_PAD.decode(raw_token).ok()?).ok()?
+                } else {
+                    raw_token.to_string()
+                };
+                Self::validate_gms(&token, vapid_private, subscription_public, auth_secret).ok()?;
+                return Some(Self::Gms {
+                    token: token.into(),
+                    vapid_private: vapid_private.into(),
+                    subscription_public: subscription_public.to_string(),
+                    auth_secret: auth_secret.into(),
+                });
             }
-            Self::validate_gms(token, vapid_private, subscription_public, auth_secret).ok()?;
-            return Some(Self::Gms {
-                token: token.into(),
-                vapid_private: vapid_private.into(),
-                subscription_public: subscription_public.to_string(),
-                auth_secret: auth_secret.into(),
-            });
         }
         None
     }
@@ -587,6 +635,61 @@ mod tests {
         assert_eq!(PushEndpoint::from_contact_str(&encoded).unwrap(), endpoint);
         assert_eq!(endpoint.kind(), "GMS");
         assert!(!endpoint.describe().contains("abc123"));
+    }
+
+    #[test]
+    fn colon_bearing_fcm_and_gms_tokens_round_trip() {
+        // Real FCM/GMS registration tokens look like
+        // `<instance>:APA91b…`. Rejecting the colon (the old
+        // validation) made auto-registration unstorable.
+        let colon_token = "bk3RNwTe3H0:APA91bFakeToken_123-abcXYZ";
+        let fcm = PushEndpoint::Fcm {
+            project_id: FCM_PROJECT.to_string(),
+            token: colon_token.into(),
+        };
+        let encoded = fcm.to_user_data_string().unwrap();
+        assert_eq!(PushEndpoint::from_user_data_str(&encoded).unwrap(), fcm);
+        assert_eq!(
+            PushEndpoint::from_contact_str(&fcm.to_contact_string().unwrap()).unwrap(),
+            fcm
+        );
+        // Project id still may not carry the separator.
+        assert!(PushEndpoint::validate_fcm("bad:project", colon_token).is_err());
+        assert!(PushEndpoint::validate_fcm(FCM_PROJECT, "bad token").is_err());
+
+        let keys = crate::GmsKeys::generate().unwrap();
+        let gms = PushEndpoint::Gms {
+            token: colon_token.into(),
+            vapid_private: keys.vapid_private.clone(),
+            subscription_public: keys.subscription_public_b64url().unwrap(),
+            auth_secret: keys.auth_secret.clone(),
+        };
+        // Still contact-only, never a public carrier.
+        assert_eq!(gms.to_user_data_string(), None);
+        assert_eq!(gms.to_invite_segment(), None);
+        let encoded = gms.to_contact_string().unwrap();
+        assert_eq!(PushEndpoint::from_contact_str(&encoded).unwrap(), gms);
+        // Path breakers in a GMS token stay refused.
+        for bad in ["a/b", "a?b", "a#b", "a;b", "a b", ""] {
+            assert!(
+                PushEndpoint::validate_gms(
+                    bad,
+                    &keys.vapid_private,
+                    &keys.subscription_public_b64url().unwrap(),
+                    &keys.auth_secret,
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        // A malformed gms2 payload refuses whole.
+        let bad = URL_SAFE_NO_PAD.encode(format!(
+            "{PUSH_USER_DATA_PREFIX};gms2=!!!:{}:{}:{}",
+            keys.vapid_private.expose_secret(),
+            keys.subscription_public_b64url().unwrap(),
+            keys.auth_secret.expose_secret()
+        ));
+        assert_eq!(PushEndpoint::from_contact_str(&bad), None);
     }
 
     #[test]
