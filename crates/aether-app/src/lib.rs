@@ -14324,9 +14324,7 @@ fn latest_own_message(
 
 /// Mark a stored message record with a new status.
 pub(crate) fn set_message_status(state: &AppState, record: &MessageRecord, status: &str) {
-    let mut updated = record.clone();
-    updated.status = status.to_string();
-    if let Err(e) = state.store.put_message(&updated) {
+    if let Err(e) = state.store.update_message_status(&record.id, status) {
         warn!("could not update message status: {e}");
     }
 }
