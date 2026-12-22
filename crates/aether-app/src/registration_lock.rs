@@ -223,13 +223,17 @@ impl RegistrationLockRecord {
         if !self.lock_enabled || !self.reminders_enabled {
             return false;
         }
-        let first = self.last_reminder_millis <= self.created_millis;
+        // A correct PIN verification is the reminder's
+        // point, so it restarts the clock too: never nag
+        // right after the user just proved they know it.
+        let base = self.last_reminder_millis.max(self.last_verified_millis);
+        let first = base <= self.created_millis;
         let interval = if first {
             FIRST_REMINDER_MILLIS
         } else {
             REMINDER_INTERVAL_MILLIS
         };
-        now_millis.saturating_sub(self.last_reminder_millis) >= interval
+        now_millis.saturating_sub(base) >= interval
     }
 
     /// Record that a reminder was answered or snoozed.

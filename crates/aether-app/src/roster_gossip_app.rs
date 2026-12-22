@@ -379,6 +379,20 @@ impl EquivocationProof {
                 bundle.version
             ));
         }
+        // An export cannot predate the evidence it carries:
+        // a bundle stamped before either signed copy was
+        // issued was assembled, not exported.
+        if bundle.exported_millis
+            < bundle
+                .proof
+                .first
+                .issued_millis
+                .max(bundle.proof.second.issued_millis)
+        {
+            return Err(
+                "equivocation proof bundle export time predates its signed copies".to_string(),
+            );
+        }
         let key_bytes = from_hex(&bundle.host_signing_public_hex)
             .ok_or_else(|| "host signing key in proof bundle is not hex".to_string())?;
         let host_public = HybridVerifyingKey::from_bytes(&key_bytes)

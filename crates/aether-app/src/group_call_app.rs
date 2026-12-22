@@ -178,10 +178,11 @@ impl GroupCallFrame {
         members: Vec<String>,
         moderators: Vec<String>,
     ) -> Self {
-        let mut invite =
-            SignedGroupInvite::unsigned(call_id, group_id, call_kind, host_id, members);
-        invite.moderators = moderators;
-        Self::Invite { invite }
+        let mut frame = Self::invite(call_id, group_id, call_kind, host_id, members);
+        if let Self::Invite { invite } = &mut frame {
+            invite.moderators = moderators;
+        }
+        frame
     }
 
     /// Unsigned roster-signal template; `send_frame` signs a
@@ -4251,6 +4252,9 @@ impl LegSetupTracker {
         }
     }
 
+    // Test-only count check: production only needs
+    // `any_created` / `next_is_first` for the retry verdict.
+    #[cfg(test)]
     const fn created(&self) -> usize {
         self.created
     }

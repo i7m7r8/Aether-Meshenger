@@ -181,11 +181,18 @@ pub fn refresh_conversation_mode(
 ) {
     let Some(record) = record else {
         app.set_conversation_mode(SharedString::from("normal"));
+        app.set_composer_visible(true);
+        app.set_header_actions_visible(true);
         app.set_conversation_peer_id(SharedString::from(""));
         return;
     };
     let (mode, peer_id) = mode_for_record(state, record);
     app.set_conversation_mode(SharedString::from(mode.code()));
+    // The mode's own visibility verdicts drive the Slint
+    // composer / header call+search actions, so the UI
+    // table and this state machine cannot drift apart.
+    app.set_composer_visible(mode.composer_visible());
+    app.set_header_actions_visible(mode.header_actions_visible());
     app.set_conversation_peer_id(SharedString::from(peer_id));
 }
 
@@ -947,7 +954,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         // edit and clear the unsent draft on success.)
         let mode = conversation_record(&state_clone, conversation_id)
             .map(|record| mode_for_record(&state_clone, &record).0);
-        if mode != Some(ConversationMode::Normal) {
+        if !mode.is_some_and(|mode| mode.composer_visible()) {
             show_error(
                 &weak,
                 tr(

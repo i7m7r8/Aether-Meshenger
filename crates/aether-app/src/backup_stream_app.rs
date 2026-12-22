@@ -692,10 +692,12 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub(crate) fn insufficient_space_message(required: u64, available: u64) -> String {
+pub(crate) fn insufficient_space_message(estimate: RestoreSpaceEstimate, available: u64) -> String {
     format!(
-        "not enough free space to restore this backup (needs about {}, free {}) — free up space and try again",
-        format_bytes(required),
+        "not enough free space to restore this backup (needs about {}: {} media + {} store growth, free {}) — free up space and try again",
+        format_bytes(estimate.required_bytes),
+        format_bytes(estimate.media_bytes_to_write),
+        format_bytes(estimate.store_bytes),
         format_bytes(available)
     )
 }
@@ -801,8 +803,8 @@ pub(crate) fn ensure_restore_space(
     data_dir: &Path,
     estimate: RestoreSpaceEstimate,
 ) -> anyhow::Result<()> {
-    if let Some((required, available)) = restore_space_shortfall(data_dir, estimate) {
-        anyhow::bail!(insufficient_space_message(required, available));
+    if let Some((_required, available)) = restore_space_shortfall(data_dir, estimate) {
+        anyhow::bail!(insufficient_space_message(estimate, available));
     }
     Ok(())
 }

@@ -208,10 +208,15 @@ pub async fn publish_owned_public(state: &Arc<AppState>, dht: &dyn DhtRecordStor
         let Some(hash) = meta_hash(channel) else {
             continue;
         };
-        if ledger
-            .get(channel_id)
-            .is_some_and(|entry| entry.meta_hash == hash && entry.epoch == epoch)
-        {
+        // Same descriptor already published this epoch is
+        // skipped only while that publish is fresh (<12 h,
+        // half the epoch): DHT copies expire, so an old
+        // publish in the same epoch still needs a refresh.
+        if ledger.get(channel_id).is_some_and(|entry| {
+            entry.meta_hash == hash
+                && entry.epoch == epoch
+                && now.saturating_sub(entry.published_millis) < 12 * 60 * 60 * 1000
+        }) {
             continue;
         }
         let Ok(identity) = state.identity.identity() else {

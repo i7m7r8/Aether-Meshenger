@@ -577,9 +577,26 @@ pub(crate) fn refresh_saved_trail_items(app: &AppWindow, state: &AppState) {
             } else {
                 format!("{:.1} km", trail.total_distance_m / 1_000.0)
             };
+            // Share expiry state from the saved record, so
+            // a kept trail never reads as a live share after
+            // its share window ended (imported GPX has no
+            // share expiry: 0).
+            let expiry = if trail.share_expires_millis == 0 {
+                ""
+            } else if trail.share_expires_millis > now_millis() {
+                if bn {
+                    "শেয়ার এখনো চলছে · "
+                } else {
+                    "share still live · "
+                }
+            } else if bn {
+                "শেয়ারের মেয়াদ শেষ · "
+            } else {
+                "share expired · "
+            };
             let detail = if bn {
                 format!(
-                    "{}টি পয়েন্ট · {distance} · {}{}",
+                    "{}টি পয়েন্ট · {distance} · {expiry}{}{}",
                     trail.points.len(),
                     if trail.imported {
                         "GPX থেকে আনা · "
@@ -590,7 +607,7 @@ pub(crate) fn refresh_saved_trail_items(app: &AppWindow, state: &AppState) {
                 )
             } else {
                 format!(
-                    "{} points · {distance} · {}saved encrypted",
+                    "{} points · {distance} · {expiry}{}saved encrypted",
                     trail.points.len(),
                     if trail.imported {
                         "imported GPX · "

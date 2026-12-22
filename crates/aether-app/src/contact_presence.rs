@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, NodeRequest, PendingContactItem, avatar_index, avatar_initial,
-    display_name_for, ensure_conversation, format_time, now_millis, patch_chat_presence,
+    display_name_for, ensure_conversation, format_time, is_bn, now_millis, patch_chat_presence,
     refresh_chat_list_only, refresh_contacts, refresh_folder_tabs, tr,
 };
 
@@ -270,10 +270,22 @@ pub fn presence_badge(state: &AppState, peer_id: &str) -> Option<PresenceBadge> 
         // Everyone is real here: a non-contact's announcement
         // renders under Everyone, never under ContactsOnly,
         // and never as "online" (coarse epoch presence).
-        if privacy.may_see(eligible)
-            && announcement_freshness(peer_id).is_some_and(|freshness| freshness.fresh)
-        {
-            let label = tr(state, "active recently", "সম্প্রতি সক্রিয়").to_string();
+        let freshness = if privacy.may_see(eligible) {
+            announcement_freshness(peer_id).filter(|freshness| freshness.fresh)
+        } else {
+            None
+        };
+        if let Some(freshness) = freshness {
+            // Age from the last epoch sighting, so "active
+            // recently" never implies fresher than measured.
+            let age_mins = now.saturating_sub(freshness.last_seen_millis()) / 60_000;
+            let label = if age_mins == 0 {
+                tr(state, "active recently", "সম্প্রতি সক্রিয়").to_string()
+            } else if is_bn(state) {
+                format!("সম্প্রতি সক্রিয় · {age_mins} মিনিট আগে দেখা")
+            } else {
+                format!("active recently · seen {age_mins}m ago")
+            };
             Some(PresenceBadge {
                 state: "offline",
                 a11y_label: label.clone(),
@@ -1840,6 +1852,16 @@ pub struct AnnouncementFreshness {
 pub const ANNOUNCEMENT_MISS_LIMIT: u32 = 2;
 
 impl AnnouncementFreshness {
+    /// Latest round either epoch was seen (0 = never): the
+    /// honest "active recently" anchor — a previous-epoch
+    /// sighting is older evidence than a current-epoch one,
+    /// and the badge age must say which.
+    #[must_use]
+    pub fn last_seen_millis(&self) -> u64 {
+        self.current_epoch_seen_millis
+            .max(self.previous_epoch_seen_millis)
+    }
+
     /// Feed one poll round. Returns whether `fresh` changed.
     /// Incomplete rounds (any `Unknown` with no `Seen`) change
     /// nothing: a timeout is not evidence of absence.

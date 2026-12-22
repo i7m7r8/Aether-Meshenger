@@ -245,6 +245,29 @@ pub(crate) fn drill_report_line(report: &DrillReport, bn: bool) -> String {
             report.records
         )
     };
+    // Format + measured media bytes: a legacy whole-file
+    // backup and a streaming v4 backup drill differently,
+    // and the byte count is what the scratch tree held.
+    let media_bytes = crate::backup_stream_app::format_bytes(report.media_bytes_on_disk);
+    if bn {
+        line.push_str(&format!(
+            " ফরম্যাট: {} · ডিস্কে মিডিয়া {media_bytes}।",
+            if report.streaming {
+                "স্ট্রিমিং v4"
+            } else {
+                "লিগ্যাসি v1–v3"
+            }
+        ));
+    } else {
+        line.push_str(&format!(
+            " Format: {} · media on disk {media_bytes}.",
+            if report.streaming {
+                "streaming v4"
+            } else {
+                "legacy v1–v3"
+            }
+        ));
+    }
     if !report.counts_match() {
         line.push_str(if bn {
             " সতর্কতা: ব্যাকআপের দাবি করা সংখ্যার সঙ্গে ফিরিয়ে আনা সংখ্যা মেলেনি।"

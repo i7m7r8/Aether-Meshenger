@@ -261,13 +261,13 @@ pub fn system_message_text(alert: &SafetyChangeAlert, display_name: &str, bn: bo
     let banner = banner_text(alert, display_name, bn);
     if bn {
         format!(
-            "{banner}\nপুরনো সেফটি নম্বর: {}\nনতুন সেফটি নম্বর: {}",
-            alert.old_safety_number, alert.new_safety_number
+            "{banner}\nপুরনো সেফটি নম্বর: {}\nনতুন সেফটি নম্বর: {}\nশনাক্তের সময় (unix millis): {}",
+            alert.old_safety_number, alert.new_safety_number, alert.detected_millis
         )
     } else {
         format!(
-            "{banner}\nOld safety number: {}\nNew safety number: {}",
-            alert.old_safety_number, alert.new_safety_number
+            "{banner}\nOld safety number: {}\nNew safety number: {}\nDetected at (unix millis): {}",
+            alert.old_safety_number, alert.new_safety_number, alert.detected_millis
         )
     }
 }

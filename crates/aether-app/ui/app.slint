@@ -939,6 +939,11 @@ export component AppWindow inherits Window {
     // composer + header call/search actions.
     in-out property <string> conversation-mode: "normal";
     in-out property <string> conversation-peer-id: "";
+    // Rust `ConversationMode::composer_visible` /
+    // `header_actions_visible` verdicts, pushed with the
+    // mode so this file never re-derives them.
+    in-out property <bool> composer-visible: true;
+    in-out property <bool> header-actions-visible: true;
     property <bool> mode-normal: conversation-mode == "normal";
     // slice11: pending-request collapse (cap 3 in the
     // banner; the pending-requests route shows all).
@@ -4511,7 +4516,7 @@ export component AppWindow inherits Window {
                         // slice11: call/search hidden outside
                         // normal mode (unknown/trust/syncing/
                         // blocked/ended) and with no chat open.
-                        if mode-normal && current-chat != "": Rectangle {
+                        if header-actions-visible && current-chat != "": Rectangle {
                             width: 48px; height: 48px; background: transparent;
                             accessible-role: button;
                             accessible-label: S.search-chats;
@@ -4519,7 +4524,7 @@ export component AppWindow inherits Window {
                             Icon { name: "search"; size: 21px; tint: col-text; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                             TouchArea { x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px); clicked => { if (is-narrow) { current-chat = ""; } current-page = "chats"; search-focus-armed = true; } }
                         }
-                        if mode-normal && current-chat != "": Rectangle {
+                        if header-actions-visible && current-chat != "": Rectangle {
                             width: 48px; height: 48px; background: transparent;
                             accessible-role: button;
                             accessible-label: current-chat-kind == "group" ? S.group-call + " · " + S.audio-call : S.audio-call;
@@ -4531,7 +4536,7 @@ export component AppWindow inherits Window {
                                 clicked => { call-peer = current-chat; call-state-code = "connecting"; call-state = S.call-connecting; call-video-swapped = false; current-page = "call"; if current-chat-kind == "group" { root.start-group-call(false); } else { root.start-audio-call(current-chat); } }
                             }
                         }
-                        if mode-normal && current-chat != "": Rectangle {
+                        if header-actions-visible && current-chat != "": Rectangle {
                             width: 48px; height: 48px; background: transparent;
                             accessible-role: button;
                             accessible-label: current-chat-kind == "group" ? S.group-call + " · " + S.video-call : S.video-call;
@@ -6698,14 +6703,14 @@ export component AppWindow inherits Window {
                     }
                     // slice11: composer only in normal mode;
                     // other modes get the decision card below.
-                    if mode-normal && composer-sendable: Rectangle {
+                    if composer-visible && composer-sendable: Rectangle {
                         height: 36px; background: col-btn; border-radius: 18px;
                         Text { text: S.plugin-transform-draft; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                         TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); accessible-role: button; accessible-label: S.plugin-transform-draft;
                             accessible-action-default => { message-input = root.plugin-transform-draft(message-input); }
                             clicked => { message-input = root.plugin-transform-draft(message-input); } }
                     }
-                    if mode-normal: HorizontalLayout {
+                    if composer-visible: HorizontalLayout {
                         spacing: 6px;
                         // Signal: + and the mic/send circle stay
                         // bottom-aligned as the pill grows.

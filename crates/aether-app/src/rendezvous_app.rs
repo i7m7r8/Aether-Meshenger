@@ -535,17 +535,30 @@ pub fn status_text(state: &AppState) -> (String, String) {
     // The rendezvous lifecycle's own honest status line rides
     // along: "rendezvous off / DHT failed to start / ..." is
     // exactly what Settings must not hide behind prekey counts.
-    let rendezvous = state
+    let (rendezvous, username_age_mins) = state
         .rendezvous
         .lock()
-        .map(|guard| guard.status().to_string())
+        .map(|guard| {
+            // Username claim age from its last successful
+            // publish, so Settings never implies a fresher
+            // claim than the DHT actually holds.
+            let age = (guard.last_username_publish_millis > 0)
+                .then(|| now.saturating_sub(guard.last_username_publish_millis) / 60_000);
+            (guard.status().to_string(), age)
+        })
         .unwrap_or_default();
-    if rendezvous.is_empty() {
+    if rendezvous.is_empty() && username_age_mins.is_none() {
         return (en, bn);
     }
+    let username_en = username_age_mins.map_or_else(String::new, |mins| {
+        format!("\nUsername claim last published {mins} minute(s) ago.")
+    });
+    let username_bn = username_age_mins.map_or_else(String::new, |mins| {
+        format!("\nব্যবহারকারীর নামের দাবি শেষ প্রকাশিত {mins} মিনিট আগে।")
+    });
     (
-        format!("{en}\nRendezvous: {rendezvous}"),
-        format!("{bn}\nরঁদেভু: {rendezvous}"),
+        format!("{en}\nRendezvous: {rendezvous}{username_en}"),
+        format!("{bn}\nরঁদেভু: {rendezvous}{username_bn}"),
     )
 }
 
