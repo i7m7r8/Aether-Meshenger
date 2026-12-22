@@ -271,7 +271,7 @@ fn normalise_call_search(text: &str) -> String {
     let mut last_was_space = true;
     for ch in text.chars() {
         let ch = match ch {
-            '০'..='৯' => char::from_digit(ch as u32 - '০' as u32, 10).unwrap_or(ch),
+            '০'..='৯' => char::from_digit(u32::from(ch) - u32::from('০'), 10).unwrap_or(ch),
             _ => ch,
         };
         for lowered in ch.to_lowercase() {
@@ -334,9 +334,7 @@ pub fn record_matches_call_search(record: &CallRecord, resolved_name: &str, quer
         "{resolved_name} {} {} {} {} {direction} {media} {outcome} {group} {started}",
         record.display_name,
         record.peer_id,
-        record
-            .group_id
-            .map_or_else(String::new, |id| id.to_string()),
+        record.group_id.map_or_default(|id| id.to_string()),
         record.id,
     ));
     query
@@ -466,18 +464,14 @@ pub fn write_call_history_csv<'a, W: std::io::Write>(
         let fields: [String; 12] = [
             utc_iso_millis(record.started_millis),
             utc_iso_millis(record.ended_millis),
-            record
-                .connected_millis
-                .map_or_else(String::new, utc_iso_millis),
+            record.connected_millis.map_or_default(utc_iso_millis),
             record.duration_secs().to_string(),
             direction.to_string(),
             media.to_string(),
             outcome.to_string(),
             row.display_name.to_string(),
             record.peer_id.clone(),
-            record
-                .group_id
-                .map_or_else(String::new, |id| id.to_string()),
+            record.group_id.map_or_default(|id| id.to_string()),
             record.id.to_string(),
             record.seen.to_string(),
         ];

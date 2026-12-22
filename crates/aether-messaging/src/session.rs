@@ -815,6 +815,11 @@ impl MessagingSession {
     /// must all survive restart, or a consumed one-time prekey
     /// could be resurrected from a stale snapshot. The callback
     /// must not call back into this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a session lock is poisoned; on
+    /// error nothing is installed.
     pub fn set_prekey_store(
         &self,
         store: PrekeyStore,
@@ -1506,6 +1511,7 @@ impl MessagingSession {
     /// return the peer ids, so the app can re-drive them
     /// (fresh deposit/dial) instead of a dead pending
     /// handshake suppressing initiation forever.
+    #[must_use]
     pub fn expire_stale_pending_handshakes(&self) -> Vec<String> {
         let now = now_millis();
         let Ok(mut pending) = self.pending_handshakes.lock() else {
@@ -2667,6 +2673,7 @@ impl MessagingSession {
     /// # Errors
     ///
     /// Returns an error if the transport fails.
+    #[allow(clippy::unused_self)]
     pub async fn send_handshake_via_node(
         &self,
         node: &Node,
@@ -3563,7 +3570,7 @@ impl MessagingSession {
     }
 
     /// slice2: custom frame with explicit stream purpose
-    /// and dial intent (own-device sync = DeviceSync).
+    /// and dial intent (own-device sync = `DeviceSync`).
     ///
     /// # Errors
     /// Returns an error when `frame.kind` is blank, there is no
@@ -3677,6 +3684,7 @@ impl MessagingSession {
     }
 
     /// Current Unix time, for the UI.
+    #[allow(clippy::unused_self)]
     #[must_use]
     pub fn now_millis(&self) -> u64 {
         now_millis()
@@ -3706,7 +3714,7 @@ mod tests {
         )
     }
 
-    fn cleanup(path: &PathBuf) {
+    fn cleanup(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
     }
 
@@ -5623,6 +5631,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn prekey_handshake_mixes_one_time_secret_and_replay_is_refused() {
         use crate::prekeys::{PrekeyStore, encapsulate_to_bundle};
         let (store_a, path_a) = temp_store("prekey-hs-a");

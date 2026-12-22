@@ -45,41 +45,47 @@ impl MobileLease {
         o.extend(self.expires_millis.to_be_bytes());
         o
     }
+    /// Sign a fresh lease for `device`.
+    #[must_use]
     pub fn sign(
         issuer: String,
         device: MemberId,
-        issued: u64,
-        expires: u64,
+        issued_millis: u64,
+        expires_millis: u64,
         key: &HybridSigningKeypair,
     ) -> Self {
         let mut l = Self {
             issuer,
             device,
-            issued_millis: issued,
-            expires_millis: expires,
+            issued_millis,
+            expires_millis,
             signature: String::new(),
         };
         l.signature = hex(&key.sign(&l.bytes()).to_bytes());
         l
     }
     /// slice3: sign via closure (app `Identity::sign`).
+    #[must_use]
     pub fn sign_by(
         issuer: String,
         device: MemberId,
-        issued: u64,
-        expires: u64,
+        issued_millis: u64,
+        expires_millis: u64,
         sign: &dyn Fn(&[u8]) -> HybridSignature,
     ) -> Self {
         let mut l = Self {
             issuer,
             device,
-            issued_millis: issued,
-            expires_millis: expires,
+            issued_millis,
+            expires_millis,
             signature: String::new(),
         };
         l.signature = hex(&sign(&l.bytes()).to_bytes());
         l
     }
+    /// Whether the lease is live at `now` and its signature
+    /// verifies under `key`.
+    #[must_use]
     pub fn verify(&self, now: u64, key: &HybridVerifyingKey) -> bool {
         if self.expires_millis <= now
             || self.expires_millis <= self.issued_millis
@@ -186,6 +192,8 @@ pub struct SwarmNode {
     pub trusted_checkpoint_signers: std::collections::BTreeSet<String>,
 }
 impl SwarmNode {
+    /// A swarm node for `me` over `dag`.
+    #[must_use]
     pub fn new(me: MemberId, dag: ConversationDag) -> Self {
         Self {
             maintainer: SwarmMaintainer::new(me),
@@ -209,6 +217,7 @@ impl SwarmNode {
             .collect()
     }
     /// slice3: clone/sync progress `(held, advertised_total)`.
+    #[must_use]
     pub fn sync_progress(&self) -> (usize, Option<usize>) {
         (self.dag.len(), self.clone_total)
     }
@@ -217,6 +226,8 @@ impl SwarmNode {
         budget.roll(now);
         budget
     }
+    /// The hello frame advertising our offer and `lease`.
+    #[must_use]
     pub fn hello(&self, lease: Option<MobileLease>) -> SwarmFrame {
         SwarmFrame::Hello {
             offer: self.dag.offer(),
@@ -416,6 +427,12 @@ impl SwarmNode {
         }
         a
     }
+    /// Append a locally authored commit and broadcast the
+    /// new offer to connected peers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the DAG error if `commit` does not insert.
     pub fn append_local(
         &mut self,
         commit: Commit,

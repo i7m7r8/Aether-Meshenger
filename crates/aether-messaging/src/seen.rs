@@ -496,6 +496,7 @@ impl SeenEventFrame {
     /// Apply to a book after authenticating the sender.
     /// Returns whether state changed; forged/plausible-check
     /// failures change nothing.
+    #[must_use]
     pub fn apply_to(
         &self,
         book: &mut SeenBook,
@@ -573,6 +574,7 @@ pub fn should_send_media_event(
 /// "Played 14:32" / "Viewed 14:32" / "Seen 14:32" /
 /// "Seen by 3 · first 14:32" / "Delivered 14:32" / "".
 /// `format_hhmm` is injected (locale/timezone live in the app).
+#[must_use]
 pub fn summary(state: &SeenState, format_hhmm: impl Fn(u64) -> String) -> String {
     if let Some(t) = state.first_played_millis() {
         let n = state.played_count();
@@ -607,6 +609,7 @@ pub fn summary(state: &SeenState, format_hhmm: impl Fn(u64) -> String) -> String
 
 impl SeenState {
     /// [`summary`] after privacy-reciprocity filtering.
+    #[must_use]
     pub fn summary_with_privacy(
         &self,
         privacy: ReadReceiptPrivacy,

@@ -7,7 +7,7 @@
 //! fetch outcome may roll it back — not an older signed list
 //! replayed from a previous DHT epoch, not a same-seq list
 //! with different contents, and not a `None` (DHT answered
-//! NotFound) outcome, which says nothing about a list that
+//! `NotFound`) outcome, which says nothing about a list that
 //! was already verified. Each refusal also asserts the held
 //! state is unchanged, including the cache fetch timestamp
 //! (a rejected rollback must not extend freshness either).

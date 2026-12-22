@@ -1208,6 +1208,7 @@ mod tests {
     /// (which re-notified), never lose a canonical crossed
     /// accept, and never resurrect a canonical decline.
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn canonical_sibling_request_transitions_identity_entry_only() {
         let seed = |state: ContactState, request_id: Uuid, conversation_id: Uuid| {
             let mut book = ContactBook::new();

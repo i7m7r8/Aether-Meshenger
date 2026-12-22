@@ -1,7 +1,7 @@
 //! Live-location trails and geofence arrival alerts, privacy-first.
 //!
 //! Innovation over a plain live-location pin (and over
-//! Telegram/WhatsApp, where the trail is a server-rendered
+//! Telegram/`WhatsApp`, where the trail is a server-rendered
 //! history):
 //!
 //! * **The trail is receiver-local and ephemeral by default.**
@@ -73,22 +73,22 @@ const MAX_TRAIL_POINTS: usize = 1_000_000;
 
 /// Great-circle distance between two coordinates, metres.
 #[must_use]
-pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let d_lat = (lat2 - lat1).to_radians();
-    let d_lon = (lon2 - lon1).to_radians();
+pub fn haversine_m(from_lat: f64, from_lon: f64, to_lat: f64, to_lon: f64) -> f64 {
+    let d_lat = (to_lat - from_lat).to_radians();
+    let d_lon = (to_lon - from_lon).to_radians();
     let a = (d_lat / 2.0).sin().powi(2)
-        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
+        + from_lat.to_radians().cos() * to_lat.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
     2.0 * EARTH_RADIUS_M * a.sqrt().clamp(0.0, 1.0).asin()
 }
 
 /// Initial bearing from point 1 to point 2, degrees clockwise
 /// from north, `0.0..360.0`.
 #[must_use]
-pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let d_lon = (lon2 - lon1).to_radians();
-    let (lat1, lat2) = (lat1.to_radians(), lat2.to_radians());
-    let y = d_lon.sin() * lat2.cos();
-    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * d_lon.cos();
+pub fn bearing_deg(from_lat: f64, from_lon: f64, to_lat: f64, to_lon: f64) -> f64 {
+    let d_lon = (to_lon - from_lon).to_radians();
+    let (from_lat, to_lat) = (from_lat.to_radians(), to_lat.to_radians());
+    let y = d_lon.sin() * to_lat.cos();
+    let x = from_lat.cos() * to_lat.sin() - from_lat.sin() * to_lat.cos() * d_lon.cos();
     (y.atan2(x).to_degrees() + 360.0) % 360.0
 }
 
@@ -649,7 +649,7 @@ pub fn write_gpx<W: std::io::Write>(
             writeln!(writer, "    <trkseg>")?;
             stats.segments += 1;
         }
-        let ele = elevation.map_or_else(String::new, |e| format!("<ele>{e:.1}</ele>"));
+        let ele = elevation.map_or_default(|e| format!("<ele>{e:.1}</ele>"));
         if options.include_timestamps {
             // Validated above; the fallback is unreachable
             // and writes no fabricated time.

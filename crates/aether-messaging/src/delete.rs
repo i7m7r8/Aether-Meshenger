@@ -259,7 +259,7 @@ mod tests {
         )
     }
 
-    fn cleanup(path: &PathBuf) {
+    fn cleanup(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
     }
 
@@ -282,6 +282,7 @@ mod tests {
             .unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn put_message(
         store: &Store,
         id: Uuid,

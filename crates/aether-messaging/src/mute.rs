@@ -263,6 +263,7 @@ impl MuteBook {
 
     /// Write the derived bool into a stored conversation record.
     /// Returns whether the record changed (caller persists it).
+    #[must_use]
     pub fn sync_record(&self, record: &mut ConversationRecord, now_millis: u64) -> bool {
         let muted = self.is_muted(&record.id, now_millis);
         let changed = record.muted != muted;

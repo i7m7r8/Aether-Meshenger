@@ -325,9 +325,7 @@ pub fn write_chat_export<W: Write>(
         {
             let original = message
                 .forwarded_sent_millis
-                .map_or_else(String::new, |millis| {
-                    format!(" at {}", utc_iso_millis(millis))
-                });
+                .map_or_default(|millis| format!(" at {}", utc_iso_millis(millis)));
             stats.bytes += write_line(
                 writer,
                 &format!("    Forwarded from {forwarded_from}{original}"),
@@ -381,7 +379,7 @@ pub fn write_chat_export<W: Write>(
                     .as_deref()
                     .map(one_line)
                     .filter(|mime| !mime.is_empty())
-                    .map_or_else(String::new, |mime| format!(", {mime}"));
+                    .map_or_default(|mime| format!(", {mime}"));
                 match attachment
                     .bundle_name
                     .as_deref()
@@ -533,6 +531,7 @@ pub struct ChatExportZipWriter<W: Write> {
 
 impl<W: Write> ChatExportZipWriter<W> {
     /// Start a bundle on `writer`.
+    #[must_use]
     pub fn new(writer: W) -> Self {
         Self {
             writer,

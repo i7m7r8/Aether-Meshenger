@@ -463,7 +463,7 @@ mod tests {
         )
     }
 
-    fn cleanup(path: &PathBuf) {
+    fn cleanup(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
     }
 

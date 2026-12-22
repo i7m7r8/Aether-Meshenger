@@ -76,6 +76,7 @@ pub fn presence_fresh_window_millis(next_heartbeat_millis: u64) -> u64 {
         .clamp(PRESENCE_TTL_MILLIS, PRESENCE_MAX_FRESH_MILLIS)
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }

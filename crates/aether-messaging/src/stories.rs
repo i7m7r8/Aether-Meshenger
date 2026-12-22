@@ -220,6 +220,7 @@ impl StoryMedia {
     /// Descriptor for the chunked path: metadata + hash, no
     /// inline bytes, no local path. Size is unlimited.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn chunked_descriptor(
         kind: StoryMediaKind,
         mime_type: &str,
@@ -702,6 +703,7 @@ impl StoryBook {
     /// `local_peer_id` identifies our own stories for view
     /// receipts. Anything forged, expired, duplicated, or
     /// about someone else's story is [`StoryOutcome::Ignored`].
+    #[expect(clippy::too_many_lines)]
     pub fn apply_remote(
         &mut self,
         envelope_sender: &str,

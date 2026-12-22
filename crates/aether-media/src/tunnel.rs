@@ -1,14 +1,3 @@
-#![allow(
-    clippy::cast_lossless,
-    clippy::cast_possible_truncation,
-    clippy::doc_markdown,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc,
-    clippy::module_name_repetitions,
-    clippy::similar_names,
-    clippy::too_many_lines
-)]
-
 //! Pure-Rust `VLESS` / `Trojan` proxy protocol codecs, share-link
 //! parsing, and a real `rustls` TLS transport with SNI.
 //!
@@ -82,6 +71,10 @@ const MAX_DOMAIN_LEN: usize = 255;
 
 /// Errors from the tunnel codec / TLS transport.
 #[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "established public API name; `tunnel::Error` would be ambiguous at use sites"
+)]
 pub enum TunnelError {
     /// Malformed or unsupported share link.
     #[error("invalid proxy share link: {0}")]
@@ -185,31 +178,15 @@ impl Address {
 
     /// Encode the address in `VLESS` address format.
     fn encode_vless(&self, out: &mut Vec<u8>) -> Result<(), TunnelError> {
-        match self {
-            Self::V4(ip) => {
-                out.push(1);
-                out.extend_from_slice(&ip.octets());
-            }
-            Self::Domain(domain) => {
-                if !valid_domain(domain) {
-                    return Err(TunnelError::InvalidRequest("invalid domain".into()));
-                }
-                let len = u8::try_from(domain.len())
-                    .map_err(|_| TunnelError::InvalidRequest("domain too long".into()))?;
-                out.push(2);
-                out.push(len);
-                out.extend_from_slice(domain.as_bytes());
-            }
-            Self::V6(ip) => {
-                out.push(3);
-                out.extend_from_slice(&ip.octets());
-            }
-        }
-        Ok(())
+        self.encode(out, 2, 3)
     }
 
     /// Encode the address in `Trojan` (SOCKS5-style) format.
     fn encode_trojan(&self, out: &mut Vec<u8>) -> Result<(), TunnelError> {
+        self.encode(out, 3, 4)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>, domain_type: u8, v6_type: u8) -> Result<(), TunnelError> {
         match self {
             Self::V4(ip) => {
                 out.push(1);
@@ -221,12 +198,12 @@ impl Address {
                 }
                 let len = u8::try_from(domain.len())
                     .map_err(|_| TunnelError::InvalidRequest("domain too long".into()))?;
-                out.push(3);
+                out.push(domain_type);
                 out.push(len);
                 out.extend_from_slice(domain.as_bytes());
             }
             Self::V6(ip) => {
-                out.push(4);
+                out.push(v6_type);
                 out.extend_from_slice(&ip.octets());
             }
         }
@@ -304,14 +281,14 @@ pub struct ProxyLink {
     pub host: String,
     /// Server TCP port.
     pub port: u16,
-    /// TLS SNI hostname sent in the ClientHello (defaults to `host`).
+    /// TLS SNI hostname sent in the `ClientHello` (defaults to `host`).
     pub sni: String,
     /// Optional display name from the link fragment.
     pub name: String,
     /// Optional pinned leaf certificate (DER, base64-encoded) for
     /// self-signed or private-CA servers. When set, the TLS
     /// handshake validates the server's leaf certificate against
-    /// this pinned value instead of the public WebPKI roots.
+    /// this pinned value instead of the public `WebPKI` roots.
     pub pinned_cert: Option<String>,
     /// ALPN protocol list from the link's `alpn=` parameter, in
     /// preference order. Empty means the client offers the default
@@ -353,18 +330,17 @@ impl ProxyLink {
     pub fn parse(link: &str) -> Result<Self, TunnelError> {
         let trimmed = link.trim();
         // Scheme is case-insensitive in the wild (`VLESS://...`).
-        let lower = trimmed.to_ascii_lowercase();
-        let (protocol, rest) = if lower.starts_with("vless://") {
-            (ProxyProtocol::Vless, &trimmed["vless://".len()..])
-        } else if lower.starts_with("trojan://") {
-            (ProxyProtocol::Trojan, &trimmed["trojan://".len()..])
+        let (protocol, rest) = if let Some(rest) = strip_scheme(trimmed, "vless://") {
+            (ProxyProtocol::Vless, rest)
+        } else if let Some(rest) = strip_scheme(trimmed, "trojan://") {
+            (ProxyProtocol::Trojan, rest)
         } else {
             return Err(TunnelError::InvalidLink(
                 "link must start with vless:// or trojan://".into(),
             ));
         };
-        let (body, fragment) = rest.split_once('#').map_or((rest, ""), |(b, f)| (b, f));
-        let (authority_path, query) = body.split_once('?').map_or((body, ""), |(a, q)| (a, q));
+        let (body, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let (authority_path, query) = body.split_once('?').unwrap_or((body, ""));
         // Many generators emit a root path (`host:443/?...` or
         // `host:443/#name`); a non-root path means a ws/http
         // transport this module does not speak.
@@ -392,116 +368,11 @@ impl ProxyLink {
             || !host.is_ascii()
             || host
                 .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
         {
             return Err(TunnelError::InvalidLink("invalid server host".into()));
         }
-        let mut explicit_sni: Option<String> = None;
-        let mut host_param: Option<String> = None;
-        let mut name = percent_decode(fragment)?;
-        let mut pinned_cert: Option<String> = None;
-        let mut alpn: Vec<String> = Vec::new();
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').map_or((pair, ""), |(k, v)| (k, v));
-            let key = percent_decode(key)?.to_ascii_lowercase();
-            let value = percent_decode(value)?;
-            let value_lower = value.to_ascii_lowercase();
-            match key.as_str() {
-                // `peer` is the legacy v2ray SNI alias.
-                "sni" | "peer" if !value.is_empty() => explicit_sni = Some(value),
-                // Camouflage host: SNI fallback when no explicit
-                // `sni=` is present (first entry if a list).
-                "host" if !value.is_empty() => {
-                    host_param = value.split(',').next().map(|h| h.trim().to_string());
-                }
-                "security" => match value_lower.as_str() {
-                    "" | "tls" => {}
-                    "none" => {
-                        return Err(TunnelError::Unsupported(
-                            "plaintext security=none is refused; use TLS".into(),
-                        ));
-                    }
-                    other => {
-                        return Err(TunnelError::Unsupported(format!(
-                            "security={other} is not supported (TLS only)"
-                        )));
-                    }
-                },
-                "type" => match value_lower.as_str() {
-                    "" | "tcp" | "raw" => {}
-                    other => {
-                        return Err(TunnelError::Unsupported(format!(
-                            "transport type={other} is not supported (TCP only)"
-                        )));
-                    }
-                },
-                "allowinsecure" | "allow_insecure" | "insecure" | "skip-cert-verify"
-                | "skipcertverify"
-                    if matches!(value_lower.as_str(), "1" | "true" | "yes") =>
-                {
-                    return Err(TunnelError::InvalidLink(
-                        "allowInsecure=1 is refused; certificate validation stays on".into(),
-                    ));
-                }
-                "encryption" if !value.is_empty() && value_lower != "none" => {
-                    return Err(TunnelError::Unsupported(format!(
-                        "VLESS encryption={value} is not supported"
-                    )));
-                }
-                "flow" if !value.is_empty() && value_lower != "none" => {
-                    return Err(TunnelError::Unsupported(format!(
-                        "VLESS flow={value} is not supported"
-                    )));
-                }
-                "headertype" if !value.is_empty() && value_lower != "none" => {
-                    return Err(TunnelError::Unsupported(format!(
-                        "TCP obfuscation headerType={value} is not supported"
-                    )));
-                }
-                // XUDP changes the UDP framing entirely; ignoring
-                // it would send length-prefixed frames to a server
-                // expecting mux frames.
-                "packetencoding" if !value.is_empty() && value_lower != "none" => {
-                    return Err(TunnelError::Unsupported(format!(
-                        "packetEncoding={value} is not supported"
-                    )));
-                }
-                "mode" if !value.is_empty() => {
-                    return Err(TunnelError::Unsupported(format!(
-                        "transport mode={value} is not supported (raw TCP only)"
-                    )));
-                }
-                "path" if !value.is_empty() && value != "/" => {
-                    return Err(TunnelError::Unsupported(format!(
-                        "transport path={value} is not supported (raw TCP only)"
-                    )));
-                }
-                "servicename" if !value.is_empty() => {
-                    return Err(TunnelError::Unsupported(
-                        "gRPC serviceName is not supported (raw TCP only)".into(),
-                    ));
-                }
-                // Security-relevant parameters that must never be
-                // silently ignored: Reality keys, ECH config, and
-                // Xray's cert-hash pinning (`pcs`/`vcn`). Accepting
-                // the link while dropping them would connect with
-                // different security properties than the link asks.
-                "pbk" | "sid" | "spx" | "ech" | "pcs" | "vcn" if !value.is_empty() => {
-                    return Err(TunnelError::Unsupported(format!(
-                        "link parameter {key}= is not supported; refusing to ignore it"
-                    )));
-                }
-                "alpn" if !value.is_empty() => {
-                    alpn = parse_alpn_list(&value)?;
-                }
-                "name" if !value.is_empty() => name = value,
-                "pinned_cert" | "pinnedcert" if !value.is_empty() => {
-                    decode_pinned_cert(&value)?;
-                    pinned_cert = Some(value);
-                }
-                _ => {}
-            }
-        }
+        let params = parse_link_query(query, percent_decode(fragment)?)?;
         if protocol == ProxyProtocol::Vless && Uuid::parse_str(&credential).is_err() {
             return Err(TunnelError::InvalidLink(
                 "VLESS credential is not a valid UUID".into(),
@@ -509,7 +380,10 @@ impl ProxyLink {
         }
         // SNI precedence: explicit `sni=`/`peer=`, then the
         // camouflage `host=`, then the server host itself.
-        let sni_raw = explicit_sni.or(host_param).unwrap_or_else(|| host.clone());
+        let sni_raw = params
+            .explicit_sni
+            .or(params.host_param)
+            .unwrap_or_else(|| host.clone());
         let sni = normalize_sni(&sni_raw)?;
         Ok(Self {
             protocol,
@@ -517,9 +391,9 @@ impl ProxyLink {
             host,
             port,
             sni,
-            name,
-            pinned_cert,
-            alpn,
+            name: params.name,
+            pinned_cert: params.pinned_cert,
+            alpn: params.alpn,
         })
     }
 
@@ -570,6 +444,120 @@ impl ProxyLink {
         let pinned_bytes = self.pinned_cert_bytes()?;
         ProxyStream::connect_udp(self, &address, dst_port, pinned_bytes.as_deref(), timeout)
     }
+}
+
+/// Strip a case-insensitive `scheme` prefix, if present.
+fn strip_scheme<'link>(link: &'link str, scheme: &str) -> Option<&'link str> {
+    let (prefix, rest) = link.split_at_checked(scheme.len())?;
+    prefix.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// Query parameters collected from a share link.
+struct LinkParams {
+    explicit_sni: Option<String>,
+    host_param: Option<String>,
+    name: String,
+    pinned_cert: Option<String>,
+    alpn: Vec<String>,
+}
+
+fn parse_link_query(query: &str, name: String) -> Result<LinkParams, TunnelError> {
+    let mut params = LinkParams {
+        explicit_sni: None,
+        host_param: None,
+        name,
+        pinned_cert: None,
+        alpn: Vec::new(),
+    };
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(key)?.to_ascii_lowercase();
+        let value = percent_decode(value)?;
+        apply_link_param(&mut params, &key, value)?;
+    }
+    Ok(params)
+}
+
+fn apply_link_param(params: &mut LinkParams, key: &str, value: String) -> Result<(), TunnelError> {
+    let value_lower = value.to_ascii_lowercase();
+    match key {
+        // `peer` is the legacy v2ray SNI alias.
+        "sni" | "peer" if !value.is_empty() => params.explicit_sni = Some(value),
+        // Camouflage host: SNI fallback when no explicit
+        // `sni=` is present (first entry if a list).
+        "host" if !value.is_empty() => {
+            params.host_param = value
+                .split(',')
+                .next()
+                .map(|host_part| host_part.trim().to_string());
+        }
+        "security" => match value_lower.as_str() {
+            "" | "tls" => {}
+            "none" => {
+                return Err(TunnelError::Unsupported(
+                    "plaintext security=none is refused; use TLS".into(),
+                ));
+            }
+            other => {
+                return Err(TunnelError::Unsupported(format!(
+                    "security={other} is not supported (TLS only)"
+                )));
+            }
+        },
+        "type" => match value_lower.as_str() {
+            "" | "tcp" | "raw" => {}
+            other => {
+                return Err(TunnelError::Unsupported(format!(
+                    "transport type={other} is not supported (TCP only)"
+                )));
+            }
+        },
+        "allowinsecure" | "allow_insecure" | "insecure" | "skip-cert-verify" | "skipcertverify"
+            if matches!(value_lower.as_str(), "1" | "true" | "yes") =>
+        {
+            return Err(TunnelError::InvalidLink(
+                "allowInsecure=1 is refused; certificate validation stays on".into(),
+            ));
+        }
+        // XUDP (`packetencoding`) changes the UDP framing
+        // entirely; ignoring any of these would connect with
+        // different properties than the link asks for.
+        "encryption" | "flow" | "headertype" | "packetencoding"
+            if !value.is_empty() && value_lower != "none" =>
+        {
+            return Err(TunnelError::Unsupported(format!(
+                "link parameter {key}={value} is not supported"
+            )));
+        }
+        "mode" | "servicename" if !value.is_empty() => {
+            return Err(TunnelError::Unsupported(format!(
+                "link parameter {key}={value} is not supported (raw TCP only)"
+            )));
+        }
+        "path" if !value.is_empty() && value != "/" => {
+            return Err(TunnelError::Unsupported(format!(
+                "transport path={value} is not supported (raw TCP only)"
+            )));
+        }
+        // Security-relevant parameters that must never be
+        // silently ignored: Reality keys, ECH config, and
+        // Xray's cert-hash pinning (`pcs`/`vcn`). Accepting
+        // the link while dropping them would connect with
+        // different security properties than the link asks.
+        "pbk" | "sid" | "spx" | "ech" | "pcs" | "vcn" if !value.is_empty() => {
+            return Err(TunnelError::Unsupported(format!(
+                "link parameter {key}= is not supported; refusing to ignore it"
+            )));
+        }
+        "alpn" if !value.is_empty() => params.alpn = parse_alpn_list(&value)?,
+        "name" if !value.is_empty() => params.name = value,
+        "pinned_cert" | "pinnedcert" if !value.is_empty() => {
+            decode_pinned_cert(&value)?;
+            params.pinned_cert = Some(value);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn parse_port(port: &str) -> Result<u16, TunnelError> {
@@ -635,7 +623,7 @@ fn normalize_sni(raw: &str) -> Result<String, TunnelError> {
             "SNI hostname must be non-empty ASCII (use punycode for IDN)".into(),
         ));
     }
-    ServerName::try_from(sni.clone())
+    ServerName::try_from(sni.as_str())
         .map_err(|_| TunnelError::InvalidLink(format!("invalid SNI hostname {raw:?}")))?;
     Ok(sni)
 }
@@ -649,7 +637,7 @@ fn parse_alpn_list(value: &str) -> Result<Vec<String>, TunnelError> {
         if entry.is_empty() {
             continue;
         }
-        if entry.len() > 255 || !entry.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        if entry.len() > 255 || !entry.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(TunnelError::InvalidLink(format!(
                 "invalid ALPN protocol {entry:?}"
             )));
@@ -688,19 +676,19 @@ fn percent_decode(input: &str) -> Result<String, TunnelError> {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            let hi = *bytes
+            let high = *bytes
                 .get(index + 1)
                 .ok_or_else(|| TunnelError::InvalidLink("truncated percent escape".into()))?;
-            let lo = *bytes
+            let low = *bytes
                 .get(index + 2)
                 .ok_or_else(|| TunnelError::InvalidLink("truncated percent escape".into()))?;
-            let hi = char::from(hi)
+            let high = char::from(high)
                 .to_digit(16)
                 .ok_or_else(|| TunnelError::InvalidLink("bad percent escape".into()))?;
-            let lo = char::from(lo)
+            let low = char::from(low)
                 .to_digit(16)
                 .ok_or_else(|| TunnelError::InvalidLink("bad percent escape".into()))?;
-            out.push(u8::try_from(hi * 16 + lo).unwrap_or(0));
+            out.push(u8::try_from(high * 16 + low).unwrap_or(0));
             index += 3;
         } else {
             out.push(bytes[index]);
@@ -762,6 +750,11 @@ pub struct VlessRequest {
 /// # Errors
 ///
 /// [`TunnelError::InvalidRequest`] for truncated/unsupported input.
+///
+/// # Panics
+///
+/// Never panics on malformed input; truncated or invalid
+/// frames return an error.
 pub fn parse_vless_request(buf: &[u8]) -> Result<VlessRequest, TunnelError> {
     let min = 1 + 16 + 1 + 1 + 2 + 1;
     if buf.len() < min {
@@ -820,6 +813,11 @@ pub fn parse_vless_request(buf: &[u8]) -> Result<VlessRequest, TunnelError> {
 ///
 /// [`TunnelError::InvalidRequest`] for a non-zero version or a
 /// truncated addon block.
+///
+/// # Panics
+///
+/// Never panics on malformed input; truncated or invalid
+/// frames return an error.
 pub fn parse_vless_response_header(buf: &[u8]) -> Result<usize, TunnelError> {
     if buf.len() < 2 {
         return Err(TunnelError::InvalidRequest(
@@ -909,11 +907,12 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut diff = 0u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |diff, (&left_byte, &right_byte)| {
+            diff | (left_byte ^ right_byte)
+        })
+        == 0
 }
 
 /// Parse a `Trojan` request header. Invalid credentials are reported
@@ -923,6 +922,11 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// # Errors
 ///
 /// [`TunnelError::InvalidRequest`] for truncated/malformed requests.
+///
+/// # Panics
+///
+/// Never panics on malformed input; truncated or invalid
+/// frames return an error.
 pub fn parse_trojan_request(password: &str, buf: &[u8]) -> Result<TrojanRequest, TunnelError> {
     if buf.len() < 56 + 2 + 1 + 1 + 2 + 2 {
         return Err(TunnelError::InvalidRequest(
@@ -995,6 +999,11 @@ pub fn build_trojan_udp(
 /// # Errors
 ///
 /// [`TunnelError::InvalidRequest`] for truncated frames.
+///
+/// # Panics
+///
+/// Never panics on malformed input; truncated or invalid
+/// frames return an error.
 pub fn parse_trojan_udp(buf: &[u8]) -> Result<(Address, u16, Vec<u8>), TunnelError> {
     let kind = *buf
         .first()
@@ -1018,7 +1027,10 @@ pub fn parse_trojan_udp(buf: &[u8]) -> Result<(Address, u16, Vec<u8>), TunnelErr
     Ok((address, port, payload.to_vec()))
 }
 
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "ring provider constructor is the supported rustls 0.23 entry point"
+)]
 fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
@@ -1113,7 +1125,7 @@ pub fn client_tls_config_with_alpn(
         for entry in alpn {
             if entry.is_empty()
                 || entry.len() > 255
-                || !entry.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                || !entry.bytes().all(|byte| byte.is_ascii_graphic())
             {
                 return Err(TunnelError::InvalidLink(format!(
                     "invalid ALPN protocol {entry:?}"
@@ -1204,12 +1216,13 @@ fn arm_socket_deadline(tcp: &TcpStream, deadline: Instant) -> Result<(), TunnelE
 /// deadline (client and server connections share the shape).
 macro_rules! drive_handshake {
     ($conn:expr, $tcp:expr, $deadline:expr, $what:expr) => {{
+        let what: String = $what.into();
         loop {
             if $conn.wants_write() {
                 arm_socket_deadline($tcp, $deadline)?;
                 $conn
                     .write_tls($tcp)
-                    .map_err(|e| TunnelError::Io(format!("{what}: {e}", what = $what)))?;
+                    .map_err(|e| TunnelError::Io(format!("{what}: {e}")))?;
                 continue;
             }
             if !$conn.is_handshaking() {
@@ -1219,22 +1232,18 @@ macro_rules! drive_handshake {
                 arm_socket_deadline($tcp, $deadline)?;
                 let read = $conn
                     .read_tls($tcp)
-                    .map_err(|e| TunnelError::Io(format!("{what}: {e}", what = $what)))?;
+                    .map_err(|e| TunnelError::Io(format!("{what}: {e}")))?;
                 if read == 0 {
                     return Err(TunnelError::Io(format!(
-                        "{}: connection closed during handshake",
-                        $what
+                        "{what}: connection closed during handshake"
                     )));
                 }
                 $conn
                     .process_new_packets()
-                    .map_err(|e| TunnelError::Tls(format!("{what}: {e}", what = $what)))?;
+                    .map_err(|e| TunnelError::Tls(format!("{what}: {e}")))?;
                 continue;
             }
-            return Err(TunnelError::Io(format!(
-                "{what}: handshake stalled",
-                what = $what
-            )));
+            return Err(TunnelError::Io(format!("{what}: handshake stalled")));
         }
     }};
 }
@@ -1253,16 +1262,16 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Tu
     if port == 0 {
         return Err(TunnelError::Io("port 0 is not dialable".into()));
     }
-    let addrs: Vec<SocketAddr> = (host, port)
+    let addresses: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| TunnelError::Io(format!("resolve {host}:{port}: {e}")))?
+        .map_err(|error| TunnelError::Io(format!("resolve {host}:{port}: {error}")))?
         .collect();
-    if addrs.is_empty() {
+    if addresses.is_empty() {
         return Err(TunnelError::Io(format!("no address for {host}:{port}")));
     }
-    let total = addrs.len();
+    let total = addresses.len();
     let mut last_error = None;
-    for (index, addr) in addrs.into_iter().enumerate() {
+    for (index, address) in addresses.iter().enumerate() {
         let remaining = match deadline.checked_duration_since(Instant::now()) {
             Some(remaining) if !remaining.is_zero() => remaining,
             _ => break,
@@ -1275,7 +1284,7 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Tu
         let attempt = fair_share
             .max(Duration::from_secs(2).min(remaining))
             .min(remaining);
-        match TcpStream::connect_timeout(&addr, attempt) {
+        match TcpStream::connect_timeout(address, attempt) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
@@ -1287,7 +1296,7 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Tu
         "connect {host}:{port}: {}",
         last_error.map_or_else(
             || "timed out before any address connected".to_string(),
-            |e| e.to_string()
+            |error| error.to_string(),
         )
     )))
 }
@@ -1342,10 +1351,10 @@ pub fn connect_tls_tcp_with_alpn(
     Ok(StreamOwned::new(conn, tcp))
 }
 
-/// Accept one TLS connection on `tcp`, read the ClientHello and
+/// Accept one TLS connection on `tcp`, read the `ClientHello` and
 /// enforce `expected_sni` (case-insensitive) before completing the
 /// handshake. Returns the server stream and the SNI the client sent.
-/// The whole accept (ClientHello + handshake) is bounded by
+/// The whole accept (`ClientHello` + handshake) is bounded by
 /// `timeout` as an overall deadline. A disallowed SNI is dropped
 /// without a TLS alert, like an SNI router.
 ///
@@ -1365,10 +1374,10 @@ pub fn accept_tls_server(
             Ok(Some(accepted)) => {
                 let sni = accepted.client_hello().server_name().map(str::to_string);
                 if let Some(allowed) = expected_sni {
-                    let matches = sni.as_deref().is_some_and(|name| {
+                    let sni_allowed = sni.as_deref().is_some_and(|name| {
                         allowed.iter().any(|want| want.eq_ignore_ascii_case(name))
                     });
-                    if !matches {
+                    if !sni_allowed {
                         let _ = tcp.shutdown(std::net::Shutdown::Both);
                         return Err(TunnelError::Tls(format!(
                             "SNI {:?} is not allowed",
@@ -1506,22 +1515,16 @@ impl ProxyStream {
         )?;
         let _ = stream.sock.set_read_timeout(Some(timeout));
         let _ = stream.sock.set_write_timeout(Some(timeout));
-        let header = match (link.protocol, udp) {
-            (ProxyProtocol::Vless, false) => {
+        let header = match link.protocol {
+            ProxyProtocol::Vless => {
                 let uuid = Uuid::parse_str(&link.credential)
                     .map_err(|_| TunnelError::InvalidLink("invalid VLESS UUID".into()))?;
-                build_vless_request(uuid, VLESS_CMD_TCP, address, port, &[])?
+                let command = if udp { VLESS_CMD_UDP } else { VLESS_CMD_TCP };
+                build_vless_request(uuid, command, address, port, &[])?
             }
-            (ProxyProtocol::Vless, true) => {
-                let uuid = Uuid::parse_str(&link.credential)
-                    .map_err(|_| TunnelError::InvalidLink("invalid VLESS UUID".into()))?;
-                build_vless_request(uuid, VLESS_CMD_UDP, address, port, &[])?
-            }
-            (ProxyProtocol::Trojan, false) => {
-                build_trojan_request(&link.credential, TROJAN_CMD_TCP, address, port, &[])?
-            }
-            (ProxyProtocol::Trojan, true) => {
-                build_trojan_request(&link.credential, TROJAN_CMD_UDP, address, port, &[])?
+            ProxyProtocol::Trojan => {
+                let command = if udp { TROJAN_CMD_UDP } else { TROJAN_CMD_TCP };
+                build_trojan_request(&link.credential, command, address, port, &[])?
             }
         };
         stream.write_all(&header)?;
@@ -1672,12 +1675,13 @@ impl ProxyStream {
     /// destination differs on `VLESS`, the port is 0, or the
     /// payload is too long; I/O errors from the stream.
     pub fn send_udp_to(&mut self, address: &Address, port: u16, payload: &[u8]) -> io::Result<()> {
-        let Some(destination) = self.udp_destination.clone() else {
+        let Some(destination) = &self.udp_destination else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "proxy stream is not a UDP associate",
             ));
         };
+        let bound_matches = destination.0 == *address && destination.1 == port;
         if port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1692,7 +1696,7 @@ impl ProxyStream {
         }
         let frame = match self.protocol {
             ProxyProtocol::Vless => {
-                if destination.0 != *address || destination.1 != port {
+                if !bound_matches {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "VLESS UDP stream is bound to its request destination",
@@ -1721,6 +1725,11 @@ impl ProxyStream {
     /// I/O errors (including `WouldBlock`/`TimedOut` when the
     /// underlying socket has a read timeout; retrying resumes the
     /// same frame) and malformed frames.
+    ///
+    /// # Panics
+    ///
+    /// Never panics on malformed frames; they return an error
+    /// and poison the stream against reinterpretation.
     pub fn recv_udp(&mut self) -> io::Result<Vec<u8>> {
         Ok(self.recv_udp_from()?.2)
     }
@@ -1734,6 +1743,11 @@ impl ProxyStream {
     /// # Errors
     ///
     /// As [`ProxyStream::recv_udp`].
+    ///
+    /// # Panics
+    ///
+    /// Never panics on malformed frames; they return an error
+    /// and poison the stream against reinterpretation.
     pub fn recv_udp_from(&mut self) -> io::Result<(Address, u16, Vec<u8>)> {
         let Some(destination) = self.udp_destination.clone() else {
             return Err(io::Error::new(
@@ -1743,106 +1757,128 @@ impl ProxyStream {
         };
         self.consume_header()?;
         loop {
-            match self.udp_state.clone() {
-                UdpRecvState::Failed => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "proxy stream desynchronised by a malformed UDP frame",
-                    ));
-                }
-                UdpRecvState::Idle => {
-                    self.udp_state = match self.protocol {
-                        ProxyProtocol::Vless => UdpRecvState::VlessLen,
-                        ProxyProtocol::Trojan => UdpRecvState::TrojanKind,
-                    };
-                }
-                UdpRecvState::VlessLen => {
-                    let len_buf = self.read_exact_resumable(2)?;
-                    let len = usize::from(u16::from_be_bytes([len_buf[0], len_buf[1]]));
-                    self.udp_state = UdpRecvState::VlessPayload(len);
-                }
-                UdpRecvState::VlessPayload(len) => {
-                    let payload = self.read_exact_resumable(len)?;
-                    self.udp_state = UdpRecvState::Idle;
-                    return Ok((destination.0, destination.1, payload));
-                }
-                UdpRecvState::TrojanKind => {
-                    let kind = self.read_exact_resumable(1)?[0];
-                    self.udp_state = match kind {
-                        1 => UdpRecvState::TrojanAddress { kind, len: 4 },
-                        3 => UdpRecvState::TrojanDomainLen,
-                        4 => UdpRecvState::TrojanAddress { kind, len: 16 },
-                        other => {
-                            self.udp_state = UdpRecvState::Failed;
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("unknown Trojan UDP address type {other}"),
-                            ));
-                        }
-                    };
-                }
-                UdpRecvState::TrojanDomainLen => {
-                    let len = usize::from(self.read_exact_resumable(1)?[0]);
-                    self.udp_state = UdpRecvState::TrojanAddress { kind: 3, len };
-                }
-                UdpRecvState::TrojanAddress { kind, len } => {
-                    let raw = self.read_exact_resumable(len)?;
-                    let address = match kind {
-                        1 => {
-                            let octets: [u8; 4] = raw.try_into().map_err(|_| {
-                                io::Error::new(io::ErrorKind::InvalidData, "bad IPv4 source")
-                            })?;
-                            Address::V4(Ipv4Addr::from(octets))
-                        }
-                        4 => {
-                            let octets: [u8; 16] = raw.try_into().map_err(|_| {
-                                io::Error::new(io::ErrorKind::InvalidData, "bad IPv6 source")
-                            })?;
-                            Address::V6(Ipv6Addr::from(octets))
-                        }
-                        _ => {
-                            let Ok(domain) = String::from_utf8(raw) else {
-                                self.udp_state = UdpRecvState::Failed;
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "non-UTF-8 Trojan UDP source domain",
-                                ));
-                            };
-                            if !valid_domain(&domain) {
-                                self.udp_state = UdpRecvState::Failed;
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "invalid Trojan UDP source domain",
-                                ));
-                            }
-                            Address::Domain(domain)
-                        }
-                    };
-                    self.udp_state = UdpRecvState::TrojanTail { address };
-                }
-                UdpRecvState::TrojanTail { address } => {
-                    // port(2) + length(2) + CRLF(2); the CRLF is
-                    // validated — skipping it unchecked would let a
-                    // desynchronised stream produce garbage lengths.
-                    let tail = self.read_exact_resumable(6)?;
-                    if &tail[4..6] != b"\r\n" {
+            if let Some(datagram) = self.udp_recv_step(&destination)? {
+                return Ok(datagram);
+            }
+        }
+    }
+
+    /// One step of the UDP receive state machine; `Ok(Some(_))`
+    /// when a full datagram arrived, `Ok(None)` to keep reading.
+    fn udp_recv_step(
+        &mut self,
+        destination: &(Address, u16),
+    ) -> io::Result<Option<(Address, u16, Vec<u8>)>> {
+        match self.udp_state.clone() {
+            UdpRecvState::Failed => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy stream desynchronised by a malformed UDP frame",
+            )),
+            UdpRecvState::Idle => {
+                self.udp_state = match self.protocol {
+                    ProxyProtocol::Vless => UdpRecvState::VlessLen,
+                    ProxyProtocol::Trojan => UdpRecvState::TrojanKind,
+                };
+                Ok(None)
+            }
+            UdpRecvState::VlessLen => {
+                let len_buf = self.read_exact_resumable(2)?;
+                let len = usize::from(u16::from_be_bytes([len_buf[0], len_buf[1]]));
+                self.udp_state = UdpRecvState::VlessPayload(len);
+                Ok(None)
+            }
+            UdpRecvState::VlessPayload(len) => {
+                let payload = self.read_exact_resumable(len)?;
+                self.udp_state = UdpRecvState::Idle;
+                Ok(Some((destination.0.clone(), destination.1, payload)))
+            }
+            UdpRecvState::TrojanKind => {
+                let kind = self.read_exact_resumable(1)?[0];
+                self.udp_state = match kind {
+                    1 => UdpRecvState::TrojanAddress { kind, len: 4 },
+                    3 => UdpRecvState::TrojanDomainLen,
+                    4 => UdpRecvState::TrojanAddress { kind, len: 16 },
+                    other => {
                         self.udp_state = UdpRecvState::Failed;
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "Trojan UDP frame missing CRLF",
+                            format!("unknown Trojan UDP address type {other}"),
                         ));
                     }
-                    let port = u16::from_be_bytes([tail[0], tail[1]]);
-                    let len = usize::from(u16::from_be_bytes([tail[2], tail[3]]));
-                    self.udp_state = UdpRecvState::TrojanPayload { address, port, len };
+                };
+                Ok(None)
+            }
+            UdpRecvState::TrojanDomainLen => {
+                let len = usize::from(self.read_exact_resumable(1)?[0]);
+                self.udp_state = UdpRecvState::TrojanAddress { kind: 3, len };
+                Ok(None)
+            }
+            UdpRecvState::TrojanAddress { kind, len } => {
+                self.trojan_address_step(kind, len)?;
+                Ok(None)
+            }
+            UdpRecvState::TrojanTail { address } => {
+                // port(2) + length(2) + CRLF(2); the CRLF is
+                // validated — skipping it unchecked would let a
+                // desynchronised stream produce garbage lengths.
+                let tail = self.read_exact_resumable(6)?;
+                if &tail[4..6] != b"\r\n" {
+                    self.udp_state = UdpRecvState::Failed;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Trojan UDP frame missing CRLF",
+                    ));
                 }
-                UdpRecvState::TrojanPayload { address, port, len } => {
-                    let payload = self.read_exact_resumable(len)?;
-                    self.udp_state = UdpRecvState::Idle;
-                    return Ok((address, port, payload));
-                }
+                let port = u16::from_be_bytes([tail[0], tail[1]]);
+                let len = usize::from(u16::from_be_bytes([tail[2], tail[3]]));
+                self.udp_state = UdpRecvState::TrojanPayload { address, port, len };
+                Ok(None)
+            }
+            UdpRecvState::TrojanPayload { address, port, len } => {
+                let payload = self.read_exact_resumable(len)?;
+                self.udp_state = UdpRecvState::Idle;
+                Ok(Some((address, port, payload)))
             }
         }
+    }
+
+    /// Read and validate a `Trojan` UDP source address, moving
+    /// to the tail (port/length/CRLF) stage.
+    fn trojan_address_step(&mut self, kind: u8, len: usize) -> io::Result<()> {
+        let raw = self.read_exact_resumable(len)?;
+        let address = match kind {
+            1 => {
+                let octets: [u8; 4] = raw
+                    .try_into()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad IPv4 source"))?;
+                Address::V4(Ipv4Addr::from(octets))
+            }
+            4 => {
+                let octets: [u8; 16] = raw
+                    .try_into()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad IPv6 source"))?;
+                Address::V6(Ipv6Addr::from(octets))
+            }
+            _ => {
+                let Ok(domain) = String::from_utf8(raw) else {
+                    self.udp_state = UdpRecvState::Failed;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "non-UTF-8 Trojan UDP source domain",
+                    ));
+                };
+                if !valid_domain(&domain) {
+                    self.udp_state = UdpRecvState::Failed;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid Trojan UDP source domain",
+                    ));
+                }
+                Address::Domain(domain)
+            }
+        };
+        self.udp_state = UdpRecvState::TrojanTail { address };
+        Ok(())
     }
 
     /// Signal end-of-stream to the proxy server: TLS
@@ -2024,7 +2060,7 @@ mod tests {
 
         // Wrong pinned certificate is refused by the verifier.
         let (other_cert, other_key) = self_signed("sni.test");
-        let server = server_tls_config(vec![other_cert.clone()], other_key).unwrap();
+        let server = server_tls_config(vec![other_cert], other_key).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {

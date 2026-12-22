@@ -913,16 +913,16 @@ pub fn moved_stroke_transform(stroke: &CanvasStroke, dx: i32, dy: i32) -> Canvas
     let Some((min, max)) = stroke.bounds() else {
         return transform;
     };
-    if transform.transform_millis == 0 {
-        // First transform: pivot on the drawn centre so a
-        // later resize grows about the stroke's middle,
-        // wherever it has been moved to.
-        if let Some((raw_min, raw_max)) = stroke.raw_bounds() {
-            transform.anchor = [
-                i32::midpoint(raw_min[0], raw_max[0]),
-                i32::midpoint(raw_min[1], raw_max[1]),
-            ];
-        }
+    // First transform: pivot on the drawn centre so a
+    // later resize grows about the stroke's middle,
+    // wherever it has been moved to.
+    if transform.transform_millis == 0
+        && let Some((raw_min, raw_max)) = stroke.raw_bounds()
+    {
+        transform.anchor = [
+            i32::midpoint(raw_min[0], raw_max[0]),
+            i32::midpoint(raw_min[1], raw_max[1]),
+        ];
     }
     let dx = dx.clamp(-min[0], CANVAS_COORD_MAX - max[0]);
     let dy = dy.clamp(-min[1], CANVAS_COORD_MAX - max[1]);
@@ -994,14 +994,15 @@ pub fn resized_stroke_transform(
         // growing the scale changes nothing visible.
         return current;
     }
-    if new_scale == old_scale && numerator > denominator {
-        // Growing but already board-filling: no-op, send
-        // nothing.
-        if stroke.bounds().is_some_and(|(min, max)| {
+    // Growing but already board-filling: no-op, send
+    // nothing.
+    if new_scale == old_scale
+        && numerator > denominator
+        && stroke.bounds().is_some_and(|(min, max)| {
             max[0] - min[0] >= CANVAS_COORD_MAX || max[1] - min[1] >= CANVAS_COORD_MAX
-        }) {
-            return current;
-        }
+        })
+    {
+        return current;
     }
     transform.scale_permille = u32::try_from(new_scale).unwrap_or(CANVAS_STROKE_SCALE_MAX_PERMILLE);
     // Shift the offset so the resized box stays on the
@@ -1681,7 +1682,7 @@ pub enum CanvasImageFormat {
     Jpeg,
     /// GIF (first frame renders; bytes kept whole).
     Gif,
-    /// WebP (first frame renders; bytes kept whole).
+    /// `WebP` (first frame renders; bytes kept whole).
     WebP,
 }
 
@@ -5271,6 +5272,7 @@ impl CanvasBook {
 /// Split a finished stroke's points into segment ops.
 /// Unlimited length: more points, more segments.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn segment_ops(
     conversation_id: Uuid,
     stroke_id: Uuid,
@@ -5301,6 +5303,7 @@ pub fn segment_ops(
 /// Build one move/resize op for a stroke (whole affine
 /// transform; author-only, last-writer-wins).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_transform_op(
     conversation_id: Uuid,
     stroke_id: Uuid,
@@ -7386,7 +7389,7 @@ mod tests {
             }
         }
         assert!(!canvas_z_key_ok(&[]));
-        assert!(!canvas_z_key_ok(&vec![0; CANVAS_Z_KEY_MAX_LEN + 1]));
+        assert!(!canvas_z_key_ok(&[0; CANVAS_Z_KEY_MAX_LEN + 1]));
         // Pre-z-order saved board + snapshot chunk parse.
         let board: CanvasBoard =
             serde_json::from_str("{\"epoch\":1,\"strokes\":{},\"tombstones\":[]}")

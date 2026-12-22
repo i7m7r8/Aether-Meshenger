@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(keys.open_chunk(5, 2, &sealed_chunk), Some(chunk));
         assert!(keys.open_chunk(5, 1, &sealed_chunk).is_none());
         assert!(
-            keys.seal_chunk(5, 0, &vec![0u8; CHUNK_PLAIN_BYTES + 1])
+            keys.seal_chunk(5, 0, &[0u8; CHUNK_PLAIN_BYTES + 1])
                 .is_none()
         );
 
@@ -699,16 +699,12 @@ mod tests {
         let sealed = keys.seal_manifest(0, &m).unwrap();
         assert!(keys.open_manifest(SLOT_COUNT, &sealed).is_none());
         assert!(
-            keys.open_manifest(0, &vec![0u8; MAX_RECORD_VALUE_BYTES + 1])
+            keys.open_manifest(0, &[0u8; MAX_RECORD_VALUE_BYTES + 1])
                 .is_none()
         );
         assert!(
-            keys.open_chunk(
-                0,
-                0,
-                &vec![0u8; CHUNK_PLAIN_BYTES + AEAD_OVERHEAD_BYTES + 1]
-            )
-            .is_none()
+            keys.open_chunk(0, 0, &[0u8; CHUNK_PLAIN_BYTES + AEAD_OVERHEAD_BYTES + 1])
+                .is_none()
         );
         let ack = keys.seal_ack(0, m.transfer_id).unwrap();
         assert_eq!(ack.len(), 16 + AEAD_OVERHEAD_BYTES);

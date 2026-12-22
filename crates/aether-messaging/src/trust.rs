@@ -708,6 +708,7 @@ fn effective_banned(record: &TrustRecord, device_id: &str) -> bool {
         })
 }
 
+#[expect(clippy::too_many_lines)]
 fn repair_record(record: &mut TrustRecord) {
     // slice4: validate every device key / window first —
     // merged or loaded records are untrusted input, and an
@@ -1638,6 +1639,7 @@ impl TrustBook {
     /// race cannot unban. `now_millis` clamps a far-future
     /// synced timestamp so it cannot win forever. Returns
     /// true when local state changed.
+    #[expect(clippy::too_many_lines)]
     pub fn merge_record(&mut self, mut other: TrustRecord, now_millis: u64) -> bool {
         if !id_ok(&other.identity_id) {
             return false;

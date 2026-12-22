@@ -610,6 +610,7 @@ impl PrunePlan {
 /// everything written after the checkpoint — are never
 /// eligible, however old they look.
 #[must_use]
+#[expect(clippy::too_many_lines)]
 pub fn pruning_eligibility(
     checkpoint: &CheckpointPayload,
     commits: &[CommitMeta],
@@ -710,10 +711,10 @@ pub fn pruning_eligibility(
             .cloned(),
     );
     for id in &covered {
-        if let Some(meta) = known.get(id) {
-            if meta.lamport.saturating_add(policy.retain_lamport_window) >= checkpoint.lamport {
-                retained.insert(id.clone());
-            }
+        if let Some(meta) = known.get(id)
+            && meta.lamport.saturating_add(policy.retain_lamport_window) >= checkpoint.lamport
+        {
+            retained.insert(id.clone());
         }
     }
     if policy.retain_recent_commits > 0 {
@@ -1138,13 +1139,13 @@ impl SyncBudget {
         window_millis: u64,
     ) -> Result<Self, BudgetConfigError> {
         if max_bytes_per_window == 0 {
-            return Err(BudgetConfigError::ZeroBytes);
+            return Err(BudgetConfigError::Bytes);
         }
         if max_commits_per_window == 0 {
-            return Err(BudgetConfigError::ZeroCommits);
+            return Err(BudgetConfigError::Commits);
         }
         if window_millis == 0 {
-            return Err(BudgetConfigError::ZeroWindow);
+            return Err(BudgetConfigError::Window);
         }
         Ok(Self {
             max_bytes_per_window,
@@ -1175,19 +1176,19 @@ impl Default for SyncBudget {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BudgetConfigError {
     /// `max_bytes_per_window` was zero.
-    ZeroBytes,
+    Bytes,
     /// `max_commits_per_window` was zero.
-    ZeroCommits,
+    Commits,
     /// `window_millis` was zero.
-    ZeroWindow,
+    Window,
 }
 
 impl std::fmt::Display for BudgetConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ZeroBytes => write!(f, "sync byte budget must be non-zero"),
-            Self::ZeroCommits => write!(f, "sync commit budget must be non-zero"),
-            Self::ZeroWindow => write!(f, "sync budget window must be non-zero"),
+            Self::Bytes => write!(f, "sync byte budget must be non-zero"),
+            Self::Commits => write!(f, "sync commit budget must be non-zero"),
+            Self::Window => write!(f, "sync budget window must be non-zero"),
         }
     }
 }
@@ -1835,12 +1836,9 @@ mod tests {
 
     #[test]
     fn budget_config_rejects_zeros() {
-        assert_eq!(SyncBudget::new(0, 1, 1), Err(BudgetConfigError::ZeroBytes));
-        assert_eq!(
-            SyncBudget::new(1, 0, 1),
-            Err(BudgetConfigError::ZeroCommits)
-        );
-        assert_eq!(SyncBudget::new(1, 1, 0), Err(BudgetConfigError::ZeroWindow));
+        assert_eq!(SyncBudget::new(0, 1, 1), Err(BudgetConfigError::Bytes));
+        assert_eq!(SyncBudget::new(1, 0, 1), Err(BudgetConfigError::Commits));
+        assert_eq!(SyncBudget::new(1, 1, 0), Err(BudgetConfigError::Window));
         assert_eq!(budget().bytes_per_second(), 16);
         assert_eq!(
             SyncBudget::DEFAULT.window_millis,

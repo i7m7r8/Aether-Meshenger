@@ -126,14 +126,14 @@ fn cache_claim(claim: &UsernameClaim, now_millis: u64) {
         return;
     }
     cache.retain(|_, entry| cached_claim_fresh(&entry.claim, entry.cached_at_millis, now_millis));
-    if cache.len() >= USERNAME_CLAIM_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
-        if let Some(oldest) = cache
+    if cache.len() >= USERNAME_CLAIM_CACHE_MAX_ENTRIES
+        && !cache.contains_key(&key)
+        && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, entry)| entry.cached_at_millis)
             .map(|(name, _)| name.clone())
-        {
-            cache.remove(&oldest);
-        }
+    {
+        cache.remove(&oldest);
     }
     // Never let an older claim overwrite a newer cached
     // one (a slow query racing a fresh publish).

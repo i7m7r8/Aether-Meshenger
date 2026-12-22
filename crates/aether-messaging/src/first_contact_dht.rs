@@ -12,7 +12,7 @@
 //! volunteer relay), and the contact request is ratchet-encrypted
 //! so it cannot precede the session. A CGNAT pair with no
 //! volunteer therefore never exchanged keys, never handshaked,
-//! and the request sat queued forever ("DIAL_FAILED — dial to
+//! and the request sat queued forever (`DIAL_FAILED` — dial to
 //! peer failed") while both phones showed DHT Connected. The
 //! pairwise DHT mailbox cannot help pre-session: its secret is
 //! the session handshake hash.
@@ -298,7 +298,7 @@ pub struct ChunkManifest {
     pub epoch: u64,
     /// Total payload length.
     pub total_len: u32,
-    /// Payload chunk records (indexes 1..=chunk_count).
+    /// Payload chunk records (indexes `1..=chunk_count`).
     pub chunk_count: u16,
     /// When sealed/built, Unix millis.
     pub created_millis: u64,
@@ -446,11 +446,6 @@ pub async fn publish_chunked(
     expires_millis: u64,
     seq_millis: u64,
 ) -> Result<RecordReceipt> {
-    let fingerprint = fingerprint_bytes(fingerprint_hex)?;
-    let (manifest_value, chunks) =
-        encode_chunk_values(kind, slot, epoch, payload, created_millis, expires_millis)?;
-    let seq = i64::try_from(seq_millis).map_err(|_| invalid("seq out of range"))?;
-    let mut weakest: Option<RecordReceipt> = None;
     fn note(weakest: &mut Option<RecordReceipt>, receipt: RecordReceipt) {
         if weakest
             .as_ref()
@@ -459,6 +454,11 @@ pub async fn publish_chunked(
             *weakest = Some(receipt);
         }
     }
+    let fingerprint = fingerprint_bytes(fingerprint_hex)?;
+    let (manifest_value, chunks) =
+        encode_chunk_values(kind, slot, epoch, payload, created_millis, expires_millis)?;
+    let seq = i64::try_from(seq_millis).map_err(|_| invalid("seq out of range"))?;
+    let mut weakest: Option<RecordReceipt> = None;
     // Chunks in a sliding window: one slow storing node must not
     // serialise the whole record behind it.
     let mut pending = FuturesUnordered::new();
@@ -985,6 +985,7 @@ pub fn inbox_slot(sender_fingerprint: &str, recipient_fingerprint: &str) -> u8 {
     hash[0] % INBOX_SLOTS
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deposit_plaintext(
     sender: &Identity,
     sender_endpoint_id: &str,
@@ -1726,6 +1727,7 @@ mod tests {
     /// record -> Initiate deposit -> responder session -> Respond
     /// deposit -> initiator session -> message both ways.
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn deposit_handshake_establishes_session_and_messages_flow() {
         use crate::session::MessagingSession;
         use aether_store::Store;

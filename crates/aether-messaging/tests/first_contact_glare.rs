@@ -276,6 +276,7 @@ fn assert_one_agreed_session(alice: &Party, bob: &Party) {
 /// first, winner back-deposits Initiate-kind, loser ingest
 /// installs the session — all with the dial off.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn glare_both_initiate_winner_back_deposits_initiate_loser_installs_dial_off() {
     let now = aether_messaging::now_millis();
     let alice = Party::new(ALICE, now);

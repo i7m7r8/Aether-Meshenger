@@ -248,6 +248,7 @@ fn hold_gate_spools_only_after_accept() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn control_ops_for_a_foreign_transfer_are_refused_without_state_change() {
     let offered = offer();
     let foreign = Uuid::from_u128(2);

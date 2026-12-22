@@ -567,6 +567,7 @@ impl Commit {
 
     /// slice3: sign with an explicit authoring device id.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_with_device(
         conversation_id: String,
         parents: Vec<String>,
@@ -593,6 +594,7 @@ impl Commit {
     /// `Identity` without the signing keypair ever leaving the
     /// crypto crate.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_by(
         conversation_id: String,
         mut parents: Vec<String>,
@@ -1072,6 +1074,7 @@ impl ConversationDag {
     ///
     /// # Errors
     /// See [`DagError`]; the DAG is unchanged on error.
+    #[expect(clippy::too_many_lines)]
     pub fn insert_with_trust(
         &mut self,
         commit: Commit,
@@ -1398,12 +1401,11 @@ impl ConversationDag {
                     continue;
                 }
                 for parent in &commit.parents {
-                    if dropped.contains(parent) && parent != &checkpoint_id {
-                        // The checkpoint itself may lose its
-                        // parents: that is the point of pruning.
-                        if id != &checkpoint_id {
-                            needed.push(parent.clone());
-                        }
+                    // The checkpoint itself may lose its
+                    // parents: that is the point of pruning.
+                    if dropped.contains(parent) && parent != &checkpoint_id && id != &checkpoint_id
+                    {
+                        needed.push(parent.clone());
                     }
                 }
             }
@@ -1618,6 +1620,7 @@ fn is_membership_event(event: &DagEvent) -> bool {
 /// slice3: apply one commit to a projection. Shared by full
 /// projection and the incremental insert cache, so both paths
 /// produce identical state by construction.
+#[expect(clippy::too_many_lines)]
 fn apply_event(state: &mut DagState, id: &str, commit: &Commit, ancestry_present: bool) {
     match &commit.event {
         DagEvent::Genesis {
@@ -1824,6 +1827,7 @@ fn apply_event(state: &mut DagState, id: &str, commit: &Commit, ancestry_present
 }
 
 /// Shape checks that need no DAG state.
+#[expect(clippy::too_many_lines)]
 fn check_shape(commit: &Commit) -> Result<(), DagError> {
     if !valid_peer_id(&commit.author) {
         return Err(DagError::Malformed("bad author id"));
@@ -1908,7 +1912,7 @@ fn check_shape(commit: &Commit) -> Result<(), DagError> {
         } => {
             if !valid_id(state_hash)
                 || serde_json::to_vec(snapshot)
-                    .map_or(true, |json| json.len() > MAX_CHECKPOINT_SNAPSHOT_BYTES)
+                    .is_none_or(|json| json.len() > MAX_CHECKPOINT_SNAPSHOT_BYTES)
             {
                 return Err(DagError::Malformed("bad checkpoint event"));
             }
@@ -2060,6 +2064,7 @@ fn check_permission(commit: &Commit, parent_state: &DagState) -> Result<(), DagE
 }
 
 /// Membership-event permissions (invite/join/leave/roles).
+#[expect(clippy::too_many_lines)]
 fn check_membership_permission(commit: &Commit, parent_state: &DagState) -> Result<(), DagError> {
     let author_role = parent_state.role(&commit.author);
     let deny = |why: &'static str| Err(DagError::NotPermitted(why));
@@ -2068,8 +2073,9 @@ fn check_membership_permission(commit: &Commit, parent_state: &DagState) -> Resu
             // slice3: invite policy from genesis.
             let allowed = match parent_state.permissions.invite {
                 InvitePolicy::Admins => author_role.is_some_and(DagRole::is_admin_like),
-                InvitePolicy::Members => author_role.is_some_and(DagRole::can_post),
-                InvitePolicy::Anyone => author_role.is_some_and(DagRole::can_post),
+                InvitePolicy::Members | InvitePolicy::Anyone => {
+                    author_role.is_some_and(DagRole::can_post)
+                }
             };
             if !allowed {
                 return deny("inviting not permitted for this role");
@@ -2287,6 +2293,7 @@ fn push_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
 
+#[expect(clippy::too_many_lines)]
 fn encode_event(event: &DagEvent, out: &mut Vec<u8>) {
     match event {
         DagEvent::Genesis {
@@ -2298,9 +2305,9 @@ fn encode_event(event: &DagEvent, out: &mut Vec<u8>) {
             push_field(out, title.as_bytes());
             // slice3: mode + permission table are signed.
             push_field(out, mode.as_str().as_bytes());
-            push_u64(out, permissions.invite as u64);
-            push_u64(out, permissions.post as u64);
-            push_u64(out, permissions.ban as u64);
+            push_u64(out, u64::from(permissions.invite));
+            push_u64(out, u64::from(permissions.post));
+            push_u64(out, u64::from(permissions.ban));
         }
         DagEvent::Invite { peer } => {
             push_field(out, b"invite");
@@ -2428,8 +2435,8 @@ fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     out
 }
@@ -2467,6 +2474,10 @@ pub struct DagLoadReport {
 /// Persist commits of `dag` not in `already_persisted`,
 /// updating the set. Returns rows written. Meta is written by
 /// [`persist_dag_meta`] so callers control clone progress.
+///
+/// # Errors
+///
+/// Returns the store error if writing the commit rows fails.
 pub fn persist_new_commits(
     store: &aether_store::Store,
     dag: &ConversationDag,
@@ -2496,6 +2507,10 @@ pub fn persist_new_commits(
 }
 
 /// Write/update the per-group DAG meta row from live DAG state.
+///
+/// # Errors
+///
+/// Returns the store error if writing the meta row fails.
 pub fn persist_dag_meta(
     store: &aether_store::Store,
     app_conversation_id: &str,
@@ -2521,6 +2536,10 @@ pub fn persist_dag_meta(
 /// in: stored rows are never trusted blindly. A checkpoint
 /// root (pruned history) loads first; the rest follow in
 /// lamport order, retrying orphans until no progress.
+///
+/// # Errors
+///
+/// Returns the store error if reading the commit rows fails.
 pub fn load_dag(
     store: &aether_store::Store,
     dag_conversation_id: &str,
@@ -3112,6 +3131,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn public_mode_open_join_and_vote_ban() {
         let peers = peers();
         let mut dag = ConversationDag::new();

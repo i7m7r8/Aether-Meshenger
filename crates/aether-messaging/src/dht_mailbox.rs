@@ -1095,7 +1095,7 @@ fn segment_manifest_aad(
 /// # Errors
 /// Empty payload, bad slot/parties, TTL out of range, or
 /// payload past the `u32` chunk-index wire bound.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn seal_payload(
     secret: &[u8; 32],
     sender: &str,
@@ -1375,6 +1375,7 @@ fn tombstone_slot_value(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlotState> {
     if bytes.len() != SLOT_PLAINTEXT_BYTES
         || &bytes[..6] != MAGIC
@@ -1778,6 +1779,7 @@ async fn publish_chunks(
 ///
 /// # Errors
 /// DHT transport failure.
+#[allow(clippy::too_many_arguments)]
 async fn publish_segments(
     dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
@@ -1825,6 +1827,7 @@ async fn publish_segments(
 ///
 /// # Errors
 /// Invalid parties/slot/manifest geometry or DHT failure.
+#[expect(clippy::too_many_lines)]
 pub async fn publish_payload(
     dht: &dyn DhtRecordStore,
     secret: &[u8; 32],
@@ -2987,6 +2990,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn past_legacy_cap_chains_segment_manifests() {
         // ~300 KiB: past the old 64 KiB cap and past one
         // segment, so the chain has multiple links.
@@ -3489,6 +3493,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn slice9_residual_manifest_media_kind_serde_and_slot_round_trip() {
         // Old manifest JSON (sealed/persisted before the
         // field existed) parses with media_kind None.

@@ -357,7 +357,11 @@ impl std::fmt::Debug for GroupSession {
             .field("epoch", &self.epoch)
             .field("members", &self.members.len())
             .field("group_key", &"[redacted]")
-            .field("epoch_bound", &self.epoch_binding.is_some())
+            .field(
+                "epoch_secret",
+                &self.epoch_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("epoch_binding", &self.epoch_binding.is_some())
             .finish()
     }
 }

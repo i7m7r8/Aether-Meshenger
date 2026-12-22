@@ -971,7 +971,7 @@ pub fn merge_conversation_infos(
 /// itself is slice4's; this is the own-sync frame side.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContactTombstones {
-    /// peer_id -> deleted_millis.
+    /// `peer_id` -> `deleted_millis`.
     pub deleted: std::collections::BTreeMap<String, u64>,
 }
 

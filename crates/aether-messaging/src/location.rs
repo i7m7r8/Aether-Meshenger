@@ -257,9 +257,12 @@ impl LocationFix {
     /// unknown, never a fabricated 0 m.
     #[must_use]
     pub fn with_elevation(mut self, elevation_m: Option<f64>) -> Self {
-        self.elevation_m = match (self.source, elevation_m) {
-            (LocationSource::Manual, _) => None,
-            (_, Some(elevation)) if valid_elevation_m(elevation) => Some(elevation),
+        self.elevation_m = match elevation_m {
+            Some(elevation)
+                if self.source != LocationSource::Manual && valid_elevation_m(elevation) =>
+            {
+                Some(elevation)
+            }
             _ => None,
         };
         self
@@ -448,6 +451,7 @@ impl LiveLocationShare {
     /// Returns an error for an invalid position, a
     /// source/accuracy mismatch, or a duration that is not one
     /// of [`LIVE_LOCATION_DURATIONS_SECS`].
+    #[allow(clippy::too_many_arguments)]
     pub fn start_share_with_source(
         conversation_id: Uuid,
         peer_id: String,

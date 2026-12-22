@@ -458,7 +458,7 @@ pub fn revocation_fetch_outcome(
 /// One cached verified list (or verified absence).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CachedRevocation {
-    /// The verified list; `None` = DHT answered NotFound at
+    /// The verified list; `None` = DHT answered `NotFound` at
     /// fetch time (empty list for the TTL, honestly labelled).
     pub list: Option<RevocationList>,
     /// When the fetch verified, Unix millis.
@@ -519,7 +519,7 @@ impl RevocationCache {
     /// Rejected (cache unchanged): a list older than the
     /// high-water seq, same-seq different content, and
     /// verified absence (`None`) once any list was seen —
-    /// NotFound after a revocation existed is churn/squat,
+    /// `NotFound` after a revocation existed is churn/squat,
     /// never an un-revocation. `Invalid` / `TimedOut` must
     /// never be recorded here at all.
     pub fn record(
@@ -551,10 +551,10 @@ impl RevocationCache {
             }
             Some(list) => {
                 let hash = crate::trust::revocation_content_hash(&list.pairs());
-                if let Some((seq, known_hash)) = self.high_water.get(&key) {
-                    if list.seq < *seq || (list.seq == *seq && hash != *known_hash) {
-                        return false;
-                    }
+                if let Some((seq, known_hash)) = self.high_water.get(&key)
+                    && (list.seq < *seq || (list.seq == *seq && hash != *known_hash))
+                {
+                    return false;
                 }
                 self.high_water.insert(key.clone(), (list.seq, hash));
             }

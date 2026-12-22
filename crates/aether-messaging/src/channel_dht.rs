@@ -365,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn fetch_rejects_lifted_stale_and_wrong_owner_descriptors() {
         block_on(async {
             let store = FakeDhtStore::new();

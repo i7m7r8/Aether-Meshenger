@@ -538,6 +538,7 @@ impl TransferControlState {
     /// # Errors
     /// On id mismatch, invalid ranges, or an illegal
     /// transition from a terminal phase.
+    #[allow(clippy::too_many_lines)]
     pub fn apply(&mut self, control: &TransferControl) -> Result<Vec<u32>> {
         if control.transfer_id() != self.offer.transfer_id {
             return Err(MessagingError::Invalid(
@@ -682,6 +683,10 @@ impl RateEstimator {
     }
 
     /// Record cumulative progress at `now_millis`.
+    // The `u64` -> `f64` casts lose sub-unit precision only
+    // past 2^53 bytes/millis, far above any real transfer,
+    // and this only feeds a rate estimate.
+    #[expect(clippy::cast_precision_loss)]
     pub fn sample(&mut self, bytes_done: u64, now_millis: u64) {
         if let (Some(prev_bytes), Some(prev_millis)) = (self.last_bytes, self.last_millis)
             && now_millis > prev_millis
@@ -705,6 +710,7 @@ impl RateEstimator {
     }
 
     /// Estimated seconds remaining for `bytes_left`.
+    #[expect(clippy::cast_precision_loss)]
     #[must_use]
     pub fn eta_seconds(&self, bytes_left: u64) -> Option<f64> {
         self.rate_bps().map(|r| bytes_left as f64 / r)

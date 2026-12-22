@@ -1349,6 +1349,7 @@ impl SignedChannelDescriptor {
     ///
     /// # Errors
     /// On malformed, truncated, oversized or trailing input.
+    #[expect(clippy::too_many_lines)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         fn invalid(message: &str) -> MessagingError {
             MessagingError::Invalid(message.into())

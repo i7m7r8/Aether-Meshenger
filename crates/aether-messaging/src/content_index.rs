@@ -250,6 +250,7 @@ impl ChunkSpan {
 
     /// Always false for a constructed span; present so
     /// `len` never stands alone.
+    #[allow(clippy::unused_self)]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         false

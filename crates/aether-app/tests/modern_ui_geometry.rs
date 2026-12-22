@@ -113,6 +113,10 @@ fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
         online: true,
         presence_known: true,
         presence_label: SharedString::from("Online · LAN"),
+        // Matches the online badge above: production
+        // `presence_badge_for` sets this code to "online"
+        // exactly when `online` is true.
+        presence_state: SharedString::from("online"),
         typing: false,
         typing_text: SharedString::from(""),
         avatar_index: 0,
@@ -124,6 +128,11 @@ fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
         pinned: false,
         section: SharedString::from(""),
         trust_label: SharedString::from("Accepted · unverified"), // slice4
+        // No typing, draft or failed send in this fixture, so
+        // production `preview_kind` reduces to message/empty
+        // from whether a last message exists.
+        preview_kind: SharedString::from(if last.is_empty() { "empty" } else { "message" }),
+        draft_text: SharedString::from(""),
     }
 }
 
@@ -146,8 +155,14 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         edited: false,
         deleted: false,
         forwarded_from: SharedString::from(""),
+        // Not plugin-sent and no live transfer for this row:
+        // production leaves both labels empty (attribution is
+        // only filled from the plugin label map, and
+        // `bubble_label` is empty without a transfer entry).
+        plugin_attribution: SharedString::from(""),
         expiry_hint: SharedString::from(""),
         download_progress: -1.0,
+        transfer_label: SharedString::from(""),
         voice_waveform: ModelRc::new(VecModel::from(Vec::<f32>::new())),
         voice_chapters: ModelRc::new(VecModel::from(Vec::<VoiceChapterItem>::new())),
         voice_chapter_note: SharedString::from(""),
