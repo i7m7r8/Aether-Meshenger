@@ -8,13 +8,6 @@ concurrency:
   cancel-in-progress: false
 
 on:
-  push:
-    tags: ["v*"]
-    # Adding docs/releases/vX.Y.Z.md on main also publishes that release
-    # (CI creates the tag). Guarded below: existing release = no re-publish
-    # on main pushes, so editing notes later cannot clobber a release.
-    branches: [main]
-    paths: ["docs/releases/v*.md"]
   workflow_dispatch:
 
 jobs:
