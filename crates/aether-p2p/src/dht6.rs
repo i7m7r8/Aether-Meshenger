@@ -186,15 +186,22 @@ pub fn parse_compact_nodes(bytes: &[u8], ipv6: bool) -> Vec<Dht6Node> {
 pub fn encode_compact_nodes(nodes: &[Dht6Node], ipv6: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for node in nodes {
-        let mut push = |octets: &[u8], port: u16| {
-            out.extend_from_slice(&node.id);
-            out.extend_from_slice(octets);
-            out.extend_from_slice(&port.to_be_bytes());
+        let (matches_family, octets, octets_len, port) = match node.addr {
+            SocketAddr::V6(addr) => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&addr.ip().octets());
+                (ipv6, octets, 16, addr.port())
+            }
+            SocketAddr::V4(addr) => {
+                let mut octets = [0u8; 16];
+                octets[..4].copy_from_slice(&addr.ip().octets());
+                (!ipv6, octets, 4, addr.port())
+            }
         };
-        match node.addr {
-            SocketAddr::V6(addr) if ipv6 => push(&addr.ip().octets(), addr.port()),
-            SocketAddr::V4(addr) if !ipv6 => push(&addr.ip().octets(), addr.port()),
-            _ => {}
+        if matches_family {
+            out.extend_from_slice(&node.id);
+            out.extend_from_slice(&octets[..octets_len]);
+            out.extend_from_slice(&port.to_be_bytes());
         }
     }
     out
