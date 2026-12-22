@@ -571,11 +571,22 @@ fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> 
 /// After adding a contact by invite/QR: record + send the
 /// contact request (accept from the other side is enough).
 pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uuid) {
-    // Event-drive the first-contact DHT deposit at once
-    // (add contact / queued message both land here): the
-    // deposit must not wait for the periodic tick, and it
-    // is independent of whether the dial below succeeds.
-    crate::first_contact_app::request_deposit_now(state, peer_id);
+    request_contact_with_trigger(
+        state,
+        peer_id,
+        conversation_id,
+        crate::first_contact_app::request_deposit_now,
+    );
+}
+
+/// The trigger is injected so a test can inspect the request at the exact
+/// instant the node tick is allowed to observe it.
+pub(crate) fn request_contact_with_trigger(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    conversation_id: Uuid,
+    trigger: impl FnOnce(&AppState, &str),
+) {
     // Already accepted (re-adding an existing contact): do
     // not send a fresh request — the book would hand back
     // the old request frame and the peer would re-notify.
@@ -586,6 +597,8 @@ pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uu
         .lock()
         .is_ok_and(|book| book.state(peer_id) == Some(ContactState::Accepted))
     {
+        // Preserve the explicit event for accepted contacts as well.
+        trigger(state, peer_id);
         // Accepted but sessionless/cold (message/call path
         // lands here): epoch punch still drives the path.
         crate::warm_pool_app::schedule_punch(
@@ -610,10 +623,14 @@ pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uu
         book.request(&state.local_peer_id, peer_id, Some(&display_name), None)
             .ok()
     });
-    if let Some(frame) = frame {
-        // Keep pending requests across a restart even if the
-        // best-effort transport enqueue fails.
+    if frame.is_some() {
+        // Best effort: keep pending requests across a restart.
         save_contact_book(state);
+    }
+    // Publish the event only after the request is visible to the DHT
+    // round. Even if persistence fails, try delivery while still online.
+    trigger(state, peer_id);
+    if let Some(frame) = frame {
         let sent = send_contact_frame(state, peer_id, &frame);
         if sent {
             crate::warm_pool_app::schedule_punch(
