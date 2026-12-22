@@ -274,6 +274,19 @@ pub enum InvitePolicy {
     Anyone,
 }
 
+impl InvitePolicy {
+    /// Stable code signed into the genesis commit. Explicit so
+    /// reordering variants can never change signed bytes; the
+    /// values match the original discriminant encoding.
+    const fn code(self) -> u64 {
+        match self {
+            Self::Admins => 0,
+            Self::Members => 1,
+            Self::Anyone => 2,
+        }
+    }
+}
+
 /// Who may post messages/files.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -283,6 +296,17 @@ pub enum PostPolicy {
     Members,
     /// Owner/admins only (feed).
     Admins,
+}
+
+impl PostPolicy {
+    /// Stable code signed into the genesis commit (see
+    /// `InvitePolicy::code`).
+    const fn code(self) -> u64 {
+        match self {
+            Self::Members => 0,
+            Self::Admins => 1,
+        }
+    }
 }
 
 /// How bans/unbans take effect.
@@ -297,6 +321,18 @@ pub enum BanPolicy {
     AdminVote,
     /// Only the owner bans directly.
     OwnerOnly,
+}
+
+impl BanPolicy {
+    /// Stable code signed into the genesis commit (see
+    /// `InvitePolicy::code`).
+    const fn code(self) -> u64 {
+        match self {
+            Self::AdminDirect => 0,
+            Self::AdminVote => 1,
+            Self::OwnerOnly => 2,
+        }
+    }
 }
 
 /// Permission table fixed in genesis; every replica enforces
@@ -1911,8 +1947,8 @@ fn check_shape(commit: &Commit) -> Result<(), DagError> {
             ..
         } => {
             if !valid_id(state_hash)
-                || serde_json::to_vec(snapshot)
-                    .is_none_or(|json| json.len() > MAX_CHECKPOINT_SNAPSHOT_BYTES)
+                || !serde_json::to_vec(snapshot)
+                    .is_ok_and(|json| json.len() <= MAX_CHECKPOINT_SNAPSHOT_BYTES)
             {
                 return Err(DagError::Malformed("bad checkpoint event"));
             }
@@ -2305,9 +2341,9 @@ fn encode_event(event: &DagEvent, out: &mut Vec<u8>) {
             push_field(out, title.as_bytes());
             // slice3: mode + permission table are signed.
             push_field(out, mode.as_str().as_bytes());
-            push_u64(out, u64::from(permissions.invite));
-            push_u64(out, u64::from(permissions.post));
-            push_u64(out, u64::from(permissions.ban));
+            push_u64(out, permissions.invite.code());
+            push_u64(out, permissions.post.code());
+            push_u64(out, permissions.ban.code());
         }
         DagEvent::Invite { peer } => {
             push_field(out, b"invite");

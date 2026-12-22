@@ -127,10 +127,60 @@ pub fn issue_room_qr(
     Ok((qr_text, pseudonym))
 }
 
+/// Queue one redeem frame to the node task. Returns whether
+/// it queued. No known address is not a dead end: an id-only
+/// address still dials (observed-route merge + DHT resolution
+/// in the node), the same fallback contact frames use —
+/// dropping the frame here stranded the burn whenever the
+/// invite address had been evicted.
+fn queue_redeem_once(
+    state: &AppState,
+    peer_id: &str,
+    conversation_id: Uuid,
+    custom: &CustomFrame,
+) -> bool {
+    let addr = match state.peer_addr(peer_id) {
+        Some(addr) => addr,
+        None => match peer_id.parse::<iroh::EndpointId>() {
+            Ok(id) => iroh::EndpointAddr::new(id),
+            Err(_) => {
+                warn!("ephemeral room redeem for {peer_id}: not a valid peer id");
+                return false;
+            }
+        },
+    };
+    if state
+        .node_tx
+        .try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame: custom.clone(),
+        })
+        .is_err()
+    {
+        warn!("ephemeral room redeem for {peer_id}: node queue full");
+        return false;
+    }
+    true
+}
+
 /// Scanner side: prove redemption to the issuer over the
-/// ratchet so their book burns the token. Best-effort: if the
-/// frame cannot queue, the room still dies at expiry and the
-/// contact itself is unaffected.
+/// ratchet so their book burns the token.
+///
+/// This must retransmit, exactly like the contact request:
+/// `add_contact` calls it immediately after
+/// `establish_peer_session`, which only *starts* identity
+/// exchange — on a genuine first contact no ratchet session
+/// exists yet, so a single fire-and-forget frame failed
+/// encryption in the node task and the burn proof was lost
+/// forever, leaving the QR replayable by a second scanner
+/// until expiry. There is also no acknowledgement to wait
+/// for, and a queued frame can still die on the dial, so
+/// copies go out when the session lands, again at +5 s and
+/// +30 s, then every 5 minutes until the room expires.
+/// Duplicates are harmless: the issuer burns exactly once
+/// and rejects replays. The contact itself is unaffected
+/// either way; the room still dies at expiry regardless.
 pub fn send_redeem(
     state: &AppState,
     peer_id: &str,
@@ -145,21 +195,45 @@ pub fn send_redeem(
         warn!("could not encode ephemeral room redeem frame");
         return;
     };
-    let Some(addr) = state.peer_addr(peer_id) else {
-        warn!("ephemeral room redeem for {peer_id}: no known address yet");
+    // Fast path: session already installed (re-scan of an
+    // existing contact) — first copy leaves now, the retry
+    // thread below only covers dial failure.
+    if state.session.has_session(peer_id) {
+        queue_redeem_once(state, peer_id, conversation_id, &custom);
+    }
+    let Some(state) = state.arc_self() else {
+        warn!("ephemeral room redeem for {peer_id}: no owning Arc, retry thread not started");
         return;
     };
-    if state
-        .node_tx
-        .try_send(NodeRequest::SendCustom {
-            addr,
-            conversation_id,
-            frame: custom,
-        })
-        .is_err()
-    {
-        warn!("ephemeral room redeem for {peer_id}: node queue full");
-    }
+    let peer_id = peer_id.to_string();
+    let expires_millis = invite.expires_millis;
+    std::thread::spawn(move || {
+        // Wait for the ratchet session (identity exchange +
+        // handshake), backing off so a peer who never answers
+        // costs one parked thread, not a spin.
+        let mut wait = std::time::Duration::from_millis(500);
+        while !state.session.has_session(&peer_id) {
+            if now_millis() >= expires_millis {
+                warn!(
+                    "ephemeral room redeem for {peer_id}: room expired before a session formed; QR dies at expiry unburned"
+                );
+                return;
+            }
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(std::time::Duration::from_secs(15));
+        }
+        // Session-ready copy, then spaced repeats until
+        // expiry (see the doc comment: no ack exists).
+        let mut gap = std::time::Duration::from_secs(5);
+        loop {
+            if now_millis() >= expires_millis {
+                return;
+            }
+            queue_redeem_once(&state, &peer_id, conversation_id, &custom);
+            std::thread::sleep(gap);
+            gap = (gap * 6).min(std::time::Duration::from_secs(300));
+        }
+    });
 }
 
 /// Issuer side: handle a redemption proof. `peer` is the

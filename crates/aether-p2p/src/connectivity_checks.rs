@@ -178,19 +178,31 @@ pub struct CandidatePair {
     pub checks_sent: u32,
 }
 
+/// Compact 31-bit candidate key for pair ordering: type
+/// preference (7 bits), local preference (16), component.
+fn candidate_pair_key(candidate: Candidate) -> u64 {
+    (u64::from(candidate.kind.type_preference()) << 24)
+        | (u64::from(candidate.local_preference) << 8)
+        | ((256 - u64::from(candidate.component)) & 0xff)
+}
+
 /// Pair priority: the controlling candidate dominates so both
-/// sides order the same pairs the same way.
+/// sides order the same pairs the same way. Lexicographic
+/// (min, max, controlling-stronger) per RFC 8445 §6.1.2.3,
+/// packed without overlap: the old `(min << 1) | tie |
+/// (max >> 32)` OR-mixed the max term into the min term's
+/// local-preference bits (and the tie bit), so a weaker-min
+/// pair with a strong max could outrank a stronger-min
+/// pair and the tie-break was corrupted by max's low bit.
 #[must_use]
 pub fn pair_priority(role: Role, local: Candidate, remote: Candidate) -> u64 {
     let (controlling, controlled) = match role {
-        Role::Controlling => (local.priority(), remote.priority()),
-        Role::Controlled => (remote.priority(), local.priority()),
+        Role::Controlling => (candidate_pair_key(local), candidate_pair_key(remote)),
+        Role::Controlled => (candidate_pair_key(remote), candidate_pair_key(local)),
     };
-    // min/max mixing keeps ordering stable when one side is
-    // much stronger than the other.
     let min = controlling.min(controlled);
     let max = controlling.max(controlled);
-    (min << 1) | u64::from(controlling > controlled) | (max >> 32)
+    (min << 33) | (max << 1) | u64::from(controlling > controlled)
 }
 
 /// Form pairs from both candidate sets, best first, capped.
@@ -773,6 +785,34 @@ mod tests {
         );
         assert!(
             cand(1, CandidateKind::Predicted).priority() > cand(1, CandidateKind::Relay).priority()
+        );
+    }
+
+    #[test]
+    fn pair_priority_min_dominates_max_and_roles_agree() {
+        let strong = Candidate {
+            local_preference: 60_000,
+            ..cand(1000, CandidateKind::Host)
+        };
+        let weak_min = cand(2000, CandidateKind::Reflexive);
+        let better_min = Candidate {
+            local_preference: 1001,
+            ..cand(2001, CandidateKind::Reflexive)
+        };
+        // Stronger min wins even against the strongest max;
+        // both roles compute the identical pair priority.
+        assert!(
+            pair_priority(Role::Controlling, better_min, better_min)
+                > pair_priority(Role::Controlling, strong, weak_min)
+        );
+        assert_eq!(
+            pair_priority(Role::Controlling, strong, weak_min),
+            pair_priority(Role::Controlled, weak_min, strong)
+        );
+        // Controlling-stronger breaks an exact min/max tie.
+        assert!(
+            pair_priority(Role::Controlling, strong, weak_min)
+                > pair_priority(Role::Controlling, weak_min, strong)
         );
     }
 

@@ -820,13 +820,27 @@ impl ContactBook {
                 // Duplicate / re-sent request: adopt its ids so
                 // our accept echoes the request the peer is
                 // actually waiting on, refresh name/greeting.
+                // ANR slice D: only touch the entry (and its
+                // updated_millis) when something actually
+                // differs — an identical retransmit used to
+                // look like a book change every round, so the
+                // app rewrote the encrypted book, re-synced
+                // own devices and rebuilt the UI per duplicate
+                // on both phones.
                 if let Some(entry) = self.entries.get_mut(&peer_id) {
-                    entry.request_id = frame.request_id;
-                    entry.conversation_id = frame.conversation_id;
-                    entry.display_name =
-                        clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
-                    entry.greeting = clean(frame.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS);
-                    entry.updated_millis = now_millis();
+                    let display_name = clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
+                    let greeting = clean(frame.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS);
+                    if entry.request_id != frame.request_id
+                        || entry.conversation_id != frame.conversation_id
+                        || entry.display_name != display_name
+                        || entry.greeting != greeting
+                    {
+                        entry.request_id = frame.request_id;
+                        entry.conversation_id = frame.conversation_id;
+                        entry.display_name = display_name;
+                        entry.greeting = greeting;
+                        entry.updated_millis = now_millis();
+                    }
                 }
                 ContactOutcome::Ignored {
                     peer_id,
@@ -1172,6 +1186,35 @@ mod tests {
             ContactOutcome::Ignored { .. }
         ));
         assert_eq!(bob.state("alice"), Some(ContactState::Declined));
+    }
+
+    #[test]
+    fn identical_duplicate_request_changes_nothing() {
+        // ANR slice D: an identical retransmit must leave
+        // the book byte-identical so the app can skip the
+        // store write / own-device sync / UI rebuild; a
+        // duplicate carrying new ids still adopts them.
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req = alice
+            .request("alice", "bob", Some("Alice"), Some("hi"))
+            .unwrap();
+        bob.apply_remote_frame("alice", &req);
+        let before = bob.clone();
+        assert!(matches!(
+            bob.apply_remote_frame("alice", &req),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert_eq!(bob, before, "identical duplicate is a no-op");
+        let mut newer = req.clone();
+        newer.request_id = Uuid::now_v7();
+        newer.conversation_id = Uuid::now_v7();
+        assert!(matches!(
+            bob.apply_remote_frame("alice", &newer),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert_ne!(bob, before, "new ids are adopted");
+        assert_eq!(bob.get("alice").unwrap().request_id, newer.request_id);
     }
 
     #[test]

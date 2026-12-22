@@ -306,7 +306,18 @@ pub fn choose_distributor(stored: Option<&str>, discovered: &[String]) -> Option
 pub fn start_push(state: &Arc<AppState>) {
     #[cfg(target_os = "android")]
     {
-        register_push_natives();
+        // Channels + consumer threads FIRST, natives last:
+        // the Java receivers queue an action for replay only
+        // when the native call throws UnsatisfiedLinkError
+        // (natives unregistered). Registering natives before
+        // NOTIFICATION_ACTION_TX / PUSH_EVENT_TX existed opened
+        // a startup window where a shade Accept/Decline (or a
+        // distributor event) reached a live native, Java
+        // considered it delivered and never queued it, and
+        // forward_* silently dropped it for lack of a channel
+        // — the tap did nothing and the notification lingered.
+        // With this order a successful native call always
+        // implies a live channel behind it.
         let (tx, rx) = std::sync::mpsc::channel::<PushEvent>();
         if let Ok(mut guard) = PUSH_EVENT_TX.lock() {
             *guard = Some(tx);
@@ -336,6 +347,7 @@ pub fn start_push(state: &Arc<AppState>) {
                 handle_notification_action(&state_for_actions, action);
             }
         });
+        register_push_natives();
         // Actions taken while the process was dead (queued by the
         // Java receiver) and a cold-start notification tap (launch
         // extra) replay now that the store is open. The screen
@@ -675,6 +687,18 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
     }
 }
 
+/// slice6: Settings Register button — kick BOTH auto-register
+/// paths now. The button previously called only
+/// [`ensure_push_registered`], so a missing/failed GMS token
+/// (the FCM killed-app wake path) could not be retried from
+/// the visible diagnostics UI at all; it waited for the
+/// supervisor cadence with no user-visible reason.
+pub fn register_push_now(state: &Arc<AppState>) {
+    ensure_push_registered(state);
+    #[cfg(target_os = "android")]
+    ensure_gms_registered(state);
+}
+
 /// Auto-register with Google Play services (GMS `WebPush`, see
 /// `aether_push::gms`): generate keys on first use, send the
 /// raw C2DM REGISTER intent, and let the `REGISTRATION`
@@ -811,6 +835,24 @@ fn ensure_embedded_registered(state: &Arc<AppState>) {
             endpoint
         }
     };
+    // slice6: republish the (possibly pre-existing) embedded
+    // endpoint on every supervisor round. The existing-endpoint
+    // branch previously published nothing, so after a restart /
+    // DHT-record expiry contacts resolving us learned no push
+    // endpoint at all until a rotation that might never come —
+    // auto-register looked done in Settings while the public
+    // endpoint publish was silently absent.
+    if let Some(published) = our_push_endpoint(state) {
+        let state_clone = state.clone();
+        state.runtime.spawn(async move {
+            let _ = state_clone
+                .node_tx
+                .send(NodeRequest::PublishPush {
+                    endpoint: Some(published),
+                })
+                .await;
+        });
+    }
     start_push_watch_service();
     let already_running = EMBEDDED_SUBSCRIPTION
         .lock()
@@ -985,6 +1027,14 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
     // decrypt under our subscription keys).
     match event {
         PushEvent::GmsToken { token } => {
+            // slice6: a REGISTRATION answer racing the
+            // notifications-off unregister must not resurrect
+            // the endpoint (stored + re-exchanged to contacts)
+            // after the user turned push off.
+            if !notifications_enabled(state) {
+                info!("push: ignoring GMS token while notifications are off");
+                return;
+            }
             // slice10: capture the old endpoint first so a
             // rotated token triggers re-exchange to contacts.
             let old_endpoint = our_gms_push_endpoint(state);
@@ -994,9 +1044,13 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
                         "push: registered with Google Play services ({})",
                         endpoint.describe()
                     );
+                    set_last_gms_error(None);
                     on_endpoint_rotated(state, old_endpoint.as_ref(), Some(&endpoint));
                 }
-                Err(e) => warn!("push: GMS token unusable, not storing it: {e}"),
+                Err(e) => {
+                    set_last_gms_error(Some("token unusable".to_string()));
+                    warn!("push: GMS token unusable, not storing it: {e}");
+                }
             }
             return;
         }
@@ -1007,6 +1061,7 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
             // for the next supervisor round, but only while we
             // hold no token — a failed periodic re-register
             // with a live token heals on the supervisor cadence.
+            set_last_gms_error(Some(error.clone()));
             warn!("push: GMS registration failed: {error}; will retry");
             if notifications_enabled(state) && !state.push.gms_registered() {
                 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1111,6 +1166,12 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
     }
     match event {
         PushEvent::NewEndpoint { endpoint, .. } => {
+            // slice6: same late-answer race as GMS — do not
+            // store/publish an endpoint after notifications off.
+            if !notifications_enabled(state) {
+                info!("push: ignoring distributor endpoint while notifications are off");
+                return;
+            }
             let Some(distributor) = state.push.registration_distributor() else {
                 return;
             };
@@ -1258,10 +1319,37 @@ async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether
             aether_push::WakeKind::Transfer => "transfer",
         }
     );
+    // slice6: the cold-process generic "New message"
+    // notification (GmsPushReceiver, posted when the raise was
+    // rate-limited/refused) was never cancelled — it lingered
+    // beside the real notification after the fetch. Cancel it
+    // once a verified ping starts the fetch; the real
+    // notification path re-posts with sender/actions.
+    cancel_gms_generic_notification();
     let _ = state
         .node_tx
         .send(NodeRequest::WakeFetch { peer_id: sender_id })
         .await;
+}
+
+/// Cancel `GmsPushReceiver`'s generic cold-wake notification.
+/// Best-effort JNI, same shape as the other Java helpers.
+#[cfg(target_os = "android")]
+fn cancel_gms_generic_notification() {
+    let _ = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = crate::android::load_app_class_current(env, "org.aether.GmsPushReceiver")?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("cancelGenericNotification"),
+                jni::jni_sig!("(Landroid/content/Context;)V"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?;
+            Ok(())
+        })
+    });
 }
 
 /// Whether the notifications toggle is on, from the extra
@@ -2082,7 +2170,44 @@ pub fn notify_geofence_alert(
 /// the wake sender reads) and on the contact record (what
 /// survives a restart). Learned from their invite or DHT record.
 pub fn note_peer_push_endpoint(state: &Arc<AppState>, peer_id: &str, endpoint: &PushEndpoint) {
-    state.push.set_peer_endpoint(peer_id, endpoint.clone());
+    note_peer_push_endpoint_inner(state, peer_id, endpoint, false);
+}
+
+/// slice6: authoritative note for the endpoint-exchange frame
+/// (accepted contact stating their current endpoint): replaces
+/// even a higher-ranked held endpoint, unlike public learns.
+pub fn note_peer_push_endpoint_authoritative(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    endpoint: &PushEndpoint,
+) {
+    note_peer_push_endpoint_inner(state, peer_id, endpoint, true);
+}
+
+fn note_peer_push_endpoint_inner(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    endpoint: &PushEndpoint,
+    authoritative: bool,
+) {
+    // slice6: a public DHT/invite learn must not downgrade a
+    // held GMS endpoint — neither in the wake cache (manager
+    // precedence) nor on the persisted contact/pending record
+    // written below, or a restart resurrects the downgrade.
+    if !authoritative
+        && matches!(
+            state.push.peer_endpoint(peer_id),
+            Some(PushEndpoint::Gms { .. })
+        )
+        && !matches!(endpoint, PushEndpoint::Gms { .. })
+    {
+        return;
+    }
+    if authoritative {
+        state.push.replace_peer_endpoint(peer_id, endpoint.clone());
+    } else {
+        state.push.set_peer_endpoint(peer_id, endpoint.clone());
+    }
     let encoded = endpoint.to_contact_string();
     match state.store.get_contact(peer_id) {
         Ok(Some(mut contact)) => {
@@ -2134,12 +2259,148 @@ pub fn our_gms_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
     state.push.our_gms_endpoint()
 }
 
+/// slice6: last GMS registration error for the visible
+/// diagnostics line (cleared on a stored token). Process-local:
+/// a restart re-registers and re-learns it if it persists.
+static LAST_GMS_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_last_gms_error(error: Option<String>) {
+    if let Ok(mut guard) = LAST_GMS_ERROR.lock() {
+        *guard = error;
+    }
+}
+
+/// extra4: pure core of the always-visible FCM-token status
+/// row in Settings. `endpoint_description` is
+/// `PushEndpoint::describe` output (token prefix only, never
+/// the full token); every state — registered, still waiting,
+/// last registration error, notifications off, desktop —
+/// yields a non-empty line, so the row's absence can never be
+/// mistaken for a healthy registration (the old UI only
+/// showed the endpoint line when a token already existed,
+/// and buried "no token yet" inside the push-status
+/// paragraph). The last error is control-stripped and
+/// length-bounded: it arrives from a Play-services
+/// broadcast and must not break the row layout.
+#[must_use]
+fn fcm_token_status_line(
+    bn: bool,
+    notifications_on: bool,
+    android: bool,
+    endpoint_description: Option<&str>,
+    last_error: Option<&str>,
+) -> String {
+    if let Some(description) = endpoint_description {
+        // A stored token can briefly outlive the toggle (the
+        // unregister clear is async): say so instead of
+        // claiming none is held.
+        if !notifications_on {
+            return if bn {
+                format!(
+                    "FCM token: নিবন্ধিত ({description}) কিন্তু নোটিফিকেশন বন্ধ — ব্যবহার হবে না, মুছে ফেলা হচ্ছে।"
+                )
+            } else {
+                format!(
+                    "FCM token: registered ({description}) but notifications are off — not used, being cleared."
+                )
+            };
+        }
+        return if bn {
+            format!("FCM token: নিবন্ধিত — {description}; শুধু গৃহীত যোগাযোগদের সঙ্গে শেয়ার হয়।")
+        } else {
+            format!("FCM token: registered — {description}; shared only with accepted contacts.")
+        };
+    }
+    if !notifications_on {
+        return if bn {
+            "FCM token: নেই — নোটিফিকেশন বন্ধ, তাই Google-এ নিবন্ধন হয়নি।".to_string()
+        } else {
+            "FCM token: none — notifications are off, so no Google registration is held."
+                .to_string()
+        };
+    }
+    if !android {
+        return if bn {
+            "FCM token: এই ডেস্কটপ বিল্ডে নেই — শুধু স্থানীয় নোটিফিকেশন দেখায়।".to_string()
+        } else {
+            "FCM token: unavailable on desktop — local notifications only.".to_string()
+        };
+    }
+    let error = last_error
+        .map(|error| {
+            error
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect::<String>()
+        })
+        .filter(|error| !error.trim().is_empty());
+    match (bn, error) {
+        (true, Some(error)) => format!(
+            "FCM token: এখনো পাওয়া যায়নি — শেষ Google ত্রুটি: {error} (নিজে নিজেই আবার চেষ্টা হচ্ছে; এখনই চেষ্টা করতে Register push ট্যাপ করুন)।"
+        ),
+        (false, Some(error)) => format!(
+            "FCM token: not received yet — last Google error: {error} (retrying automatically; tap Register push to retry now)."
+        ),
+        (true, None) => {
+            "FCM token: এখনো পাওয়া যায়নি — Google Play services-এ নিজে নিজেই নিবন্ধন হচ্ছে।".to_string()
+        }
+        (false, None) => {
+            "FCM token: not received yet — registering automatically with Google Play services."
+                .to_string()
+        }
+    }
+}
+
+/// extra4: the FCM-token status line for the Settings row
+/// (`fcm-token-status`), refreshed with the rest of the push
+/// UI on Settings open and after Register/Unregister. Never
+/// contains the full token — the registered form carries
+/// only the 8-character prefix from `describe()`.
+#[must_use]
+pub fn fcm_token_status_text(state: &AppState) -> String {
+    let description = our_gms_push_endpoint(state).map(|endpoint| endpoint.describe());
+    let last_error = LAST_GMS_ERROR.lock().ok().and_then(|guard| guard.clone());
+    fcm_token_status_line(
+        crate::is_bn(state),
+        notifications_enabled(state),
+        cfg!(target_os = "android"),
+        description.as_deref(),
+        last_error.as_deref(),
+    )
+}
+
 /// Human push status for the Settings page, for the UI worker to
 /// wire to the `push_status` property (see the push report).
 /// Never contains a token or a full capability URL.
 #[must_use]
 pub fn push_status_text(state: &AppState) -> String {
     let base = state.push.status_text(notifications_enabled(state));
+    // slice6 visible diagnostics: peer endpoints held by kind,
+    // last wake outcome, last GMS error — counts/codes only,
+    // never a token, URL, or peer id. This is what lets the
+    // user (and a screenshot) distinguish "registered" from
+    // "actually wakeable / actually pinged".
+    let base = if notifications_enabled(state) {
+        let (gms, unified, fcm) = state.push.peer_endpoint_counts();
+        let mut diag = format!(
+            "Diagnostics: contact wake endpoints held — Google {gms}, UnifiedPush {unified}, FCM-project {fcm}."
+        );
+        if let Some(wake) = state.push.last_wake_summary() {
+            diag.push_str(&format!(" {wake}."));
+        }
+        if let Ok(guard) = LAST_GMS_ERROR.lock()
+            && let Some(error) = guard.as_deref()
+            && !state.push.gms_registered()
+        {
+            diag.push_str(&format!(
+                " Last Google registration error: {error} (retrying automatically)."
+            ));
+        }
+        format!("{base} {diag}")
+    } else {
+        base
+    };
     if notifications_enabled(state) && !android_notifications_allowed() {
         // Android permission denied / a channel switched off:
         // every notification is silently dropped by the OS, so
@@ -3257,10 +3518,12 @@ extern "system" fn push_temp_unavailable_native(
 // Android: notification actions (Reply / Mark as read / tap-to-open)
 // ---------------------------------------------------------------------------
 
-/// Forward a notification action to the action thread. Actions
-/// that arrive before `start_push` are dropped here — the Java
-/// side queues those in the pending-actions file instead, which
-/// `start_push` replays.
+/// Forward a notification action to the action thread.
+/// `start_push` installs the channel before registering the
+/// natives, so a native-delivered action always has a channel;
+/// before that the Java side queues it in the pending-actions
+/// file instead (UnsatisfiedLinkError), which `start_push`
+/// replays through here.
 #[cfg(target_os = "android")]
 fn forward_notification_action(action: NotificationAction) {
     if let Ok(guard) = NOTIFICATION_ACTION_TX.lock()
@@ -3383,6 +3646,35 @@ fn repost_locked_contact_notice(state: &Arc<AppState>, peer_id: &str, conversati
     state.push.notify_request(request);
 }
 
+/// Whether a shade Accept / Decline still names the live
+/// pending request it was posted for. The call actions have
+/// the same stale-tap guard (`incoming_call_action_matches`);
+/// contact actions did not: a notification left in the shade
+/// after the request was settled in-app (or a queued dead-
+/// process decision replayed after a fresh request from the
+/// same peer) would accept / decline whatever request is
+/// pending NOW, which the user never saw on that surface.
+/// Current means: still `PendingIncoming` and the
+/// notification conversation is the entry's conversation (or
+/// the crossed peer conversation paired with it). Pure, tested.
+#[cfg(any(target_os = "android", test))]
+#[must_use]
+fn contact_notification_action_current(
+    entry: Option<&aether_messaging::contact::ContactEntry>,
+    notification_conversation_id: &str,
+) -> bool {
+    let Some(entry) = entry else {
+        return false;
+    };
+    if entry.state != aether_messaging::contact::ContactState::PendingIncoming {
+        return false;
+    }
+    let Ok(conversation_id) = Uuid::parse_str(notification_conversation_id) else {
+        return false;
+    };
+    entry.conversation_id == conversation_id || entry.peer_conversation_id == Some(conversation_id)
+}
+
 #[cfg(target_os = "android")]
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
@@ -3496,6 +3788,21 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             peer_id,
             conversation_id,
         } => {
+            // Stale-tap guard (see
+            // `contact_notification_action_current`): settle
+            // only the exact pending request this notification
+            // was posted for, never a later one from the peer.
+            let current = state.contact_book.lock().is_ok_and(|book| {
+                contact_notification_action_current(book.get(&peer_id), &conversation_id)
+            });
+            if !current {
+                warn!("push: stale shade accept tap for {peer_id} ignored");
+                state
+                    .push
+                    .cancel_contact_request_notification(&conversation_id);
+                crate::refresh_contacts_from_notification(state);
+                return;
+            }
             match crate::contact_presence::accept_contact(state, &peer_id) {
                 Ok(()) => info!("push: contact request from {peer_id} accepted from shade"),
                 Err(e) => warn!("push: shade accept for {peer_id} failed: {e}"),
@@ -3511,6 +3818,21 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             peer_id,
             conversation_id,
         } => {
+            // Stale-tap guard (see
+            // `contact_notification_action_current`): settle
+            // only the exact pending request this notification
+            // was posted for, never a later one from the peer.
+            let current = state.contact_book.lock().is_ok_and(|book| {
+                contact_notification_action_current(book.get(&peer_id), &conversation_id)
+            });
+            if !current {
+                warn!("push: stale shade decline tap for {peer_id} ignored");
+                state
+                    .push
+                    .cancel_contact_request_notification(&conversation_id);
+                crate::refresh_contacts_from_notification(state);
+                return;
+            }
             match crate::contact_presence::decline_contact(state, &peer_id) {
                 Ok(()) => info!("push: contact request from {peer_id} declined from shade"),
                 Err(e) => warn!("push: shade decline for {peer_id} failed: {e}"),
@@ -4383,7 +4705,7 @@ pub fn handle_frame(
                         "push: {peer} endpoint updated via exchange ({})",
                         endpoint.describe()
                     );
-                    note_peer_push_endpoint(state, &canonical, &endpoint);
+                    note_peer_push_endpoint_authoritative(state, &canonical, &endpoint);
                 }
                 Some(None) => clear_peer_push_endpoint(state, &canonical),
                 None => warn!("push: endpoint exchange from {peer} malformed; dropped"),
@@ -4713,6 +5035,64 @@ mod tests {
     }
 
     #[test]
+    fn contact_shade_action_must_match_the_live_pending_request() {
+        use aether_messaging::contact::{ContactEntry, ContactState};
+        let conversation_id = Uuid::now_v7();
+        let crossed_id = Uuid::now_v7();
+        let entry = |state, peer_conversation_id| ContactEntry {
+            peer_id: "peer-a".to_string(),
+            state,
+            request_id: Uuid::now_v7(),
+            conversation_id,
+            display_name: None,
+            greeting: None,
+            updated_millis: 0,
+            peer_request_id: None,
+            peer_conversation_id,
+        };
+        let pending = entry(ContactState::PendingIncoming, None);
+        // The exact request the notification was posted for.
+        assert!(contact_notification_action_current(
+            Some(&pending),
+            &conversation_id.to_string()
+        ));
+        // Crossed pair: the peer conversation paired with the
+        // entry is the same live request.
+        let crossed = entry(ContactState::PendingIncoming, Some(crossed_id));
+        assert!(contact_notification_action_current(
+            Some(&crossed),
+            &crossed_id.to_string()
+        ));
+        // Stale: a later request from the same peer (different
+        // conversation) must not be settled by the old shade tap.
+        assert!(!contact_notification_action_current(
+            Some(&pending),
+            &Uuid::now_v7().to_string()
+        ));
+        // Already settled in-app / no entry / malformed id.
+        for state in [
+            ContactState::Accepted,
+            ContactState::Declined,
+            ContactState::Blocked,
+            ContactState::PendingOutgoing,
+        ] {
+            assert!(!contact_notification_action_current(
+                Some(&entry(state, None)),
+                &conversation_id.to_string()
+            ));
+        }
+        assert!(!contact_notification_action_current(
+            None,
+            &conversation_id.to_string()
+        ));
+        assert!(!contact_notification_action_current(
+            Some(&pending),
+            "not-a-uuid"
+        ));
+        assert!(!contact_notification_action_current(Some(&pending), ""));
+    }
+
+    #[test]
     fn missed_call_suppression_matrix() {
         assert!(!missed_call_suppressed(true, false, false));
         assert!(missed_call_suppressed(false, false, false));
@@ -4912,5 +5292,59 @@ mod tests {
         assert_eq!(auto_register_backoff_secs(3), 120);
         assert_eq!(auto_register_backoff_secs(4), 300);
         assert_eq!(auto_register_backoff_secs(10_000), 300);
+    }
+
+    #[test]
+    fn fcm_token_status_line_covers_every_state_visibly() {
+        // extra4: every state is a non-empty, labelled line —
+        // absence of a token is shown, never implied by a
+        // missing row.
+        let registered = fcm_token_status_line(
+            false,
+            true,
+            true,
+            Some("GMS (Play services) token abcd1234…"),
+            None,
+        );
+        assert!(
+            registered.starts_with("FCM token: registered"),
+            "{registered}"
+        );
+        assert!(registered.contains("abcd1234…"), "{registered}");
+        // Stored token + notifications off: honest, not "none".
+        let off_with_token = fcm_token_status_line(
+            false,
+            false,
+            true,
+            Some("GMS (Play services) token abcd1234…"),
+            None,
+        );
+        assert!(
+            off_with_token.contains("notifications are off"),
+            "{off_with_token}"
+        );
+        let off = fcm_token_status_line(false, false, true, None, None);
+        assert!(off.starts_with("FCM token: none"), "{off}");
+        let waiting = fcm_token_status_line(false, true, true, None, None);
+        assert!(waiting.contains("not received yet"), "{waiting}");
+        let failed = fcm_token_status_line(false, true, true, None, Some("SERVICE_NOT_AVAILABLE"));
+        assert!(failed.contains("SERVICE_NOT_AVAILABLE"), "{failed}");
+        assert!(failed.contains("Register push"), "{failed}");
+        // Desktop never registers with Play services: the row
+        // must not promise automatic registration there.
+        let desktop = fcm_token_status_line(false, true, false, None, None);
+        assert!(desktop.contains("unavailable on desktop"), "{desktop}");
+        // Bengali forms exist for the same states.
+        assert!(fcm_token_status_line(true, true, true, None, None).contains("এখনো"));
+        assert!(
+            fcm_token_status_line(true, true, true, Some("GMS token abcd1234…"), None)
+                .contains("নিবন্ধিত")
+        );
+        // A hostile/oversized broadcast error cannot break
+        // the row: controls stripped, length bounded.
+        let hostile = format!("bad\u{7}error{}", "x".repeat(500));
+        let line = fcm_token_status_line(false, true, true, None, Some(&hostile));
+        assert!(!line.contains('\u{7}'), "{line}");
+        assert!(line.chars().count() < 300, "{}", line.chars().count());
     }
 }

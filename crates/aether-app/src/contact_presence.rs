@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     AppState, AppWindow, NodeRequest, PendingContactItem, avatar_index, avatar_initial,
     display_name_for, ensure_conversation, format_time, is_bn, now_millis, patch_chat_presence,
-    refresh_chat_list_only, refresh_contacts, refresh_folder_tabs, tr,
+    refresh_chat_list_only, refresh_contacts, refresh_folder_tabs, refresh_messages, tr,
 };
 
 /// App-state keys in the encrypted store; the legacy file
@@ -560,6 +560,22 @@ pub fn capped_device_fanout(mut devices: Vec<String>) -> Vec<String> {
     devices
 }
 
+/// slice2 sender: devices a contact frame can actually be
+/// queued to. The frame is ratchet-encrypted per device, so
+/// a device with no session can never receive it: queueing
+/// it anyway burned a bounded node-queue slot, the node
+/// task dropped it at encrypt time, and its relay/mailbox
+/// fallback also needs a session — a doomed copy that could
+/// crowd out a deliverable frame (room/group queue rows are
+/// persisted and flushed only when sealable; the contact
+/// frame had no such gate). Pure for tests.
+fn contact_frame_targets(devices: Vec<String>, has_session: impl Fn(&str) -> bool) -> Vec<String> {
+    devices
+        .into_iter()
+        .filter(|device| has_session(device))
+        .collect()
+}
+
 fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> bool {
     let Ok(custom) = frame.to_custom_frame() else {
         warn!("could not encode contact frame");
@@ -571,6 +587,13 @@ fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> 
         warn!("contact frame for {peer_id}: no known devices");
         return false;
     }
+    let devices = contact_frame_targets(devices, |device| state.session.has_session(device));
+    if devices.is_empty() {
+        // No session anywhere yet: the sealed first-contact
+        // deposit (already event-triggered by the caller) is
+        // the sender path, not a queue slot that drops.
+        return false;
+    }
     let mut sent_any = false;
     for device in devices {
         if send_custom(state, &device, frame.conversation_id, custom.clone()) {
@@ -578,6 +601,59 @@ fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> 
         }
     }
     sent_any
+}
+
+/// slice2 sender: store-forward mailbox copy of a pending
+/// request frame for every session-holding device. The
+/// live dial alone stranded Pending forever when it kept
+/// failing (stale candidates / CGNAT) or the bounded node
+/// queue dropped the frame before the node task could run
+/// its failure fallback; room/group sends survive exactly
+/// this via persisted queue rows + mailbox deposits. The
+/// copy is deduped by stable request identity in
+/// `dht_mailbox_app`, so re-arming it every retransmit
+/// round burns no extra manifest slot.
+pub(crate) fn deposit_contact_frame_copies(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    frame: &ContactFrame,
+) {
+    // Re-arm at most once a minute per peer+request: the
+    // resend tick and deposit rounds both call this, and
+    // the deduped copy needs no faster refresh — a failed
+    // attempt (slots full, DHT client down) retries on
+    // the next minute instead of spawning store reads
+    // every 15 s round.
+    {
+        use std::sync::Mutex;
+        static LAST_COPY: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+        let key = format!("{peer_id}|{:?}|{}", frame.action, frame.request_id);
+        let now = now_millis();
+        let Ok(mut guard) = LAST_COPY.lock() else {
+            return;
+        };
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map
+            .get(&key)
+            .is_some_and(|at| now.saturating_sub(*at) < 60_000)
+        {
+            return;
+        }
+        map.retain(|_, at| now.saturating_sub(*at) < 3_600_000);
+        map.insert(key, now);
+    }
+    let Ok(custom) = frame.to_custom_frame() else {
+        return;
+    };
+    let devices = capped_device_fanout(crate::linked_devices_app::peer_device_ids(state, peer_id));
+    for device in contact_frame_targets(devices, |device| state.session.has_session(device)) {
+        crate::dht_mailbox_app::deposit_contact_frame(
+            state,
+            &device,
+            frame.conversation_id,
+            &custom,
+        );
+    }
 }
 
 /// After adding a contact by invite/QR: record + send the
@@ -620,6 +696,26 @@ pub(crate) fn request_contact_with_trigger(
         );
         return;
     }
+    // ANR slice D: already pending-outgoing — this call is
+    // a re-fire (message path, deposit re-ingest, re-add),
+    // not a new request. Rate-limit the frame/deposit/
+    // punch/sync fan-out with the same backoff gate; the
+    // backed-off retransmit round remains the sender of
+    // record, and the deposit trigger event still fires.
+    // Fresh / declined / crossed-pending-incoming calls
+    // are transitions and always go through (and arm the
+    // gate so an immediate re-fire is suppressed).
+    let already_pending = state
+        .contact_book
+        .lock()
+        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingOutgoing));
+    if already_pending && !duplicate_frame_gate(&format!("request|{peer_id}"), now_millis()) {
+        trigger(state, peer_id);
+        return;
+    }
+    if !already_pending {
+        let _ = duplicate_frame_gate(&format!("request|{peer_id}"), now_millis());
+    }
     let display_name = state
         .store
         .settings()
@@ -645,21 +741,104 @@ pub(crate) fn request_contact_with_trigger(
     // round. Even if persistence fails, try delivery while still online.
     trigger(state, peer_id);
     if let Some(frame) = frame {
-        let sent = send_contact_frame(state, peer_id, &frame);
-        if sent {
-            crate::warm_pool_app::schedule_punch(
-                state,
-                peer_id,
-                crate::warm_pool_app::PunchTrigger::ContactRequest,
-            );
-            crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
-        }
+        // slice2 sender: punch + own-device sync + mailbox
+        // copy run whether or not the live frame queued.
+        // Gating them on `sent` meant a full node queue (or
+        // no session yet, so nothing queueable) also lost
+        // the simultaneous-open punch and the store-forward
+        // copy, leaving only the deposit cadence between
+        // the sender and Pending forever.
+        let _sent = send_contact_frame(state, peer_id, &frame);
+        deposit_contact_frame_copies(state, peer_id, &frame);
+        crate::warm_pool_app::schedule_punch(
+            state,
+            peer_id,
+            crate::warm_pool_app::PunchTrigger::ContactRequest,
+        );
+        crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     }
 }
 
+/// ANR slice D: exponential backoff shared by every
+/// contact retransmit path. Both phones used to re-run
+/// the full round (punch + wake + DHT lookup thread +
+/// mailbox deposit + frame send, and on receipt a store
+/// write + own-device sync + full UI refresh) on a flat
+/// 15 s cadence forever, and every duplicate request
+/// frame — live retransmit, mailbox fast-poll
+/// re-delivery, first-contact re-ingest — re-sent the
+/// accept heal / re-notified with no rate limit at all.
+/// The two sides fed each other: request → accept heal →
+/// duplicate request → accept heal …, saturating both
+/// phones. Intervals now double from the base to a cap;
+/// the first attempt is always immediate so a fresh
+/// request/accept/heal is never delayed.
+fn backoff_interval_millis(base_millis: u64, attempt: u32, cap_millis: u64) -> u64 {
+    base_millis
+        .saturating_mul(1u64 << attempt.min(16))
+        .min(cap_millis)
+}
+
+/// Per-key retransmit gate: `attempts` sends so far, next
+/// send not before `next_millis`, last send at
+/// `last_millis` (quiet-period reset for heal gates).
+#[derive(Clone, Copy, Debug, Default)]
+struct ResendGate {
+    attempts: u32,
+    next_millis: u64,
+    last_millis: u64,
+}
+
+impl ResendGate {
+    /// Pure gate step (unit-tested): true when a send may
+    /// go out now; records it and arms the doubled
+    /// interval. A send after a long quiet period starts
+    /// from the base interval again instead of inheriting
+    /// a stale capped cadence.
+    fn allow(
+        &mut self,
+        now_millis: u64,
+        base_millis: u64,
+        cap_millis: u64,
+        quiet_reset_millis: u64,
+    ) -> bool {
+        if self.attempts > 0 && now_millis.saturating_sub(self.last_millis) >= quiet_reset_millis {
+            *self = Self::default();
+        }
+        if now_millis < self.next_millis {
+            return false;
+        }
+        let interval = backoff_interval_millis(base_millis, self.attempts, cap_millis);
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_millis = now_millis;
+        self.next_millis = now_millis.saturating_add(interval);
+        true
+    }
+}
+
+/// Duplicate-frame heal / re-notify gates, keyed
+/// `accept|<peer>` / `renotify|<peer>`. In-memory only:
+/// a restart may heal once immediately, which is the
+/// lost-accept recovery working as intended.
+fn duplicate_frame_gate(key: &str, now_millis: u64) -> bool {
+    static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ResendGate>>> =
+        std::sync::OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Bound the map: gates idle past the quiet reset carry
+    // no information worth keeping.
+    gates.retain(|_, gate| now_millis.saturating_sub(gate.last_millis) < 600_000);
+    gates
+        .entry(key.to_string())
+        .or_default()
+        .allow(now_millis, 15_000, 60_000, 600_000)
+}
+
 /// Retransmit every still-pending outgoing contact request
-/// (throttled to one round per 15 s, called from the node
-/// tick). The first send is best-effort and routinely races
+/// (one round per 15 s tick at most, per-peer exponential
+/// backoff inside, called from the node tick). The first send is best-effort and routinely races
 /// session establishment — no ratchet yet means the frame is
 /// dropped — or a stale address; without retransmission the
 /// request never arrives, the peer gets no notification, and
@@ -682,12 +861,47 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
         return;
     }
     resend_due_accepts(state);
-    let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
+    let pending: Vec<(String, Uuid)> = state.contact_book.lock().map_or_default(|book| {
         book.pending_outgoing()
             .into_iter()
-            .map(|entry| entry.peer_id.clone())
+            .map(|entry| (entry.peer_id.clone(), entry.request_id))
             .collect()
     });
+    // ANR slice D: per-peer exponential backoff
+    // (15 s → 30 s → 60 s cap) instead of the full round
+    // every 15 s forever. A peer stuck pending (offline,
+    // CGNAT, accept never landing) otherwise cost both
+    // phones a punch + wake + DHT lookup + deposit + send
+    // four times a minute indefinitely, and each arrival
+    // re-triggered the receiver's accept heal. A fresh
+    // request id (re-request after decline) resets the
+    // gate; peers no longer pending are pruned, so an
+    // accepted-then-re-requested peer starts fast again.
+    // The no-session watcher below still sends the moment
+    // a session lands, so backoff never delays the send
+    // that can actually arrive.
+    let pending: Vec<String> = {
+        static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (Uuid, ResendGate)>>> =
+            std::sync::OnceLock::new();
+        let mut gates = GATES
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        gates.retain(|peer_id, _| pending.iter().any(|(pending_id, _)| pending_id == peer_id));
+        pending
+            .into_iter()
+            .filter(|(peer_id, request_id)| {
+                let gate = gates
+                    .entry(peer_id.clone())
+                    .or_insert((*request_id, ResendGate::default()));
+                if gate.0 != *request_id {
+                    *gate = (*request_id, ResendGate::default());
+                }
+                gate.1.allow(now, 15_000, 60_000, u64::MAX)
+            })
+            .map(|(peer_id, _)| peer_id)
+            .collect()
+    };
     for peer_id in pending {
         // Coordinated punch, sender side: epoch-aligned warm
         // dials overlapping the receiver's arrival-triggered
@@ -737,6 +951,18 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                     .ok()
             });
             if let Some(frame) = frame {
+                // slice2 sender: a session existing turned
+                // OFF every deposit path (first-contact
+                // create skips session-holding targets, the
+                // mailbox copy only ran on a node-task dial
+                // failure), so a pending request whose live
+                // dial kept failing — or whose frame the
+                // bounded queue dropped — stayed Pending
+                // forever while room/group queue rows kept
+                // their mailbox copies. Re-arm the deduped
+                // store-forward copy every round; it is the
+                // copy that lands when the peer next polls.
+                deposit_contact_frame_copies(state, &peer_id, &frame);
                 let state = state.clone();
                 let peer_id = peer_id.clone();
                 std::thread::spawn(move || {
@@ -779,8 +1005,20 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                     warn!("contact request session setup for {peer_id} deferred: {e}");
                     return;
                 }
+                // `establish_peer_session` returning Ok does
+                // not mean a session landed (identity still
+                // waiting, handshake in flight, deposit owns
+                // the pending handshake). Only send over a
+                // real session; otherwise re-arm the sealed
+                // deposit instead of queueing a frame the
+                // node task must drop at encrypt time.
+                if !state.session.has_session(&peer_id) {
+                    crate::first_contact_app::request_deposit_now(&state, &peer_id);
+                    return;
+                }
                 // Session landed: refresh candidates and send
-                // the request over the fresh session now.
+                // the request over the fresh session now,
+                // plus its deduped mailbox copy.
                 let _ = state.lookup_peer_via_dht(&peer_id);
                 if let Some(frame) = state.contact_book.lock().ok().and_then(|mut book| {
                     let display_name = state
@@ -790,6 +1028,7 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                     book.request(&state.local_peer_id, &peer_id, Some(&display_name), None)
                         .ok()
                 }) {
+                    deposit_contact_frame_copies(&state, &peer_id, &frame);
                     let _ = send_contact_frame(&state, &peer_id, &frame);
                 }
             });
@@ -821,12 +1060,26 @@ const APP_STATE_ACCEPT_RESEND_SCHEDULE: &str = "accept_resend_schedule";
 const ACCEPT_RESEND_SEND_ROUNDS: u8 = 4;
 const ACCEPT_RESEND_HEAL_ROUNDS: u8 = 40;
 const ACCEPT_RESEND_INTERVAL_MILLIS: u64 = 15_000;
+/// ANR slice D: accept retransmit/heal intervals double
+/// from the base to this cap instead of a flat 15 s —
+/// 40 sessionless heal rounds at 15 s spawned a session
+/// setup thread four times a minute for ten minutes.
+const ACCEPT_RESEND_MAX_INTERVAL_MILLIS: u64 = 120_000;
+
+fn default_accept_resend_interval() -> u64 {
+    ACCEPT_RESEND_INTERVAL_MILLIS
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct AcceptResend {
     rounds_left: u8,
     heal_rounds_left: u8,
     next_millis: u64,
+    /// Interval until the round after next; doubles each
+    /// round to the cap. Defaulted so schedules persisted
+    /// before backoff existed still load.
+    #[serde(default = "default_accept_resend_interval")]
+    interval_millis: u64,
 }
 
 impl AcceptResend {
@@ -835,7 +1088,18 @@ impl AcceptResend {
             rounds_left: ACCEPT_RESEND_SEND_ROUNDS,
             heal_rounds_left: ACCEPT_RESEND_HEAL_ROUNDS,
             next_millis: now_millis.saturating_add(ACCEPT_RESEND_INTERVAL_MILLIS),
+            interval_millis: ACCEPT_RESEND_INTERVAL_MILLIS,
         }
+    }
+
+    /// Arm the next round one interval out, then double
+    /// the interval (capped) for the round after.
+    fn arm_next(&mut self, now_millis: u64) {
+        self.next_millis = now_millis.saturating_add(self.interval_millis.max(1_000));
+        self.interval_millis = self
+            .interval_millis
+            .saturating_mul(2)
+            .min(ACCEPT_RESEND_MAX_INTERVAL_MILLIS);
     }
 }
 
@@ -867,7 +1131,7 @@ fn accept_resend_step(
             return AcceptResendAction::Drop;
         }
         entry.heal_rounds_left -= 1;
-        entry.next_millis = now_millis.saturating_add(ACCEPT_RESEND_INTERVAL_MILLIS);
+        entry.arm_next(now_millis);
         return AcceptResendAction::HealSession;
     }
     if entry.rounds_left == 0 {
@@ -875,7 +1139,7 @@ fn accept_resend_step(
         return AcceptResendAction::Drop;
     }
     entry.rounds_left -= 1;
-    entry.next_millis = now_millis.saturating_add(ACCEPT_RESEND_INTERVAL_MILLIS);
+    entry.arm_next(now_millis);
     if entry.rounds_left == 0 {
         schedule.remove(peer_id);
     }
@@ -908,6 +1172,16 @@ fn accept_resend_lock() -> &'static std::sync::Mutex<()> {
 fn schedule_accept_resends(state: &AppState, peer_id: &str) {
     let _guard = accept_resend_lock().lock();
     let mut schedule = load_accept_resend_schedule(&state.store);
+    // ANR slice D: never reset a live schedule. Every
+    // crossed/duplicate accept event used to re-arm the
+    // full 4 send + 40 heal rounds at the base interval,
+    // so a peer whose frames kept arriving kept both
+    // phones retransmitting at full rate forever. A
+    // schedule that already ran out was dropped, so a
+    // genuinely new accept still arms fresh rounds.
+    if schedule.contains_key(peer_id) {
+        return;
+    }
     schedule.insert(peer_id.to_string(), AcceptResend::new(now_millis()));
     save_accept_resend_schedule(&state.store, &schedule);
 }
@@ -932,7 +1206,11 @@ fn resend_due_accepts(state: &Arc<AppState>) {
                 actions.push((peer_id, action));
             }
         }
-        save_accept_resend_schedule(&state.store, &schedule);
+        // ANR slice D: an all-Wait round changed nothing —
+        // do not rewrite the encrypted schedule every tick.
+        if !actions.is_empty() {
+            save_accept_resend_schedule(&state.store, &schedule);
+        }
         actions
     };
 
@@ -954,6 +1232,11 @@ fn resend_due_accepts(state: &Arc<AppState>) {
                     .ok()
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
                 {
+                    // slice2 sender: mailbox copy alongside
+                    // the live frame — a queue-full drop
+                    // here burned a bounded send round with
+                    // nothing store-forwarded.
+                    deposit_contact_frame_copies(state, &peer_id, &frame);
                     let _ = send_contact_frame(state, &peer_id, &frame);
                 }
             }
@@ -964,6 +1247,15 @@ fn resend_due_accepts(state: &Arc<AppState>) {
 
 /// Accept a pending incoming request from the UI.
 pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
+    // Slice5 in-app Accept (contact list, banner, pending
+    // route and the conversation room): the book is keyed by
+    // canonical identity, but a room's member row can name a
+    // sibling device. Canonicalise here, at the one entry
+    // every Accept surface shares, so no surface can pass a
+    // device id the book then rejects as "no pending request"
+    // and leave the button looking dead.
+    let peer_id = state.session.canonical_identity(peer_id);
+    let peer_id = peer_id.as_str();
     let frame = state
         .contact_book
         .lock()
@@ -991,6 +1283,7 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
             }
         });
     }
+    deposit_contact_frame_copies(state, peer_id, &frame);
     let _ = send_contact_frame(state, peer_id, &frame);
     schedule_accept_resends(state, peer_id);
     // slice2: accept is live at the accept gate at once.
@@ -1007,6 +1300,10 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
 
 /// Decline a pending incoming request from the UI.
 pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
+    // Same canonicalisation as `accept_contact`: Decline sits
+    // beside Accept on every surface, room included.
+    let peer_id = state.session.canonical_identity(peer_id);
+    let peer_id = peer_id.as_str();
     let frame = state
         .contact_book
         .lock()
@@ -1240,13 +1537,27 @@ fn handle_frame_inner(
             // The frame must still name the authenticated
             // device exactly (checked in the book).
             let canonical = state.session.canonical_identity(peer);
-            let outcome = state
-                .contact_book
-                .lock()
-                .map(|mut book| book.apply_remote_frame_canonical(peer, &canonical, &frame));
-            if let Ok(outcome) = outcome {
-                save_contact_book(state);
-                on_contact_outcome(state, weak, &frame, outcome);
+            // ANR slice D: duplicate frames (the peer's
+            // retransmit round, mailbox re-delivery,
+            // first-contact re-ingest) usually change
+            // nothing in the book, yet every one used to
+            // rewrite the encrypted book, re-sync own
+            // devices and rebuild the chat/contacts UI —
+            // on both phones, feeding the resend storm.
+            // Persist/sync/repaint only on a real change;
+            // the rate-limited heal in `on_contact_outcome`
+            // still runs for duplicates.
+            let outcome = state.contact_book.lock().map(|mut book| {
+                let before = book.clone();
+                let outcome = book.apply_remote_frame_canonical(peer, &canonical, &frame);
+                let changed = *book != before;
+                (outcome, changed)
+            });
+            if let Ok((outcome, changed)) = outcome {
+                if changed {
+                    save_contact_book(state);
+                }
+                on_contact_outcome(state, weak, &frame, outcome, changed);
             }
             true
         }
@@ -1291,6 +1602,7 @@ fn on_contact_outcome(
     weak: Option<&Weak<AppWindow>>,
     frame: &ContactFrame,
     outcome: ContactOutcome,
+    book_changed: bool,
 ) {
     // urgent-rx-p13-surface-fix: the outcome peer is the
     // canonical identity the book transitioned; the frame
@@ -1404,17 +1716,33 @@ fn on_contact_outcome(
             // notification was suppressed/missed surfaces again
             // on the sender's retransmission round.
             if frame.action == aether_messaging::contact::ContactAction::Request {
+                // ANR slice D: rate-limit the duplicate
+                // heal / re-notify with backoff. This ran
+                // on EVERY duplicate request frame — the
+                // peer's retransmits, mailbox fast-poll
+                // re-deliveries and first-contact
+                // re-ingests (which deliberately re-run
+                // this gate for accepted peers) — so both
+                // phones answered each other's duplicates
+                // at whatever rate frames arrived. First
+                // duplicate heals at once; repeats back
+                // off 15 s → 30 s → 60 s cap, which still
+                // answers every backed-off retransmit
+                // round the requester sends.
                 let accept = state
                     .contact_book
                     .lock()
                     .ok()
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id));
                 if let Some(accept) = accept {
-                    let _ = send_contact_frame(state, &peer_id, &accept);
+                    if duplicate_frame_gate(&format!("accept|{peer_id}"), now_millis()) {
+                        let _ = send_contact_frame(state, &peer_id, &accept);
+                    }
                 } else if state
                     .contact_book
                     .lock()
                     .is_ok_and(|book| book.state(&peer_id) == Some(ContactState::PendingIncoming))
+                    && duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis())
                 {
                     notify_contact_request(state, &peer_id, frame.conversation_id);
                     crate::warm_pool_app::schedule_punch(
@@ -1427,9 +1755,15 @@ fn on_contact_outcome(
         }
     }
     // Whatever just changed in the book (request received,
-    // accepted, declined, blocked) converges on own devices.
-    crate::linked_devices_app::sync_contact_to_own_devices(state, &outcome_peer);
-    refresh_ui(state, weak);
+    // accepted, declined, blocked) converges on own
+    // devices. ANR slice D: a duplicate frame that
+    // changed nothing syncs and repaints nothing — the
+    // unconditional sync + full UI rebuild per duplicate
+    // was half the storm on each phone.
+    if book_changed {
+        crate::linked_devices_app::sync_contact_to_own_devices(state, &outcome_peer);
+        refresh_ui(state, weak);
+    }
 }
 
 fn refresh_ui(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>>) {
@@ -1448,6 +1782,12 @@ fn refresh_ui(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>>) {
             refresh_folder_tabs(&app, &state);
             refresh_contacts(&app, &state);
             refresh_pending_contacts(&app, &state);
+            // Slice5: the open room's mode derives from the
+            // book too — a request arriving (or an accept
+            // landing) while that room is open must swap its
+            // bottom panel to/from the Accept row live, not
+            // only after leaving and re-entering the chat.
+            refresh_messages(&app, &state);
         }
     });
 }
@@ -2736,6 +3076,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contact_frame_targets_only_session_holding_devices() {
+        // slice2 sender: a sessionless device can never
+        // decrypt the frame; queueing to it only burns the
+        // bounded node queue and drops at encrypt time.
+        let devices = vec!["phone".to_string(), "tablet".to_string()];
+        assert_eq!(
+            contact_frame_targets(devices.clone(), |device| device == "tablet"),
+            vec!["tablet".to_string()]
+        );
+        assert!(contact_frame_targets(devices, |_| false).is_empty());
+    }
+
+    #[test]
     fn side_records_migrate_into_encrypted_store_and_corrupt_starts_empty() {
         let dir = std::env::temp_dir().join(format!("aether-cp-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2773,8 +3126,9 @@ mod tests {
             accept_resend_step(&mut schedule, "bob", 114_999, false),
             AcceptResendAction::Wait
         );
-        for round in 0..3u64 {
-            let now = 115_000 + round * 15_000;
+        // ANR slice D: heal intervals back off
+        // 15 s → 30 s → 60 s instead of a flat 15 s.
+        for (now, next) in [(115_000, 130_000), (130_000, 160_000), (160_000, 220_000)] {
             assert_eq!(
                 accept_resend_step(&mut schedule, "bob", now, false),
                 AcceptResendAction::HealSession,
@@ -2783,6 +3137,12 @@ mod tests {
             assert_eq!(
                 schedule["bob"].rounds_left, 4,
                 "heal rounds must not burn send rounds"
+            );
+            assert_eq!(schedule["bob"].next_millis, next, "interval doubles");
+            assert_eq!(
+                accept_resend_step(&mut schedule, "bob", next - 1, false),
+                AcceptResendAction::Wait,
+                "not due before the backed-off instant"
             );
         }
         // Persist + reload (restart): rounds and due time intact.
@@ -2821,11 +3181,46 @@ mod tests {
                 AcceptResendAction::Drop => break,
                 other => panic!("unexpected action {other:?}"),
             }
-            now += 15_000;
+            // Jump to the next backed-off due instant;
+            // intervals cap at 120 s.
+            now = schedule["carol"].next_millis;
+            assert!(schedule["carol"].interval_millis <= ACCEPT_RESEND_MAX_INTERVAL_MILLIS);
         }
         assert_eq!(heals, 40);
         assert!(!schedule.contains_key("carol"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resend_gate_backs_off_caps_and_resets_after_quiet() {
+        // ANR slice D: first send immediate, then
+        // 15 s → 30 s → 60 s cap; duplicates inside the
+        // interval are refused; a long quiet period
+        // restarts at the base interval.
+        assert_eq!(backoff_interval_millis(15_000, 0, 60_000), 15_000);
+        assert_eq!(backoff_interval_millis(15_000, 1, 60_000), 30_000);
+        assert_eq!(backoff_interval_millis(15_000, 2, 60_000), 60_000);
+        assert_eq!(backoff_interval_millis(15_000, 30, 60_000), 60_000);
+        let mut gate = ResendGate::default();
+        assert!(gate.allow(100_000, 15_000, 60_000, 600_000));
+        assert!(!gate.allow(100_001, 15_000, 60_000, 600_000));
+        assert!(!gate.allow(114_999, 15_000, 60_000, 600_000));
+        assert!(gate.allow(115_000, 15_000, 60_000, 600_000));
+        assert!(!gate.allow(144_999, 15_000, 60_000, 600_000));
+        assert!(gate.allow(145_000, 15_000, 60_000, 600_000));
+        // Capped: next is +60 s, not +120 s.
+        assert!(!gate.allow(204_999, 15_000, 60_000, 600_000));
+        assert!(gate.allow(205_000, 15_000, 60_000, 600_000));
+        assert_eq!(gate.next_millis, 265_000);
+        // Quiet for the reset window: immediate again and
+        // the following interval is the base, not the cap.
+        assert!(gate.allow(805_000, 15_000, 60_000, 600_000));
+        assert_eq!(gate.next_millis, 820_000);
+        // The duplicate-frame gate shares the cadence and
+        // keeps keys independent.
+        assert!(duplicate_frame_gate("accept|gate-test-peer", 1_000_000));
+        assert!(!duplicate_frame_gate("accept|gate-test-peer", 1_001_000));
+        assert!(duplicate_frame_gate("renotify|gate-test-peer", 1_001_000));
     }
 
     #[test]

@@ -71,6 +71,9 @@ public final class CallPlatform {
         {"aether-gms-wake", "aether-gms-wake-v3", GROUP_SYNC},
     };
 
+    /** Latched after the first successful ensure in this process. */
+    private static volatile boolean channelGroupsEnsured;
+
     private static final String PREFS = "aether-call-platform";
     private static final String PREF_BATTERY_DISMISSED = "battery_repair_dismissed";
 
@@ -105,6 +108,9 @@ public final class CallPlatform {
      * keeps its own settings.
      */
     public static boolean ensureChannelGroups(Context context) {
+        if (channelGroupsEnsured) {
+            return true;
+        }
         if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return false;
         }
@@ -145,6 +151,7 @@ public final class CallPlatform {
                 }
                 manager.deleteNotificationChannel(entry[0]);
             }
+            channelGroupsEnsured = true;
             return true;
         } catch (Exception e) {
             Log.w(TAG, "creating notification channel groups failed", e);

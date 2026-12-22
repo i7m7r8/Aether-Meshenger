@@ -101,6 +101,36 @@ const HYBRID_SIGNATURE_LEN: usize = 3_373;
 /// without limit; the oldest hashes evict first.
 const MAX_ACCEPTED_INITIATES_PER_PEER: usize = 8_192;
 
+/// extra8 replay-loop bound: how many times one Initiate
+/// payload may elicit a reply (the cached Respond for a
+/// retransmitted most-recent Initiate, or the winning
+/// Initiate re-sent for a glare-refused one) before further
+/// copies must wait out [`REPLY_ELICITATION_COOLDOWN_MILLIS`].
+/// The burst covers honest duplicate delivery (direct +
+/// relay + deposit copies of one Initiate, a lost Respond
+/// retransmitted at once); past it, a replayed captured
+/// Initiate previously elicited an outbound dial / relay /
+/// back-deposit — and, on the glare path, a full hybrid
+/// re-authentication — on *every* copy, forever. Suppressed
+/// copies fail [`crate::MessagingError::Transient`], so
+/// deposit ingest holds them for its backoff retry and the
+/// reply is re-elicited after the cooldown, never consumed
+/// as converged while the peer may still need it.
+const MAX_REPLY_ELICITATIONS_BURST: u32 = 3;
+/// See [`MAX_REPLY_ELICITATIONS_BURST`]: past the burst, one
+/// re-elicitation per peer per this window (matches the
+/// app's 30 s handshake-inflight timeout, so an honest
+/// retransmission after a lost reply is never suppressed).
+const REPLY_ELICITATION_COOLDOWN_MILLIS: u64 = 30_000;
+
+/// extra8 pure: may this Initiate payload elicit another
+/// reply now, given how many it already elicited and when
+/// the last one went out?
+fn reply_elicitation_allowed(elicited: u32, last_millis: u64, now_millis: u64) -> bool {
+    elicited < MAX_REPLY_ELICITATIONS_BURST
+        || now_millis.saturating_sub(last_millis) >= REPLY_ELICITATION_COOLDOWN_MILLIS
+}
+
 /// Post-quantum rekey policy. The Double Ratchet's DH rotation
 /// is X25519-only, so post-compromise security between
 /// handshakes is classical; only a fresh hybrid handshake
@@ -395,6 +425,13 @@ type LastRespondByPeer = HashMap<String, ([u8; 32], Vec<u8>)>;
 /// plus insertion order for oldest-first eviction.
 type AcceptedInitiatesByPeer = HashMap<String, (HashSet<[u8; 32]>, VecDeque<[u8; 32]>)>;
 
+/// extra8: per-peer reply-elicitation ledger — the Initiate
+/// payload hash that last elicited a reply, how many replies
+/// it elicited, and when the last went out. One entry per
+/// peer (a newer Initiate replaces it), so a replay flood
+/// cannot grow it.
+type ReplyElicitationsByPeer = HashMap<String, ([u8; 32], u32, u64)>;
+
 /// A messaging session for one local identity.
 pub struct MessagingSession {
     /// Local peer id (fingerprint hex).
@@ -461,6 +498,21 @@ pub struct MessagingSession {
     /// Respond was lost) gets the same Respond back, without
     /// reinstalling the ratchet or re-consuming a prekey.
     last_respond: Mutex<LastRespondByPeer>,
+    /// extra8: reply-elicitation ledger bounding how often
+    /// one Initiate payload can make this side re-send a
+    /// Respond / winning Initiate (see
+    /// [`MAX_REPLY_ELICITATIONS_BURST`]).
+    reply_elicitations: Mutex<ReplyElicitationsByPeer>,
+    /// extra8: BLAKE3 hash of the most recent Respond payload
+    /// this side completed per peer. An exact re-delivery of
+    /// that Respond (deposit keeper republish, direct+relay
+    /// duplicate) is idempotent `Ok` while its session is
+    /// installed and no new handshake is pending — previously
+    /// it failed permanent-invalid, which deposit ingest
+    /// answered by dropping the deposit and starting a fresh
+    /// handshake, churning the working ratchet on every
+    /// duplicate copy.
+    last_completed_respond: Mutex<HashMap<String, [u8; 32]>>,
     /// Peers' public keys (and handshake hashes) for established or
     /// in-progress sessions, keyed by peer id.
     peer_keys: Mutex<HashMap<String, PeerSessionKeys>>,
@@ -652,6 +704,50 @@ impl MessagingSession {
         Ok(())
     }
 
+    /// extra8: whether `payload_hash` may elicit another
+    /// reply to `peer_id` now (see
+    /// [`reply_elicitation_allowed`]). Read-only: call
+    /// [`MessagingSession::note_reply_elicited`] when the
+    /// reply is actually returned.
+    fn reply_elicitation_due(&self, peer_id: &str, payload_hash: &[u8; 32]) -> Result<bool> {
+        let ledger = self.reply_elicitations.lock().map_err(|e| lock_error(&e))?;
+        Ok(match ledger.get(peer_id) {
+            Some((hash, elicited, last_millis)) if hash == payload_hash => {
+                reply_elicitation_allowed(*elicited, *last_millis, now_millis())
+            }
+            _ => true,
+        })
+    }
+
+    /// extra8: record that `payload_hash` just elicited a
+    /// reply to `peer_id` (a different payload resets the
+    /// burst: a fresh Initiate is a fresh handshake, not a
+    /// replay of the previous one).
+    fn note_reply_elicited(&self, peer_id: &str, payload_hash: [u8; 32]) -> Result<()> {
+        let mut ledger = self.reply_elicitations.lock().map_err(|e| lock_error(&e))?;
+        let entry = ledger
+            .entry(peer_id.to_string())
+            .or_insert((payload_hash, 0, 0));
+        if entry.0 != payload_hash {
+            *entry = (payload_hash, 0, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.2 = now_millis();
+        Ok(())
+    }
+
+    /// extra8: typed refusal for a duplicate Initiate whose
+    /// reply was already elicited inside the cooldown.
+    /// Transient, never replay-converged: the peer may still
+    /// be waiting for that reply, so deposit ingest must hold
+    /// the frame for backoff retry (re-eliciting after the
+    /// cooldown) instead of consuming it.
+    fn elicitation_suppressed(peer_id: &str) -> crate::MessagingError {
+        crate::MessagingError::Transient(format!(
+            "duplicate initiate from peer {peer_id} already elicited a handshake reply;              re-elicitation suppressed until cooldown"
+        ))
+    }
+
     /// Refuse a session with ourselves: a reflected handshake or
     /// ratchet frame naming our own endpoint is never a peer.
     /// (Own *other* devices have different endpoint ids and are
@@ -689,6 +785,8 @@ impl MessagingSession {
             ingest_lock: Mutex::new(()),
             pin_watermarks: Mutex::new(HashMap::new()),
             last_respond: Mutex::new(HashMap::new()),
+            reply_elicitations: Mutex::new(HashMap::new()),
+            last_completed_respond: Mutex::new(HashMap::new()),
             peer_keys: Mutex::new(HashMap::new()),
             device_identity: Mutex::new(HashMap::new()),
             pq_sessions: Mutex::new(HashMap::new()),
@@ -786,6 +884,24 @@ impl MessagingSession {
                 .map_err(|e| lock_error(&e))?
                 .clear();
             self.last_respond
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .clear();
+            // extra8: glare refusals, elicitation ledger and
+            // completed-Respond hashes name handshakes under
+            // the old identity too; none may gate or
+            // idempotently absorb a handshake under the new
+            // one. (Glare refusals were previously missed
+            // here, unlike accepted Initiates.)
+            self.glare_refused_initiates
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .clear();
+            self.reply_elicitations
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .clear();
+            self.last_completed_respond
                 .lock()
                 .map_err(|e| lock_error(&e))?
                 .clear();
@@ -1078,7 +1194,11 @@ impl MessagingSession {
     ///
     /// Replay: an Initiate payload already accepted from this
     /// peer never reinstalls a ratchet. A retransmission of the
-    /// most recent one gets the same Respond frame back; an older
+    /// most recent one gets the same Respond frame back —
+    /// rate-bounded (extra8, [`MAX_REPLY_ELICITATIONS_BURST`]):
+    /// past a small burst, further copies inside the cooldown
+    /// fail [`crate::MessagingError::Transient`] instead of
+    /// eliciting another outbound reply per copy; an older
     /// replay is an error. A retransmission of an Initiate
     /// refused in glare this side won is not a replay while
     /// our winning initiation is still pending: it
@@ -1147,11 +1267,21 @@ impl MessagingSession {
         // Replay / retransmission handling before any crypto or
         // state mutation.
         {
-            let last = self.last_respond.lock().map_err(|e| lock_error(&e))?;
-            if let Some((hash, respond)) = last.get(peer_id)
-                && *hash == payload_hash
-            {
-                return Ok(HandshakeFrame::Respond(respond.clone()));
+            let cached = {
+                let last = self.last_respond.lock().map_err(|e| lock_error(&e))?;
+                match last.get(peer_id) {
+                    Some((hash, respond)) if *hash == payload_hash => Some(respond.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(respond) = cached {
+                // extra8: bound re-elicitation of the cached
+                // Respond (see MAX_REPLY_ELICITATIONS_BURST).
+                if !self.reply_elicitation_due(peer_id, &payload_hash)? {
+                    return Err(Self::elicitation_suppressed(peer_id));
+                }
+                self.note_reply_elicited(peer_id, payload_hash)?;
+                return Ok(HandshakeFrame::Respond(respond));
             }
         }
         if Self::initiate_hash_recorded(&self.accepted_initiates, peer_id, &payload_hash)? {
@@ -1170,6 +1300,28 @@ impl MessagingSession {
         // already converged — is refused there.
         let glare_refused_retransmission =
             Self::initiate_hash_recorded(&self.glare_refused_initiates, peer_id, &payload_hash)?;
+        // extra8: a glare-refused retransmission that would
+        // only re-elicit our winning Initiate is suppressed
+        // *before* the hybrid re-authentication below, once
+        // its burst is spent — a captured refused Initiate
+        // must not buy a full KEM decapsulation + signature
+        // verification + outbound re-send per copy. Only when
+        // the outcome is certainly that re-send (our pending
+        // initiation is live and wins the tie-break); a stale
+        // pending, a losing tie-break or convergence all fall
+        // through to the normal path and its typed outcomes.
+        if glare_refused_retransmission
+            && self.local_peer_id.as_str() < peer_id
+            && !self.reply_elicitation_due(peer_id, &payload_hash)?
+            && self
+                .pending_handshakes
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .get(peer_id)
+                .is_some_and(|entry| !pending_handshake_stale(entry.created_millis, now_millis()))
+        {
+            return Err(Self::elicitation_suppressed(peer_id));
+        }
         let (msg1_bytes, trailer) = parse_initiate_payload(payload)?;
         // Verify the initiator's signature over the trailer
         // before decapsulating anything: a swapped trailer must
@@ -1283,6 +1435,7 @@ impl MessagingSession {
                 drop(prekey_guard);
                 drop(established);
                 self.record_glare_refused_initiate(peer_id, payload_hash)?;
+                self.note_reply_elicited(peer_id, payload_hash)?;
                 return Ok(HandshakeFrame::Initiate(own_initiate));
             }
             // We lose: abandon our pending initiation so its
@@ -1340,6 +1493,7 @@ impl MessagingSession {
             .lock()
             .map_err(|e| lock_error(&e))?
             .insert(peer_id.to_string(), (payload_hash, respond_bytes.clone()));
+        self.note_reply_elicited(peer_id, payload_hash)?;
         Ok(HandshakeFrame::Respond(respond_bytes))
     }
 
@@ -1391,6 +1545,33 @@ impl MessagingSession {
                 )));
             }
         }
+        // extra8: exact re-delivery of the Respond that
+        // installed the current session, with no newer
+        // handshake pending, is idempotent — the session it
+        // names is already live, so no fresh handshake may
+        // be started in answer to it. Hash equality with a
+        // Respond this side verified and completed is the
+        // authentication; nothing is mutated. A pending
+        // handshake falls through to normal verification
+        // (the duplicate's signature cannot verify against
+        // the new msg1, and the pending state survives).
+        {
+            let respond_hash = *blake3::hash(payload).as_bytes();
+            let duplicate = self
+                .last_completed_respond
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .get(peer_id)
+                .is_some_and(|hash| *hash == respond_hash);
+            let pending_live = self
+                .pending_handshakes
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .contains_key(peer_id);
+            if duplicate && !pending_live && self.has_session(peer_id) {
+                return Ok(());
+            }
+        }
         let msg1_bytes = {
             let mut pending = self.pending_handshakes.lock().map_err(|e| lock_error(&e))?;
             // urgent-rx: stale pending expires here; the
@@ -1436,6 +1617,7 @@ impl MessagingSession {
                 ))
             })?;
         let used_one_time_prekey = pending.used_one_time_prekey;
+        let respond_hash = *blake3::hash(payload).as_bytes();
         let established = pending
             .state
             .finish_with_prekey(&msg2, peer_sig_pub, pending.prekey_secret.as_deref())
@@ -1452,6 +1634,12 @@ impl MessagingSession {
             keys.handshake_hash = Some(handshake_hash);
             keys.used_one_time_prekey = Some(used_one_time_prekey);
         }
+        // extra8: remember the completed Respond so its exact
+        // re-delivery is idempotent (see above).
+        self.last_completed_respond
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .insert(peer_id.to_string(), respond_hash);
         Ok(())
     }
 
@@ -6544,6 +6732,233 @@ mod tests {
             .unwrap();
         let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
         assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    /// extra8: one Initiate payload must not elicit a reply
+    /// per replayed copy forever (outbound dial/relay/
+    /// back-deposit amplification), and an exact duplicate
+    /// Respond must not error into a fresh handshake that
+    /// churns the working ratchet.
+    #[test]
+    fn extra8_replayed_initiate_elicitation_is_bounded_and_duplicate_respond_idempotent() {
+        // Pure bound: burst free, then one per cooldown.
+        assert!(reply_elicitation_allowed(0, 1_000, 1_000));
+        assert!(reply_elicitation_allowed(
+            MAX_REPLY_ELICITATIONS_BURST - 1,
+            1_000,
+            1_000
+        ));
+        assert!(!reply_elicitation_allowed(
+            MAX_REPLY_ELICITATIONS_BURST,
+            1_000,
+            1_000 + REPLY_ELICITATION_COOLDOWN_MILLIS - 1
+        ));
+        assert!(reply_elicitation_allowed(
+            MAX_REPLY_ELICITATIONS_BURST,
+            1_000,
+            1_000 + REPLY_ELICITATION_COOLDOWN_MILLIS
+        ));
+
+        let (store_a, path_a) = temp_store("extra8-replay-a");
+        let (store_b, path_b) = temp_store("extra8-replay-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let initiate = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &initiate,
+            )
+            .unwrap();
+        // Honest duplicate delivery (direct + relay copies)
+        // still gets the cached Respond inside the burst.
+        for _ in 1..MAX_REPLY_ELICITATIONS_BURST {
+            let again = session_b
+                .accept_session(
+                    "alice",
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                    &initiate,
+                )
+                .unwrap();
+            assert_eq!(again.payload(), respond.payload());
+        }
+        // Past the burst a replay elicits nothing: typed
+        // Transient so deposit ingest retries after backoff
+        // instead of consuming the frame as converged.
+        let err = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &initiate,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::MessagingError::Transient(_)),
+            "suppressed re-elicitation must be Transient, got: {err:?}"
+        );
+        assert_eq!(
+            err.handshake_failure_class(),
+            crate::HandshakeFailureClass::Transient
+        );
+        // After the cooldown the same retransmission (the
+        // Respond really was lost) elicits it again, once.
+        session_b
+            .reply_elicitations
+            .lock()
+            .unwrap()
+            .get_mut("alice")
+            .unwrap()
+            .2 = now_millis().saturating_sub(REPLY_ELICITATION_COOLDOWN_MILLIS + 1);
+        let again = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &initiate,
+            )
+            .unwrap();
+        assert_eq!(again.payload(), respond.payload());
+        assert!(
+            session_b
+                .accept_session(
+                    "alice",
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                    &initiate,
+                )
+                .is_err()
+        );
+
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .unwrap();
+        let hash = session_a.session_handshake_hash("bob").unwrap();
+        // Exact duplicate Respond: idempotent, session and
+        // ratchet untouched (no fresh-handshake churn).
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .expect("duplicate of the completed Respond must be idempotent");
+        assert_eq!(session_a.session_handshake_hash("bob").unwrap(), hash);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        // With a newer handshake pending, the old Respond is
+        // not absorbed: it errors and the pending survives to
+        // complete from the genuine new Respond.
+        let initiate2 = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        assert!(
+            session_a
+                .complete_session("bob", &identity_b.signing_public(), &respond)
+                .is_err()
+        );
+        let respond2 = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &initiate2,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond2)
+            .unwrap();
+        assert_messages_flow_both_ways(&session_a, &session_b, conv.id);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    /// extra8: a captured glare-refused Initiate must not
+    /// buy a full re-authentication + winning-Initiate
+    /// re-send per copy once its burst is spent.
+    #[test]
+    fn extra8_glare_refused_replay_elicitation_is_bounded() {
+        let (store_a, path_a) = temp_store("extra8-glare-a");
+        let (store_b, path_b) = temp_store("extra8-glare-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let initiate_a = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let initiate_b = session_b
+            .establish_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap();
+        for _ in 0..MAX_REPLY_ELICITATIONS_BURST {
+            let resent = session_a
+                .accept_session(
+                    "bob",
+                    &identity_b.kem_public(),
+                    &identity_b.signing_public(),
+                    &initiate_b,
+                )
+                .unwrap();
+            assert_eq!(resent.payload(), initiate_a.payload());
+        }
+        let err = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::MessagingError::Transient(_)),
+            "suppressed glare re-elicitation must be Transient, got: {err:?}"
+        );
+        assert!(!session_a.has_session("bob"));
+        // Cooldown elapsed: the loser retransmitting because
+        // the winning Initiate was lost re-elicits it, and
+        // convergence still works from there.
+        session_a
+            .reply_elicitations
+            .lock()
+            .unwrap()
+            .get_mut("bob")
+            .unwrap()
+            .2 = now_millis().saturating_sub(REPLY_ELICITATION_COOLDOWN_MILLIS + 1);
+        let resent = session_a
+            .accept_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                &initiate_b,
+            )
+            .unwrap();
+        let respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &resent,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &respond)
+            .unwrap();
+        assert!(session_a.has_session("bob") && session_b.has_session("alice"));
         cleanup(&path_a);
         cleanup(&path_b);
     }

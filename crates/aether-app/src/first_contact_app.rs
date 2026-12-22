@@ -556,14 +556,14 @@ pub(crate) fn deposit_suppression_retry_at(peer_id: &str) -> Option<u64> {
 /// Record DEPOSIT_SUPPRESSED with retry_at at a site that
 /// skipped direct initiation because a deposit owns the
 /// pending handshake — the chip then explains the paused
-/// dial instead of showing a stale DIAL_FAILED.
+/// dial instead of showing a stale DIAL_FAILED. Guarded in
+/// `session_blocker_app`: suppression starts at creation,
+/// before any confirmed store, so it must never erase an
+/// exact stage (`DEPOSIT_PUT_FAILED`, `RECORD_NOT_FOUND`,
+/// `DEPOSIT_WAITING_RESPONSE`, …).
 pub(crate) fn record_deposit_suppressed(peer_id: &str) {
     if let Some(retry_at) = deposit_suppression_retry_at(peer_id) {
-        session_blocker_app::record_deposit_retry(
-            peer_id,
-            SessionBlocker::DepositSuppressed,
-            retry_at,
-        );
+        session_blocker_app::record_deposit_suppressed(peer_id, retry_at);
     }
 }
 
@@ -885,6 +885,36 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
         loop {
             round(&state, urgent).await;
             if !take_deposit_urgent(fc) {
+                break;
+            }
+            // slice2 sender: an urgent flag raised mid-round
+            // is usually a deposit deferred behind a direct
+            // handshake. Re-running the FULL round put the
+            // inbox poll, pending Responds and maintenance
+            // (minutes of bounded phases) between deposit
+            // attempts, while the 15 s resend tick kept
+            // re-dialling and re-marking the handshake
+            // in flight — the deposit phase could phase-lock
+            // behind the dial forever and Pending never
+            // moved, even though room/group queue flushes
+            // retry on their own short cadence. Retry the
+            // deposits phase alone on a short cadence first
+            // (bounded; covers the 30 s in-flight marker),
+            // then fall through to the full urgent re-run.
+            let mut deposit_still_urgent = false;
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if !deposit_retry_round(&state, fc).await {
+                    deposit_still_urgent = true;
+                    break;
+                }
+                if !take_deposit_urgent(fc) {
+                    deposit_still_urgent = false;
+                    break;
+                }
+                deposit_still_urgent = true;
+            }
+            if !deposit_still_urgent && !fc.deposit_urgent.load(Ordering::SeqCst) {
                 break;
             }
             // Every re-run is an urgent re-run: deposit-first,
@@ -1277,10 +1307,49 @@ async fn round(state: &Arc<AppState>, urgent: bool) {
             fc.last_no_dht_warn_millis.store(now, Ordering::SeqCst);
             warn!("first-contact round skipped: no DHT client (inbox poll + deposits unavailable)");
         }
+        // slice2 sender: the tick already consumed the
+        // urgent flag to start this round; dropping it here
+        // lost the deposit event entirely when the DHT
+        // client was momentarily unavailable. Re-flag so
+        // the round loop / next tick retries deposit-first
+        // once a client exists.
+        if urgent {
+            flag_deposit_urgent(fc);
+        }
         return;
     };
     let store: aether_p2p::SharedDhtStore = Arc::new(dht);
     round_with(state, fc, &*store, urgent).await;
+}
+
+/// slice2 sender: deposits phase alone, for the urgent
+/// re-run retry cadence in `start_round`. Returns `false`
+/// when no DHT client exists (urgent re-flagged, caller
+/// falls through to the full round / tick cadence).
+async fn deposit_retry_round(state: &Arc<AppState>, fc: &FirstContactState) -> bool {
+    let Some(dht) = rendezvous_app::dht_client(state) else {
+        flag_deposit_urgent(fc);
+        return false;
+    };
+    let store: aether_p2p::SharedDhtStore = Arc::new(dht);
+    // Same stale-pending expiry the deposits phase of a
+    // full round runs first, so a dead pending handshake
+    // cannot suppress the retry either.
+    for peer_id in state.session.expire_stale_pending_handshakes() {
+        warn!("first-contact pending handshake for {peer_id} expired; re-driving fresh");
+        state.clear_handshake_inflight(&peer_id);
+        clear_deposit(state, fc, &peer_id, true);
+    }
+    if tokio::time::timeout(
+        Duration::from_secs(120),
+        drive_pending_deposits(state, fc, &*store),
+    )
+    .await
+    .is_err()
+    {
+        warn!("first-contact deposit retry phase timed out; continuing");
+    }
+    true
 }
 
 /// One full first-contact round against an explicit store
@@ -2199,6 +2268,40 @@ async fn drive_pending_deposits(
             // accept-convert the contact frame for
             // PendingIncoming / never-added winners).
             continue;
+        }
+        // slice2 sender: session landed != request
+        // delivered. `deposit_eligible` says a pending
+        // request is always eligible, but the create loop
+        // skipped every session-holding target and the
+        // keeper retired the sealed deposit the moment a
+        // session appeared — so a pending request whose
+        // live frame kept failing to dial (or was dropped
+        // by the bounded node queue) had NO deposit path
+        // left and stayed Pending forever, unlike
+        // room/group queue rows with mailbox copies.
+        // Re-arm the deduped mailbox copy for any
+        // session-holding device; when the primary itself
+        // holds a session that copy is the deposit path
+        // (a fresh Initiate deposit would overwrite the
+        // live ratchet), so skip first-contact creation.
+        let pending_outgoing = state
+            .contact_book
+            .lock()
+            .is_ok_and(|book| book.state(&peer_id) == Some(ContactState::PendingOutgoing));
+        if pending_outgoing {
+            let display_name = state
+                .store
+                .settings()
+                .map_or_default(|settings| settings.display_name);
+            if let Some(frame) = state.contact_book.lock().ok().and_then(|mut book| {
+                book.request(&state.local_peer_id, &peer_id, Some(&display_name), None)
+                    .ok()
+            }) {
+                contact_presence::deposit_contact_frame_copies(state, &peer_id, &frame);
+            }
+            if state.session.has_session(&peer_id) {
+                continue;
+            }
         }
         let Some(fingerprint) = deposit_fingerprint(state, &peer_id) else {
             // No fingerprint from invite, username pin, or

@@ -86,7 +86,7 @@ public class GmsPushReceiver extends BroadcastReceiver {
         }
         String action = intent.getAction();
         if (ACTION_REGISTRATION.equals(action)) {
-            String token = intent.getStringExtra("registration_id");
+            String token = stripKidPrefix(intent.getStringExtra("registration_id"));
             String error = intent.getStringExtra("error");
             if (token != null && !token.isEmpty()) {
                 try {
@@ -135,14 +135,22 @@ public class GmsPushReceiver extends BroadcastReceiver {
                 // call wake; a forged push can raise the app at
                 // most once per interval and never rings by itself
                 // (the payload still has to decrypt in Rust).
-                raiseForCallWake(context);
+                // Cold + no raise (rate-limited, or the FGS start
+                // was refused): never silent — generic
+                // notification, tap replays the queued ping.
+                if (!raiseForCallWake(context) && !deliveredToRust) {
+                    postGenericNotification(context);
+                }
             } else if (fetchWake) {
                 // slice10 completion: killed-app
                 // first-contact / transfer wake: raise
                 // (generic notice, no ring) so Rust starts,
                 // decrypts, replays and fetches now.
                 // Separate rate limit from the call raise.
-                raiseForFetchWake(context);
+                // Same never-silent cold fallback as call.
+                if (!raiseForFetchWake(context) && !deliveredToRust) {
+                    postGenericNotification(context);
+                }
             } else if (messageWake && !deliveredToRust) {
                 // Cold message wake: the ping is queued but
                 // no Rust/node is running to replay it, so
@@ -200,14 +208,35 @@ public class GmsPushReceiver extends BroadcastReceiver {
                 || TOPIC_MESSAGE.equals(intent.getStringExtra("topic"));
     }
 
-    private static void raiseForFetchWake(Context context) {
-        raiseRateLimited(context, PREF_LAST_GMS_FETCH_WAKE,
+    private static boolean raiseForFetchWake(Context context) {
+        return raiseRateLimited(context, PREF_LAST_GMS_FETCH_WAKE,
                 FETCH_WAKE_MIN_INTERVAL_MILLIS, false);
     }
 
-    private static void raiseForCallWake(Context context) {
-        raiseRateLimited(context, PREF_LAST_GMS_CALL_WAKE,
+    private static boolean raiseForCallWake(Context context) {
+        return raiseRateLimited(context, PREF_LAST_GMS_CALL_WAKE,
                 CALL_WAKE_MIN_INTERVAL_MILLIS, true);
+    }
+
+    /**
+     * Play services echoes a {@code kid} request id back as a
+     * {@code |ID|<id>|:} prefix on {@code registration_id}
+     * when one was sent (Mastodon strips it the same way);
+     * some GMS/microG builds prefix even without one. The
+     * prefix is not part of the token: storing it verbatim
+     * poisons the shared endpoint (the sender POSTs to
+     * {@code fcm/send/|ID|…} and FCM 404s), so strip it here,
+     * before Rust ever sees the token.
+     */
+    static String stripKidPrefix(String token) {
+        if (token == null || !token.startsWith("|ID|")) {
+            return token;
+        }
+        int separator = token.indexOf("|:", 4);
+        if (separator < 0) {
+            return token;
+        }
+        return token.substring(separator + 2);
     }
 
     /**
@@ -235,23 +264,47 @@ public class GmsPushReceiver extends BroadcastReceiver {
         if (now - last < minIntervalMillis) {
             return false;
         }
+        // Stamp only on an accepted start: a refused FGS start
+        // must not consume the interval and suppress the next
+        // ping's raise (the caller posts the generic fallback
+        // for this one, the retry can still raise).
+        if (!WakeService.start(context, callWake)) {
+            return false;
+        }
         prefs.edit().putLong(prefKey, now).apply();
-        WakeService.start(context, callWake);
         return true;
     }
 
-    private static void postGenericNotification(Context context) {
+    /**
+     * Generic never-silent fallback, shared with
+     * {@link PushReceiver}: tap opens the app, which replays
+     * the queued ping. No content, no sender.
+     */
+    static void postGenericNotification(Context context) {
         NotificationManager manager =
                 context.getSystemService(NotificationManager.class);
         if (manager == null) {
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Cold push: Rust (the usual ensureChannelGroups
+            // caller) may never have run, and a channel
+            // naming a nonexistent group throws — losing
+            // this fallback itself. Ensure first; fall back
+            // to ungrouped if that fails.
+            boolean grouped = CallPlatform.ensureChannelGroups(context);
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID, "Messages", NotificationManager.IMPORTANCE_HIGH);
             channel.setDescription("New AetherMesh messages");
-            channel.setGroup(CallPlatform.GROUP_SYNC);
-            manager.createNotificationChannel(channel);
+            if (grouped) {
+                channel.setGroup(CallPlatform.GROUP_SYNC);
+            }
+            try {
+                manager.createNotificationChannel(channel);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "GMS wake channel creation failed", e);
+                return;
+            }
         }
         Intent launch = context.getPackageManager()
                 .getLaunchIntentForPackage(context.getPackageName());

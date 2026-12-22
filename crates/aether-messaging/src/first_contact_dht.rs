@@ -60,7 +60,9 @@
 //!   garbage into its slots with a newer seq. Garbage fails the
 //!   inner signature/hash checks and is reported `Invalid`, never
 //!   trusted; daily epoch rotation bounds a squat to the current
-//!   epoch and fetch/poll always also tries the previous epoch.
+//!   epoch and fetch/poll covers every epoch a valid record
+//!   can sit in (routine inbox poll: current + previous, with
+//!   an archive sweep over the whole deposit TTL).
 //!   A determined squatter who re-squats every epoch can deny
 //!   this bootstrap path (availability only — never impersonate:
 //!   the identity record must verify against the invite
@@ -69,11 +71,12 @@
 //! - DHT retention is best-effort: records churn out within
 //!   hours. The owner republishes the identity record while
 //!   online; the requester republishes its deposit while the
-//!   request is pending. A deposit whose sender goes offline for
-//!   good and whose recipient returns after the epoch window
-//!   (current + previous day) is gone — the request then needs
-//!   the sender back online, exactly like a Signal prekey fetch
-//!   against a dead server, except there is no server.
+//!   request is pending. A deposit whose sender goes offline
+//!   for good stays fetchable for its whole TTL via the
+//!   archive inbox sweep, as long as storing nodes retain it;
+//!   past the TTL the request needs the sender back online,
+//!   exactly like a Signal prekey fetch against a dead
+//!   server, except there is no server.
 //! - Privacy: publishing an identity record reveals the owner's
 //!   identity keys + endpoint id to anyone who learns the
 //!   fingerprint (they could already confirm presence via
@@ -103,8 +106,9 @@ use zeroize::Zeroizing;
 
 use crate::prekeys::{PrekeyBundle, PrekeyEncapsulation, encapsulate_to_bundle};
 
-/// Slot-key epoch: records rotate daily; fetch/poll tries the
-/// current and previous epoch.
+/// Slot-key epoch: records rotate daily; fetch/poll covers
+/// every epoch a still-valid record can sit in
+/// ([`record_fetch_epochs`]).
 pub const FIRST_CONTACT_EPOCH_MILLIS: u64 = 24 * 60 * 60 * 1000;
 /// Inbox slots per recipient per epoch. A sender's slot is a
 /// deterministic hash of the sender/recipient fingerprint pair,
@@ -197,6 +201,27 @@ pub fn first_contact_epoch(now_millis: u64) -> u64 {
 #[must_use]
 pub fn publish_stamp(caller_now_millis: u64, real_now_millis: u64) -> u64 {
     caller_now_millis.max(real_now_millis)
+}
+
+/// Epochs a fetch must cover for a record family with
+/// `ttl_millis` lifetime, newest first. A record published
+/// in the last millisecond of epoch E stays valid until the
+/// last millisecond of epoch E + ttl/epoch, so fetching
+/// only current + previous epoch made every 2-day-TTL
+/// fingerprint record (identity, membership, revocation)
+/// unreachable for up to a day of its signed life whenever
+/// the owner stayed offline after publishing — the deposit
+/// create then read `RecordNotFound` for a record that was
+/// still valid. The channel descriptor fetch already
+/// covered three epochs for the same reason; this is the
+/// shared rule (deposit archive poll: 7-day TTL, 8 epochs).
+#[must_use]
+pub fn record_fetch_epochs(now_millis: u64, ttl_millis: u64) -> Vec<u64> {
+    let epoch = first_contact_epoch(now_millis);
+    let back = ttl_millis / FIRST_CONTACT_EPOCH_MILLIS;
+    (0..=back)
+        .filter_map(|offset| epoch.checked_sub(offset))
+        .collect()
 }
 
 /// Parse a 64-hex identity fingerprint into its 32 bytes.
@@ -813,7 +838,7 @@ pub async fn publish_identity_record(
 pub enum IdentityRecordFetch {
     /// Verified record (bundle fingerprint == queried fingerprint).
     Found(Box<IdentityRecord>),
-    /// No record in the current or previous epoch.
+    /// No record in any epoch a valid record can sit in.
     NotFound,
     /// Records present but none verified (squatter/expired).
     Invalid,
@@ -822,10 +847,12 @@ pub enum IdentityRecordFetch {
 }
 
 /// Fetch + verify the identity record for `fingerprint_hex`
-/// (current epoch, then previous). This is the prekey fetch a
-/// CGNAT requester runs instead of dialling: the returned
-/// bundle is verified against the invite fingerprint, so a
-/// squatter can deny but never impersonate.
+/// (every epoch a still-valid record can sit in, newest
+/// first — see [`record_fetch_epochs`]). This is the prekey
+/// fetch a CGNAT requester runs instead of dialling: the
+/// returned bundle is verified against the invite
+/// fingerprint, so a squatter can deny but never
+/// impersonate.
 ///
 /// # Errors
 /// Only a malformed fingerprint.
@@ -835,10 +862,9 @@ pub async fn fetch_identity_record(
     now_millis: u64,
     timeout: Duration,
 ) -> Result<IdentityRecordFetch> {
-    let epoch = first_contact_epoch(now_millis);
     let mut saw_invalid = false;
     let mut saw_timeout = false;
-    for candidate in [epoch, epoch.saturating_sub(1)] {
+    for candidate in record_fetch_epochs(now_millis, IDENTITY_RECORD_TTL_MILLIS) {
         match fetch_chunked(
             dht,
             fingerprint_hex,
@@ -859,9 +885,6 @@ pub async fn fetch_identity_record(
             ChunkedFetch::NotFound => {}
             ChunkedFetch::Invalid(_) => saw_invalid = true, // urgent-rx
             ChunkedFetch::TimedOut => saw_timeout = true,
-        }
-        if candidate == 0 {
-            break;
         }
     }
     Ok(if saw_invalid {
@@ -975,12 +998,20 @@ pub struct SealedDeposit {
 
 /// Inbox slot for a sender→recipient pair: deterministic, so a
 /// sender's retries/republishes overwrite its own slot and
-/// distinct senders spread across slots.
+/// distinct senders spread across slots. Fingerprints are
+/// canonicalised (trim + lowercase, exactly as
+/// `fingerprint_bytes` parses them for the slot keys)
+/// before hashing: a non-canonical spelling from an invite
+/// pin, username claim or membership list must land in the
+/// same slot as the canonical fingerprint, or one sender
+/// phase-locks two slots and its retries stop overwriting
+/// its own deposit. Canonical inputs hash identically to
+/// before, so existing deposits keep their slot.
 #[must_use]
 pub fn inbox_slot(sender_fingerprint: &str, recipient_fingerprint: &str) -> u8 {
     let mut material = Vec::with_capacity(64);
-    material.extend_from_slice(sender_fingerprint.as_bytes());
-    material.extend_from_slice(recipient_fingerprint.as_bytes());
+    material.extend_from_slice(sender_fingerprint.trim().to_ascii_lowercase().as_bytes());
+    material.extend_from_slice(recipient_fingerprint.trim().to_ascii_lowercase().as_bytes());
     let hash = blake3::derive_key("aether first contact inbox slot v1", &material);
     hash[0] % INBOX_SLOTS
 }
@@ -1382,7 +1413,11 @@ pub fn unseal_deposit(
 /// newer seq.
 ///
 /// # Errors
-/// Bad recipient fingerprint or DHT transport failure.
+/// Bad recipient fingerprint, a slot outside
+/// `0..INBOX_SLOTS` (the recipient only ever polls those;
+/// publishing elsewhere would store a deposit nobody can
+/// fetch while reporting success), or DHT transport
+/// failure.
 pub async fn publish_deposit(
     dht: &dyn DhtRecordStore,
     recipient_fingerprint: &str,
@@ -1390,6 +1425,11 @@ pub async fn publish_deposit(
     deposit: &SealedDeposit,
     now_millis: u64,
 ) -> Result<RecordReceipt> {
+    if slot >= INBOX_SLOTS {
+        return Err(invalid(format!(
+            "inbox slot {slot} out of range 0..{INBOX_SLOTS}"
+        )));
+    }
     let stamp = publish_stamp(now_millis, crate::now_millis());
     publish_chunked(
         dht,
@@ -1979,5 +2019,115 @@ mod tests {
         // Caller ahead (skew / explicit future stamp): kept.
         assert_eq!(publish_stamp(2_000, 1_000), 2_000);
         assert_eq!(publish_stamp(1_500, 1_500), 1_500);
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn slice7_record_fetch_epochs_cover_whole_ttl() {
+        // 2-day TTL, 1-day epochs: published in the last
+        // millisecond of epoch E, valid until the last
+        // millisecond of E+2 — the fetch window at E+2 must
+        // still reach E (current+previous missed it).
+        let epoch = 20_000u64;
+        let fetch_now = (epoch + 2) * FIRST_CONTACT_EPOCH_MILLIS + FIRST_CONTACT_EPOCH_MILLIS - 1;
+        assert_eq!(
+            record_fetch_epochs(fetch_now, IDENTITY_RECORD_TTL_MILLIS),
+            vec![epoch + 2, epoch + 1, epoch]
+        );
+        // Deposit TTL window matches the archive poll.
+        assert_eq!(
+            record_fetch_epochs(fetch_now, DEPOSIT_TTL_MILLIS),
+            inbox_poll_epochs(fetch_now, true)
+        );
+        // Epoch 0/1 never underflow or repeat.
+        assert_eq!(record_fetch_epochs(0, IDENTITY_RECORD_TTL_MILLIS), vec![0]);
+        assert_eq!(
+            record_fetch_epochs(FIRST_CONTACT_EPOCH_MILLIS, IDENTITY_RECORD_TTL_MILLIS),
+            vec![1, 0]
+        );
+    }
+
+    #[test]
+    fn slice7_identity_record_fetchable_for_whole_ttl_and_any_fingerprint_spelling() {
+        block_on(async {
+            use aether_p2p::FakeDhtStore;
+            let store = FakeDhtStore::new();
+            let owner = Identity::generate();
+            let (_prekeys, bundle) = signed_only_bundle(&owner);
+            // Publish in the last second of an epoch; fetch
+            // two epochs later, one second before the signed
+            // expiry, owner offline the whole time. The old
+            // current+previous window read NotFound here and
+            // the deposit create never happened.
+            let late = (NOW / FIRST_CONTACT_EPOCH_MILLIS + 1) * FIRST_CONTACT_EPOCH_MILLIS - 1_000;
+            let receipt = publish_identity_record(&store, &owner, &bundle, "endpoint-abc", late)
+                .await
+                .unwrap();
+            assert!(receipt.stored_at > 0);
+            let fetch_now = late + IDENTITY_RECORD_TTL_MILLIS - 1_000;
+            assert_eq!(
+                first_contact_epoch(fetch_now),
+                first_contact_epoch(late) + 2
+            );
+            // Non-canonical fingerprint spelling (uppercase
+            // invite pin / membership pointer) addresses the
+            // same slots and verifies the same bundle.
+            let fetched = fetch_identity_record(
+                &store,
+                &owner.fingerprint().to_ascii_uppercase(),
+                fetch_now,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let IdentityRecordFetch::Found(record) = fetched else {
+                panic!("identity record inside its TTL must stay fetchable, got {fetched:?}");
+            };
+            assert_eq!(record.endpoint_id, "endpoint-abc");
+            assert_eq!(record.bundle.fingerprint(), owner.fingerprint());
+        });
+    }
+
+    #[test]
+    fn slice7_inbox_slot_canonicalises_fingerprints() {
+        let a = Identity::generate().fingerprint();
+        let b = Identity::generate().fingerprint();
+        assert_eq!(
+            inbox_slot(&a, &b),
+            inbox_slot(&a.to_ascii_uppercase(), &format!(" {b} "))
+        );
+        assert_eq!(inbox_slot(&a, &b), inbox_slot(&a, &b));
+    }
+
+    #[test]
+    fn slice7_publish_deposit_refuses_unpolled_slot() {
+        block_on(async {
+            use aether_p2p::FakeDhtStore;
+            let store = FakeDhtStore::new();
+            let recipient = Identity::generate();
+            let deposit = SealedDeposit {
+                payload: vec![7u8; 64],
+                deposit_id: [7u8; 32],
+                created_millis: NOW,
+                expires_millis: NOW + DEPOSIT_TTL_MILLIS,
+            };
+            // Slot == INBOX_SLOTS is never polled: refuse
+            // before any put instead of storing a deposit
+            // nobody can fetch and reporting success.
+            assert!(
+                publish_deposit(&store, &recipient.fingerprint(), INBOX_SLOTS, &deposit, NOW)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.stats().puts, 0);
+            assert_eq!(store.record_count(), 0);
+        });
     }
 }

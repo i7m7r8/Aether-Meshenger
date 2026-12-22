@@ -39,6 +39,15 @@
     <!-- Install-time (normal) permissions: granted at install, the app
          needs them from first launch for P2P networking. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- GMS WebPush wake receiver (org.aether.GmsPushReceiver):
+         Play services only registers/delivers c2dm pushes to
+         apps holding this permission (the FCM manifest merger
+         and the Mastodon app both declare it). Normal
+         permission defined by Play services; without it the
+         REGISTER intent can be silently refused and a killed
+         app is never woken. Mirrored in Cargo.toml
+         [package.metadata.android]. -->
+    <uses-permission android:name="com.google.android.c2dm.permission.RECEIVE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- Call audio routing needs this: AudioManager.setMode /

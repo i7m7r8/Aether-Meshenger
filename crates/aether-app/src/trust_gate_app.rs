@@ -92,49 +92,145 @@ fn canonical(state: &AppState, peer_id: &str) -> String {
     state.session.canonical_identity(peer_id)
 }
 
+/// The store-derived inputs [`level`] merges, loaded once.
+/// ANR slice A: the chat-list refresh derived a trust label
+/// per row, and every derivation reloaded the trust book,
+/// reloaded the safety-alert book twice, and re-read contact
+/// rows — O(rows × books) encrypted-store decrypts on the UI
+/// thread at startup. A snapshot loads each book once for
+/// the whole list; [`level`] builds a one-peer snapshot so
+/// both paths share the exact derivation below.
+struct LevelSnapshot {
+    book: TrustBook,
+    alerts: std::collections::HashMap<String, safety_change_app::SafetyChangeAlert>,
+    /// peer id -> (blocked, verified)
+    contacts: std::collections::HashMap<String, (bool, bool)>,
+}
+
+impl LevelSnapshot {
+    fn load_all(state: &AppState) -> Self {
+        Self {
+            book: load_book(state),
+            alerts: safety_change_app::load_book(&state.store),
+            contacts: state
+                .store
+                .list_contacts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|contact| (contact.peer_id.clone(), (contact.blocked, contact.verified)))
+                .collect(),
+        }
+    }
+
+    /// One-peer snapshot for [`level`]: only the rows the
+    /// derivation can name (peer, identity, and the
+    /// identity's canonical form `is_blocked` would chase).
+    fn load_for(state: &AppState, peer_id: &str, identity: &str) -> Self {
+        let mut contacts = std::collections::HashMap::new();
+        for id in [peer_id, identity, &canonical(state, identity)] {
+            if let Ok(Some(contact)) = state.store.get_contact(id) {
+                contacts.insert(contact.peer_id.clone(), (contact.blocked, contact.verified));
+            }
+        }
+        Self {
+            book: load_book(state),
+            alerts: safety_change_app::load_book(&state.store),
+            contacts,
+        }
+    }
+
+    fn blocked(&self, peer_id: &str) -> bool {
+        self.contacts
+            .get(peer_id)
+            .is_some_and(|(blocked, _)| *blocked)
+    }
+}
+
 /// The one trust level every gate reads. See module docs for
 /// the derivation rules; order matters — Blocked and Changed
 /// (fail-closed) outrank everything else.
 #[must_use]
 pub fn level(state: &AppState, peer_id: &str) -> TrustLevel {
     let identity = canonical(state, peer_id);
+    // Fast path preserved: a blocked row answers without
+    // loading either book, exactly as before.
     if is_blocked(state, peer_id) || is_blocked(state, &identity) {
         return TrustLevel::Blocked;
     }
-    let book = load_book(state);
-    let recorded = book.level(&identity);
+    let snapshot = LevelSnapshot::load_for(state, peer_id, &identity);
+    level_from(state, peer_id, &identity, &snapshot)
+}
+
+/// Trust labels for many peers from one snapshot (chat-list
+/// rows). Empty label for ourselves / empty id, matching
+/// [`row_label`].
+#[must_use]
+pub fn row_labels(
+    state: &AppState,
+    peer_ids: &[String],
+    bn: bool,
+) -> std::collections::HashMap<String, String> {
+    let snapshot = LevelSnapshot::load_all(state);
+    peer_ids
+        .iter()
+        .map(|peer_id| {
+            let label = if peer_id.is_empty() || peer_id == &state.local_peer_id {
+                String::new()
+            } else {
+                let identity = canonical(state, peer_id);
+                level_label(level_from(state, peer_id, &identity, &snapshot), bn).to_string()
+            };
+            (peer_id.clone(), label)
+        })
+        .collect()
+}
+
+fn level_from(
+    state: &AppState,
+    peer_id: &str,
+    identity: &str,
+    snapshot: &LevelSnapshot,
+) -> TrustLevel {
+    if snapshot.blocked(peer_id)
+        || snapshot.blocked(identity)
+        || snapshot.blocked(&canonical(state, identity))
+    {
+        return TrustLevel::Blocked;
+    }
+    let book = &snapshot.book;
+    let recorded = book.level(identity);
     if recorded == TrustLevel::Blocked {
         return TrustLevel::Blocked;
     }
     // Identity change: an Accepted safety-change alert means
     // the keys now in use are not the keys that were
     // accepted. Gate until re-verified/acknowledged.
-    let changed_alert = safety_change_app::alert_for(&state.store, &identity)
-        .is_some_and(|alert| alert.kind == safety_change_app::SafetyChangeKind::Accepted)
-        || safety_change_app::alert_for(&state.store, peer_id)
-            .is_some_and(|alert| alert.kind == safety_change_app::SafetyChangeKind::Accepted);
+    let changed_alert = [identity, peer_id].iter().any(|id| {
+        snapshot
+            .alerts
+            .get(*id)
+            .is_some_and(|alert| alert.kind == safety_change_app::SafetyChangeKind::Accepted)
+    });
     if changed_alert || recorded == TrustLevel::Changed {
         return TrustLevel::Changed;
     }
     // slice4: removal tombstone beats a stale accepted
     // contact-book entry (merge CRDT).
-    if book.contact_tombstoned(&identity) {
+    if book.contact_tombstoned(identity) {
         return TrustLevel::Unknown;
     }
     let contact_state = state
         .contact_book
         .lock()
         .ok()
-        .and_then(|book| book.state(&identity).or_else(|| book.state(peer_id)));
+        .and_then(|book| book.state(identity).or_else(|| book.state(peer_id)));
     match contact_state {
         Some(ContactState::Accepted) => {
             let verified = recorded == TrustLevel::Verified
-                || state
-                    .store
-                    .get_contact(&identity)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|contact| contact.verified);
+                || snapshot
+                    .contacts
+                    .get(identity)
+                    .is_some_and(|(_, verified)| *verified);
             if verified {
                 TrustLevel::Verified
             } else {
@@ -2125,6 +2221,78 @@ mod unban_device_peer_tests {
             load_book(&state)
                 .records()
                 .any(|record| record.unbanned_devices.contains_key(peer))
+        );
+    }
+}
+
+#[cfg(test)]
+mod row_labels_snapshot_tests {
+    use super::{row_label, row_labels};
+    use crate::tests::{temp_dir, test_state};
+
+    // ANR slice A replay: the snapshot labels the chat list
+    // paints must equal the per-row derivation they replaced,
+    // for every level the first frame can show.
+    #[test]
+    fn row_labels_match_per_row_labels() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let contact =
+            |peer_id: &str, blocked: bool, verified: bool| aether_store::records::ContactRecord {
+                peer_id: peer_id.to_string(),
+                display_name: peer_id.to_string(),
+                safety_number: None,
+                verified,
+                blocked,
+                push_endpoint: None,
+                created_millis: 1,
+            };
+        state
+            .store
+            .put_contact(&contact("blocked-peer", true, false))
+            .unwrap();
+        state
+            .store
+            .put_contact(&contact("verified-peer", false, true))
+            .unwrap();
+        // Accepted safety-change alert => Changed, fail-closed.
+        assert!(crate::safety_change_app::record_alert(
+            &state.store,
+            crate::safety_change_app::SafetyChangeAlert {
+                peer_id: "changed-peer".to_string(),
+                old_safety_number: "111".to_string(),
+                new_safety_number: "222".to_string(),
+                was_verified: true,
+                kind: crate::safety_change_app::SafetyChangeKind::Accepted,
+                signed_rotation: false,
+                detected_millis: 2,
+            },
+        ));
+        let peers: Vec<String> = [
+            "unknown-peer",
+            "blocked-peer",
+            "verified-peer",
+            "changed-peer",
+            "",
+            state.local_peer_id.as_str(),
+        ]
+        .iter()
+        .map(|peer| peer.to_string())
+        .collect();
+        for bn in [false, true] {
+            let snapshot = row_labels(&state, &peers, bn);
+            for peer in &peers {
+                assert_eq!(
+                    snapshot.get(peer).map(String::as_str),
+                    Some(row_label(&state, peer, bn).as_str()),
+                    "peer {peer} bn={bn}"
+                );
+            }
+        }
+        assert_eq!(row_labels(&state, &peers, false)["blocked-peer"], "Blocked");
+        assert_eq!(
+            row_labels(&state, &peers, false)["changed-peer"],
+            "Identity changed"
         );
     }
 }

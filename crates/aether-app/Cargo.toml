@@ -217,6 +217,9 @@ target_sdk_version = 37
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
+# GMS WebPush wake receiver: mirrors AndroidManifest.xml.
+[[package.metadata.android.uses_permission]]
+name = "com.google.android.c2dm.permission.RECEIVE"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_NETWORK_STATE"
 [[package.metadata.android.uses_permission]]

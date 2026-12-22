@@ -181,7 +181,17 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                     intent.getStringExtra(PushNotifications.EXTRA_CONVERSATION_ID);
             peerId = peerId == null ? "" : peerId;
             convId = convId == null ? "" : convId;
-            if (peerId.isEmpty()) {
+            if (peerId.isEmpty() || convId.isEmpty()) {
+                // Malformed action (no requester / conversation
+                // to settle): Rust can never act on it, so take
+                // the dead buttons out of the shade instead of
+                // leaving a notification whose Accept / Decline
+                // silently do nothing on every tap.
+                if (!convId.isEmpty()) {
+                    PushNotifications.cancelContactRequestNotification(
+                            context, convId);
+                }
+                Log.w(TAG, "contact action without peer/conversation; dropped");
                 return;
             }
             boolean accept = ACTION_ACCEPT_CONTACT.equals(intent.getAction());

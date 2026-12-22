@@ -8,10 +8,11 @@
 //! ids with revocation times, published under its own epoch
 //! slot (first-contact `Devices` kind, slot 1 — membership
 //! is slot 0) derived from the identity fingerprint, daily
-//! epoch rotation, current + previous epoch fetch, exactly
-//! like the first-contact records. Slot keys are publicly
-//! derivable; authenticity is the inner hybrid signature
-//! bound to the fingerprint, so a squatter can deny but
+//! epoch rotation, fetch covering every epoch a valid list
+//! can sit in, exactly like the first-contact records. Slot
+//! keys are publicly derivable; authenticity is the inner
+//! hybrid signature bound to the fingerprint, so a squatter
+//! can deny but
 //! never impersonate or un-revoke.
 //!
 //! Mandatory fetch-verify before peer device fan-out: a
@@ -40,11 +41,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::first_contact_dht::{
     ChunkedFetch, FIRST_CONTACT_MAX_SKEW_MILLIS, FirstContactError, FirstContactRecordKind, Result,
-    fetch_chunked, first_contact_epoch, publish_chunked,
+    fetch_chunked, first_contact_epoch, publish_chunked, publish_stamp, record_fetch_epochs,
 };
 
 /// Revocation record lifetime cap; owner republishes while
-/// online, fetch also tries the previous epoch.
+/// online, fetch covers every epoch a valid list can sit
+/// in (see `record_fetch_epochs`).
 pub const REVOCATION_LIST_TTL_MILLIS: u64 = 2 * 24 * 60 * 60 * 1000;
 /// How long a fetched+verified list may authorise fan-out
 /// before a mandatory re-fetch. Short: revocation is the
@@ -260,7 +262,7 @@ pub fn parse_revocation_list(
         at += 8;
     }
     let list = RevocationList {
-        fingerprint: fingerprint.to_ascii_lowercase(),
+        fingerprint: fingerprint.trim().to_ascii_lowercase(),
         seq,
         revoked,
         created_millis,
@@ -294,16 +296,21 @@ pub async fn publish_revocation_list(
     now_millis: u64,
 ) -> Result<RecordReceipt> {
     let payload = build_revocation_list(identity, seq, entries, now_millis)?;
+    // Epoch + seq from the publish stamp, exactly like the
+    // identity record / deposit: a round that started before
+    // midnight must not publish into yesterday's epoch with
+    // a stale seq that loses to the copy already there.
+    let stamp = publish_stamp(now_millis, crate::now_millis());
     publish_chunked(
         dht,
         &identity.fingerprint(),
         FirstContactRecordKind::Devices,
         REVOCATION_SLOT,
-        first_contact_epoch(now_millis),
+        first_contact_epoch(stamp),
         &payload,
         now_millis,
         now_millis.saturating_add(REVOCATION_LIST_TTL_MILLIS),
-        now_millis,
+        stamp,
     )
     .await
 }
@@ -313,8 +320,9 @@ pub async fn publish_revocation_list(
 pub enum RevocationFetch {
     /// Verified list (signature + fingerprint + freshness).
     Found(RevocationList),
-    /// DHT answered: no record in either epoch. This is a
-    /// positive "nothing published" answer, distinct from a
+    /// DHT answered: no record in any TTL-window epoch. This
+    /// is a positive "nothing published" answer, distinct
+    /// from a
     /// timeout — the caller may treat it as an empty list
     /// for the cache TTL, never as proof forever.
     NotFound,
@@ -336,8 +344,8 @@ pub enum RevocationFetch {
     TimedOut,
 }
 
-/// Fetch + verify a peer's revocation list, current epoch
-/// then previous.
+/// Fetch + verify a peer's revocation list across every
+/// epoch a valid list can sit in.
 ///
 /// # Errors
 /// Only a malformed fingerprint.
@@ -348,11 +356,12 @@ pub async fn fetch_revocation_list(
     now_millis: u64,
     timeout: Duration,
 ) -> Result<RevocationFetch> {
-    // slice4 R1 P0-3: fetch BOTH epochs and take the
-    // highest sequence — returning the first found let an
-    // older-epoch (or squatted current-epoch) empty list
-    // roll back a newer revocation.
-    let epoch = first_contact_epoch(now_millis);
+    // slice4 R1 P0-3: fetch every epoch in the TTL window
+    // and take the highest sequence — returning the first
+    // found let an older-epoch (or squatted current-epoch)
+    // empty list roll back a newer revocation; and a 2-day
+    // TTL list published late in epoch E is still valid in
+    // E+2, past a current+previous window.
     let mut saw_invalid = false;
     let mut saw_timeout = false;
     // slice4: equal-seq different-content across epochs is
@@ -360,7 +369,7 @@ pub async fn fetch_revocation_list(
     // refuse both copies instead of first-epoch-wins.
     let mut conflict: Option<(u64, Vec<RevokedEntry>)> = None;
     let mut best: Option<RevocationList> = None;
-    for candidate in [epoch, epoch.saturating_sub(1)] {
+    for candidate in record_fetch_epochs(now_millis, REVOCATION_LIST_TTL_MILLIS) {
         match fetch_chunked(
             dht,
             fingerprint,
@@ -410,9 +419,6 @@ pub async fn fetch_revocation_list(
             ChunkedFetch::NotFound => {}
             ChunkedFetch::Invalid(_) => saw_invalid = true, // urgent-rx
             ChunkedFetch::TimedOut => saw_timeout = true,
-        }
-        if candidate == 0 {
-            break;
         }
     }
     Ok(revocation_fetch_outcome(

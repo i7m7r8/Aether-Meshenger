@@ -54,9 +54,12 @@
 //! fetch that never ran). `DIAL_FAILED` alone is
 //! dishonest when the deposit is not active/eligible, so
 //! with nothing recorded the chip derives the deposit
-//! stage from observed facts (no fingerprint / deposit
-//! active-suppressed / not published) — see
-//! `chip_suffix_observed`. No-fingerprint and
+//! stage from observed facts (no fingerprint / DHT off /
+//! deposit active-suppressed / not published), and a
+//! recorded stage contradicted by those facts (fresh
+//! invite landed, DHT re-enabled, suppression window
+//! ended) yields to the observed truth — see
+//! `chip_suffix_observed` / `derive_deposit`. No-fingerprint and
 //! record-not-found carry a fresh-invite CTA: Send-now
 //! event-drives the deposit, but it cannot invent a
 //! fingerprint or a peer record.
@@ -180,16 +183,17 @@ pub(crate) enum SessionBlocker {
     /// Identity-record fetch timed out (clean timeout,
     /// distinct from not-found and from a fetch error).
     RecordTimeout,
-    /// A published deposit is awaiting its Respond and
-    /// direct initiation is paused so it cannot overwrite
-    /// the pending handshake (suppression window). The
+    /// A pending deposit (created; a confirmed store is
+    /// `DepositWaitingResponse`, not this) pauses direct
+    /// initiation so it cannot overwrite the pending
+    /// handshake (suppression window). The
     /// dial code beside it is stale by design; the chip
     /// shows this stage plus when dial retry resumes.
     DepositSuppressed,
     /// No live published deposit is known: the deposit
     /// has not been published (yet) this boot — drive not
-    /// run, throttled, DHT off, or persisted copy never
-    /// stored. Recorded at the skip site when known;
+    /// run, throttled, or persisted copy never stored
+    /// (DHT off / no fingerprint derive their own codes). Recorded at the skip site when known;
     /// otherwise the chip derives it from observed facts
     /// (fingerprint present, deposit not active, nothing
     /// recorded) rather than showing DIAL_FAILED alone.
@@ -397,6 +401,26 @@ pub(crate) fn record_deposit(peer_id: &str, stage: SessionBlocker) {
 pub(crate) fn record_deposit_retry(peer_id: &str, stage: SessionBlocker, retry_at: u64) {
     debug_assert!(stage.is_deposit_stage());
     record_at(peer_id, stage, now_millis(), Some(retry_at), None);
+}
+
+/// Record `DEPOSIT_SUPPRESSED` (dial paused for a pending
+/// deposit) without erasing the exact deposit stage.
+/// Suppression starts at deposit *creation*, before any
+/// confirmed store, so a dial-skip site that recorded it
+/// unconditionally overwrote `DEPOSIT_PUT_FAILED` /
+/// `RECORD_NOT_FOUND` / `DEPOSIT_WAITING_RESPONSE` with a
+/// stage whose copy read as if a DHT copy existed. Only an
+/// empty slot, a stale `DEPOSIT_UNPUBLISHED`, or an earlier
+/// suppression (refresh its retry time) is replaced; every
+/// exact stage stands.
+pub(crate) fn record_deposit_suppressed(peer_id: &str, retry_at: u64) {
+    let current = current_deposit(peer_id).map(|recorded| recorded.blocker);
+    if matches!(
+        current,
+        None | Some(SessionBlocker::DepositSuppressed | SessionBlocker::DepositUnpublished)
+    ) {
+        record_deposit_retry(peer_id, SessionBlocker::DepositSuppressed, retry_at);
+    }
 }
 
 /// urgent-sender-finish2 pure precedence: may `incoming`
@@ -676,11 +700,32 @@ fn select(
     }
 }
 
+/// A `DEPOSIT_PUBLISHING` record older than this with no
+/// active deposit is stale: the publish round ended (its
+/// outcome recorder was lost / the claim was released) and
+/// claiming "publishing" hours later is false. Matches the
+/// 30 min suppression window in `first_contact_app`.
+const PUBLISHING_STALE_MILLIS: u64 = 30 * 60 * 1_000;
+
 /// Derive the deposit stage from facts the chip can
-/// observe right now, when the deposit path has recorded
-/// nothing this boot. Every arm is an observed fact, not
-/// a guess; age is unknown (`at: None` via `derived`)
-/// and never fabricated.
+/// observe right now. A recorded stage is an exact
+/// observation *at its record time*; when a fact the chip
+/// can observe now contradicts it, the observed fact wins
+/// (age unknown, never fabricated) instead of the chip
+/// repeating a stage that stopped being true:
+/// - `DEPOSIT_NO_FINGERPRINT` after a fresh invite landed
+///   (fingerprint now held) must not keep the CTA up;
+/// - `DHT_OFF` after DHT discovery was re-enabled, and
+///   conversely a deposit failure recorded before DHT was
+///   switched off must not hide the current root cause;
+/// - `DEPOSIT_SUPPRESSED` after the suppression window
+///   ended (dial is no longer paused; recreation is due);
+/// - `DEPOSIT_UNPUBLISHED` / ineligible recordings while a
+///   deposit is in fact active (pending, dial paused);
+/// - stale `DEPOSIT_PUBLISHING` (see above).
+/// `DEPOSIT_WAITING_RESPONSE` is exempt: a copy stored on
+/// the DHT stays stored whatever local fingerprint/DHT
+/// settings do afterwards, and its age is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Derived {
     Recorded(Recorded),
@@ -693,28 +738,90 @@ fn derive_deposit(
     recorded: Option<Recorded>,
     deposit_active: bool,
     has_fingerprint: bool,
+    dht_enabled: bool,
+    now: u64,
 ) -> Option<Derived> {
+    use SessionBlocker as B;
+    // The stage that is true *now* when no deposit is
+    // active, from observed eligibility facts alone.
+    let idle_stage = if !has_fingerprint {
+        B::DepositNoFingerprint
+    } else if !dht_enabled {
+        B::DepositDhtOff
+    } else {
+        B::DepositUnpublished
+    };
     if let Some(recorded) = recorded {
+        let stage = recorded.blocker;
+        if stage == B::DepositWaitingResponse {
+            return Some(Derived::Recorded(recorded));
+        }
+        if deposit_active
+            && matches!(
+                stage,
+                B::DepositNoFingerprint | B::DepositDhtOff | B::DepositUnpublished
+            )
+        {
+            // A deposit is pending and pausing the dial;
+            // the ineligible/unpublished record predates it.
+            return Some(Derived::Observed(B::DepositSuppressed));
+        }
+        if !deposit_active {
+            if stage == B::DepositSuppressed
+                || (stage == B::DepositNoFingerprint && has_fingerprint)
+                || (stage == B::DepositDhtOff && dht_enabled)
+                || (stage == B::DepositPublishing
+                    && now.saturating_sub(recorded.at) >= PUBLISHING_STALE_MILLIS)
+            {
+                // A derived "unpublished" must not nag over
+                // a direct handshake genuinely in flight:
+                // deposit absence is not its blocker.
+                if idle_stage == B::DepositUnpublished
+                    && matches!(
+                        session.map(|recorded| recorded.blocker),
+                        Some(B::HandshakeWaiting | B::ContactPending)
+                    )
+                {
+                    return None;
+                }
+                return Some(Derived::Observed(idle_stage));
+            }
+            // Current root cause beats an older exact
+            // failure: with no fingerprint held / DHT off
+            // the deposit cannot run at all now, whatever
+            // it failed with before. A fresh publish still
+            // in flight is exempt — it is happening now,
+            // and its outcome recorder will name the result.
+            if stage != B::DepositPublishing
+                && idle_stage != B::DepositUnpublished
+                && stage != idle_stage
+            {
+                return Some(Derived::Observed(idle_stage));
+            }
+        }
         return Some(Derived::Recorded(recorded));
+    }
+    if deposit_active {
+        // Pending deposit (created, maybe not stored yet);
+        // direct initiation is suppressed (<=30 min
+        // window), so the dial code beside it is stale by
+        // design. Never claimed as "on DHT" here.
+        return Some(Derived::Observed(B::DepositSuppressed));
     }
     if !has_fingerprint {
         // Deposit cannot run at all: say exactly why.
-        return Some(Derived::Observed(SessionBlocker::DepositNoFingerprint));
-    }
-    if deposit_active {
-        // Published deposit awaiting Respond; direct
-        // initiation is suppressed (<=30 min window), so
-        // the dial code beside it is stale by design.
-        return Some(Derived::Observed(SessionBlocker::DepositSuppressed));
+        return Some(Derived::Observed(B::DepositNoFingerprint));
     }
     match session.map(|recorded| recorded.blocker) {
         // Direct path genuinely in progress / accepted
         // pending: deposit absence is not the blocker.
-        Some(SessionBlocker::HandshakeWaiting | SessionBlocker::ContactPending) => None,
+        Some(B::HandshakeWaiting | B::ContactPending) => None,
         // Dial path failed (or node down, or nothing tried
         // yet) and no live deposit exists: the deposit not
-        // running is itself the missing half of the story.
-        _ => Some(Derived::Observed(SessionBlocker::DepositUnpublished)),
+        // running is itself the missing half of the story
+        // — `DHT_OFF` when that is the observed reason,
+        // never a bare `DEPOSIT_UNPUBLISHED`.
+        _ => Some(Derived::Observed(idle_stage)),
     }
 }
 
@@ -794,6 +901,7 @@ fn suffix_observed(
         None,
         deposit_active,
         has_fingerprint,
+        true,
         now,
         bn,
     )
@@ -810,10 +918,18 @@ fn suffix_all(
     relay: Option<Recorded>,
     deposit_active: bool,
     has_fingerprint: bool,
+    dht_enabled: bool,
     now: u64,
     bn: bool,
 ) -> String {
-    let deposit = derive_deposit(session, recorded_deposit, deposit_active, has_fingerprint);
+    let deposit = derive_deposit(
+        session,
+        recorded_deposit,
+        deposit_active,
+        has_fingerprint,
+        dht_enabled,
+        now,
+    );
     // Normalize derived stages into Recorded with at=now
     // only for selection; rendering drops the fake age.
     let deposit_recorded = deposit.map(|derived| match derived {
@@ -893,6 +1009,7 @@ pub(crate) fn chip_suffix_observed(
     bn: bool,
     deposit_active: bool,
     has_fingerprint: bool,
+    dht_enabled: bool,
 ) -> String {
     let (session, deposit, relay) = registry()
         .lock()
@@ -909,6 +1026,7 @@ pub(crate) fn chip_suffix_observed(
         relay,
         deposit_active,
         has_fingerprint,
+        dht_enabled,
         now_millis(),
         bn,
     )
@@ -920,6 +1038,7 @@ pub(crate) fn deposit_stage_shown(
     peer_id: &str,
     deposit_active: bool,
     has_fingerprint: bool,
+    dht_enabled: bool,
 ) -> bool {
     let session = registry()
         .lock()
@@ -930,6 +1049,8 @@ pub(crate) fn deposit_stage_shown(
         current_deposit(peer_id),
         deposit_active,
         has_fingerprint,
+        dht_enabled,
+        now_millis(),
     )
     .is_some()
 }
@@ -1099,7 +1220,7 @@ mod tests {
         });
         assert_eq!(
             suffix_observed(session, deposit, true, true, at + 31 * 60_000, false),
-            "DEPOSIT_SUPPRESSED — deposit on DHT, dial paused (30 min ago) \
+            "DEPOSIT_SUPPRESSED — deposit pending, dial paused (30 min ago) \
  · retry in 12 min · HANDSHAKE_DIAL_FAILED (31 min ago)"
         );
         // Derived from deposit_active alone (nothing
@@ -1107,7 +1228,7 @@ mod tests {
         // fabricated age.
         assert_eq!(
             suffix_observed(session, None, true, true, at + 31 * 60_000, false),
-            "DEPOSIT_SUPPRESSED — deposit on DHT, dial paused \
+            "DEPOSIT_SUPPRESSED — deposit pending, dial paused \
  · retry within 30 min · HANDSHAKE_DIAL_FAILED (31 min ago)"
         );
         // Retry time passed: stated, not a negative timer.
@@ -1275,7 +1396,7 @@ mod tests {
             current_relay(peer).map(|r| (r.blocker, r.relay_counts)),
             Some((SessionBlocker::RelayTargetOffline, Some((3, 0))))
         );
-        let chip = chip_suffix_observed(peer, false, false, true);
+        let chip = chip_suffix_observed(peer, false, false, true, true);
         assert!(chip.contains("DEPOSIT_PUT_FAILED"), "{chip}");
         assert!(chip.contains("HANDSHAKE_DIAL_FAILED"), "{chip}");
         assert!(
@@ -1283,7 +1404,7 @@ mod tests {
             "{chip}"
         );
         assert!(chip.contains("retry in 2 min"), "{chip}");
-        let chip_bn = chip_suffix_observed(peer, true, false, true);
+        let chip_bn = chip_suffix_observed(peer, true, false, true, true);
         assert!(chip_bn.contains("জানা ৩, ranked ০"), "{chip_bn}");
         // A later successful handshake clears only relay.
         record(peer, SessionBlocker::HandshakeWaiting);
@@ -1441,6 +1562,186 @@ mod tests {
             ),
             "DHT_OFF — Settings-এ DHT discovery বন্ধ (৯ সেকেন্ড আগে)"
         );
+    }
+
+    #[test]
+    fn recorded_stage_yields_to_contradicting_observed_facts() {
+        let at = 1_000_000;
+        let rec = |stage| Some(Recorded::new(stage, at));
+        // Suppression window ended: dial is no longer
+        // paused, so no DEPOSIT_SUPPRESSED / retry-due lie.
+        let suppressed = Some(Recorded {
+            blocker: SessionBlocker::DepositSuppressed,
+            at,
+            retry_at: Some(at + 60_000),
+            relay_counts: None,
+        });
+        assert_eq!(
+            suffix_observed(None, suppressed, false, true, at + 3_600_000, false),
+            "DEPOSIT_UNPUBLISHED — deposit not published yet"
+        );
+        // Fresh invite landed: no-fingerprint record and
+        // its CTA must not outlive the fingerprint.
+        assert_eq!(
+            suffix_observed(
+                None,
+                rec(SessionBlocker::DepositNoFingerprint),
+                false,
+                true,
+                at + 9_000,
+                false
+            ),
+            "DEPOSIT_UNPUBLISHED — deposit not published yet"
+        );
+        // Deposit active contradicts unpublished/ineligible
+        // records: pending + dial paused, never "on DHT".
+        for stage in [
+            SessionBlocker::DepositUnpublished,
+            SessionBlocker::DepositNoFingerprint,
+            SessionBlocker::DepositDhtOff,
+        ] {
+            let text = suffix_observed(None, rec(stage), true, true, at + 9_000, false);
+            assert!(
+                text.starts_with("DEPOSIT_SUPPRESSED — deposit pending, dial paused"),
+                "{stage:?}: {text}"
+            );
+            assert!(!text.contains("on DHT"), "{text}");
+        }
+        // Stale publishing with no active deposit is not
+        // still publishing; a fresh one is.
+        assert_eq!(
+            suffix_observed(
+                None,
+                rec(SessionBlocker::DepositPublishing),
+                false,
+                true,
+                at + PUBLISHING_STALE_MILLIS,
+                false
+            ),
+            "DEPOSIT_UNPUBLISHED — deposit not published yet"
+        );
+        assert!(
+            suffix_observed(
+                None,
+                rec(SessionBlocker::DepositPublishing),
+                false,
+                true,
+                at + 9_000,
+                false
+            )
+            .starts_with("DEPOSIT_PUBLISHING")
+        );
+        // Fingerprint lost since the failure: current root
+        // cause + CTA, not the older exact failure.
+        assert_eq!(
+            suffix_observed(
+                None,
+                rec(SessionBlocker::DepositPutFailed),
+                false,
+                false,
+                at + 9_000,
+                false
+            ),
+            "DEPOSIT_NO_FINGERPRINT — no invite fingerprint · add fresh invite"
+        );
+        // A stored copy awaiting Respond stays true even
+        // if fingerprint/DHT settings changed afterwards.
+        assert!(
+            suffix_observed(
+                None,
+                rec(SessionBlocker::DepositWaitingResponse),
+                false,
+                false,
+                at + 9_000,
+                false
+            )
+            .starts_with("DEPOSIT_WAITING_RESPONSE")
+        );
+    }
+
+    #[test]
+    fn dht_off_observed_truth_both_directions() {
+        let at = 1_000_000;
+        let suffix_dht = |recorded, active, fp, dht_on| {
+            suffix_all(None, recorded, None, active, fp, dht_on, at + 9_000, false)
+        };
+        // Nothing recorded + DHT off: exact root cause,
+        // not a bare DEPOSIT_UNPUBLISHED.
+        assert_eq!(
+            suffix_dht(None, false, true, false),
+            "DHT_OFF — DHT discovery is off in Settings"
+        );
+        // DHT re-enabled since the record: stale DHT_OFF
+        // must not keep blaming Settings.
+        assert_eq!(
+            suffix_dht(
+                Some(Recorded::new(SessionBlocker::DepositDhtOff, at)),
+                false,
+                true,
+                true
+            ),
+            "DEPOSIT_UNPUBLISHED — deposit not published yet"
+        );
+        // DHT switched off after an exact failure: the
+        // current root cause is primary.
+        assert_eq!(
+            suffix_dht(
+                Some(Recorded::new(SessionBlocker::DepositPutFailed, at)),
+                false,
+                true,
+                false
+            ),
+            "DHT_OFF — DHT discovery is off in Settings"
+        );
+        // Stored copy + DHT now off: waiting still true.
+        assert!(
+            suffix_dht(
+                Some(Recorded::new(SessionBlocker::DepositWaitingResponse, at)),
+                false,
+                true,
+                false
+            )
+            .starts_with("DEPOSIT_WAITING_RESPONSE")
+        );
+        // BN exact text for the derived stage.
+        assert_eq!(
+            suffix_all(None, None, None, false, true, false, at, true),
+            "DHT_OFF — Settings-এ DHT discovery বন্ধ"
+        );
+    }
+
+    #[test]
+    fn suppressed_recorder_never_erases_exact_stage() {
+        let peer = "blocker-test-peer-suppressed";
+        clear(peer);
+        // Empty slot: suppression fills it, with retry.
+        record_deposit_suppressed(peer, now_millis() + 60_000);
+        assert_eq!(
+            current_deposit(peer).map(|r| r.blocker),
+            Some(SessionBlocker::DepositSuppressed)
+        );
+        // Exact failure stands against a later dial-skip.
+        record_deposit(peer, SessionBlocker::DepositPutFailed);
+        record_deposit_suppressed(peer, now_millis() + 60_000);
+        assert_eq!(
+            current_deposit(peer).map(|r| r.blocker),
+            Some(SessionBlocker::DepositPutFailed)
+        );
+        // Stored-and-waiting stands too.
+        record_deposit(peer, SessionBlocker::DepositWaitingResponse);
+        record_deposit_suppressed(peer, now_millis() + 60_000);
+        assert_eq!(
+            current_deposit(peer).map(|r| r.blocker),
+            Some(SessionBlocker::DepositWaitingResponse)
+        );
+        // Stale unpublished yields to suppression.
+        record_deposit(peer, SessionBlocker::DepositUnpublished);
+        record_deposit_suppressed(peer, now_millis() + 60_000);
+        assert_eq!(
+            current_deposit(peer).map(|r| r.blocker),
+            Some(SessionBlocker::DepositSuppressed)
+        );
+        clear(peer);
     }
 
     #[test]

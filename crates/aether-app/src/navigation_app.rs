@@ -135,29 +135,54 @@ fn mode_for_record(
     state: &AppState,
     record: &aether_store::records::ConversationRecord,
 ) -> (ConversationMode, String) {
-    let peer_id = record
+    let raw_peer_id = record
         .members
         .iter()
         .find(|member| *member != &state.local_peer_id)
         .cloned()
         .unwrap_or_default();
-    let (pending_incoming, pending_outgoing, accepted) = if peer_id.is_empty() {
-        (false, false, false)
+    // Slice5 room Accept: the contact book is keyed by
+    // canonical identity, but a direct room's member row can
+    // name a sibling device. Derive the mode (and the peer id
+    // the Accept/Decline/Block row acts on) from the
+    // canonical identity, or a pending request opened as a
+    // room reads "unknown" and offers no Accept at all.
+    let peer_id = if raw_peer_id.is_empty() || record.kind != "direct" {
+        raw_peer_id.clone()
+    } else {
+        state.session.canonical_identity(&raw_peer_id)
+    };
+    let book_state = if peer_id.is_empty() {
+        None
     } else {
         state
             .contact_book
             .lock()
-            .map_or((false, false, false), |book| {
-                use aether_messaging::contact::ContactState;
-                (
-                    book.state(&peer_id) == Some(ContactState::PendingIncoming),
-                    book.state(&peer_id) == Some(ContactState::PendingOutgoing),
-                    book.state(&peer_id) == Some(ContactState::Accepted),
-                )
-            })
+            .map_or(None, |book| book.state(&peer_id))
     };
+    let (pending_incoming, pending_outgoing, accepted) = {
+        use aether_messaging::contact::ContactState;
+        (
+            book_state == Some(ContactState::PendingIncoming),
+            book_state == Some(ContactState::PendingOutgoing),
+            book_state == Some(ContactState::Accepted),
+        )
+    };
+    // A store contact row alone is not "known": one is
+    // created for every pending requester, so counting it
+    // after a decline/block would hand back the composer.
+    // Only a row with no book verdict (or an accepted one)
+    // counts.
     let known_contact = accepted
-        || (!peer_id.is_empty() && state.store.get_contact(&peer_id).ok().flatten().is_some());
+        || (book_state.is_none()
+            && !peer_id.is_empty()
+            && (state.store.get_contact(&peer_id).ok().flatten().is_some()
+                || state
+                    .store
+                    .get_contact(&raw_peer_id)
+                    .ok()
+                    .flatten()
+                    .is_some()));
     let mode = conversation_mode(ModeFacts {
         is_saved_messages: record.is_saved_messages,
         is_group_or_channel: record.kind == "group" || record.kind == "channel",

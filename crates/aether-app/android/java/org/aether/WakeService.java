@@ -73,8 +73,8 @@ public class WakeService extends Service {
     static final String EXTRA_CALL_WAKE = "aether_call_wake";
 
     /** Start the wake hold for a call; safe from a receiver. */
-    public static void start(Context context) {
-        start(context, true);
+    public static boolean start(Context context) {
+        return start(context, true);
     }
 
     /**
@@ -84,7 +84,15 @@ public class WakeService extends Service {
      * checking notice with no full-screen intent, so a
      * fetch wake never looks or behaves like a call.
      */
-    public static void start(Context context, boolean callWake) {
+    /**
+     * True when the system accepted the start. Callers must
+     * not consume their raise rate-limit, and must fall back
+     * to a user-visible notification, when this is false —
+     * otherwise a refused FGS start (API 31+ background
+     * restrictions, vendor policy) silently swallows the
+     * wake and suppresses every retry in the interval.
+     */
+    public static boolean start(Context context, boolean callWake) {
         Intent intent = new Intent(context, WakeService.class);
         intent.putExtra(EXTRA_CALL_WAKE, callWake);
         try {
@@ -93,6 +101,7 @@ public class WakeService extends Service {
             } else {
                 context.startService(intent);
             }
+            return true;
         } catch (RuntimeException e) {
             // ForegroundServiceStartNotAllowedException (API 31+)
             // or a vendor restriction: the queued ping still
@@ -100,6 +109,7 @@ public class WakeService extends Service {
             // copy outlives the ring as a missed call. Never
             // crash the receiver for this.
             Log.w(TAG, "wake service start refused", e);
+            return false;
         }
     }
 
@@ -255,13 +265,26 @@ public class WakeService extends Service {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return;
         }
+        // Cold push can start this service before Rust (the
+        // usual ensureChannelGroups caller) ever ran: a
+        // channel naming a nonexistent group makes
+        // createNotificationChannel throw, crashing the wake
+        // before startForeground. Ensure first; if that
+        // fails, post ungrouped rather than not at all.
+        boolean grouped = CallPlatform.ensureChannelGroups(this);
         NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID, "Call wake", NotificationManager.IMPORTANCE_HIGH);
         channel.setDescription("Waking AetherMesh for an incoming call");
-        channel.setGroup(CallPlatform.GROUP_CALLS);
+        if (grouped) {
+            channel.setGroup(CallPlatform.GROUP_CALLS);
+        }
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) {
-            manager.createNotificationChannel(channel);
+            try {
+                manager.createNotificationChannel(channel);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "wake channel creation failed", e);
+            }
         }
     }
 }

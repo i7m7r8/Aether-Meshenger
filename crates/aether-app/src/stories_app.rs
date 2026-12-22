@@ -685,6 +685,16 @@ fn send_custom_blocking(state: &AppState, peer_id: &str, frame: CustomFrame) -> 
         warn!("story chunk for {peer_id}: no known address yet");
         return false;
     };
+    // ANR slice E: verified caller is the staged-media
+    // worker (`run_in_background`), where blocking paces the
+    // chunk fan-out correctly. Defensively, an async-context
+    // caller must never reach `blocking_send` (it panics
+    // inside the runtime): fall back to a non-blocking send
+    // and report the drop honestly instead of crashing.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        warn!("story chunk for {peer_id}: async-context send, not blocking");
+        return state.node_tx.try_send(request).is_ok();
+    }
     state.node_tx.blocking_send(request).is_ok()
 }
 

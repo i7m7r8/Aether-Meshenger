@@ -193,6 +193,10 @@ pub struct PushManager {
     /// slice10: wake-kind metadata mode (Settings). Distinct
     /// by default; opaque collapses every wake to one kind.
     wake_kind_mode: Mutex<WakeKindMode>,
+    /// slice6: last wake attempt (when, kind, outcome) for the
+    /// visible push diagnostics line. No peer id / token / URL
+    /// is kept here, so the summary can never leak one.
+    last_wake: Mutex<Option<(Instant, WakeKind, WakeOutcome)>>,
 }
 
 impl PushManager {
@@ -283,6 +287,7 @@ impl PushManager {
             notify_tx,
             ringtone: RingtoneController::new(ringtone_player),
             wake_kind_mode: Mutex::new(WakeKindMode::Distinct),
+            last_wake: Mutex::new(None),
         }
     }
 
@@ -328,18 +333,30 @@ impl PushManager {
         if !notifications_enabled {
             return "Push notifications are off — turn on notifications to register with a push distributor.".to_string();
         }
-        if self.gms_registered() {
-            return "Push: registered with Google Play services (GMS). Wake pings carry only your endpoint id, never message content.".to_string();
-        }
-        if let Some((distributor, _)) = self.unifiedpush_registration() {
-            if distributor == crate::EMBEDDED_DISTRIBUTOR {
-                return "Push: auto-registered with the built-in push connection (no distributor app needed). Wake pings carry only your endpoint id, never message content.".to_string();
+        // slice6: report BOTH wake paths. The old text returned
+        // on the first registered path, so "registered with
+        // Google Play services" hid a dead UnifiedPush publish
+        // and the embedded line hid a GMS token that never
+        // arrived (the killed-app wake path) — diagnostics
+        // looked healthy while wake was broken.
+        let gms = if self.gms_registered() {
+            "Google push (FCM/GMS): registered, endpoint shared with accepted contacts"
+        } else {
+            "Google push (FCM/GMS): registering automatically (no token yet)"
+        };
+        let unified = match self.unifiedpush_registration() {
+            Some((distributor, _)) if distributor == crate::EMBEDDED_DISTRIBUTOR => {
+                "built-in push: auto-registered, endpoint published in DHT record + invite"
+                    .to_string()
             }
-            return format!(
-                "Push: registered with distributor {distributor} (UnifiedPush). Wake pings carry only your endpoint id, never message content."
-            );
-        }
-        "Push: registering automatically — no setup needed.".to_string()
+            Some((distributor, _)) => format!(
+                "UnifiedPush distributor {distributor}: registered, endpoint published in DHT record + invite"
+            ),
+            None => "UnifiedPush/built-in push: registering automatically".to_string(),
+        };
+        format!(
+            "Push: {gms}; {unified}. Wake pings carry only your endpoint id, never message content."
+        )
     }
 
     /// Whether Play services has issued us a GMS token.
@@ -632,9 +649,93 @@ impl PushManager {
     /// or DHT record). The app persists it on the contact record;
     /// this cache is the in-memory copy the wake sender reads.
     pub fn set_peer_endpoint(&self, peer_id: &str, endpoint: PushEndpoint) {
+        // slice6 (end-to-end audit): one slot per peer, learned
+        // from two carriers with different power — the public
+        // DHT/invite UnifiedPush endpoint (cannot wake a killed
+        // app via the embedded fallback) and the GMS endpoint
+        // exchanged inside the encrypted session (the FCM path
+        // that can). Last-writer-wins meant every DHT lookup
+        // silently downgraded an accepted contact from GMS to
+        // the embedded endpoint, in cache AND (via the app's
+        // note path) on the persisted contact record. Public
+        // learns therefore never downgrade: GMS > UnifiedPush >
+        // FCM-project (never auto-woken). The authoritative
+        // exchange path uses `replace_peer_endpoint`.
+        if let Ok(mut guard) = self.peers.lock() {
+            let downgrade = guard
+                .get(peer_id)
+                .is_some_and(|held| endpoint_rank(held) > endpoint_rank(&endpoint));
+            if !downgrade {
+                guard.insert(peer_id.to_string(), endpoint);
+            }
+        }
+    }
+
+    /// Authoritative peer-endpoint replace (slice6): the
+    /// endpoint-exchange frame from an accepted contact is the
+    /// owner stating their current endpoint, so it replaces
+    /// even a higher-ranked held endpoint (GMS turned off,
+    /// UnifiedPush now current). Public DHT/invite learns must
+    /// use [`Self::set_peer_endpoint`] instead.
+    pub fn replace_peer_endpoint(&self, peer_id: &str, endpoint: PushEndpoint) {
         if let Ok(mut guard) = self.peers.lock() {
             guard.insert(peer_id.to_string(), endpoint);
         }
+    }
+
+    /// Held peer endpoints by kind (GMS, UnifiedPush, FCM) for
+    /// the visible diagnostics line — counts only, no ids.
+    #[must_use]
+    pub fn peer_endpoint_counts(&self) -> (usize, usize, usize) {
+        let Ok(guard) = self.peers.lock() else {
+            return (0, 0, 0);
+        };
+        let mut counts = (0usize, 0usize, 0usize);
+        for endpoint in guard.values() {
+            match endpoint {
+                PushEndpoint::Gms { .. } => counts.0 += 1,
+                PushEndpoint::UnifiedPush { .. } => counts.1 += 1,
+                PushEndpoint::Fcm { .. } => counts.2 += 1,
+            }
+        }
+        counts
+    }
+
+    fn record_wake(&self, kind: WakeKind, outcome: &WakeOutcome) {
+        if let Ok(mut guard) = self.last_wake.lock() {
+            *guard = Some((Instant::now(), kind, outcome.clone()));
+        }
+    }
+
+    /// Last wake attempt as a safe diagnostics summary
+    /// (kind + outcome + age; never a peer id, token, URL, or
+    /// raw error — HTTP errors can embed the endpoint URL).
+    #[must_use]
+    pub fn last_wake_summary(&self) -> Option<String> {
+        let guard = self.last_wake.lock().ok()?;
+        let (when, kind, outcome) = guard.as_ref()?;
+        let kind = match kind {
+            WakeKind::Message => "message",
+            WakeKind::Call => "call",
+            WakeKind::FirstContact => "first-contact",
+            WakeKind::Transfer => "transfer",
+        };
+        let outcome = match outcome {
+            WakeOutcome::Pinged => "ping sent".to_string(),
+            WakeOutcome::NoEndpoint => "no peer endpoint known".to_string(),
+            WakeOutcome::Throttled => "throttled (recent ping)".to_string(),
+            WakeOutcome::FcmNeedsCredentials => {
+                "FCM project endpoint needs credentials".to_string()
+            }
+            WakeOutcome::Failed(reason) => match http_status_in(reason) {
+                Some(status) => format!("failed (HTTP {status})"),
+                None => "failed".to_string(),
+            },
+        };
+        Some(format!(
+            "last wake: {kind} {outcome}, {}s ago",
+            when.elapsed().as_secs()
+        ))
     }
 
     /// Forget a peer's push endpoint (contact removed, or the
@@ -810,6 +911,7 @@ impl PushManager {
         kind: WakeKind,
     ) -> WakeOutcome {
         let Some(endpoint) = self.peer_endpoint(peer_id) else {
+            self.record_wake(kind, &WakeOutcome::NoEndpoint);
             return WakeOutcome::NoEndpoint;
         };
         self.wake_endpoint_kind(peer_id, &endpoint, local_endpoint_id_hex, kind)
@@ -828,6 +930,7 @@ impl PushManager {
         // UnifiedPush/GMS endpoint, the first ping must go out
         // immediately.
         if matches!(endpoint, PushEndpoint::Fcm { .. }) {
+            self.record_wake(kind, &WakeOutcome::FcmNeedsCredentials);
             return WakeOutcome::FcmNeedsCredentials;
         }
         // Throttle state is per kind: message and call wakes
@@ -853,6 +956,7 @@ impl PushManager {
                 retry_interval
             };
             if last.elapsed() < interval {
+                self.record_wake(kind, &WakeOutcome::Throttled);
                 return WakeOutcome::Throttled;
             }
         }
@@ -923,6 +1027,7 @@ impl PushManager {
         // (rotated) endpoint is re-exchanged, its first ping
         // must go out immediately, not after a retry interval
         // earned by the dead token.
+        self.record_wake(kind, &outcome);
         if !endpoint_gone && let Ok(mut guard) = self.last_ping.lock() {
             guard.insert(
                 throttle_key,
@@ -949,6 +1054,29 @@ impl PushManager {
     pub fn on_wake_ping_kind(&self, bytes: &[u8]) -> Option<(String, WakeKind)> {
         WakePing::decode_kind(bytes)
     }
+}
+
+/// Wake power rank for peer-endpoint precedence (slice6):
+/// GMS wakes a killed app, UnifiedPush wakes via a distributor
+/// (embedded fallback cannot), an FCM project endpoint is never
+/// auto-woken without the project credential.
+fn endpoint_rank(endpoint: &PushEndpoint) -> u8 {
+    match endpoint {
+        PushEndpoint::Gms { .. } => 3,
+        PushEndpoint::UnifiedPush { .. } => 2,
+        PushEndpoint::Fcm { .. } => 1,
+    }
+}
+
+/// First `HTTP <status>` in an error string, for the safe
+/// diagnostics summary (the raw error may embed a URL).
+fn http_status_in(reason: &str) -> Option<u16> {
+    let rest = reason.split("HTTP ").nth(1)?;
+    rest.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 fn endpoint_url(endpoint: &PushEndpoint) -> &str {
@@ -1309,6 +1437,53 @@ mod tests {
             manager.wake_peer("peer-dead", local).await,
             WakeOutcome::NoEndpoint
         );
+    }
+
+    #[test]
+    fn public_learn_never_downgrades_gms_peer_endpoint() {
+        // slice6: DHT/invite UnifiedPush learn after the GMS
+        // exchange must not evict the killed-app wake path;
+        // the authoritative exchange replace still can.
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        let keys = crate::GmsKeys::generate().unwrap();
+        let gms = PushEndpoint::Gms {
+            token: "instance:APA91bFake".into(),
+            vapid_private: keys.vapid_private.clone(),
+            subscription_public: keys.subscription_public_b64url().unwrap(),
+            auth_secret: keys.auth_secret.clone(),
+        };
+        let up = PushEndpoint::UnifiedPush {
+            url: "https://ntfy.example.com/topic".into(),
+        };
+        manager.set_peer_endpoint("peer", up.clone());
+        manager.set_peer_endpoint("peer", gms.clone());
+        manager.set_peer_endpoint("peer", up.clone());
+        assert_eq!(manager.peer_endpoint("peer"), Some(gms));
+        assert_eq!(manager.peer_endpoint_counts(), (1, 0, 0));
+        manager.replace_peer_endpoint("peer", up.clone());
+        assert_eq!(manager.peer_endpoint("peer"), Some(up));
+        assert_eq!(manager.peer_endpoint_counts(), (0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn last_wake_summary_is_safe_and_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        assert_eq!(manager.last_wake_summary(), None);
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            manager.wake_peer("peer-without-endpoint", local).await,
+            WakeOutcome::NoEndpoint
+        );
+        let summary = manager.last_wake_summary().unwrap();
+        assert!(summary.contains("message"), "{summary}");
+        assert!(summary.contains("no peer endpoint"), "{summary}");
+        assert!(!summary.contains("peer-without-endpoint"), "{summary}");
+        // Status reports both paths even with neither registered.
+        let status = manager.status_text(true);
+        assert!(status.contains("FCM/GMS"), "{status}");
+        assert!(status.contains("UnifiedPush"), "{status}");
     }
 
     #[test]

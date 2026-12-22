@@ -129,14 +129,20 @@ pub const DEFAULT_STUN_SERVERS: [&str; 6] = [
     "stun.ekiga.net:3478",
 ];
 
-/// Per-server DNS resolution cap for a STUN probe: one
-/// slow name must not hold the probe hostage. Resolution
-/// is parallel, so this bounds the whole DNS phase; a
-/// name that cannot resolve inside it is dropped for this
-/// probe and the next periodic re-probe retries it
-/// (resolver cache usually warm by then). The caller's
-/// overall deadline still wins when it is shorter.
-const DNS_RESOLUTION_CAP: Duration = Duration::from_millis(300);
+/// Per-server DNS resolution cap for a STUN probe, scaled
+/// to the caller's budget: two thirds of it, clamped to
+/// [300 ms, 2 s]. Resolution is parallel and answers are
+/// received while it runs, so a generous cap never delays
+/// a fast server's answer — the old flat 300 ms only
+/// dropped names: a cold Android DNS lookup routinely
+/// exceeds 300 ms, so the bind-time probe (1.5 s budget)
+/// could resolve *nothing* and publish no reflexive
+/// address until the first periodic re-probe a minute
+/// later. The remaining third is the UDP answer window;
+/// the caller's overall deadline still wins when shorter.
+fn dns_resolution_cap(timeout: Duration) -> Duration {
+    (timeout * 2 / 3).clamp(Duration::from_millis(300), Duration::from_secs(2))
+}
 
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 const BINDING_REQUEST: u16 = 0x0001;
@@ -466,11 +472,12 @@ pub async fn discover_reflexive_classified(
     // servers were skipped before they were ever queried and
     // the probe often reached only the last names — or none,
     // leaving no reflexive address to announce. Parallel
-    // resolution plus the per-server cap below bounds the
-    // DNS phase at ~300 ms, still inside the caller's
-    // deadline, and answers are received throughout.
+    // resolution plus the budget-scaled per-server cap
+    // (`dns_resolution_cap`) bounds the DNS phase inside
+    // the caller's deadline, and answers are received
+    // throughout, so a slow name never delays a fast one.
     let socket = std::sync::Arc::new(socket);
-    let mut sends = spawn_stun_sends(&socket, servers, request, deadline);
+    let mut sends = spawn_stun_sends(&socket, servers, request, deadline, timeout);
     // Exact server addresses we queried. A binding response
     // is only accepted from one of these (RFC 5389: the
     // response comes from the address the request was sent
@@ -519,17 +526,20 @@ pub async fn discover_reflexive_classified(
         tokio::select! {
             biased;
             joined = sends.join_next(), if !sends.is_empty() => {
-                if let Some(Ok(Some(addr))) = joined
-                    && !queried.contains(&addr)
-                {
-                    if queried.is_empty() {
-                        next_resend =
-                            tokio::time::Instant::now() + Duration::from_millis(250);
-                    }
-                    queried.push(addr);
-                    if let Some(index) = early.iter().position(|(_, from)| *from == addr) {
-                        let (reflexive, from) = early.swap_remove(index);
-                        record_sample(&mut samples, &mut deadline, reflexive, from);
+                if let Ok(addrs) = joined.unwrap_or(Ok(Vec::new())) {
+                    for addr in addrs {
+                        if queried.contains(&addr) {
+                            continue;
+                        }
+                        if queried.is_empty() {
+                            next_resend =
+                                tokio::time::Instant::now() + Duration::from_millis(250);
+                        }
+                        queried.push(addr);
+                        if let Some(index) = early.iter().position(|(_, from)| *from == addr) {
+                            let (reflexive, from) = early.swap_remove(index);
+                            record_sample(&mut samples, &mut deadline, reflexive, from);
+                        }
                     }
                 }
             }
@@ -580,21 +590,37 @@ fn spawn_stun_sends(
     servers: &[&str],
     request: [u8; 20],
     deadline: tokio::time::Instant,
-) -> tokio::task::JoinSet<Option<SocketAddr>> {
+    timeout: Duration,
+) -> tokio::task::JoinSet<Vec<SocketAddr>> {
     let mut sends = tokio::task::JoinSet::new();
     for server in servers {
         let socket = std::sync::Arc::clone(socket);
         let server = (*server).to_string();
         sends.spawn(async move {
-            let cap = DNS_RESOLUTION_CAP
+            let cap = dns_resolution_cap(timeout)
                 .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             let resolved =
                 tokio::time::timeout(cap, tokio::net::lookup_host(server.as_str())).await;
-            let Ok(Ok(mut addrs)) = resolved else {
-                return None;
+            let Ok(Ok(addrs)) = resolved else {
+                return Vec::new();
             };
-            let addr = addrs.find(SocketAddr::is_ipv4)?;
-            socket.send_to(&request, addr).await.ok().map(|_| addr)
+            // Probe up to three A records, not just the
+            // first: a hostname whose first address is dead
+            // (stale anycast member, filtered route) gave
+            // no sample at all even though the name
+            // resolved fine. Each destination is a distinct
+            // NAT mapping, so answers also count as distinct
+            // classification samples.
+            let mut sent: Vec<SocketAddr> = Vec::new();
+            for addr in addrs.filter(SocketAddr::is_ipv4) {
+                if sent.len() >= 3 {
+                    break;
+                }
+                if !sent.contains(&addr) && socket.send_to(&request, addr).await.is_ok() {
+                    sent.push(addr);
+                }
+            }
+            sent
         });
     }
     sends
@@ -830,6 +856,25 @@ mod tests {
         } else {
             eprintln!("skipping concurrent STUN test: UDP unavailable here");
         }
+    }
+
+    #[test]
+    fn dns_cap_scales_with_probe_budget() {
+        // Bind-time 1.5 s probe: cold DNS gets 1 s, not the
+        // old flat 300 ms that resolved nothing.
+        assert_eq!(
+            dns_resolution_cap(Duration::from_millis(1500)),
+            Duration::from_secs(1)
+        );
+        // Tiny budgets keep a floor; huge budgets a ceiling.
+        assert_eq!(
+            dns_resolution_cap(Duration::from_millis(100)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            dns_resolution_cap(Duration::from_secs(60)),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]

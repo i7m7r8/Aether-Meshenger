@@ -565,15 +565,28 @@ fn predicted_variants_per_group(
     // Per-group predicted variants, nearest-first.
     let mut per_group: Vec<(usize, std::collections::VecDeque<SocketAddr>)> = Vec::new(); // dial-p0: (evidence weight, variants)
     for (ip, ports) in groups {
-        let anchor = i32::from(ports[0]);
-        // One allocator neighbourhood around the freshest
-        // sample: far outliers are stale union, not step
-        // evidence.
-        let near: Vec<u16> = ports
-            .iter()
-            .copied()
-            .filter(|p| (i32::from(*p) - anchor).abs() <= 8192)
-            .collect();
+        // One allocator neighbourhood, chosen by evidence
+        // density, not input position: ranked input is
+        // provenance-ordered, so a lone stale observed
+        // sample can precede the fresh signed cluster, and
+        // anchoring on it sprayed around a mapping the
+        // allocator left long ago while the fresh cluster
+        // was filtered out as the "outlier". The cluster
+        // with the most samples in one neighbourhood wins
+        // (a fresh probe publishes several clustered
+        // samples); ties keep the earliest anchor, which
+        // is the freshest under freshness-ordered input.
+        let mut near: Vec<u16> = Vec::new();
+        for anchor in &ports {
+            let cluster: Vec<u16> = ports
+                .iter()
+                .copied()
+                .filter(|p| (i32::from(*p) - i32::from(*anchor)).abs() <= 8192)
+                .collect();
+            if cluster.len() > near.len() {
+                near = cluster;
+            }
+        }
         let step: i32 = if near.len() >= 2 {
             let mut sorted = near.clone();
             sorted.sort_unstable();
@@ -1187,13 +1200,38 @@ impl NegativeCandidateCache {
         })
     }
 
-    /// Stable partition for one peer: untried first.
+    /// Stable partition for one peer: untried first, but
+    /// only within each contiguous scope run of the ranked
+    /// input. A whole-list partition demoted a failed
+    /// global candidate behind every untried foreign
+    /// private/loopback address, so the retry dial probed
+    /// a stranger's LAN before the (possibly recovered)
+    /// global route — the opposite of the same-scope
+    /// demotion this cache promises. Contiguous runs keep
+    /// the ranker's scope order (incl. same-LAN private
+    /// ahead of CGNAT) exactly as ranked.
     #[must_use]
     pub fn demote(&self, peer: &str, addrs: Vec<SocketAddr>, now_millis: u64) -> Vec<SocketAddr> {
-        let (untried, negative): (Vec<_>, Vec<_>) = addrs
-            .into_iter()
-            .partition(|a| !self.is_negative(peer, a, now_millis));
-        untried.into_iter().chain(negative).collect()
+        let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        let mut run: Vec<SocketAddr> = Vec::new();
+        let mut flush = |run: &mut Vec<SocketAddr>, out: &mut Vec<SocketAddr>| {
+            let (untried, negative): (Vec<_>, Vec<_>) = run
+                .drain(..)
+                .partition(|a| !self.is_negative(peer, a, now_millis));
+            out.extend(untried);
+            out.extend(negative);
+        };
+        for addr in addrs {
+            if run
+                .first()
+                .is_some_and(|first| scope(first) != scope(&addr))
+            {
+                flush(&mut run, &mut out);
+            }
+            run.push(addr);
+        }
+        flush(&mut run, &mut out);
+        out
     }
 
     pub fn note_success(&mut self, peer: &str, addr: SocketAddr) {
@@ -1237,6 +1275,17 @@ pub fn unify_candidates(
     use crate::connectivity_checks::{Candidate, CandidateKind};
     let mut out: Vec<Candidate> = Vec::new();
     let push = |addr: SocketAddr, kind: CandidateKind, index: usize, out: &mut Vec<Candidate>| {
+        // Unusable addresses (port 0, multicast, documentation,
+        // reserved, embedded-loopback forms) are never a
+        // candidate of any kind: classifying them Reflexive
+        // (the old catch-all) put a dead/foreign address in
+        // the Direct stage at reflexive priority. Normalize
+        // v4-mapped v6 so it dedups against its v4 form
+        // instead of forming a second pair for one route.
+        let addr = normalize(addr);
+        if scope(&addr) == Scope::Unusable {
+            return;
+        }
         let preference =
             u16::try_from(60_000usize.saturating_sub(index.saturating_mul(100))).unwrap_or(0);
         let candidate = Candidate {
@@ -1255,8 +1304,12 @@ pub fn unify_candidates(
         }
     };
     if let Some(addr) = mapped {
-        let publishable = match addr.ip() {
-            IpAddr::V6(_) => true,
+        // IPv6 mappings classify like IPv4: a ULA/link-local
+        // "external" address is double-NAT demoted, never
+        // public by default (the old `V6(_) => true` ranked
+        // `[::1]`/ULA mappings as healthy Mapped/Direct).
+        let publishable = match normalize(addr).ip() {
+            IpAddr::V6(ip) => crate::port_mapping::classify_external_v6(ip).is_publishable(),
             IpAddr::V4(ip) => crate::port_mapping::classify_external(ip).is_publishable(),
         };
         let kind = if publishable {
@@ -1750,6 +1803,69 @@ mod tests {
             &sa("93.184.216.7:42420"),
             now + NEGATIVE_CANDIDATE_TTL_MILLIS + 1
         ));
+        // Demotion is same-scope only: a failed global
+        // candidate stays ahead of untried foreign-private
+        // addresses, behind untried globals.
+        let scoped = cache.demote(
+            "peer-a",
+            vec![
+                sa("93.184.216.7:42420"),
+                sa("93.184.216.8:42420"),
+                sa("192.168.9.9:42420"),
+            ],
+            now + 1000,
+        );
+        assert_eq!(
+            scoped,
+            vec![
+                sa("93.184.216.8:42420"),
+                sa("93.184.216.7:42420"),
+                sa("192.168.9.9:42420"),
+            ]
+        );
+    }
+
+    #[test]
+    fn spray_anchors_on_densest_cluster_not_stale_first_sample() {
+        // Lone stale observed sample first (provenance
+        // order), fresh signed cluster behind it: spray
+        // must predict around the fresh cluster.
+        let spray = with_predicted_port_variants(&[
+            sa("93.184.216.7:10000"),
+            sa("93.184.216.7:50000"),
+            sa("93.184.216.7:50016"),
+            sa("93.184.216.7:50032"),
+        ]);
+        assert!(spray.contains(&sa("93.184.216.7:50048")));
+        assert!(!spray.contains(&sa("93.184.216.7:50001")));
+        assert!(!spray.contains(&sa("93.184.216.7:10001")));
+    }
+
+    #[test]
+    fn unified_candidates_drop_unusable_and_classify_v6_mapping() {
+        use crate::connectivity_checks::CandidateKind;
+        // Unusable ranked/predicted/relay entries never
+        // become candidates; v4-mapped dedups with v4.
+        let unified = unify_candidates(
+            &[
+                sa("203.0.113.7:42420"),
+                sa("93.184.216.7:0"),
+                sa("[::ffff:93.184.216.7]:50000"),
+                sa("93.184.216.7:50000"),
+            ],
+            Some(sa("[fd00::1]:42420")),
+            &[sa("240.0.0.7:50001")],
+            &[sa("[2001:db8::7]:42420")],
+        );
+        assert_eq!(unified.len(), 2);
+        assert_eq!(unified[0].addr, sa("93.184.216.7:50000"));
+        assert_eq!(unified[0].kind, CandidateKind::Reflexive);
+        // ULA mapping demoted, not healthy Mapped.
+        assert_eq!(unified[1].addr, sa("[fd00::1]:42420"));
+        assert_eq!(unified[1].kind, CandidateKind::MappedDemoted);
+        // Global v6 mapping is Mapped.
+        let v6 = unify_candidates(&[], Some(sa("[2606:4700:4700::1111]:42420")), &[], &[]);
+        assert_eq!(v6[0].kind, CandidateKind::Mapped);
     }
 
     #[test]

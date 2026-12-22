@@ -115,16 +115,29 @@ fn save_book(state: &AppState, book: &ChatOrganizationBook) {
 
 /// Canonical sync key for a local conversation row.
 pub(crate) fn key_for(state: &AppState, record: &ConversationRecord) -> String {
+    key_for_with_own(
+        state,
+        record,
+        &crate::linked_devices_app::own_identity_id(state),
+    )
+}
+
+/// [`key_for`] with the own identity resolved once by the
+/// caller. ANR slice A: `own_identity_id` reloads the
+/// linked-device book from the encrypted store, and the
+/// chat-list refresh keyed every direct row twice (pinned
+/// pass + reminder label) — two book decrypts per row on
+/// the UI thread at startup.
+pub(crate) fn key_for_with_own(state: &AppState, record: &ConversationRecord, own: &str) -> String {
     if record.is_saved_messages {
         return "saved:self".to_string();
     }
     if record.kind == "direct" {
-        let own = crate::linked_devices_app::own_identity_id(state);
         if let Some(peer) = record
             .members
             .iter()
             .map(|member| state.session.canonical_identity(member))
-            .find(|canonical| *canonical != own)
+            .find(|canonical| canonical != own)
         {
             return format!("direct:{peer}");
         }

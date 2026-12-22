@@ -209,6 +209,35 @@ pub(crate) fn conversation_muted(state: &AppState, conversation_id: Uuid) -> boo
     muted
 }
 
+/// Muted flag + label for every listed conversation, from
+/// ONE book load. ANR slice A: the chat-list refresh called
+/// [`conversation_muted`] + [`mute_label`] per row, and each
+/// reloaded the mute book AND decrypted every conversation
+/// record (`load_mute_book` legacy-bool adoption) — O(rows²)
+/// store decrypts on the UI thread at startup, which is how
+/// the first frame stayed "Loading chats… / Starting…"
+/// past Android's ANR window on a real chat list. Semantics
+/// match the per-row pair exactly, including the stored-bool
+/// resync.
+#[must_use]
+pub(crate) fn mute_snapshot(
+    state: &AppState,
+    conversation_ids: &[Uuid],
+) -> std::collections::HashMap<Uuid, (bool, String)> {
+    let _guard = lock_books();
+    let now = now_millis();
+    let book = load_mute_book(state);
+    conversation_ids
+        .iter()
+        .map(|conversation_id| {
+            let muted = book.is_muted(&conversation_id.to_string(), now);
+            sync_record_muted(state, &book, *conversation_id, now);
+            let label = mute_label_for(state, book.state(&conversation_id.to_string()), now);
+            (*conversation_id, (muted, label))
+        })
+        .collect()
+}
+
 /// Localised mute label for the chat sheet / row tooltip:
 /// empty when unmuted, "Muted" for Always, otherwise the
 /// remaining time ("Muted · 37m left" / "Muted · 3h left" /
@@ -218,7 +247,11 @@ pub(crate) fn mute_label(state: &AppState, conversation_id: Uuid) -> String {
     let _guard = lock_books();
     let now = now_millis();
     let book = load_mute_book(state);
-    match book.state(&conversation_id.to_string()) {
+    mute_label_for(state, book.state(&conversation_id.to_string()), now)
+}
+
+fn mute_label_for(state: &AppState, mute_state: MuteState, now: u64) -> String {
+    match mute_state {
         MuteState::Forever => tr(state, "Muted", "মিউট করা").to_string(),
         MuteState::Until(until) if now < until => {
             let remaining = until - now;
@@ -1031,5 +1064,28 @@ mod tests {
         assert_eq!(sane_offset_minutes(14 * 60 + 1), None);
         assert_eq!(sane_offset_minutes(-12 * 60 - 1), None);
         assert_eq!(sane_offset_minutes(i32::MAX), None);
+    }
+
+    // ANR slice A replay: the once-per-refresh snapshot
+    // must answer exactly what the per-row pair answered
+    // (muted flag + label), for muted and unmuted rows.
+    #[test]
+    fn mute_snapshot_matches_per_row_pair() {
+        let dir = crate::tests::temp_dir();
+        let state = crate::tests::test_state(dir.path());
+        let muted = Uuid::now_v7();
+        let timed = Uuid::now_v7();
+        let plain = Uuid::now_v7();
+        mute_chat(&state, muted, "always").unwrap();
+        mute_chat(&state, timed, "1h").unwrap();
+        let snapshot = mute_snapshot(&state, &[muted, timed, plain]);
+        for id in [muted, timed, plain] {
+            assert_eq!(
+                snapshot.get(&id),
+                Some(&(conversation_muted(&state, id), mute_label(&state, id))),
+                "conversation {id}"
+            );
+        }
+        assert!(snapshot[&muted].0 && !snapshot[&plain].0);
     }
 }

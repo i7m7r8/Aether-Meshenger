@@ -219,6 +219,60 @@ fn get(state: &AppState, transfer_id: Uuid) -> Option<WaitingTransfer> {
         .find(|item| item.offer.transfer_id == transfer_id)
 }
 
+/// ANR slice E: hand a request to the node task without ever
+/// blocking the caller. `blocking_send` here ran on the Slint
+/// UI thread (banner/bubble taps via [`act`]) — a full node
+/// queue (64) froze the UI until the node task drained, the
+/// classic ANR shape — and on async contexts (inbound
+/// `handle_frame` from the node loop), where `blocking_send`
+/// panics outright. Now: `try_send` first; on Full the
+/// request goes to a single FIFO overflow thread that does
+/// the `blocking_send` off-thread, so control frames
+/// (Pause/End/Offer) are neither dropped nor reordered
+/// relative to each other. The overflow queue is bounded
+/// (256): past that the send reports `false` honestly
+/// instead of blocking or growing without bound. `false`
+/// also means the node channel is closed.
+fn send_node_request(
+    node_tx: &tokio::sync::mpsc::Sender<NodeRequest>,
+    request: NodeRequest,
+) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    match node_tx.try_send(request) {
+        Ok(()) => true,
+        Err(TrySendError::Closed(_)) => false,
+        Err(TrySendError::Full(request)) => {
+            let queued = overflow_queue().try_send((node_tx.clone(), request));
+            if queued.is_err() {
+                warn!("transfer control overflow queue full; frame dropped");
+            }
+            queued.is_ok()
+        }
+    }
+}
+
+/// The one overflow dispatcher thread (see
+/// [`send_node_request`]): serial FIFO `blocking_send`s on a
+/// plain thread, never the UI thread or an async context.
+fn overflow_queue()
+-> &'static std::sync::mpsc::SyncSender<(tokio::sync::mpsc::Sender<NodeRequest>, NodeRequest)> {
+    static QUEUE: std::sync::OnceLock<
+        std::sync::mpsc::SyncSender<(tokio::sync::mpsc::Sender<NodeRequest>, NodeRequest)>,
+    > = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(
+            tokio::sync::mpsc::Sender<NodeRequest>,
+            NodeRequest,
+        )>(256);
+        std::thread::spawn(move || {
+            for (node_tx, request) in rx {
+                let _ = node_tx.blocking_send(request);
+            }
+        });
+        tx
+    })
+}
+
 // slice9: send a control frame to one peer/conversation.
 fn send_custom_to(
     state: &AppState,
@@ -235,14 +289,14 @@ fn send_custom_to(
     let Ok(conversation_id) = Uuid::parse_str(conversation_id) else {
         return false;
     };
-    state
-        .node_tx
-        .blocking_send(NodeRequest::SendCustom {
+    send_node_request(
+        &state.node_tx,
+        NodeRequest::SendCustom {
             addr,
             conversation_id,
             frame,
-        })
-        .is_ok()
+        },
+    )
 }
 
 fn send_control(state: &AppState, entry: &WaitingTransfer, control: &TransferControl) -> bool {
@@ -255,14 +309,14 @@ fn send_control(state: &AppState, entry: &WaitingTransfer, control: &TransferCon
     let Ok(conversation_id) = Uuid::parse_str(&entry.conversation_id) else {
         return false;
     };
-    state
-        .node_tx
-        .blocking_send(NodeRequest::SendCustom {
+    send_node_request(
+        &state.node_tx,
+        NodeRequest::SendCustom {
             addr,
             conversation_id,
             frame,
-        })
-        .is_ok()
+        },
+    )
 }
 
 fn missing_for(entry: &WaitingTransfer) -> Vec<ChunkRange> {
@@ -1515,6 +1569,53 @@ pub fn bubble_label(state: &AppState, transfer_id: &str) -> String {
     else {
         return String::new();
     };
+    bubble_label_for_entry(state, entry, transfer_id)
+}
+
+/// ANR slice E: bubble labels for a whole message page with
+/// ONE waiting-book load. `refresh_messages` used to call
+/// [`bubble_label`] per row, and each call re-read +
+/// decrypted the whole book from the store (plus a possible
+/// expiry save / spool delete inside `load`) — 60 rows meant
+/// 60 book decrypts on the UI thread per refresh, text rows
+/// included. Ids with no waiting entry are absent from the
+/// map (label is empty, as before).
+pub fn bubble_labels(
+    state: &AppState,
+    transfer_ids: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, String> {
+    if transfer_ids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let book = load(state);
+    if book.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let mut labels = std::collections::HashMap::new();
+    for id in transfer_ids {
+        let Ok(transfer_id) = Uuid::parse_str(id) else {
+            continue;
+        };
+        let Some(entry) = book
+            .iter()
+            .filter(|entry| entry.offer.transfer_id == transfer_id)
+            .find(|entry| entry.phase != Phase::Ended)
+            .or_else(|| {
+                book.iter()
+                    .find(|entry| entry.offer.transfer_id == transfer_id)
+            })
+        else {
+            continue;
+        };
+        labels.insert(
+            id.clone(),
+            bubble_label_for_entry(state, entry, transfer_id),
+        );
+    }
+    labels
+}
+
+fn bubble_label_for_entry(state: &AppState, entry: &WaitingTransfer, transfer_id: Uuid) -> String {
     let bn = is_bn(state);
     let base = match (entry.direction, entry.phase, entry.mode.as_str()) {
         (_, Phase::Ended, _) => if bn {
@@ -2020,6 +2121,26 @@ pub fn refresh_offers(app: &AppWindow, state: &AppState) {
 /// transfer by id. slice9: outgoing entries (bubble
 /// pause/cancel) act on every recipient entry.
 pub fn act(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str, action: &str) {
+    // ANR slice E: banner/bubble taps land here on the Slint
+    // UI thread, and the body is sync store IO end to end
+    // (book load/decrypt per entry, load-modify-save per
+    // upsert, spool delete, accept/resume work). Run it on a
+    // worker; the repaint posts back via
+    // `refresh_from_event_loop`. Tap order is preserved for
+    // the common single-tap case by the book lock inside
+    // `upsert`/`remove_peer`; a double-tap race resolves the
+    // same way it did on-thread (last writer wins per entry,
+    // Ended tombstones stay terminal).
+    let state = state.clone();
+    let weak = weak.clone();
+    let transfer_id = transfer_id.to_string();
+    let action = action.to_string();
+    std::thread::spawn(move || {
+        act_blocking(&state, &weak, &transfer_id, &action);
+    });
+}
+
+fn act_blocking(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str, action: &str) {
     let Ok(transfer_id) = Uuid::parse_str(transfer_id) else {
         return;
     };
@@ -2093,9 +2214,7 @@ pub fn act(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str, act
             }
             _ => return,
         }
-        if let Some(app) = weak.upgrade() {
-            refresh_offers(&app, state);
-        }
+        refresh_from_event_loop(state, weak);
         return;
     }
     let Some(snapshot) = entries
@@ -2182,9 +2301,7 @@ pub fn act(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str, act
         }
         _ => return,
     }
-    if let Some(app) = weak.upgrade() {
-        refresh_offers(&app, state);
-    }
+    refresh_from_event_loop(state, weak);
 }
 
 /// Wire banner callbacks.
@@ -2206,10 +2323,14 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let callback_state = state.clone();
     app.on_auto_accept_transfer_changed(move |mb| {
-        set_auto_accept_mb(&callback_state, i64::from(mb));
-        if let Some(app) = weak.upgrade() {
-            refresh_offers(&app, &callback_state);
-        }
+        // ANR slice E: persisting the setting is a sync
+        // encrypted-store write; keep it off the UI thread.
+        let state = callback_state.clone();
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            set_auto_accept_mb(&state, i64::from(mb));
+            refresh_from_event_loop(&state, &weak);
+        });
     });
     app.set_auto_accept_transfer_mb(i32::try_from(auto_accept_mb(state)).unwrap_or(0));
 }
@@ -2740,6 +2861,42 @@ mod tests {
             Some("image"),
             CapabilityGate::Unsupported,
             true
+        ));
+    }
+
+    #[test]
+    fn anr_e_send_node_request_never_blocks_on_full_queue() {
+        // Capacity 1, already full: the send must return at
+        // once (queued on the overflow thread), not block
+        // until a receiver drains — and the overflowed frame
+        // must still arrive, in order, once it does.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<NodeRequest>(1);
+        assert!(send_node_request(
+            &tx,
+            NodeRequest::SetPortMapping { enabled: true }
+        ));
+        let started = std::time::Instant::now();
+        assert!(send_node_request(
+            &tx,
+            NodeRequest::SetPortMapping { enabled: false }
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "full-queue send blocked the caller"
+        );
+        match rx.blocking_recv() {
+            Some(NodeRequest::SetPortMapping { enabled: true }) => {}
+            _ => panic!("first frame lost or reordered"),
+        }
+        match rx.blocking_recv() {
+            Some(NodeRequest::SetPortMapping { enabled: false }) => {}
+            _ => panic!("overflow frame lost or reordered"),
+        }
+        // Closed channel reports false, never blocks/panics.
+        drop(rx);
+        assert!(!send_node_request(
+            &tx,
+            NodeRequest::SetPortMapping { enabled: true }
         ));
     }
 

@@ -96,14 +96,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aether_messaging::dht_mailbox::{
-    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS, MANIFEST_SLOTS, MailboxInboxBook,
-    MailboxManifest, MailboxOutboxBook, MailboxOutboxEntry, MailboxPayloadKind,
-    MailboxStreamingDeposit, ManifestSlotState, ack_manifest_slot, fetch_payload,
-    fetch_payload_to_writer, mailbox_epoch, publish_payload_streaming, read_manifest_slot,
+    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_MAX_SKEW_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
+    MANIFEST_SLOTS, MailboxInboxBook, MailboxManifest, MailboxOutboxBook, MailboxOutboxEntry,
+    MailboxPayloadKind, MailboxStreamingDeposit, ManifestSlotState, ack_manifest_slot,
+    fetch_payload, fetch_payload_to_writer, mailbox_epoch, publish_payload_streaming,
+    read_manifest_slot,
 };
 use aether_messaging::dht_storage_check::{
-    SeedEntry, StorageAction, StorageCheckEnv, StorageHealthBook, StorageHealthSummary,
-    ensure_seeded, summarise,
+    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
+    StorageHealthSummary, ensure_seeded, summarise,
 };
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::group_leave::{
@@ -165,6 +166,33 @@ static WAS_FOREGROUND: AtomicBool = AtomicBool::new(false);
 /// Foreground / burst poll cadence: a mailbox deposit is
 /// seen within roughly this plus one parallel slot round.
 const FAST_POLL_MILLIS: u64 = 4_000;
+/// Extra7 anti-spin floor between poll-round starts. A
+/// round can finish instantly (no DHT client yet, no
+/// session peers, every slot read refused locally), and
+/// wake sources are not rate-limited by the cadence:
+/// push WakeFetch spam, a flapping foreground signal, or
+/// a network-change storm each re-arm `WAKE_PENDING` /
+/// `wake_poll`, so the rerun loop re-fetched back-to-back
+/// with no wait at all — a pure CPU (and, when a client
+/// exists, radio) spin for as long as wakes kept landing.
+/// One round a second is still far inside the 4 s fast
+/// cadence, so a genuine wake loses at most this floor
+/// and only when a round literally just ran.
+const WAKE_RERUN_MIN_INTERVAL_MILLIS: u64 = 1_000;
+
+/// How long to wait before starting a wake-driven round
+/// whose predecessor started at `last_start_millis`, so
+/// round starts are never closer than
+/// [`WAKE_RERUN_MIN_INTERVAL_MILLIS`]. `0` last start
+/// (never polled) and a predecessor at least one floor
+/// old wait nothing; a future stamp (clock step) waits
+/// the full floor rather than trusting the skew.
+fn wake_rerun_delay_millis(last_start_millis: u64, now_millis: u64) -> u64 {
+    if last_start_millis == 0 {
+        return 0;
+    }
+    WAKE_RERUN_MIN_INTERVAL_MILLIS.saturating_sub(now_millis.saturating_sub(last_start_millis))
+}
 /// How long activity keeps the fast cadence in background.
 const BURST_WINDOW_MILLIS: u64 = 120_000;
 /// Parallel manifest-slot reads per fetch round. Slot
@@ -441,23 +469,44 @@ fn retire_deposit(
     health.remove(message_id);
 }
 
-/// Whether `message_id` is already published to the DHT
+/// Whether an outbox entry is *live* on the DHT mailbox
+/// right now — the only state a chip/diagnostic may call
+/// "on DHT mailbox". Registration alone is not storage:
+/// frame deposits register even when the publish stored
+/// nowhere or errored (`last_published_millis == 0`, keeper
+/// re-seeds), and a once-stored copy whose health check
+/// found chunks missing / stored nowhere is not whole
+/// enough to deliver. A future publish stamp (clock
+/// rollback) proves nothing about copy age either.
+/// No health record (legacy deposit) falls back to the
+/// stored-at-least-once publish stamp.
+fn entry_live_published(
+    entry: &MailboxOutboxEntry,
+    health: Option<&StorageHealth>,
+    now: u64,
+) -> bool {
+    !entry.is_expired(now)
+        && entry.last_published_millis > 0
+        && entry.last_published_millis <= now.saturating_add(MAILBOX_MAX_SKEW_MILLIS)
+        && health.is_none_or(|health| !health.at_risk())
+}
+
+/// Whether `message_id` is already live on the DHT
 /// mailbox (the flush must not fail it on the short online
-/// retry window while the mailbox copy is live).
+/// retry window while the mailbox copy is live, and the
+/// chip must not claim a stored-nowhere registration).
 pub(crate) fn is_published(state: &AppState, message_id: Uuid) -> bool {
-    // Expiry-aware: an expired-but-unpruned entry is not
-    // on the DHT any more, and must not keep the row
-    // alive past the online window or read as deposited.
     let now = now_millis();
-    load_outbox(state)
-        .entries
-        .iter()
-        .any(|entry| entry.message_id == message_id && !entry.is_expired(now))
+    let health = load_health(state);
+    load_outbox(state).entries.iter().any(|entry| {
+        entry.message_id == message_id && entry_live_published(entry, health.get(message_id), now)
+    })
 }
 
 /// slice15: the subset of `message_ids` with a live DHT
-/// mailbox deposit, one outbox load for the whole set
-/// (global queued surface counts stages without N loads).
+/// mailbox deposit, one outbox + health load for the whole
+/// set (global queued surface counts stages without N
+/// loads).
 pub(crate) fn published_ids(
     state: &AppState,
     message_ids: &[Uuid],
@@ -467,37 +516,30 @@ pub(crate) fn published_ids(
     }
     let now = now_millis();
     let book = load_outbox(state);
+    let health = load_health(state);
     message_ids
         .iter()
         .copied()
         .filter(|id| {
-            book.entries
-                .iter()
-                .any(|entry| entry.message_id == *id && !entry.is_expired(now))
+            book.entries.iter().any(|entry| {
+                entry.message_id == *id && entry_live_published(entry, health.get(*id), now)
+            })
         })
         .collect()
 }
 
-/// Whether any of `message_ids` already has a live DHT
-/// mailbox deposit (one outbox load for the whole set —
-/// the retry chip asks once per refresh, not per row).
-pub(crate) fn any_published(state: &AppState, message_ids: &[Uuid]) -> bool {
-    if message_ids.is_empty() {
-        return false;
-    }
-    let now = now_millis();
-    let book = load_outbox(state);
-    message_ids.iter().any(|id| {
-        book.entries
-            .iter()
-            .any(|entry| entry.message_id == *id && !entry.is_expired(now))
-    })
-}
-
 /// Live storage-health aggregate for the constellation
 /// line, from the encrypted seed + health books.
+/// Expired-but-unpruned deposits are not waiting on the
+/// DHT any more and must not inflate the count until the
+/// keeper's next prune.
 pub(crate) fn storage_summary(state: &AppState) -> StorageHealthSummary {
-    summarise(&load_seed_entries(state), &load_health(state))
+    let now = now_millis();
+    let entries: Vec<SeedEntry> = load_seed_entries(state)
+        .into_iter()
+        .filter(|entry| entry.expires_millis > now)
+        .collect();
+    summarise(&entries, &load_health(state))
 }
 
 /// Keeper environment from platform facts: known-offline
@@ -613,8 +655,13 @@ async fn publish_queued_inner(
     let mut book = load_outbox(state);
     if let Some(entry) = book.entries.iter().find(|e| e.message_id == message.id)
         && !entry.republish_due(now)
+        && entry_live_published(entry, load_health(state).get(message.id), now)
     {
-        // Already on the DHT; the keeper owns refresh.
+        // Already live on the DHT; the keeper owns refresh.
+        // An at-risk copy (health found chunks missing /
+        // stored nowhere) falls through and republishes
+        // now instead of parking the flush on a copy that
+        // cannot deliver.
         // Backfill its seed entry if it predates the
         // keeper, so it is actually kept seeded.
         let mut seed_entries = load_seed_entries(state);
@@ -996,10 +1043,29 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
         }
         return;
     }
-    LAST_POLL_MILLIS.store(now_millis(), Ordering::SeqCst);
+    // Extra7: a wake that lands just after an instant
+    // round finished must not start the next round in the
+    // same breath (see WAKE_RERUN_MIN_INTERVAL_MILLIS).
+    // Claim the running slot first, then sleep out the
+    // remainder inside the task: wakes landing during the
+    // sleep coalesce into WAKE_PENDING and rerun after
+    // this round, so no wake is lost to the floor. The
+    // cadence path already waited its interval, so only
+    // forced (wake) starts pay the floor.
+    let now = now_millis();
+    let initial_delay_millis = if force {
+        wake_rerun_delay_millis(LAST_POLL_MILLIS.load(Ordering::SeqCst), now)
+    } else {
+        0
+    };
+    LAST_POLL_MILLIS.store(now, Ordering::SeqCst);
     let state = state.clone();
     tokio::spawn(async move {
+        if initial_delay_millis > 0 {
+            tokio::time::sleep(Duration::from_millis(initial_delay_millis)).await;
+        }
         loop {
+            let round_started_millis = now_millis();
             if let Some(dht) = rendezvous_app::dht_client(&state) {
                 let dht: aether_p2p::SharedDhtStore = Arc::new(dht);
                 // Fetch FIRST: a wake ping / foreground
@@ -1044,6 +1110,16 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
             }
             if !WAKE_PENDING.swap(false, Ordering::SeqCst) {
                 break;
+            }
+            // Extra7: the wake rerun honours the same
+            // anti-spin floor from this round's start. A
+            // round that did real DHT work already outlasts
+            // the floor and reruns at once; an instant round
+            // (no client / no peers) sleeps the remainder
+            // instead of spinning on the next wake.
+            let rerun_delay_millis = wake_rerun_delay_millis(round_started_millis, now_millis());
+            if rerun_delay_millis > 0 {
+                tokio::time::sleep(Duration::from_millis(rerun_delay_millis)).await;
             }
             LAST_POLL_MILLIS.store(now_millis(), Ordering::SeqCst);
         }
@@ -2318,11 +2394,36 @@ fn mailbox_fetch_allowed(
 /// recipient: retransmit rounds re-depositing the identical
 /// request/accept dedupe against the outbox instead of
 /// burning another manifest slot each round.
+///
+/// slice2 sender: identity is the stable request binding
+/// (kind + request/conversation ids + crossed pair), NOT
+/// the whole payload. Every retransmit rebuilds the frame
+/// with a fresh `created_millis` (and possibly a renamed
+/// display name), so hashing the payload minted a new
+/// deposit id — and a new manifest slot — every 15 s round
+/// until slots filled and the copy stopped depositing at
+/// all, one of the ways Pending outlived every path.
+/// Unparseable payloads keep the whole-payload identity.
 fn contact_deposit_id(frame: &CustomFrame, recipient: &str) -> Uuid {
     let mut material = b"aether contact dht deposit v1".to_vec();
     material.extend_from_slice(frame.kind.as_bytes());
     material.push(0);
-    material.extend_from_slice(frame.payload_json.as_bytes());
+    let stable = serde_json::from_str::<serde_json::Value>(&frame.payload_json)
+        .ok()
+        .and_then(|value| {
+            let field = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_string);
+            Some(format!(
+                "{}|{}|{}|{}",
+                field("request_id")?,
+                field("conversation_id")?,
+                field("crossed_request_id").unwrap_or_default(),
+                field("crossed_conversation_id").unwrap_or_default(),
+            ))
+        });
+    match &stable {
+        Some(stable) => material.extend_from_slice(stable.as_bytes()),
+        None => material.extend_from_slice(frame.payload_json.as_bytes()),
+    }
     material.push(0);
     material.extend_from_slice(recipient.as_bytes());
     let hex = aether_crypto::blake3_hex(&material);
@@ -2404,7 +2505,18 @@ async fn deposit_contact_frame_async(
     };
     let message_id = contact_deposit_id(frame, peer_id);
     let book = load_outbox(state);
-    if book.contains(message_id) {
+    // slice2 sender: an expired-but-unpruned entry is not a
+    // live copy — `contains` alone let it block re-deposit
+    // until housekeeping retired it, so a request still
+    // Pending past the mailbox TTL lost its store-forward
+    // copy for good. Expired re-deposits (upsert supersedes
+    // the dead entry by message id).
+    let now = now_millis();
+    if book
+        .entries
+        .iter()
+        .any(|entry| entry.message_id == message_id && !entry.is_expired(now))
+    {
         return true;
     }
     let Some(slot) = book.free_slot_at(peer_id, now_millis()) else {
@@ -2971,6 +3083,30 @@ mod tests {
     }
 
     #[test]
+    fn contact_deposit_id_stable_across_retransmit_rebuilds() {
+        // slice2 sender: every retransmit rebuilds the frame
+        // with fresh created_millis / display name; the
+        // deposit identity must not change with them, or
+        // each round burns a new manifest slot.
+        let frame = |created: u64, name: &str, request: &str| CustomFrame {
+            kind: "contact_request".into(),
+            payload_json: format!(
+                "{{\"action\":\"request\",\"request_id\":\"{request}\",\
+                 \"conversation_id\":\"conv-1\",\"display_name\":\"{name}\",\
+                 \"created_millis\":{created}}}"
+            ),
+        };
+        assert_eq!(
+            contact_deposit_id(&frame(1_000, "Me", "req-1"), "alice"),
+            contact_deposit_id(&frame(9_999, "Renamed", "req-1"), "alice")
+        );
+        assert_ne!(
+            contact_deposit_id(&frame(1_000, "Me", "req-1"), "alice"),
+            contact_deposit_id(&frame(1_000, "Me", "req-2"), "alice")
+        );
+    }
+
+    #[test]
     fn mailbox_fetch_gate_admits_small_envelope_pre_acceptance_only() {
         use MailboxPayloadKind::{Envelope, MediaBytes, SosFrame};
         // Accepted contact: everything fetches, any size.
@@ -2989,6 +3125,38 @@ mod tests {
             false
         ));
         assert!(!mailbox_fetch_allowed(MediaBytes, 1, false));
+    }
+
+    #[test]
+    fn live_published_requires_stored_whole_unexpired_copy() {
+        // outbox_entry: published at 1_000, expires 2_000.
+        let entry = outbox_entry(1);
+        let healthy = StorageHealth::new(Uuid::from_u128(1), Some(3));
+        assert!(entry_live_published(&entry, Some(&healthy), 1_500));
+        // Legacy deposit, no health record: stored stamp
+        // alone is the truth available.
+        assert!(entry_live_published(&entry, None, 1_500));
+        // Registered but stored nowhere / publish errored:
+        // keeper owns it, chip must not claim "on DHT".
+        let mut nowhere = entry.clone();
+        nowhere.last_published_millis = 0;
+        assert!(!entry_live_published(&nowhere, Some(&healthy), 1_500));
+        // Once stored, health now at-risk (stored nowhere
+        // measured, or chunks missing): not deliverable.
+        let mut at_risk = healthy.clone();
+        at_risk.min_stored_at = Some(0);
+        assert!(!entry_live_published(&entry, Some(&at_risk), 1_500));
+        let mut missing = healthy.clone();
+        missing.missing_chunks = 1;
+        assert!(!entry_live_published(&entry, Some(&missing), 1_500));
+        // Expired copy is not on the DHT any more.
+        assert!(!entry_live_published(&entry, Some(&healthy), 2_000));
+        // Future publish stamp (clock rollback) proves
+        // nothing about copy age.
+        let mut future = entry.clone();
+        future.last_published_millis = 1_500 + MAILBOX_MAX_SKEW_MILLIS + 1;
+        future.expires_millis = future.last_published_millis + 1_000;
+        assert!(!entry_live_published(&future, Some(&healthy), 1_500));
     }
 
     #[test]
@@ -3068,5 +3236,23 @@ mod tests {
         assert_eq!(iv(Critical, false, false, false, 99), 30_000);
         assert_eq!(iv(Full, true, false, false, 99), 4_000);
         assert_eq!(iv(Full, false, false, true, 99), 4_000);
+    }
+
+    #[test]
+    fn wake_rerun_floor_bounds_instant_rounds() {
+        // Extra7: never polled / predecessor a floor old
+        // or older: the wake round starts at once.
+        assert_eq!(wake_rerun_delay_millis(0, 50_000), 0);
+        assert_eq!(wake_rerun_delay_millis(50_000, 51_000), 0);
+        assert_eq!(wake_rerun_delay_millis(50_000, 90_000), 0);
+        // Instant predecessor: wait out the remainder of
+        // the floor, so wake spam cannot spin rounds
+        // back-to-back.
+        assert_eq!(wake_rerun_delay_millis(50_000, 50_000), 1_000);
+        assert_eq!(wake_rerun_delay_millis(50_000, 50_250), 750);
+        assert_eq!(wake_rerun_delay_millis(50_000, 50_999), 1);
+        // Clock step backwards: full floor, never a
+        // negative/zero wait from trusting the skew.
+        assert_eq!(wake_rerun_delay_millis(50_000, 49_000), 1_000);
     }
 }

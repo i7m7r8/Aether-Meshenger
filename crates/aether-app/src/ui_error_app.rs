@@ -651,8 +651,11 @@ impl UiError {
             (Self::DepositSealFailed, true) => "deposit seal করা যায়নি",
             (Self::RecordTimeout, false) => "identity record fetch timed out",
             (Self::RecordTimeout, true) => "identity record আনতে সময় শেষ",
-            (Self::DepositSuppressed, false) => "deposit on DHT, dial paused",
-            (Self::DepositSuppressed, true) => "deposit DHT-তে আছে, dial থামানো",
+            // Suppression starts at deposit creation, before
+            // any confirmed DHT store: "pending", never
+            // "on DHT" (that claim is DepositWaitingResponse).
+            (Self::DepositSuppressed, false) => "deposit pending, dial paused",
+            (Self::DepositSuppressed, true) => "deposit অপেক্ষমাণ, dial থামানো",
             (Self::DepositUnpublished, false) => "deposit not published yet",
             (Self::DepositUnpublished, true) => "deposit এখনো প্রকাশ হয়নি",
             (Self::DhtOff, false) => "DHT discovery is off in Settings",

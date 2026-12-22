@@ -93,13 +93,25 @@ public class PushWatchService extends Service {
                 (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         boolean bengali = "bn".equals(Locale.getDefault().getLanguage());
         if (manager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // START_STICKY restart reaches here with no Rust
+            // (hence no ensureChannelGroups) yet: naming a
+            // nonexistent group throws and kills the hold
+            // before startForeground. Ensure first; fall
+            // back to ungrouped if that fails.
+            boolean grouped = CallPlatform.ensureChannelGroups(this);
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
                     bengali ? "বার্তার সংযোগ" : "Message connection",
                     NotificationManager.IMPORTANCE_LOW);
             channel.setShowBadge(false);
-            channel.setGroup(CallPlatform.GROUP_SYNC);
-            manager.createNotificationChannel(channel);
+            if (grouped) {
+                channel.setGroup(CallPlatform.GROUP_SYNC);
+            }
+            try {
+                manager.createNotificationChannel(channel);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "push watch channel creation failed", e);
+            }
         }
         Intent open = new Intent(this, NotificationOpenActivity.class);
         PendingIntent contentIntent = PendingIntent.getActivity(

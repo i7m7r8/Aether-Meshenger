@@ -49,12 +49,13 @@ use aether_p2p::{DhtRecordStore, RecordReceipt};
 
 use crate::first_contact_dht::{
     ChunkedFetch, FIRST_CONTACT_MAX_SKEW_MILLIS, FirstContactError, FirstContactRecordKind, Result,
-    fetch_chunked, first_contact_epoch, publish_chunked,
+    fetch_chunked, first_contact_epoch, publish_chunked, publish_stamp, record_fetch_epochs,
 };
 use crate::linked_devices::SignedDeviceList;
 
 /// Membership record lifetime cap; the owner republishes while
-/// online, and fetch also tries the previous epoch.
+/// online, and fetch covers every epoch a valid record can
+/// sit in (see `record_fetch_epochs`).
 pub const DEVICE_MEMBERSHIP_TTL_MILLIS: u64 = 2 * 24 * 60 * 60 * 1000;
 
 const MAGIC: &[u8; 6] = b"AEDM02";
@@ -310,8 +311,8 @@ pub fn parse_membership(
             fingerprint,
         });
     }
-    let membership = DeviceMembership {
-        fingerprint: fingerprint.to_ascii_lowercase(),
+    let mut membership = DeviceMembership {
+        fingerprint: fingerprint.trim().to_ascii_lowercase(),
         seq,
         devices,
         created_millis,
@@ -332,6 +333,14 @@ pub fn parse_membership(
     };
     HybridSigningKeypair::verify(public, &signed, &signature)
         .map_err(|e| FirstContactError::Crypto(format!("membership verify: {e}")))?;
+    // Canonicalise device fingerprints only after the
+    // signature verified over the bytes as published: the
+    // fan-out fetch/deposit paths address slots by these
+    // fingerprints and must not depend on the publisher's
+    // hex spelling.
+    for device in &mut membership.devices {
+        device.fingerprint = device.fingerprint.trim().to_ascii_lowercase();
+    }
     Ok(membership)
 }
 
@@ -349,16 +358,21 @@ pub async fn publish_membership(
     now_millis: u64,
 ) -> Result<RecordReceipt> {
     let payload = build_membership(identity, list, now_millis)?;
+    // Epoch + seq from the publish stamp, exactly like the
+    // identity record / deposit: a round that started before
+    // midnight must not publish into yesterday's epoch with
+    // a stale seq that loses to the copy already there.
+    let stamp = publish_stamp(now_millis, crate::now_millis());
     publish_chunked(
         dht,
         &identity.fingerprint(),
         FirstContactRecordKind::Devices,
         0,
-        first_contact_epoch(now_millis),
+        first_contact_epoch(stamp),
         &payload,
         now_millis,
         now_millis.saturating_add(DEVICE_MEMBERSHIP_TTL_MILLIS),
-        now_millis,
+        stamp,
     )
     .await
 }
@@ -368,7 +382,7 @@ pub async fn publish_membership(
 pub enum MembershipFetch {
     /// Verified membership (signature + fingerprint + freshness).
     Found(DeviceMembership),
-    /// DHT answered: no record in either epoch.
+    /// DHT answered: no record in any TTL-window epoch.
     NotFound,
     /// Bytes present but failed validation (squatter/stale).
     Invalid,
@@ -376,8 +390,9 @@ pub enum MembershipFetch {
     TimedOut,
 }
 
-/// Fetch + verify a peer's membership, current epoch then
-/// previous. `public` is the exchanged peer identity key;
+/// Fetch + verify a peer's membership across every epoch a
+/// valid record can sit in. `public` is the exchanged peer
+/// identity key;
 /// without it the record cannot be trusted and must not be
 /// fetched for application.
 ///
@@ -390,17 +405,18 @@ pub async fn fetch_membership(
     now_millis: u64,
     timeout: Duration,
 ) -> Result<MembershipFetch> {
-    // slice4: fetch BOTH epochs and take the highest seq,
-    // exactly like the revocation list. Returning the
-    // first (current-epoch) copy let a replayed older
-    // membership — anyone can re-put signed bytes into the
-    // publicly derivable slot — shadow a newer revocation
-    // still living in the previous epoch.
-    let epoch = first_contact_epoch(now_millis);
+    // slice4: fetch every epoch in the TTL window and take
+    // the highest seq, exactly like the revocation list.
+    // Returning the first (current-epoch) copy let a
+    // replayed older membership — anyone can re-put signed
+    // bytes into the publicly derivable slot — shadow a
+    // newer revocation still living in an older epoch; and
+    // a 2-day TTL record published late in epoch E is still
+    // valid in E+2, past a current+previous window.
     let mut saw_invalid = false;
     let mut saw_timeout = false;
     let mut found: Vec<DeviceMembership> = Vec::new();
-    for candidate in [epoch, epoch.saturating_sub(1)] {
+    for candidate in record_fetch_epochs(now_millis, DEVICE_MEMBERSHIP_TTL_MILLIS) {
         match fetch_chunked(
             dht,
             fingerprint,
@@ -421,9 +437,6 @@ pub async fn fetch_membership(
             ChunkedFetch::NotFound => {}
             ChunkedFetch::Invalid(_) => saw_invalid = true, // urgent-rx
             ChunkedFetch::TimedOut => saw_timeout = true,
-        }
-        if candidate == 0 {
-            break;
         }
     }
     Ok(membership_fetch_outcome(found, saw_invalid, saw_timeout))
@@ -570,5 +583,46 @@ mod tests {
             membership_fetch_outcome(Vec::new(), false, false),
             MembershipFetch::NotFound
         );
+    }
+
+    #[test]
+    fn slice7_membership_fetchable_for_whole_ttl_and_fingerprints_canonicalised() {
+        // Published late in an epoch, fetched two epochs
+        // later inside the signed TTL: still Found (the old
+        // current+previous window missed it), and device
+        // fingerprints come back canonical for fan-out
+        // slot addressing whatever spelling was published.
+        let identity = Identity::generate();
+        let mut primary = record("primary-id", true);
+        primary.fingerprint = "AB".repeat(32);
+        let list = SignedDeviceList::sign(&identity, 9, vec![primary]);
+        let epoch_millis = crate::first_contact_dht::FIRST_CONTACT_EPOCH_MILLIS;
+        let base = 1_800_000_000_000u64;
+        let late = (base / epoch_millis + 1) * epoch_millis - 1_000;
+        let store = aether_p2p::FakeDhtStore::new();
+        let receipt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let receipt = publish_membership(&store, &identity, &list, late)
+                    .await
+                    .unwrap();
+                assert!(receipt.stored_at > 0);
+                fetch_membership(
+                    &store,
+                    &identity.fingerprint().to_ascii_uppercase(),
+                    &identity.signing_public(),
+                    late + DEVICE_MEMBERSHIP_TTL_MILLIS - 1_000,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap()
+            });
+        let MembershipFetch::Found(membership) = receipt else {
+            panic!("membership inside its TTL must stay fetchable, got {receipt:?}");
+        };
+        assert_eq!(membership.seq, 9);
+        assert_eq!(membership.devices[0].fingerprint, "ab".repeat(32));
     }
 }

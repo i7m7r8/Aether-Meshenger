@@ -194,6 +194,21 @@ fn group_no_session_label(waiting: usize, total: usize, suffix: &str, bn: bool) 
     }
 }
 
+/// Some queued rows live on the DHT mailbox, the rest do
+/// not: exact counts, EN/BN — never a blanket "on DHT
+/// mailbox" for a partly deposited queue.
+fn partial_mailbox_label(published: usize, total: usize, bn: bool) -> String {
+    if bn {
+        format!(
+            "আংশিক DHT mailbox-এ আছে · {}টির মধ্যে {}টি · বাকিগুলো অপেক্ষমাণ",
+            crate::ui_error_app::format_number(true, u64::try_from(total).unwrap_or(0)),
+            crate::ui_error_app::format_number(true, u64::try_from(published).unwrap_or(0))
+        )
+    } else {
+        format!("Partly on DHT mailbox · {published} of {total} · rest queued")
+    }
+}
+
 /// Chip text for one conversation, from the planner book.
 /// Read-only: computing the label never dials or mutates.
 pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uuid) -> String {
@@ -225,13 +240,22 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
         })
         .filter_map(|record| uuid::Uuid::parse_str(&record.id).ok())
         .collect();
-    if dht_mailbox_app::any_published(state, &queued_ids) {
+    // Live-published truth (stored somewhere, health not
+    // at-risk — see `dht_mailbox_app::published_ids`): a
+    // registered-but-stored-nowhere deposit must not read
+    // as "on DHT mailbox", and one deposited row must not
+    // claim the whole queue deposited.
+    let published = dht_mailbox_app::published_ids(state, &queued_ids);
+    if !queued_ids.is_empty() && published.len() == queued_ids.len() {
         return pick(
             is_bn(state),
             "On DHT mailbox · delivers when online",
             "DHT mailbox-এ আছে · online হলেই পৌঁছবে",
         )
         .to_string();
+    }
+    if !published.is_empty() {
+        return partial_mailbox_label(published.len(), queued_ids.len(), is_bn(state));
     }
     // No ratchet session yet: neither live send nor a
     // sealed mailbox deposit can succeed (the deposit
@@ -259,22 +283,26 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
         // sources, not the invite pin alone (see
         // `deposit_fingerprint_held`).
         let has_fingerprint = first_contact_app::deposit_fingerprint_held(state, others[0]);
-        let prefix =
-            if session_blocker_app::deposit_stage_shown(others[0], deposit_active, has_fingerprint)
-            {
-                pick(bn, "Waiting for session", "সংযোগের অপেক্ষায়")
-            } else {
-                pick(
-                    bn,
-                    "Waiting for session · request retrying",
-                    "সংযোগের অপেক্ষায় · অনুরোধ আবার যাচ্ছে",
-                )
-            };
+        let prefix = if session_blocker_app::deposit_stage_shown(
+            others[0],
+            deposit_active,
+            has_fingerprint,
+            state.dht_enabled(),
+        ) {
+            pick(bn, "Waiting for session", "সংযোগের অপেক্ষায়")
+        } else {
+            pick(
+                bn,
+                "Waiting for session · request retrying",
+                "সংযোগের অপেক্ষায় · অনুরোধ আবার যাচ্ছে",
+            )
+        };
         let suffix = session_blocker_app::chip_suffix_observed(
             others[0],
             bn,
             deposit_active,
             has_fingerprint,
+            state.dht_enabled(),
         );
         // slice8: RELAY_NO_CANDIDATE+counts rides the chip
         // when relay was needed and zero volunteers ranked,
@@ -314,6 +342,7 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
                 bn,
                 first_contact_app::deposit_active(chosen),
                 first_contact_app::deposit_fingerprint_held(state, chosen),
+                state.dht_enabled(),
             );
             let relay_suffix = compact_relay_suffix(
                 crate::relay_forward_app::relay_no_candidate_chip(state, chosen, bn),
@@ -644,6 +673,18 @@ mod tests {
         assert!(crate::heal_due(Some(1_000), 16_000, false));
         // Explicit Send-now intent: always due.
         assert!(crate::heal_due(Some(1_000), 1_001, true));
+    }
+
+    #[test]
+    fn partial_mailbox_chip_names_exact_counts_en_bn() {
+        assert_eq!(
+            partial_mailbox_label(1, 3, false),
+            "Partly on DHT mailbox · 1 of 3 · rest queued"
+        );
+        assert_eq!(
+            partial_mailbox_label(1, 3, true),
+            "আংশিক DHT mailbox-এ আছে · ৩টির মধ্যে ১টি · বাকিগুলো অপেক্ষমাণ"
+        );
     }
 
     #[test]

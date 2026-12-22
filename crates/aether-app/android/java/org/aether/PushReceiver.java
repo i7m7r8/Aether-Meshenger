@@ -167,7 +167,13 @@ public class PushReceiver extends BroadcastReceiver {
                     // rings only after verification. Also runs
                     // when the process was alive, so it cannot
                     // refreeze mid-fetch.
-                    raiseForCallWake(context);
+                    if (!raiseForCallWake(context) && !deliveredToRust) {
+                        // Cold + no raise (rate-limited, or
+                        // the FGS start was refused): never
+                        // silent — generic notification, tap
+                        // replays the queued ping (as GMS).
+                        GmsPushReceiver.postGenericNotification(context);
+                    }
                 } else if (fetchWake) {
                     // slice10 completion: killed-app
                     // first-contact / transfer wake: raise
@@ -175,7 +181,9 @@ public class PushReceiver extends BroadcastReceiver {
                     // replays the ping and fetches now.
                     // Separate rate limit: a fetch-wake flood
                     // can never consume the call raise.
-                    raiseForFetchWake(context);
+                    if (!raiseForFetchWake(context) && !deliveredToRust) {
+                        GmsPushReceiver.postGenericNotification(context);
+                    }
                 } else if (messageWake && !deliveredToRust) {
                     // Cold message wake: the ping is queued
                     // but no Rust/node is running to replay
@@ -186,7 +194,9 @@ public class PushReceiver extends BroadcastReceiver {
                     // the ping and fetches itself, so no
                     // activity yank for every message.
                     // Separate 60 s bucket (see above).
-                    raiseForMessageWake(context);
+                    if (!raiseForMessageWake(context)) {
+                        GmsPushReceiver.postGenericNotification(context);
+                    }
                 }
                 break;
             }
@@ -273,39 +283,46 @@ public class PushReceiver extends BroadcastReceiver {
      * a forged-ping flood can raise the app at most once per
      * interval and never rings anything by itself.
      */
-    private static void raiseForCallWake(Context context) {
-        raiseRateLimited(context, PREF_LAST_CALL_WAKE,
+    private static boolean raiseForCallWake(Context context) {
+        return raiseRateLimited(context, PREF_LAST_CALL_WAKE,
                 CALL_WAKE_MIN_INTERVAL_MILLIS, true);
     }
 
     /** Raise for a fetch wake, rate-limited separately. */
-    private static void raiseForFetchWake(Context context) {
-        raiseRateLimited(context, PREF_LAST_FETCH_WAKE,
+    private static boolean raiseForFetchWake(Context context) {
+        return raiseRateLimited(context, PREF_LAST_FETCH_WAKE,
                 FETCH_WAKE_MIN_INTERVAL_MILLIS, false);
     }
 
     /** Raise for a cold message wake, rate-limited separately. */
-    private static void raiseForMessageWake(Context context) {
-        raiseRateLimited(context, PREF_LAST_MESSAGE_WAKE,
+    private static boolean raiseForMessageWake(Context context) {
+        return raiseRateLimited(context, PREF_LAST_MESSAGE_WAKE,
                 MESSAGE_WAKE_MIN_INTERVAL_MILLIS, false);
     }
 
     /**
      * One raise per {@code minIntervalMillis} per bucket
-     * ({@code prefKey}), persisted across process deaths.
-     * Each wake kind has its own bucket, so a flood of one
-     * kind can never consume another kind's raise.
+     * ({@code prefKey}), persisted across process deaths;
+     * true when {@link WakeService} was started. Each wake
+     * kind has its own bucket, so a flood of one kind can
+     * never consume another kind's raise.
      */
-    private static void raiseRateLimited(Context context, String prefKey,
+    private static boolean raiseRateLimited(Context context, String prefKey,
             long minIntervalMillis, boolean callWake) {
         long now = System.currentTimeMillis();
         SharedPreferences prefs =
                 context.getSharedPreferences(WAKE_PREFS, Context.MODE_PRIVATE);
         long last = prefs.getLong(prefKey, 0L);
         if (now - last < minIntervalMillis) {
-            return;
+            return false;
+        }
+        // Stamp only on an accepted start (see
+        // GmsPushReceiver): a refused FGS start must not
+        // consume the interval and suppress the next raise.
+        if (!WakeService.start(context, callWake)) {
+            return false;
         }
         prefs.edit().putLong(prefKey, now).apply();
-        WakeService.start(context, callWake);
+        return true;
     }
 }

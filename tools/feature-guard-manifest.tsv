@@ -68,11 +68,11 @@ crates/aether-app/src/chat_export_app.rs	643
 crates/aether-app/src/chat_organization_app.rs	245
 crates/aether-app/src/clipboard_app.rs	233
 crates/aether-app/src/constellation_app.rs	172
-crates/aether-app/src/contact_presence.rs	1342
+crates/aether-app/src/contact_presence.rs	1760
 crates/aether-app/src/contact_simulation_gate.rs	425
 crates/aether-app/src/cover_traffic_app.rs	63
 crates/aether-app/src/delivery_planner_app.rs	155
-crates/aether-app/src/dht_mailbox_app.rs	1230
+crates/aether-app/src/dht_mailbox_app.rs	1566
 crates/aether-app/src/dht_storage_health_app.rs	62
 crates/aether-app/src/early_ice_app.rs	107
 crates/aether-app/src/emoji_catalog.rs	985
@@ -131,7 +131,7 @@ crates/aether-app/src/search_history_app.rs	350
 crates/aether-app/src/session_blocker_app.rs	730
 crates/aether-app/src/settings_profile_app.rs	861
 crates/aether-app/src/sos_app.rs	564
-crates/aether-app/src/startup_cache_app.rs	108
+crates/aether-app/src/startup_cache_app.rs	146
 crates/aether-app/src/storage_usage_app.rs	551
 crates/aether-app/src/stories_app.rs	1190
 crates/aether-app/src/story_dht_app.rs	364
@@ -252,7 +252,7 @@ crates/aether-messaging/src/polls.rs	516
 crates/aether-messaging/src/prekey_dht.rs	130
 crates/aether-messaging/src/prekeys.rs	718
 crates/aether-messaging/src/presence.rs	309
-crates/aether-messaging/src/queue.rs	66
+crates/aether-messaging/src/queue.rs	213
 crates/aether-messaging/src/read_state.rs	121
 crates/aether-messaging/src/revocation_dht.rs	367
 crates/aether-messaging/src/roles.rs	409
@@ -315,7 +315,7 @@ crates/aether-push/src/lib.rs	67
 crates/aether-push/src/notifier.rs	282
 crates/aether-push/src/ringtone.rs	108
 crates/aether-push/src/rotation.rs	195
-crates/aether-push/src/sender.rs	545
+crates/aether-push/src/sender.rs	749
 crates/aether-push/src/state.rs	155
 crates/aether-push/src/unifiedpush.rs	267
 crates/aether-push/src/update.rs	786

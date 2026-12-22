@@ -154,26 +154,64 @@ pub(crate) fn persist(store: &aether_store::Store, items: &[ChatItem], total_unr
     }
 }
 
+/// Everything the first frame needs from the store, read on
+/// the startup worker thread. ANR slice A: the paint closure
+/// used to do these encrypted-store reads (settings + cache
+/// decrypt/parse) on the UI thread, and never set
+/// `chats-loaded`, so the shell kept showing "Loading
+/// chats…" over the cached rows for the whole init — the
+/// exact frozen frame an ANR report captures. Loading is
+/// worker work; painting is property writes only.
+pub(crate) struct CachedPaint {
+    theme_dark: Option<bool>,
+    display_name: Option<String>,
+    cache: Option<ChatListCache>,
+}
+
+/// Read the cached first frame from the store. Call on the
+/// startup worker, never the UI thread.
+pub(crate) fn load_cached(store: &aether_store::Store) -> CachedPaint {
+    let settings = store.settings().ok();
+    let cache = store
+        .get_app_state::<ChatListCache>(CACHE_KEY)
+        .ok()
+        .flatten();
+    if let Some(cache) = &cache
+        && let Ok(mut last) = LAST_SNAPSHOT.lock()
+    {
+        *last = Some(cache.clone());
+    }
+    CachedPaint {
+        // white-default: explicit dark only; first frame white.
+        theme_dark: settings.as_ref().map(|s| s.theme_dark()),
+        display_name: settings.map(|s| s.display_name),
+        cache,
+    }
+}
+
 /// Paint the cached chat list (plus theme + display name, so
 /// the first frame already looks like the user's app) before
 /// the node bind / full init. Returns whether a cache existed.
 /// The live `refresh_chats` in `init_app` replaces this model
 /// wholesale, so a stale row can never outlive startup.
-pub(crate) fn paint_cached(app: &AppWindow, store: &aether_store::Store) -> bool {
-    if let Ok(settings) = store.settings() {
-        // white-default: explicit dark only; first frame white.
-        app.set_theme_dark(settings.theme_dark());
-        crate::apply_theme_system_bars(settings.theme_dark());
-        app.set_display_name(SharedString::from(settings.display_name));
+/// UI thread only, and no store I/O here (see [`load_cached`]).
+pub(crate) fn paint_cached(app: &AppWindow, paint: &CachedPaint) -> bool {
+    if let Some(theme_dark) = paint.theme_dark {
+        app.set_theme_dark(theme_dark);
+        crate::apply_theme_system_bars(theme_dark);
     }
-    let Ok(Some(cache)) = store.get_app_state::<ChatListCache>(CACHE_KEY) else {
+    if let Some(display_name) = &paint.display_name {
+        app.set_display_name(SharedString::from(display_name.as_str()));
+    }
+    let Some(cache) = &paint.cache else {
         return false;
     };
-    if let Ok(mut last) = LAST_SNAPSHOT.lock() {
-        *last = Some(cache.clone());
-    }
     app.set_total_unread(cache.total_unread);
-    app.set_chats(ModelRc::new(VecModel::from(items_of(&cache))));
+    app.set_chats(ModelRc::new(VecModel::from(items_of(cache))));
+    // The cached rows ARE the chat list until live refresh
+    // replaces them: without this the "Loading chats…"
+    // shell stayed up over real chats until init finished.
+    app.set_chats_loaded(true);
     // Chats are on screen; the busy shell has done its job.
     // Status still says Starting… until init replaces it.
     app.set_busy_text(SharedString::default());
@@ -229,5 +267,27 @@ mod tests {
         assert!(!items[0].presence_known);
         assert_eq!(items[0].presence_state.as_str(), "");
         assert!(!items[0].typing);
+    }
+
+    // ANR slice A replay: the first frame's store reads
+    // happen in `load_cached` (worker), so `paint_cached`
+    // needs no store at all; a persisted snapshot loads
+    // back whole, and an empty store loads as no cache
+    // (the loading shell then honestly stays up).
+    #[test]
+    fn load_cached_reads_persisted_snapshot_off_the_ui_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aether_store::Store::open(
+            dir.path().join("aether.redb"),
+            zeroize::Zeroizing::new([9u8; 32]),
+        )
+        .unwrap();
+        assert!(load_cached(&store).cache.is_none());
+        persist(&store, &[row("anr-slice-a", 3)], 3);
+        let paint = load_cached(&store);
+        let cache = paint.cache.expect("persisted cache must load");
+        assert_eq!(cache.total_unread, 3);
+        assert_eq!(cache.chats.len(), 1);
+        assert_eq!(cache.chats[0].name, "anr-slice-a");
     }
 }

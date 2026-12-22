@@ -72,8 +72,8 @@
 //! Neither hides the announcing IP address from DHT nodes that
 //! store the announcement — that is inherent to mainline DHT
 //! announce, and is why purposes and epochs rotate. Lookups check
-//! the previous, current, and next epoch to absorb clock skew and
-//! boundary races ([`lookup_infohashes`]).
+//! the current, next, and previous epoch (freshest first) to
+//! absorb clock skew and boundary races ([`lookup_infohashes`]).
 //!
 //! # Integration status
 //!
@@ -286,8 +286,13 @@ impl PrekeyBundle {
                 self.version
             )));
         }
+        // Canonicalise like every DHT slot derivation does
+        // (trim + lowercase): an invite pin / membership /
+        // username-claim fingerprint in another spelling is
+        // the same identity, and rejecting it here read as a
+        // squatter record (`Invalid`) at deposit creation.
         if let Some(expected) = expected_fingerprint
-            && self.fingerprint() != expected
+            && self.fingerprint() != expected.trim().to_ascii_lowercase()
         {
             return Err(invalid("prekey bundle fingerprint mismatch"));
         }
@@ -1203,8 +1208,9 @@ pub fn secret_rendezvous_infohash(
     derive_infohash(shared_secret, epoch, purpose)
 }
 
-/// Infohashes to look up at `now_millis`: previous, current, and
-/// next epoch, absorbing clock skew and boundary races. Announce
+/// Infohashes to look up at `now_millis`: current, next, and
+/// previous epoch (freshest first), absorbing clock skew and
+/// boundary races. Announce
 /// under the current epoch (and the next one shortly before the
 /// boundary, so lookups never fall in a gap).
 ///
@@ -1225,7 +1231,7 @@ pub fn lookup_infohashes(
     ))
 }
 
-/// Secret flavour of [`lookup_infohashes`]: previous/current/next
+/// Secret flavour of [`lookup_infohashes`]: current/next/previous
 /// epoch infohashes derived from a contact-shared secret, so even
 /// knowing the fingerprint does not let an observer compute where
 /// to watch. Preferred whenever a shared secret exists.
@@ -1607,7 +1613,13 @@ mod tests {
         let lookups = lookup_infohashes(&fingerprint, NOW, RendezvousPurpose::Presence).unwrap();
         assert_eq!(lookups.len(), 3);
         let epoch = rendezvous_epoch(NOW);
-        assert_eq!(lookups[1].0, epoch);
+        // Freshest first: current, next (early-announce/skew),
+        // previous (skew fallback) — candidate order is dial
+        // order, a stale previous-epoch endpoint must not
+        // outrank the current one.
+        assert_eq!(lookups[0].0, epoch);
+        assert_eq!(lookups[1].0, epoch + 1);
+        assert_eq!(lookups[2].0, epoch - 1);
         // Mid-epoch: announce current only.
         let mid_epoch = epoch * RENDEZVOUS_EPOCH_MILLIS + RENDEZVOUS_EPOCH_MILLIS / 2;
         assert_eq!(

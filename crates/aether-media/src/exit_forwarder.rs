@@ -1502,10 +1502,10 @@ fn udp_direct_reader_loop(ctx: &UdpDirectCtx) {
                 add(&ctx.counters.bytes_out, read);
             }
             Err(error) if is_timeout(&error) => {
-                let idle = ctx
+                let idle = !ctx
                     .last_activity
                     .lock()
-                    .is_err_or(|last| last.elapsed() >= EXIT_UDP_IDLE_TIMEOUT);
+                    .is_ok_and(|last| last.elapsed() < EXIT_UDP_IDLE_TIMEOUT);
                 if idle {
                     break;
                 }
@@ -1696,7 +1696,7 @@ fn relay_retry_allowed(
     last_progress: Instant,
 ) -> bool {
     alive.load(Ordering::Relaxed)
-        && !shared.lock().is_err_or(|conn| conn.is_reset())
+        && shared.lock().is_ok_and(|conn| !conn.is_reset())
         && last_progress.elapsed() <= EXIT_IDLE_TIMEOUT
 }
 

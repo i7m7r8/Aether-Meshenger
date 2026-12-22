@@ -49,6 +49,30 @@ const APP_STATE_INBOX: &str = "story_dht_inbox";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLISH_RETRY_MILLIS: u64 = 5 * 60 * 1000;
 
+/// Storm caps (Extra6): the outbox book is persisted whole
+/// (encrypted JSON rewritten on every queue/remove/mark)
+/// and cloned whole on every maintain pass, and only
+/// [`STORY_DHT_SLOTS`] deposits per peer can ever publish —
+/// so an uncapped book (many stories x a large audience,
+/// all queued slotless for the story's 24 h TTL) is
+/// unbounded store bloat plus an O(n) clone/rewrite and a
+/// serial DHT lookup per entry on every poll. Cap the book
+/// globally and per peer (twice the publishable slots:
+/// the published set plus an equal waiting set), evicting
+/// the oldest never-published entries first; an evicted
+/// deposit simply never seeds on the DHT — the story itself
+/// and live delivery are unaffected.
+const MAX_OUTBOX_ENTRIES: usize = 512;
+const MAX_OUTBOX_PER_PEER: usize = 2 * STORY_DHT_SLOTS as usize;
+/// Most entries one maintain pass touches (tombstone read
+/// and/or publish) before yielding to the next poll, so a
+/// full book cannot turn one pass into hundreds of serial
+/// 8 s DHT lookups. The pass rotates its start point, so
+/// entries past the cap are reached on later polls instead
+/// of starving behind the oldest ones.
+const MAX_MAINTAIN_PER_PASS: usize = 64;
+static MAINTAIN_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 static LAST_POLL_MILLIS: AtomicU64 = AtomicU64::new(0);
 static POLL_RUNNING: AtomicBool = AtomicBool::new(false);
 static BOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -92,6 +116,49 @@ impl OutboxBook {
                 .any(|entry| entry.to_peer == to_peer && entry.slot == Some(*slot))
         })
     }
+}
+
+/// Enforce [`MAX_OUTBOX_ENTRIES`] / [`MAX_OUTBOX_PER_PEER`],
+/// evicting oldest never-published entries first (published
+/// deposits are already seeded and ack-tracked; dropping
+/// one early only loses its republish/ack tracking, so it
+/// is the last resort). Returns how many were evicted.
+fn prune_outbox_caps(book: &mut OutboxBook) -> usize {
+    fn evict_one(book: &mut OutboxBook, peer: Option<&str>) -> bool {
+        let in_scope = |entry: &OutboxEntry| peer.is_none_or(|p| entry.to_peer == p);
+        let victim = book
+            .entries
+            .iter()
+            .position(|entry| in_scope(entry) && entry.last_published_millis == 0)
+            .or_else(|| book.entries.iter().position(in_scope));
+        match victim {
+            Some(index) => {
+                book.entries.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+    let mut evicted = 0;
+    // Per-peer first: one large-audience story must not
+    // evict other peers' deposits to satisfy its own cap.
+    let mut peers: Vec<String> = Vec::new();
+    for entry in &book.entries {
+        if !peers.contains(&entry.to_peer) {
+            peers.push(entry.to_peer.clone());
+        }
+    }
+    for peer in &peers {
+        while book.entries.iter().filter(|e| &e.to_peer == peer).count() > MAX_OUTBOX_PER_PEER
+            && evict_one(book, Some(peer))
+        {
+            evicted += 1;
+        }
+    }
+    while book.entries.len() > MAX_OUTBOX_ENTRIES && evict_one(book, None) {
+        evicted += 1;
+    }
+    evicted
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -263,6 +330,7 @@ pub(crate) fn queue_story(
             chunk_count: None,
         });
     }
+    prune_outbox_caps(&mut book);
     save_outbox(state, &book);
 }
 
@@ -306,16 +374,38 @@ pub(crate) fn poll(state: &Arc<AppState>) {
 
 async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
     let now = now_millis();
-    let entries = {
+    let mut entries = {
         let _guard = book_guard();
         let mut book = load_outbox(state);
         let before = book.entries.len();
         book.entries.retain(|entry| now <= entry.expires_millis);
+        // Also shrink a book persisted before the caps (or
+        // grown past them) instead of only capping new queues.
+        prune_outbox_caps(&mut book);
         if book.entries.len() != before {
             save_outbox(state, &book);
         }
         book.entries.clone()
     };
+    // Due first publishes go first (a fresh story must not
+    // wait behind tombstone checks); the rest rotate so a
+    // full book is swept over successive polls.
+    entries.sort_by_key(|entry| {
+        !(entry.last_published_millis == 0 && now >= entry.next_attempt_millis)
+    });
+    let urgent = entries
+        .iter()
+        .take_while(|entry| entry.last_published_millis == 0 && now >= entry.next_attempt_millis)
+        .count();
+    if entries.len() > urgent {
+        let start = MAINTAIN_CURSOR.load(Ordering::SeqCst) % (entries.len() - urgent);
+        entries[urgent..].rotate_left(start);
+        MAINTAIN_CURSOR.store(
+            start.saturating_add(MAX_MAINTAIN_PER_PASS),
+            Ordering::SeqCst,
+        );
+    }
+    entries.truncate(MAX_MAINTAIN_PER_PASS);
     for entry in entries {
         if is_blocked(state, &entry.to_peer) {
             remove_entry(state, entry.deposit_id);

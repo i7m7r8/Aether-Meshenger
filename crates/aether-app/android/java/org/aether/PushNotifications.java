@@ -225,11 +225,18 @@ public class PushNotifications {
                                 != NotificationManager.IMPORTANCE_DEFAULT)) {
             importance = predecessor.getImportance();
         }
+        // A notification can be the first thing this
+        // process does (cold push): ensure the groups exist
+        // before naming one, or createNotificationChannel
+        // throws. Ungrouped beats unposted if ensure fails.
+        boolean grouped = CallPlatform.ensureChannelGroups(context);
         NotificationChannel channel = new NotificationChannel(v3Id, name, importance);
         channel.setDescription(description);
         channel.setShowBadge(true);
-        channel.setGroup(CALL_CHANNEL_ID_V2.equals(v3Id)
-                ? CallPlatform.GROUP_CALLS : CallPlatform.GROUP_MESSAGES);
+        if (grouped) {
+            channel.setGroup(CALL_CHANNEL_ID_V2.equals(v3Id)
+                    ? CallPlatform.GROUP_CALLS : CallPlatform.GROUP_MESSAGES);
+        }
         if (predecessor != null
                 && manager.getNotificationChannel(v3Id) == null) {
             // First migration only: copy user settings. On
@@ -273,10 +280,13 @@ public class PushNotifications {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return;
         }
+        boolean grouped = CallPlatform.ensureChannelGroups(context);
         NotificationChannel channel = new NotificationChannel(id, name, importance);
         channel.setDescription(description);
         channel.setShowBadge(true);
-        channel.setGroup(CallPlatform.GROUP_MESSAGES);
+        if (grouped) {
+            channel.setGroup(CallPlatform.GROUP_MESSAGES);
+        }
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager != null) {
             manager.createNotificationChannel(channel);
@@ -878,7 +888,9 @@ public class PushNotifications {
             channel.setSound(null, null);
             channel.enableVibration(false);
             channel.setShowBadge(false);
-            channel.setGroup(CallPlatform.GROUP_CALLS);
+            if (CallPlatform.ensureChannelGroups(context)) {
+                channel.setGroup(CallPlatform.GROUP_CALLS);
+            }
             NotificationManager manager =
                     context.getSystemService(NotificationManager.class);
             if (manager != null) {

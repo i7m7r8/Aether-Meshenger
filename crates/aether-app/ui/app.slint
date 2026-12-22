@@ -1727,6 +1727,15 @@ export component AppWindow inherits Window {
     // empty while not registered.
     in-out property <string> push-status: "";
     in-out property <string> push-endpoint: "";
+    // extra4: dedicated FCM-token status line, set from Rust
+    // (`fcm_token_status_text`) on every push-UI refresh.
+    // Unlike `push-endpoint` (empty until registered) this is
+    // non-empty in every state — registered (8-char token
+    // prefix only, never the full token), not received yet,
+    // last Google error, notifications off, desktop — so a
+    // missing FCM token is visible in Settings instead of
+    // implied by a missing row.
+    in-out property <string> fcm-token-status: "";
     // Android permission repair buttons under the push
     // status, shown only while the matching grant is
     // missing (Rust: notification_settings_needed /
@@ -3351,7 +3360,7 @@ export component AppWindow inherits Window {
                     if search-text == "" && search-sender-filter == "" && search-date-filter == "" && search-kind-filter == "" && recent-searches.length > 0: VerticalLayout {
                         padding-left: 16px; padding-right: 16px; spacing: 4px;
                         HorizontalLayout {
-                            Text { text: S.search-recent; font-size: 11px * Theme.font-scale; font-weight: 700; letter-spacing: 0.5px; color: col-muted; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: S.search-recent; font-size: 11px * Theme.font-scale; font-weight: 700; letter-spacing: 0.5px; color: col-muted; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                             Rectangle {
                                 min-width: 48px; /* slice15: cell >= hit, no steal */
                                 height: 32px; border-radius: 16px;
@@ -4516,7 +4525,10 @@ export component AppWindow inherits Window {
                         // slice11: call/search hidden outside
                         // normal mode (unknown/trust/syncing/
                         // blocked/ended) and with no chat open.
-                        if header-actions-visible && current-chat != "": Rectangle {
+                        // Extra9/360: below 420px the search cell moves into
+                        // the overflow menu (row below) so back+avatar+4 cells
+                        // do not squeeze the title to ~56px at 360px.
+                        if header-actions-visible && current-chat != "" && root.width >= 420px: Rectangle {
                             width: 48px; height: 48px; background: transparent;
                             accessible-role: button;
                             accessible-label: S.search-chats;
@@ -4680,12 +4692,24 @@ export component AppWindow inherits Window {
                     // never a full-height sheet. Inline in the
                     // column so it cannot cover the composer.
                     if chat-more-open && current-chat != "": Rectangle {
-                        height: (current-chat-kind == "direct" ? 6 : 5) * 48px + 12px;
+                        height: ((current-chat-kind == "direct" ? 6 : 5) + (root.width < 420px ? 1 : 0)) * 48px + 12px;
                         background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 14px;
                         drop-shadow-blur: 18px; drop-shadow-offset-y: 6px; drop-shadow-color: #00000040;
                         clip: true;
                         VerticalLayout {
                         padding-top: 6px; padding-bottom: 6px;
+                        if root.width < 420px: Rectangle {
+                            height: 48px; background: transparent;
+                            HorizontalLayout {
+                                spacing: 12px; height: parent.height; padding-left: 14px; cross-axis-alignment: center;
+                                Icon { name: "search"; size: 20px; tint: col-text2; }
+                                Text { text: S.search-chats; font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; overflow: elide; min-width: 0px; }
+                            }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.search-chats;
+                                accessible-action-default => { chat-more-open = false; if (is-narrow) { current-chat = ""; } current-page = "chats"; search-focus-armed = true; } clicked => { chat-more-open = false; if (is-narrow) { current-chat = ""; } current-page = "chats"; search-focus-armed = true; } }
+                        }
                         Rectangle {
                             height: 48px; background: transparent;
                             HorizontalLayout {
@@ -7600,6 +7624,19 @@ export component AppWindow inherits Window {
                             Text { text: pending-contacts.length; font-size: 13px * Theme.font-scale; font-weight: 700; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
                         }
                     }
+                    // Slice5: an Accept/Decline failure on this
+                    // route lands in chats-error (show_error's
+                    // default page); render it here or the tap
+                    // looks dead with no reason given.
+                    if chats-error != "": Text {
+                        text: chats-error;
+                        accessible-role: text;
+                        accessible-live-region: polite;
+                        font-size: 12px * Theme.font-scale;
+                        color: col-danger;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
                     if pending-contacts.length == 0: VerticalLayout {
                         padding-left: 32px; padding-right: 32px; padding-top: 32px; spacing: 8px;
                         Text { text: S.pending-none; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
@@ -7665,7 +7702,7 @@ export component AppWindow inherits Window {
                     width: parent.width;
                     padding: is-narrow ? 12px : 20px;
                     spacing: 10px;
-                    Text { text: S.contacts; font-size: 20px * Theme.font-scale; font-weight: 600; color: col-text; }
+                    Text { text: S.contacts; font-size: 20px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
                     Text { text: S.contacts-intro; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; } // slice11
                     // Global peer search (Telegram round): find a peer by
                     // endpoint ID on the DHT, then open a chat with them.
@@ -7675,7 +7712,7 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: peer-search-field.has-focus ? col-accent : col-border;
                         border-radius: 22px;
-                        Text { text: S.search-id; x: 14px; font-size: 13px * Theme.font-scale; color: col-muted; visible: peer-search-input == ""; height: parent.height; vertical-alignment: center; }
+                        Text { text: S.search-id; x: 14px; width: parent.width - 28px; overflow: elide; font-size: 13px * Theme.font-scale; color: col-muted; visible: peer-search-input == ""; height: parent.height; vertical-alignment: center; }
                         peer-search-field := TextInput {
                             accessible-label: S.search-id;
                             x: 14px;
@@ -7698,7 +7735,7 @@ export component AppWindow inherits Window {
                         // invite, not just a result id.
                         if peer-search-result != "" && peer-search-invite != "": Rectangle {
                             width: 72px; height: 36px; background: col-accent; border-radius: 18px;
-                            Text { text: S.message-verb; font-size: 12px * Theme.font-scale; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: S.message-verb; font-size: 12px * Theme.font-scale; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                             TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                 accessible-role: button;
                                 accessible-label: S.message-verb;
@@ -7709,10 +7746,10 @@ export component AppWindow inherits Window {
                                         // --- Add contact ---
                     VerticalLayout {
                         spacing: 8px;
-                        Text { text: S.add-contact-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        Text { text: S.add-contact-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; overflow: elide; }
                         Rectangle { height: 1px; background: col-hairline; }
                         Text { text: S.add-contact-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        Text { text: S.invite-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
+                        Text { text: S.invite-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
                         Rectangle {
                             height: 48px;
                             background: col-raised;
@@ -7731,7 +7768,7 @@ export component AppWindow inherits Window {
                                 selection-foreground-color: col-on-accent;
                             }
                         }
-                        Text { text: S.display-name-optional; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
+                        Text { text: S.display-name-optional; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
                         Rectangle {
                             height: 48px;
                             background: col-raised;
@@ -7752,7 +7789,7 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             height: 48px; background: col-accent; border-radius: 8px;
-                            Text { text: S.add-contact; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: S.add-contact; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.add-contact;
@@ -7766,7 +7803,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: center; spacing: 8px; cross-axis-alignment: center;
                                     Icon { name: "camera"; size: 20px; tint: qr-scanning ? col-muted : col-accent-text; }
-                                    Text { text: qr-scanning ? S.scanning : S.scan-qr; font-size: 14px * Theme.font-scale; font-weight: 600; color: qr-scanning ? col-muted : col-on-chip; vertical-alignment: center; }
+                                    Text { text: qr-scanning ? S.scanning : S.scan-qr; font-size: 14px * Theme.font-scale; font-weight: 600; color: qr-scanning ? col-muted : col-on-chip; vertical-alignment: center; min-width: 0px; overflow: elide; }
                                 }
                                 scan-qr-touch := TouchArea {
                                     accessible-role: button;
@@ -7780,7 +7817,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: center; spacing: 8px; cross-axis-alignment: center;
                                     Icon { name: "qr"; size: 20px; tint: col-accent-text; }
-                                    Text { text: S.my-qr; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; vertical-alignment: center; }
+                                    Text { text: S.my-qr; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; vertical-alignment: center; min-width: 0px; overflow: elide; }
                                 }
                                 my-qr-touch := TouchArea {
                                     accessible-role: button;
@@ -7817,7 +7854,7 @@ export component AppWindow inherits Window {
                             }
                             Rectangle {
                                 width: 180px; height: 48px; background: col-btn; border-radius: 8px;
-                                Text { text: S.cancel-scanning; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: S.cancel-scanning; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.cancel-scanning;
@@ -7834,7 +7871,7 @@ export component AppWindow inherits Window {
                         }
                         if my-qr-visible: VerticalLayout {
                             spacing: 8px;
-                            Text { text: S.my-invite-qr; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; }
+                            Text { text: S.my-invite-qr; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; overflow: elide; }
                             // Room expiry picker: preset chips only,
                             // shortest first; Rust re-validates.
                             HorizontalLayout {
@@ -7846,7 +7883,7 @@ export component AppWindow inherits Window {
                                     accessible-label: S.ephemeral-room-expiry + " " + option.label;
                                     accessible-checked: ephemeral-room-ttl-secs == option.secs;
                                     accessible-action-default => { ephemeral-room-ttl-secs = option.secs; }
-                                    Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: ephemeral-room-ttl-secs == option.secs ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: ephemeral-room-ttl-secs == option.secs ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); clicked => { ephemeral-room-ttl-secs = option.secs; } }
                                 }
                             }
@@ -7854,12 +7891,19 @@ export component AppWindow inherits Window {
                                 text: S.ephemeral-room-ttl-long-warning;
                                 font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap;
                             }
+                            // slice9: the note is a full sentence; unwrapped
+                            // it reported a ~700px min-width, widened the
+                            // whole Contacts page past a 360px viewport and
+                            // clipped the right edge. Wrap it and let the
+                            // button grow past its 48px minimum instead.
                             Rectangle {
-                                height: 48px; background: col-btn; border-radius: 8px;
+                                min-height: 48px; background: col-btn; border-radius: 8px;
                                 VerticalLayout {
                                     alignment: center; spacing: 2px;
-                                    Text { text: S.ephemeral-room; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; }
-                                    Text { text: S.ephemeral-room-note; font-size: 11px * Theme.font-scale; color: col-text2; horizontal-alignment: center; }
+                                    padding-left: 12px; padding-right: 12px;
+                                    padding-top: 10px; padding-bottom: 10px;
+                                    Text { text: S.ephemeral-room; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; overflow: elide; }
+                                    Text { text: S.ephemeral-room-note; font-size: 11px * Theme.font-scale; color: col-text2; horizontal-alignment: center; wrap: word-wrap; }
                                 }
                                 TouchArea {
                                     accessible-role: button;
@@ -7891,7 +7935,7 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
                                 Rectangle {
                                     horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-accent; border-radius: 8px;
-                                    Text { text: S.copy-invite; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: S.copy-invite; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea {
                                         accessible-role: button;
                                         accessible-label: S.copy-invite;
@@ -7899,7 +7943,7 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle {
                                     horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
-                                    Text { text: S.hide; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: S.hide; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea {
                                         accessible-role: button;
                                         accessible-label: S.hide;
@@ -7915,7 +7959,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 8px; cross-axis-alignment: center;
                                 Icon { name: "alert"; size: 20px; tint: col-danger; }
-                                Text { text: S.sos-title; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-danger; vertical-alignment: center; }
+                                Text { text: S.sos-title; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-danger; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
                             }
                             Text { text: S.sos-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             Text { text: sos-circle-text; font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap; }
@@ -7924,7 +7968,7 @@ export component AppWindow inherits Window {
                                 for option in [{ code: "medical", label: S.sos-kind-medical }, { code: "fire", label: S.sos-kind-fire }, { code: "accident", label: S.sos-kind-accident }]: Rectangle {
                                     horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px;
                                     background: sos-kind-code == option.code ? col-danger : col-btn;
-                                    Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: sos-kind-code == option.code ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: sos-kind-code == option.code ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                         accessible-role: button;
                                         accessible-label: option.label;
@@ -7937,7 +7981,7 @@ export component AppWindow inherits Window {
                                 for option in [{ code: "disaster", label: S.sos-kind-disaster }, { code: "personal_safety", label: S.sos-kind-safety }, { code: "other", label: S.sos-kind-other }]: Rectangle {
                                     horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px;
                                     background: sos-kind-code == option.code ? col-danger : col-btn;
-                                    Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: sos-kind-code == option.code ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: sos-kind-code == option.code ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                         accessible-role: button;
                                         accessible-label: option.label;
@@ -7954,11 +7998,11 @@ export component AppWindow inherits Window {
                                     font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                     selection-background-color: col-accent; selection-foreground-color: col-on-accent;
                                 }
-                                if sos-note-input == "": Text { text: S.sos-note-hint; font-size: 13px * Theme.font-scale; color: col-muted; x: 12px; vertical-alignment: center; height: parent.height; }
+                                if sos-note-input == "": Text { text: S.sos-note-hint; font-size: 13px * Theme.font-scale; color: col-muted; x: 12px; width: parent.width - 24px; overflow: elide; vertical-alignment: center; height: parent.height; }
                             }
                             Rectangle {
                                 height: 56px; background: col-danger; border-radius: 28px;
-                                Text { text: S.sos-send; font-size: 17px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: S.sos-send; font-size: 17px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.sos-send;
@@ -7966,7 +8010,7 @@ export component AppWindow inherits Window {
                             }
                             if sos-mine-active: Rectangle {
                                 height: 48px; background: col-btn; border-radius: 24px;
-                                Text { text: S.sos-cancel; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: S.sos-cancel; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.sos-cancel;
@@ -7991,7 +8035,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             HorizontalLayout {
                                 spacing: 8px;
-                                Text { text: S.ephemeral-rooms-title; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Text { text: S.ephemeral-rooms-title; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
                                 Rectangle {
                                     width: 120px; height: 48px; background: col-btn; border-radius: 8px;
                                     Text { text: S.ephemeral-rooms-refresh; font-size: 12px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
@@ -8013,7 +8057,7 @@ export component AppWindow inherits Window {
                                     }
                                     if room.revocable: Rectangle {
                                         width: 92px; height: 44px; background: col-danger-bg; border-radius: 22px;
-                                        Text { text: S.ephemeral-room-revoke; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; }
+                                        Text { text: S.ephemeral-room-revoke; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                         TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                             accessible-role: button;
                                             accessible-label: S.ephemeral-room-revoke + " " + room.pseudonym;
@@ -8023,7 +8067,7 @@ export component AppWindow inherits Window {
                             }
                             if ephemeral-rooms.length > 0: Rectangle {
                                 height: 48px; background: col-btn; border-radius: 8px;
-                                Text { text: S.ephemeral-rooms-revoke-all; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: S.ephemeral-rooms-revoke-all; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.ephemeral-rooms-revoke-all;
@@ -8048,7 +8092,7 @@ export component AppWindow inherits Window {
                     // --- Contact list ---
                     if pending-contacts.length > 0: VerticalLayout {
                         spacing: 8px;
-                        Text { text: S.contact-requests; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        Text { text: S.contact-requests; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; overflow: elide; }
                         Rectangle { height: 1px; background: col-hairline; }
                         for pending in pending-contacts: Rectangle {
                             height: 84px;
@@ -8067,7 +8111,7 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle {
                                     width: 76px; height: 40px; background: col-accent; border-radius: 20px;
-                                    Text { text: S.accept; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: S.accept; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                         accessible-role: button;
                                         accessible-label: S.accept + " " + pending.name;
@@ -8075,7 +8119,7 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle {
                                     width: 76px; height: 40px; background: col-btn; border-radius: 20px;
-                                    Text { text: S.decline-request; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: S.decline-request; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                         accessible-role: button;
                                         accessible-label: S.decline-request + " " + pending.name;
@@ -8086,7 +8130,7 @@ export component AppWindow inherits Window {
                     }
                     VerticalLayout {
                         spacing: 8px;
-                        SectionHeader { text: S.contacts-heading; } // slice11
+                        SectionHeader { text: S.contacts-heading; overflow: elide; } // slice11 + slice9
                         Rectangle { height: 1px; background: col-hairline; }
                         if contacts.length == 0: VerticalLayout {
                             spacing: 8px;
@@ -8166,7 +8210,7 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle {
                                     width: 64px; height: 40px; background: col-accent; border-radius: 20px;
-                                    Text { text: S.chat-verb; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text { text: S.chat-verb; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                         accessible-role: button;
                                         accessible-label: S.chat-verb;
@@ -8178,7 +8222,7 @@ export component AppWindow inherits Window {
                     // --- Selected contact ---
                     if selected-contact != "": VerticalLayout {
                         spacing: 8px;
-                        Text { text: S.selected-contact-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        Text { text: S.selected-contact-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; overflow: elide; }
                         Rectangle { height: 1px; background: col-hairline; }
                         Rectangle {
                             height: 48px;
@@ -8208,7 +8252,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-accent; border-radius: 8px;
-                                Text { text: S.rename; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: S.rename; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                 TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                     accessible-role: button;
                                     accessible-label: S.rename;
@@ -8216,7 +8260,7 @@ export component AppWindow inherits Window {
                             }
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-danger-bg; border-radius: 8px;
-                                Text { text: confirm-delete-contact ? S.confirm-delete : S.delete; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: confirm-delete-contact ? S.confirm-delete : S.delete; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                 TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                     accessible-role: button;
                                     accessible-label: confirm-delete-contact ? S.confirm-delete : S.delete;
@@ -8248,7 +8292,7 @@ export component AppWindow inherits Window {
                         }
                         if confirm-delete-contact: Rectangle {
                             width: 120px; height: 48px; background: col-btn; border-radius: 8px;
-                            Text { text: S.cancel; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: S.cancel; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.cancel;
@@ -8257,7 +8301,7 @@ export component AppWindow inherits Window {
                         // Peer profile.
                         Rectangle {
                             height: 48px; background: col-surface; border-radius: 8px;
-                            Text { text: S.view-profile; font-size: 14px * Theme.font-scale; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: S.view-profile; font-size: 14px * Theme.font-scale; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.view-profile;
@@ -9018,13 +9062,19 @@ export component AppWindow inherits Window {
                         property <int> grid-count: Math.min(group-call-tiles.length, 6);
                         property <int> grid-cols: grid-count <= 1 ? 1 : 2;
                         property <int> grid-rows: grid-count <= 2 ? 1 : grid-count <= 4 ? 2 : 3;
+                        // Extra9/360: direct connected calls have up to 8
+                        // 64px control cells (512px) — hold/stepped-away/
+                        // add-people move to a secondary row above the
+                        // primary row (max 5 cells = 320px) and the sheet
+                        // grows by one row so end-call never clips at 360px.
+                        property <bool> call-secondary-controls: !group-mode && (call-state-code == "connected" || call-state-code == "reconnecting");
                         property <length> filmstrip-h: group-mode ? 76px : 0px;
                         // Signal-clean failed state: controls +
                         // one short error line only. No
                         // diagnostics dump panel on the call
                         // screen.
-                        property <length> bottom-h: call-error != "" ? (is-narrow ? 220px : 216px)
-                            : (is-android ? 152px : 128px);
+                        property <length> bottom-h: (call-error != "" ? (is-narrow ? 220px : 216px)
+                            : (is-android ? 152px : 128px)) + (call-secondary-controls ? 62px : 0px);
                         // Status-bar-safe header height. Group
                         // calls get Signal's compact title bar
                         // (name + roster/state) over the grid.
@@ -9893,6 +9943,33 @@ export component AppWindow inherits Window {
                                 // Same callbacks as before; end call
                                 // stays visible even when the live
                                 // toggles are hidden (ringing/ended).
+                                if call-secondary-controls: HorizontalLayout {
+                                    alignment: center; spacing: 12px;
+                                    if !group-mode && call-state-code == "connected": CallButton {
+                                        icon: call-on-hold ? "play" : "pause";
+                                        label: call-on-hold ? S.resume-call : S.hold-call;
+                                        kind: call-on-hold ? "active" : "normal";
+                                        size: 56px;
+                                        show-label: false;
+                                        clicked => { root.toggle-hold(); }
+                                    }
+                                    if !group-mode && (call-state-code == "connected" || call-state-code == "reconnecting"): CallButton {
+                                        icon: call-stepped-away ? "play" : "clock";
+                                        label: call-stepped-away ? S.stepped-away-return : S.stepped-away;
+                                        kind: call-stepped-away ? "active" : "normal";
+                                        size: 56px;
+                                        show-label: false;
+                                        clicked => { root.toggle-stepped-away(); }
+                                    }
+                                    if !group-mode && call-state-code == "connected": CallButton {
+                                        icon: "users";
+                                        label: S.add-people;
+                                        kind: add-people-open ? "active" : "normal";
+                                        size: 56px;
+                                        show-label: false;
+                                        clicked => { add-people-open = !add-people-open; }
+                                    }
+                                }
                                 HorizontalLayout {
                                     alignment: space-evenly;
                                     // Signal 1:1 + group order:
@@ -9917,22 +9994,8 @@ export component AppWindow inherits Window {
                                         show-label: false;
                                         clicked => { root.toggle-mute(); }
                                     }
-                                    if !group-mode && call-state-code == "connected": CallButton {
-                                        icon: call-on-hold ? "play" : "pause";
-                                        label: call-on-hold ? S.resume-call : S.hold-call;
-                                        kind: call-on-hold ? "active" : "normal";
-                                        size: 56px;
-                                        show-label: false;
-                                        clicked => { root.toggle-hold(); }
-                                    }
-                                    if !group-mode && (call-state-code == "connected" || call-state-code == "reconnecting"): CallButton {
-                                        icon: call-stepped-away ? "play" : "clock";
-                                        label: call-stepped-away ? S.stepped-away-return : S.stepped-away;
-                                        kind: call-stepped-away ? "active" : "normal";
-                                        size: 56px;
-                                        show-label: false;
-                                        clicked => { root.toggle-stepped-away(); }
-                                    }
+                                    
+                                    
                                     if !group-mode && call-is-video && call-controls-live: CallButton {
                                         icon: "monitor";
                                         label: call-sharing-screen ? S.stop-share : S.share-screen;
@@ -9957,14 +10020,7 @@ export component AppWindow inherits Window {
                                         show-label: false;
                                         clicked => { call-volume-open = !call-volume-open; }
                                     }
-                                    if !group-mode && call-state-code == "connected": CallButton {
-                                        icon: "users";
-                                        label: S.add-people;
-                                        kind: add-people-open ? "active" : "normal";
-                                        size: 56px;
-                                        show-label: false;
-                                        clicked => { add-people-open = !add-people-open; }
-                                    }
+                                    
                                     if group-mode && group-detachable && call-controls-live: CallButton {
                                         icon: "user";
                                         label: S.detach-call;
@@ -11326,6 +11382,10 @@ export component AppWindow inherits Window {
                         Rectangle { height: 1px; background: col-hairline; }
                         SettingToggle { label: S.notifications; checked <=> notifications; toggled(on) => { root.auto-save-settings(); } } // slice11
                         if push-status != "": Text { text: push-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        // extra4: FCM token status, always
+                        // visible once Rust has refreshed it
+                        // (non-empty in every state).
+                        if fcm-token-status != "": Text { text: fcm-token-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
                         if notification-settings-needed: Rectangle {
                             height: 48px; background: col-accent; border-radius: 8px;
                             Text { text: S.open-notification-settings; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
@@ -12810,7 +12870,7 @@ export component AppWindow inherits Window {
                                 padding: 12px;
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    Text { text: S.current-version; font-size: 14px * Theme.font-scale; color: col-text; horizontal-stretch: 1; }
+                                    Text { text: S.current-version; font-size: 14px * Theme.font-scale; color: col-text; horizontal-stretch: 1; min-width: 0px; }
                                     Text { text: update-current-version; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text2; }
                                 }
                                 if update-status != "" || update-state-code == "checking" || update-state-code == "downloading" || update-state-code == "ready": Text {
@@ -13378,13 +13438,12 @@ export component AppWindow inherits Window {
             // Signal underline tabs with real counts:
             // Media / Links / Docs / Audio.
             HorizontalLayout {
-                spacing: 20px;
+                spacing: 12px;
                 Rectangle {
-                    min-width: 48px; /* slice15: cell >= hit, no steal */
-                    height: 44px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px;
                     HorizontalLayout {
                         spacing: 6px; cross-axis-alignment: center;
-                        Text { text: S.gallery-media-tab; font-size: 15px * Theme.font-scale; font-weight: gallery-tab == "media" ? 700 : 400; color: gallery-tab == "media" ? col-accent-text : col-text2; vertical-alignment: center; }
+                        Text { text: S.gallery-media-tab; font-size: 15px * Theme.font-scale; overflow: elide; min-width: 0px; horizontal-stretch: 1; font-weight: gallery-tab == "media" ? 700 : 400; color: gallery-tab == "media" ? col-accent-text : col-text2; vertical-alignment: center; }
                         Text { text: gallery-media-count; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; }
                     }
                     Rectangle { y: parent.height - 2px; height: 2px; width: parent.width; background: gallery-tab == "media" ? col-accent : transparent; }
@@ -13395,11 +13454,10 @@ export component AppWindow inherits Window {
                         accessible-action-default => { gallery-tab = "media"; } clicked => { gallery-tab = "media"; } }
                 }
                 Rectangle {
-                    min-width: 48px; /* slice15: cell >= hit, no steal */
-                    height: 44px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px;
                     HorizontalLayout {
                         spacing: 6px; cross-axis-alignment: center;
-                        Text { text: S.gallery-links-tab; font-size: 15px * Theme.font-scale; font-weight: gallery-tab == "links" ? 700 : 400; color: gallery-tab == "links" ? col-accent-text : col-text2; vertical-alignment: center; }
+                        Text { text: S.gallery-links-tab; font-size: 15px * Theme.font-scale; overflow: elide; min-width: 0px; horizontal-stretch: 1; font-weight: gallery-tab == "links" ? 700 : 400; color: gallery-tab == "links" ? col-accent-text : col-text2; vertical-alignment: center; }
                         Text { text: gallery-links-count; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; }
                     }
                     Rectangle { y: parent.height - 2px; height: 2px; width: parent.width; background: gallery-tab == "links" ? col-accent : transparent; }
@@ -13410,11 +13468,10 @@ export component AppWindow inherits Window {
                         accessible-action-default => { gallery-tab = "links"; } clicked => { gallery-tab = "links"; } }
                 }
                 Rectangle {
-                    min-width: 48px; /* slice15: cell >= hit, no steal */
-                    height: 44px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px;
                     HorizontalLayout {
                         spacing: 6px; cross-axis-alignment: center;
-                        Text { text: S.gallery-docs-tab; font-size: 15px * Theme.font-scale; font-weight: gallery-tab == "docs" ? 700 : 400; color: gallery-tab == "docs" ? col-accent-text : col-text2; vertical-alignment: center; }
+                        Text { text: S.gallery-docs-tab; font-size: 15px * Theme.font-scale; overflow: elide; min-width: 0px; horizontal-stretch: 1; font-weight: gallery-tab == "docs" ? 700 : 400; color: gallery-tab == "docs" ? col-accent-text : col-text2; vertical-alignment: center; }
                         Text { text: gallery-files-count; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; }
                     }
                     Rectangle { y: parent.height - 2px; height: 2px; width: parent.width; background: gallery-tab == "docs" ? col-accent : transparent; }
@@ -13425,11 +13482,10 @@ export component AppWindow inherits Window {
                         accessible-action-default => { gallery-tab = "docs"; } clicked => { gallery-tab = "docs"; } }
                 }
                 Rectangle {
-                    min-width: 48px; /* slice15: cell >= hit, no steal */
-                    height: 44px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px;
                     HorizontalLayout {
                         spacing: 6px; cross-axis-alignment: center;
-                        Text { text: S.gallery-audio-tab; font-size: 15px * Theme.font-scale; font-weight: gallery-tab == "audio" ? 700 : 400; color: gallery-tab == "audio" ? col-accent-text : col-text2; vertical-alignment: center; }
+                        Text { text: S.gallery-audio-tab; font-size: 15px * Theme.font-scale; overflow: elide; min-width: 0px; horizontal-stretch: 1; font-weight: gallery-tab == "audio" ? 700 : 400; color: gallery-tab == "audio" ? col-accent-text : col-text2; vertical-alignment: center; }
                         Text { text: gallery-audio-count; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; }
                     }
                     Rectangle { y: parent.height - 2px; height: 2px; width: parent.width; background: gallery-tab == "audio" ? col-accent : transparent; }
@@ -14010,7 +14066,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     cross-axis-alignment: center;
-                    Text { text: S.add-story; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-stretch: 1; }
+                    Text { text: S.add-story; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-stretch: 1; min-width: 0px; }
                     Rectangle {
                         width: 40px; height: 40px; background: col-raised; border-radius: 20px;
                         Icon { name: "close"; size: 18px; tint: col-text; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
@@ -14073,7 +14129,7 @@ export component AppWindow inherits Window {
                 if story-draft-media-visible: HorizontalLayout {
                     spacing: 8px;
                     cross-axis-alignment: center;
-                    Text { text: story-draft-media-is-video ? "▶ " + story-draft-media-label : story-draft-media-label; accessible-role: text; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2; wrap: word-wrap; horizontal-stretch: 1; } // slice11 ui-wiring-brace-fix
+                    Text { text: story-draft-media-is-video ? "▶ " + story-draft-media-label : story-draft-media-label; accessible-role: text; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px; } // slice11 ui-wiring-brace-fix
                     Rectangle {
                         width: 150px; height: 44px; background: col-raised; border-radius: 22px;
                         Text { text: S.story-media-remove; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
@@ -14087,7 +14143,7 @@ export component AppWindow inherits Window {
                     spacing: 6px;
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { text: S.story-trim; accessible-role: text; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-stretch: 1; }
+                        Text { text: S.story-trim; accessible-role: text; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-stretch: 1; min-width: 0px; }
                         Text { text: story-trim-label; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2; }
                     }
                     trim-bar := Rectangle {
@@ -15300,7 +15356,7 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 for tool[index] in [S.whiteboard-pen, S.whiteboard-text-tool, S.whiteboard-move, S.whiteboard-shapes]: Rectangle {
-                    horizontal-stretch: 1; height: 44px; border-radius: 22px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px;
                     background: canvas-tool == index ? col-accent : col-raised;
                     Text { text: tool; font-size: 14px * Theme.font-scale; font-weight: 600; color: canvas-tool == index ? col-on-accent : col-text; horizontal-alignment: center; vertical-alignment: center; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
@@ -15346,7 +15402,7 @@ export component AppWindow inherits Window {
                     { label: S.whiteboard-z-backward, dir: 3 },
                     { label: S.whiteboard-z-back, dir: 1 },
                 ]: Rectangle {
-                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px; background: col-raised;
                     Text { text: layer.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                         accessible-role: button; accessible-label: layer.label;
@@ -15359,7 +15415,7 @@ export component AppWindow inherits Window {
                     { label: S.whiteboard-rotate-left, dir: -1 },
                     { label: S.whiteboard-rotate-right, dir: 1 },
                 ]: Rectangle {
-                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px; background: col-raised;
                     Text { text: rotate.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                         accessible-role: button; accessible-label: rotate.label;
@@ -15373,7 +15429,7 @@ export component AppWindow inherits Window {
                     { label: S.whiteboard-crop-out, dir: -1 },
                     { label: S.whiteboard-crop-reset, dir: 0 },
                 ]: Rectangle {
-                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px; background: col-raised;
                     Text { text: crop.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                         accessible-role: button; accessible-label: crop.label;
@@ -15384,7 +15440,7 @@ export component AppWindow inherits Window {
             if canvas-tool == 2: HorizontalLayout {
                 spacing: 6px;
                 for preset[index] in ["1:1", "4:3", "3:4", "16:9", "9:16"]: Rectangle {
-                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px; background: col-raised;
                     Text { text: preset; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                         accessible-role: button; accessible-label: S.whiteboard-crop-aspect + " " + preset;
@@ -15394,7 +15450,7 @@ export component AppWindow inherits Window {
             if canvas-tool == 3: HorizontalLayout {
                 spacing: 6px;
                 for kind[index] in [S.whiteboard-shape-line, S.whiteboard-shape-rectangle, S.whiteboard-shape-ellipse, S.whiteboard-shape-arrow, S.whiteboard-shape-triangle]: Rectangle {
-                    horizontal-stretch: 1; height: 44px; border-radius: 22px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px;
                     background: canvas-shape-kind == index ? col-accent : col-raised;
                     Text { text: kind; font-size: 12px * Theme.font-scale; font-weight: 600; color: canvas-shape-kind == index ? col-on-accent : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
@@ -15427,7 +15483,12 @@ export component AppWindow inherits Window {
                         accessible-checked: canvas-color-index == index;
                         accessible-action-default => { canvas-color-index = index; } clicked => { canvas-color-index = index; } }
                 }
-                Rectangle { horizontal-stretch: 1; }
+            }
+            // Extra9/360: colours (6x40) + line widths (3x44) +
+            // spacing was 444px in one row; line widths get their
+            // own row so nothing clips at 360px.
+            HorizontalLayout {
+                spacing: 8px; cross-axis-alignment: center; alignment: end;
                 for line[index] in [2px, 4px, 8px]: Rectangle {
                     width: 44px; height: 40px; border-radius: 10px;
                     background: canvas-width-index == index ? col-raised : transparent;
@@ -15448,14 +15509,14 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 Rectangle {
-                    horizontal-stretch: 1; height: 48px; background: col-raised; border-radius: 24px;
+                    horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-raised; border-radius: 24px;
                     Text { text: S.whiteboard-undo; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea {
                         accessible-role: button; accessible-label: S.whiteboard-undo;
                         accessible-action-default => { root.canvas-undo(); } clicked => { root.canvas-undo(); } }
                 }
                 Rectangle {
-                    horizontal-stretch: 1; height: 48px; border-radius: 24px;
+                    horizontal-stretch: 1; min-width: 0px; height: 48px; border-radius: 24px;
                     background: canvas-clear-armed ? #C81E1E : col-raised; // white label 5.74 (was 4.23)
                     Text { text: canvas-clear-armed ? S.whiteboard-clear-confirm : S.whiteboard-clear; font-size: 14px * Theme.font-scale; font-weight: 600; color: canvas-clear-armed ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea {
@@ -15473,7 +15534,7 @@ export component AppWindow inherits Window {
                     { label: S.whiteboard-export-share, kind: "share-png" },
                     { label: S.whiteboard-export-svg, kind: "save-svg" },
                 ]: Rectangle {
-                    horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 22px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-raised; border-radius: 22px;
                     Text { text: action.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                         accessible-role: button; accessible-label: action.label;
@@ -15486,14 +15547,14 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 Rectangle {
-                    horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 22px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-raised; border-radius: 22px;
                     Text { text: S.whiteboard-add-image; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                         accessible-role: button; accessible-label: S.whiteboard-add-image;
                         accessible-action-default => { root.canvas-add-image(); } clicked => { root.canvas-add-image(); } }
                 }
                 Rectangle {
-                    horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 22px;
+                    horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-raised; border-radius: 22px;
                     Text { text: S.whiteboard-import-svg; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                         accessible-role: button; accessible-label: S.whiteboard-import-svg;
@@ -15551,7 +15612,7 @@ export component AppWindow inherits Window {
             alignment: center; spacing: 2px;
             padding-top: 2px; padding-bottom: 6px;
             for emoji in active-reaction-emoji: Rectangle {
-                width: 48px; height: 48px; border-radius: 24px;
+                width: Math.min(48px, (root.width - 16px) / (active-reaction-emoji.length + 1)); height: 48px; border-radius: 24px;
                 background: col-raised;
                 Text { text: emoji; font-size: 20px * Theme.font-scale; horizontal-alignment: center; vertical-alignment: center; }
                 TouchArea {
@@ -15562,7 +15623,7 @@ export component AppWindow inherits Window {
             // Signal "+": the full emoji sheet for any other
             // reaction (the strip keeps the active set).
             Rectangle {
-                width: 48px; height: 48px; border-radius: 24px;
+                width: Math.min(48px, (root.width - 16px) / (active-reaction-emoji.length + 1)); height: 48px; border-radius: 24px;
                 background: col-raised;
                 Icon { name: "plus"; size: 22px; tint: col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                 TouchArea {
@@ -15648,7 +15709,7 @@ export component AppWindow inherits Window {
                 }
                 emoji-search-field := TextInput {
                     accessible-label: S.emoji-search-hint;
-                    x: 16px; width: parent.width - 64px; height: parent.height;
+                    x: 16px; width: parent.width - 64px; height: parent.height; min-width: 0px;
                     font-size: 14px * Theme.font-scale; color: col-text;
                     vertical-alignment: center;
                     text <=> emoji-sheet-search;
@@ -15696,8 +15757,15 @@ export component AppWindow inherits Window {
                 }
             }
             // Skin-tone selector (applies to people/hand emoji).
-            HorizontalLayout {
-                height: 44px; spacing: 6px; alignment: start; cross-axis-alignment: center;
+            // Extra9/360: label + 6x44px cells + spacing is ~370px,
+            // wider than the 328px sheet content at 360px, so the
+            // row scrolls horizontally instead of clipping the
+            // last tone off-screen.
+            Flickable {
+                height: 48px;
+                content-width: skin-row.preferred-width;
+            skin-row := HorizontalLayout {
+                height: 48px; spacing: 6px; alignment: start; cross-axis-alignment: center;
                 Text {
                     text: S.emoji-skin-tone;
                     font-size: 12px * Theme.font-scale; color: col-text2;
@@ -15717,6 +15785,7 @@ export component AppWindow inherits Window {
                         clicked => { root.emoji-sheet-skin-tone-changed(idx); }
                     }
                 }
+            }
             }
             if emoji-sheet-empty: Text {
                 text: emoji-sheet-category == 0 && emoji-sheet-search == "" ? S.emoji-recents-empty : S.emoji-no-match;
@@ -15823,7 +15892,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     VerticalLayout {
-                        spacing: 1px; padding-bottom: 14px;
+                        spacing: 1px; padding-bottom: 14px; horizontal-stretch: 1; min-width: 0px;
                         Text { text: step.label; font-size: 15px * Theme.font-scale; font-weight: 600; color: step.state == "pending" || step.state == "hidden" ? col-muted : col-text; wrap: word-wrap; }
                         Text { text: step.detail; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                     }
