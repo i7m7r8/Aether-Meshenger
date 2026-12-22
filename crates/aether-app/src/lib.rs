@@ -11867,7 +11867,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         .unwrap_or_default()
         .into_iter()
         .filter(|contact| contact.verified)
-        .map(|contact| contact.peer_id)
+        .map(|contact| contact.peer_id.clone())
         .collect();
     let mut total_unread: i32 = 0;
     // Name-map entries collected during the row loop and
