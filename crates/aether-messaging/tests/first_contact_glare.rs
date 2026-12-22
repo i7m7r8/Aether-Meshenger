@@ -285,6 +285,16 @@ fn glare_both_initiate_winner_back_deposits_initiate_loser_installs_dial_off() {
     // both deposit before either deposit is ingested.
     let (alice_initiate, alice_deposit) = alice.initiate_deposit(&bob, now);
     let (_bob_initiate, bob_deposit) = bob.initiate_deposit(&alice, now);
+    // Alice's own deposit is the Initiate-kind carrier bob
+    // would ingest if he polled first; assert it is well-formed
+    // even though this scenario drives bob's deposit first.
+    assert_eq!(
+        parse_deposit_header(&alice_deposit.payload, now)
+            .unwrap()
+            .kind,
+        DepositKind::Initiate,
+        "alice's deposit must be Initiate-kind"
+    );
     assert!(!alice.session.has_session(BOB));
     assert!(!bob.session.has_session(ALICE));
 

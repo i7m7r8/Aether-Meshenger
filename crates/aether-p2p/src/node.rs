@@ -3279,9 +3279,17 @@ impl Node {
         // expired set must not keep serving its dead
         // head between refreshes.
         self.reflexive.lock().ok().and_then(|state| {
-            crate::endpoints::publishable_reflexive(&state.samples, self.bound_port, now_millis())
-                .first()
-                .copied()
+            let fresh =
+                crate::endpoints::publishable_reflexive(&state.samples, self.bound_port, now_millis())
+                    .first()
+                    .copied();
+            if state.addr != fresh {
+                warn!(
+                    "reflexive head cache {:?} diverged from expiry-filtered samples {fresh:?}; serving fresh",
+                    state.addr
+                );
+            }
+            fresh
         })
     }
 

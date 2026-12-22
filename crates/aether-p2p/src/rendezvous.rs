@@ -1209,8 +1209,7 @@ impl RendezvousDht {
         }
         let (ipv4_ports, ipv6_port) = crate::endpoints::announce_plan(
             bound_port,
-            mapped_port
-                .map(|port| std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port))),
+            mapped_port.map(|port| std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
             v6_bound_port,
         );
         if ipv4_ports.is_empty() && ipv6_port.is_none() {

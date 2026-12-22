@@ -3152,7 +3152,7 @@ mod tests {
         register_shared_discovery(discovery.clone());
         assert!(sync_shared_publish_gate(true));
         assert!(discovery.listen_only());
-        let data = iroh::EndpointData::from_iter([iroh::TransportAddr::Ip(
+        let data = iroh::address_lookup::EndpointData::from_iter([iroh::TransportAddr::Ip(
             "103.234.202.15:42420".parse().unwrap(),
         )]);
         discovery.publish(&data);

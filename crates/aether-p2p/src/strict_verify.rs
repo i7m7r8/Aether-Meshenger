@@ -133,7 +133,7 @@ pub(crate) fn verify_pkarr_packet_strict(bytes: &[u8], expected_key: &[u8; 32]) 
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::{Signer as _, SigningKey};
 
     use super::*;
 

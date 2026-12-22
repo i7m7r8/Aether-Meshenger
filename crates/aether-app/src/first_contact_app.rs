@@ -3667,7 +3667,10 @@ async fn ingest_initiate(
                     .expect("validated sender endpoint id"),
             )
         });
-        if !state.send_handshake_via_node_task(&addr, reply.clone()) {
+        if let Err(queue_full) = state.send_handshake_via_node_task(&addr, reply.clone()) {
+            warn!(
+                "first-contact reply for {peer_id} not queued for direct send (queue_full={queue_full}); trying relay bootstrap"
+            );
             relay_forward_app::send_bootstrap_via_relay(state, peer_id, &reply.to_bytes());
         }
         (own_initiate, reply.to_bytes())

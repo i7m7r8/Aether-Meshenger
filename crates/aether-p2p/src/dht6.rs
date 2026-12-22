@@ -332,6 +332,20 @@ impl BValue {
             _ => None,
         }
     }
+
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_list(&self) -> Option<&[BValue]> {
+        match self {
+            Self::List(items) => Some(items),
+            _ => None,
+        }
+    }
 }
 
 fn parse_bencode(input: &[u8]) -> Option<BValue> {
@@ -536,6 +550,9 @@ pub fn krpc_is_error_reply(bytes: &[u8], txn: [u8; 2]) -> bool {
     parse_bencode(bytes).is_some_and(|root| {
         root.get(b"t").and_then(BValue::as_bytes) == Some(&txn[..])
             && root.get(b"y").and_then(BValue::as_bytes) == Some(b"e")
+            && root.get(b"e").and_then(BValue::as_list).is_some_and(|e| {
+                e.len() == 2 && e[0].as_int().is_some() && e[1].as_bytes().is_some()
+            })
     })
 }
 

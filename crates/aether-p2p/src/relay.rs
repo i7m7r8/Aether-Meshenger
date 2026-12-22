@@ -115,7 +115,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use iroh::{EndpointAddr, EndpointId};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Relay protocol version carried in every frame and capability.
 pub const RELAY_PROTOCOL_VERSION: u8 = 1;

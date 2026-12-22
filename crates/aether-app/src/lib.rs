@@ -48662,6 +48662,8 @@ mod tests {
                 vec![device("local-peer", true), device("tablet", false)],
             ),
             pending: None,
+            role: aether_messaging::DeviceRole::Primary,
+            own_device_id: "local-peer".to_string(),
         };
         state.store.put_app_state("linked_devices", &book).unwrap();
         let weak = slint::Weak::<AppWindow>::default();

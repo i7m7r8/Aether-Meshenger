@@ -475,13 +475,13 @@ fn pcp_nonce(internal_port: u16) -> [u8; 12] {
     // Android); fallback mixes RandomState's OS-seeded keys.
     let mut nonce = [0u8; 12];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
+        use std::io::Read as _;
         if f.read_exact(&mut nonce).is_ok() {
             return nonce;
         }
     }
     use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
+    use std::hash::{BuildHasher as _, Hasher as _};
     let mut h = RandomState::new().build_hasher();
     h.write_u16(internal_port);
     h.write_u64(
@@ -996,7 +996,7 @@ async fn soap_post(
 
 async fn http_exchange(authority: &str, request: &str, deadline: Instant) -> Option<(u16, String)> {
     // slice8 R2
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let remaining = deadline.checked_duration_since(Instant::now())?;
     let mut stream = tokio::time::timeout(remaining, tokio::net::TcpStream::connect(authority))
         .await
