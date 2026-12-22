@@ -2742,7 +2742,7 @@ impl Node {
         );
         self.race_exact_vs_spray(
             peer,
-            &mut exact,
+            exact,
             dial2,
             deadline,
             connect_budget,
@@ -3028,11 +3028,11 @@ impl Node {
             locks.retain(|_, weak| weak.strong_count() > 0);
         }
         if let Some(existing) = locks.get(&peer).and_then(std::sync::Weak::upgrade) {
-            existing
+            Ok(existing)
         } else {
             let fresh = Arc::new(tokio::sync::Mutex::new(DialSlot::default()));
             locks.insert(peer, Arc::downgrade(&fresh));
-            fresh
+            Ok(fresh)
         }
     }
     // Connection-manager dial gate, clearing stale

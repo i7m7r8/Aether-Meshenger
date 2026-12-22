@@ -1910,7 +1910,11 @@ impl RelayControl {
             Self::Accept { session_id } | Self::Keepalive { session_id } => {
                 writer.session(session_id);
             }
-            Self::Reject { session_id, reason } | Self::Closed { session_id, reason } => {
+            Self::Reject { session_id, reason } => {
+                writer.session(session_id);
+                writer.u8(reason.to_byte());
+            }
+            Self::Closed { session_id, reason } => {
                 writer.session(session_id);
                 writer.u8(reason.to_byte());
             }
@@ -2829,16 +2833,7 @@ impl RelayService {
         // offline-target binds at the full control rate, never
         // cooling down. A target that comes online inside the
         // cooldown is reachable on the next retry after it.
-        if self.last_invite.len() >= MAX_AUX_TABLE_ENTRIES
-            && !self.last_invite.contains_key(&(initiator, target))
-        {
-            self.last_invite
-                .retain(|_, at| now.saturating_duration_since(*at) < policy.invite_cooldown);
-            if self.last_invite.len() >= MAX_AUX_TABLE_ENTRIES {
-                evict_oldest(&mut self.last_invite, 1024, |at| *at);
-            }
-        }
-        self.last_invite.insert((initiator, target), now);
+        self.record_invite_attempt(initiator, target, &policy, now);
         // Presence only counts while unexpired and still offering
         // at least one relayed feature (registration rejects
         // featureless presence; re-checking here keeps bind honest
@@ -2900,6 +2895,26 @@ impl RelayService {
         }]
     }
 
+    // Record an invite attempt for cooldown, bounding
+    // the table (see `bind`).
+    fn record_invite_attempt(
+        &mut self,
+        initiator: EndpointId,
+        target: EndpointId,
+        policy: &RelayPolicy,
+        now: Instant,
+    ) {
+        if self.last_invite.len() >= MAX_AUX_TABLE_ENTRIES
+            && !self.last_invite.contains_key(&(initiator, target))
+        {
+            self.last_invite
+                .retain(|_, at| now.saturating_duration_since(*at) < policy.invite_cooldown);
+            if self.last_invite.len() >= MAX_AUX_TABLE_ENTRIES {
+                evict_oldest(&mut self.last_invite, 1024, |at| *at);
+            }
+        }
+        self.last_invite.insert((initiator, target), now);
+    }
     fn accept(
         &mut self,
         peer: EndpointId,
