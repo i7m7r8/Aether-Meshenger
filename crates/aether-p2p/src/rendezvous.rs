@@ -371,7 +371,7 @@ pub fn immutable_target(value: &[u8]) -> [u8; 20] {
 }
 
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
+    let mut hash_state: [u32; 5] = [
         0x6745_2301,
         0xefcd_ab89,
         0x98ba_dcfe,
@@ -381,56 +381,69 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     let bit_len = u64::try_from(data.len())
         .unwrap_or(u64::MAX)
         .wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let mut padded_message = data.to_vec();
+    padded_message.push(0x80);
+    while padded_message.len() % 64 != 56 {
+        padded_message.push(0);
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
+    padded_message.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded_message.chunks_exact(64) {
+        let mut schedule = [0u32; 80];
+        for word_index in 0..16 {
+            schedule[word_index] = u32::from_be_bytes([
+                chunk[word_index * 4],
+                chunk[word_index * 4 + 1],
+                chunk[word_index * 4 + 2],
+                chunk[word_index * 4 + 3],
             ]);
         }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        for word_index in 16..80 {
+            schedule[word_index] = (schedule[word_index - 3]
+                ^ schedule[word_index - 8]
+                ^ schedule[word_index - 14]
+                ^ schedule[word_index - 16])
+                .rotate_left(1);
         }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, word) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6),
+        let (mut state_a, mut state_b, mut state_c, mut state_d, mut state_e) = (
+            hash_state[0],
+            hash_state[1],
+            hash_state[2],
+            hash_state[3],
+            hash_state[4],
+        );
+        for (round_index, schedule_word) in schedule.iter().enumerate() {
+            let (round_value, round_constant) = match round_index {
+                0..=19 => ((state_b & state_c) | ((!state_b) & state_d), 0x5a82_7999u32),
+                20..=39 => (state_b ^ state_c ^ state_d, 0x6ed9_eba1),
+                40..=59 => (
+                    (state_b & state_c) | (state_b & state_d) | (state_c & state_d),
+                    0x8f1b_bcdc,
+                ),
+                _ => (state_b ^ state_c ^ state_d, 0xca62_c1d6),
             };
-            let tmp = a
+            let next_state_a = state_a
                 .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = tmp;
+                .wrapping_add(round_value)
+                .wrapping_add(state_e)
+                .wrapping_add(round_constant)
+                .wrapping_add(*schedule_word);
+            state_e = state_d;
+            state_d = state_c;
+            state_c = state_b.rotate_left(30);
+            state_b = state_a;
+            state_a = next_state_a;
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
+        hash_state[0] = hash_state[0].wrapping_add(state_a);
+        hash_state[1] = hash_state[1].wrapping_add(state_b);
+        hash_state[2] = hash_state[2].wrapping_add(state_c);
+        hash_state[3] = hash_state[3].wrapping_add(state_d);
+        hash_state[4] = hash_state[4].wrapping_add(state_e);
     }
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    let mut digest = [0u8; 20];
+    for (state_index, state_word) in hash_state.iter().enumerate() {
+        digest[state_index * 4..state_index * 4 + 4].copy_from_slice(&state_word.to_be_bytes());
     }
-    out
+    digest
 }
 
 /// Receipt for a published BEP 44 record.

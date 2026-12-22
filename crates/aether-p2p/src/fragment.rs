@@ -45,7 +45,7 @@ pub const MAX_FRAGMENTS: u16 = u16::MAX;
 /// In practice a single in-flight message is bounded by the
 /// buffered-bytes budgets below, and senders chunk large
 /// media at the application layer well under either bound.
-pub const MAX_MESSAGE_BYTES: usize = usize::from(MAX_FRAGMENTS) * FRAGMENT_CHUNK_BYTES;
+pub const MAX_MESSAGE_BYTES: usize = (MAX_FRAGMENTS as usize) * FRAGMENT_CHUNK_BYTES;
 /// Concurrent incomplete reassemblies per peer before the
 /// least-progressed one is evicted to make room (never a
 /// rejection of the newcomer).

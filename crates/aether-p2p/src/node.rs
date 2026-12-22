@@ -3894,7 +3894,7 @@ impl Node {
             Some(fragments) => {
                 let peer = addr.id;
                 let (conn, mut send, mut recv) = self.open_stream(addr, purpose, intent).await?;
-                let sent = async {
+                let send_result = async {
                     for fragment in &fragments {
                         write_frame(&mut send, &fragment.to_bytes()).await?;
                     }
@@ -3903,13 +3903,13 @@ impl Node {
                     Self::drain_response(&mut recv, payload.len()).await
                 }
                 .await;
-                if sent.is_err() {
+                if send_result.is_err() {
                     // Never leave a connection that just failed
                     // a write/drain in the pool for the retry to
                     // reuse (see `open_stream`).
                     self.evict_connection(peer, &conn);
                 }
-                sent
+                send_result
             }
         }
     }
@@ -4000,7 +4000,7 @@ impl Node {
             let write_budget = Duration::from_secs(
                 u64::try_from((3 + payload.len() / (1024 * 1024)).min(15)).unwrap_or(15),
             );
-            let sent = async {
+            let send_result = async {
                 tokio::time::timeout(write_budget, write_frame(&mut send, payload))
                     .await
                     .map_err(|_| P2pError::Transport("frame write timed out".to_string()))??;
@@ -4009,7 +4009,7 @@ impl Node {
                 Self::drain_response(&mut recv, payload.len()).await
             }
             .await;
-            match sent {
+            match send_result {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     self.evict_connection(peer, &conn);

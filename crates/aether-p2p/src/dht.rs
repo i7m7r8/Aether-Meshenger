@@ -1020,7 +1020,7 @@ fn degraded_publish_retry_delay(consecutive_degraded: u32) -> Duration {
 /// retained set as if current). Past this bound the data
 /// is dropped and the published record expires on its TTL
 /// until a fresh `publish()` observation re-arms it.
-const MAX_PENDING_OBSERVATION_AGE_MILLIS: u64 = u64::from(DHT_RECORD_TTL_SECS) * 1000;
+const MAX_PENDING_OBSERVATION_AGE_MILLIS: u64 = (DHT_RECORD_TTL_SECS as u64) * 1000;
 
 /// Whether pending data observed at `observed_at_millis`
 /// is too old to re-sign at `now_millis`. A backwards clock
