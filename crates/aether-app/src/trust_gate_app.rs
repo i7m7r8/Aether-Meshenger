@@ -158,7 +158,7 @@ pub fn level(state: &AppState, peer_id: &str) -> TrustLevel {
         return TrustLevel::Blocked;
     }
     let snapshot = LevelSnapshot::load_for(state, peer_id, &identity);
-    level_from(state, peer_id, &identity, &snapshot)
+    level_and_contact_state_from(state, peer_id, &identity, &snapshot).0
 }
 
 /// Trust labels for many peers from one snapshot (chat-list
@@ -178,29 +178,48 @@ pub fn row_labels(
                 String::new()
             } else {
                 let identity = canonical(state, peer_id);
-                level_label(level_from(state, peer_id, &identity, &snapshot), bn).to_string()
+                let (level, contact_state) =
+                    level_and_contact_state_from(state, peer_id, &identity, &snapshot);
+                directional_label(level, contact_state, bn).to_string()
             };
             (peer_id.clone(), label)
         })
         .collect()
 }
 
-fn level_from(
+/// Contact-book state for a peer, canonical identity first
+/// with the presented device id as fallback (the lookup
+/// [`level`] has always used).
+fn contact_state_for(state: &AppState, peer_id: &str, identity: &str) -> Option<ContactState> {
+    state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(identity).or_else(|| book.state(peer_id)))
+}
+
+/// [`level`] derivation plus the contact-book state it was
+/// derived from. `TrustLevel::Pending` stays direction-blind
+/// (gate semantics unchanged); the state rides along only so
+/// row labels can say who is waiting on whom. Early
+/// fail-closed returns (Blocked/Changed/tombstone) report no
+/// state: their labels never depend on direction.
+fn level_and_contact_state_from(
     state: &AppState,
     peer_id: &str,
     identity: &str,
     snapshot: &LevelSnapshot,
-) -> TrustLevel {
+) -> (TrustLevel, Option<ContactState>) {
     if snapshot.blocked(peer_id)
         || snapshot.blocked(identity)
         || snapshot.blocked(&canonical(state, identity))
     {
-        return TrustLevel::Blocked;
+        return (TrustLevel::Blocked, None);
     }
     let book = &snapshot.book;
     let recorded = book.level(identity);
     if recorded == TrustLevel::Blocked {
-        return TrustLevel::Blocked;
+        return (TrustLevel::Blocked, None);
     }
     // Identity change: an Accepted safety-change alert means
     // the keys now in use are not the keys that were
@@ -212,19 +231,15 @@ fn level_from(
             .is_some_and(|alert| alert.kind == safety_change_app::SafetyChangeKind::Accepted)
     });
     if changed_alert || recorded == TrustLevel::Changed {
-        return TrustLevel::Changed;
+        return (TrustLevel::Changed, None);
     }
     // slice4: removal tombstone beats a stale accepted
     // contact-book entry (merge CRDT).
     if book.contact_tombstoned(identity) {
-        return TrustLevel::Unknown;
+        return (TrustLevel::Unknown, None);
     }
-    let contact_state = state
-        .contact_book
-        .lock()
-        .ok()
-        .and_then(|book| book.state(identity).or_else(|| book.state(peer_id)));
-    match contact_state {
+    let contact_state = contact_state_for(state, peer_id, identity);
+    let level = match contact_state {
         Some(ContactState::Accepted) => {
             let verified = recorded == TrustLevel::Verified
                 || snapshot
@@ -242,7 +257,9 @@ fn level_from(
         Some(ContactState::Declined) | None => {
             // A trust record alone (e.g. synced from an own
             // device before the contact entry lands) still
-            // counts; Unknown/Pending pass through.
+            // counts; Unknown/Pending pass through. Such a
+            // Pending has no known direction, so its row
+            // label stays the generic one.
             if matches!(
                 recorded,
                 TrustLevel::Tofu | TrustLevel::Verified | TrustLevel::Pending
@@ -252,7 +269,8 @@ fn level_from(
                 TrustLevel::Unknown
             }
         }
-    }
+    };
+    (level, contact_state)
 }
 
 /// Whether the identity-change / ban gate is shut for this
@@ -544,7 +562,11 @@ fn save_cache(state: &AppState, cache: &RevocationCache) {
     }
 }
 
-/// Localised trust-level label for chat/contact rows.
+/// Localised trust-level label. `Pending` here is the
+/// generic, direction-blind wording: right for aggregate
+/// surfaces (trust overview counts) and for a Pending whose
+/// direction is unknown. Per-peer rows use
+/// [`directional_label`] instead.
 #[must_use]
 pub fn level_label(level: TrustLevel, bn: bool) -> &'static str {
     match (level, bn) {
@@ -563,13 +585,46 @@ pub fn level_label(level: TrustLevel, bn: bool) -> &'static str {
     }
 }
 
+/// Per-peer row label: like [`level_label`], except a
+/// `Pending` level says who is waiting on whom, from the
+/// contact-book direction. The level itself (and every gate
+/// reading it) is unchanged. A Pending with no contact-book
+/// direction (trust record only) keeps the generic label
+/// rather than guessing a direction. Same Rust-side bn/en
+/// pair mechanism as [`level_label`]; the incoming Bengali
+/// reuses `strings.slint`'s `wants-to-connect` wording.
+#[must_use]
+fn directional_label(
+    level: TrustLevel,
+    contact_state: Option<ContactState>,
+    bn: bool,
+) -> &'static str {
+    match (level, contact_state, bn) {
+        (TrustLevel::Pending, Some(ContactState::PendingOutgoing), true) => {
+            "অনুরোধ পাঠানো হয়েছে — গ্রহণের অপেক্ষায়"
+        }
+        (TrustLevel::Pending, Some(ContactState::PendingOutgoing), false) => {
+            "Request sent — waiting for accept"
+        }
+        (TrustLevel::Pending, Some(ContactState::PendingIncoming), true) => "যোগাযোগ করতে চায়",
+        (TrustLevel::Pending, Some(ContactState::PendingIncoming), false) => "Wants to connect",
+        _ => level_label(level, bn),
+    }
+}
+
 /// Trust label for one peer row (empty for ourselves).
 #[must_use]
 pub fn row_label(state: &AppState, peer_id: &str, bn: bool) -> String {
     if peer_id.is_empty() || peer_id == state.local_peer_id {
         return String::new();
     }
-    level_label(level(state, peer_id), bn).to_string()
+    let level = level(state, peer_id);
+    // Direction only refines Pending; other levels never
+    // pay the contact-book lookup.
+    let contact_state = (level == TrustLevel::Pending)
+        .then(|| contact_state_for(state, peer_id, &canonical(state, peer_id)))
+        .flatten();
+    directional_label(level, contact_state, bn).to_string()
 }
 
 /// Device-level ban quick-check at inbound start: identity
@@ -2233,8 +2288,10 @@ mod unban_device_peer_tests {
 
 #[cfg(test)]
 mod row_labels_snapshot_tests {
-    use super::{row_label, row_labels};
+    use super::{directional_label, level, note_pending, row_label, row_labels};
     use crate::tests::{temp_dir, test_state};
+    use aether_messaging::contact::{ContactAction, ContactFrame, ContactState};
+    use aether_messaging::trust::TrustLevel;
 
     // ANR slice A replay: the snapshot labels the chat list
     // paints must equal the per-row derivation they replaced,
@@ -2274,11 +2331,44 @@ mod row_labels_snapshot_tests {
                 detected_millis: 2,
             },
         ));
+        // Pending in both directions, plus a trust-record-only
+        // Pending with no contact-book direction.
+        {
+            let mut book = state.contact_book.lock().unwrap();
+            book.request(&state.local_peer_id, "outgoing-peer", None, None)
+                .unwrap();
+            let _ = book.apply_remote_frame(
+                "incoming-peer",
+                &ContactFrame {
+                    action: ContactAction::Request,
+                    request_id: uuid::Uuid::now_v7(),
+                    peer_id: "incoming-peer".to_string(),
+                    conversation_id: uuid::Uuid::now_v7(),
+                    display_name: None,
+                    greeting: None,
+                    created_millis: 3,
+                    crossed_request_id: None,
+                    crossed_conversation_id: None,
+                },
+            );
+            assert_eq!(
+                book.state("outgoing-peer"),
+                Some(ContactState::PendingOutgoing)
+            );
+            assert_eq!(
+                book.state("incoming-peer"),
+                Some(ContactState::PendingIncoming)
+            );
+        }
+        note_pending(&state, "recorded-peer");
         let peers: Vec<String> = [
             "unknown-peer",
             "blocked-peer",
             "verified-peer",
             "changed-peer",
+            "outgoing-peer",
+            "incoming-peer",
+            "recorded-peer",
             "",
             state.local_peer_id.as_str(),
         ]
@@ -2300,5 +2390,58 @@ mod row_labels_snapshot_tests {
             row_labels(&state, &peers, false)["changed-peer"],
             "Identity changed"
         );
+        // Directional Pending: the level stays Pending both
+        // ways (gate semantics unchanged), only the row label
+        // says who is waiting on whom.
+        for peer in ["outgoing-peer", "incoming-peer", "recorded-peer"] {
+            assert_eq!(level(&state, peer), TrustLevel::Pending, "peer {peer}");
+        }
+        assert_eq!(
+            row_labels(&state, &peers, false)["outgoing-peer"],
+            "Request sent — waiting for accept"
+        );
+        assert_eq!(
+            row_labels(&state, &peers, false)["incoming-peer"],
+            "Wants to connect"
+        );
+        assert_eq!(
+            row_label(&state, "outgoing-peer", true),
+            "অনুরোধ পাঠানো হয়েছে — গ্রহণের অপেক্ষায়"
+        );
+        assert_eq!(row_label(&state, "incoming-peer", true), "যোগাযোগ করতে চায়");
+        // No known direction: generic label, never a guess.
+        assert_eq!(
+            row_labels(&state, &peers, false)["recorded-peer"],
+            "Pending"
+        );
+        assert_eq!(row_label(&state, "recorded-peer", true), "অপেক্ষমাণ");
+    }
+
+    #[test]
+    fn directional_label_only_refines_pending() {
+        // Fail-closed levels outrank a stale pending direction.
+        assert_eq!(
+            directional_label(
+                TrustLevel::Blocked,
+                Some(ContactState::PendingOutgoing),
+                false
+            ),
+            "Blocked"
+        );
+        assert_eq!(
+            directional_label(
+                TrustLevel::Changed,
+                Some(ContactState::PendingIncoming),
+                false
+            ),
+            "Identity changed"
+        );
+        // Pending without a pending direction stays generic.
+        for contact_state in [None, Some(ContactState::Accepted)] {
+            assert_eq!(
+                directional_label(TrustLevel::Pending, contact_state, false),
+                "Pending"
+            );
+        }
     }
 }

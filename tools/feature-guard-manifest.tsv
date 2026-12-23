@@ -26,7 +26,7 @@ crates/aether-app/android/java/org/aether/CallPlatform.java	343
 crates/aether-app/android/java/org/aether/CallService.java	296
 crates/aether-app/android/java/org/aether/DeepLinkActivity.java	39
 crates/aether-app/android/java/org/aether/GmsPushConnector.java	54
-crates/aether-app/android/java/org/aether/GmsPushReceiver.java	144
+crates/aether-app/android/java/org/aether/GmsPushReceiver.java	185
 crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
 crates/aether-app/android/java/org/aether/ImeInsetsHelper.java	73
 crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
@@ -34,7 +34,7 @@ crates/aether-app/android/java/org/aether/IncomingCallActivity.java	137
 crates/aether-app/android/java/org/aether/MeshVpnService.java	82
 crates/aether-app/android/java/org/aether/MultiPickActivity.java	308
 crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	129
-crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	49
+crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	63
 crates/aether-app/android/java/org/aether/PushConnector.java	108
 crates/aether-app/android/java/org/aether/PushNotifications.java	630
 crates/aether-app/android/java/org/aether/PushReceiver.java	155
@@ -43,7 +43,7 @@ crates/aether-app/android/java/org/aether/RaiseToForegroundService.java	19
 crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java	137
 crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	492
 crates/aether-app/android/java/org/aether/VideoTranscoder.java	447
-crates/aether-app/android/java/org/aether/WakeService.java	120
+crates/aether-app/android/java/org/aether/WakeService.java	166
 crates/aether-app/src/android.rs	3231
 crates/aether-app/src/app_lock.rs	275
 crates/aether-app/src/app_lock_app.rs	335
@@ -83,7 +83,7 @@ crates/aether-app/src/dht_storage_health_app.rs	62
 crates/aether-app/src/early_ice_app.rs	107
 crates/aether-app/src/emoji_catalog.rs	985
 crates/aether-app/src/emoji_sheet_app.rs	259
-crates/aether-app/src/ephemeral_room_app.rs	188
+crates/aether-app/src/ephemeral_room_app.rs	384
 crates/aether-app/src/equivocation_import_app.rs	231
 crates/aether-app/src/file_transfer_app.rs	445
 crates/aether-app/src/first_contact_app.rs	2662

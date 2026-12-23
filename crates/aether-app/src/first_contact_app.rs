@@ -13,10 +13,12 @@
 //!    the peer's identity record by invite fingerprint, start
 //!    the PQXDH handshake against its bundle, and deposit the
 //!    sealed Initiate + contact request into the peer's DHT
-//!    inbox. The deposit is republished while pending; while it
-//!    is active this boot, direct re-initiation is suppressed
-//!    (`deposit_active`) so it cannot overwrite the pending
-//!    handshake the deposit's Respond will complete.
+//!    inbox. The deposit is republished while pending; direct
+//!    re-initiation is suppressed (`deposit_active`) only for
+//!    a brief pre-store window or once a put has confirmed
+//!    stored, so it cannot overwrite the pending handshake
+//!    the deposit's Respond will complete — and a deposit
+//!    that stores nowhere does not block the direct path.
 //! 3. We poll our own inbox slots; an Initiate deposit is
 //!    unsealed, verified, run through the normal handshake +
 //!    contact gates, and answered with a Respond deposit back
@@ -216,8 +218,10 @@ fn global_fc() -> &'static FirstContactState {
 /// Synchronous single round against an explicit store:
 /// the simulation gate's entry point (and the honest shape
 /// of "one round" for tests). Runs the exact production
-/// phase order — inbox poll, pending Responds, deposits,
-/// identity/membership maintenance — on `state`'s runtime
+/// phase order (`round_order`: non-urgent identity record
+/// first, then inbox poll, pending Responds, deposits and
+/// membership/channel maintenance; urgent deposits first)
+/// on `state`'s runtime
 /// and returns when the round is done. Must not be called
 /// from inside that runtime (it blocks on it). A round
 /// already running for this instance coalesces to an
@@ -445,12 +449,45 @@ fn load_membership_publish_state(state: &Arc<AppState>, fc: &FirstContactState) 
 // least once this boot. A deposit that stored nowhere must not
 // suppress direct initiation.
 
-/// How long a published deposit suppresses direct re-initiation
-/// while awaiting its Respond. Past this the direct path may
-/// overwrite the pending handshake; a late Respond then fails
-/// completion and a fresh deposit follows — bounded, never a
-/// 7-day wedge.
+/// How long a confirmed-stored deposit suppresses direct
+/// re-initiation while awaiting its Respond. Past this the
+/// direct path may overwrite the pending handshake; a late
+/// Respond then fails completion and a fresh deposit
+/// follows — bounded, never a 7-day wedge.
 const DEPOSIT_SUPPRESS_MILLIS: u64 = 30 * 60 * 1000;
+/// Pre-store grace: from claim/creation until the first put
+/// confirms stored, direct re-initiation is suppressed for
+/// at most this long (the first put is normally in flight).
+/// A deposit that has stored nowhere past this window must
+/// not keep blocking direct establish for the full
+/// confirmed-store window — the keeper still republishes it
+/// (`deposit_pending` is unchanged), but the direct path
+/// may proceed.
+const DEPOSIT_PRE_STORE_SUPPRESS_MILLIS: u64 = 2 * 60 * 1000;
+
+/// Pure suppression decision (unit-tested): suppress iff
+/// the claim is within the pre-store window (age
+/// `<= DEPOSIT_PRE_STORE_SUPPRESS_MILLIS`, stored or not),
+/// or a put has confirmed stored (`published_deposits`,
+/// inserted only on `stored_at >= 1`) and the claim is
+/// still inside the confirmed-store window (age
+/// `< DEPOSIT_SUPPRESS_MILLIS`).
+fn deposit_suppresses(created_millis: u64, now_millis: u64, confirmed_stored: bool) -> bool {
+    let age = now_millis.saturating_sub(created_millis);
+    age <= DEPOSIT_PRE_STORE_SUPPRESS_MILLIS || (confirmed_stored && age < DEPOSIT_SUPPRESS_MILLIS)
+}
+
+/// When suppression ends for a claim in its current state:
+/// the pre-store window end (+1 ms, the window is
+/// inclusive) until a store confirms, then the
+/// confirmed-store window end.
+fn deposit_suppression_end(created_millis: u64, confirmed_stored: bool) -> u64 {
+    if confirmed_stored {
+        created_millis.saturating_add(DEPOSIT_SUPPRESS_MILLIS)
+    } else {
+        created_millis.saturating_add(DEPOSIT_PRE_STORE_SUPPRESS_MILLIS + 1)
+    }
+}
 
 /// slice1: known device lists learned from verified DHT
 /// membership records: identity peer id -> `(device id,
@@ -526,38 +563,53 @@ pub(crate) fn deposit_active(peer_id: &str) -> bool {
 
 /// Per-instance [`deposit_active`] (simulation gate).
 pub(crate) fn deposit_active_in(fc: &FirstContactState, peer_id: &str) -> bool {
-    let now = now_millis();
-    fc.active_deposits.lock().is_ok_and(|active| {
-        active
-            .get(peer_id)
-            .is_some_and(|created| now.saturating_sub(*created) < DEPOSIT_SUPPRESS_MILLIS)
-    })
-    // Suppress from CREATION, not first confirmed store:
-    // before the first put lands a direct re-initiate
-    // overwrote the pending handshake the deposit carries.
-    // Bounded by suppression window + age recreation.
-}
-
-/// When direct initiation may resume for a suppressed
-/// peer (suppression window end = fresh-deposit recreation
-/// time), if a deposit is active.
-pub(crate) fn deposit_suppression_retry_at(peer_id: &str) -> Option<u64> {
-    // urgent-sender-finish: was undefined `active_deposits()`
-    // (compile break); the claim map lives on the global fc.
-    global_fc()
+    let Some(created) = fc
         .active_deposits
         .lock()
         .ok()
         .and_then(|active| active.get(peer_id).copied())
-        .map(|since| since.saturating_add(DEPOSIT_SUPPRESS_MILLIS))
+    else {
+        return false;
+    };
+    // `published_deposits` is inserted only where a publish
+    // receipt reports `stored_at >= 1`, so membership is
+    // the confirmed-store fact. Locks are taken one at a
+    // time (never nested), as at every insert/remove site.
+    let confirmed_stored = fc
+        .published_deposits
+        .lock()
+        .is_ok_and(|published| published.contains(peer_id));
+    deposit_suppresses(created, now_millis(), confirmed_stored)
+}
+
+/// When direct initiation may resume for a peer whose
+/// deposit currently suppresses it, if it does: the
+/// pre-store window end while unstored, the
+/// confirmed-store window end once stored. `None` when
+/// nothing is suppressing (no claim, unstored past the
+/// pre-store window, or past the confirmed window), so a
+/// stale claim never records a suppression chip.
+pub(crate) fn deposit_suppression_retry_at(peer_id: &str) -> Option<u64> {
+    let fc = global_fc();
+    let created = fc
+        .active_deposits
+        .lock()
+        .ok()
+        .and_then(|active| active.get(peer_id).copied())?;
+    let confirmed_stored = fc
+        .published_deposits
+        .lock()
+        .is_ok_and(|published| published.contains(peer_id));
+    deposit_suppresses(created, now_millis(), confirmed_stored)
+        .then(|| deposit_suppression_end(created, confirmed_stored))
 }
 
 /// Record `DEPOSIT_SUPPRESSED` with `retry_at` at a site that
 /// skipped direct initiation because a deposit owns the
 /// pending handshake — the chip then explains the paused
 /// dial instead of showing a stale `DIAL_FAILED`. Guarded in
-/// `session_blocker_app`: suppression starts at creation,
-/// before any confirmed store, so it must never erase an
+/// `session_blocker_app`: suppression can start at
+/// creation, before any confirmed store, so it must never erase an
 /// exact stage (`DEPOSIT_PUT_FAILED`, `RECORD_NOT_FOUND`,
 /// `DEPOSIT_WAITING_RESPONSE`, …).
 pub(crate) fn record_deposit_suppressed(peer_id: &str) {
@@ -577,17 +629,29 @@ fn deposit_pending(fc: &FirstContactState, peer_id: &str) -> bool {
 
 /// Claim the deposit-pending slot for `peer_id` before any
 /// pending handshake is installed: from the claim on,
-/// `deposit_active` suppresses direct re-initiation and
-/// `deposit_pending` blocks a concurrent create, so the
+/// `deposit_active` suppresses direct re-initiation for
+/// the pre-store window (and the confirmed-store window
+/// once a put stores) and `deposit_pending` blocks a
+/// concurrent create, so the
 /// handshake installed next has exactly one owner. Returns
 /// the claim stamp, or `None` when another owner already
 /// holds the slot (concurrent create / glare back-deposit).
 fn claim_deposit_pending(fc: &FirstContactState, peer_id: &str, now: u64) -> Option<u64> {
-    let mut active = fc.active_deposits.lock().ok()?;
-    if active.contains_key(peer_id) {
-        return None;
+    {
+        let mut active = fc.active_deposits.lock().ok()?;
+        if active.contains_key(peer_id) {
+            return None;
+        }
+        active.insert(peer_id.to_string(), now);
     }
-    active.insert(peer_id.to_string(), now);
+    // A fresh claim is unstored until its own put confirms:
+    // drop any confirmed flag left by a retired deposit for
+    // this peer, or it would extend this claim's
+    // suppression past the pre-store window on a store
+    // that belongs to the old handshake.
+    if let Ok(mut published) = fc.published_deposits.lock() {
+        published.remove(peer_id);
+    }
     Some(now)
 }
 
@@ -1265,9 +1329,10 @@ pub(crate) fn persist_live_glare_back_deposit(
     if !persisted {
         return false;
     }
-    // Claim like deposit_glare_initiate: suppression runs
-    // from the winning initiation, and deposit_pending
-    // lets the keeper republish. Keep an existing stamp.
+    // Claim like deposit_glare_initiate: pre-store
+    // suppression runs from the winning initiation, and
+    // deposit_pending lets the keeper republish. Keep an
+    // existing stamp.
     if let Ok(mut active) = fc.active_deposits.lock() {
         active.entry(peer_id.to_string()).or_insert(now);
     }
@@ -1286,17 +1351,29 @@ pub(crate) fn persist_live_glare_back_deposit(
     true
 }
 
-/// Pure ordering contract (unit-tested). urgent-rx:
-/// inbox poll + pending Responds + sender deposits FIRST,
-/// identity/membership maintenance LAST — a ~14-chunk
-/// identity publish (multi-second timeouts, retrying every
-/// round) starved both receiver ingest and sender deposit
-/// behind it (48 s+ rounds, request never surfaced).
+/// Pure ordering contract (unit-tested). Non-urgent
+/// (cadence) rounds publish the identity record FIRST,
+/// ahead of inbox poll / pending Responds / deposits, so
+/// a peer woken by this round's Respond or deposit — or
+/// fetching us for its own first contact — finds a fresh
+/// record instead of the one from before a long
+/// poll/respond/deposit round. Safe to move ahead: the
+/// phase is due-gated (value-policy refresh / prekey
+/// rotation) with failure backoff, so most rounds return
+/// immediately; when it does publish it is bounded by the
+/// 60 s phase timeout in `round_with`, the bundle is
+/// signed-only (no one-time prekeys allocated), and
+/// prekey `maintain` retains the previous signed prekey
+/// for its grace window, so ingest/Respond handshakes
+/// later in the round still complete. Membership/channel
+/// maintenance stays last. Urgent rounds keep deposits
+/// first (below), so an event deposit never queues
+/// behind the publish.
 const ROUND_ORDER: [&str; 7] = [
+    "identity_record",
     "inbox_poll",
     "pending_responds",
     "deposits",
-    "identity_record",
     "membership_publish",
     "membership_fetch",
     // Public-channel descriptor publish + pending channel
@@ -1312,7 +1389,8 @@ const ROUND_ORDER: [&str; 7] = [
 /// deposit the event asked for behind receiver work, so a
 /// dial failure plus a slow poll left the request undeposited
 /// for minutes. Poll/respond still run in the same round,
-/// immediately after deposits; maintenance stays last.
+/// immediately after deposits; identity record follows
+/// them and membership/channel maintenance stays last.
 const URGENT_ROUND_ORDER: [&str; 7] = [
     "deposits",
     "inbox_poll",
@@ -1399,17 +1477,27 @@ async fn round_with(
 ) {
     debug_assert_eq!(
         round_order(urgent)[0],
-        if urgent { "deposits" } else { "inbox_poll" }
+        if urgent {
+            "deposits"
+        } else {
+            "identity_record"
+        }
     );
     // Every phase is time-bounded: an unbounded sequential
     // round (per-peer membership fetches, chunk publishes)
     // starved deposits/poll for minutes and coalesced
-    // urgent triggers behind it.
-    // Sender/receiver head phases in contract order:
-    // urgent rounds deposit first (see URGENT_ROUND_ORDER),
-    // cadence rounds poll/respond first (see ROUND_ORDER).
-    for name in round_order(urgent)[..3].iter().copied() {
+    // urgent triggers behind it. Phases run in contract
+    // order (`round_order`): non-urgent rounds publish the
+    // identity record first (see ROUND_ORDER for why that
+    // is safe), urgent rounds deposit first.
+    for name in round_order(urgent).iter().copied() {
         let timed_out = match name {
+            "identity_record" => tokio::time::timeout(
+                Duration::from_secs(60),
+                maybe_publish_identity_record(state, fc, dht),
+            )
+            .await
+            .is_err(),
             "inbox_poll" => {
                 tokio::time::timeout(Duration::from_secs(45), poll_and_ingest(state, fc, dht))
                     .await
@@ -1421,7 +1509,7 @@ async fn round_with(
             )
             .await
             .is_err(),
-            _ => {
+            "deposits" => {
                 // urgent-rx: expire stale pending handshakes
                 // and clear their deposit state so a fresh
                 // deposit re-drives this same round instead
@@ -1447,37 +1535,21 @@ async fn round_with(
                 .await
                 .is_err()
             }
-        };
-        if timed_out {
-            warn!("first-contact round phase {name} timed out; continuing");
-        }
-    }
-    for (name, bound) in [
-        ("identity_record", 60u64),
-        ("membership_publish", 60),
-        ("membership_fetch", 60),
-        ("channel_descriptors", 60),
-    ] {
-        let timed_out = match name {
-            "identity_record" => tokio::time::timeout(
-                Duration::from_secs(bound),
-                maybe_publish_identity_record(state, fc, dht),
-            )
-            .await
-            .is_err(),
             "membership_publish" => tokio::time::timeout(
-                Duration::from_secs(bound),
+                Duration::from_secs(60),
                 maybe_publish_membership(state, fc, dht),
             )
             .await
             .is_err(),
             "membership_fetch" => tokio::time::timeout(
-                Duration::from_secs(bound),
+                Duration::from_secs(60),
                 maybe_fetch_peer_memberships(state, fc, dht),
             )
             .await
             .is_err(),
-            _ => tokio::time::timeout(Duration::from_secs(bound), async {
+            // "channel_descriptors" (the only remaining
+            // contract phase).
+            _ => tokio::time::timeout(Duration::from_secs(60), async {
                 // Owner-side public descriptors stay fresh
                 // (once per epoch / meta change, private and
                 // hidden gated inside), and queued channel
@@ -4645,18 +4717,79 @@ mod tests {
     }
 
     #[test]
-    fn deposit_active_suppresses_before_first_store() {
-        // Direct re-initiation must not overwrite the
-        // pending handshake before the first put lands.
+    fn deposit_active_suppresses_only_pre_store_or_confirmed() {
+        // Pure boundaries: unstored suppresses up to and
+        // including 2 min, then direct establish resumes;
+        // confirmed-stored suppresses until (not at) the
+        // 30 min window end.
+        assert_eq!(DEPOSIT_PRE_STORE_SUPPRESS_MILLIS, 2 * 60 * 1000);
+        let created = 1_000_000;
+        assert!(deposit_suppresses(created, created, false));
+        assert!(deposit_suppresses(
+            created,
+            created + DEPOSIT_PRE_STORE_SUPPRESS_MILLIS,
+            false
+        ));
+        assert!(!deposit_suppresses(
+            created,
+            created + DEPOSIT_PRE_STORE_SUPPRESS_MILLIS + 1,
+            false
+        ));
+        assert!(deposit_suppresses(
+            created,
+            created + DEPOSIT_PRE_STORE_SUPPRESS_MILLIS + 1,
+            true
+        ));
+        assert!(deposit_suppresses(
+            created,
+            created + DEPOSIT_SUPPRESS_MILLIS - 1,
+            true
+        ));
+        assert!(!deposit_suppresses(
+            created,
+            created + DEPOSIT_SUPPRESS_MILLIS,
+            true
+        ));
+        assert_eq!(
+            deposit_suppression_end(created, false),
+            created + DEPOSIT_PRE_STORE_SUPPRESS_MILLIS + 1
+        );
+        assert_eq!(
+            deposit_suppression_end(created, true),
+            created + DEPOSIT_SUPPRESS_MILLIS
+        );
+
+        // Wiring: `deposit_active_in` keys the confirmed
+        // arm off `published_deposits` (stored_at >= 1)
+        // and requires a live claim.
         let fc = FirstContactState::new();
         let peer = "deposit-active-unstored-test-peer";
-        if let Ok(mut active) = fc.active_deposits.lock() {
-            active.insert(peer.to_string(), now_millis());
-        }
-        if let Ok(mut published) = fc.published_deposits.lock() {
-            published.remove(peer);
-        }
+        let now = now_millis();
+        let set_claim = |created: u64, published: bool| {
+            if let Ok(mut active) = fc.active_deposits.lock() {
+                active.insert(peer.to_string(), created);
+            }
+            if let Ok(mut set) = fc.published_deposits.lock() {
+                if published {
+                    set.insert(peer.to_string());
+                } else {
+                    set.remove(peer);
+                }
+            }
+        };
+        // Fresh claim, first put not yet confirmed.
+        set_claim(now, false);
         assert!(deposit_active_in(&fc, peer));
+        // Unstored past the pre-store window: no suppression.
+        set_claim(now - DEPOSIT_PRE_STORE_SUPPRESS_MILLIS - 60_000, false);
+        assert!(!deposit_active_in(&fc, peer));
+        // Same age, confirmed stored: suppression holds.
+        set_claim(now - DEPOSIT_PRE_STORE_SUPPRESS_MILLIS - 60_000, true);
+        assert!(deposit_active_in(&fc, peer));
+        // Confirmed but past the 30 min window: released.
+        set_claim(now - DEPOSIT_SUPPRESS_MILLIS - 60_000, true);
+        assert!(!deposit_active_in(&fc, peer));
+        // Published without a claim never suppresses.
         if let Ok(mut active) = fc.active_deposits.lock() {
             active.remove(peer);
         }
@@ -5006,7 +5139,17 @@ mod tests {
         if let Ok(mut active) = fc.active_deposits.lock() {
             active.remove(peer);
         }
+        // A fresh claim clears a retired deposit's
+        // confirmed flag (see claim_deposit_pending).
+        if let Ok(mut published) = fc.published_deposits.lock() {
+            published.insert(peer.to_string());
+        }
         assert_eq!(claim_deposit_pending(&fc, peer, 1_000), Some(1_000));
+        assert!(
+            fc.published_deposits
+                .lock()
+                .is_ok_and(|published| !published.contains(peer))
+        );
         // Concurrent create/glare cannot claim over the owner.
         assert_eq!(claim_deposit_pending(&fc, peer, 2_000), None);
         // A stale owner cannot release the current claim.
@@ -5231,29 +5374,33 @@ mod tests {
     }
 
     #[test]
-    fn round_drives_deposits_first() {
-        // urgent-rx: poll + pending Responds + deposits all
-        // precede identity/membership maintenance (the
-        // starvation fix); deposits still before maintenance.
-        assert_eq!(ROUND_ORDER[0], "inbox_poll");
+    fn round_order_identity_first_non_urgent_deposits_first_urgent() {
+        // Non-urgent: identity record publish ahead of
+        // inbox poll / pending Responds / deposits;
+        // membership/channel maintenance still last.
+        assert_eq!(ROUND_ORDER[0], "identity_record");
         let normal_pos = |step: &str| ROUND_ORDER.iter().position(|s| *s == step).unwrap();
-        assert!(normal_pos("inbox_poll") < pos("deposits"));
-        assert!(normal_pos("pending_responds") < pos("deposits"));
-        assert!(normal_pos("deposits") < pos("identity_record"));
-        assert!(normal_pos("deposits") < pos("membership_publish"));
-        assert!(normal_pos("deposits") < pos("membership_fetch"));
-        assert!(normal_pos("deposits") < pos("channel_descriptors"));
+        assert!(normal_pos("identity_record") < normal_pos("inbox_poll"));
+        assert!(normal_pos("identity_record") < normal_pos("pending_responds"));
+        assert!(normal_pos("identity_record") < normal_pos("deposits"));
+        assert!(normal_pos("inbox_poll") < normal_pos("pending_responds"));
+        assert!(normal_pos("pending_responds") < normal_pos("deposits"));
+        assert!(normal_pos("deposits") < normal_pos("membership_publish"));
+        assert!(normal_pos("deposits") < normal_pos("membership_fetch"));
+        assert!(normal_pos("deposits") < normal_pos("channel_descriptors"));
         assert_eq!(ROUND_ORDER.len(), 7);
         assert_eq!(ROUND_ORDER[6], "channel_descriptors");
         // Urgent rounds deposit FIRST: the event (add
         // contact / queued message / deferred-behind-dial
-        // re-flag) must not queue behind poll/respond.
+        // re-flag) must not queue behind the identity
+        // publish, poll or respond.
         assert_eq!(round_order(true)[0], "deposits");
         assert_eq!(round_order(false), &ROUND_ORDER);
         let urgent_pos = |step: &str| URGENT_ROUND_ORDER.iter().position(|s| *s == step).unwrap();
-        assert!(urgent_pos("deposits") < upos("inbox_poll"));
-        assert!(urgent_pos("deposits") < upos("pending_responds"));
-        assert!(urgent_pos("pending_responds") < upos("identity_record"));
+        assert!(urgent_pos("deposits") < urgent_pos("inbox_poll"));
+        assert!(urgent_pos("deposits") < urgent_pos("pending_responds"));
+        assert!(urgent_pos("deposits") < urgent_pos("identity_record"));
+        assert!(urgent_pos("pending_responds") < urgent_pos("identity_record"));
         assert_eq!(URGENT_ROUND_ORDER.len(), 7);
         assert_eq!(URGENT_ROUND_ORDER[6], "channel_descriptors");
     }

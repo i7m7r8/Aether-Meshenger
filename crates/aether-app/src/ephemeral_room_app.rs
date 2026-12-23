@@ -164,76 +164,239 @@ fn queue_redeem_once(
     true
 }
 
+/// Scanner-side pending redeem, persisted in the encrypted
+/// store until the room expires. The token lives here (and
+/// only here) on the scanner: without persistence the burn
+/// proof existed solely in a retry thread's memory, so an
+/// Android process kill / background freeze between scan and
+/// session landing lost it forever — the contact request
+/// still surfaced via its persisted deposit, but the issuer's
+/// room stayed "Live — one scan left" + Revoke with no
+/// Accept on the room row, and nothing re-drove the redeem
+/// on reopen. `Debug` is redacted via `SecretString`.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PendingRedeem {
+    peer_id: String,
+    conversation_id: Uuid,
+    room_id: Uuid,
+    token: aether_crypto::SecretString,
+    expires_millis: u64,
+}
+
+const APP_STATE_PENDING_REDEEMS: &str = "ephemeral_room_pending_redeems";
+
+fn load_pending_redeems(state: &AppState) -> Vec<PendingRedeem> {
+    state
+        .store
+        .get_app_state(APP_STATE_PENDING_REDEEMS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_pending_redeems(state: &AppState, pending: &[PendingRedeem]) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PENDING_REDEEMS, &pending)
+    {
+        warn!("ephemeral room pending redeems could not be persisted: {e}");
+    }
+}
+
+/// Drop expired entries and upsert `item` by room id (a
+/// re-scan of the same room refreshes, never duplicates).
+/// Pure for tests.
+fn upsert_pending_redeem(
+    mut pending: Vec<PendingRedeem>,
+    item: PendingRedeem,
+    now: u64,
+) -> Vec<PendingRedeem> {
+    pending.retain(|entry| now < entry.expires_millis && entry.room_id != item.room_id);
+    if now < item.expires_millis {
+        pending.push(item);
+    }
+    pending
+}
+
+/// Rooms with a live watcher thread in this process, so the
+/// node tick's resume round never stacks duplicate watchers.
+static ACTIVE_REDEEM_WATCHERS: Mutex<Option<std::collections::HashSet<Uuid>>> = Mutex::new(None);
+
+fn claim_redeem_watcher(room_id: Uuid) -> bool {
+    ACTIVE_REDEEM_WATCHERS
+        .lock()
+        .map(|mut guard| guard.get_or_insert_with(Default::default).insert(room_id))
+        .unwrap_or(false)
+}
+
+fn release_redeem_watcher(room_id: Uuid) {
+    if let Ok(mut guard) = ACTIVE_REDEEM_WATCHERS.lock()
+        && let Some(active) = guard.as_mut()
+    {
+        active.remove(&room_id);
+    }
+}
+
+/// One watcher per pending redeem: wait for the ratchet
+/// session, then send spaced copies until expiry. Each round
+/// queues the direct frame AND deposits the pairwise mailbox
+/// copy explicitly (deduped in `dht_mailbox_app`), exactly
+/// like the contact-frame watcher — relying on the node
+/// task's dial-failure fallback alone meant a copy whose
+/// dial hung, queued behind a dead path, or died with the
+/// process never reached store-forward, while the contact
+/// request (explicit deposit) did.
+fn spawn_redeem_watcher(state: Arc<AppState>, pending: PendingRedeem) {
+    if !claim_redeem_watcher(pending.room_id) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let frame = EphemeralRoomRedeemFrame {
+            room_id: pending.room_id,
+            token: pending.token.clone(),
+        };
+        let Ok(custom) = frame.to_custom_frame() else {
+            warn!("could not encode ephemeral room redeem frame");
+            release_redeem_watcher(pending.room_id);
+            return;
+        };
+        // Wait for the ratchet session (identity exchange +
+        // handshake / first-contact deposit Respond), backing
+        // off so a peer who never answers costs one parked
+        // thread, not a spin.
+        let mut wait = std::time::Duration::from_millis(500);
+        while !state.session.has_session(&pending.peer_id) {
+            if now_millis() >= pending.expires_millis {
+                warn!(
+                    "ephemeral room redeem for {}: room expired before a session formed; QR dies at expiry unburned",
+                    pending.peer_id
+                );
+                break;
+            }
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(std::time::Duration::from_secs(15));
+        }
+        // Session-ready copy, then spaced repeats until
+        // expiry (no acknowledgement exists to wait for).
+        let mut gap = std::time::Duration::from_secs(5);
+        while now_millis() < pending.expires_millis {
+            // A session lost mid-window (re-handshake) must
+            // not prune the pending redeem early: skip this
+            // round and keep watching until expiry.
+            if state.session.has_session(&pending.peer_id) {
+                queue_redeem_once(&state, &pending.peer_id, pending.conversation_id, &custom);
+                crate::dht_mailbox_app::deposit_contact_frame(
+                    &state,
+                    &pending.peer_id,
+                    pending.conversation_id,
+                    &custom,
+                );
+            }
+            std::thread::sleep(gap);
+            gap = (gap * 6).min(std::time::Duration::from_secs(300));
+        }
+        // Expired (or session lost for good): prune the
+        // persisted entry so the token does not outlive the
+        // room, then free the watcher slot.
+        let remaining: Vec<PendingRedeem> = load_pending_redeems(&state)
+            .into_iter()
+            .filter(|entry| entry.room_id != pending.room_id && now_millis() < entry.expires_millis)
+            .collect();
+        save_pending_redeems(&state, &remaining);
+        release_redeem_watcher(pending.room_id);
+    });
+}
+
+/// Re-drive every persisted pending redeem. Called from the
+/// node tick beside `resend_pending_requests`, so a redeem
+/// whose watcher died with the process (background kill
+/// between scan and session) resumes on reopen / next tick
+/// instead of stranding the issuer at Live + Revoke.
+pub fn resume_pending_redeems(state: &Arc<AppState>) {
+    // The node tick is frequent; the persisted list only
+    // needs re-reading on the contact retransmit cadence.
+    // The static starts at 0, so the first tick after a
+    // process restart always resumes immediately.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_RESUME_MILLIS: AtomicU64 = AtomicU64::new(0);
+    let now = now_millis();
+    let last = LAST_RESUME_MILLIS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 15_000
+        || LAST_RESUME_MILLIS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let pending = load_pending_redeems(state);
+    if pending.is_empty() {
+        return;
+    }
+    let live: Vec<PendingRedeem> = pending
+        .into_iter()
+        .filter(|entry| now < entry.expires_millis)
+        .collect();
+    save_pending_redeems(state, &live);
+    for entry in live {
+        spawn_redeem_watcher(Arc::clone(state), entry);
+    }
+}
+
 /// Scanner side: prove redemption to the issuer over the
 /// ratchet so their book burns the token.
 ///
 /// This must retransmit, exactly like the contact request:
-/// `add_contact` calls it immediately after
-/// `establish_peer_session`, which only *starts* identity
-/// exchange — on a genuine first contact no ratchet session
-/// exists yet, so a single fire-and-forget frame failed
-/// encryption in the node task and the burn proof was lost
-/// forever, leaving the QR replayable by a second scanner
-/// until expiry. There is also no acknowledgement to wait
-/// for, and a queued frame can still die on the dial, so
-/// copies go out when the session lands, again at +5 s and
-/// +30 s, then every 5 minutes until the room expires.
+/// `add_contact` calls it before `establish_peer_session`,
+/// which only *starts* identity exchange — on a genuine
+/// first contact no ratchet session exists yet, so a single
+/// fire-and-forget frame failed encryption in the node task
+/// and the burn proof was lost forever, leaving the QR
+/// replayable by a second scanner until expiry. The pending
+/// redeem is persisted first (see [`PendingRedeem`]), then a
+/// watcher sends copies when the session lands, again at
+/// +5 s and +30 s, then every 5 minutes until the room
+/// expires; the node tick resumes it after a process kill.
 /// Duplicates are harmless: the issuer burns exactly once
-/// and rejects replays. The contact itself is unaffected
-/// either way; the room still dies at expiry regardless.
+/// (same-peer retransmits re-surface Accept) and rejects
+/// replays. The contact itself is unaffected either way;
+/// the room still dies at expiry regardless.
 pub fn send_redeem(
     state: &AppState,
     peer_id: &str,
     conversation_id: Uuid,
     invite: &EphemeralRoomInvite,
 ) {
-    let frame = EphemeralRoomRedeemFrame {
+    let pending = PendingRedeem {
+        peer_id: peer_id.to_string(),
+        conversation_id,
         room_id: invite.room_id,
         token: invite.token.clone(),
+        expires_millis: invite.expires_millis,
     };
-    let Ok(custom) = frame.to_custom_frame() else {
-        warn!("could not encode ephemeral room redeem frame");
-        return;
-    };
+    // Persist before any send attempt: this is the only
+    // scanner-side record that survives a process kill.
+    let updated = upsert_pending_redeem(load_pending_redeems(state), pending.clone(), now_millis());
+    save_pending_redeems(state, &updated);
     // Fast path: session already installed (re-scan of an
-    // existing contact) — first copy leaves now, the retry
-    // thread below only covers dial failure.
+    // existing contact) — first copy leaves now, the watcher
+    // below only covers dial failure.
     if state.session.has_session(peer_id) {
-        queue_redeem_once(state, peer_id, conversation_id, &custom);
+        let frame = EphemeralRoomRedeemFrame {
+            room_id: invite.room_id,
+            token: invite.token.clone(),
+        };
+        if let Ok(custom) = frame.to_custom_frame() {
+            queue_redeem_once(state, peer_id, conversation_id, &custom);
+        }
     }
-    let Some(state) = state.arc_self() else {
-        warn!("ephemeral room redeem for {peer_id}: no owning Arc, retry thread not started");
-        return;
-    };
-    let peer_id = peer_id.to_string();
-    let expires_millis = invite.expires_millis;
-    std::thread::spawn(move || {
-        // Wait for the ratchet session (identity exchange +
-        // handshake), backing off so a peer who never answers
-        // costs one parked thread, not a spin.
-        let mut wait = std::time::Duration::from_millis(500);
-        while !state.session.has_session(&peer_id) {
-            if now_millis() >= expires_millis {
-                warn!(
-                    "ephemeral room redeem for {peer_id}: room expired before a session formed; QR dies at expiry unburned"
-                );
-                return;
-            }
-            std::thread::sleep(wait);
-            wait = (wait * 2).min(std::time::Duration::from_secs(15));
-        }
-        // Session-ready copy, then spaced repeats until
-        // expiry (see the doc comment: no ack exists).
-        let mut gap = std::time::Duration::from_secs(5);
-        loop {
-            if now_millis() >= expires_millis {
-                return;
-            }
-            queue_redeem_once(&state, &peer_id, conversation_id, &custom);
-            std::thread::sleep(gap);
-            gap = (gap * 6).min(std::time::Duration::from_secs(300));
-        }
-    });
+    match state.arc_self() {
+        Some(state) => spawn_redeem_watcher(state, pending),
+        // Persisted above: the node tick's resume round owns
+        // it from here, so this is no longer a dead end.
+        None => warn!(
+            "ephemeral room redeem for {peer_id}: no owning Arc, watcher deferred to resume tick"
+        ),
+    }
 }
 
 /// Issuer side: handle a redemption proof. `peer` is the
@@ -550,6 +713,29 @@ mod tests {
             Some("peer-a"),
             Some(ContactState::PendingIncoming),
         ));
+    }
+
+    #[test]
+    fn pending_redeem_upsert_dedupes_and_prunes_expired() {
+        let pending = |room_id: Uuid, expires_millis: u64| PendingRedeem {
+            peer_id: "peer-a".to_string(),
+            conversation_id: Uuid::new_v4(),
+            room_id,
+            token: aether_crypto::SecretString::new("00".repeat(32)),
+            expires_millis,
+        };
+        let room = Uuid::new_v4();
+        let expired = Uuid::new_v4();
+        // Re-scan of the same room refreshes one entry; an
+        // expired entry is pruned, never resumed.
+        let list = upsert_pending_redeem(vec![pending(expired, 100)], pending(room, 1_000), 500);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].room_id, room);
+        let list = upsert_pending_redeem(list, pending(room, 2_000), 600);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].expires_millis, 2_000);
+        // An already-expired redeem is not persisted at all.
+        assert!(upsert_pending_redeem(Vec::new(), pending(room, 100), 500).is_empty());
     }
 
     #[test]
