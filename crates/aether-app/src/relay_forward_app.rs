@@ -2378,7 +2378,7 @@ async fn handle_client_control(
             let mut stamp_bootstrap_invite = false;
             if !known {
                 let now = now_millis();
-                let Ok(mut guard) = state.relay_forward.lock() else {
+                let Ok(guard) = state.relay_forward.lock() else {
                     return false;
                 };
                 // A retransmitted identical invite (same
