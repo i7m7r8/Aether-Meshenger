@@ -284,9 +284,9 @@ fn spawn_ack(
                 }
             }
         }
-        let _claim_guard = ClaimGuard(claim);
         static SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
+        let _claim_guard = ClaimGuard(claim);
         let semaphore = SEMAPHORE
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(ACK_CONCURRENCY)))
             .clone();
