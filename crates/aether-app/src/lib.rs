@@ -27948,6 +27948,11 @@ async fn node_task(
     {
         *guard = Some(dht.clone());
     }
+    // Identity fingerprint for the signed DHT record's user
+    // data: set before any publish path (push, relay tick) can
+    // run, so search-by-endpoint-id learns it alongside the
+    // push endpoint.
+    node.set_identity_fingerprint(&state.fingerprint);
     // Last call-duration text pushed to the UI (same once-a-second
     // push pattern as the voice timer).
     let mut call_duration_shown = String::new();
@@ -28652,7 +28657,11 @@ async fn node_task(
                     NodeRequest::PublishPush { endpoint } => {
                         // Publish (or clear) our push endpoint in
                         // the signed DHT record; see
-                        // [`Node::publish_push_endpoint`].
+                        // [`Node::publish_push_endpoint`]. Set the
+                        // identity fingerprint first so it rides
+                        // in the same record's user data and
+                        // search-by-endpoint-id can pin it.
+                        node.set_identity_fingerprint(&state.fingerprint);
                         node.publish_push_endpoint(endpoint.as_ref());
                     }
                 }
@@ -33160,9 +33169,16 @@ fn wire_telegram_search(app: &AppWindow, state: &Arc<AppState>) {
                     return;
                 };
                 if let Some(result) = found {
+                    // Carry the fingerprint from the peer's
+                    // endpoint-signed record when they published
+                    // one, so the add pins it and computes the
+                    // safety number exactly like a v2 invite
+                    // (and the push segment, which hangs off the
+                    // fingerprint section, survives too). `None`
+                    // (older record) keeps the v1 behaviour.
                     let invite = aether_p2p::KnownPeerCache::format_invite_with_push(
                         &result.addr,
-                        None,
+                        result.fingerprint.as_deref(),
                         result.push_endpoint.as_ref(),
                     );
                     let id_str = result.endpoint_id.to_string();
@@ -34212,11 +34228,9 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     } else {
         name
     };
-    let parsed = KnownPeerCache::parse_invite_full(invite)
+    let mut parsed = KnownPeerCache::parse_invite_full(invite)
         .map_err(|e| anyhow::anyhow!("invalid invite: {e}"))?;
-    let safety_number = parsed.safety_number_against(&state.fingerprint);
-    let addr = parsed.addr;
-    let peer_id = addr.id.to_string();
+    let peer_id = parsed.addr.id.to_string();
     // Own invite/username (scanning your own QR, testing your
     // own username): the node refuses self-dials, so the
     // contact could only ever sit Queued with a request that
@@ -34224,6 +34238,43 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     if peer_id == state.local_peer_id {
         anyhow::bail!("that invite is your own — share it with the other phone instead");
     }
+    // Bare endpoint id / v1 invite (no fingerprint): best-effort
+    // resolve the peer's endpoint-signed DHT record before
+    // creating the pending contact, so the fingerprint they
+    // published in its user data pins exactly like a v2
+    // invite's `?fp=` (unverified until the safety number is
+    // checked; a changed number still alerts below). Skipped
+    // when a pin already exists (never let a DHT read replace
+    // it on a bare re-add) and when DHT is off; any failure —
+    // offline peer, timeout, older record without the segment —
+    // leaves the add exactly as before, fingerprint exchanged
+    // later in the handshake. Bounded well under the search
+    // UI's lookup timeout so a dead DHT cannot stall the add.
+    if parsed.identity_fingerprint.is_none() && state.expected_fingerprint(&peer_id).is_none() {
+        let dht = state.dht.lock().ok().and_then(|guard| guard.clone());
+        if let Some(dht) = dht {
+            let found = state
+                .runtime
+                .block_on(aether_p2p::search_by_endpoint_id_with_timeout(
+                    &dht,
+                    parsed.addr.id,
+                    Duration::from_secs(5),
+                ));
+            if let Some(found) = found.filter(|found| found.endpoint_id == parsed.addr.id) {
+                if let Some(fingerprint) = found.fingerprint {
+                    info!(
+                        "bare endpoint-id add: fingerprint resolved from signed DHT record for {peer_id}"
+                    );
+                    parsed.identity_fingerprint = Some(fingerprint);
+                }
+                if parsed.push_endpoint.is_none() {
+                    parsed.push_endpoint = found.push_endpoint;
+                }
+            }
+        }
+    }
+    let safety_number = parsed.safety_number_against(&state.fingerprint);
+    let addr = parsed.addr;
     // slice10/R3: username TOFU collision check before the
     // add (pin written only after it succeeds, below); a
     // different fingerprint stops the add with a
@@ -34363,12 +34414,20 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     // Recording first also means a handshake failure here
     // does not lose the request — the retransmit round
     // re-establishes and re-sends until accepted.
-    contact_presence::request_contact(state, &peer_id, conversation_id);
-    // The address is recorded above, so the handshake (and the
-    // identity exchange that precedes it) can start now.
+    // Room scan: persist the pending redeem BEFORE the
+    // contact request fires its deposit trigger, so the very
+    // first sealed Initiate deposit already carries the burn
+    // proof inside its seal. The reverse order deposited a
+    // redeem-less copy first, and deposit suppression then
+    // delayed the redeem-carrying copy while the room's
+    // 10-minute expiry burned down — host stayed Live +
+    // Revoke with no Accept.
     if let Some(room) = &room_invite {
         ephemeral_room_app::send_redeem(state, &peer_id, conversation_id, room);
     }
+    contact_presence::request_contact(state, &peer_id, conversation_id);
+    // The address is recorded above, so the handshake (and the
+    // identity exchange that precedes it) can start now.
     establish_peer_session(state, &peer_id)?;
     // slice10/R3: pin only now that the add succeeded.
     if !tofu_username.is_empty()
