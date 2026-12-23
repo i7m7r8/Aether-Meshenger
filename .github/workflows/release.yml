@@ -6,6 +6,9 @@ permissions:
 concurrency:
   group: release
   cancel-in-progress: false
+# Legacy Kotlin release pipeline: manual only. Rust arm64-v8a
+# release in rust-ci.yml is canonical; auto triggers removed so
+# both pipelines cannot race/clobber the same v* release.
 
 on:
   workflow_dispatch:
