@@ -452,7 +452,7 @@ fn send_frame(state: &AppState, group_id: Uuid, peer_id: &str, frame: SwarmFrame
     )
 }
 
-fn peer_for_member(state: &AppState, group_id: Uuid, member: MemberId) -> Option<String> {
+fn peer_for_member(state: &AppState, group_id: Uuid, member: MemberId) -> String {
     let members = state.session.group_members(group_id).unwrap_or_default();
     peer_id_for_member(member, &members, &state.local_peer_id)
 }
@@ -465,14 +465,14 @@ fn peer_for_member(state: &AppState, group_id: Uuid, member: MemberId) -> Option
 /// a known address + group key, so a bogus expansion-derived
 /// id simply fails to send). Before this, gossip-discovered
 /// members were silently unreachable.
-fn peer_id_for_member(member: MemberId, roster: &[String], me: &str) -> Option<String> {
+fn peer_id_for_member(member: MemberId, roster: &[String], me: &str) -> String {
     if member == member_id(me) {
-        return Some(me.to_string());
+        return me.to_string();
     }
     if let Some(peer) = roster.iter().find(|peer| member_id(peer) == member) {
-        return Some(peer.clone());
+        return peer.clone();
     }
-    Some(hex_encode(&member))
+    hex_encode(&member)
 }
 
 /// slice3 completion: execute queued `append_local` actions.
@@ -511,8 +511,12 @@ fn execute_actions(state: &AppState, group_id: Uuid, actions: Vec<SwarmAction>) 
                 // maintainer backoff instead of retrying every
                 // tick against a peer we cannot reach/key.
                 if member != member_id(&state.local_peer_id)
-                    && let Some(peer) = peer_for_member(state, group_id, member)
-                    && !send_frame(state, group_id, &peer, frame)
+                    && !send_frame(
+                        state,
+                        group_id,
+                        &peer_for_member(state, group_id, member),
+                        frame,
+                    )
                 {
                     let mut guard = lock_registry();
                     if let Some(entry) = guard.get_mut(&group_id.to_string()) {
@@ -524,9 +528,8 @@ fn execute_actions(state: &AppState, group_id: Uuid, actions: Vec<SwarmAction>) 
                 }
             }
             SwarmAction::Dial(member) => {
-                if member != member_id(&state.local_peer_id)
-                    && let Some(peer) = peer_for_member(state, group_id, member)
-                {
+                if member != member_id(&state.local_peer_id) {
+                    let peer = peer_for_member(state, group_id, member);
                     let hello = {
                         let guard = lock_registry();
                         guard
@@ -563,9 +566,8 @@ fn execute_actions(state: &AppState, group_id: Uuid, actions: Vec<SwarmAction>) 
                 // Wake attempt: a sealed Wake frame dials the
                 // member if we have an address; push wakeup is
                 // the existing push layer's job, not duplicated.
-                if let Some(peer) = peer_for_member(state, group_id, member)
-                    && peer != state.local_peer_id
-                {
+                let peer = peer_for_member(state, group_id, member);
+                if peer != state.local_peer_id {
                     send_frame(state, group_id, &peer, SwarmFrame::Wake { device: member });
                 }
             }
@@ -1032,35 +1034,32 @@ fn plan_reconcile(
         if message.author == me {
             continue; // own live row is authoritative
         }
-        match existing {
-            Some(row) => {
-                if let Some(body_ref) = &message.body_ref {
-                    actions.push(ReconcileAction::VerifyRef {
-                        message_id: row.id.clone(),
-                        body_ref: body_ref.clone(),
-                    });
-                } else if message.edited && row.body != message.body {
-                    actions.push(ReconcileAction::UpdateBody {
-                        message_id: row.id.clone(),
-                        body: message.body.clone(),
-                    });
-                }
-            }
-            None => {
-                if message.body_ref.is_some() || no_materialise {
-                    continue;
-                }
-                actions.push(ReconcileAction::Materialise {
-                    commit_id: commit_id.clone(),
-                    author: message.author.clone(),
+        if let Some(row) = existing {
+            if let Some(body_ref) = &message.body_ref {
+                actions.push(ReconcileAction::VerifyRef {
+                    message_id: row.id.clone(),
+                    body_ref: body_ref.clone(),
+                });
+            } else if message.edited && row.body != message.body {
+                actions.push(ReconcileAction::UpdateBody {
+                    message_id: row.id.clone(),
                     body: message.body.clone(),
-                    reply_to: message
-                        .reply_to
-                        .as_deref()
-                        .and_then(|anchor| reverse.get(anchor).copied().map(str::to_string)),
-                    wall_millis: message.wall_millis,
                 });
             }
+        } else {
+            if message.body_ref.is_some() || no_materialise {
+                continue;
+            }
+            actions.push(ReconcileAction::Materialise {
+                commit_id: commit_id.clone(),
+                author: message.author.clone(),
+                body: message.body.clone(),
+                reply_to: message
+                    .reply_to
+                    .as_deref()
+                    .and_then(|anchor| reverse.get(anchor).copied().map(str::to_string)),
+                wall_millis: message.wall_millis,
+            });
         }
     }
     actions
@@ -1522,19 +1521,16 @@ mod tests {
         let me = "aa".repeat(32);
         let roster = vec!["bb".repeat(32)];
         assert_eq!(
-            peer_id_for_member(member_id(&roster[0]), &roster, &me).as_deref(),
-            Some(roster[0].as_str())
+            peer_id_for_member(member_id(&roster[0]), &roster, &me),
+            roster[0]
         );
         // Not in roster: hex endpoint form, still dialable.
         let stranger = "cc".repeat(32);
         assert_eq!(
-            peer_id_for_member(member_id(&stranger), &roster, &me).as_deref(),
-            Some(stranger.as_str())
+            peer_id_for_member(member_id(&stranger), &roster, &me),
+            stranger
         );
-        assert_eq!(
-            peer_id_for_member(member_id(&me), &roster, &me).as_deref(),
-            Some(me.as_str())
-        );
+        assert_eq!(peer_id_for_member(member_id(&me), &roster, &me), me);
     }
 
     #[test]

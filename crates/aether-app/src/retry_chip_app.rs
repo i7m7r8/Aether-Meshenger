@@ -371,16 +371,17 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
             )
         });
         let bn = is_bn(state);
-        let relay_suffix = session_blocker_app::relay_chip_suffix(others[0], bn)
-            .map(|suffix| format!(" · {suffix}"))
-            .unwrap_or_else(|| {
+        let relay_suffix = session_blocker_app::relay_chip_suffix(others[0], bn).map_or_else(
+            || {
                 compact_relay_suffix(
                     crate::relay_forward_app::relay_no_candidate_chip(state, others[0], bn)
                         .as_deref(),
                     "",
                     bn,
                 )
-            });
+            },
+            |suffix| format!(" · {suffix}"),
+        );
         if pending {
             let blocker = session_blocker_app::SessionBlocker::ContactPending;
             return format!(

@@ -593,7 +593,9 @@ fn own_capability(
 pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
     let consent = consent(state);
     let tier = volunteer_tier(state, consent);
-    let relay_consent = if tier != VolunteerTier::Off {
+    let relay_consent = if tier == VolunteerTier::Off {
+        RelayConsent::default()
+    } else {
         let blocked: std::collections::HashSet<iroh::EndpointId> = state
             .store
             .list_contacts()
@@ -611,8 +613,6 @@ pub fn apply_consent(state: &AppState) -> Vec<(iroh::EndpointId, Vec<u8>)> {
         consent.allow_on_metered = tier == VolunteerTier::Signalling;
         consent.blocked = blocked;
         consent
-    } else {
-        RelayConsent::default()
     };
     let Ok(mut guard) = state.relay_forward.lock() else {
         return Vec::new();
@@ -2467,28 +2467,26 @@ async fn handle_client_control(
                         .last_bootstrap_invite_millis
                         .insert(initiator_id.clone(), now);
                 }
-                if !guard.sessions.contains_key(&hex_encode(&session_id.0)) {
-                    guard.sessions.insert(
-                        hex_encode(&session_id.0),
-                        RelaySession {
-                            relay,
-                            remote: initiator,
-                            we_initiated: false,
-                            bound: false,
-                            next_seq: 0,
-                            queued_payloads: Vec::new(),
-                            created_millis: now_millis(),
-                            message_id: None,
-                            outcome_recorded: false,
-                            purpose: if features.calls {
-                                RelayPurpose::CallMedia
-                            } else {
-                                RelayPurpose::Messaging
-                            },
-                            peer_session: None,
+                guard
+                    .sessions
+                    .entry(hex_encode(&session_id.0))
+                    .or_insert_with(|| RelaySession {
+                        relay,
+                        remote: initiator,
+                        we_initiated: false,
+                        bound: false,
+                        next_seq: 0,
+                        queued_payloads: Vec::new(),
+                        created_millis: now_millis(),
+                        message_id: None,
+                        outcome_recorded: false,
+                        purpose: if features.calls {
+                            RelayPurpose::CallMedia
+                        } else {
+                            RelayPurpose::Messaging
                         },
-                    );
-                }
+                        peer_session: None,
+                    });
                 // accept_frame_for (not the static accept_frame)
                 // records the pending session on the client, so
                 // the relay's Bound is recognised as ours by
@@ -2860,21 +2858,20 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
                     .lock()
                     .ok()
                     .and_then(|guard| guard.discovery.clone());
-                match existing {
-                    Some(responder) => Some(responder),
-                    None => {
-                        let secret = crate::rendezvous_app::endpoint_secret(&state.store_key);
-                        match RelayDiscoveryResponder::start(&secret).await {
-                            Ok(responder) => {
-                                if let Ok(mut guard) = state.relay_forward.lock() {
-                                    guard.discovery = Some(Arc::clone(&responder));
-                                }
-                                Some(responder)
+                if let Some(responder) = existing {
+                    Some(responder)
+                } else {
+                    let secret = crate::rendezvous_app::endpoint_secret(&state.store_key);
+                    match RelayDiscoveryResponder::start(&secret).await {
+                        Ok(responder) => {
+                            if let Ok(mut guard) = state.relay_forward.lock() {
+                                guard.discovery = Some(Arc::clone(&responder));
                             }
-                            Err(e) => {
-                                warn!("relay discovery responder failed to start: {e}");
-                                None
-                            }
+                            Some(responder)
+                        }
+                        Err(e) => {
+                            warn!("relay discovery responder failed to start: {e}");
+                            None
                         }
                     }
                 }

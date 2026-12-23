@@ -952,14 +952,14 @@ fn send_ranges_verified(
         // slice9 falsify: re-check the gate entry after the
         // (slow) verify, before the header moves — a pause/
         // cancel during hashing must not emit header+chunks.
-        if let Some(gate_peer) = &gate_entry_peer {
-            if !matches!(
+        if let Some(gate_peer) = &gate_entry_peer
+            && !matches!(
                 get_peer(&state, transfer_id, gate_peer),
                 Some(current) if current.phase == Phase::Active
-            ) {
-                info!("transfer {transfer_id} serve stopped before header (paused/cancelled)");
-                return;
-            }
+            )
+        {
+            info!("transfer {transfer_id} serve stopped before header (paused/cancelled)");
+            return;
         }
         let Some(addr) = state.peer_addr(&peer_id) else {
             return;
@@ -988,14 +988,14 @@ fn send_ranges_verified(
             for chunk_index in range.start..=range.end {
                 // slice9: outgoing pause/cancel in bubble
                 // stops the resend between chunks.
-                if let Some(gate_peer) = &gate_entry_peer {
-                    if !matches!(
+                if let Some(gate_peer) = &gate_entry_peer
+                    && !matches!(
                         get_peer(&state, transfer_id, gate_peer),
                         Some(current) if current.phase == Phase::Active
-                    ) {
-                        info!("transfer {transfer_id} resend stopped (paused/cancelled)");
-                        return;
-                    }
+                    )
+                {
+                    info!("transfer {transfer_id} resend stopped (paused/cancelled)");
+                    return;
                 }
                 let offset = u64::from(chunk_index) * crate::FILE_CHUNK_BYTES as u64;
                 let remaining = header.size_bytes.saturating_sub(offset);
@@ -1057,7 +1057,7 @@ fn send_ranges_verified(
 
 /// Sender side: resend exactly the missing chunks from
 /// the local file, header first. Runs on a worker thread.
-fn resend_missing(state: Arc<AppState>, entry: WaitingTransfer, missing: Vec<ChunkRange>) {
+fn resend_missing(state: Arc<AppState>, entry: &WaitingTransfer, missing: Vec<ChunkRange>) {
     let Some(path) = entry.local_path.clone() else {
         warn!(
             "transfer {} resume: no local source file recorded",
@@ -1066,7 +1066,7 @@ fn resend_missing(state: Arc<AppState>, entry: WaitingTransfer, missing: Vec<Chu
         // slice9: honest failure, never silent waiting.
         send_control(
             &state,
-            &entry,
+            entry,
             &TransferControl::End {
                 transfer_id: entry.offer.transfer_id,
                 reason: TransferEndReason::Other("source file missing".to_string()),
@@ -1076,7 +1076,7 @@ fn resend_missing(state: Arc<AppState>, entry: WaitingTransfer, missing: Vec<Chu
         settle_outgoing(&state, entry.offer.transfer_id, true);
         return;
     };
-    let header = header_for(&entry);
+    let header = header_for(entry);
     let fail = TransferControl::End {
         transfer_id: entry.offer.transfer_id,
         reason: TransferEndReason::HashMismatch,
@@ -1704,7 +1704,7 @@ fn handle_accept_resume(
         remove_peer(state, transfer_id, peer);
         settle_outgoing(state, transfer_id, false);
     } else {
-        resend_missing(state.clone(), entry, missing);
+        resend_missing(state.clone(), &entry, missing);
     }
 }
 
@@ -2192,7 +2192,7 @@ fn act_blocking(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str
                             start: 0,
                             end: entry.offer.total_chunks.saturating_sub(1),
                         }];
-                        resend_missing(state.clone(), entry, all);
+                        resend_missing(state.clone(), &entry, all);
                     }
                 }
             }
@@ -2390,7 +2390,7 @@ pub fn storage_room_for(state: &AppState, size_bytes: u64) -> bool {
         // are only read when it returns 0.
         unsafe {
             let mut stat: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(path.as_ptr(), &mut stat) == 0 {
+            if libc::statvfs(path.as_ptr(), &raw mut stat) == 0 {
                 let free = u128::from(stat.f_bavail).saturating_mul(u128::from(stat.f_frsize));
                 return free >= u128::from(size_bytes.saturating_add(16 * 1024 * 1024));
             }

@@ -250,10 +250,10 @@ pub(crate) enum StringKey {
     ConnPeerOffline,
     #[cfg(test)]
     ConnOnline,
-    QueueLocal,
-    QueueMailbox,
-    QueueRelay,
-    QueueWaitingTitle,
+    Local,
+    Mailbox,
+    Relay,
+    WaitingTitle,
     #[cfg(test)]
     EmptyStories,
     #[cfg(test)]
@@ -274,10 +274,10 @@ impl StringKey {
             Self::ConnDhtUnreachable => "conn-dht-unreachable",
             Self::ConnPeerOffline => "conn-peer-offline",
             Self::ConnOnline => "conn-online",
-            Self::QueueLocal => "queue-local",
-            Self::QueueMailbox => "queue-mailbox",
-            Self::QueueRelay => "queue-relay",
-            Self::QueueWaitingTitle => "queue-waiting-title",
+            Self::Local => "queue-local",
+            Self::Mailbox => "queue-mailbox",
+            Self::Relay => "queue-relay",
+            Self::WaitingTitle => "queue-waiting-title",
             Self::EmptyStories => "empty-stories",
             Self::EmptyStoriesHint => "empty-stories-hint",
             Self::EmptyCallsAction => "empty-calls-action",
@@ -292,10 +292,10 @@ impl StringKey {
         Self::ConnDhtUnreachable,
         Self::ConnPeerOffline,
         Self::ConnOnline,
-        Self::QueueLocal,
-        Self::QueueMailbox,
-        Self::QueueRelay,
-        Self::QueueWaitingTitle,
+        Self::Local,
+        Self::Mailbox,
+        Self::Relay,
+        Self::WaitingTitle,
         Self::EmptyStories,
         Self::EmptyStoriesHint,
         Self::EmptyCallsAction,
@@ -324,10 +324,10 @@ pub(crate) const fn localized(key: StringKey, bn: bool) -> &'static str {
         ),
         #[cfg(test)]
         StringKey::ConnOnline => ("● Online", "● অনলাইন"),
-        StringKey::QueueLocal => ("{n} waiting on this device", "{n}টি এই ডিভাইসে অপেক্ষমাণ"),
-        StringKey::QueueMailbox => ("{n} on DHT mailbox", "{n}টি DHT mailbox-এ"),
-        StringKey::QueueRelay => ("{n} waiting for peer relay", "{n}টি পিয়ার রিলের অপেক্ষায়"),
-        StringKey::QueueWaitingTitle => ("Waiting to send", "পাঠানোর অপেক্ষায়"),
+        StringKey::Local => ("{n} waiting on this device", "{n}টি এই ডিভাইসে অপেক্ষমাণ"),
+        StringKey::Mailbox => ("{n} on DHT mailbox", "{n}টি DHT mailbox-এ"),
+        StringKey::Relay => ("{n} waiting for peer relay", "{n}টি পিয়ার রিলের অপেক্ষায়"),
+        StringKey::WaitingTitle => ("Waiting to send", "পাঠানোর অপেক্ষায়"),
         #[cfg(test)]
         StringKey::EmptyStories => ("No stories yet", "এখনো কোনো স্টোরি নেই"),
         #[cfg(test)]
@@ -506,8 +506,10 @@ impl UiError {
     /// Whether retrying the same operation can plausibly help.
     pub(crate) const fn retryable(&self) -> bool {
         match self {
-            Self::DeviceOffline | Self::DhtUnreachable | Self::PeerOffline => true,
-            Self::NoCandidate
+            Self::DeviceOffline
+            | Self::DhtUnreachable
+            | Self::PeerOffline
+            | Self::NoCandidate
             | Self::IdentityDialFailed
             | Self::HandshakeDialFailed
             | Self::RelayNoCandidate
@@ -551,8 +553,8 @@ impl UiError {
     pub(crate) const fn action(&self) -> UiAction {
         match self {
             Self::DeviceOffline | Self::DhtUnreachable => UiAction::CheckConnection,
-            Self::PeerOffline => UiAction::WaitForPeer,
-            Self::HandshakeWaiting
+            Self::PeerOffline
+            | Self::HandshakeWaiting
             | Self::IdentityWaiting
             | Self::ContactPending
             | Self::DepositPublishing
@@ -923,35 +925,35 @@ impl QueueCounts {
             parts.push(plural(
                 bn,
                 self.local,
-                localized(StringKey::QueueLocal, false),
-                localized(StringKey::QueueLocal, false),
-                localized(StringKey::QueueLocal, true),
-                localized(StringKey::QueueLocal, true),
+                localized(StringKey::Local, false),
+                localized(StringKey::Local, false),
+                localized(StringKey::Local, true),
+                localized(StringKey::Local, true),
             ));
         }
         if self.mailbox > 0 {
             parts.push(plural(
                 bn,
                 self.mailbox,
-                localized(StringKey::QueueMailbox, false),
-                localized(StringKey::QueueMailbox, false),
-                localized(StringKey::QueueMailbox, true),
-                localized(StringKey::QueueMailbox, true),
+                localized(StringKey::Mailbox, false),
+                localized(StringKey::Mailbox, false),
+                localized(StringKey::Mailbox, true),
+                localized(StringKey::Mailbox, true),
             ));
         }
         if self.relay > 0 {
             parts.push(plural(
                 bn,
                 self.relay,
-                localized(StringKey::QueueRelay, false),
-                localized(StringKey::QueueRelay, false),
-                localized(StringKey::QueueRelay, true),
-                localized(StringKey::QueueRelay, true),
+                localized(StringKey::Relay, false),
+                localized(StringKey::Relay, false),
+                localized(StringKey::Relay, true),
+                localized(StringKey::Relay, true),
             ));
         }
         format!(
             "{}: {}",
-            localized(StringKey::QueueWaitingTitle, bn),
+            localized(StringKey::WaitingTitle, bn),
             parts.join(" · ")
         )
     }

@@ -4003,9 +4003,10 @@ pub fn handle_frame(
                 // only when every tagged index arrived. A
                 // short bundle stays visibly incomplete
                 // (catch-up owes the missing domains).
-                match bundle_end(load_bundle_progress(state), bundle_id) {
-                    Some(progress) => save_bundle_progress(state, &progress),
-                    None => warn!("bundle end for unknown bundle {bundle_id}; ignored"),
+                if let Some(progress) = bundle_end(load_bundle_progress(state), bundle_id) {
+                    save_bundle_progress(state, &progress);
+                } else {
+                    warn!("bundle end for unknown bundle {bundle_id}; ignored");
                 }
             }
             refresh_ui(state, weak);

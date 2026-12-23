@@ -536,18 +536,14 @@ pub fn status_text(state: &AppState) -> (String, String) {
     // The rendezvous lifecycle's own honest status line rides
     // along: "rendezvous off / DHT failed to start / ..." is
     // exactly what Settings must not hide behind prekey counts.
-    let (rendezvous, username_age_mins) = state
-        .rendezvous
-        .lock()
-        .map(|guard| {
-            // Username claim age from its last successful
-            // publish, so Settings never implies a fresher
-            // claim than the DHT actually holds.
-            let age = (guard.last_username_publish_millis > 0)
-                .then(|| now.saturating_sub(guard.last_username_publish_millis) / 60_000);
-            (guard.status().to_string(), age)
-        })
-        .unwrap_or_default();
+    let (rendezvous, username_age_mins) = state.rendezvous.lock().map_or_default(|guard| {
+        // Username claim age from its last successful
+        // publish, so Settings never implies a fresher
+        // claim than the DHT actually holds.
+        let age = (guard.last_username_publish_millis > 0)
+            .then(|| now.saturating_sub(guard.last_username_publish_millis) / 60_000);
+        (guard.status().to_string(), age)
+    });
     if rendezvous.is_empty() && username_age_mins.is_none() {
         return (en, bn);
     }
@@ -864,7 +860,7 @@ fn merge_refresh_peers(
 /// advertisement is published: bundles move only over the
 /// live direct connection.
 #[expect(clippy::too_many_lines)] // one cohesive announce/refresh cycle
-pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
+pub fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     // Jittered per device, capped at the announce invariant:
     // +10% jitter must never stretch past 30 minutes.
     let seed = jitter_seed(state);
@@ -1277,15 +1273,14 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
             // refresh-only cycles by the routing warm.
             if due { announce_ok } else { warm_ok }
         };
-        let success = match tokio::time::timeout(CYCLE_TIMEOUT, cycle).await {
-            Ok(ok) => ok,
-            Err(_) => {
-                warn!(
-                    "rendezvous cycle timed out after {}s; counting as failed",
-                    CYCLE_TIMEOUT.as_secs()
-                );
-                false
-            }
+        let success = if let Ok(ok) = tokio::time::timeout(CYCLE_TIMEOUT, cycle).await {
+            ok
+        } else {
+            warn!(
+                "rendezvous cycle timed out after {}s; counting as failed",
+                CYCLE_TIMEOUT.as_secs()
+            );
+            false
         };
         // Rebuild watchdog: an unbroken run of failed cycles
         // drops the client so the next tick rebuilds it

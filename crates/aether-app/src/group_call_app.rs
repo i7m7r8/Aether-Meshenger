@@ -1316,9 +1316,10 @@ impl GroupCallManager {
         // away) inject/forward media under their source
         // tag, and the pipeline's old leg-peer bypass let
         // an excluded neighbour do the same.
-        self.session
-            .as_ref()
-            .map_or_else(Vec::new, |session| session.media_source_peer_ids())
+        self.session.as_ref().map_or_else(
+            Vec::new,
+            aether_media::GroupCallSession::media_source_peer_ids,
+        )
     }
 
     /// Local authorship announcement as a distribution frame
@@ -2067,7 +2068,7 @@ impl GroupCallManager {
             // ride the tile/snapshot fields for slice7 UI).
             match participant.presence {
                 ParticipantPresence::SteppedAway => {
-                    line.push_str(label(" · stepped away", " · সরে গেছেন"))
+                    line.push_str(label(" · stepped away", " · সরে গেছেন"));
                 }
                 ParticipantPresence::Detached => line.push_str(label(" · detached", " · বিচ্ছিন্ন")),
                 ParticipantPresence::Active => {}
@@ -4309,7 +4310,7 @@ async fn teardown_failed_hosted_group(
     call_id: Uuid,
     fork_seed: &[(String, Vec<String>)],
     reached: &[String],
-    previous_pipeline: &Option<Arc<aether_media::MediaPipeline>>,
+    previous_pipeline: Option<&Arc<aether_media::MediaPipeline>>,
     keep_one_to_one: bool,
 ) {
     let current_pipeline = state
@@ -4371,7 +4372,7 @@ async fn teardown_failed_hosted_group(
         }
         let taken = guard.take();
         if plan.restore_previous_pipeline {
-            guard.clone_from(previous_pipeline);
+            *guard = previous_pipeline.cloned();
         } else if !plan.stop_current_pipeline {
             guard.clone_from(&taken);
         }
@@ -4658,7 +4659,7 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                &previous_pipeline,
+                previous_pipeline.as_ref(),
                 false,
             )
             .await;
@@ -4706,7 +4707,7 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                &previous_pipeline,
+                previous_pipeline.as_ref(),
                 false,
             )
             .await;
@@ -4864,7 +4865,7 @@ pub fn host_escalated_group(
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                &previous_pipeline,
+                previous_pipeline.as_ref(),
                 true,
             )
             .await;
@@ -4919,7 +4920,7 @@ pub fn host_escalated_group(
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                &previous_pipeline,
+                previous_pipeline.as_ref(),
                 true,
             )
             .await;
@@ -7218,7 +7219,9 @@ pub fn issue_moderation_order(state: &Arc<AppState>, order: ModerationOrder) -> 
             .session()
             .map(|s| s.local_id().to_string())
             .ok_or_else(|| "No group call is live.".to_string())?;
-        let call_id = manager.session().map_or(Uuid::nil(), |s| s.id());
+        let call_id = manager
+            .session()
+            .map_or(Uuid::nil(), aether_media::GroupCallSession::id);
         let event = manager.apply_signal(
             &local_id,
             &GroupCallSignal::Moderation {
@@ -7279,7 +7282,8 @@ pub fn issue_moderation_order(state: &Arc<AppState>, order: ModerationOrder) -> 
         arm_relay_tree(state);
         // Tree repair after removal.
         let kind = state.group_call.lock().map_or(GroupCallKind::Audio, |m| {
-            m.session().map_or(GroupCallKind::Audio, |s| s.kind())
+            m.session()
+                .map_or(GroupCallKind::Audio, aether_media::GroupCallSession::kind)
         });
         let state_for_work = state.clone();
         state.runtime.spawn(async move {

@@ -716,16 +716,17 @@ async fn publish_queued_inner(
     }
     let dht: aether_p2p::SharedDhtStore = match injected_store {
         Some(store) => store,
-        None => match rendezvous_app::dht_client(state) {
-            Some(client) => Arc::new(client),
-            None => {
+        None => {
+            if let Some(client) = rendezvous_app::dht_client(state) {
+                Arc::new(client)
+            } else {
                 warn!(
                     "dht mailbox deposit {} for {peer_id} not started: rendezvous DHT client unavailable",
                     message.id
                 );
                 return false;
             }
-        },
+        }
     };
     // Wake in parallel with the deposit, not only after
     // it: push delivery (GMS/distributor) is often slower

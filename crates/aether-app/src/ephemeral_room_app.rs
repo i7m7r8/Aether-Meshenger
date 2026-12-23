@@ -141,13 +141,14 @@ fn queue_redeem_once(
 ) -> bool {
     let addr = match state.peer_addr(peer_id) {
         Some(addr) => addr,
-        None => match peer_id.parse::<iroh::EndpointId>() {
-            Ok(id) => iroh::EndpointAddr::new(id),
-            Err(_) => {
+        None => {
+            if let Ok(id) = peer_id.parse::<iroh::EndpointId>() {
+                iroh::EndpointAddr::new(id)
+            } else {
                 warn!("ephemeral room redeem for {peer_id}: not a valid peer id");
                 return false;
             }
-        },
+        }
     };
     if state
         .node_tx
@@ -275,8 +276,7 @@ static ACTIVE_REDEEM_WATCHERS: Mutex<Option<std::collections::HashSet<Uuid>>> = 
 fn claim_redeem_watcher(room_id: Uuid) -> bool {
     ACTIVE_REDEEM_WATCHERS
         .lock()
-        .map(|mut guard| guard.get_or_insert_with(Default::default).insert(room_id))
-        .unwrap_or(false)
+        .is_ok_and(|mut guard| guard.get_or_insert_with(Default::default).insert(room_id))
 }
 
 fn release_redeem_watcher(room_id: Uuid) {
@@ -439,13 +439,14 @@ pub fn send_redeem(
             queue_redeem_once(state, peer_id, conversation_id, &custom);
         }
     }
-    match state.arc_self() {
-        Some(state) => spawn_redeem_watcher(state, pending),
+    if let Some(state) = state.arc_self() {
+        spawn_redeem_watcher(state, pending);
+    } else {
         // Persisted above: the node tick's resume round owns
         // it from here, so this is no longer a dead end.
-        None => warn!(
+        warn!(
             "ephemeral room redeem for {peer_id}: no owning Arc, watcher deferred to resume tick"
-        ),
+        );
     }
 }
 
@@ -461,7 +462,7 @@ pub fn handle_frame(
 }
 
 /// Background form (mailbox ingest with no live window):
-/// burn + PendingIncoming + notification run from stored
+/// burn + `PendingIncoming` + notification run from stored
 /// state; only the repaint is skipped. A redeemed room
 /// must surface its Accept surface even when the deposit
 /// is fetched before any UI exists.
@@ -588,8 +589,7 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
             let peer_id = record
                 .redeemed_by
                 .as_deref()
-                .map(|peer| state.session.canonical_identity(peer))
-                .unwrap_or_default();
+                .map_or_default(|peer| state.session.canonical_identity(peer));
             let contact_state = record.redeemed_by.as_deref().and_then(|peer| {
                 state
                     .contact_book

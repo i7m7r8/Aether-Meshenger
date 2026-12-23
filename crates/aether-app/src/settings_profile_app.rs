@@ -1593,46 +1593,43 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         let Some(app) = weak.upgrade() else { return };
         let mut settings = call_settings(&state_clone);
         settings.account_paused = paused;
-        match save_call_settings(&state_clone, &settings) {
-            Err(e) => {
-                warn!("account pause save failed: {e}");
-                // Revert the switch to the stored value.
-                refresh_profile_ui(&app, &state_clone);
-                set_error(
-                    &app,
-                    &state_clone,
-                    "Account pause could not be saved.",
-                    "অ্যাকাউন্ট বিরতি সংরক্ষণ করা যায়নি।",
-                );
-            }
-            Ok(()) => {
-                app.set_account_paused(paused);
-                // Tell accepted contacts we went offline / are back
-                // through the ordinary presence channel.
-                crate::contact_presence::send_presence_heartbeats_to(
-                    &state_clone,
-                    &accepted_peers(&state_clone),
-                    if paused {
-                        aether_messaging::presence::PresenceState::Offline
-                    } else {
-                        crate::contact_presence::current_presence_state()
-                    },
-                );
-                set_status(
-                    &app,
-                    &state_clone,
-                    if paused {
-                        "Account paused. You appear offline and calls are refused."
-                    } else {
-                        "Account resumed."
-                    },
-                    if paused {
-                        "অ্যাকাউন্ট বিরত আছে। আপনি অফলাইন দেখাচ্ছেন এবং কল প্রত্যাখ্যান করা হচ্ছে।"
-                    } else {
-                        "অ্যাকাউন্ট আবার চালু হয়েছে।"
-                    },
-                );
-            }
+        if let Err(e) = save_call_settings(&state_clone, &settings) {
+            warn!("account pause save failed: {e}");
+            // Revert the switch to the stored value.
+            refresh_profile_ui(&app, &state_clone);
+            set_error(
+                &app,
+                &state_clone,
+                "Account pause could not be saved.",
+                "অ্যাকাউন্ট বিরতি সংরক্ষণ করা যায়নি।",
+            );
+        } else {
+            app.set_account_paused(paused);
+            // Tell accepted contacts we went offline / are back
+            // through the ordinary presence channel.
+            crate::contact_presence::send_presence_heartbeats_to(
+                &state_clone,
+                &accepted_peers(&state_clone),
+                if paused {
+                    aether_messaging::presence::PresenceState::Offline
+                } else {
+                    crate::contact_presence::current_presence_state()
+                },
+            );
+            set_status(
+                &app,
+                &state_clone,
+                if paused {
+                    "Account paused. You appear offline and calls are refused."
+                } else {
+                    "Account resumed."
+                },
+                if paused {
+                    "অ্যাকাউন্ট বিরত আছে। আপনি অফলাইন দেখাচ্ছেন এবং কল প্রত্যাখ্যান করা হচ্ছে।"
+                } else {
+                    "অ্যাকাউন্ট আবার চালু হয়েছে।"
+                },
+            );
         }
     });
 

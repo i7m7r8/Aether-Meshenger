@@ -226,10 +226,10 @@ static PUSH_NATIVES_REGISTERED: std::sync::atomic::AtomicBool =
 /// on load, and every save deletes any leftover.
 #[must_use]
 pub fn new_push_manager(
-    store: Arc<aether_store::Store>,
+    store: &Arc<aether_store::Store>,
     data_dir: &std::path::Path,
 ) -> PushManager {
-    let state = crate::load_push_state(&store, data_dir);
+    let state = crate::load_push_state(store, data_dir);
     let data_dir = data_dir.to_path_buf();
     let store_for_save = store.clone();
     let manager = PushManager::new_with_state(
@@ -597,6 +597,13 @@ pub fn should_exchange_endpoint(exchange_setting_on: bool, has_endpoint: bool) -
 /// distributor uninstall / silent unregister heals without a
 /// restart or a manual Settings tap. Desktop has no
 /// distributor, so it registers once (a log line) and stops.
+#[cfg_attr(
+    not(target_os = "android"),
+    expect(
+        clippy::unused_async,
+        reason = "the Android body awaits in its retry loop; only the desktop body is await-free"
+    )
+)]
 async fn push_registration_supervisor(state: &Arc<AppState>) {
     #[cfg(not(target_os = "android"))]
     {
@@ -2572,7 +2579,7 @@ fn android_incoming_call_channel_can_alert() -> bool {
 }
 
 /// Whether the contact-request channel is still at high
-/// importance, so a PendingIncoming request heads-up instead
+/// importance, so a `PendingIncoming` request heads-up instead
 /// of sitting silently in the shade. Desktop: always true.
 fn android_contact_request_channel_can_alert() -> bool {
     android_push_bool_or("contactRequestChannelCanAlert", true)

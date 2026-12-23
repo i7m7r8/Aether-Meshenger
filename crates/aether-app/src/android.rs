@@ -5313,6 +5313,10 @@ pub fn apply_default_call_route(video: bool) -> Option<&'static str> {
 /// Desktop: no Android route to apply.
 #[cfg(not(target_os = "android"))]
 #[must_use]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "desktop stub must match the Android signature, where applying the route can fail and returns None"
+)]
 pub fn apply_default_call_route(video: bool) -> Option<&'static str> {
     Some(if video { "speaker" } else { "earpiece" })
 }

@@ -2230,23 +2230,20 @@ fn set_sni_line(app: &AppWindow, text: SharedString, is_error: bool) {
 /// the SNI override into the Mesh VPN block, preserving
 /// any unsaved proxy-link or SNI edit.
 fn apply_exit_settings_ui(app: &AppWindow, state: &AppState, exit_error: Option<&str>) {
-    let (persisted, persisted_sni) = match state.extra_settings.lock() {
-        Ok(extra) => {
-            app.set_mesh_use_exit(extra.use_exit_node);
-            app.set_mesh_exit_volunteer(extra.volunteer_exit);
-            (extra.proxy_link.clone(), extra.proxy_sni.clone())
-        }
-        Err(_) => {
-            // Poisoned settings lock: leave the toggles as
-            // they are and say so, instead of silently
-            // presenting stale state as current.
-            let en = "Exit settings problem: settings lock poisoned";
-            let bn = "এক্সিট সেটিংসের সমস্যা: সেটিংস লক নষ্ট";
-            let text = SharedString::from(tr(state, en, bn).to_string());
-            set_proxy_link_line(app, text.clone(), true);
-            set_sni_line(app, text, true);
-            return;
-        }
+    let (persisted, persisted_sni) = if let Ok(extra) = state.extra_settings.lock() {
+        app.set_mesh_use_exit(extra.use_exit_node);
+        app.set_mesh_exit_volunteer(extra.volunteer_exit);
+        (extra.proxy_link.clone(), extra.proxy_sni.clone())
+    } else {
+        // Poisoned settings lock: leave the toggles as
+        // they are and say so, instead of silently
+        // presenting stale state as current.
+        let en = "Exit settings problem: settings lock poisoned";
+        let bn = "এক্সিট সেটিংসের সমস্যা: সেটিংস লক নষ্ট";
+        let text = SharedString::from(tr(state, en, bn).to_string());
+        set_proxy_link_line(app, text.clone(), true);
+        set_sni_line(app, text, true);
+        return;
     };
     let field = app.get_mesh_proxy_link().to_string();
     let last_applied = LAST_APPLIED_PROXY_LINK
@@ -2333,12 +2330,11 @@ fn update_exit_settings(
     field: SettingsField,
     apply: impl FnOnce(&mut ExtraSettings) -> Option<bool>,
 ) {
-    let mut extra = match state.extra_settings.lock() {
-        Ok(guard) => guard.clone(),
-        Err(_) => {
-            report_settings_failure(weak, state, field, "settings lock poisoned");
-            return;
-        }
+    let mut extra = if let Ok(guard) = state.extra_settings.lock() {
+        guard.clone()
+    } else {
+        report_settings_failure(weak, state, field, "settings lock poisoned");
+        return;
     };
     let Some(route_changed) = apply(&mut extra) else {
         return;
@@ -2348,12 +2344,11 @@ fn update_exit_settings(
         report_settings_failure(weak, state, field, &error.to_string());
         return;
     }
-    match state.extra_settings.lock() {
-        Ok(mut guard) => *guard = extra,
-        Err(_) => {
-            report_settings_failure(weak, state, field, "settings lock poisoned");
-            return;
-        }
+    if let Ok(mut guard) = state.extra_settings.lock() {
+        *guard = extra;
+    } else {
+        report_settings_failure(weak, state, field, "settings lock poisoned");
+        return;
     }
     settings_changed(weak, state, route_changed);
 }
@@ -2578,8 +2573,8 @@ fn restart_from_ui(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>) {
     }
 }
 
-fn fail(generation: u64, en: String, bn: String) {
-    if set_phase_if_current(generation, MeshVpnPhase::Failed(en.clone(), bn)) {
+fn fail(generation: u64, en: &str, bn: String) {
+    if set_phase_if_current(generation, MeshVpnPhase::Failed(en.to_string(), bn)) {
         warn!("mesh VPN start failed: {en}");
     }
 }
@@ -2613,7 +2608,7 @@ fn apply_consent_gate(
         MeshVpnPhase::Starting
     };
     if let MeshVpnPhase::Failed(en, bn) = phase {
-        fail(generation, en, bn);
+        fail(generation, &en, bn);
         false
     } else {
         set_phase_if_current(generation, phase)
@@ -2642,7 +2637,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
         Err(error) => {
             fail(
                 generation,
-                format!("Mesh VPN not started: {error}"),
+                &format!("Mesh VPN not started: {error}"),
                 format!("মেশ VPN চালু হয়নি: {error}"),
             );
             return;
@@ -2652,8 +2647,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
     if routable.is_empty() {
         fail(
             generation,
-            "Mesh VPN not started: no accepted contact has a completed session yet. Message a contact first, then start Mesh VPN on both phones."
-                .to_string(),
+            "Mesh VPN not started: no accepted contact has a completed session yet. Message a contact first, then start Mesh VPN on both phones.",
             "মেশ VPN চালু হয়নি: কোনো গৃহীত যোগাযোগের সঙ্গে এখনো সম্পূর্ণ সেশন নেই। আগে কোনো যোগাযোগকে বার্তা পাঠান, তারপর দুই ফোনেই মেশ VPN চালু করুন।"
                 .to_string(),
         );
@@ -2686,8 +2680,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
     if !drained {
         fail(
             generation,
-            "Mesh VPN not started: the previous Android VPN interface did not close. Tap Stop, wait a moment, then Start again."
-                .to_string(),
+            "Mesh VPN not started: the previous Android VPN interface did not close. Tap Stop, wait a moment, then Start again.",
             "মেশ VPN চালু হয়নি: আগের Android VPN ইন্টারফেস বন্ধ হয়নি। বন্ধ করুন চেপে কিছুক্ষণ অপেক্ষা করে আবার চালু করুন।"
                 .to_string(),
         );
@@ -2703,8 +2696,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
             if !wait_for_consent(generation) {
                 fail(
                     generation,
-                    "Mesh VPN not started: Android VPN consent was not granted. Tap Start and approve the system dialog."
-                        .to_string(),
+                    "Mesh VPN not started: Android VPN consent was not granted. Tap Start and approve the system dialog.",
                     "মেশ VPN চালু হয়নি: Android VPN অনুমতি দেওয়া হয়নি। চালু করুন চেপে সিস্টেম ডায়ালগে অনুমতি দিন।"
                         .to_string(),
                 );
@@ -2722,10 +2714,8 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
                 MeshVpnServiceStart::ConsentRequested | MeshVpnServiceStart::Unavailable => {
                     fail(
                         generation,
-                        "Mesh VPN not started: Android would not start the VPN service after consent."
-                            .to_string(),
-                        "মেশ VPN চালু হয়নি: অনুমতির পরও Android VPN সার্ভিস চালু করেনি।"
-                            .to_string(),
+                        "Mesh VPN not started: Android would not start the VPN service after consent.",
+                        "মেশ VPN চালু হয়নি: অনুমতির পরও Android VPN সার্ভিস চালু করেনি।".to_string(),
                     );
                     return;
                 }
@@ -2768,8 +2758,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
         }
         fail(
             generation,
-            "Mesh VPN not started: Android did not establish the TUN interface (consent may have been revoked)."
-                .to_string(),
+            "Mesh VPN not started: Android did not establish the TUN interface (consent may have been revoked).",
             "মেশ VPN চালু হয়নি: Android TUN ইন্টারফেস তৈরি করেনি (অনুমতি তুলে নেওয়া হয়ে থাকতে পারে)।"
                 .to_string(),
         );
@@ -2807,8 +2796,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
                 let _ = crate::android::stop_mesh_vpn_service();
                 fail(
                     generation,
-                    "Mesh VPN not started: Android replaced the TUN interface during start (consent may have been revoked). Tap Start to try again."
-                        .to_string(),
+                    "Mesh VPN not started: Android replaced the TUN interface during start (consent may have been revoked). Tap Start to try again.",
                     "মেশ VPN চালু হয়নি: চালু হওয়ার সময় Android TUN ইন্টারফেস বদলে দিয়েছে (অনুমতি তুলে নেওয়া হয়ে থাকতে পারে)। আবার চেষ্টা করতে চালু করুন চাপুন।"
                         .to_string(),
                 );
@@ -2835,7 +2823,7 @@ fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u
             }
             fail(
                 generation,
-                format!("Mesh VPN not started: {error}"),
+                &format!("Mesh VPN not started: {error}"),
                 format!("মেশ VPN চালু হয়নি: {error}"),
             );
         }

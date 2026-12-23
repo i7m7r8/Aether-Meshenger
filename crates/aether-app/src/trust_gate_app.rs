@@ -865,7 +865,7 @@ pub fn fanout_targets_checked(
             info!(
                 "fan-out to {peer_id} secondary devices held pending revocation fetch-verify (primary copy only)"
             );
-            spawn_revocation_fetch(identity.clone());
+            spawn_revocation_fetch(&identity);
             primary_only(&targets)
         }
     }
@@ -887,7 +887,7 @@ fn primary_only_target(peer_id: &str, identity: &str, targets: &[String]) -> Vec
     }
 }
 
-fn spawn_revocation_fetch(peer_id: String) {
+fn spawn_revocation_fetch(peer_id: &str) {
     let Some(state) = registered_state() else {
         return;
     };
@@ -895,9 +895,10 @@ fn spawn_revocation_fetch(peer_id: String) {
     // pass both device ids (tick warm) and identity ids
     // (fan-out), which previously double-fetched and could
     // miss the exchanged identity entirely.
-    let peer_id = canonical(&state, &peer_id);
+    let peer_id = canonical(&state, peer_id);
     {
-        let in_flight = FETCH_IN_FLIGHT.get_or_init(|| Mutex::new(Default::default()));
+        let in_flight =
+            FETCH_IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::BTreeSet::default()));
         let Ok(mut guard) = in_flight.lock() else {
             return;
         };
@@ -1538,7 +1539,7 @@ pub fn tick(state: &AppState) {
                     .get(&public.fingerprint())
                     .is_some_and(|cached| cached.is_fresh(now));
                 if !fresh {
-                    spawn_revocation_fetch(identity);
+                    spawn_revocation_fetch(&identity);
                 }
             }
         }

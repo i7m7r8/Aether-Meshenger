@@ -502,15 +502,16 @@ fn send_custom_logged(
     // 15 s, and every copy died at this lookup.
     let addr = match state.peer_addr(peer_id) {
         Some(addr) => addr,
-        None => match peer_id.parse::<iroh::EndpointId>() {
-            Ok(id) => iroh::EndpointAddr::new(id),
-            Err(_) => {
+        None => {
+            if let Ok(id) = peer_id.parse::<iroh::EndpointId>() {
+                iroh::EndpointAddr::new(id)
+            } else {
                 if log {
                     warn!("contact/presence frame for {peer_id}: not a valid peer id");
                 }
                 return false;
             }
-        },
+        }
     };
     if state
         .node_tx
@@ -1948,7 +1949,11 @@ fn on_contact_outcome(
             // peer never gets our wake endpoint until some
             // later local accept that will never come.
             crate::push::on_contact_accepted(state, &peer_id);
-            send_presence_heartbeats_to(state, &[peer_id.clone()], current_presence_state());
+            send_presence_heartbeats_to(
+                state,
+                std::slice::from_ref(&peer_id),
+                current_presence_state(),
+            );
             // Advertise our feature set so the peer can gate
             // negotiated features honestly; their reply (on
             // learned update) converges both sides.
@@ -2245,35 +2250,34 @@ fn send_heartbeats(
     } else {
         privacy
     };
-    let peers: Vec<String> = match only_peers {
-        Some(peer_ids) => peer_ids.to_vec(),
-        None => {
-            // Store contacts ∪ accepted / pending-outgoing
-            // book entries: an accepted peer with no contact
-            // row (accept paths that only ensure a
-            // conversation, linked-device sync) otherwise
-            // never received a regular heartbeat.
-            let mut peers: Vec<String> = state
-                .store
-                .list_contacts()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|contact| !contact.blocked)
-                .map(|contact| contact.peer_id.clone())
-                .collect();
-            if let Ok(book) = state.contact_book.lock() {
-                for peer_id in book.accepted_peers().into_iter().chain(
-                    book.pending_outgoing()
-                        .into_iter()
-                        .map(|entry| entry.peer_id.clone()),
-                ) {
-                    if !peers.contains(&peer_id) {
-                        peers.push(peer_id);
-                    }
+    let peers: Vec<String> = if let Some(peer_ids) = only_peers {
+        peer_ids.to_vec()
+    } else {
+        // Store contacts ∪ accepted / pending-outgoing
+        // book entries: an accepted peer with no contact
+        // row (accept paths that only ensure a
+        // conversation, linked-device sync) otherwise
+        // never received a regular heartbeat.
+        let mut peers: Vec<String> = state
+            .store
+            .list_contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|contact| !contact.blocked)
+            .map(|contact| contact.peer_id.clone())
+            .collect();
+        if let Ok(book) = state.contact_book.lock() {
+            for peer_id in book.accepted_peers().into_iter().chain(
+                book.pending_outgoing()
+                    .into_iter()
+                    .map(|entry| entry.peer_id.clone()),
+            ) {
+                if !peers.contains(&peer_id) {
+                    peers.push(peer_id);
                 }
             }
-            peers
         }
+        peers
     };
     let now = now_millis();
     // The cadence receivers should expect the next beat at
