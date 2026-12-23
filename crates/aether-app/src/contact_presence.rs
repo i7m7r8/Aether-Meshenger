@@ -1400,8 +1400,11 @@ fn accept_resend_step(
         return AcceptResendAction::Wait;
     }
     if !has_session {
-        entry.heal_rounds_left = entry.heal_rounds_left.saturating_sub(1);
+        // Cap from the budget at round start (as the send
+        // path does pre-burn): the last fast heal stays at
+        // the fast cap; slow growth starts next round.
         let cap = accept_resend_interval_cap(entry.heal_rounds_left);
+        entry.heal_rounds_left = entry.heal_rounds_left.saturating_sub(1);
         entry.arm_next(now_millis, cap);
         return AcceptResendAction::HealSession;
     }
@@ -2292,7 +2295,9 @@ fn on_contact_outcome(
                     .ok()
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
             {
+                deposit_contact_frame_copies(state, &peer_id, &accept);
                 let _ = send_contact_frame(state, &peer_id, &accept);
+                spawn_contact_frame_watcher(state, &peer_id, &accept);
                 schedule_accept_resends(state, &peer_id);
             }
             crate::trust_gate_app::note_accepted(state, &peer_id);
@@ -2365,7 +2370,9 @@ fn on_contact_outcome(
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id));
                 if let Some(accept) = accept {
                     if duplicate_frame_gate(&format!("accept|{peer_id}"), now_millis()) {
+                        deposit_contact_frame_copies(state, &peer_id, &accept);
                         let _ = send_contact_frame(state, &peer_id, &accept);
+                        spawn_contact_frame_watcher(state, &peer_id, &accept);
                     }
                 } else if state
                     .contact_book

@@ -255,6 +255,38 @@ fn accept_via_deposit(
     requester.dial.drain();
 }
 
+/// Crossed-accept deposit fallback: production crossed
+/// accepts deposit mailbox copies and watch the frame
+/// (deposit_contact_frame_copies + watcher), so when the
+/// dial is disabled the captured accept frame must be
+/// deposited exactly as the node task does after a direct
+/// failure — without re-accepting in the book, which the
+/// crossed request already did. No captured frame means
+/// the accept was already deposited (explicit path), so
+/// there is nothing left to re-drive.
+fn deposit_captured_accept(
+    accepter: &mut Instance,
+    requester: &mut Instance,
+    store: &Arc<dyn DhtRecordStore>,
+) {
+    let requester_id = requester.peer_id();
+    let Some((conversation_id, frame)) = accepter.dial.take_accept_frame(&requester_id) else {
+        return;
+    };
+    assert!(
+        dht_mailbox_app::deposit_contact_frame_once(
+            &accepter.state,
+            &requester_id,
+            conversation_id,
+            &frame,
+            store,
+        ),
+        "crossed accept frame deposit must register on the fake DHT"
+    );
+    dht_mailbox_app::mailbox_round_once(&requester.state, store);
+    requester.dial.drain();
+}
+
 #[test]
 fn sim_gate_invite_glare_deposit_only_accept_message_both_ways() {
     let (fake, store) = shared_store();
@@ -306,6 +338,20 @@ fn sim_gate_invite_glare_deposit_only_accept_message_both_ways() {
     }
     if b.contact_state(&a_id) == Some(ContactState::PendingIncoming) {
         accept_via_deposit(&mut b, &mut a, &store);
+    }
+    // Crossed accept: one side already Accepted via the
+    // crossed request while the other still waits outgoing;
+    // production deposits copies for that accept, so model
+    // the deposit fallback from the captured frame.
+    if a.contact_state(&b_id) == Some(ContactState::Accepted)
+        && b.contact_state(&a_id) == Some(ContactState::PendingOutgoing)
+    {
+        deposit_captured_accept(&mut a, &mut b, &store);
+    }
+    if b.contact_state(&a_id) == Some(ContactState::Accepted)
+        && a.contact_state(&b_id) == Some(ContactState::PendingOutgoing)
+    {
+        deposit_captured_accept(&mut b, &mut a, &store);
     }
     drive(&mut a, &mut b, &store, 8, |a, b| {
         a.contact_state(&b_id) == Some(ContactState::Accepted)
