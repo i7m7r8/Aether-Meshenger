@@ -36,11 +36,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aether_messaging::contact::{ContactAction, ContactFrame, ContactState};
+use aether_messaging::envelope::CustomFrame;
 use aether_messaging::first_contact_dht::{
     ChunkedFetch, DEPOSIT_TTL_MILLIS, DepositKind, DepositSeal, FirstContactDeposit, INBOX_SLOTS,
     IdentityRecordFetch, SealedDeposit, fetch_identity_record, inbox_slot, parse_deposit_header,
     poll_inbox, poll_inbox_archive, publish_deposit, publish_identity_record,
-    seal_initiate_deposit, seal_initiate_deposit_to_identity, seal_respond_deposit, unseal_deposit,
+    seal_initiate_deposit_to_identity_with_room_redeem, seal_initiate_deposit_with_room_redeem,
+    seal_respond_deposit, unseal_deposit,
 };
 use aether_messaging::prekeys::encapsulate_to_bundle;
 use serde::{Deserialize, Serialize};
@@ -1280,12 +1282,17 @@ pub(crate) fn persist_live_glare_back_deposit(
         }
         None => None,
     };
-    let sealed = match seal_initiate_deposit_to_identity(
+    // Room redeem (if we scanned this peer's one-time QR)
+    // rides the sealed deposit: issuer burns + surfaces
+    // Accept pre-session, no ratchet needed.
+    let room_redeem_json = crate::ephemeral_room_app::pending_redeem_frame_json(state, peer_id);
+    let sealed = match seal_initiate_deposit_to_identity_with_room_redeem(
         &identity,
         &state.local_peer_id,
         &public,
         initiate_frame,
         contact_json.as_deref(),
+        room_redeem_json.as_deref(),
         now,
     ) {
         Ok(sealed) => sealed,
@@ -2566,12 +2573,14 @@ async fn recreate_glare_deposit(
             }
         };
         state.mark_handshake_inflight(peer_id);
-        let sealed = match seal_initiate_deposit_to_identity(
+        let room_redeem_json = crate::ephemeral_room_app::pending_redeem_frame_json(state, peer_id);
+        let sealed = match seal_initiate_deposit_to_identity_with_room_redeem(
             &identity,
             &state.local_peer_id,
             &public,
             &frame.to_bytes(),
             contact_json.as_deref(),
+            room_redeem_json.as_deref(),
             now,
         ) {
             Ok(sealed) => sealed,
@@ -2970,13 +2979,19 @@ async fn create_deposit(
             return;
         }
     };
+    // Room redeem (if we scanned this peer's one-time QR)
+    // rides the sealed deposit so the issuer burns +
+    // surfaces Accept pre-session. Fetched once, before the
+    // probe, so the probe validates the exact payload.
+    let room_redeem_json = crate::ephemeral_room_app::pending_redeem_frame_json(state, peer_id);
     let probe_frame = aether_p2p::HandshakeFrame::Initiate(vec![0u8; 4096]).to_bytes();
-    if let Err(e) = seal_initiate_deposit(
+    if let Err(e) = seal_initiate_deposit_with_room_redeem(
         &identity,
         &state.local_peer_id,
         &record.bundle,
         &probe_frame,
         &contact_json,
+        room_redeem_json.as_deref(),
         now,
     ) {
         warn!("first-contact deposit for {peer_id} not sealable: {e}");
@@ -3023,12 +3038,13 @@ async fn create_deposit(
                 }
             };
         state.mark_handshake_inflight(device_id);
-        let sealed = match seal_initiate_deposit(
+        let sealed = match seal_initiate_deposit_with_room_redeem(
             &identity,
             &state.local_peer_id,
             &record.bundle,
             &frame.to_bytes(),
             &contact_json,
+            room_redeem_json.as_deref(),
             now,
         ) {
             Ok(sealed) => sealed,
@@ -3911,7 +3927,42 @@ async fn ingest_initiate(
     // record inside deposit_respond/deposit_glare_initiate
     // are likewise synchronous before their publish await.
     let (surfaced_or_terminal, back_outcome) = surface_before_back_deposit(
-        || surface_contact_request(state, &weak, peer_id, contact_frame.as_ref()),
+        || {
+            let surfaced = surface_contact_request(state, &weak, peer_id, contact_frame.as_ref());
+            // Ephemeral-room redeem carried inside the seal:
+            // burn + surface Accept now, pre-session — the
+            // whole point is not waiting for a ratchet that
+            // hard CGNAT may never form. Runs after the
+            // contact surface (so PendingIncoming exists for
+            // the room row's Accept) and inside the same
+            // synchronous pre-await segment (phase-timeout
+            // cancellation cannot strand the burn behind a
+            // persisted keeper). Trust/contact gates above
+            // already passed; the deposit signature
+            // authenticated this sender. Same-peer re-ingest
+            // re-surfaces Accept, never double-burns.
+            if let Some(json) = deposit.room_redeem_json.as_deref() {
+                match room_redeem_custom_frame(json) {
+                    Some(custom) => {
+                        if crate::ephemeral_room_app::handle_frame_background(
+                            state, peer_id, &custom,
+                        ) {
+                            info!(
+                                "first-contact deposit from {peer_id} carried a room redeem; burned/surfaced pre-session"
+                            );
+                        } else {
+                            warn!(
+                                "first-contact deposit from {peer_id} room redeem not consumed"
+                            );
+                        }
+                    }
+                    None => warn!(
+                        "first-contact deposit from {peer_id} carries a malformed room redeem; ignored"
+                    ),
+                }
+            }
+            surfaced
+        },
         move || async move {
             let Some((own_initiate, reply_bytes)) = back_deposit else {
                 return BackDepositOutcome::NoKeeper;
@@ -4143,6 +4194,17 @@ fn surface_deduped(entries: &[Option<(ContactState, uuid::Uuid)>], request_id: u
                     ContactState::PendingIncoming | ContactState::Declined
                 ))
     })
+}
+
+/// Parse a deposit-carried room redeem JSON into its
+/// `CustomFrame`, accepting only the redeem kind: a deposit
+/// must never smuggle an arbitrary custom frame into the
+/// background dispatch. Token/room validation stays in
+/// `ephemeral_room_app::handle_frame_background` (book
+/// redeem). Pure for tests.
+fn room_redeem_custom_frame(json: &str) -> Option<CustomFrame> {
+    let custom: CustomFrame = serde_json::from_str(json).ok()?;
+    (custom.kind == "ephemeral_room_redeem").then_some(custom)
 }
 
 /// urgent-rx-p13-surface: surface the request through the
@@ -4419,12 +4481,14 @@ async fn deposit_glare_initiate(
         }
         None => None,
     };
-    let sealed = match seal_initiate_deposit_to_identity(
+    let room_redeem_json = crate::ephemeral_room_app::pending_redeem_frame_json(state, peer_id);
+    let sealed = match seal_initiate_deposit_to_identity_with_room_redeem(
         &identity,
         &state.local_peer_id,
         &deposit.sender_identity,
         initiate_frame,
         contact_json.as_deref(),
+        room_redeem_json.as_deref(),
         now,
     ) {
         Ok(sealed) => sealed,
@@ -4694,6 +4758,26 @@ mod tests {
             membership_publish_kind(false, 3, Some(3)),
             Some(aether_p2p::PublishKind::Refresh)
         );
+    }
+
+    #[test]
+    fn room_redeem_json_accepts_only_redeem_custom_frame() {
+        let json = serde_json::to_string(&CustomFrame {
+            kind: "ephemeral_room_redeem".to_string(),
+            payload_json: "{\"room_id\":\"x\"}".to_string(),
+        })
+        .unwrap();
+        let custom = room_redeem_custom_frame(&json).expect("redeem frame");
+        assert_eq!(custom.kind, "ephemeral_room_redeem");
+        // Other kinds / garbage never reach background dispatch.
+        let other = serde_json::to_string(&CustomFrame {
+            kind: "contact_accept".to_string(),
+            payload_json: "{}".to_string(),
+        })
+        .unwrap();
+        assert!(room_redeem_custom_frame(&other).is_none());
+        assert!(room_redeem_custom_frame("not json").is_none());
+        assert!(room_redeem_custom_frame("{}").is_none());
     }
 
     #[test]

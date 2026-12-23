@@ -1793,6 +1793,25 @@ enum IngestOutcome {
     Retry,
 }
 
+/// Whether trust-gate admission discards a contact request
+/// before it ever surfaces (blocked, revoked device,
+/// identity changed, pre-decline replay, cooldown,
+/// credential expired). Such a request must not earn the
+/// mailbox ack/dedupe: it did not land. `AlreadyAccepted`
+/// passes through — the contact book ignores the duplicate
+/// and re-sends our accept, so landed is honest there.
+/// Pure for tests; mirrors the pass-through in
+/// `contact_presence::handle_frame_inner`.
+fn contact_request_discarded(admission: aether_messaging::trust::RequestAdmission) -> bool {
+    !matches!(
+        admission,
+        aether_messaging::trust::RequestAdmission::Admit
+            | aether_messaging::trust::RequestAdmission::Discard(
+                aether_messaging::trust::DiscardReason::AlreadyAccepted
+            )
+    )
+}
+
 #[expect(clippy::too_many_lines)] // one cohesive ingest dispatch
 fn ingest(
     state: &Arc<AppState>,
@@ -1835,6 +1854,57 @@ fn ingest(
                         // the receiver never saw PendingIncoming
                         // or the notification. Other custom
                         // kinds still retry for a UI handle.
+                        //
+                        // Ack honesty: a contact request the
+                        // trust gate discards never surfaces,
+                        // so this mailbox copy must not be
+                        // acked/deduped as landed — the
+                        // tombstone retired the sender's only
+                        // store-forward copy (and its keeper
+                        // seeding) while the receiver showed
+                        // nothing. Refused leaves it unacked
+                        // and undeduped: the next poll retries
+                        // (cooldown/cutoff may pass, an identity
+                        // decision may resolve) until deposit
+                        // expiry. Admission is a pure read and
+                        // dispatch re-checks it in
+                        // contact_presence; checking here
+                        // threads the outcome into the ack
+                        // decision on both the UI and
+                        // background dispatch paths. A room
+                        // redeem `Rejected` is terminal-consumed
+                        // in its handler and stays Landed below.
+                        if custom.kind == "contact_request"
+                            && let Ok(Some(frame)) =
+                                aether_messaging::contact::ContactFrame::from_custom_frame(&custom)
+                            && frame.action == aether_messaging::contact::ContactAction::Request
+                            && frame.peer_id == peer
+                            && contact_request_discarded(
+                                crate::trust_gate_app::admit_contact_request(
+                                    state,
+                                    peer,
+                                    frame.created_millis,
+                                ),
+                            )
+                        {
+                            // Preserve the handler discard
+                            // branch's punch: a discarded
+                            // duplicate must not kill dialling
+                            // for a request already pending or
+                            // accepted (eligibility and the
+                            // punch limiter inside refuse/throttle
+                            // the rest, so per-poll retries are
+                            // harmless).
+                            crate::warm_pool_app::schedule_punch(
+                                state,
+                                peer,
+                                crate::warm_pool_app::PunchTrigger::ContactRequest,
+                            );
+                            warn!(
+                                "dht mailbox contact request from {peer} discarded by trust gate; left unacked/undeduped for retry"
+                            );
+                            return IngestOutcome::Refused;
+                        }
                         match app_weak() {
                             Some(weak) => {
                                 let _ = handle_custom_frame(state, &weak, peer, &custom);
@@ -2555,21 +2625,44 @@ async fn deposit_contact_frame_async(
     };
     let message_id = contact_deposit_id(frame, peer_id);
     let book = load_outbox(state);
-    // slice2 sender: an expired-but-unpruned entry is not a
-    // live copy — `contains` alone let it block re-deposit
-    // until housekeeping retired it, so a request still
-    // Pending past the mailbox TTL lost its store-forward
-    // copy for good. Expired re-deposits (upsert supersedes
-    // the dead entry by message id).
     let now = now_millis();
-    if book
+    let existing = book
         .entries
         .iter()
-        .any(|entry| entry.message_id == message_id && !entry.is_expired(now))
+        .find(|entry| entry.message_id == message_id);
+    // Dedupe heal (mirror `publish_queued_inner`): dedupe
+    // only against a copy that is actually live on the DHT
+    // and not republish-due. Registration alone is not
+    // storage — frame deposits register even when the
+    // publish stored nowhere or errored, and health may
+    // since have found the copy at-risk — so an unexpired
+    // but not-live entry (or an expired-but-unpruned one,
+    // slice2) must republish on this retransmit round
+    // instead of parking the request on a copy that cannot
+    // deliver until keeper re-seed or expiry.
+    if let Some(entry) = existing
+        && !entry.republish_due(now)
+        && entry_live_published(entry, load_health(state).get(message_id), now)
     {
         return true;
     }
-    let Some(slot) = book.free_slot_at(peer_id, now_millis()) else {
+    // A republish reuses the existing slot and sequence and
+    // never extends the promised expiry (mirror
+    // `publish_queued_inner`); only an expired/absent entry
+    // is a fresh deposit with a free slot and full TTL.
+    let (slot, last_seq, ttl_millis) = match existing {
+        Some(entry) if !entry.is_expired(now) => (
+            Some(entry.slot),
+            entry.last_seq,
+            entry.expires_millis.saturating_sub(now),
+        ),
+        _ => (
+            book.free_slot_at(peer_id, now),
+            0,
+            DEFAULT_MAILBOX_TTL_MILLIS,
+        ),
+    };
+    let Some(slot) = slot else {
         info!("dht mailbox slots full for {peer_id}; contact frame not deposited");
         wake_recipient(state, peer_id);
         return false;
@@ -2591,8 +2684,8 @@ async fn deposit_contact_frame_async(
             kind: MailboxPayloadKind::Envelope,
             label: "contact",
             slot,
-            last_seq: 0,
-            ttl_millis: DEFAULT_MAILBOX_TTL_MILLIS,
+            last_seq,
+            ttl_millis,
             superseded_ids: &[],
         },
     )
@@ -2692,7 +2785,19 @@ async fn publish_and_register_deposit(
     // keeper tick may have persisted meanwhile), then one
     // encrypted persist of outbox + seed + health.
     let mut book = load_outbox(state);
-    if book.contains(message_id) {
+    let mut health = load_health(state);
+    // A parallel deposit that already landed a live copy
+    // keeps its registration. A merely-registered copy
+    // (stored nowhere / at-risk / expired) must not swallow
+    // this publish: upsert below supersedes it with this
+    // receipt, or the dedupe heal above would republish
+    // every round while the books stayed dead forever.
+    if let Some(existing) = book
+        .entries
+        .iter()
+        .find(|entry| entry.message_id == message_id)
+        && entry_live_published(existing, health.get(message_id), now)
+    {
         return true;
     }
     let mut seed_entries = load_seed_entries(state);
@@ -2708,7 +2813,6 @@ async fn publish_and_register_deposit(
         },
     };
     upsert_seed_entry(&mut seed_entries, seed_entry);
-    let mut health = load_health(state);
     for superseded_id in superseded_ids {
         retire_deposit(&mut book, &mut seed_entries, &mut health, *superseded_id);
     }
@@ -3142,6 +3246,34 @@ mod tests {
         }
         for kind in ["presence", "contact_decline", ""] {
             assert!(!contact_deposit_kind_allowed(kind), "{kind}");
+        }
+    }
+
+    #[test]
+    fn trust_discarded_contact_request_never_earns_ack() {
+        use aether_messaging::trust::{DiscardReason, RequestAdmission};
+        // Admitted, and already-accepted (book ignores the
+        // duplicate, re-sends our accept): landed is honest.
+        assert!(!contact_request_discarded(RequestAdmission::Admit));
+        assert!(!contact_request_discarded(RequestAdmission::Discard(
+            DiscardReason::AlreadyAccepted
+        )));
+        // Every other discard never surfaces: ingest must
+        // refuse it so the mailbox copy stays unacked and
+        // undeduped for the next poll, not tombstoned as
+        // delivered.
+        for reason in [
+            DiscardReason::Blocked,
+            DiscardReason::RevokedDevice,
+            DiscardReason::IdentityChanged,
+            DiscardReason::DiscardedByCutoff,
+            DiscardReason::Cooldown,
+            DiscardReason::CredentialExpired,
+        ] {
+            assert!(
+                contact_request_discarded(RequestAdmission::Discard(reason)),
+                "{reason:?}"
+            );
         }
     }
 

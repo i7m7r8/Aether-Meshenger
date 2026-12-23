@@ -1795,7 +1795,7 @@ mod tests {
         let mut short = Cursor::new(vec![1u8, 2, 3]);
         assert!(read_payload(&mut short, u64::MAX).is_err());
         let mut exact = Cursor::new(vec![1u8, 2, 3]);
-        assert_eq!(read_payload(&mut exact, 3).unwrap(), [1, 2, 3]);
+        assert_eq!(&*read_payload(&mut exact, 3).unwrap(), &[1, 2, 3]);
     }
 
     #[test]

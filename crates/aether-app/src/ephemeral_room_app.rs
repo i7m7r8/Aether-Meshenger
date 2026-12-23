@@ -218,6 +218,56 @@ fn upsert_pending_redeem(
     pending
 }
 
+/// Latest-expiring unexpired entry among `entries`. Pure
+/// for tests.
+fn latest_unexpired_redeem<'a>(
+    entries: impl Iterator<Item = &'a PendingRedeem>,
+    now: u64,
+) -> Option<&'a PendingRedeem> {
+    entries
+        .filter(|entry| now < entry.expires_millis)
+        .max_by_key(|entry| entry.expires_millis)
+}
+
+/// Encode one pending redeem as the serialised `CustomFrame`
+/// JSON the first-contact deposit carries inside its seal
+/// (host parses it back and dispatches through
+/// `handle_frame_background`, exactly like a ratchet-carried
+/// proof). Pure for tests.
+fn pending_redeem_frame_json_of(entry: &PendingRedeem) -> Option<String> {
+    let frame = EphemeralRoomRedeemFrame {
+        room_id: entry.room_id,
+        token: entry.token.clone(),
+    };
+    let custom = frame.to_custom_frame().ok()?;
+    serde_json::to_string(&custom).ok()
+}
+
+/// Scanner side: the persisted, unexpired pending redeem for
+/// `peer` as deposit-ready frame JSON, if any. Sourced by
+/// first-contact deposit creation so the burn proof rides
+/// the sealed Initiate deposit and the issuer burns +
+/// surfaces Accept pre-session, instead of the proof waiting
+/// on a ratchet session hard CGNAT may never form. Matching
+/// is canonical-aware (pending entry and deposit target may
+/// name the device and the identity respectively); the
+/// latest-expiring live entry wins. Expired entries yield
+/// `None` — a dead room's token is never re-disclosed.
+pub fn pending_redeem_frame_json(state: &AppState, peer: &str) -> Option<String> {
+    let now = now_millis();
+    let canonical_peer = state.session.canonical_identity(peer);
+    let pending = load_pending_redeems(state);
+    let entry = latest_unexpired_redeem(
+        pending.iter().filter(|entry| {
+            entry.peer_id == peer
+                || entry.peer_id == canonical_peer
+                || state.session.canonical_identity(&entry.peer_id) == canonical_peer
+        }),
+        now,
+    )?;
+    pending_redeem_frame_json_of(entry)
+}
+
 /// Rooms with a live watcher thread in this process, so the
 /// node tick's resume round never stacks duplicate watchers.
 static ACTIVE_REDEEM_WATCHERS: Mutex<Option<std::collections::HashSet<Uuid>>> = Mutex::new(None);
@@ -736,6 +786,39 @@ mod tests {
         assert_eq!(list[0].expires_millis, 2_000);
         // An already-expired redeem is not persisted at all.
         assert!(upsert_pending_redeem(Vec::new(), pending(room, 100), 500).is_empty());
+    }
+
+    #[test]
+    fn pending_redeem_frame_json_is_unexpired_custom_frame() {
+        let entry = |peer: &str, expires_millis: u64| PendingRedeem {
+            peer_id: peer.to_string(),
+            conversation_id: Uuid::new_v4(),
+            room_id: Uuid::new_v4(),
+            token: aether_crypto::SecretString::new("ab".repeat(32)),
+            expires_millis,
+        };
+        let live = entry("peer-a", 2_000);
+        let room_id = live.room_id;
+        let list = vec![entry("peer-a", 1_500), live, entry("peer-b", 9_000)];
+        // Latest-expiring unexpired entry for the peer wins;
+        // the other peer's later entry never leaks across.
+        let picked =
+            latest_unexpired_redeem(list.iter().filter(|entry| entry.peer_id == "peer-a"), 1_000)
+                .expect("live redeem");
+        assert_eq!(picked.room_id, room_id);
+        // Expired (now == expiry) yields nothing.
+        assert!(
+            latest_unexpired_redeem(list.iter().filter(|e| e.peer_id == "peer-a"), 2_000).is_none()
+        );
+        // Encoded form round-trips as the redeem CustomFrame
+        // the host background handler consumes.
+        let json = pending_redeem_frame_json_of(picked).expect("encode");
+        let custom: CustomFrame = serde_json::from_str(&json).expect("custom frame json");
+        assert_eq!(custom.kind, "ephemeral_room_redeem");
+        let frame = EphemeralRoomRedeemFrame::from_custom_frame(&custom)
+            .expect("parse")
+            .expect("redeem frame");
+        assert_eq!(frame.room_id, room_id);
     }
 
     #[test]
