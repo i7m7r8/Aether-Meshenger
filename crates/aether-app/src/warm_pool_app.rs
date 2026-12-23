@@ -766,11 +766,15 @@ pub fn schedule_punch(state: &Arc<AppState>, peer_id: &str, trigger: PunchTrigge
                 "coordinated punch queue {peer_id}: round {round} trigger={} role={role:?} start={start}",
                 trigger.code()
             );
-            if let Ok(()) = state.node_tx.try_send(NodeRequest::PunchConnection {
-                addr: dial_addr,
-                start_millis: start,
-                window_millis,
-            }) {
+            if state
+                .node_tx
+                .try_send(NodeRequest::PunchConnection {
+                    addr: dial_addr,
+                    start_millis: start,
+                    window_millis,
+                })
+                .is_ok()
+            {
                 queued_any = true;
             } else {
                 warn!("coordinated punch for {peer_id}: node queue full");

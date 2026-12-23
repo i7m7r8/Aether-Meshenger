@@ -2659,8 +2659,8 @@ mod tests {
             [10, 10, 10, 10, 20, 20, 20, 20]
         );
         // Degenerate input stays empty, never panics.
-        assert!(resample_pcm(&[], 48_000, 2, 48_000, 2).is_empty());
-        assert!(resample_pcm(&[1, 2], 0, 2, 48_000, 2).is_empty());
+        assert_eq!(resample_pcm(&[], 48_000, 2, 48_000, 2), Vec::<i16>::new());
+        assert_eq!(resample_pcm(&[1, 2], 0, 2, 48_000, 2), Vec::<i16>::new());
     }
 
     #[test]

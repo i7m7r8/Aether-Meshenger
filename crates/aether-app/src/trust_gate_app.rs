@@ -2184,12 +2184,10 @@ mod slice4_completion_tests {
 
     #[test]
     fn slice4_linked_only_revocation_gets_real_timestamp() {
-        let trust: BTreeMap<String, u64> =
-            [("old-phone".to_string(), 4_000_u64)].into_iter().collect();
-        let linked: BTreeSet<String> = ["old-phone".into(), "tablet".into(), "".into()]
-            .into_iter()
-            .collect();
-        let current: BTreeSet<String> = ["me".into()].into_iter().collect();
+        let trust: BTreeMap<String, u64> = BTreeMap::from([("old-phone".to_string(), 4_000_u64)]);
+        let linked: BTreeSet<String> =
+            BTreeSet::from(["old-phone".into(), "tablet".into(), String::new()]);
+        let current: BTreeSet<String> = BTreeSet::from(["me".into()]);
         let entries = merge_own_revocation_entries(&trust, &linked, &current, 9_000);
         assert_eq!(
             entries,
@@ -2314,10 +2312,9 @@ mod row_labels_snapshot_tests {
     // ANR slice A replay: the snapshot labels the chat list
     // paints must equal the per-row derivation they replaced,
     // for every level the first frame can show.
-    #[test]
-    fn row_labels_match_per_row_labels() {
-        let dir = temp_dir();
-        let state = test_state(dir.path());
+    // Seed one peer per first-frame level (blocked,
+    // verified, changed, pending both ways, recorded).
+    fn seed_row_label_peers(state: &crate::AppState) {
         let contact =
             |peer_id: &str, blocked: bool, verified: bool| aether_store::records::ContactRecord {
                 peer_id: peer_id.to_string(),
@@ -2378,7 +2375,14 @@ mod row_labels_snapshot_tests {
                 Some(ContactState::PendingIncoming)
             );
         }
-        note_pending(&state, "recorded-peer");
+        note_pending(state, "recorded-peer");
+    }
+
+    #[test]
+    fn row_labels_match_per_row_labels() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        seed_row_label_peers(&state);
         let peers: Vec<String> = [
             "unknown-peer",
             "blocked-peer",

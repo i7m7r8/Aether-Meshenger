@@ -2893,7 +2893,7 @@ mod tests {
         // and oversized datagrams never encode.
         let huge = vec![b'a'; MAX_VPN_FRAME_BYTES + 1];
         assert_eq!(decode_vpn_frame(&huge), None);
-        assert!(encode_vpn_frame(&[0u8; VPN_MTU + 65]).is_empty());
+        assert_eq!(encode_vpn_frame(&[0u8; VPN_MTU + 65]), Vec::<u8>::new());
         // Undersized datagrams cannot be legitimate.
         assert_eq!(decode_vpn_frame(&encode_vpn_frame(&[1, 2, 3, 4])), None);
     }
@@ -3164,7 +3164,7 @@ mod tests {
         assert_eq!(alice.peer_ids(), ["bob", "carol"]);
         // Empty desired set removes every route.
         assert_eq!(alice.sync_peers(&[]), (0, 0));
-        assert!(alice.peer_ids().is_empty());
+        assert_eq!(alice.peer_ids(), Vec::<String>::new());
         alice.stop();
     }
 
@@ -3555,7 +3555,7 @@ mod tests {
         assert!(stats.exit_selected);
         assert_eq!(stats.exit_peer_id.as_deref(), Some("bob"));
         alice.remove_peer("bob");
-        assert!(alice.peer_ids().is_empty());
+        assert_eq!(alice.peer_ids(), Vec::<String>::new());
         let stats = alice.stats();
         assert!(!stats.exit_selected, "exit selection cleared with route");
         assert_eq!(stats.exit_peer_id, None);

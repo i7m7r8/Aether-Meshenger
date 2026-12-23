@@ -5711,8 +5711,7 @@ mod tests {
             |member| member == "carol",
             |member| match member {
                 "alice" => Some(ContactState::PendingOutgoing),
-                "bob" => Some(ContactState::Accepted),
-                "carol" => Some(ContactState::Accepted),
+                "bob" | "carol" => Some(ContactState::Accepted),
                 _ => None,
             },
         );

@@ -3339,7 +3339,7 @@ mod tests {
             contact_frame_targets(devices.clone(), |device| device == "tablet"),
             vec!["tablet".to_string()]
         );
-        assert!(contact_frame_targets(devices, |_| false).is_empty());
+        assert_eq!(contact_frame_targets(devices, |_| false), [] as [String; 0]);
     }
 
     #[test]
@@ -3560,7 +3560,7 @@ mod tests {
         // empty): carol unobserved -> keep-alive, stays
         // fresh; bob inside grace -> still fresh.
         let changed = book.observe_round(&[("bob".into(), Empty, Empty)], epoch, 2_000);
-        assert!(changed.is_empty());
+        assert_eq!(changed, [] as [String; 0]);
         assert!(book.is_fresh("bob"), "grace holds one empty round");
         assert!(book.is_fresh("carol"), "unobserved owner never expires");
         // Bob still empty past grace: expires. Carol still
@@ -3670,10 +3670,9 @@ mod tests {
             demand.demanded(1_000 + PRESENCE_DEMAND_LEASE_MILLIS + 1),
             ["carol"]
         );
-        assert!(
-            demand
-                .demanded(2_000 + PRESENCE_DEMAND_LEASE_MILLIS + 1)
-                .is_empty()
+        assert_eq!(
+            demand.demanded(2_000 + PRESENCE_DEMAND_LEASE_MILLIS + 1),
+            [] as [String; 0]
         );
     }
 

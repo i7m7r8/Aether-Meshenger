@@ -44454,7 +44454,7 @@ mod tests {
         let runtime = build_runtime().unwrap();
         // Default (DHT on): WithDht, status mentions DHT.
         let (node, status) = bind_node(
-            &runtime.handle(),
+            runtime.handle(),
             &SettingsRecord::default(),
             "",
             ExtraSettings::default().use_dht,
@@ -44493,7 +44493,7 @@ mod tests {
         // DHT explicitly off: Local, Disabled, no relay, status
         // says "no server".
         let (node, status) = bind_node(
-            &runtime.handle(),
+            runtime.handle(),
             &SettingsRecord::default(),
             "",
             false,
@@ -44517,7 +44517,7 @@ mod tests {
             node.shutdown().await.unwrap();
         });
         let (node, status) = bind_node(
-            &runtime.handle(),
+            runtime.handle(),
             &SettingsRecord::default(),
             "",
             true,
@@ -45936,7 +45936,7 @@ mod tests {
             .get_dag_meta(&group.id.to_string())
             .unwrap()
             .expect("dag meta persisted on create");
-        assert!(!meta.dag_conversation_id.is_empty());
+        assert_ne!(meta.dag_conversation_id, "");
         assert!(meta.commit_count >= 2, "genesis + invite: {meta:?}");
         let commit_id =
             group_dag_app::dual_write_send(&state, group.id, Uuid::now_v7(), "hello dag", None)
@@ -48883,7 +48883,7 @@ mod tests {
         state.store.put_settings(&settings).unwrap();
         let store_key = [7u8; 32];
         let (node, status) = bind_node(
-            &state.runtime.handle(),
+            state.runtime.handle(),
             &settings,
             "ftp://relay.example.com",
             false,

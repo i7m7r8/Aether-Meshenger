@@ -225,7 +225,7 @@ mod tests {
                 },
             );
             assert_eq!(code, "");
-            assert!(text.is_empty());
+            assert_eq!(text, "");
         }
     }
 

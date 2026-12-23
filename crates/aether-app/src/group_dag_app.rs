@@ -1538,7 +1538,7 @@ mod tests {
         let mut votes: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
             std::collections::BTreeMap::new();
         assert_eq!(vote_progress(&votes, 2), "");
-        votes.insert("alice".into(), ["o1".to_string()].into_iter().collect());
+        votes.insert("alice".into(), std::iter::once("o1".to_string()).collect());
         assert_eq!(vote_progress(&votes, 2), "1/2");
         votes.insert(
             "bob".into(),

@@ -4227,7 +4227,7 @@ mod tests {
             fan_out_targets("peer", None, "me"),
             vec!["peer".to_string()]
         );
-        assert!(fan_out_targets("me", None, "me").is_empty());
+        assert_eq!(fan_out_targets("me", None, "me"), Vec::<String>::new());
     }
 
     #[test]

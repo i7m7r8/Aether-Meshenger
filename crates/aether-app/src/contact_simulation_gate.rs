@@ -429,6 +429,8 @@ fn publish_frameless_initiate(
     recipient: &Instance,
     store: &Arc<dyn DhtRecordStore>,
 ) -> String {
+    use std::fmt::Write as _;
+
     use aether_messaging::first_contact_dht::{
         inbox_slot, publish_deposit, seal_initiate_deposit_to_identity,
     };
@@ -469,11 +471,11 @@ fn publish_frameless_initiate(
         receipt.is_ok_and(|r| r.stored_at > 0),
         "frameless deposit must store on the fake DHT"
     );
-    sealed
-        .deposit_id
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let mut deposit_id_hex = String::with_capacity(sealed.deposit_id.len() * 2);
+    for byte in &sealed.deposit_id {
+        write!(deposit_id_hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    deposit_id_hex
 }
 
 fn keeper_respond_for(instance: &Instance, peer_id: &str) -> bool {

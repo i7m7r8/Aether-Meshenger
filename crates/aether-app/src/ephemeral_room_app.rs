@@ -799,7 +799,7 @@ mod tests {
         };
         let live = entry("peer-a", 2_000);
         let room_id = live.room_id;
-        let list = vec![entry("peer-a", 1_500), live, entry("peer-b", 9_000)];
+        let list = [entry("peer-a", 1_500), live, entry("peer-b", 9_000)];
         // Latest-expiring unexpired entry for the peer wins;
         // the other peer's later entry never leaks across.
         let picked =

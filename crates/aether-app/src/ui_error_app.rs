@@ -1519,7 +1519,7 @@ mod tests {
                                 header
                                     .split(|c: char| !c.is_alphanumeric() && c != '-')
                                     .filter(|t| !t.is_empty())
-                                    .last()
+                                    .next_back()
                                     .unwrap_or("?")
                                     .to_string()
                             }
@@ -1688,15 +1688,14 @@ mod tests {
                     return true;
                 }
                 // Full-width cell of a vertical layout / list.
-                if let Some(grand) = nodes[parent].parent {
-                    if (nodes[grand].name == "VerticalLayout" || nodes[grand].name == "ListView")
-                        && !matches!(
-                            nodes[grand].prop("alignment"),
-                            Some("center" | "start" | "end")
-                        )
-                    {
-                        return true;
-                    }
+                if let Some(grand) = nodes[parent].parent
+                    && (nodes[grand].name == "VerticalLayout" || nodes[grand].name == "ListView")
+                    && !matches!(
+                        nodes[grand].prop("alignment"),
+                        Some("center" | "start" | "end")
+                    )
+                {
+                    return true;
                 }
             }
             false
