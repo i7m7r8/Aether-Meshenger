@@ -10201,7 +10201,7 @@ export component AppWindow inherits Window {
                             if mesh-vpn-status != "": Text { text: mesh-vpn-status; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             Rectangle {
                                 height: 48px; background: mesh-vpn-running ? col-danger : col-accent; border-radius: 12px;
-                                Text { text: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                Text { text: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start; accessible-role: none; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start;
@@ -10253,7 +10253,7 @@ export component AppWindow inherits Window {
                     if mesh-proxy-link-error != "": Text { text: mesh-proxy-link-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
                     Rectangle {
                         height: 48px; background: col-accent; border-radius: 12px;
-                        Text { text: S.mesh-proxy-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: S.mesh-proxy-save; accessible-role: none; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                         TouchArea {
                             accessible-role: button;
                             accessible-label: S.mesh-proxy-save;
@@ -10289,7 +10289,7 @@ export component AppWindow inherits Window {
                     if mesh-sni-error != "": Text { text: mesh-sni-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
                     Rectangle {
                         height: 48px; background: col-accent; border-radius: 12px;
-                        Text { text: S.mesh-sni-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: S.mesh-sni-save; accessible-role: none; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                         TouchArea {
                             accessible-role: button;
                             accessible-label: S.mesh-sni-save;
@@ -11099,7 +11099,7 @@ export component AppWindow inherits Window {
                         Text { text: S.mesh-vpn-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
                             height: 48px; background: mesh-vpn-running ? col-danger : col-accent; border-radius: 12px;
-                            Text { text: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            Text { text: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start; accessible-role: none; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: mesh-vpn-running ? S.mesh-vpn-stop : S.mesh-vpn-start;
@@ -11141,7 +11141,7 @@ export component AppWindow inherits Window {
                         if mesh-proxy-link-error != "": Text { text: mesh-proxy-link-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
                         Rectangle {
                             height: 48px; background: col-accent; border-radius: 12px;
-                            Text { text: S.mesh-proxy-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            Text { text: S.mesh-proxy-save; accessible-role: none; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.mesh-proxy-save;
@@ -11182,7 +11182,7 @@ export component AppWindow inherits Window {
                         if mesh-sni-error != "": Text { text: mesh-sni-error; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
                         Rectangle {
                             height: 48px; background: col-accent; border-radius: 12px;
-                            Text { text: S.mesh-sni-save; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            Text { text: S.mesh-sni-save; accessible-role: none; font-size: 14px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.mesh-sni-save;

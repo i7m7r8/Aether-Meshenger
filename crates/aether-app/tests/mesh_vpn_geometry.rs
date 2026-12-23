@@ -15,7 +15,7 @@
 //! font-scale 1.3, in EN and BN.
 
 use aether::AppWindow;
-use i_slint_backend_testing::ElementRoot;
+use i_slint_backend_testing::{AccessibleRole, ElementRoot};
 use slint::{ComponentHandle, SharedString};
 
 /// Bounds (x, y, width, height) of the element carrying
@@ -25,6 +25,7 @@ fn labelled_bounds(app: &AppWindow, label: &str) -> Option<(f32, f32, f32, f32)>
     let mut found = None;
     app.root_element().visit_descendants::<()>(|element| {
         if found.is_none()
+            && element.accessible_role() == Some(AccessibleRole::Button)
             && element
                 .accessible_label()
                 .is_some_and(|text| text.trim() == label)
