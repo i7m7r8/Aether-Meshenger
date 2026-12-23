@@ -530,6 +530,14 @@ pub struct Node {
     /// dial-p0 falsification: per-peer provenanced
     /// candidates carried to every dial.
     peer_candidates: Mutex<HashMap<EndpointId, Vec<crate::endpoints::ProvenancedCandidate>>>,
+    /// Our identity fingerprint (64 hex), set by the app via
+    /// [`Node::set_identity_fingerprint`] and published as the
+    /// last user-data segment of the signed DHT record (see
+    /// `crate::relay::combine_user_data_with_fingerprint`), so a
+    /// peer who finds us by endpoint id alone learns the
+    /// fingerprint a v2 invite would have carried. `None` until
+    /// set: records then publish exactly as before.
+    identity_fingerprint: Mutex<Option<String>>,
     /// STUN retry / periodic refresh tasks; aborted
     /// when the node drops (see `AbortOnDrop`).
     _reflexive_tasks: AbortOnDrop,
@@ -1246,6 +1254,7 @@ impl Node {
             dial_stages: Mutex::new(HashMap::new()),
             negative_candidates: Mutex::new(crate::endpoints::NegativeCandidateCache::default()), // dial-p0
             peer_candidates: Mutex::new(HashMap::new()),
+            identity_fingerprint: Mutex::new(None),
             _reflexive_tasks: AbortOnDrop(reflexive_tasks),
         })
     }
@@ -2081,6 +2090,28 @@ impl Node {
         self.publish_dht_user_data(push, None);
     }
 
+    /// Record our identity fingerprint (64 hex) for inclusion
+    /// as the last user-data segment of every subsequent signed
+    /// DHT record publish (see
+    /// `crate::relay::combine_user_data_with_fingerprint`), so
+    /// search-by-endpoint-id yields the fingerprint a v2 invite
+    /// carries. Does not publish by itself: the next
+    /// [`Node::publish_push_endpoint`] /
+    /// [`Node::publish_dht_user_data`] carries it (the app sets
+    /// it immediately before publishing push). A malformed
+    /// fingerprint is refused and the previous value kept —
+    /// never publish a malformed pin. Outside `WithDht` mode
+    /// nothing is ever published, fingerprint included.
+    pub fn set_identity_fingerprint(&self, fingerprint: &str) {
+        if crate::relay::fingerprint_user_data_segment(fingerprint).is_none() {
+            warn!("identity fingerprint is not 64 hex; not publishing it in DHT user data");
+            return;
+        }
+        if let Ok(mut guard) = self.identity_fingerprint.lock() {
+            *guard = Some(fingerprint.to_ascii_lowercase());
+        }
+    }
+
     /// Publish (or clear) our push endpoint and relay capability
     /// together in the signed DHT record's user data (see
     /// `crate::relay::combine_user_data`). This is the only way a
@@ -2135,11 +2166,36 @@ impl Node {
                 return;
             }
         }
-        let combined = crate::relay::combine_user_data(push_segment.as_deref(), relay);
-        if (push.is_some() || relay.is_some()) && combined.is_none() {
+        let base = crate::relay::combine_user_data(push_segment.as_deref(), relay);
+        if (push.is_some() || relay.is_some()) && base.is_none() {
             warn!("push + relay user data exceeds DHT record limit; keeping previous");
             return;
         }
+        // Identity fingerprint rides last when set (see
+        // `set_identity_fingerprint`). If push + relay already
+        // fill the 245-byte record, drop only the fingerprint:
+        // wakeability/relay discoverability that already worked
+        // must not regress for the search pin, and the search
+        // side honestly reports `fingerprint: None` then.
+        let fingerprint = self
+            .identity_fingerprint
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let combined = match fingerprint.as_deref() {
+            Some(fingerprint) => crate::relay::combine_user_data_with_fingerprint(
+                push_segment.as_deref(),
+                relay,
+                Some(fingerprint),
+            )
+            .or_else(|| {
+                warn!(
+                    "identity fingerprint does not fit DHT user data alongside push/relay; publishing without it"
+                );
+                base
+            }),
+            None => base,
+        };
         let user_data = match combined {
             Some(encoded) => match iroh::endpoint_info::UserData::from_str(&encoded) {
                 Ok(data) => Some(data),

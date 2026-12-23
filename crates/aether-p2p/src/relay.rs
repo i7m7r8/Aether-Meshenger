@@ -127,6 +127,18 @@ pub const RELAY_FRAME_MAGIC: [u8; 5] = *b"YZRL\x01";
 /// no `.`, so `.` separates it from the push segment.
 pub const RELAY_USER_DATA_PREFIX: &str = "yzrelay1-";
 
+/// User-data segment prefix for the identity fingerprint
+/// (`yzfp1-<base64url of the 32 fingerprint bytes>`, 49 chars).
+/// The segment always rides last in the combined value, so an
+/// older build's `split_user_data` (which knows only push/relay)
+/// ignores it when a push segment precedes it and never mistakes
+/// it for a usable push endpoint when it does not (it does not
+/// decode as a `yzpush1` compact string). The record is signed
+/// by the endpoint key, so the fingerprint is the endpoint
+/// holder's own assertion — the same trust as a v2 invite's
+/// `?fp=`, i.e. unverified until the safety number is checked.
+pub const FINGERPRINT_USER_DATA_PREFIX: &str = "yzfp1-";
+
 /// The iroh-dns `UserData` limit for the signed DHT record
 /// (mirrors `aether_push::MAX_PUSH_USER_DATA_BYTES`).
 pub const MAX_DHT_USER_DATA_BYTES: usize = 245;
@@ -503,7 +515,8 @@ pub fn combine_user_data(
         && (push.is_empty()
             || push.len() > MAX_DHT_USER_DATA_BYTES
             || push.contains('.')
-            || push.starts_with(RELAY_USER_DATA_PREFIX))
+            || push.starts_with(RELAY_USER_DATA_PREFIX)
+            || push.starts_with(FINGERPRINT_USER_DATA_PREFIX))
     {
         return None;
     }
@@ -529,10 +542,99 @@ pub fn combine_user_data(
     (combined.len() <= MAX_DHT_USER_DATA_BYTES).then_some(combined)
 }
 
+/// Encode a 64-hex identity fingerprint as its DHT user-data
+/// segment (`yzfp1-…`). `None` for anything that is not exactly
+/// 64 hex characters — never publish a malformed pin.
+#[must_use]
+pub fn fingerprint_user_data_segment(fingerprint: &str) -> Option<String> {
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    for (index, pair) in fingerprint.as_bytes().chunks_exact(2).enumerate() {
+        let digit = |byte: u8| -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        };
+        raw[index] = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some(format!(
+        "{FINGERPRINT_USER_DATA_PREFIX}{}",
+        b64url_encode(&raw)
+    ))
+}
+
+/// Read the identity fingerprint out of a DHT user-data value,
+/// as 64 lowercase hex. `None` when the record carries no
+/// fingerprint segment (every record published by an older
+/// build) or the segment is malformed — never a half-parsed
+/// pin. The first fingerprint segment wins, like push/relay.
+#[must_use]
+pub fn fingerprint_from_user_data(value: &str) -> Option<String> {
+    if value.len() > MAX_DHT_USER_DATA_BYTES {
+        return None;
+    }
+    let segment = value
+        .split('.')
+        .find(|segment| segment.starts_with(FINGERPRINT_USER_DATA_PREFIX))?;
+    let encoded = segment.strip_prefix(FINGERPRINT_USER_DATA_PREFIX)?;
+    // 32 bytes encode to exactly 43 base64url chars; reject any
+    // other length before decoding.
+    if encoded.len() != 43 {
+        return None;
+    }
+    let raw = b64url_decode(encoded)?;
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut fingerprint = String::with_capacity(64);
+    for byte in raw {
+        fingerprint.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+        fingerprint.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
+    }
+    Some(fingerprint)
+}
+
+/// Like [`combine_user_data`], plus the identity fingerprint
+/// segment appended last (see [`FINGERPRINT_USER_DATA_PREFIX`]
+/// for why last is the backward-compatible position). Returns
+/// `None` when the fingerprint is malformed or the combination
+/// would exceed the 245-byte record limit — the caller then
+/// falls back to [`combine_user_data`] so a long push segment
+/// keeps wakeability and only the fingerprint is dropped.
+#[must_use]
+pub fn combine_user_data_with_fingerprint(
+    push_segment: Option<&str>,
+    capability: Option<&RelayCapability>,
+    fingerprint: Option<&str>,
+) -> Option<String> {
+    let Some(fingerprint) = fingerprint else {
+        return combine_user_data(push_segment, capability);
+    };
+    let segment = fingerprint_user_data_segment(fingerprint)?;
+    let combined = match combine_user_data(push_segment, capability) {
+        Some(base) => format!("{base}.{segment}"),
+        // No push/relay segment: still publish the fingerprint
+        // alone, unless combine refused a segment that was
+        // actually supplied (overflow/invalid) — publishing
+        // fingerprint-only then would silently unpublish it.
+        None if push_segment.is_none() && capability.is_none() => segment,
+        None => return None,
+    };
+    (combined.len() <= MAX_DHT_USER_DATA_BYTES).then_some(combined)
+}
+
 /// Split a DHT user-data value into `(push_segment,
 /// relay_segment)`. A legacy value with no `.` is a push segment
-/// (or a lone relay segment, by prefix). Unknown segments are
-/// dropped, not guessed at.
+/// (or a lone relay segment, by prefix). The fingerprint
+/// segment is skipped here (read it with
+/// [`fingerprint_from_user_data`]) so it is never mistaken for
+/// the push segment. Unknown segments are dropped, not guessed
+/// at.
 #[must_use]
 pub fn split_user_data(value: &str) -> (Option<String>, Option<String>) {
     // A DHT user-data value cannot exceed the record limit;
@@ -550,6 +652,9 @@ pub fn split_user_data(value: &str) -> (Option<String>, Option<String>) {
             if relay.is_none() {
                 relay = Some(segment.to_string());
             }
+        } else if segment.starts_with(FINGERPRINT_USER_DATA_PREFIX) {
+            // Fingerprint segment: not push, not relay; see
+            // `fingerprint_from_user_data`.
         } else if !segment.is_empty() && push.is_none() {
             push = Some(segment.to_string());
         }
@@ -3575,6 +3680,87 @@ mod tests {
         // Freshness.
         assert!(cap.is_fresh(1_999_999_999));
         assert!(!cap.is_fresh(2_000_000_000));
+    }
+
+    #[test]
+    fn fingerprint_user_data_round_trip_and_backward_compat() {
+        let relay = peer();
+        let cap = capability(relay);
+        let fingerprint = "ab".repeat(32);
+        let segment = fingerprint_user_data_segment(&fingerprint).unwrap();
+        assert!(segment.starts_with(FINGERPRINT_USER_DATA_PREFIX));
+        assert_eq!(segment.len(), 6 + 43);
+        // Uppercase hex encodes to the same segment; decoding
+        // yields lowercase hex.
+        assert_eq!(
+            fingerprint_user_data_segment(&fingerprint.to_ascii_uppercase()),
+            Some(segment.clone())
+        );
+        assert_eq!(
+            fingerprint_from_user_data(&segment).as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // Malformed fingerprints never encode or decode.
+        for bad in ["", "ab", &"zz".repeat(32), &"a".repeat(63)] {
+            assert_eq!(fingerprint_user_data_segment(bad), None, "{bad}");
+        }
+        for bad in ["yzfp1-", "yzfp1-!!!", "yzfp1-AAAA"] {
+            assert_eq!(fingerprint_from_user_data(bad), None, "{bad}");
+        }
+        // Combined push + relay + fingerprint: fingerprint rides
+        // last, split still yields push/relay, fingerprint reads
+        // back. An old build's split (push = first non-relay
+        // segment) likewise keeps the push segment.
+        let push = "eXpwdXNoMTt1cD1odHRwczovL2V4YW1wbGU";
+        let combined =
+            combine_user_data_with_fingerprint(Some(push), Some(&cap), Some(&fingerprint)).unwrap();
+        assert!(combined.len() <= MAX_DHT_USER_DATA_BYTES);
+        assert!(combined.ends_with(&segment));
+        assert_eq!(
+            split_user_data(&combined),
+            (Some(push.to_string()), Some(cap.to_user_data_segment()))
+        );
+        assert_eq!(
+            fingerprint_from_user_data(&combined).as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // Fingerprint alone, and fingerprint without push: split
+        // must not mistake it for the push segment.
+        assert_eq!(
+            combine_user_data_with_fingerprint(None, None, Some(&fingerprint)),
+            Some(segment.clone())
+        );
+        assert_eq!(split_user_data(&segment), (None, None));
+        let relay_and_fp =
+            combine_user_data_with_fingerprint(None, Some(&cap), Some(&fingerprint)).unwrap();
+        assert_eq!(
+            split_user_data(&relay_and_fp),
+            (None, Some(cap.to_user_data_segment()))
+        );
+        // Old records without a fingerprint segment parse None.
+        assert_eq!(fingerprint_from_user_data(push), None);
+        assert_eq!(
+            fingerprint_from_user_data(&combine_user_data(Some(push), Some(&cap)).unwrap()),
+            None
+        );
+        // Overflow refuses the combination (caller falls back to
+        // push+relay without the fingerprint); a malformed
+        // fingerprint refuses too, and a push segment wearing
+        // the fingerprint prefix cannot be combined at all.
+        let long_push = "A".repeat(200);
+        assert_eq!(
+            combine_user_data_with_fingerprint(Some(&long_push), None, Some(&fingerprint)),
+            None
+        );
+        assert_eq!(
+            combine_user_data_with_fingerprint(Some(push), None, Some("nope")),
+            None
+        );
+        assert_eq!(
+            combine_user_data(Some("yzfp1-notpush"), None),
+            None,
+            "a push segment with the fingerprint prefix would not split back"
+        );
     }
 
     #[test]

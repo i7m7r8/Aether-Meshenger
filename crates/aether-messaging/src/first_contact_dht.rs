@@ -144,6 +144,21 @@ const SIGNATURE_LEN: usize = 3_373;
 /// Longest endpoint id / contact JSON accepted in a deposit.
 const MAX_ENDPOINT_ID_BYTES: usize = 128;
 const MAX_CONTACT_JSON_BYTES: usize = 64 * 1024;
+/// Longest ephemeral-room redeem frame JSON accepted in a
+/// deposit. The real frame (kind + room id + 64-hex token,
+/// JSON-escaped inside the custom frame) is ~200 bytes; the
+/// cap is generous headroom, not a second payload channel.
+pub const MAX_ROOM_REDEEM_JSON_BYTES: usize = 1024;
+/// Deposit-plaintext version carrying a room redeem. Plaintext
+/// without one stays [`VERSION`] byte-for-byte, so old peers
+/// keep unsealing ordinary deposits and new peers keep
+/// unsealing old deposits; only a redeem-carrying deposit
+/// (a feature old peers cannot act on anyway — their strict
+/// magic/version + trailing-bytes parse refuses it whole
+/// rather than surfacing a request whose room never burns)
+/// uses the new version. The outer deposit/manifest/identity
+/// versions are unchanged.
+const PLAINTEXT_VERSION_ROOM_REDEEM: u8 = 2;
 
 /// Errors from first-contact DHT operations.
 #[derive(Debug, thiserror::Error)]
@@ -484,29 +499,79 @@ pub async fn publish_chunked(
         encode_chunk_values(kind, slot, epoch, payload, created_millis, expires_millis)?;
     let seq = i64::try_from(seq_millis).map_err(|_| invalid("seq out of range"))?;
     let mut weakest: Option<RecordReceipt> = None;
-    // Chunks in a sliding window: one slow storing node must not
-    // serialise the whole record behind it.
-    let mut pending = FuturesUnordered::new();
-    let mut next = 0usize;
-    loop {
-        while next < chunks.len() && pending.len() < DHT_WINDOW {
-            let index = next;
-            next += 1;
-            let seed = slot_seed(
-                &fingerprint,
-                kind,
-                epoch,
-                slot,
-                u16::try_from(index + 1).map_err(|_| invalid("chunk index overflow"))?,
-            );
-            let value = chunks[index].clone();
-            pending.push(async move { dht.publish_record(&seed, None, &value, seq).await });
+    // Per-chunk retry: a deposit/identity record is 14-17
+    // chunks and the manifest only publishes when EVERY chunk
+    // stored somewhere. The old all-or-nothing pass aborted
+    // on the first transport error and voided the whole
+    // record when one chunk stored at 0 nodes; the keeper
+    // then rotated slot and discarded the partial progress,
+    // so on mobile/CGNAT DHT one bad neighbourhood per pass
+    // meant the contact request never existed. Retry only
+    // the failed / stored-nowhere chunks in place (same
+    // slot, same seq — identical signed values, idempotent)
+    // for a few rounds before giving up honestly.
+    let mut outstanding: Vec<usize> = (0..chunks.len()).collect();
+    let mut last_error: Option<FirstContactError> = None;
+    for _round in 0..4 {
+        if outstanding.is_empty() {
+            break;
         }
-        match pending.next().await {
-            Some(Ok(receipt)) => note(&mut weakest, receipt),
-            Some(Err(e)) => return Err(e.into()),
-            None => break,
+        // Chunks in a sliding window: one slow storing node
+        // must not serialise the whole record behind it.
+        let mut pending = FuturesUnordered::new();
+        let mut next = 0usize;
+        let mut retry: Vec<usize> = Vec::new();
+        loop {
+            while next < outstanding.len() && pending.len() < DHT_WINDOW {
+                let index = outstanding[next];
+                next += 1;
+                let seed = slot_seed(
+                    &fingerprint,
+                    kind,
+                    epoch,
+                    slot,
+                    u16::try_from(index + 1).map_err(|_| invalid("chunk index overflow"))?,
+                );
+                let value = chunks[index].clone();
+                pending.push(
+                    async move { (index, dht.publish_record(&seed, None, &value, seq).await) },
+                );
+            }
+            match pending.next().await {
+                Some((index, Ok(receipt))) => {
+                    if receipt.stored_at == 0 {
+                        retry.push(index);
+                    } else {
+                        // Only stored receipts count toward the
+                        // weakest: a chunk that stored nowhere
+                        // in round 1 but landed on retry must
+                        // not void the manifest below.
+                        note(&mut weakest, receipt);
+                    }
+                }
+                Some((index, Err(e))) => {
+                    retry.push(index);
+                    last_error = Some(e.into());
+                }
+                None => break,
+            }
         }
+        outstanding = retry;
+    }
+    if !outstanding.is_empty() {
+        // Still missing chunks after in-place retries: no
+        // manifest (below), honest weakest receipt. A pure
+        // transport failure with nothing stored at all keeps
+        // surfacing as an error for the caller's backoff.
+        if weakest.is_none()
+            && let Some(error) = last_error
+        {
+            return Err(error);
+        }
+        return Ok(RecordReceipt {
+            target: weakest.map_or([0; 20], |receipt| receipt.target),
+            stored_at: 0,
+        });
     }
     // P0: a chunk that stored nowhere must not leave a
     // dangling manifest pointing at missing chunks (the
@@ -524,9 +589,20 @@ pub async fn publish_chunked(
         }));
     }
     let manifest_seed = slot_seed(&fingerprint, kind, epoch, slot, 0);
-    let receipt = dht
+    // The manifest is the commit point: retry it in place
+    // too, or one stored-nowhere manifest voids 17 good
+    // chunk puts exactly like the old chunk pass did.
+    let mut receipt = dht
         .publish_record(&manifest_seed, None, &manifest_value, seq)
         .await?;
+    for _ in 0..3 {
+        if receipt.stored_at > 0 {
+            break;
+        }
+        receipt = dht
+            .publish_record(&manifest_seed, None, &manifest_value, seq)
+            .await?;
+    }
     note(&mut weakest, receipt);
     Ok(weakest.unwrap_or(receipt))
 }
@@ -664,10 +740,17 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
     fn magic(&mut self, magic: [u8; 6]) -> Result<()> {
-        if self.take(6)? != magic.as_slice() || self.take(1)? != [VERSION] {
+        self.magic_any(magic, &[VERSION]).map(|_| ())
+    }
+    fn magic_any(&mut self, magic: [u8; 6], versions: &[u8]) -> Result<u8> {
+        if self.take(6)? != magic.as_slice() {
             return Err(invalid("bad first-contact magic/version"));
         }
-        Ok(())
+        let version = self.take(1)?[0];
+        if !versions.contains(&version) {
+            return Err(invalid("bad first-contact magic/version"));
+        }
+        Ok(version)
     }
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
@@ -972,6 +1055,16 @@ pub struct FirstContactDeposit {
     pub handshake_frame: Vec<u8>,
     /// Contact-request frame JSON (Initiate deposits only).
     pub contact_frame_json: Option<String>,
+    /// Ephemeral-room redeem frame JSON (Initiate deposits
+    /// only): the scanner's one-time-room redemption proof,
+    /// carried inside the seal so the issuer burns the room
+    /// and surfaces Accept pre-session instead of waiting
+    /// for a ratchet session that hard CGNAT may never form.
+    /// Serialised `CustomFrame` JSON; the app dispatches it
+    /// through the same background redeem handler as a
+    /// ratchet-carried proof, authenticated here by the
+    /// deposit signature + recipient binding.
+    pub room_redeem_json: Option<String>,
     /// When sealed, Unix millis.
     pub created_millis: u64,
     /// When it stops being valid, Unix millis.
@@ -1027,6 +1120,7 @@ fn deposit_plaintext(
     kind: DepositKind,
     handshake_frame: &[u8],
     contact_frame_json: Option<&str>,
+    room_redeem_json: Option<&str>,
     created_millis: u64,
     expires_millis: u64,
 ) -> Result<Vec<u8>> {
@@ -1047,10 +1141,25 @@ fn deposit_plaintext(
     if kind == DepositKind::Respond && contact_frame_json.is_some() {
         return Err(invalid("respond deposit must not carry a contact frame"));
     }
+    if room_redeem_json
+        .is_some_and(|json| json.is_empty() || json.len() > MAX_ROOM_REDEEM_JSON_BYTES)
+    {
+        return Err(invalid("room redeem JSON size out of range"));
+    }
+    if kind == DepositKind::Respond && room_redeem_json.is_some() {
+        return Err(invalid("respond deposit must not carry a room redeem"));
+    }
     let public = sender.to_public_identity();
     let mut out = Vec::new();
     out.extend_from_slice(PLAINTEXT_MAGIC);
-    out.push(VERSION);
+    // Redeem-carrying plaintext is v2 (see
+    // PLAINTEXT_VERSION_ROOM_REDEEM); everything else keeps
+    // the exact v1 bytes old peers already unseal.
+    out.push(if room_redeem_json.is_some() {
+        PLAINTEXT_VERSION_ROOM_REDEEM
+    } else {
+        VERSION
+    });
     out.push(kind.to_byte());
     write_field(&mut out, sender_endpoint_id.as_bytes());
     write_field(&mut out, &public.signing_public);
@@ -1062,6 +1171,13 @@ fn deposit_plaintext(
             write_field(&mut out, json.as_bytes());
         }
         None => out.push(0),
+    }
+    if let Some(json) = room_redeem_json {
+        // v2 only: flag + field, inside the signed prefix so
+        // the redeem is bound to this sender + recipient
+        // exactly like the contact frame.
+        out.push(1);
+        write_field(&mut out, json.as_bytes());
     }
     out.extend_from_slice(&created_millis.to_be_bytes());
     out.extend_from_slice(&expires_millis.to_be_bytes());
@@ -1141,6 +1257,37 @@ pub fn seal_initiate_deposit(
     contact_frame_json: &str,
     now_millis: u64,
 ) -> Result<SealedDeposit> {
+    seal_initiate_deposit_with_room_redeem(
+        sender,
+        sender_endpoint_id,
+        recipient_bundle,
+        handshake_frame,
+        contact_frame_json,
+        None,
+        now_millis,
+    )
+}
+
+/// [`seal_initiate_deposit`] plus the scanner's ephemeral-room
+/// redeem frame JSON inside the seal, so the issuer burns the
+/// one-time room and surfaces Accept on deposit ingest,
+/// pre-session. `None` is byte-identical to
+/// [`seal_initiate_deposit`] (plaintext v1); `Some` uses
+/// plaintext v2, refused whole by pre-redeem peers.
+///
+/// # Errors
+/// As [`seal_initiate_deposit`], plus an empty/oversized
+/// redeem JSON ([`MAX_ROOM_REDEEM_JSON_BYTES`]).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_initiate_deposit_with_room_redeem(
+    sender: &Identity,
+    sender_endpoint_id: &str,
+    recipient_bundle: &PrekeyBundle,
+    handshake_frame: &[u8],
+    contact_frame_json: &str,
+    room_redeem_json: Option<&str>,
+    now_millis: u64,
+) -> Result<SealedDeposit> {
     if !recipient_bundle.one_time_prekeys.is_empty() {
         return Err(invalid(
             "initiate deposit bundle must be signed-only (identity record)",
@@ -1157,6 +1304,7 @@ pub fn seal_initiate_deposit(
         DepositKind::Initiate,
         handshake_frame,
         Some(contact_frame_json),
+        room_redeem_json,
         now_millis,
         expires_millis,
     )?;
@@ -1194,6 +1342,7 @@ pub fn seal_respond_deposit(
         DepositKind::Respond,
         handshake_frame,
         None,
+        None,
         now_millis,
         expires_millis,
     )?;
@@ -1230,6 +1379,36 @@ pub fn seal_initiate_deposit_to_identity(
     contact_frame_json: Option<&str>,
     now_millis: u64,
 ) -> Result<SealedDeposit> {
+    seal_initiate_deposit_to_identity_with_room_redeem(
+        sender,
+        sender_endpoint_id,
+        recipient_identity,
+        handshake_frame,
+        contact_frame_json,
+        None,
+        now_millis,
+    )
+}
+
+/// [`seal_initiate_deposit_to_identity`] plus the ephemeral-room
+/// redeem frame JSON inside the seal (glare winner who scanned
+/// the peer's one-time room: the burn proof rides the
+/// back-deposit instead of waiting for a session). `None` is
+/// byte-identical to [`seal_initiate_deposit_to_identity`].
+///
+/// # Errors
+/// As [`seal_initiate_deposit_to_identity`], plus an
+/// empty/oversized redeem JSON.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_initiate_deposit_to_identity_with_room_redeem(
+    sender: &Identity,
+    sender_endpoint_id: &str,
+    recipient_identity: &PublicIdentity,
+    handshake_frame: &[u8],
+    contact_frame_json: Option<&str>,
+    room_redeem_json: Option<&str>,
+    now_millis: u64,
+) -> Result<SealedDeposit> {
     let recipient_fingerprint = recipient_identity.fingerprint();
     let kem_public = HybridKemPublicKey::from_bytes(&recipient_identity.kem_public)?;
     let (secret, kem_ciphertext) = Identity::encapsulate_to(&kem_public)?;
@@ -1241,6 +1420,7 @@ pub fn seal_initiate_deposit_to_identity(
         DepositKind::Initiate,
         handshake_frame,
         contact_frame_json,
+        room_redeem_json,
         now_millis,
         expires_millis,
     )?;
@@ -1339,7 +1519,11 @@ pub fn unseal_deposit(
     let plaintext =
         decrypt(&key, &ciphertext, &aad).map_err(|e| FirstContactError::Crypto(e.to_string()))?;
     let mut reader = Reader::new(&plaintext);
-    reader.magic(*PLAINTEXT_MAGIC)?;
+    // v1 = no room redeem (every pre-redeem deposit); v2 =
+    // redeem field after the contact frame. Anything else is
+    // refused, never guessed at.
+    let plaintext_version =
+        reader.magic_any(*PLAINTEXT_MAGIC, &[VERSION, PLAINTEXT_VERSION_ROOM_REDEEM])?;
     let kind = DepositKind::from_byte(reader.u8()?)?;
     if kind != header.kind {
         return Err(invalid("deposit kind mismatch inside seal"));
@@ -1364,6 +1548,20 @@ pub fn unseal_deposit(
         ),
         other => return Err(invalid(format!("bad contact-frame flag {other}"))),
     };
+    let room_redeem_json = if plaintext_version == PLAINTEXT_VERSION_ROOM_REDEEM {
+        match reader.u8()? {
+            1 => Some(
+                String::from_utf8(reader.field(MAX_ROOM_REDEEM_JSON_BYTES)?)
+                    .map_err(|_| invalid("room redeem JSON is not UTF-8"))?,
+            ),
+            other => return Err(invalid(format!("bad room-redeem flag {other}"))),
+        }
+    } else {
+        None
+    };
+    if room_redeem_json.as_deref().is_some_and(str::is_empty) {
+        return Err(invalid("empty room redeem JSON in deposit"));
+    }
     let created_millis = reader.u64()?;
     let expires_millis = reader.u64()?;
     let signed_len = reader.offset;
@@ -1389,6 +1587,9 @@ pub fn unseal_deposit(
     if kind == DepositKind::Respond && contact_frame_json.is_some() {
         return Err(invalid("respond deposit carries a contact frame"));
     }
+    if kind == DepositKind::Respond && room_redeem_json.is_some() {
+        return Err(invalid("respond deposit carries a room redeem"));
+    }
     let mut signed = Vec::new();
     signed.extend_from_slice(DEPOSIT_SIGNATURE_DOMAIN);
     write_field(&mut signed, recipient_fingerprint.as_bytes());
@@ -1404,6 +1605,7 @@ pub fn unseal_deposit(
         },
         handshake_frame,
         contact_frame_json,
+        room_redeem_json,
         created_millis,
         expires_millis,
     })
@@ -1685,6 +1887,130 @@ mod tests {
         assert!(unseal_deposit(&tampered, &secret, &recipient.fingerprint(), NOW).is_err());
         // Expired deposit refused at the header.
         assert!(parse_deposit_header(&sealed.payload, NOW + DEPOSIT_TTL_MILLIS).is_err());
+    }
+
+    #[test]
+    fn initiate_deposit_carries_room_redeem_inside_seal() {
+        let sender = Identity::generate();
+        let recipient = Identity::generate();
+        let (mut recipient_store, bundle) = signed_only_bundle(&recipient);
+        let initiate = HandshakeFrame::Initiate(vec![7u8; 64]).to_bytes();
+        let redeem = "{\"kind\":\"ephemeral_room_redeem\",\"payload_json\":\"{}\"}";
+        let sealed = seal_initiate_deposit_with_room_redeem(
+            &sender,
+            "sender-endpoint",
+            &bundle,
+            &initiate,
+            "{\"action\":\"request\"}",
+            Some(redeem),
+            NOW,
+        )
+        .unwrap();
+        // Token-bearing redeem is inside the seal, not clear.
+        assert!(
+            !sealed
+                .payload
+                .windows(b"ephemeral_room_redeem".len())
+                .any(|w| w == b"ephemeral_room_redeem")
+        );
+        let header = parse_deposit_header(&sealed.payload, NOW).unwrap();
+        let DepositSeal::SignedPrekey(encapsulation) = &header.seal else {
+            panic!("initiate deposit must seal to the signed prekey");
+        };
+        let secret = recipient_store
+            .decapsulate(encapsulation, NOW, false)
+            .unwrap();
+        let deposit =
+            unseal_deposit(&sealed.payload, &secret, &recipient.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.room_redeem_json.as_deref(), Some(redeem));
+        assert_eq!(
+            deposit.contact_frame_json.as_deref(),
+            Some("{\"action\":\"request\"}")
+        );
+        // No-redeem deposit stays v1-shaped: unseals with no
+        // redeem (old deposits / old peers unaffected).
+        let plain = seal_initiate_deposit(
+            &sender,
+            "sender-endpoint",
+            &bundle,
+            &initiate,
+            "{\"action\":\"request\"}",
+            NOW,
+        )
+        .unwrap();
+        let header = parse_deposit_header(&plain.payload, NOW).unwrap();
+        let DepositSeal::SignedPrekey(encapsulation) = &header.seal else {
+            panic!("signed-prekey seal expected");
+        };
+        let secret = recipient_store
+            .decapsulate(encapsulation, NOW, false)
+            .unwrap();
+        let deposit =
+            unseal_deposit(&plain.payload, &secret, &recipient.fingerprint(), NOW).unwrap();
+        assert!(deposit.room_redeem_json.is_none());
+        // Identity-KEM (glare) variant carries it too, even
+        // frame-less; oversized/empty redeem refused at seal.
+        let glare = seal_initiate_deposit_to_identity_with_room_redeem(
+            &sender,
+            "sender-endpoint",
+            &recipient.to_public_identity(),
+            &initiate,
+            None,
+            Some(redeem),
+            NOW,
+        )
+        .unwrap();
+        let header = parse_deposit_header(&glare.payload, NOW).unwrap();
+        let DepositSeal::IdentityKem(ciphertext) = &header.seal else {
+            panic!("identity-KEM seal expected");
+        };
+        let secret = recipient.decapsulate(ciphertext).unwrap();
+        let deposit =
+            unseal_deposit(&glare.payload, &secret, &recipient.fingerprint(), NOW).unwrap();
+        assert_eq!(deposit.room_redeem_json.as_deref(), Some(redeem));
+        assert!(deposit.contact_frame_json.is_none());
+        let oversized = "x".repeat(MAX_ROOM_REDEEM_JSON_BYTES + 1);
+        assert!(
+            seal_initiate_deposit_with_room_redeem(
+                &sender,
+                "sender-endpoint",
+                &bundle,
+                &initiate,
+                "{}",
+                Some(&oversized),
+                NOW,
+            )
+            .is_err()
+        );
+        assert!(
+            seal_initiate_deposit_with_room_redeem(
+                &sender,
+                "sender-endpoint",
+                &bundle,
+                &initiate,
+                "{}",
+                Some(""),
+                NOW,
+            )
+            .is_err()
+        );
+        // Initiate-only: a Respond plaintext must never carry
+        // one (checked at the shared plaintext builder).
+        let respond = HandshakeFrame::Respond(vec![3u8; 64]).to_bytes();
+        assert!(
+            deposit_plaintext(
+                &sender,
+                "sender-endpoint",
+                &recipient.fingerprint(),
+                DepositKind::Respond,
+                &respond,
+                None,
+                Some(redeem),
+                NOW,
+                NOW + DEPOSIT_TTL_MILLIS,
+            )
+            .is_err()
+        );
     }
 
     #[test]
