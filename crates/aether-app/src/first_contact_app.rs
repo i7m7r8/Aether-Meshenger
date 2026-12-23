@@ -719,6 +719,14 @@ struct PendingDeposit {
     /// polls every slot.
     #[serde(default)]
     publish_attempts: u64,
+    /// Sealed payload carries a room-redeem proof. A
+    /// redeem scanned after this deposit was created is
+    /// not in the frozen payload; such a deposit retires
+    /// immediately so recreation carries the redeem
+    /// inside the room's 10-minute expiry instead of
+    /// after the 30-minute recreation window.
+    #[serde(default)]
+    carries_room_redeem: bool,
 }
 
 /// Slot for publish attempt `attempt` of a deposit whose
@@ -1319,6 +1327,7 @@ pub(crate) fn persist_live_glare_back_deposit(
         // No put yet: the keeper's first republish is
         // attempt 0 (base slot), due immediately.
         publish_attempts: 0,
+        carries_room_redeem: room_redeem_json.is_some(),
     };
     let mut persisted = false;
     update_deposits(state, fc, |deposits| {
@@ -2191,8 +2200,21 @@ async fn drive_pending_deposits(
             }
             continue;
         }
+        // Asymmetric-session heal: sender holds a ratchet
+        // but the request is still unacked (PendingOutgoing)
+        // — the receiver may be fresh/sessionless and can
+        // only fetch this deposit. Retiring on session-land
+        // stranded the request forever; keep it live until
+        // accept/ack moves the book out of PendingOutgoing.
+        let redeem_missing = target == deposit.peer_id
+            && deposit.source_deposit_id_hex.is_empty()
+            && !deposit.carries_room_redeem
+            && crate::ephemeral_room_app::pending_redeem_frame_json(state, &deposit.peer_id)
+                .is_some();
         let live = deposit.expires_millis > now
-            && !state.session.has_session(&target)
+            && !redeem_missing
+            && (!state.session.has_session(&target)
+                || book_state == Some(ContactState::PendingOutgoing))
             && active_since.is_some_and(|since| !deposit_recreation_due(since, now));
         if !live {
             dead.push((
@@ -2413,9 +2435,14 @@ async fn drive_pending_deposits(
             }) {
                 contact_presence::deposit_contact_frame_copies(state, &peer_id, &frame);
             }
-            if state.session.has_session(&peer_id) {
-                continue;
-            }
+            // No session skip: PendingOutgoing is unacked by
+            // definition. A sender-side ratchet proves
+            // nothing about a fresh/reinstalled receiver,
+            // whose only fetchable copy is this deposit
+            // (mailbox copies need the handshake hash it
+            // never received). Deposit creation installs a
+            // pending handshake only; the live ratchet is
+            // untouched until a Respond completes.
         }
         let Some(fingerprint) = deposit_fingerprint(state, &peer_id) else {
             // No fingerprint from invite, username pin, or
@@ -2605,6 +2632,7 @@ async fn recreate_glare_deposit(
             publish_failures: 0,
             source_deposit_id_hex: marker.source_deposit_id_hex.clone(),
             publish_attempts: 1,
+            carries_room_redeem: room_redeem_json.is_some(),
         };
         update_deposits(state, fc, |deposits| {
             deposits.retain(|deposit| deposit_target(deposit) != peer_id.as_str());
@@ -2755,8 +2783,18 @@ async fn create_deposits_for_peer(
             targets.len()
         );
     }
+    let pending_outgoing = state
+        .contact_book
+        .lock()
+        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingOutgoing));
     for (device_id, device_fingerprint) in &targets {
-        if state.session.has_session(device_id) || deposit_pending(fc, device_id) {
+        // Primary target of an unacked request deposits
+        // even with a sender-side session (asymmetric
+        // receiver); sibling/accepted targets keep the
+        // session skip.
+        let session_skip =
+            state.session.has_session(device_id) && !(pending_outgoing && device_id == peer_id);
+        if session_skip || deposit_pending(fc, device_id) {
             continue;
         }
         create_deposit(state, fc, dht, peer_id, device_id, device_fingerprint, now).await;
@@ -3080,6 +3118,7 @@ async fn create_deposit(
             // The initial put below is attempt 0 (base slot);
             // keeper republishes rotate from attempt 1.
             publish_attempts: 1,
+            carries_room_redeem: room_redeem_json.is_some(),
         };
         update_deposits(state, fc, |deposits| {
             deposits.retain(|deposit| deposit_target(deposit) != device_id);
@@ -4533,6 +4572,7 @@ async fn deposit_glare_initiate(
         // publish await), not only on a confirmed store.
         source_deposit_id_hex: source_deposit_id_hex.to_string(),
         publish_attempts: 1,
+        carries_room_redeem: room_redeem_json.is_some(),
     };
     // urgent-rx-p13-surface: replacing an older deposit
     // for this peer orphans its glare source (if any);
@@ -5408,6 +5448,7 @@ mod tests {
             publish_failures: 0,
             source_deposit_id_hex: String::new(),
             publish_attempts: 0,
+            carries_room_redeem: false,
         };
         assert!(!is_glare_back_deposit(&deposit));
         deposit.source_deposit_id_hex = "src".into();
@@ -5833,6 +5874,7 @@ mod tests {
             publish_failures: 0,
             source_deposit_id_hex: source.into(),
             publish_attempts: 1,
+            carries_room_redeem: false,
         };
         let owned = pending_source_ids(
             &[respond("respond-src", false), respond("done-src", true)],
