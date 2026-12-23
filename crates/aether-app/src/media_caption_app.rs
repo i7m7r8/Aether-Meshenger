@@ -839,9 +839,9 @@ mod tests {
 
     #[test]
     fn sniff_kind_recognises_extensionless_picks() {
+        type SniffCase<'a> = (&'a str, &'a [u8], Option<(&'a str, &'a str)>);
         let dir = std::env::temp_dir().join(format!("aether-sniff-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        type SniffCase<'a> = (&'a str, &'a [u8], Option<(&'a str, &'a str)>);
         let cases: [SniffCase<'_>; 4] = [
             ("photo", b"\xFF\xD8\xFF\xE0rest", Some(("image", "jpg"))),
             ("clip", b"\0\0\0\x18ftypmp42rest", Some(("video", "mp4"))),

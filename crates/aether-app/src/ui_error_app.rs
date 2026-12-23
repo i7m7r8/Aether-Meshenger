@@ -1518,8 +1518,7 @@ mod tests {
                             } else {
                                 header
                                     .split(|c: char| !c.is_alphanumeric() && c != '-')
-                                    .filter(|t| !t.is_empty())
-                                    .next_back()
+                                    .rfind(|t| !t.is_empty())
                                     .unwrap_or("?")
                                     .to_string()
                             }

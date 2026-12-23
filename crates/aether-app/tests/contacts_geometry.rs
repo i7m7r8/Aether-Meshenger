@@ -32,9 +32,9 @@ fn gutter_stats(app: &AppWindow) -> (usize, usize, usize) {
     let px = buf.as_slice();
     let bg = px[0];
     let is_bg = |p: slint::Rgba8Pixel| {
-        (p.r as i32 - bg.r as i32).abs() <= 8
-            && (p.g as i32 - bg.g as i32).abs() <= 8
-            && (p.b as i32 - bg.b as i32).abs() <= 8
+        (i32::from(p.r) - i32::from(bg.r)).abs() <= 8
+            && (i32::from(p.g) - i32::from(bg.g)).abs() <= 8
+            && (i32::from(p.b) - i32::from(bg.b)).abs() <= 8
     };
     let (mut content, mut left, mut right) = (0usize, 0usize, 0usize);
     // Exclude the bottom nav (full-width by design).
@@ -69,7 +69,37 @@ fn contacts_and_rooms_fit_360px_en_and_bn() {
     // contact) paints in one snapshot, no scrolling needed.
     app.window().set_size(slint::PhysicalSize::new(360, 6000));
     app.show().unwrap();
+    populate_worst_case_state(&app);
 
+    for lang in ["en", "bn"] {
+        app.set_language(SharedString::from(lang));
+        // Leave and re-enter so the conditional page is
+        // (re)instantiated with current values, as on the phone.
+        app.set_current_page(SharedString::from("chats"));
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        app.set_current_page(SharedString::from("contacts"));
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+        let (content, left, right) = gutter_stats(&app);
+        assert!(
+            content > 20_000,
+            "contacts page ({lang}) should paint, got {content} content pixels"
+        );
+        assert_eq!(
+            right, 0,
+            "contacts/rooms ({lang}) must not clip the right edge at 360px: \
+             {right} content pixels in x>348 gutter"
+        );
+        assert_eq!(
+            left, 0,
+            "contacts/rooms ({lang}) must not overflow the left edge at 360px: \
+             {left} content pixels in x<11 gutter"
+        );
+    }
+}
+
+/// Populate realistic worst-case Contacts state (over-long
+/// names/ids, My QR open, live + pending rooms).
+fn populate_worst_case_state(app: &AppWindow) {
     let long = "Averylongcontactnamethatexceedstheviewportwidthsignificantly";
     app.set_contacts(ModelRc::new(VecModel::from(vec![ContactItem {
         name: SharedString::from(long),
@@ -145,29 +175,4 @@ fn contacts_and_rooms_fit_360px_en_and_bn() {
     app.set_contacts_error(SharedString::from(
         "Could not add that contact: the invite has expired or was already used once",
     ));
-
-    for lang in ["en", "bn"] {
-        app.set_language(SharedString::from(lang));
-        // Leave and re-enter so the conditional page is
-        // (re)instantiated with current values, as on the phone.
-        app.set_current_page(SharedString::from("chats"));
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
-        app.set_current_page(SharedString::from("contacts"));
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
-        let (content, left, right) = gutter_stats(&app);
-        assert!(
-            content > 20_000,
-            "contacts page ({lang}) should paint, got {content} content pixels"
-        );
-        assert_eq!(
-            right, 0,
-            "contacts/rooms ({lang}) must not clip the right edge at 360px: \
-             {right} content pixels in x>348 gutter"
-        );
-        assert_eq!(
-            left, 0,
-            "contacts/rooms ({lang}) must not overflow the left edge at 360px: \
-             {left} content pixels in x<11 gutter"
-        );
-    }
 }
