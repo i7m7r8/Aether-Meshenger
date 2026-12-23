@@ -1477,7 +1477,7 @@ pub fn surface_room_redeem_request(
     }
 }
 
-/// First of `[canonical, raw]` holding a PendingIncoming
+/// First of `[canonical, raw]` holding a `PendingIncoming`
 /// entry; canonical when neither does (error path unchanged).
 fn resolve_pending_key(state: &AppState, raw: &str, canonical: &str) -> String {
     let pending = |key: &str| {

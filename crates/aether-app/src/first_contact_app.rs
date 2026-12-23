@@ -2494,42 +2494,37 @@ async fn drive_pending_deposits(
             // pending handshake only; the live ratchet is
             // untouched until a Respond completes.
         }
-        let fingerprint = match deposit_fingerprint(state, &peer_id) {
-            Some(fingerprint) => fingerprint,
-            None => {
-                // No fingerprint from invite, username pin, or
-                // exchanged identity. Add-time resolve was
-                // one-shot: a peer offline / not yet propagated
-                // then, behind CGNAT now, could never heal —
-                // deposit skipped forever. Re-resolve here
-                // (same endpoint-signed trust as add-time,
-                // throttled by the create-attempt stamp) and
-                // pin on endpoint match, then fall through to
-                // create in this same round.
-                let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
-                    deposit_create_throttled(attempts.get(&peer_id).copied(), now)
-                });
-                let resolved = if throttled {
-                    None
-                } else {
-                    if let Ok(mut attempts) = fc.create_attempts.lock() {
-                        attempts.insert(peer_id.clone(), now_millis());
-                    }
-                    resolve_fingerprint_from_dht(state, &peer_id).await
-                };
-                match resolved {
-                    Some(fingerprint) => fingerprint,
-                    None => {
-                        warn!(
-                            "first-contact deposit for {peer_id} skipped: no invite/username/exchanged fingerprint (DEPOSIT_NO_FINGERPRINT)"
-                        );
-                        session_blocker_app::record_deposit(
-                            &peer_id,
-                            SessionBlocker::DepositNoFingerprint,
-                        );
-                        continue;
-                    }
+        let fingerprint = if let Some(fingerprint) = deposit_fingerprint(state, &peer_id) {
+            fingerprint
+        } else {
+            // No fingerprint from invite, username pin, or
+            // exchanged identity. Add-time resolve was
+            // one-shot: a peer offline / not yet propagated
+            // then, behind CGNAT now, could never heal —
+            // deposit skipped forever. Re-resolve here
+            // (same endpoint-signed trust as add-time,
+            // throttled by the create-attempt stamp) and
+            // pin on endpoint match, then fall through to
+            // create in this same round.
+            let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
+                deposit_create_throttled(attempts.get(&peer_id).copied(), now)
+            });
+            let resolved = if throttled {
+                None
+            } else {
+                if let Ok(mut attempts) = fc.create_attempts.lock() {
+                    attempts.insert(peer_id.clone(), now_millis());
                 }
+                resolve_fingerprint_from_dht(state, &peer_id).await
+            };
+            if let Some(fingerprint) = resolved {
+                fingerprint
+            } else {
+                warn!(
+                    "first-contact deposit for {peer_id} skipped: no invite/username/exchanged fingerprint (DEPOSIT_NO_FINGERPRINT)"
+                );
+                session_blocker_app::record_deposit(&peer_id, SessionBlocker::DepositNoFingerprint);
+                continue;
             }
         };
         // Throttle CHECK only here; the timestamp is taken
