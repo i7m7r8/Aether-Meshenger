@@ -2516,9 +2516,18 @@ mod tests {
             ranked.iter().any(|candidate| candidate.addr == fresh),
             "global candidate survives LAN flood in the ranked dial set"
         );
+        assert!(
+            merged.ip_addrs().any(|addr| *addr == fresh),
+            "global candidate survives LAN flood in the merged address"
+        );
+        // Dial order is the ranked provenanced vec (see the
+        // fresh-vs-stale assertion above): `EndpointAddr`
+        // stores `ip_addrs` as a sorted set, so its first
+        // entry is the numerically smallest address
+        // (the stale :11111 fallback), not the first dial.
         assert_eq!(
-            merged.ip_addrs().next(),
-            Some(&fresh),
+            ranked.first().map(|candidate| candidate.addr),
+            Some(fresh),
             "global candidate survives LAN flood and dials first"
         );
     }

@@ -2812,7 +2812,18 @@ mod tests {
 
     #[test]
     fn host_invite_accept_leave_lifecycle() {
-        let call_id = Uuid::now_v7();
+        // Fixed call id: it seeds the relay tree
+        // (`relay_tree::hash64`), and this test asserts the
+        // shape where both invitees are direct children of
+        // the host. A fresh `Uuid::now_v7()` re-rolls the
+        // tree per run — in roughly one run in nine the
+        // second invitee instead parents under the first
+        // (a valid tree: legs are tree neighbours only, so
+        // the host then holds one leg, not two) and the
+        // assertions below fail spuriously. This seed
+        // deterministically yields host children
+        // `alice` + `bob`.
+        let call_id = Uuid::from_u128(0x0198_0000_0000_7000_8000_0000_0000_0000);
         let mut host = GroupCallManager::new();
         let invitees = members(&["alice", "bob"]);
         let events = host

@@ -10227,8 +10227,8 @@ pub(crate) fn peer_may_call(state: &AppState, peer_id: &str) -> bool {
     // the accepted predecessor signed the successor, so the
     // banner warns but admission continues (a ban still
     // shuts it: the level is then Blocked, not Changed).
-    if !trust_gate_app::gate_open(state, peer_id)
-        && !(trust_gate_app::level(state, peer_id) == aether_messaging::trust::TrustLevel::Changed
+    if !(trust_gate_app::gate_open(state, peer_id)
+        || trust_gate_app::level(state, peer_id) == aether_messaging::trust::TrustLevel::Changed
             && signed_rotation_alert(state, peer_id))
     {
         return false;
