@@ -3351,7 +3351,13 @@ mod tests {
         let Ok(node) = mainline::Dht::builder().bootstrap(&bootstrap).build() else {
             return false;
         };
-        node.as_async().bootstrapped().await
+        // Bounded: an unbounded bootstrap wait hung the whole
+        // test binary (CI test job timeout) when loopback UDP
+        // was contended; treat a slow bootstrap as "not
+        // bootstrapped" so callers take their skip path.
+        tokio::time::timeout(Duration::from_secs(10), node.as_async().bootstrapped())
+            .await
+            .unwrap_or(false)
     }
 
     #[tokio::test]

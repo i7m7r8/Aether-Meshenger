@@ -4242,8 +4242,22 @@ impl Node {
             .mapped
             .lock()
             .map_or_else(|_| Vec::new(), |mut slots| slots.advance_generation().1);
-        for managed in old {
-            managed.unmap().await;
+        // Bounded like the router close below: a router that
+        // never answers the unmap (UPnP/NAT-PMP/PCP) must not
+        // hang shutdown/restart/test teardown unbounded.
+        let unmap_all = async {
+            for managed in old {
+                managed.unmap().await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, unmap_all)
+            .await
+            .is_err()
+        {
+            warn!(
+                "node shutdown: port unmap exceeded {}s; proceeding with teardown",
+                SHUTDOWN_TIMEOUT.as_secs()
+            );
         }
         // Bounded close (see SHUTDOWN_TIMEOUT): router
         // shutdown closes the endpoint and drains every

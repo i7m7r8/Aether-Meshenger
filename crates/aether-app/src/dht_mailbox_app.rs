@@ -271,6 +271,20 @@ fn spawn_ack(
         return;
     }
     tokio::spawn(async move {
+        // RAII claim release: if this task is dropped (runtime
+        // teardown in tests, shutdown) before the ack lands,
+        // the claim must not leak in the process-global set —
+        // a leaked claim blocks re-ack of that slot forever
+        // and makes every quiescence wait burn its full bound.
+        struct ClaimGuard(AckClaim);
+        impl Drop for ClaimGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = acks_in_flight().lock() {
+                    guard.remove(&self.0);
+                }
+            }
+        }
+        let _claim_guard = ClaimGuard(claim);
         static SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
         let semaphore = SEMAPHORE
@@ -279,9 +293,6 @@ fn spawn_ack(
         let _permit = semaphore.acquire_owned().await.ok();
         let _ =
             ack_manifest_slot(&*dht, &secret, &peer, &local, epoch, slot, message_id, now).await;
-        if let Ok(mut guard) = acks_in_flight().lock() {
-            guard.remove(&claim);
-        }
     });
 }
 

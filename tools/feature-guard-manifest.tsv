@@ -284,7 +284,7 @@ crates/aether-messaging/src/view_once.rs	173
 crates/aether-messaging/src/whiteboard.rs	3623
 crates/aether-p2p/src/connection_manager.rs	409
 crates/aether-p2p/src/connectivity_checks.rs	449
-crates/aether-p2p/src/dht.rs	1483
+crates/aether-p2p/src/dht.rs	1855
 crates/aether-p2p/src/dht6.rs	713
 crates/aether-p2p/src/dht_store.rs	314
 crates/aether-p2p/src/dht_value_policy.rs	370
