@@ -38,6 +38,24 @@
 # baseline-update 2026-12-20: remove relay-map-note reason: Signal-clean network status: dummy constellation/relay-map text removed
 # baseline-update 2026-12-20: remove save-settings reason: Settings auto-save: giant Save button removed per user directive 2026-12-21; toggles save immediately, text fields on Enter/leaving subpage
 # slice10-compile-fix: add only the 13 slice10 keys (strings.slint:817-829); tree-wide regen by integrator
+# baseline-update 2026-12-23: remove plugin-cancel-install reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-capability-label reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-confirm-install reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-conversation-label reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-disable reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-enable reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-expiry-days-label reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-grant reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-id-label reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-pick-package reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-refresh reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-revoke reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-transform-draft reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-uninstall reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugin-uninstall-confirm reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugins-heading reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove plugins-note reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# baseline-update 2026-12-23: remove set-plugins reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
 a11y-attach
 a11y-avatar
 a11y-camera
@@ -735,23 +753,6 @@ pin-chat
 pin-folder
 pinned-chats
 played
-plugin-cancel-install
-plugin-capability-label
-plugin-confirm-install
-plugin-conversation-label
-plugin-disable
-plugin-enable
-plugin-expiry-days-label
-plugin-grant
-plugin-id-label
-plugin-pick-package
-plugin-refresh
-plugin-revoke
-plugin-transform-draft
-plugin-uninstall
-plugin-uninstall-confirm
-plugins-heading
-plugins-note
 poll-closed-label
 poll-open-label
 post-story
@@ -938,7 +939,6 @@ set-name-hint
 set-network
 set-passphrase
 set-passphrase-note
-set-plugins
 set-privacy
 set-storage
 settings

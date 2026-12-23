@@ -42,9 +42,6 @@ aether-push = { path = "../aether-push" }
 aether-store = { path = "../aether-store" }
 aether-messaging = { path = "../aether-messaging" }
 aether-media = { path = "../aether-media" }
-# slice14: sandboxed WASM plugins (signed packages, grants,
-# wasmi runtime). Pure Rust; see crates/aether-plugin.
-aether-plugin = { path = "../aether-plugin" }
 iroh = "1.7"
 x25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }

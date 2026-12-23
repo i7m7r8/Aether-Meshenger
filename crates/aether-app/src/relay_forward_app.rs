@@ -1345,7 +1345,39 @@ fn dial_relay_for_message_excluding(
 /// retransmit loop keeps running either way and duplicates
 /// are dropped by the ratchet/signalling replay checks.
 pub fn send_signaling_via_relay(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
-    send_payload_via_relay(state, peer_id, payload, "call-signaling")
+    // Signalling keeps the old contract: queued on a bind
+    // counts, because the offer/answer retransmit loop and
+    // the mailbox copy run regardless of this return.
+    send_payload_via_relay(state, peer_id, payload, "call-signaling").queued_or_delivered()
+}
+
+/// What one relay payload attempt actually established.
+/// Queued/bind-started is NOT delivery: the bind can be
+/// refused, time out, or the volunteer can vanish, and
+/// treating it as delivered suppressed the caller's
+/// store-forward deposit / keeper fallback — the frame
+/// then existed only in a dead bind's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayPayloadOutcome {
+    /// Sent now over an already-bound session.
+    DeliveredBound,
+    /// Queued on an in-flight bind, or parallel binds were
+    /// started with the frame queued. The copy is retained
+    /// and flushes on `Bound`; it just is not delivered yet.
+    Queued,
+    /// Nothing queued or sent (consent off, no candidate,
+    /// oversize, invalid peer).
+    Refused,
+}
+
+impl RelayPayloadOutcome {
+    fn delivered(self) -> bool {
+        self == Self::DeliveredBound
+    }
+
+    fn queued_or_delivered(self) -> bool {
+        self != Self::Refused
+    }
 }
 
 /// Relay one pre-session bootstrap frame (public-identity
@@ -1362,10 +1394,15 @@ pub fn send_signaling_via_relay(state: &AppState, peer_id: &str, payload: &[u8])
 /// KEM-sealed handshake bytes, or ratchet ciphertext, so
 /// the volunteer learns nothing the direct path would not
 /// expose to the network. Same bound/queue/bind mechanics
-/// and honesty as [`send_signaling_via_relay`]: `true`
-/// means sent or queued on a bind, not delivered.
+/// as [`send_signaling_via_relay`], stricter honesty:
+/// `true` means sent over a bound session only. A frame
+/// merely queued on an in-flight/just-started bind returns
+/// `false` (the queued copy is retained and still flushes
+/// on `Bound`) so the caller's deposit / keeper fallback
+/// runs too instead of being suppressed by a bind that may
+/// never complete; duplicates are deduped receiver-side.
 pub fn send_bootstrap_via_relay(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
-    send_payload_via_relay(state, peer_id, payload, "bootstrap")
+    send_payload_via_relay(state, peer_id, payload, "bootstrap").delivered()
 }
 
 /// Bootstrap/signalling relay was needed but no volunteer
@@ -1392,7 +1429,7 @@ fn send_payload_via_relay(
     peer_id: &str,
     payload: &[u8],
     tag_prefix: &str,
-) -> bool {
+) -> RelayPayloadOutcome {
     send_payload_via_relay_excluding(state, peer_id, payload, tag_prefix, None, true)
 }
 
@@ -1403,22 +1440,22 @@ fn send_payload_via_relay_excluding(
     tag_prefix: &str,
     exclude: Option<iroh::EndpointId>,
     record: bool,
-) -> bool {
+) -> RelayPayloadOutcome {
     if !consent(state).use_help {
         if record {
             record_refusal(state, peer_id, RelayRefusal::ConsentOff);
         }
-        return false;
+        return RelayPayloadOutcome::Refused;
     }
     if payload.len() > aether_p2p::MAX_RELAY_PLAINTEXT_BYTES {
         if record {
             record_refusal(state, peer_id, RelayRefusal::PayloadTooLarge);
         }
-        return false;
+        return RelayPayloadOutcome::Refused;
     }
     let Ok(target) = peer_id.parse::<iroh::EndpointId>() else {
         record_refusal(state, peer_id, RelayRefusal::InvalidPeer);
-        return false;
+        return RelayPayloadOutcome::Refused;
     };
     let tag = format!("{tag_prefix}:{peer_id}");
     // Bound session: send now. In-flight bind(s): queue on
@@ -1426,7 +1463,7 @@ fn send_payload_via_relay_excluding(
     // the winner must hold a copy), deduped by bytes.
     let queued_or_sent: Option<Option<(iroh::EndpointId, Vec<u8>)>> = {
         let Ok(mut guard) = state.relay_forward.lock() else {
-            return false;
+            return RelayPayloadOutcome::Refused;
         };
         let mut bound_frame = None;
         let mut queued = false;
@@ -1474,18 +1511,18 @@ fn send_payload_via_relay_excluding(
             send_raw(state, addr_for(state, relay), frame);
             session_blocker_app::clear_relay(peer_id);
             info!("{tag_prefix} frame relayed via bound session to {peer_id}");
-            return true;
+            return RelayPayloadOutcome::DeliveredBound;
         }
         Some(None) => {
             info!("{tag_prefix} frame queued on in-flight relay bind to {peer_id}");
-            return true;
+            return RelayPayloadOutcome::Queued;
         }
         None => {}
     }
     // No session at all: parallel binds, frame queued.
     let (known, ranked) = {
         let Ok(guard) = state.relay_forward.lock() else {
-            return false;
+            return RelayPayloadOutcome::Refused;
         };
         let known = guard.candidates.len();
         let ranked = rank_relay_candidates(
@@ -1527,7 +1564,7 @@ fn send_payload_via_relay_excluding(
         } else {
             kick_relay_discovery(state);
         }
-        return false;
+        return RelayPayloadOutcome::Refused;
     }
     let mut started = false;
     for candidate in ranked {
@@ -1545,7 +1582,11 @@ fn send_payload_via_relay_excluding(
         let session_id = RelaySessionId(session_bytes);
         let (presence_frame, bind_frame) = {
             let Ok(mut guard) = state.relay_forward.lock() else {
-                return started;
+                return if started {
+                    RelayPayloadOutcome::Queued
+                } else {
+                    RelayPayloadOutcome::Refused
+                };
             };
             let client = guard
                 .clients
@@ -1583,7 +1624,14 @@ fn send_payload_via_relay_excluding(
         info!("{tag_prefix} relay bind started via {relay} for {peer_id}");
         started = true;
     }
-    started
+    // Bind-started is queued, not delivered (see
+    // RelayPayloadOutcome): bootstrap callers must still
+    // run their deposit/keeper fallback.
+    if started {
+        RelayPayloadOutcome::Queued
+    } else {
+        RelayPayloadOutcome::Refused
+    }
 }
 
 /// Inner call-media frame inside the sealed relay datagram:
@@ -2322,9 +2370,13 @@ async fn handle_client_control(
             {
                 return false;
             }
+            const BOOTSTRAP_INVITE_SPACING_MILLIS: u64 = 30_000;
+            const MAX_BOOTSTRAP_SESSIONS: usize = 4;
+            // Set when the spacing/cap checks pass; the stamp
+            // itself lands only after the client/session
+            // checks below also pass (see accept block).
+            let mut stamp_bootstrap_invite = false;
             if !known {
-                const BOOTSTRAP_INVITE_SPACING_MILLIS: u64 = 30_000;
-                const MAX_BOOTSTRAP_SESSIONS: usize = 4;
                 let now = now_millis();
                 let Ok(mut guard) = state.relay_forward.lock() else {
                     return false;
@@ -2365,10 +2417,13 @@ async fn handle_client_control(
                     if bootstrap_sessions >= MAX_BOOTSTRAP_SESSIONS {
                         return false;
                     }
-                    guard
-                        .last_bootstrap_invite_millis
-                        .retain(|_, at| now.saturating_sub(*at) < 3_600_000);
-                    guard.last_bootstrap_invite_millis.insert(initiator_id, now);
+                    // Do NOT stamp here: the client-entry and
+                    // session-conflict checks below can still
+                    // refuse this invite, and stamping first
+                    // burned the initiator's 30 s window on a
+                    // forged/unregistered-relay invite — the
+                    // genuine invite right after was throttled.
+                    stamp_bootstrap_invite = true;
                 }
             }
             let accept = {
@@ -2395,29 +2450,49 @@ async fn handle_client_control(
                     {
                         return false;
                     }
-                    Some(_) => {}
-                    None => {
-                        guard.sessions.insert(
-                            hex_encode(&session_id.0),
-                            RelaySession {
-                                relay,
-                                remote: initiator,
-                                we_initiated: false,
-                                bound: false,
-                                next_seq: 0,
-                                queued_payloads: Vec::new(),
-                                created_millis: now_millis(),
-                                message_id: None,
-                                outcome_recorded: false,
-                                purpose: if features.calls {
-                                    RelayPurpose::CallMedia
-                                } else {
-                                    RelayPurpose::Messaging
-                                },
-                                peer_session: None,
-                            },
-                        );
+                    _ => {}
+                }
+                if stamp_bootstrap_invite {
+                    // All refusal checks passed: stamp now.
+                    // Re-check spacing under this lock so two
+                    // concurrent invites that both passed the
+                    // first check cannot both accept.
+                    let now = now_millis();
+                    if guard
+                        .last_bootstrap_invite_millis
+                        .get(&initiator_id)
+                        .is_some_and(|at| now.saturating_sub(*at) < BOOTSTRAP_INVITE_SPACING_MILLIS)
+                    {
+                        return false;
                     }
+                    guard
+                        .last_bootstrap_invite_millis
+                        .retain(|_, at| now.saturating_sub(*at) < 3_600_000);
+                    guard
+                        .last_bootstrap_invite_millis
+                        .insert(initiator_id.clone(), now);
+                }
+                if !guard.sessions.contains_key(&hex_encode(&session_id.0)) {
+                    guard.sessions.insert(
+                        hex_encode(&session_id.0),
+                        RelaySession {
+                            relay,
+                            remote: initiator,
+                            we_initiated: false,
+                            bound: false,
+                            next_seq: 0,
+                            queued_payloads: Vec::new(),
+                            created_millis: now_millis(),
+                            message_id: None,
+                            outcome_recorded: false,
+                            purpose: if features.calls {
+                                RelayPurpose::CallMedia
+                            } else {
+                                RelayPurpose::Messaging
+                            },
+                            peer_session: None,
+                        },
+                    );
                 }
                 // accept_frame_for (not the static accept_frame)
                 // records the pending session on the client, so
@@ -3114,7 +3189,7 @@ pub fn status_text(state: &AppState) -> (String, String) {
     // from an empty swarm, and the screenshot should say so.
     // slice8: name the hidden-presence pause honestly.
     let hidden = crate::contact_presence::hidden_presence(state);
-    let (tier_en, tier_bn) = if hidden && consent(state).volunteer {
+    let (tier_en, tier_bangla) = if hidden && consent(state).volunteer {
         (
             "volunteering paused (hidden presence)",
             "স্বেচ্ছাসেবা বিরত (লুকানো উপস্থিতি)",
@@ -3131,7 +3206,7 @@ pub fn status_text(state: &AppState) -> (String, String) {
             "Public DHT relay swarm · {candidates} volunteer(s) known · {bound} live relay session(s) bound · {tier_en}"
         ),
         format!(
-            "পাবলিক DHT রিলে swarm · {candidates}জন স্বেচ্ছাসেবী জানা · {bound}টি লাইভ রিলে সেশন যুক্ত · {tier_bn}"
+            "পাবলিক DHT রিলে swarm · {candidates}জন স্বেচ্ছাসেবী জানা · {bound}টি লাইভ রিলে সেশন যুক্ত · {tier_bangla}"
         ),
     )
 }
@@ -3165,6 +3240,20 @@ mod tests {
             .is_none()
         );
         assert!(RelayEncounterFrame::from_bytes(b"not json").is_none());
+    }
+
+    #[test]
+    fn relay_payload_outcome_queued_is_not_delivered() {
+        // Bootstrap contract: only a bound-session send
+        // counts as delivered, so a queued/bind-started
+        // frame cannot suppress the deposit fallback.
+        assert!(RelayPayloadOutcome::DeliveredBound.delivered());
+        assert!(!RelayPayloadOutcome::Queued.delivered());
+        assert!(!RelayPayloadOutcome::Refused.delivered());
+        // Signalling contract unchanged: queued counts.
+        assert!(RelayPayloadOutcome::DeliveredBound.queued_or_delivered());
+        assert!(RelayPayloadOutcome::Queued.queued_or_delivered());
+        assert!(!RelayPayloadOutcome::Refused.queued_or_delivered());
     }
 
     #[test]

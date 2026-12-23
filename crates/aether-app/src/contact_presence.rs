@@ -618,12 +618,26 @@ pub(crate) fn deposit_contact_frame_copies(
     peer_id: &str,
     frame: &ContactFrame,
 ) {
+    // Resolve the frame and the session-holding targets
+    // BEFORE stamping the throttle: a round with no session
+    // anywhere deposits nothing, and stamping it burned the
+    // minute — a session landing seconds later still had
+    // its mailbox copy suppressed until the stamp aged out.
+    let Ok(custom) = frame.to_custom_frame() else {
+        return;
+    };
+    let devices = capped_device_fanout(crate::linked_devices_app::peer_device_ids(state, peer_id));
+    let targets = contact_frame_targets(devices, |device| state.session.has_session(device));
+    if targets.is_empty() {
+        return;
+    }
     // Re-arm at most once a minute per peer+request: the
     // resend tick and deposit rounds both call this, and
     // the deduped copy needs no faster refresh — a failed
     // attempt (slots full, DHT client down) retries on
     // the next minute instead of spawning store reads
-    // every 15 s round.
+    // every 15 s round. Stamped only now, on an actual
+    // deposit attempt.
     {
         use std::sync::Mutex;
         static LAST_COPY: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
@@ -642,11 +656,7 @@ pub(crate) fn deposit_contact_frame_copies(
         map.retain(|_, at| now.saturating_sub(*at) < 3_600_000);
         map.insert(key, now);
     }
-    let Ok(custom) = frame.to_custom_frame() else {
-        return;
-    };
-    let devices = capped_device_fanout(crate::linked_devices_app::peer_device_ids(state, peer_id));
-    for device in contact_frame_targets(devices, |device| state.session.has_session(device)) {
+    for device in targets {
         crate::dht_mailbox_app::deposit_contact_frame(
             state,
             &device,
@@ -1357,20 +1367,28 @@ pub fn surface_room_redeem_request(
     match existing {
         Some(ContactState::Accepted) => return,
         Some(ContactState::PendingIncoming) => {
+            // Already surfaced: a redeem retransmit / mailbox
+            // re-delivery must not re-notify at frame rate.
+            // Share the duplicate-request renotify gate
+            // (15 s -> 60 s backoff) with every other
+            // re-notify path for this peer.
             if let Some(conversation_id) = state.contact_book.lock().ok().and_then(|book| {
                 book.get(&canonical)
                     .or_else(|| book.get(peer))
                     .map(|entry| entry.conversation_id)
-            }) {
+            }) && duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis())
+            {
                 notify_contact_request(state, &canonical, conversation_id);
             }
             refresh_ui(state, weak);
             return;
         }
-        // Token possession is issuer consent: a prior decline
-        // must not permanently eat a room redeem. Blocked stays.
-        Some(ContactState::Blocked) => return,
-        Some(ContactState::Declined) => {}
+        // A prior decline is the user's decision: a room
+        // redeem (retransmit, mailbox copy, or a second room
+        // from the same peer) must not resurrect it into a
+        // fresh PendingIncoming + notification. Blocked
+        // likewise stays.
+        Some(ContactState::Blocked | ContactState::Declined) => return,
         _ => {}
     }
     let frame = ContactFrame {
@@ -2576,9 +2594,9 @@ impl AnnouncementBook {
             freshness.fresh = self.refcount.is_present(peer_id)
                 && !announcement_age_out(freshness.last_round_millis, now_millis);
         }
-        let mut changed = changes.appeared;
-        changed.extend(changes.expired);
-        changed
+        let mut delta_owners = changes.appeared;
+        delta_owners.extend(changes.expired);
+        delta_owners
     }
 
     /// Badge verdict for one owner (refcount + grace).

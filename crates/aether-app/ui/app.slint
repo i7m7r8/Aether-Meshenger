@@ -373,8 +373,6 @@ struct MessageItem {
     // wiped body, and no actions are offered for it.
     deleted: bool,
     forwarded-from: string,
-    // slice14: "Sent by plugin: ..." label, empty otherwise.
-    plugin-attribution: string,
     expiry-hint: string,
     download-progress: float,
     // slice9: in-bubble transfer label (phase/rate/ETA/conflict).
@@ -1013,18 +1011,6 @@ export component AppWindow inherits Window {
     in-out property <string> equivocation-import-input: "";
     in-out property <string> equivocation-import-result: "";
     in-out property <string> equivocation-import-code: "";
-    // slice14: Settings -> Plugins. List/preview/status text
-    // is rendered by Rust (plugin_app); the form fields carry
-    // the plugin id, capability name and conversation id the
-    // grant/enable/uninstall actions act on.
-    in-out property <string> plugin-list-text: "";
-    in-out property <string> plugin-preview-text: "";
-    in-out property <string> plugin-status-text: "";
-    in-out property <string> plugin-id-input: "";
-    in-out property <string> plugin-capability-input: "";
-    in-out property <string> plugin-conversation-input: "";
-    in-out property <bool> plugin-uninstall-armed: false;
-    in-out property <string> plugin-expiry-days-input: "0";
     in-out property <[GroupTileItem]> group-call-tiles: [];
     // Machine-readable call state ("idle"|"ringing"|"incoming"|
     // "connecting"|"connected"|"ended"|"failed"). Logic must use
@@ -2263,15 +2249,6 @@ export component AppWindow inherits Window {
     callback share-equivocation-proof();
     callback verify-equivocation-proof(string);
     callback pick-equivocation-proof-file();
-    // slice14: plugin install/grant management.
-    callback plugin-refresh();
-    callback plugin-pick-package();
-    callback plugin-confirm-install();
-    callback plugin-cancel-install();
-    callback plugin-set-enabled(string, bool);
-    callback plugin-grant-or-revoke(string, string, string, string, bool);
-    callback plugin-transform-draft(string) -> string;
-    callback plugin-uninstall(string);
     callback set-identity-passphrase(string, string);
     callback unlock(string);
     callback export-backup();
@@ -5328,13 +5305,6 @@ export component AppWindow inherits Window {
                                             min-width: 0px;
                                         }
                                     }
-                                    if msg.plugin-attribution != "": Text {
-                                        text: msg.plugin-attribution;
-                                        font-size: 12px * Theme.font-scale;
-                                        font-italic: true;
-                                        color: msg.is-mine ? col-on-accent : col-accent-text;
-                                        wrap: word-wrap;
-                                    }
                                     if msg.reply-quote != "": HorizontalLayout {
                                         spacing: 6px;
                                         Rectangle { width: 3px; background: msg.is-mine ? col-on-accent : col-accent-text; border-radius: 2px; }
@@ -6727,15 +6697,6 @@ export component AppWindow inherits Window {
                                     clicked => { compose-cursor-target = root.apply-translate-chip(chip.insert, chip.replace-start, chip.replace-end, chip.expected, root.compose-cursor-byte, root.compose-anchor-byte);  root.notify-typing(true); } }
                             }
                         }
-                    }
-                    // slice11: composer only in normal mode;
-                    // other modes get the decision card below.
-                    if composer-visible && composer-sendable: Rectangle {
-                        height: 36px; background: col-btn; border-radius: 18px;
-                        Text { text: S.plugin-transform-draft; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                        TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); accessible-role: button; accessible-label: S.plugin-transform-draft;
-                            accessible-action-default => { message-input = root.plugin-transform-draft(message-input); }
-                            clicked => { message-input = root.plugin-transform-draft(message-input); } }
                     }
                     if composer-visible: HorizontalLayout {
                         spacing: 6px;
@@ -10383,7 +10344,6 @@ export component AppWindow inherits Window {
                             {id: "network", icon: "stories", label: S.set-network},
                             {id: "invite", icon: "qr", label: S.set-invite},
                             {id: "storage", icon: "archive", label: S.set-storage},
-                            {id: "plugins", icon: "shield", label: S.set-plugins},
                             {id: "backup", icon: "lock", label: S.set-backup},
                             {id: "help", icon: "alert", label: S.set-help},
                             {id: "about", icon: "settings", label: S.set-about},
@@ -10402,8 +10362,8 @@ export component AppWindow inherits Window {
                                 // slice13 F5: a stale error/status
                                 // from another section must not
                                 // greet the next one.
-                                accessible-action-default => { settings-error = ""; settings-status = ""; settings-section = row.id; if (row.id == "plugins") { root.plugin-refresh(); } }
-                                clicked => { settings-error = ""; settings-status = ""; settings-section = row.id; if (row.id == "plugins") { root.plugin-refresh(); } }
+                                accessible-action-default => { settings-error = ""; settings-status = ""; settings-section = row.id; }
+                                clicked => { settings-error = ""; settings-status = ""; settings-section = row.id; }
                             }
                         }
                     }
@@ -10419,7 +10379,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            text: settings-section == "appearance" ? S.appearance : settings-section == "profile" ? S.set-account : settings-section == "privacy" ? S.set-privacy : settings-section == "calls" ? S.set-calls : settings-section == "network" ? S.set-network : settings-section == "invite" ? S.set-invite : settings-section == "storage" ? S.set-storage : settings-section == "backup" ? S.set-backup : settings-section == "help" ? S.set-help : settings-section == "plugins" ? S.set-plugins : S.set-about;
+                            text: settings-section == "appearance" ? S.appearance : settings-section == "profile" ? S.set-account : settings-section == "privacy" ? S.set-privacy : settings-section == "calls" ? S.set-calls : settings-section == "network" ? S.set-network : settings-section == "invite" ? S.set-invite : settings-section == "storage" ? S.set-storage : settings-section == "backup" ? S.set-backup : settings-section == "help" ? S.set-help : S.set-about;
                             font-size: 20px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center;
                         }
                     }
@@ -12328,119 +12288,6 @@ export component AppWindow inherits Window {
                                 : col-text2;
                             accessible-label: equivocation-import-result;
                         }
-                    }
-
-                    // slice14: --- Plugins (sandboxed WASM) ---
-                    if settings-section == "plugins": VerticalLayout {
-                        spacing: 8px;
-                        Text { text: S.plugins-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
-                        Rectangle { height: 1px; background: col-hairline; }
-                        Text { text: S.plugins-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if plugin-list-text != "": Text { text: plugin-list-text; font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap; accessible-label: plugin-list-text; }
-                        Rectangle {
-                            height: 48px; background: col-btn; border-radius: 8px;
-                            Text { text: S.plugin-refresh; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                            TouchArea { accessible-role: button; accessible-label: S.plugin-refresh;
-                                accessible-action-default => { root.plugin-refresh(); } clicked => { root.plugin-refresh(); } }
-                        }
-                        Rectangle {
-                            height: 48px; background: col-accent; border-radius: 8px;
-                            Text { text: S.plugin-pick-package; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                            TouchArea { accessible-role: button; accessible-label: S.plugin-pick-package;
-                                accessible-action-default => { root.plugin-pick-package(); } clicked => { root.plugin-pick-package(); } }
-                        }
-                        if plugin-preview-text != "": Text { text: plugin-preview-text; font-size: 13px * Theme.font-scale; color: col-amber; wrap: word-wrap; accessible-label: plugin-preview-text; }
-                        if plugin-preview-text != "": HorizontalLayout {
-                            spacing: 8px;
-                            Rectangle {
-                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-accent; border-radius: 8px;
-                                Text { text: S.plugin-confirm-install; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                                TouchArea { accessible-role: button; accessible-label: S.plugin-confirm-install;
-                                    accessible-action-default => { root.plugin-confirm-install(); } clicked => { root.plugin-confirm-install(); } }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
-                                Text { text: S.plugin-cancel-install; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                                TouchArea { accessible-role: button; accessible-label: S.plugin-cancel-install;
-                                    accessible-action-default => { plugin-preview-text = ""; root.plugin-cancel-install(); } clicked => { plugin-preview-text = ""; root.plugin-cancel-install(); } }
-                            }
-                        }
-                        Text { text: S.plugin-id-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
-                        Rectangle {
-                            height: 48px; background: col-surface; border-width: 1px; border-color: col-border; border-radius: 12px;
-                            TextInput { x: 12px; y: 0px; width: parent.width - 24px; height: parent.height; min-width: 0px; vertical-alignment: center;
-                                text <=> plugin-id-input; single-line: true;
-                                font-size: 13px * Theme.font-scale; color: col-text;
-                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
-                                accessible-label: S.plugin-id-label; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Rectangle {
-                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
-                                Text { text: S.plugin-enable; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                                TouchArea { accessible-role: button; accessible-label: S.plugin-enable;
-                                    accessible-action-default => { root.plugin-set-enabled(plugin-id-input, true); } clicked => { root.plugin-set-enabled(plugin-id-input, true); } }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
-                                Text { text: S.plugin-disable; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                                TouchArea { accessible-role: button; accessible-label: S.plugin-disable;
-                                    accessible-action-default => { root.plugin-set-enabled(plugin-id-input, false); } clicked => { root.plugin-set-enabled(plugin-id-input, false); } }
-                            }
-                        }
-                        Text { text: S.plugin-capability-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
-                        Rectangle {
-                            height: 48px; background: col-surface; border-width: 1px; border-color: col-border; border-radius: 12px;
-                            TextInput { x: 12px; y: 0px; width: parent.width - 24px; height: parent.height; min-width: 0px; vertical-alignment: center;
-                                text <=> plugin-capability-input; single-line: true;
-                                font-size: 13px * Theme.font-scale; color: col-text;
-                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
-                                accessible-label: S.plugin-capability-label; }
-                        }
-                        Text { text: S.plugin-conversation-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
-                        Rectangle {
-                            height: 48px; background: col-surface; border-width: 1px; border-color: col-border; border-radius: 12px;
-                            TextInput { x: 12px; y: 0px; width: parent.width - 24px; height: parent.height; min-width: 0px; vertical-alignment: center;
-                                text <=> plugin-conversation-input; single-line: true;
-                                font-size: 13px * Theme.font-scale; color: col-text;
-                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
-                                accessible-label: S.plugin-conversation-label; }
-                        }
-                        Text { text: S.plugin-expiry-days-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
-                        Rectangle {
-                            height: 48px; background: col-surface; border-width: 1px; border-color: col-border; border-radius: 12px;
-                            TextInput { x: 12px; y: 0px; width: parent.width - 24px; height: parent.height; min-width: 0px; vertical-alignment: center;
-                                text <=> plugin-expiry-days-input; single-line: true; input-type: number;
-                                font-size: 13px * Theme.font-scale; color: col-text;
-                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
-                                accessible-label: S.plugin-expiry-days-label; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Rectangle {
-                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-accent; border-radius: 8px;
-                                Text { text: S.plugin-grant; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                                TouchArea { accessible-role: button; accessible-label: S.plugin-grant;
-                                    accessible-action-default => { root.plugin-grant-or-revoke(plugin-id-input, plugin-capability-input, plugin-conversation-input, plugin-expiry-days-input, true); }
-                                    clicked => { root.plugin-grant-or-revoke(plugin-id-input, plugin-capability-input, plugin-conversation-input, plugin-expiry-days-input, true); } }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
-                                Text { text: S.plugin-revoke; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                                TouchArea { accessible-role: button; accessible-label: S.plugin-revoke;
-                                    accessible-action-default => { root.plugin-grant-or-revoke(plugin-id-input, plugin-capability-input, plugin-conversation-input, plugin-expiry-days-input, false); }
-                                    clicked => { root.plugin-grant-or-revoke(plugin-id-input, plugin-capability-input, plugin-conversation-input, plugin-expiry-days-input, false); } }
-                            }
-                        }
-                        Rectangle {
-                            height: 48px; background: plugin-uninstall-armed ? col-danger-bg : col-btn; border-radius: 8px;
-                            Text { text: plugin-uninstall-armed ? S.plugin-uninstall-confirm : S.plugin-uninstall; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                            TouchArea { accessible-role: button; accessible-label: S.plugin-uninstall;
-                                accessible-action-default => { if (plugin-uninstall-armed) { plugin-uninstall-armed = false; root.plugin-uninstall(plugin-id-input); } else { plugin-uninstall-armed = true; } }
-                                clicked => { if (plugin-uninstall-armed) { plugin-uninstall-armed = false; root.plugin-uninstall(plugin-id-input); } else { plugin-uninstall-armed = true; } } }
-                        }
-                        if plugin-status-text != "": Text { text: plugin-status-text; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                     }
                     // --- Data & storage ---
                     if settings-section == "storage": VerticalLayout {

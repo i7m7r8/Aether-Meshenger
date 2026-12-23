@@ -1211,25 +1211,6 @@ export global S {
     out property <string> auto-answer-warning: bn ? "সতর্কতা: গৃহীত যোগাযোগ কল করলেই মাইক (ভিডিও হলে ক্যামেরা) চালু হয়ে যাবে, আপনি না ধরলেও।" : "Warning: an accepted contact's call will turn on your mic (and camera for video) without you answering.";
     out property <string> call-settings-note: bn ? "রিংয়ের সময়, রিংটোন, দ্বিতীয় কল ও স্বয়ংক্রিয় উত্তর সঙ্গে সঙ্গে কার্যকর হয়। ডিভাইস ও কণ্ঠ প্রক্রিয়াকরণ পরের কল থেকে কার্যকর হয়; Android-এ মাইক/স্পিকার সিস্টেম রাউটিং অনুসরণ করে।" : "Ring timeout, ringtone, second-call and auto-answer apply at once. Device and voice-processing choices apply from the next call; on Android mic/speaker follow system routing.";
     out property <string> story-dht-health-label: bn ? "স্টোরি DHT অবস্থা" : "Story DHT health";
-    // slice14: Settings -> Plugins (sandboxed WASM only).
-    out property <string> set-plugins: bn ? "প্লাগইন" : "Plugins";
-    out property <string> plugins-heading: bn ? "প্লাগইন (স্যান্ডবক্সড WebAssembly)" : "PLUGINS (SANDBOXED WEBASSEMBLY)";
-    out property <string> plugins-note: bn ? "প্লাগইন শুধু স্যান্ডবক্সড WebAssembly হিসেবে চলে — নেটওয়ার্ক, ফাইল বা অ্যাকাউন্ট অ্যাক্সেস দেওয়ার কোনো উপায় নেই। ইনস্টল হয় বন্ধ অবস্থায়, কোনো অনুমতি ছাড়া; চালু করা ও প্রতিটি চ্যাটে অনুমতি দেওয়া আলাদা সিদ্ধান্ত। লেখকের ফিঙ্গারপ্রিন্ট যাচাই করে তবেই নিশ্চিত করুন।" : "Plugins run only as sandboxed WebAssembly — there is no network, file or account access to grant. Installs land disabled with no grants; enabling and granting each chat are separate decisions. Check the author fingerprint before confirming.";
-    out property <string> plugin-pick-package: bn ? "প্লাগইন প্যাকেজ বাছুন" : "Choose plugin package";
-    out property <string> plugin-confirm-install: bn ? "বন্ধ অবস্থায় ইনস্টল নিশ্চিত করুন" : "Confirm install (disabled)";
-    out property <string> plugin-cancel-install: bn ? "ইনস্টল বাতিল" : "Cancel install";
-    out property <string> plugin-refresh: bn ? "তালিকা হালনাগাদ করুন" : "Refresh list";
-    out property <string> plugin-id-label: bn ? "প্লাগইন আইডি (তালিকা থেকে)" : "Plugin id (from the list)";
-    out property <string> plugin-capability-label: bn ? "অনুমতির নাম (যেমন chat_send)" : "Capability name (e.g. chat_send)";
-    out property <string> plugin-conversation-label: bn ? "কথোপকথনের আইডি (চ্যাট-ভিত্তিক অনুমতির জন্য)" : "Conversation id (for per-chat capabilities)";
-    out property <string> plugin-enable: bn ? "চালু করুন" : "Enable";
-    out property <string> plugin-disable: bn ? "বন্ধ করুন" : "Disable";
-    out property <string> plugin-grant: bn ? "অনুমতি দিন" : "Grant";
-    out property <string> plugin-revoke: bn ? "অনুমতি বাতিল" : "Revoke";
-    out property <string> plugin-uninstall: bn ? "আনইনস্টল (সব ডেটা মুছবে)" : "Uninstall (deletes all its data)";
-    out property <string> plugin-expiry-days-label: bn ? "মেয়াদ (দিন, ০ = বাতিল না করা পর্যন্ত)" : "Grant expiry (days, 0 = until revoked)";
-    out property <string> plugin-transform-draft: bn ? "প্লাগইন দিয়ে খসড়া বদলান" : "Transform draft with plugins";
-    out property <string> plugin-uninstall-confirm: bn ? "নিশ্চিত করতে আবার ট্যাপ করুন" : "Tap again to confirm uninstall";
 
     // slice3: conversation DAG / swarm status (Rust status
     // line mirrors these wordings; EN/BN parity).

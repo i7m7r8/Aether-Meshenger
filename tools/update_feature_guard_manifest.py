@@ -88,6 +88,7 @@ ALLOWLIST = {
     "crates/aether-messaging/src/mesh_vpn.rs",
     "crates/aether-app/src/mailbox_map_app.rs",
     "crates/aether-app/src/story_dht_health_app.rs",
+    "crates/aether-app/src/plugin_app.rs",
     "crates/aether-app/ui/main.slint",
 }
 # In-scope source trees: Rust modules, Slint UI, Java glue.

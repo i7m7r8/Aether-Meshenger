@@ -12,6 +12,7 @@
 # Intentional tombstones (peer custody removed, renamed modules)
 # are NOT listed here; they are allowlisted in the guard script.
 # manifest-update 2026-12-20: lower crates/aether-app/src/constellation_app.rs 49->17 reason: owner directive 2026-12-20: LAN/mDNS removed, constellation no longer plots nearby peers
+# manifest-update 2026-12-23: remove crates/aether-app/src/plugin_app.rs (floor 460) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
 crates/aether-app/android/java/org/aether/AetherConnectionService.java	206
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
@@ -107,7 +108,6 @@ crates/aether-app/src/message_select_app.rs	202
 crates/aether-app/src/messaging_security_app.rs	211
 crates/aether-app/src/navigation_app.rs	638
 crates/aether-app/src/notification_profiles_app.rs	478
-crates/aether-app/src/plugin_app.rs	460
 crates/aether-app/src/privacy_settings_app.rs	154
 crates/aether-app/src/push.rs	2308
 crates/aether-app/src/qr_scan.rs	183

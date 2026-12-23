@@ -155,11 +155,6 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         edited: false,
         deleted: false,
         forwarded_from: SharedString::from(""),
-        // Not plugin-sent and no live transfer for this row:
-        // production leaves both labels empty (attribution is
-        // only filled from the plugin label map, and
-        // `bubble_label` is empty without a transfer entry).
-        plugin_attribution: SharedString::from(""),
         expiry_hint: SharedString::from(""),
         download_progress: -1.0,
         transfer_label: SharedString::from(""),

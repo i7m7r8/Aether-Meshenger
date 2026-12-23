@@ -68,6 +68,8 @@
 #   mailbox_map_app.rs — renamed relay_map_app.rs.
 #   story_dht_health_app.rs — folded into story_dht_app.
 #   ui/main.slint — 8-line unimported stub, app.slint is real.
+#   plugin_app.rs — plugin support dropped by owner order
+#     2026-12-23 (wasmi compile cost); one-line note only.
 #   src/main.rs files — thin entry shims.
 set -eu
 cd "$(dirname "$0")/.."
@@ -101,6 +103,7 @@ allowlisted() {
         crates/aether-messaging/src/mesh_vpn.rs|\
         crates/aether-app/src/mailbox_map_app.rs|\
         crates/aether-app/src/story_dht_health_app.rs|\
+        crates/aether-app/src/plugin_app.rs|\
         crates/aether-app/ui/main.slint|\
         crates/*/src/main.rs)
             return 0 ;;

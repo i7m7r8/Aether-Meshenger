@@ -1610,7 +1610,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
             )
             .unwrap_or(1);
             let _bytes = byte_semaphore.acquire_many_owned(kib).await.ok();
-            let fetched = fetch_payload(
+            let payload_outcome = fetch_payload(
                 &*dht,
                 &secret,
                 &peer,
@@ -1621,15 +1621,15 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
             )
             .await
             .map_err(|e| e.to_string());
-            (action_index, fetched)
+            (action_index, payload_outcome)
         });
         actions.push(SlotAction::Payload(hit, None));
     }
     while let Some(joined) = fetches.join_next().await {
-        if let Ok((action_index, fetched)) = joined
+        if let Ok((action_index, payload_outcome)) = joined
             && let Some(SlotAction::Payload(_, slot)) = actions.get_mut(action_index)
         {
-            *slot = Some(fetched);
+            *slot = Some(payload_outcome);
         }
     }
     // Media downloads ran concurrently with the payload
@@ -1703,7 +1703,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                 // ack — retry next poll until expiry
                 // instead of losing mail nobody received.
             }
-            SlotAction::Payload(hit, fetched) => {
+            SlotAction::Payload(hit, payload_outcome) => {
                 if inbox.contains(hit.manifest.message_id) {
                     spawn_ack(
                         dht.clone(),
@@ -1717,7 +1717,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                     );
                     continue;
                 }
-                match fetched {
+                match payload_outcome {
                     Some(Ok(Some(payload))) => {
                         let outcome = ingest(state, &hit.peer, hit.manifest.kind, &payload);
                         if outcome == IngestOutcome::Landed {
@@ -2434,8 +2434,21 @@ fn contact_deposit_id(frame: &CustomFrame, recipient: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-/// Deposit a contact request/accept frame on the recipient's
-/// pairwise DHT mailbox and wake-ping them: the store-forward
+/// Frame kinds the contact mailbox deposit accepts: the
+/// contact bootstrap pair plus the ephemeral-room redeem
+/// (the node task's direct-failure fallback deposits all
+/// three; refusing redeem here stranded the burn proof
+/// whenever the live dial and the relay bind both failed).
+/// Pure for tests.
+fn contact_deposit_kind_allowed(kind: &str) -> bool {
+    matches!(
+        kind,
+        "contact_request" | "contact_accept" | "ephemeral_room_redeem"
+    )
+}
+
+/// Deposit a contact request/accept (or room-redeem) frame
+/// on the recipient's pairwise DHT mailbox and wake-ping them: the store-forward
 /// path when the live dial fails (peer offline/backgrounded,
 /// stale address, hard CGNAT). Without it the request only
 /// ever travelled while both apps were simultaneously alive
@@ -2494,7 +2507,7 @@ async fn deposit_contact_frame_async(
         || peer_id == state.local_peer_id
         || is_blocked(state, peer_id)
         || !state.session.has_session(peer_id)
-        || !matches!(frame.kind.as_str(), "contact_request" | "contact_accept")
+        || !contact_deposit_kind_allowed(&frame.kind)
     {
         return false;
     }
@@ -3080,6 +3093,19 @@ mod tests {
             contact_deposit_id(&frame, "alice"),
             contact_deposit_id(&accept, "alice")
         );
+    }
+
+    #[test]
+    fn contact_deposit_gate_admits_redeem_and_refuses_others() {
+        // The node task deposits ephemeral_room_redeem on
+        // direct failure exactly like contact_request/accept;
+        // the gate must not refuse it.
+        for kind in ["contact_request", "contact_accept", "ephemeral_room_redeem"] {
+            assert!(contact_deposit_kind_allowed(kind), "{kind}");
+        }
+        for kind in ["presence", "contact_decline", ""] {
+            assert!(!contact_deposit_kind_allowed(kind), "{kind}");
+        }
     }
 
     #[test]

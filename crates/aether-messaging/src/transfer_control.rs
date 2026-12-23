@@ -1,7 +1,7 @@
-//! Transfer control, data-channel negotiation and plugin
-//! capability model — mechanisms studied clean-room from Jami's
-//! daemon (file-transfer offer/accept/cancel, multiplexed
-//! channel request/accept, plugin handlers) and reimplemented
+//! Transfer control and data-channel negotiation —
+//! mechanisms studied clean-room from Jami's daemon
+//! (file-transfer offer/accept/cancel, multiplexed
+//! channel request/accept) and reimplemented
 //! in pure Rust with Aether's stricter rules:
 //!
 //! - File transfer gains an explicit control protocol over the
@@ -14,14 +14,6 @@
 //! - Data channels are negotiated by name + version range with
 //!   a deterministic highest-common-version pick; unknown or
 //!   malformed names are refused, never guessed.
-//! - Plugins are *capability-scoped by construction*: a signed
-//!   manifest must declare every capability it wants, grants
-//!   are default-deny and per-conversation where relevant, and
-//!   there is deliberately no network/filesystem/key capability
-//!   to grant. This module is the policy core; the sandboxed
-//!   runtime (WASM) binds to it and cannot widen it.
-
-use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -821,189 +813,6 @@ pub fn negotiate_channel(
     }
 }
 
-/// A capability a plugin may declare and a user may grant.
-/// There is intentionally no network, filesystem, key or
-/// account capability: what cannot be declared cannot be
-/// granted, and the runtime exposes no such host function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginCapability {
-    /// Transform draft/compose text the user invokes it on.
-    ComposeTransform,
-    /// Observe messages in granted conversations (copies).
-    ChatObserve,
-    /// Send messages in granted conversations.
-    ChatSend,
-    /// Transform display rendering (never stored messages).
-    DisplayTransform,
-    /// Process call audio frames (bounded ring, copied).
-    MediaAudio,
-    /// Process call video frames (bounded ring, copied).
-    MediaVideo,
-    /// Own preferences storage.
-    Prefs,
-    /// Own quota-bounded storage.
-    Storage,
-    /// Declarative UI panel.
-    UiPanel,
-}
-
-impl PluginCapability {
-    /// Whether grants of this capability are scoped per
-    /// conversation (user picks which chats, revocable).
-    #[must_use]
-    pub fn is_conversation_scoped(self) -> bool {
-        matches!(
-            self,
-            Self::ChatObserve | Self::ChatSend | Self::DisplayTransform
-        )
-    }
-}
-
-/// Plugin manifest: the signed declaration the user reviews
-/// at install. Author key is pinned for upgrades (same-key
-/// rule); fingerprint is shown, never silently trusted.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginManifest {
-    /// Stable plugin id (reverse-domain style).
-    pub id: String,
-    /// Display name.
-    pub name: String,
-    /// Version string, compared only for upgrade ordering by
-    /// the installer together with the pinned author key.
-    pub version: String,
-    /// Host API range the plugin supports.
-    pub host_api_min: u32,
-    /// Host API range the plugin supports.
-    pub host_api_max: u32,
-    /// Every capability the plugin wants; undeclared use is
-    /// refused by [`PluginGrantBook::allows`].
-    pub capabilities: BTreeSet<PluginCapability>,
-    /// Author identity fingerprint (hex), pinned at install.
-    pub author_fingerprint_hex: String,
-}
-
-impl PluginManifest {
-    /// Validate manifest shape.
-    ///
-    /// # Errors
-    /// On malformed id/version/API range/fingerprint.
-    pub fn validate(&self) -> Result<()> {
-        if self.id.is_empty()
-            || self.id.len() > 128
-            || !self.id.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
-            })
-        {
-            return Err(MessagingError::Invalid("plugin id malformed".into()));
-        }
-        if self.name.is_empty() || self.version.is_empty() {
-            return Err(MessagingError::Invalid(
-                "plugin name/version required".into(),
-            ));
-        }
-        if self.host_api_min > self.host_api_max {
-            return Err(MessagingError::Invalid("plugin host API range".into()));
-        }
-        if self.author_fingerprint_hex.len() != 64
-            || !self
-                .author_fingerprint_hex
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(MessagingError::Invalid(
-                "plugin author fingerprint malformed".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Whether an upgrade from `self` to `next` is allowed:
-    /// same id, same pinned author key. Version ordering is
-    /// the installer's check on top of this.
-    #[must_use]
-    pub fn allows_upgrade_to(&self, next: &Self) -> bool {
-        self.id == next.id
-            && self
-                .author_fingerprint_hex
-                .eq_ignore_ascii_case(&next.author_fingerprint_hex)
-    }
-}
-
-/// User grants for one installed plugin. Default-deny:
-/// nothing is allowed until granted, conversation-scoped
-/// capabilities only in granted conversations, and nothing
-/// beyond the manifest declaration can ever be granted.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PluginGrantBook {
-    /// Granted non-conversation capabilities.
-    pub granted: BTreeSet<PluginCapability>,
-    /// Per-conversation grants: conversation id → capabilities.
-    pub per_conversation: std::collections::BTreeMap<String, BTreeSet<PluginCapability>>,
-    /// Master enable switch; disabled plugins get nothing.
-    pub enabled: bool,
-}
-
-impl PluginGrantBook {
-    /// Whether `capability` may be used right now, optionally
-    /// in `conversation`. Manifest declaration, enablement
-    /// and the matching grant must all hold.
-    #[must_use]
-    pub fn allows(
-        &self,
-        manifest: &PluginManifest,
-        capability: PluginCapability,
-        conversation: Option<&str>,
-    ) -> bool {
-        if !self.enabled || !manifest.capabilities.contains(&capability) {
-            return false;
-        }
-        if capability.is_conversation_scoped() {
-            conversation.is_some_and(|id| {
-                self.per_conversation
-                    .get(id)
-                    .is_some_and(|set| set.contains(&capability))
-            })
-        } else {
-            self.granted.contains(&capability)
-        }
-    }
-
-    /// Grant a capability (refused silently by `allows` if
-    /// undeclared; stored grants for undeclared capabilities
-    /// are inert, so a later manifest widening still needs a
-    /// fresh user decision at upgrade review).
-    pub fn grant(&mut self, capability: PluginCapability, conversation: Option<&str>) {
-        if capability.is_conversation_scoped() {
-            if let Some(id) = conversation {
-                self.per_conversation
-                    .entry(id.to_string())
-                    .or_default()
-                    .insert(capability);
-            }
-        } else {
-            self.granted.insert(capability);
-        }
-    }
-
-    /// Revoke a capability everywhere or in one conversation.
-    pub fn revoke(&mut self, capability: PluginCapability, conversation: Option<&str>) {
-        self.granted.remove(&capability);
-        match conversation {
-            Some(id) => {
-                if let Some(set) = self.per_conversation.get_mut(id) {
-                    set.remove(&capability);
-                }
-            }
-            None => {
-                for set in self.per_conversation.values_mut() {
-                    set.remove(&capability);
-                }
-            }
-        }
-    }
-}
-
 // slice9: ---- hold-until-accept, content index,
 // multi-source planning, conflict naming, auto-accept ----
 
@@ -1594,43 +1403,6 @@ mod tests {
         assert_eq!(ChannelPurpose::BulkTransfer.to_wire_byte(), 3);
     }
 
-    #[test]
-    fn plugin_grants_are_default_deny_and_scoped() {
-        let manifest = PluginManifest {
-            id: "org.example.echo".into(),
-            name: "Echo".into(),
-            version: "1.0.0".into(),
-            host_api_min: 1,
-            host_api_max: 1,
-            capabilities: [PluginCapability::ChatObserve, PluginCapability::Prefs]
-                .into_iter()
-                .collect(),
-            author_fingerprint_hex: "cd".repeat(32),
-        };
-        manifest.validate().unwrap();
-        let mut grants = PluginGrantBook {
-            enabled: true,
-            ..Default::default()
-        };
-        assert!(!grants.allows(&manifest, PluginCapability::Prefs, None));
-        grants.grant(PluginCapability::Prefs, None);
-        assert!(grants.allows(&manifest, PluginCapability::Prefs, None));
-        // Undeclared capability can never be allowed.
-        grants.grant(PluginCapability::ChatSend, Some("chat-1"));
-        assert!(!grants.allows(&manifest, PluginCapability::ChatSend, Some("chat-1")));
-        // Conversation-scoped grant does not leak to other chats.
-        grants.grant(PluginCapability::ChatObserve, Some("chat-1"));
-        assert!(grants.allows(&manifest, PluginCapability::ChatObserve, Some("chat-1")));
-        assert!(!grants.allows(&manifest, PluginCapability::ChatObserve, Some("chat-2")));
-        grants.revoke(PluginCapability::ChatObserve, None);
-        assert!(!grants.allows(&manifest, PluginCapability::ChatObserve, Some("chat-1")));
-        // Same-key upgrade rule.
-        let mut next = manifest.clone();
-        next.version = "1.1.0".into();
-        assert!(manifest.allows_upgrade_to(&next));
-        next.author_fingerprint_hex = "ef".repeat(32);
-        assert!(!manifest.allows_upgrade_to(&next));
-    }
     // slice9 tests
     #[test]
     fn wire_gate_already_have_falls_back_to_complete_for_old_peers() {
