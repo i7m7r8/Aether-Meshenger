@@ -122,7 +122,7 @@ crates/aether-app/src/read_receipts_app.rs	172
 crates/aether-app/src/read_state_app.rs	145
 crates/aether-app/src/registration_lock.rs	175
 crates/aether-app/src/registration_lock_app.rs	200
-crates/aether-app/src/relay_forward_app.rs	1450
+crates/aether-app/src/relay_forward_app.rs	1838
 crates/aether-app/src/relay_map_app.rs	211
 crates/aether-app/src/rendezvous_app.rs	1277
 crates/aether-app/src/retry_chip_app.rs	336
@@ -133,7 +133,7 @@ crates/aether-app/src/route_hops_app.rs	57
 crates/aether-app/src/safety_change_app.rs	181
 crates/aether-app/src/search_filters_app.rs	182
 crates/aether-app/src/search_history_app.rs	350
-crates/aether-app/src/session_blocker_app.rs	730
+crates/aether-app/src/session_blocker_app.rs	919
 crates/aether-app/src/settings_profile_app.rs	861
 crates/aether-app/src/sos_app.rs	564
 crates/aether-app/src/startup_cache_app.rs	146

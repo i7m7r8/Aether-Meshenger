@@ -911,21 +911,73 @@ fn register_presence_now(state: &AppState, candidate: &RelayCandidate) {
             .then(|| client.register_presence_frame())
     };
     if let Some(frame) = frame {
-        send_raw(state, candidate.addr.clone(), frame);
+        // Fire-and-forget: presence refresh retries on the
+        // next tick if the node queue refused this frame.
+        let _ = send_raw(state, candidate.addr.clone(), frame);
     }
 }
 
-/// Send one raw frame via the node task (fire-and-forget).
-fn send_raw(state: &AppState, addr: iroh::EndpointAddr, payload: Vec<u8>) {
-    let (done, _rx) = tokio::sync::oneshot::channel();
+/// Whether a non-blocking `done` check proves the node task
+/// will not send the frame: it reported failure, or it
+/// dropped the sender without reporting. `Empty` proves
+/// nothing (the dial may still be running) and `Ok(true)`
+/// is confirmed sent — neither is a definite failure.
+fn done_definitely_failed(result: Result<bool, tokio::sync::oneshot::error::TryRecvError>) -> bool {
+    matches!(
+        result,
+        Ok(false) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    )
+}
+
+/// Send one raw frame via the node task. Returns `true`
+/// only when the node queue accepted the frame and a
+/// non-blocking `done` check shows no definite failure.
+/// Queue acceptance is not delivery confirmation — the
+/// node task may still be dialling, so `done` is normally
+/// still pending here — but a refused queue (full/closed)
+/// means the frame never left this process, and callers
+/// must not report it as sent/delivered or suppress their
+/// deposit/retry fallback on its behalf.
+fn send_raw(state: &AppState, addr: iroh::EndpointAddr, payload: Vec<u8>) -> bool {
+    let (done, mut done_rx) = tokio::sync::oneshot::channel();
     // slice2: relay frames ride Relay purpose.
-    let _ = state.node_tx.try_send(NodeRequest::SendPurpose {
-        addr,
-        payload,
-        purpose: aether_p2p::ChannelPurpose::Relay,
-        intent: aether_p2p::DialIntent::Background,
-        done,
-    });
+    if state
+        .node_tx
+        .try_send(NodeRequest::SendPurpose {
+            addr,
+            payload,
+            purpose: aether_p2p::ChannelPurpose::Relay,
+            intent: aether_p2p::DialIntent::Background,
+            done,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    !done_definitely_failed(done_rx.try_recv())
+}
+
+/// Roll back the optimistic `relay_datagrams_sent` count
+/// for frames the node queue refused, so diagnostics never
+/// claim datagrams that never left this process.
+fn uncount_sent_datagrams(state: &AppState, count: u64) {
+    if count > 0
+        && let Ok(mut guard) = state.relay_forward.lock()
+    {
+        guard.relay_datagrams_sent = guard.relay_datagrams_sent.saturating_sub(count);
+    }
+}
+
+/// Drop a just-inserted bind session whose bind frame the
+/// node queue refused. Keeping it would strand its queued
+/// payloads on a bind that was never sent and block the
+/// retry flush's duplicate-bind check until session expiry;
+/// removing it lets the next attempt bind (or deposit) at
+/// once.
+fn drop_unstarted_session(state: &AppState, session_bytes: &[u8; 16]) {
+    if let Ok(mut guard) = state.relay_forward.lock() {
+        guard.sessions.remove(&hex_encode(session_bytes));
+    }
 }
 
 fn addr_for(state: &AppState, peer: iroh::EndpointId) -> iroh::EndpointAddr {
@@ -968,7 +1020,9 @@ pub fn on_encounter(state: &AppState, peer_id: &str) {
         return;
     };
     let frame = RelayEncounterFrame::new(volunteer_active(state, consent));
-    send_raw(state, addr, frame.to_bytes());
+    // Fire-and-forget advertisement; the next encounter
+    // re-sends it if the node queue refused this one.
+    let _ = send_raw(state, addr, frame.to_bytes());
 }
 
 /// Handle one live relay-encounter frame. Records relay
@@ -1047,7 +1101,8 @@ pub fn handle_relay_encounter_frame(
             // slice8 V4: volunteer_active already hidden-gated;
             // reply itself suppressed while hidden below.
             let reply = RelayEncounterFrame::reply(volunteer_active(state, consent));
-            send_raw(state, addr, reply.to_bytes());
+            // Fire-and-forget reply, as above.
+            let _ = send_raw(state, addr, reply.to_bytes());
         }
     }
     false
@@ -1247,8 +1302,24 @@ fn dial_relay_for_message_excluding(
         found
     };
     if let Some((relay, frames)) = bound_send {
+        // Every frame must reach the node queue: a partial
+        // send (e.g. media chunks without the envelope) is
+        // not a relayed message, so report failure and let
+        // the caller's retry/deposit fallback run. Frames
+        // already accepted are deduped receiver-side.
+        let mut refused = 0_u64;
         for frame in frames {
-            send_raw(state, addr_for(state, relay), frame);
+            if !send_raw(state, addr_for(state, relay), frame) {
+                refused += 1;
+            }
+        }
+        if refused > 0 {
+            uncount_sent_datagrams(state, refused);
+            warn!(
+                "relay bound send for message {} refused {refused} frame(s) at the node queue",
+                message.id
+            );
+            return false;
         }
         session_blocker_app::clear_relay(&peer_id);
         return true;
@@ -1324,16 +1395,33 @@ fn dial_relay_for_message_excluding(
         };
         let addr = candidate.addr;
         if let Some(frame) = presence_frame {
-            send_raw(state, addr.clone(), frame);
+            let _ = send_raw(state, addr.clone(), frame);
         }
-        if let Some(bind_frame) = bind_frame {
-            send_raw(state, addr, bind_frame);
-            info!(
-                "relay bind started via {relay} for online message {}",
-                message.id
-            );
+        match bind_frame {
+            Some(bind_frame) => {
+                if send_raw(state, addr, bind_frame) {
+                    info!(
+                        "relay bind started via {relay} for online message {}",
+                        message.id
+                    );
+                    started = true;
+                } else {
+                    // The bind never left this process: do
+                    // not claim it started, and drop the
+                    // session so a retry can re-bind instead
+                    // of queueing behind a dead bind.
+                    drop_unstarted_session(state, &session_bytes);
+                    warn!(
+                        "relay bind via {relay} for online message {} refused at the node queue",
+                        message.id
+                    );
+                }
+            }
+            // Duplicate bind already in flight for this
+            // message through this relay: genuinely started
+            // by the earlier attempt.
+            None => started = true,
         }
-        started = true;
     }
     started
 }
@@ -1385,6 +1473,25 @@ impl RelayPayloadOutcome {
 
     fn queued_or_delivered(self) -> bool {
         self != Self::Refused
+    }
+}
+
+/// Outcome of a bound-session send attempt. `DeliveredBound`
+/// requires the node queue to have accepted the frame: a
+/// refused queue means the frame never left this process,
+/// so claiming delivery kept the handshake caller's
+/// inflight entry alive and suppressed its deposit
+/// fallback. A copy also queued on an in-flight bind is
+/// honestly `Queued`; with no copy retained anywhere it is
+/// `Refused`. Either way `delivered()` is false and the
+/// deposit fallback fires.
+fn bound_send_outcome(queue_accepted: bool, queued_copy: bool) -> RelayPayloadOutcome {
+    if queue_accepted {
+        RelayPayloadOutcome::DeliveredBound
+    } else if queued_copy {
+        RelayPayloadOutcome::Queued
+    } else {
+        RelayPayloadOutcome::Refused
     }
 }
 
@@ -1512,10 +1619,22 @@ fn send_payload_via_relay_excluding(
         (bound_frame, queued)
     };
     if let Some((relay, frame)) = bound_frame {
-        send_raw(state, addr_for(state, relay), frame);
-        session_blocker_app::clear_relay(peer_id);
-        info!("{tag_prefix} frame relayed via bound session to {peer_id}");
-        return RelayPayloadOutcome::DeliveredBound;
+        let queue_accepted = send_raw(state, addr_for(state, relay), frame);
+        let outcome = bound_send_outcome(queue_accepted, queued);
+        match outcome {
+            RelayPayloadOutcome::DeliveredBound => {
+                session_blocker_app::clear_relay(peer_id);
+                info!("{tag_prefix} frame relayed via bound session to {peer_id}");
+            }
+            RelayPayloadOutcome::Queued | RelayPayloadOutcome::Refused => {
+                uncount_sent_datagrams(state, 1);
+                warn!(
+                    "{tag_prefix} bound-session frame to {peer_id} refused at the node queue \
+                     (queued copy retained: {queued}); not delivered"
+                );
+            }
+        }
+        return outcome;
     }
     if queued {
         info!("{tag_prefix} frame queued on in-flight relay bind to {peer_id}");
@@ -1620,11 +1739,21 @@ fn send_payload_via_relay_excluding(
             (presence, bind)
         };
         if let Some(frame) = presence_frame {
-            send_raw(state, candidate.addr.clone(), frame);
+            let _ = send_raw(state, candidate.addr.clone(), frame);
         }
-        send_raw(state, candidate.addr, bind_frame);
-        info!("{tag_prefix} relay bind started via {relay} for {peer_id}");
-        started = true;
+        if send_raw(state, candidate.addr, bind_frame) {
+            info!("{tag_prefix} relay bind started via {relay} for {peer_id}");
+            started = true;
+        } else {
+            // Bind never sent: its queued copy would strand
+            // on a dead bind and later attempts would queue
+            // behind it as `Queued`. Drop the session so
+            // this attempt honestly reports `Refused` (when
+            // no parallel bind started) and the deposit
+            // fallback / next retry starts clean.
+            drop_unstarted_session(state, &session_bytes);
+            warn!("{tag_prefix} relay bind via {relay} for {peer_id} refused at the node queue");
+        }
     }
     // Bind-started is queued, not delivered (see
     // RelayPayloadOutcome): bootstrap callers must still
@@ -1862,10 +1991,17 @@ fn dial_relay_for_call_excluding(
             );
             (presence, bind)
         };
-        send_raw(state, candidate.addr.clone(), presence_frame);
-        send_raw(state, candidate.addr, bind_frame);
-        info!("call-media relay bind started via {relay} for {peer_id}");
-        started = true;
+        let _ = send_raw(state, candidate.addr.clone(), presence_frame);
+        if send_raw(state, candidate.addr, bind_frame) {
+            info!("call-media relay bind started via {relay} for {peer_id}");
+            started = true;
+        } else {
+            // Bind never sent: drop the session so the
+            // relay tick re-dials instead of seeing a
+            // phantom binding session and standing down.
+            drop_unstarted_session(state, &session_bytes);
+            warn!("call-media relay bind via {relay} for {peer_id} refused at the node queue");
+        }
     }
     started
 }
@@ -1905,7 +2041,12 @@ fn send_call_media(state: &AppState, peer_id: &str, packet: &aether_media::Relay
             }
         }
     };
-    send_raw(state, addr_for(state, frame.0), frame.1);
+    // Live media is dropped, never queued, when the node
+    // queue refuses it; only the sent counter must stay
+    // honest about the refusal.
+    if !send_raw(state, addr_for(state, frame.0), frame.1) {
+        uncount_sent_datagrams(state, 1);
+    }
 }
 
 /// Arm the volunteer call-relay path for one 1:1 call:
@@ -3246,6 +3387,46 @@ mod tests {
         assert!(RelayPayloadOutcome::DeliveredBound.queued_or_delivered());
         assert!(RelayPayloadOutcome::Queued.queued_or_delivered());
         assert!(!RelayPayloadOutcome::Refused.queued_or_delivered());
+    }
+
+    #[test]
+    fn bound_send_refused_by_node_queue_is_not_delivered() {
+        // Queue accepted the bound-session frame: delivered,
+        // with or without a queued copy elsewhere.
+        assert_eq!(
+            bound_send_outcome(true, false),
+            RelayPayloadOutcome::DeliveredBound
+        );
+        assert_eq!(
+            bound_send_outcome(true, true),
+            RelayPayloadOutcome::DeliveredBound
+        );
+        // Queue refused it but an in-flight bind holds a
+        // copy: queued, not delivered, so the bootstrap
+        // deposit fallback still fires.
+        let queued = bound_send_outcome(false, true);
+        assert_eq!(queued, RelayPayloadOutcome::Queued);
+        assert!(!queued.delivered());
+        assert!(queued.queued_or_delivered());
+        // Queue refused it and nothing retained a copy:
+        // refused, so every fallback fires.
+        let refused = bound_send_outcome(false, false);
+        assert_eq!(refused, RelayPayloadOutcome::Refused);
+        assert!(!refused.delivered());
+        assert!(!refused.queued_or_delivered());
+    }
+
+    #[test]
+    fn done_check_only_definite_failure_downgrades() {
+        use tokio::sync::oneshot::error::TryRecvError;
+        // Confirmed sent and still-dialling both keep the
+        // queue-accepted verdict.
+        assert!(!done_definitely_failed(Ok(true)));
+        assert!(!done_definitely_failed(Err(TryRecvError::Empty)));
+        // Node reported failure, or dropped the sender
+        // without reporting: the frame will not be sent.
+        assert!(done_definitely_failed(Ok(false)));
+        assert!(done_definitely_failed(Err(TryRecvError::Closed)));
     }
 
     #[test]

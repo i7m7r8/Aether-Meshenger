@@ -7687,14 +7687,20 @@ fn establish_peer_session_inner(
                 session_blocker_app::SessionBlocker::IdentityDialFailed
             },
         );
-        if !identity_sent && !state.session.has_session(peer_endpoint_id) {
-            // Identity dial failed direct and relay and we
-            // cannot handshake without their keys: the
-            // first-contact DHT deposit is the path that
+        if !state.session.has_session(peer_endpoint_id) {
+            // We cannot handshake without their current keys:
+            // the first-contact DHT deposit is the path that
             // needs no dial, so event-drive it now instead
-            // of waiting for the deposit cadence. (When the
-            // identity is current the handshake proceeds and
-            // its own dial-failure branch triggers this.)
+            // of waiting for the deposit cadence. This fires
+            // whether the identity dial failed outright or
+            // merely sent into silence (identity waiting):
+            // gating on `!identity_sent` let a partial dial
+            // success suppress the deposit while the peer
+            // never answered. Deposit creation defers safely
+            // behind a genuine in-flight handshake, so this
+            // cannot overwrite one. (When the identity is
+            // current the handshake proceeds and its own
+            // dial-failure branch triggers this.)
             first_contact_app::request_deposit_now(state, peer_endpoint_id);
         }
         return Ok(());
@@ -13145,7 +13151,16 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
         let contact_label = if peer_id.is_empty() {
             String::new()
         } else {
-            contact_presence::contact_state_label(&state_clone, &peer_id)
+            let label = contact_presence::contact_state_label(&state_clone, &peer_id);
+            // The retry chip never reaches the contact
+            // surfaces: append the compact blocker code
+            // (code only, no new strings) so a stuck
+            // request names its stage here too.
+            match session_blocker_app::compact_code(&peer_id) {
+                Some(code) if label.is_empty() => code.to_string(),
+                Some(code) => format!("{label} · {code}"),
+                None => label,
+            }
         };
         let path = if path.is_empty() {
             "Direct P2P · no relay".to_string()
@@ -18365,11 +18380,14 @@ fn dht_status_short(status: &DhtStatus) -> String {
 /// Full DHT status text for the Settings page: the status message
 /// plus the live diagnostics summary (publishes, lookups, nodes
 /// reached, last publish time, last error) when the node has a
-/// DHT handle. The diagnostics keep the page honest about
-/// whether discovery is really working, not just switched on.
+/// DHT handle, plus the first-contact inbox poll ledger
+/// (codes/numbers only). The diagnostics keep the page honest
+/// about whether discovery is really working, not just switched
+/// on — the pkarr summary alone said nothing about whether the
+/// inbox poll that receives contact requests ever ran.
 fn dht_status_full(node: &Node) -> String {
     let message = node.dht_status().message();
-    match node.dht_diagnostics() {
+    let base = match node.dht_diagnostics() {
         // Before any lookup or publish the summary would only
         // repeat "nothing yet" — the status message already says
         // the DHT is starting.
@@ -18377,6 +18395,12 @@ fn dht_status_full(node: &Node) -> String {
             format!("{message} · {}", diagnostics.summary())
         }
         _ => message,
+    };
+    let ledger = crate::first_contact_app::inbox_poll_ledger_line();
+    if ledger.is_empty() {
+        base
+    } else {
+        format!("{base} · {ledger}")
     }
 }
 
@@ -34332,9 +34356,6 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
             if safety_change_app::classify(Some(old), new)
                 == safety_change_app::SafetyNumberTransition::Unchanged
     );
-    if let Some(fingerprint) = &parsed.identity_fingerprint {
-        record_expected_fingerprint(state, &peer_id, fingerprint);
-    }
     let display_name = if !name.is_empty() {
         name.to_string()
     } else if let Some(existing) = &existing {
@@ -34352,6 +34373,13 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     });
     if existing.as_ref().is_some_and(|contact| contact.blocked) || book_blocked {
         anyhow::bail!("this contact is blocked — unblock them first, then add again");
+    }
+    // Pin only after the blocked bail: pinning first let a
+    // refused re-add of a blocked contact silently replace
+    // the expected fingerprint (persisted) even though the
+    // add itself failed.
+    if let Some(fingerprint) = &parsed.identity_fingerprint {
+        record_expected_fingerprint(state, &peer_id, fingerprint);
     }
     state.store.put_contact(&ContactRecord {
         peer_id: peer_id.clone(),
@@ -34452,8 +34480,14 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     }
     contact_presence::request_contact(state, &peer_id, conversation_id);
     // The address is recorded above, so the handshake (and the
-    // identity exchange that precedes it) can start now.
-    establish_peer_session(state, &peer_id)?;
+    // identity exchange that precedes it) can start now. A
+    // failure here is not an add failure: the contact and the
+    // recorded request already exist, and the retransmit /
+    // deposit paths keep driving establishment — reporting
+    // the add as failed hid a successful request.
+    if let Err(e) = establish_peer_session(state, &peer_id) {
+        warn!("contact added but session setup for {peer_id} deferred: {e}");
+    }
     // slice10/R3: pin only now that the add succeeded.
     if !tofu_username.is_empty()
         && let Some(fingerprint) = &parsed.identity_fingerprint

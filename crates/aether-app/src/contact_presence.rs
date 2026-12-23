@@ -67,7 +67,7 @@ fn load_record<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
             if legacy_path.exists() {
-                save_record(store, data_dir, key, legacy_name, &record);
+                let _ = save_record(store, data_dir, key, legacy_name, &record);
             }
             record
         }
@@ -84,12 +84,27 @@ fn save_record<T: serde::Serialize>(
     key: &str,
     legacy_name: &str,
     value: &T,
-) {
+) -> bool {
     match store.put_app_state(key, value) {
-        Ok(()) => remove_legacy(data_dir, legacy_name),
-        Err(e) => warn!("could not save {key}: {e}"),
+        Ok(()) => {
+            remove_legacy(data_dir, legacy_name);
+            true
+        }
+        Err(e) => {
+            warn!("could not save {key}: {e}");
+            false
+        }
     }
 }
+
+/// Set when a contact-book save failed (store error or a
+/// poisoned book lock): the in-memory book is ahead of the
+/// encrypted store, so a restart would silently lose the
+/// last transition (a pending request, an accept). The
+/// retransmit tick retries the save while this is set
+/// instead of the failure being swallowed for good.
+static CONTACT_BOOK_SAVE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub fn load_contact_book(store: &aether_store::Store, data_dir: &Path) -> ContactBook {
     load_record(
@@ -110,14 +125,36 @@ pub fn load_presence_tracker(store: &aether_store::Store, data_dir: &Path) -> Pr
 }
 
 pub fn save_contact_book(state: &AppState) {
-    if let Ok(book) = state.contact_book.lock() {
-        save_record(
-            &state.store,
-            &state.data_dir,
-            APP_STATE_CONTACT_BOOK,
-            LEGACY_CONTACT_BOOK_FILE,
-            &*book,
-        );
+    use std::sync::atomic::Ordering;
+    match state.contact_book.lock() {
+        Ok(book) => {
+            if save_record(
+                &state.store,
+                &state.data_dir,
+                APP_STATE_CONTACT_BOOK,
+                LEGACY_CONTACT_BOOK_FILE,
+                &*book,
+            ) {
+                CONTACT_BOOK_SAVE_DIRTY.store(false, Ordering::Relaxed);
+            } else {
+                CONTACT_BOOK_SAVE_DIRTY.store(true, Ordering::Relaxed);
+                warn!("contact book save failed; will retry on the retransmit tick");
+            }
+        }
+        Err(e) => {
+            CONTACT_BOOK_SAVE_DIRTY.store(true, Ordering::Relaxed);
+            warn!("contact book save skipped, book lock poisoned: {e}; will retry");
+        }
+    }
+}
+
+/// Retry a failed contact-book save (see
+/// [`CONTACT_BOOK_SAVE_DIRTY`]); called on the retransmit
+/// tick, so a transient store failure heals within one
+/// tick instead of losing the transition at restart.
+fn retry_dirty_contact_book_save(state: &AppState) {
+    if CONTACT_BOOK_SAVE_DIRTY.load(std::sync::atomic::Ordering::Relaxed) {
+        save_contact_book(state);
     }
 }
 
@@ -156,7 +193,7 @@ fn presence_save_due_at(
 
 fn save_presence(state: &AppState) {
     if let Ok(tracker) = state.presence_tracker.lock() {
-        save_record(
+        let _ = save_record(
             &state.store,
             &state.data_dir,
             APP_STATE_PRESENCE_TRACKER,
@@ -622,18 +659,37 @@ pub(crate) fn deposit_contact_frame_copies(
     peer_id: &str,
     frame: &ContactFrame,
 ) {
+    let _ = deposit_contact_frame_copies_dispatched(state, peer_id, frame);
+}
+
+/// [`deposit_contact_frame_copies`] reporting whether a
+/// store-forward copy is actually in flight: dispatched by
+/// this call, or dispatched within the throttle window by
+/// an earlier round (the deduped copy is already out
+/// there). `false` means nothing was deposited — no
+/// session-holding target, encode failure, or a poisoned
+/// throttle lock — so callers must not count the round as
+/// delivered. The deposit itself stays fire-and-forget in
+/// `dht_mailbox_app`; this reports dispatch, not DHT
+/// storage confirmation.
+fn deposit_contact_frame_copies_dispatched(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    frame: &ContactFrame,
+) -> bool {
     // Resolve the frame and the session-holding targets
     // BEFORE stamping the throttle: a round with no session
     // anywhere deposits nothing, and stamping it burned the
     // minute — a session landing seconds later still had
     // its mailbox copy suppressed until the stamp aged out.
     let Ok(custom) = frame.to_custom_frame() else {
-        return;
+        warn!("could not encode contact frame for mailbox deposit to {peer_id}");
+        return false;
     };
     let devices = capped_device_fanout(crate::linked_devices_app::peer_device_ids(state, peer_id));
     let targets = contact_frame_targets(devices, |device| state.session.has_session(device));
     if targets.is_empty() {
-        return;
+        return false;
     }
     // Re-arm at most once a minute per peer+request: the
     // resend tick and deposit rounds both call this, and
@@ -648,14 +704,17 @@ pub(crate) fn deposit_contact_frame_copies(
         let key = format!("{peer_id}|{:?}|{}", frame.action, frame.request_id);
         let now = now_millis();
         let Ok(mut guard) = LAST_COPY.lock() else {
-            return;
+            return false;
         };
         let map = guard.get_or_insert_with(HashMap::new);
         if map
             .get(&key)
             .is_some_and(|at| now.saturating_sub(*at) < 60_000)
         {
-            return;
+            // A copy was dispatched under a minute ago and
+            // is deduped by request identity: it counts as
+            // deposited for round-burning purposes.
+            return true;
         }
         map.retain(|_, at| now.saturating_sub(*at) < 3_600_000);
         map.insert(key, now);
@@ -667,6 +726,59 @@ pub(crate) fn deposit_contact_frame_copies(
             frame.conversation_id,
             &custom,
         );
+    }
+    true
+}
+
+/// Frame creation in `request_contact_with_trigger`
+/// failed. This used to no-op after the deposit trigger:
+/// no watcher, no retransmit arming from this call,
+/// nothing in the log — the request silently never
+/// existed. If the book still holds a PendingOutgoing
+/// row, rebuild the (idempotent) frame so the caller's
+/// send/watcher path runs exactly as on success; the
+/// retransmit tick also re-arms the watcher for every
+/// pending peer. With no pending row there is nothing to
+/// retransmit (blocked / self / empty id / poisoned
+/// lock) — log the blocker state instead of pretending.
+fn recover_request_frame(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    canonical: &str,
+    display_name: &str,
+) -> Option<ContactFrame> {
+    let book_state = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(peer_id).or_else(|| book.state(canonical)));
+    match book_state {
+        Some(ContactState::PendingOutgoing) => {
+            let frame = state.contact_book.lock().ok().and_then(|mut book| {
+                book.request(&state.local_peer_id, peer_id, Some(display_name), None)
+                    .ok()
+            });
+            if frame.is_none() {
+                warn!(concat!(
+                    "request_contact for {peer_id}: book is PendingOutgoing but the ",
+                    "request frame still cannot be built; deposit trigger + punch + ",
+                    "retransmit tick watcher re-arm are the remaining paths"
+                ));
+                crate::warm_pool_app::schedule_punch(
+                    state,
+                    peer_id,
+                    crate::warm_pool_app::PunchTrigger::ContactRequest,
+                );
+            }
+            frame
+        }
+        other => {
+            warn!(concat!(
+                "request_contact for {peer_id}: no request frame and no ",
+                "pending-outgoing book row (state: {other:?}); nothing to retransmit"
+            ));
+            None
+        }
     }
 }
 
@@ -744,6 +856,16 @@ pub(crate) fn request_contact_with_trigger(
                 deposit_contact_frame_copies(state, &canonical, &accept);
                 let _ = send_contact_frame(state, &canonical, &accept);
                 spawn_contact_frame_watcher(state, &canonical, &accept);
+            } else {
+                // Book said Accepted but no heal frames could
+                // be built (lock poisoned / entry vanished):
+                // the accept-resend schedule below still arms,
+                // and the retransmit tick re-arms the watcher,
+                // but never fail this silently.
+                warn!(concat!(
+                    "request_contact for {peer_id}: book is Accepted but heal frames ",
+                    "could not be built; relying on accept-resend schedule + watcher re-arm"
+                ));
             }
         }
         // Outside the duplicate gate: a closed gate must not
@@ -782,17 +904,31 @@ pub(crate) fn request_contact_with_trigger(
         .store
         .settings()
         .map_or_default(|settings| settings.display_name);
-    let frame = state.contact_book.lock().ok().and_then(|mut book| {
-        // Keep the conversation the app already created for
-        // this peer when the book is fresh: seed via request,
-        // then adopt the app conversation id is not possible
-        // through the core API, so the book's proposed id is
-        // the agreed one and `ensure_conversation` creates it
-        // on accept. `conversation_id` is only the local row.
-        let _ = conversation_id;
-        book.request(&state.local_peer_id, peer_id, Some(&display_name), None)
-            .ok()
-    });
+    // Keep the conversation the app already created for
+    // this peer when the book is fresh: seed via request,
+    // then adopt the app conversation id is not possible
+    // through the core API, so the book's proposed id is
+    // the agreed one and `ensure_conversation` creates it
+    // on accept. `conversation_id` is only the local row.
+    let _ = conversation_id;
+    let mut frame = match state.contact_book.lock() {
+        Ok(mut book) => {
+            match book.request(&state.local_peer_id, peer_id, Some(&display_name), None) {
+                Ok(frame) => Some(frame),
+                Err(e) => {
+                    warn!("request_contact for {peer_id}: could not create request frame: {e}");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            warn!("request_contact for {peer_id}: contact book lock poisoned: {e}");
+            None
+        }
+    };
+    if frame.is_none() {
+        frame = recover_request_frame(state, peer_id, &canonical, &display_name);
+    }
     if frame.is_some() {
         // Best effort: keep pending requests across a restart.
         save_contact_book(state);
@@ -924,6 +1060,7 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
     {
         return;
     }
+    retry_dirty_contact_book_save(state);
     resend_due_accepts(state);
     let pending: Vec<(String, Uuid)> = state.contact_book.lock().map_or_default(|book| {
         book.pending_outgoing()
@@ -931,6 +1068,21 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
             .map(|entry| (entry.peer_id.clone(), entry.request_id))
             .collect()
     });
+    // Watcher re-arm: the session-landed watcher was only
+    // ever spawned from `request_contact` / `accept_contact`,
+    // so after a restart — or after its 10-minute deadline
+    // expired sessionless — nothing watched for the session
+    // landing and delivery fell back to this tick's backed-off
+    // round alone (room redeem has `resume_pending_redeems`
+    // for exactly this). Re-arm every tick, before the
+    // per-peer backoff gate below: the watcher is
+    // single-flight per peer+action+request, so a live
+    // watcher makes this a no-op and no spawn storm is
+    // possible; a dead/expired one is replaced within one
+    // tick. Session-holding peers are skipped inside — the
+    // retransmit round / accept schedule own those sends at
+    // their backed-off rates.
+    rearm_contact_watchers(state, &pending);
     // ANR slice D: per-peer exponential backoff
     // (15 s → 30 s → 60 s cap) instead of the full round
     // every 15 s forever. A peer stuck pending (offline,
@@ -1115,11 +1267,26 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
 /// Sessionless due rounds do NOT burn send rounds: the
 /// accept cannot be encrypted without a session, so the
 /// round heals the session on a worker instead and the
-/// send rounds stay intact for when it lands. Heal rounds
-/// have their own bound so a peer that never comes back
-/// does not heal forever. Persisted, not in-memory: a
-/// restart between accept and retransmission used to lose
-/// the schedule entirely.
+/// send rounds stay intact for when it lands. A send round
+/// burns only when the frame was actually queued or its
+/// mailbox copy dispatched — decrementing before the
+/// attempt meant queue-full / no-device failures burned
+/// the whole budget with nothing sent. Persisted, not
+/// in-memory: a restart between accept and retransmission
+/// used to lose the schedule entirely.
+///
+/// There is no terminal drop while the book still says
+/// Accepted and the peer has never acked (no ack signal
+/// exists, so schedule presence IS the unacked marker):
+/// the old count bounds abandoned the accept after ~74
+/// minutes and the requester stayed pending forever.
+/// Exhausting the fast budget only drops the cadence to
+/// the slow interval cap — rate is capped by backoff, not
+/// by giving up. The entry is dropped when the book
+/// leaves Accepted (decline/block/remove). The persisted
+/// shape is unchanged, so schedules written by older
+/// builds (including zero-round entries) load as-is and
+/// simply continue in slow mode.
 const APP_STATE_ACCEPT_RESEND_SCHEDULE: &str = "accept_resend_schedule";
 const ACCEPT_RESEND_SEND_ROUNDS: u8 = 4;
 const ACCEPT_RESEND_HEAL_ROUNDS: u8 = 40;
@@ -1129,6 +1296,10 @@ const ACCEPT_RESEND_INTERVAL_MILLIS: u64 = 15_000;
 /// 40 sessionless heal rounds at 15 s spawned a session
 /// setup thread four times a minute for ten minutes.
 const ACCEPT_RESEND_MAX_INTERVAL_MILLIS: u64 = 120_000;
+/// Cadence cap once the fast send/heal budget is spent
+/// but the accept is still unacked: one slow round an
+/// hour, indefinitely, instead of abandoning the peer.
+const ACCEPT_RESEND_SLOW_INTERVAL_MILLIS: u64 = 3_600_000;
 
 fn default_accept_resend_interval() -> u64 {
     ACCEPT_RESEND_INTERVAL_MILLIS
@@ -1157,13 +1328,24 @@ impl AcceptResend {
     }
 
     /// Arm the next round one interval out, then double
-    /// the interval (capped) for the round after.
-    fn arm_next(&mut self, now_millis: u64) {
+    /// the interval (capped at `cap_millis`) for the round
+    /// after. The cap is the fast cap while budget remains
+    /// and the slow cap once it is spent, so an exhausted
+    /// entry keeps backing off past the fast cap instead
+    /// of being dropped.
+    fn arm_next(&mut self, now_millis: u64, cap_millis: u64) {
         self.next_millis = now_millis.saturating_add(self.interval_millis.max(1_000));
-        self.interval_millis = self
-            .interval_millis
-            .saturating_mul(2)
-            .min(ACCEPT_RESEND_MAX_INTERVAL_MILLIS);
+        self.interval_millis = self.interval_millis.saturating_mul(2).min(cap_millis);
+    }
+}
+
+/// Interval cap for a budget: fast cap while rounds
+/// remain, slow cap once spent (never a drop).
+fn accept_resend_interval_cap(budget_left: u8) -> u64 {
+    if budget_left > 0 {
+        ACCEPT_RESEND_MAX_INTERVAL_MILLIS
+    } else {
+        ACCEPT_RESEND_SLOW_INTERVAL_MILLIS
     }
 }
 
@@ -1175,14 +1357,32 @@ enum AcceptResendAction {
     Drop,
 }
 
-/// Pure schedule step (unit-tested): session is checked
-/// BEFORE any send round burns.
+/// Pure schedule step (unit-tested). Session is checked
+/// BEFORE any send round burns, and this step never burns
+/// a send round at all: it only arms the next backed-off
+/// instant and reports `Send`; the caller burns one round
+/// via [`accept_resend_burn_send_round`] only after the
+/// frame was queued or its mailbox copy dispatched, so a
+/// failed attempt costs cadence, not budget. While
+/// `still_accepted` holds there is no `Drop` — exhausted
+/// budgets continue at the slow cadence cap. `Drop` is
+/// only for a book that left Accepted.
 fn accept_resend_step(
     schedule: &mut HashMap<String, AcceptResend>,
     peer_id: &str,
     now_millis: u64,
     has_session: bool,
+    still_accepted: bool,
 ) -> AcceptResendAction {
+    if !still_accepted {
+        // Declined/blocked/removed since the accept: the
+        // one legitimate terminal state.
+        return if schedule.remove(peer_id).is_some() {
+            AcceptResendAction::Drop
+        } else {
+            AcceptResendAction::Wait
+        };
+    }
     let Some(entry) = schedule.get_mut(peer_id) else {
         return AcceptResendAction::Wait;
     };
@@ -1190,24 +1390,41 @@ fn accept_resend_step(
         return AcceptResendAction::Wait;
     }
     if !has_session {
-        if entry.heal_rounds_left == 0 {
-            schedule.remove(peer_id);
-            return AcceptResendAction::Drop;
-        }
-        entry.heal_rounds_left -= 1;
-        entry.arm_next(now_millis);
+        entry.heal_rounds_left = entry.heal_rounds_left.saturating_sub(1);
+        let cap = accept_resend_interval_cap(entry.heal_rounds_left);
+        entry.arm_next(now_millis, cap);
         return AcceptResendAction::HealSession;
     }
-    if entry.rounds_left == 0 {
-        schedule.remove(peer_id);
-        return AcceptResendAction::Drop;
-    }
-    entry.rounds_left -= 1;
-    entry.arm_next(now_millis);
-    if entry.rounds_left == 0 {
-        schedule.remove(peer_id);
-    }
+    let cap = accept_resend_interval_cap(entry.rounds_left);
+    entry.arm_next(now_millis, cap);
     AcceptResendAction::Send
+}
+
+/// Burn one fast send round after a queued-or-deposited
+/// success. Saturates at zero: zero is slow mode, not
+/// removal. Returns whether the schedule changed.
+fn accept_resend_burn_send_round(
+    schedule: &mut HashMap<String, AcceptResend>,
+    peer_id: &str,
+) -> bool {
+    match schedule.get_mut(peer_id) {
+        Some(entry) if entry.rounds_left > 0 => {
+            entry.rounds_left -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the book still holds this peer Accepted, under
+/// either the schedule key or its canonical identity
+/// (entries can be device-keyed).
+fn book_is_accepted(state: &AppState, peer_id: &str) -> bool {
+    let canonical = state.session.canonical_identity(peer_id);
+    state.contact_book.lock().is_ok_and(|book| {
+        book.state(peer_id) == Some(ContactState::Accepted)
+            || book.state(&canonical) == Some(ContactState::Accepted)
+    })
 }
 
 fn load_accept_resend_schedule(store: &aether_store::Store) -> HashMap<String, AcceptResend> {
@@ -1240,9 +1457,11 @@ fn schedule_accept_resends(state: &AppState, peer_id: &str) {
     // crossed/duplicate accept event used to re-arm the
     // full 4 send + 40 heal rounds at the base interval,
     // so a peer whose frames kept arriving kept both
-    // phones retransmitting at full rate forever. A
-    // schedule that already ran out was dropped, so a
-    // genuinely new accept still arms fresh rounds.
+    // phones retransmitting at full rate forever. An
+    // exhausted schedule now persists in slow mode (see
+    // the module note above); the explicit accept event
+    // itself already sent a frame + watcher, so not
+    // resetting the cadence here loses nothing.
     if schedule.contains_key(peer_id) {
         return;
     }
@@ -1265,6 +1484,7 @@ fn resend_due_accepts(state: &Arc<AppState>) {
                 &peer_id,
                 now,
                 state.session.has_session(&peer_id),
+                book_is_accepted(state, &peer_id),
             );
             if action != AcceptResendAction::Wait {
                 actions.push((peer_id, action));
@@ -1281,6 +1501,14 @@ fn resend_due_accepts(state: &Arc<AppState>) {
     for (peer_id, due_action) in actions {
         match due_action {
             AcceptResendAction::HealSession => {
+                // Heal rounds used to only dial: a CGNAT
+                // pair whose direct path cannot work healed
+                // forever without ever triggering the sealed
+                // first-contact deposit, the one path that
+                // does not need the dial to land. Trigger it
+                // alongside the session setup (accepted-but-
+                // sessionless is deposit-eligible).
+                crate::first_contact_app::request_deposit_now(state, &peer_id);
                 let state = Arc::clone(state);
                 let peer_id = peer_id.clone();
                 std::thread::spawn(move || {
@@ -1289,22 +1517,132 @@ fn resend_due_accepts(state: &Arc<AppState>) {
                     }
                 });
             }
-            AcceptResendAction::Send => {
-                if let Some(frame) = state
-                    .contact_book
-                    .lock()
-                    .ok()
-                    .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id))
-                {
-                    // slice2 sender: mailbox copy alongside
-                    // the live frame — a queue-full drop
-                    // here burned a bounded send round with
-                    // nothing store-forwarded.
-                    deposit_contact_frame_copies(state, &peer_id, &frame);
-                    let _ = send_contact_frame(state, &peer_id, &frame);
-                }
-            }
+            AcceptResendAction::Send => send_due_accept(state, &peer_id),
             AcceptResendAction::Wait | AcceptResendAction::Drop => {}
+        }
+    }
+}
+
+/// One due accept send: mailbox copy alongside the live
+/// frame, and the fast round burns only on
+/// queued-or-deposited success.
+fn send_due_accept(state: &Arc<AppState>, peer_id: &str) {
+    // Entry may be keyed by canonical identity
+    // while the schedule key is a device id (or
+    // vice versa): try both, like the watcher.
+    let canonical = state.session.canonical_identity(peer_id);
+    let frame = state.contact_book.lock().ok().and_then(|book| {
+        book.accept_frame_for(&state.local_peer_id, peer_id)
+            .or_else(|| book.accept_frame_for(&state.local_peer_id, &canonical))
+    });
+    if let Some(frame) = frame {
+        // slice2 sender: mailbox copy alongside
+        // the live frame — a queue-full drop
+        // here burned a bounded send round with
+        // nothing store-forwarded. Burn the round
+        // only on queued-or-deposited success; a
+        // failed attempt retries at the armed
+        // backoff with its budget intact.
+        let deposited = deposit_contact_frame_copies_dispatched(state, peer_id, &frame);
+        let queued = send_contact_frame(state, peer_id, &frame);
+        if queued || deposited {
+            let _guard = accept_resend_lock().lock();
+            let mut schedule = load_accept_resend_schedule(&state.store);
+            if accept_resend_burn_send_round(&mut schedule, peer_id) {
+                save_accept_resend_schedule(&state.store, &schedule);
+            }
+        } else {
+            warn!(concat!(
+                "accept resend for {peer_id}: frame neither queued nor ",
+                "deposited; send round not burned, retrying at backoff"
+            ));
+        }
+    } else {
+        warn!(concat!(
+            "accept resend for {peer_id}: no accept frame could be ",
+            "built; send round not burned"
+        ));
+    }
+}
+
+/// Re-arm the session-landed watcher for every peer whose
+/// contact frame may still be undelivered: pending-outgoing
+/// requests, and accepted-but-unacked peers (present in the
+/// persisted accept-resend schedule while the book still
+/// says Accepted). Called from every retransmit tick; the
+/// watcher is single-flight per peer+action+request, so
+/// re-arming a live watcher is a no-op and this cannot
+/// spawn-storm. Peers with a session on any known device
+/// are skipped: the retransmit round / accept schedule
+/// already send to them at backed-off rates, and the
+/// watcher's job is only the session-landed moment. If the
+/// session later drops, the next tick re-arms.
+fn rearm_contact_watchers(state: &Arc<AppState>, pending: &[(String, Uuid)]) {
+    let sessionless = |peer_id: &str| {
+        !state.session.has_session(peer_id)
+            && !crate::linked_devices_app::peer_device_ids(state, peer_id)
+                .iter()
+                .any(|device| state.session.has_session(device))
+    };
+    let pending_sessionless: Vec<&str> = pending
+        .iter()
+        .map(|(peer_id, _)| peer_id.as_str())
+        .filter(|peer_id| sessionless(peer_id))
+        .collect();
+    if !pending_sessionless.is_empty() {
+        let display_name = state
+            .store
+            .settings()
+            .map_or_default(|settings| settings.display_name);
+        let frames: Vec<(String, ContactFrame)> =
+            state.contact_book.lock().map_or_default(|book| {
+                pending_sessionless
+                    .iter()
+                    .filter_map(|peer_id| {
+                        book.get(*peer_id).and_then(|entry| {
+                            (entry.state == ContactState::PendingOutgoing).then(|| {
+                                (
+                                    (*peer_id).to_string(),
+                                    ContactFrame {
+                                        action: aether_messaging::contact::ContactAction::Request,
+                                        request_id: entry.request_id,
+                                        peer_id: state.local_peer_id.clone(),
+                                        conversation_id: entry.conversation_id,
+                                        display_name: Some(display_name.clone()),
+                                        greeting: None,
+                                        created_millis: now_millis(),
+                                        crossed_request_id: None,
+                                        crossed_conversation_id: None,
+                                    },
+                                )
+                            })
+                        })
+                    })
+                    .collect()
+            });
+        for (peer_id, frame) in &frames {
+            spawn_contact_frame_watcher(state, peer_id, frame);
+        }
+    }
+    // Accepted-unacked: schedule presence is the unacked
+    // marker (no ack signal exists to clear it earlier).
+    let scheduled: Vec<String> = {
+        let _guard = accept_resend_lock().lock();
+        load_accept_resend_schedule(&state.store)
+            .into_keys()
+            .collect()
+    };
+    for peer_id in scheduled {
+        if !sessionless(&peer_id) || !book_is_accepted(state, &peer_id) {
+            continue;
+        }
+        let canonical = state.session.canonical_identity(&peer_id);
+        let frame = state.contact_book.lock().ok().and_then(|book| {
+            book.accept_frame_for(&state.local_peer_id, &peer_id)
+                .or_else(|| book.accept_frame_for(&state.local_peer_id, &canonical))
+        });
+        if let Some(frame) = frame {
+            spawn_contact_frame_watcher(state, &peer_id, &frame);
         }
     }
 }
@@ -3440,14 +3778,14 @@ mod tests {
         assert_eq!(schedule["bob"].rounds_left, 4);
         assert_eq!(schedule["bob"].next_millis, 115_000);
         assert_eq!(
-            accept_resend_step(&mut schedule, "bob", 114_999, false),
+            accept_resend_step(&mut schedule, "bob", 114_999, false, true),
             AcceptResendAction::Wait
         );
         // ANR slice D: heal intervals back off
         // 15 s → 30 s → 60 s instead of a flat 15 s.
         for (now, next) in [(115_000, 130_000), (130_000, 160_000), (160_000, 220_000)] {
             assert_eq!(
-                accept_resend_step(&mut schedule, "bob", now, false),
+                accept_resend_step(&mut schedule, "bob", now, false, true),
                 AcceptResendAction::HealSession,
                 "sessionless due round heals the session"
             );
@@ -3457,7 +3795,7 @@ mod tests {
             );
             assert_eq!(schedule["bob"].next_millis, next, "interval doubles");
             assert_eq!(
-                accept_resend_step(&mut schedule, "bob", next - 1, false),
+                accept_resend_step(&mut schedule, "bob", next - 1, false, true),
                 AcceptResendAction::Wait,
                 "not due before the backed-off instant"
             );
@@ -3472,38 +3810,96 @@ mod tests {
         let mut schedule = load_accept_resend_schedule(&store);
         assert_eq!(schedule["bob"].rounds_left, 4);
         assert_eq!(schedule["bob"].heal_rounds_left, 37);
-        // Session lands: exactly the 4 send rounds go out.
-        let mut sends = 0;
+        // Session lands. A failed attempt (neither queued
+        // nor deposited) burns nothing: the step reports
+        // Send and arms the next instant, budget intact.
         let mut now = schedule["bob"].next_millis;
-        loop {
-            match accept_resend_step(&mut schedule, "bob", now, true) {
-                AcceptResendAction::Send => sends += 1,
-                AcceptResendAction::Wait => {}
-                other => panic!("unexpected action {other:?}"),
-            }
-            if !schedule.contains_key("bob") {
-                break;
-            }
+        assert_eq!(
+            accept_resend_step(&mut schedule, "bob", now, true, true),
+            AcceptResendAction::Send
+        );
+        assert_eq!(
+            schedule["bob"].rounds_left, 4,
+            "unburned until queued-or-deposited success"
+        );
+        // Successful sends burn one round each; after the
+        // 4 fast rounds the entry is NOT dropped while the
+        // book says Accepted — it continues in slow mode.
+        let mut sends = 0;
+        now = schedule["bob"].next_millis;
+        while schedule["bob"].rounds_left > 0 {
+            assert_eq!(
+                accept_resend_step(&mut schedule, "bob", now, true, true),
+                AcceptResendAction::Send
+            );
+            assert!(accept_resend_burn_send_round(&mut schedule, "bob"));
+            sends += 1;
             now = schedule["bob"].next_millis;
         }
         assert_eq!(sends, 4);
-        // Heal budget is bounded too: 40 heals, then drop
-        // (a duplicate request re-elicits the accept).
+        assert!(
+            schedule.contains_key("bob"),
+            "no terminal drop while Accepted"
+        );
+        assert!(
+            !accept_resend_burn_send_round(&mut schedule, "bob"),
+            "burn saturates at zero (slow mode)"
+        );
+        // Slow mode still sends, backing off past the fast
+        // cap toward the slow cap instead of giving up.
+        let mut slow_sends = 0;
+        while schedule["bob"].interval_millis <= ACCEPT_RESEND_MAX_INTERVAL_MILLIS {
+            assert_eq!(
+                accept_resend_step(&mut schedule, "bob", now, true, true),
+                AcceptResendAction::Send
+            );
+            slow_sends += 1;
+            assert!(slow_sends < 20, "interval must grow past the fast cap");
+            now = schedule["bob"].next_millis;
+        }
+        assert!(schedule["bob"].interval_millis <= ACCEPT_RESEND_SLOW_INTERVAL_MILLIS);
+        // The one terminal state: book leaves Accepted.
+        assert_eq!(
+            accept_resend_step(&mut schedule, "bob", now, true, false),
+            AcceptResendAction::Drop
+        );
+        assert!(!schedule.contains_key("bob"));
+        // Heal budget likewise never drops while Accepted:
+        // 40 fast heals, then slow-cadence heals.
         schedule.insert("carol".to_string(), AcceptResend::new(0));
         let mut heals = 0;
         let mut now = 15_000;
-        loop {
-            match accept_resend_step(&mut schedule, "carol", now, false) {
-                AcceptResendAction::HealSession => heals += 1,
-                AcceptResendAction::Drop => break,
-                other => panic!("unexpected action {other:?}"),
-            }
-            // Jump to the next backed-off due instant;
-            // intervals cap at 120 s.
+        while schedule["carol"].heal_rounds_left > 0 {
+            assert_eq!(
+                accept_resend_step(&mut schedule, "carol", now, false, true),
+                AcceptResendAction::HealSession
+            );
+            heals += 1;
             now = schedule["carol"].next_millis;
             assert!(schedule["carol"].interval_millis <= ACCEPT_RESEND_MAX_INTERVAL_MILLIS);
         }
         assert_eq!(heals, 40);
+        assert!(
+            schedule.contains_key("carol"),
+            "heal exhaustion is slow mode, not drop"
+        );
+        assert_eq!(
+            accept_resend_step(&mut schedule, "carol", now, false, true),
+            AcceptResendAction::HealSession
+        );
+        now = schedule["carol"].next_millis;
+        while schedule["carol"].interval_millis <= ACCEPT_RESEND_MAX_INTERVAL_MILLIS {
+            assert_eq!(
+                accept_resend_step(&mut schedule, "carol", now, false, true),
+                AcceptResendAction::HealSession
+            );
+            now = schedule["carol"].next_millis;
+        }
+        assert!(schedule["carol"].interval_millis <= ACCEPT_RESEND_SLOW_INTERVAL_MILLIS);
+        assert_eq!(
+            accept_resend_step(&mut schedule, "carol", now, false, false),
+            AcceptResendAction::Drop
+        );
         assert!(!schedule.contains_key("carol"));
         let _ = std::fs::remove_dir_all(&dir);
     }

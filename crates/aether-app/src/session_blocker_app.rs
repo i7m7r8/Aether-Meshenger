@@ -593,6 +593,20 @@ pub(crate) fn has_recorded(peer_id: &str) -> bool {
     })
 }
 
+/// Compact blocker code for surfaces with no chip (contact
+/// profile path line): the primary stage's code only, same
+/// precedence as the chip (`NODE_DOWN` > deposit > session >
+/// relay). Code only — no new EN/BN strings.
+pub(crate) fn compact_code(peer_id: &str) -> Option<&'static str> {
+    let guard = registry().lock().ok()?;
+    let entry = guard.get(peer_id)?;
+    let primary = match entry.session {
+        Some(recorded) if recorded.blocker == SessionBlocker::NodeDown => Some(recorded),
+        _ => entry.deposit.or(entry.session).or(entry.relay),
+    };
+    primary.map(|recorded| recorded.blocker.code())
+}
+
 /// Compact age for a recorded blocker, rounded down so it
 /// never overstates freshness.
 fn age_label(age_ms: u64, bn: bool) -> String {
@@ -1789,6 +1803,21 @@ mod tests {
             Some(SessionBlocker::DepositSuppressed)
         );
         clear(peer);
+    }
+
+    #[test]
+    fn compact_code_picks_chip_primary_stage() {
+        let peer = "compact-code-test-peer";
+        clear(peer);
+        assert_eq!(compact_code(peer), None);
+        record(peer, SessionBlocker::IdentityWaiting);
+        assert_eq!(compact_code(peer), Some("IDENTITY_WAITING"));
+        record_deposit(peer, SessionBlocker::DepositWaitingResponse);
+        assert_eq!(compact_code(peer), Some("DEPOSIT_WAITING_RESPONSE"));
+        record(peer, SessionBlocker::NodeDown);
+        assert_eq!(compact_code(peer), Some("NODE_DOWN"));
+        clear(peer);
+        assert_eq!(compact_code(peer), None);
     }
 
     #[test]
