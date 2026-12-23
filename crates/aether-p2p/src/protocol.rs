@@ -1460,7 +1460,7 @@ mod tests {
             routes[0].1
         );
         handler.clear_observed();
-        assert!(handler.observed_addrs(&peer).is_empty());
+        assert_eq!(handler.observed_addrs(&peer), Vec::<SocketAddr>::new());
     }
 
     #[tokio::test]

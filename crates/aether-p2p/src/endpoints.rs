@@ -92,8 +92,10 @@ pub enum AddrSource {
     /// via `local_subnets`); global addrs are the WAN path.
     Dht,
     /// Invite / QR / persisted known-peer: user handed it to us; keep
-    /// private (same-LAN invite is common), drop loopback unless the
-    /// peer is literally this device (tests).
+    /// private (same-LAN invite is common) and loopback (same-device
+    /// peer: second node in-process, emulator, desktop companion),
+    /// ranked last. Only a DHT record's loopback is dropped: that
+    /// record is foreign input pointing at our own host.
     Invite,
 }
 
@@ -268,9 +270,11 @@ pub fn rank_addrs(
             // ULA from the DHT is a foreign LAN's private space
             // exactly like RFC1918 (we have no local-v6 subnet
             // list to prove same-LAN), so it is dropped too;
-            // Invite/Stored sources keep it.
-            | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal | Scope::UlaV6)
-            | (AddrSource::Invite, Scope::Loopback) => false,
+            // Invite/Stored sources keep it. Loopback likewise:
+            // dropped only from the DHT (foreign record naming
+            // our own host); an invite's loopback is a same-device
+            // peer the user handed us, kept and ranked last.
+            | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal | Scope::UlaV6) => false,
             (AddrSource::Dht, Scope::PrivateV4) => match a.ip() {
                 IpAddr::V4(v4) => local_ipv4
                     .iter()
@@ -878,8 +882,7 @@ pub fn rank_provenanced(
         // Same scope/source filter as rank_addrs.
         let keep = match (source, scope(&cand.addr)) {
             (_, Scope::Unusable)
-            | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal | Scope::UlaV6)
-            | (AddrSource::Invite, Scope::Loopback) => false,
+            | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal | Scope::UlaV6) => false,
             (AddrSource::Dht, Scope::PrivateV4) => match cand.addr.ip() {
                 IpAddr::V4(v4) => local_ipv4
                     .iter()
@@ -1381,6 +1384,34 @@ mod tests {
     }
 
     #[test]
+    fn invite_loopback_kept_last_dht_loopback_dropped() {
+        // Same-device peer (two nodes in one process, emulator,
+        // desktop companion): an invite naming loopback is the
+        // only route to it. Dropping it left an empty dial set
+        // and an id-only connect that burned the whole connect
+        // timeout (the two-node send/recv CI hang). A DHT
+        // record's loopback stays dropped: foreign input must
+        // not point dials at our own host.
+        let invited = rank_addrs(
+            [sa("127.0.0.1:42420"), sa("93.184.216.7:42420")],
+            AddrSource::Invite,
+            &[],
+            MAX_DIAL_ADDRS,
+        );
+        assert_eq!(
+            invited,
+            vec![sa("93.184.216.7:42420"), sa("127.0.0.1:42420")]
+        );
+        let from_dht = rank_addrs(
+            [sa("127.0.0.1:42420")],
+            AddrSource::Dht,
+            &[],
+            MAX_DIAL_ADDRS,
+        );
+        assert_eq!(from_dht, Vec::<SocketAddr>::new());
+    }
+
+    #[test]
     fn mapped_and_non_global_addrs_do_not_bypass_dht_filter() {
         let local = vec!["192.168.0.5".parse().unwrap()];
         let ranked = rank_addrs(
@@ -1646,7 +1677,7 @@ mod tests {
             announce_ports(42420, Some(sa("93.184.216.7:42420"))),
             vec![42420]
         );
-        assert!(announce_ports(0, None).is_empty());
+        assert_eq!(announce_ports(0, None), Vec::<u16>::new());
         // Bound port 0 with a mapping: mapped only, and
         // the mapped port must not be mistaken for the
         // bound port (or a v6 listener port).
@@ -1735,7 +1766,7 @@ mod tests {
             vec![sa("93.184.216.7:42420"), sa("93.184.216.7:50000")]
         );
         // Expired: empty (caller withdraws), no stale union.
-        assert!(
+        assert_eq!(
             publishable_reflexive(
                 &[sample(
                     "93.184.216.7:50000",
@@ -1744,8 +1775,8 @@ mod tests {
                 )],
                 42420,
                 now,
-            )
-            .is_empty()
+            ),
+            Vec::<SocketAddr>::new()
         );
         // Partial expiry: the expired bound sample drops
         // while the fresh ephemeral evidence stays.
@@ -1773,7 +1804,7 @@ mod tests {
             .collect();
         assert_eq!(publishable_reflexive(&many, 42420, now).len(), 4);
         // v6 / private sample poison never publishes.
-        assert!(
+        assert_eq!(
             publishable_reflexive(
                 &[
                     sample("[2606:4700:4700::1111]:50000", 0, true),
@@ -1781,8 +1812,8 @@ mod tests {
                 ],
                 42420,
                 now,
-            )
-            .is_empty()
+            ),
+            Vec::<SocketAddr>::new()
         );
     }
 
@@ -2001,6 +2032,9 @@ mod tests {
             decode_provenanced(&encode_provenanced(&candidates)),
             candidates
         );
-        assert!(decode_provenanced("garbage\n93.184.216.7:1|nope|1|1").is_empty());
+        assert_eq!(
+            decode_provenanced("garbage\n93.184.216.7:1|nope|1|1"),
+            Vec::<ProvenancedCandidate>::new()
+        );
     }
 }

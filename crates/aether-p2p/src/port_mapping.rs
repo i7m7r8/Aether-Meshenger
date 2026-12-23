@@ -1655,8 +1655,8 @@ mod tests {
             lease_secs,
         };
         assert_eq!(m(0).renewal_delay(), Duration::from_secs(60));
-        assert_eq!(m(3600).renewal_delay(), Duration::from_secs(1800));
-        assert_eq!(m(86400).renewal_delay(), Duration::from_secs(1800));
+        assert_eq!(m(3600).renewal_delay(), Duration::from_mins(30));
+        assert_eq!(m(86400).renewal_delay(), Duration::from_mins(30));
     }
 
     // slice8 tests

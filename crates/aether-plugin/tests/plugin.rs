@@ -254,7 +254,7 @@ fn install_disabled_then_grant_send_edit_observe_with_attribution() {
     registry.install(&bytes, false, 1000).unwrap();
     let installed = registry.get("org.example.test").unwrap();
     assert!(!installed.enabled, "install must start disabled");
-    assert!(installed.grants.is_empty());
+    assert_eq!(installed.grants, [] as [aether_plugin::GrantRecord; 0]);
 
     let event = PluginEvent {
         kind: EventKind::Invoke,
@@ -448,7 +448,7 @@ fn unknown_import_disables_and_bad_host_pointers_are_refused() {
             .run_event("org.example.test", &event, 1000)
             .unwrap();
         assert_eq!(outcome.guest_status, -3, "ptr={ptr} len={len}");
-        assert!(outcome.sends.is_empty());
+        assert_eq!(outcome.sends, [] as [aether_plugin::SentMessage; 0]);
     }
 }
 
@@ -783,7 +783,7 @@ fn bad_input_host_calls_count_toward_the_cap() {
         .run_event("org.example.test", &event, 1000)
         .unwrap();
     assert_eq!(outcome.guest_status, -2, "bad-input calls hit the cap");
-    assert!(outcome.logs.is_empty());
+    assert_eq!(outcome.logs, [] as [String; 0]);
 }
 
 #[test]

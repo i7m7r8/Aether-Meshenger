@@ -3005,7 +3005,7 @@ mod tests {
         let dead = vec!["not a host:6881".to_string(), "also not:1".to_string()];
         assert_eq!(resolve_bootstrap_fast(&dead), dead);
         // Empty stays empty (testnet / no-bootstrap callers).
-        assert!(resolve_bootstrap_fast(&[]).is_empty());
+        assert_eq!(resolve_bootstrap_fast(&[]), Vec::<String>::new());
         // Duplicates (two routers publishing one address, a
         // router duplicating a cached node) collapse, order
         // preserved, so the join query does not fan out twice
@@ -3044,9 +3044,9 @@ mod tests {
         );
         // Dead DNS + no cache = empty = constructor errors
         // instead of caching an isolated client.
-        assert!(
-            DhtDiscovery::merge_bootstrap(vec!["router.bittorrent.com:6881".to_string()], &[])
-                .is_empty()
+        assert_eq!(
+            DhtDiscovery::merge_bootstrap(vec!["router.bittorrent.com:6881".to_string()], &[]),
+            Vec::<String>::new()
         );
     }
 

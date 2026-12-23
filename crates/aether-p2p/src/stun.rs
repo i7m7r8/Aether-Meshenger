@@ -884,7 +884,7 @@ mod tests {
             effective_stun_servers_from(None).len(),
             DEFAULT_STUN_SERVERS.len()
         );
-        assert!(effective_stun_servers_from(Some(&[])).is_empty());
+        assert_eq!(effective_stun_servers_from(Some(&[])), Vec::<String>::new());
         let one = vec!["stun.example:3478".to_string()];
         assert_eq!(effective_stun_servers_from(Some(&one)), one);
     }

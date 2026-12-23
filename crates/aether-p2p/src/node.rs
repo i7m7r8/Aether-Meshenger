@@ -230,6 +230,16 @@ pub const DRAIN_CONFIRM_MAX_BYTES: usize = 64 * 1024;
 /// that cannot open a stream in 1.5 s fails honestly and
 /// the outbox/retransmit retries on a fresh dial.
 pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Bound on [`Node::shutdown`]'s router/endpoint close.
+/// iroh's close waits for every connection's close frame to
+/// be acknowledged or drain (3xPTO); a half-open spray /
+/// dead-path connection can stretch that to the 60 s QUIC
+/// idle timeout, hanging app restart, network-change
+/// rebind and test teardown for a minute on a node that is
+/// being discarded anyway. Five seconds is past iroh's own
+/// ~3 s bad-connectivity estimate; past it, teardown
+/// proceeds and the sockets die with the endpoint clones.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Happy-eyeballs delay before the predicted-port spray
 /// dial starts *in parallel* with the exact dial (see
@@ -2398,6 +2408,29 @@ impl Node {
         for socket in &candidates {
             dial = dial.with_ip_addr(*socket);
         }
+        // No dialable address survived ranking and no relay
+        // route is consented: an id-only connect can only
+        // succeed via address lookup, which exists in DHT
+        // (pkarr) and n0 modes only. In Local / CustomRelay
+        // mode it has no route at all, yet iroh still waits
+        // out the whole connect budget before failing — every
+        // send to such a peer (loopback-only invite before the
+        // ranking fix, benchmarking/fake-IP TUN address,
+        // foreign-private-only record) burned 7 s, and a
+        // send/recv round trip stacked those into a >60 s
+        // hang. Fail fast and honestly instead; the caller's
+        // fallback (relay volunteer / DHT mailbox) starts now,
+        // not after a timeout that could never succeed.
+        if candidates.is_empty()
+            && dial.relay_urls().next().is_none()
+            && matches!(self.mode, NodeMode::Local | NodeMode::CustomRelay { .. })
+        {
+            return Err(P2pError::Transport(
+                "no dialable address for peer (all claimed addresses filtered, \
+                 no relay or lookup route in this mode)"
+                    .to_string(),
+            ));
+        }
         // Happy-eyeballs dial, online-instant first:
         // exact + canonical candidates (global, cone NAT,
         // port-preserved, same-LAN fallback — the worldwide
@@ -4122,9 +4155,21 @@ impl Node {
     /// Returns an error if the operation fails.
     pub async fn shutdown(self) -> Result<()> {
         // slice2: pool drain closes manager links too.
+        // Close pooled connections explicitly: dropping a
+        // `Connection` handle sends no CONNECTION_CLOSE, so
+        // the endpoint close below had to drain every pooled
+        // (and half-open spray) connection by timeout —
+        // up to the 60 s idle timeout on a dead path.
         let drained: Vec<EndpointId> = self.connections.lock().map_or_else(
             |_| Vec::new(),
-            |mut pool| pool.drain().map(|(peer, _)| peer).collect(),
+            |mut pool| {
+                pool.drain()
+                    .map(|(peer, conn)| {
+                        conn.close(0u32.into(), b"node shutdown");
+                        peer
+                    })
+                    .collect()
+            },
         );
         let generation = self.network_generation();
         if let Ok(mut mgr) = self.conn_mgr.lock() {
@@ -4144,11 +4189,24 @@ impl Node {
         for managed in old {
             managed.unmap().await;
         }
-        self.router
-            .shutdown()
-            .await
-            .map_err(|e| P2pError::Transport(e.to_string()))?;
-        self.endpoint.close().await;
+        // Bounded close (see SHUTDOWN_TIMEOUT): router
+        // shutdown closes the endpoint and drains every
+        // connection, including half-open spray attempts to
+        // dead predicted ports whose close acks never come.
+        // Past the bound, teardown proceeds anyway — this
+        // node is being discarded, and an unbounded drain
+        // hung restart/test teardown past 60 s.
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.router.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(P2pError::Transport(e.to_string())),
+            Err(_) => {
+                warn!(
+                    "node shutdown: router close exceeded {}s; proceeding with teardown",
+                    SHUTDOWN_TIMEOUT.as_secs()
+                );
+            }
+        }
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.endpoint.close()).await;
         Ok(())
     }
 }
@@ -4353,12 +4411,12 @@ mod tests {
     #[tokio::test]
     async fn speculative_dial_never_queues_behind_real_traffic() {
         let gate = Arc::new(DialGate::new(1));
-        let _real = gate.acquire().await.unwrap();
+        let real = gate.acquire().await.unwrap();
         // Warm dial defers instantly instead of queueing
         // ahead of the next real send.
         assert!(gate.try_acquire_speculative().is_err());
         assert_eq!(gate.in_flight(), 1);
-        drop(_real);
+        drop(real);
         let warm = gate.try_acquire_speculative().unwrap();
         assert_eq!(gate.in_flight(), 1);
         drop(warm);
@@ -4443,7 +4501,7 @@ mod tests {
             now + crate::endpoints::REFLEXIVE_SAMPLE_TTL_MILLIS + 1,
             true,
         );
-        assert!(expired.is_empty());
+        assert_eq!(expired, Vec::<crate::endpoints::ReflexiveSample>::new());
     }
 
     #[test]
@@ -4461,8 +4519,11 @@ mod tests {
         assert_eq!(withdrawn.len(), 2);
         assert_eq!(state.generation, 8);
         assert!(state.addr.is_none());
-        assert!(state.samples.is_empty());
-        assert!(state.published.is_empty());
+        assert_eq!(
+            state.samples,
+            Vec::<crate::endpoints::ReflexiveSample>::new()
+        );
+        assert_eq!(state.published, Vec::<SocketAddr>::new());
         assert_eq!(state.nat_kind, crate::stun::NatMapping::Unknown);
     }
 
@@ -4581,6 +4642,25 @@ mod tests {
         assert_eq!(&buf[..n], b"ping");
     }
 
+    // Same-host dial address for a test node. `Node::addr()`
+    // advertises interface addresses only (no loopback), so
+    // dialing it from a sibling node in the same process
+    // depended on the host's interface scope: on a runner
+    // whose only address is private/benchmarking/fake-IP,
+    // ranking filtered every candidate (or sprayed predicted
+    // ports on the host's public IP) and the send burned its
+    // whole connect budget against dead paths, stacking
+    // with shutdown drain into the >60 s CI hang. Loopback
+    // to the actually-bound port is the deterministic
+    // same-host route and still exercises the real QUIC
+    // send/recv path end to end.
+    fn loopback_addr(node: &Node) -> EndpointAddr {
+        EndpointAddr::new(node.id()).with_ip_addr(SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            node.bound_port(),
+        )))
+    }
+
     #[tokio::test]
     async fn two_nodes_exchange_a_frame() {
         // Two in-process nodes exchanging one frame over the real
@@ -4593,7 +4673,7 @@ mod tests {
         let node_b = Node::bind_local().await.unwrap();
         let sent = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            node_a.send_to(node_b.addr(), b"hello frame"),
+            node_a.send_to(loopback_addr(&node_b), b"hello frame"),
         )
         .await;
         let Ok(Ok(())) = sent else {
@@ -4685,7 +4765,7 @@ mod tests {
         for payload in [b"first".as_slice(), b"second".as_slice()] {
             let sent = tokio::time::timeout(
                 std::time::Duration::from_secs(8),
-                node_a.send_to(node_b.addr(), payload),
+                node_a.send_to(loopback_addr(&node_b), payload),
             )
             .await;
             let Ok(Ok(())) = sent else {
@@ -4806,6 +4886,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn undialable_peer_fails_fast_not_after_connect_timeout() {
+        // A peer whose only claimed address ranking filters
+        // out (198.18.0.0/15 benchmarking / fake-IP TUN range)
+        // has no route in Local mode: no relay, no lookup.
+        // The dial must fail immediately, not burn the whole
+        // 7 s CONNECT_TIMEOUT on an id-only connect that can
+        // never succeed (stacked send/recv rounds were the
+        // >60 s CI hang).
+        let node = Node::bind_local().await.unwrap();
+        let peer = SecretKey::generate().public();
+        let addr = EndpointAddr::new(peer).with_ip_addr("198.19.0.2:42420".parse().unwrap());
+        let started = std::time::Instant::now();
+        let result = node.send_to(addr, b"hello nowhere").await;
+        assert!(
+            result.is_err(),
+            "undialable peer must error, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "undialable dial took {:?}; must fail fast, not after CONNECT_TIMEOUT",
+            started.elapsed()
+        );
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn inject_frame_delivers_handshake_frame_locally() {
         let node = Node::bind_local().await.unwrap();
         let peer_secret = SecretKey::generate();
@@ -4835,7 +4941,7 @@ mod tests {
         let frame = HandshakeFrame::Respond(vec![7, 7, 7]);
         let sent = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            node_a.send_handshake(node_b.addr(), &frame),
+            node_a.send_handshake(loopback_addr(&node_b), &frame),
         )
         .await;
         let Ok(Ok(())) = sent else {

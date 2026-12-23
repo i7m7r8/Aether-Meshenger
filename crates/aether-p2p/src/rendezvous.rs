@@ -2292,10 +2292,7 @@ mod tests {
             lookup_cache_decision(Duration::from_secs(3), &partial),
             (true, true)
         );
-        assert_eq!(
-            lookup_cache_decision(LOOKUP_CACHE_PARTIAL_TTL, &partial).0,
-            false
-        );
+        assert!(!lookup_cache_decision(LOOKUP_CACHE_PARTIAL_TTL, &partial).0);
         // Fresh positive: served, no revalidation yet.
         assert_eq!(
             lookup_cache_decision(Duration::from_secs(1), &positive),
@@ -2308,10 +2305,7 @@ mod tests {
             (true, true)
         );
         // Past the TTL: not served.
-        assert_eq!(
-            lookup_cache_decision(LOOKUP_CACHE_POSITIVE_TTL, &positive).0,
-            false
-        );
+        assert!(!lookup_cache_decision(LOOKUP_CACHE_POSITIVE_TTL, &positive).0);
         // Completed empty: short negative cache.
         let negative = RendezvousLookup {
             peers: Vec::new(),
@@ -2328,10 +2322,7 @@ mod tests {
             lookup_cache_decision(Duration::from_secs(1), &negative),
             (true, true)
         );
-        assert_eq!(
-            lookup_cache_decision(LOOKUP_CACHE_NEGATIVE_TTL, &negative).0,
-            false
-        );
+        assert!(!lookup_cache_decision(LOOKUP_CACHE_NEGATIVE_TTL, &negative).0);
         // Incomplete empty is unknown: never cached, however
         // fresh, or a just-online peer stays invisible.
         let unknown = RendezvousLookup::default();
@@ -2381,7 +2372,7 @@ mod tests {
             "8.8.8.8:25401",
         ]
         .iter()
-        .map(|entry| entry.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
         assert_eq!(
             sanitize_cached_bootstrap(&cached),
@@ -2456,7 +2447,7 @@ mod tests {
         // In-subnet arrival order is preserved.
         assert_eq!(diversified[0].port(), 10_000);
         assert_eq!(diversified[3].port(), 10_001);
-        assert!(diversify_candidates(Vec::new()).is_empty());
+        assert_eq!(diversify_candidates(Vec::new()), Vec::<SocketAddrV4>::new());
     }
 
     #[test]

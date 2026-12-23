@@ -89,16 +89,26 @@ pub extern "C" fn on_event(ptr: i32, len: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::host_function_capability;
+    use crate::runtime::{HostFunctionCapability, host_function_capability};
     use aether_messaging::transfer_control::PluginManifest;
 
     #[test]
     fn sdk_table_matches_runtime_gate() {
         for (name, capability) in HOST_FUNCTIONS {
-            assert_eq!(host_function_capability(name), Some(*capability), "{name}");
+            let expected = match capability {
+                Some(capability) => HostFunctionCapability::Gated(*capability),
+                None => HostFunctionCapability::Ungated,
+            };
+            assert_eq!(host_function_capability(name), expected, "{name}");
         }
-        assert_eq!(host_function_capability("open_socket"), None);
-        assert_eq!(host_function_capability("read_file"), None);
+        assert_eq!(
+            host_function_capability("open_socket"),
+            HostFunctionCapability::Unknown
+        );
+        assert_eq!(
+            host_function_capability("read_file"),
+            HostFunctionCapability::Unknown
+        );
     }
 
     #[test]

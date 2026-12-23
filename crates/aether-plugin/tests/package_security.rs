@@ -251,9 +251,9 @@ fn extraction_quota_boundaries_are_exact() {
     assert!(extract_entries(vec![entry(&longest, ArchiveEntryKind::File)]).is_ok());
     let too_long = "a".repeat(MAX_PACKAGE_PATH_LEN + 1);
     assert!(extract_entries(vec![entry(&too_long, ArchiveEntryKind::File)]).is_err());
-    let deepest = vec!["a"; MAX_PACKAGE_PATH_DEPTH].join("/");
+    let deepest = ["a"; MAX_PACKAGE_PATH_DEPTH].join("/");
     assert!(extract_entries(vec![entry(&deepest, ArchiveEntryKind::File)]).is_ok());
-    let too_deep = vec!["a"; MAX_PACKAGE_PATH_DEPTH + 1].join("/");
+    let too_deep = ["a"; MAX_PACKAGE_PATH_DEPTH + 1].join("/");
     assert!(extract_entries(vec![entry(&too_deep, ArchiveEntryKind::File)]).is_err());
 }
 
@@ -582,7 +582,7 @@ fn preview_installs_nothing_and_install_starts_disabled_ungranted() {
     // Preview is pure: nothing installed, nothing audited.
     assert!(registry.get(ID).is_none());
     assert!(registry.installed().is_empty());
-    assert!(registry.audit().is_empty());
+    assert_eq!(registry.audit(), []);
 
     registry.install(&package, false, 1_000).unwrap();
     let installed = registry.get(ID).unwrap();

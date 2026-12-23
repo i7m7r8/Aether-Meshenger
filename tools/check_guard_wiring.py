@@ -605,7 +605,7 @@ def workflow_missing(text):
     apk_lines, _f, _e = job_lines("android-apk")
     artifact_ok = any(
         indent >= 6 and re.match(
-            r"^\s*name:\s*[\"']?AetherMesh-rust-arm64-apk[\"']?\s*$",
+            r"^\s*name:\s*[\"']?AetherMesh-rust-(?:arm64|\$\{\{\s*matrix\.abi\s*\}\})-apk[\"']?\s*$",
             line)
         for _l, indent, line in apk_lines)
 

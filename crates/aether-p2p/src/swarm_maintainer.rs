@@ -426,7 +426,7 @@ mod tests {
         let mut swarm = SwarmMaintainer::new(me);
         swarm.learn(id(0x80), false, 0);
         swarm.mark_disconnected(&id(0x80), true, 0);
-        assert!(swarm.maintain(1_000, false).dial.is_empty());
+        assert_eq!(swarm.maintain(1_000, false).dial, Vec::<[u8; 32]>::new());
         assert_eq!(swarm.maintain(5_000, false).dial, vec![id(0x80)]);
         swarm.mark_connected(id(0x80), 5_000);
         assert!(swarm.is_connected());
@@ -452,6 +452,6 @@ mod tests {
         let mut swarm = SwarmMaintainer::new(id(0));
         swarm.learn(id(0x80), false, 0);
         let plan = swarm.maintain(KNOWN_MEMBER_TTL_MILLIS + 1, false);
-        assert!(plan.dial.is_empty());
+        assert_eq!(plan.dial, Vec::<[u8; 32]>::new());
     }
 }

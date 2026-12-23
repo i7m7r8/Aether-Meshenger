@@ -14,8 +14,10 @@ use std::sync::atomic::Ordering;
 use aether_messaging::transfer_control::{PluginCapability, PluginGrantBook, PluginManifest};
 use wasmi::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::package::verify_package;
-use crate::registry::{AuditKind, PluginAttribution, PluginControl, PluginRegistry};
+use crate::package::{SignedPackage, verify_package};
+use crate::registry::{
+    AuditKind, InstalledPlugin, PluginAttribution, PluginControl, PluginRegistry,
+};
 use crate::{
     EVENT_PAYLOAD_OFFSET, MAX_EVENT_BYTES, MAX_HOST_CALLS_PER_RUN, MAX_KV_VALUE_BYTES,
     MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, MAX_SEND_TEXT_BYTES, MAX_SENDS_PER_RUN, MAX_TABLE_ELEMENTS,
@@ -48,17 +50,17 @@ pub mod status {
 /// share the same `allows()` gate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
-    /// A message copy for observation (ChatObserve, per conversation).
+    /// A message copy for observation (`ChatObserve`, per conversation).
     Observe,
-    /// Draft text to transform (ComposeTransform).
+    /// Draft text to transform (`ComposeTransform`).
     Compose,
-    /// Display text to transform (DisplayTransform, per conversation).
+    /// Display text to transform (`DisplayTransform`, per conversation).
     Display,
-    /// Declarative panel request (UiPanel).
+    /// Declarative panel request (`UiPanel`).
     UiPanel,
-    /// Call audio frame (MediaAudio).
+    /// Call audio frame (`MediaAudio`).
     MediaAudio,
-    /// Call video frame (MediaVideo).
+    /// Call video frame (`MediaVideo`).
     MediaVideo,
     /// User-invoked run; requires only enabled + grants for
     /// whatever host functions it calls.
@@ -203,10 +205,11 @@ impl HostState {
     }
 
     /// The one gate every host call passes: identity, live
-    /// enable + revocation epoch, and `allows()` (declared
-    /// + granted + unexpired at load; expiry is re-evaluated
-    /// per run and runs are fuel-bounded, so a grant cannot
-    /// be ridden far past expiry inside one run).
+    /// enable and revocation epoch, and `allows()` (declared
+    /// and granted and unexpired at load; expiry is
+    /// re-evaluated per run and runs are fuel-bounded, so a
+    /// grant cannot be ridden far past expiry inside one run).
+    ///
     /// Count one host call at entry, before any guest
     /// pointer is read: bad-input calls count too, so the
     /// 256 cap cannot be bypassed with invalid pointers
@@ -271,7 +274,7 @@ fn write_guest(caller: &mut Caller<'_, HostState>, ptr: i32, bytes: &[u8]) -> bo
     };
     let Some(memory) = caller
         .get_export(GUEST_MEMORY)
-        .and_then(|e| e.into_memory())
+        .and_then(wasmi::Extern::into_memory)
     else {
         return false;
     };
@@ -285,21 +288,34 @@ fn write_guest(caller: &mut Caller<'_, HostState>, ptr: i32, bytes: &[u8]) -> bo
     }
 }
 
+/// What a host function name resolves to: unknown (refuse
+/// the module), the bounded log sink available to any
+/// enabled plugin (output/rate capped, content never
+/// persisted), or a function gated by one capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostFunctionCapability {
+    /// Not a host function this build provides.
+    Unknown,
+    /// Known and needs no capability (the log sink).
+    Ungated,
+    /// Known and gated by this capability.
+    Gated(PluginCapability),
+}
+
 /// Host functions and the capability each one needs.
-/// `None` = the bounded log sink, available to any enabled
-/// plugin (output/rate capped, content never persisted).
-pub(crate) fn host_function_capability(name: &str) -> Option<Option<PluginCapability>> {
+pub(crate) fn host_function_capability(name: &str) -> HostFunctionCapability {
+    use HostFunctionCapability::{Gated, Ungated, Unknown};
     match name {
-        "log" => Some(None),
-        "send_message" | "edit_message" => Some(Some(PluginCapability::ChatSend)),
-        "compose_result" => Some(Some(PluginCapability::ComposeTransform)),
-        "display_result" => Some(Some(PluginCapability::DisplayTransform)),
-        "ui_panel_result" => Some(Some(PluginCapability::UiPanel)),
-        "submit_audio_frame" => Some(Some(PluginCapability::MediaAudio)),
-        "submit_video_frame" => Some(Some(PluginCapability::MediaVideo)),
-        "prefs_get" | "prefs_set" | "prefs_delete" => Some(Some(PluginCapability::Prefs)),
-        "storage_get" | "storage_set" | "storage_delete" => Some(Some(PluginCapability::Storage)),
-        _ => None,
+        "log" => Ungated,
+        "send_message" | "edit_message" => Gated(PluginCapability::ChatSend),
+        "compose_result" => Gated(PluginCapability::ComposeTransform),
+        "display_result" => Gated(PluginCapability::DisplayTransform),
+        "ui_panel_result" => Gated(PluginCapability::UiPanel),
+        "submit_audio_frame" => Gated(PluginCapability::MediaAudio),
+        "submit_video_frame" => Gated(PluginCapability::MediaVideo),
+        "prefs_get" | "prefs_set" | "prefs_delete" => Gated(PluginCapability::Prefs),
+        "storage_get" | "storage_set" | "storage_delete" => Gated(PluginCapability::Storage),
+        _ => Unknown,
     }
 }
 
@@ -315,6 +331,19 @@ fn granted_anywhere(
     } else {
         book.allows(manifest, capability, None)
     }
+}
+
+/// Everything a run needs after the pre-load checks pass:
+/// the pinned plugin + package, its effective grant book,
+/// live control and the KV snapshots it may read.
+struct PreparedRun {
+    plugin: InstalledPlugin,
+    package: SignedPackage,
+    fingerprint: String,
+    book: PluginGrantBook,
+    control: Arc<PluginControl>,
+    prefs_snapshot: BTreeMap<String, Vec<u8>>,
+    storage_snapshot: BTreeMap<String, Vec<u8>>,
 }
 
 impl PluginRegistry {
@@ -339,6 +368,20 @@ impl PluginRegistry {
         event: &PluginEvent,
         now_ms: u64,
     ) -> Result<RunOutcome> {
+        let prepared = self.prepare_run(plugin_id, event, now_ms)?;
+        let (engine, module) = self.load_module(&prepared, plugin_id, now_ms)?;
+        self.execute_prepared(prepared, &engine, &module, plugin_id, event, now_ms)
+    }
+
+    /// Pre-load checks: payload cap, enabled, stored-package
+    /// re-verification against the install pin, event
+    /// capability grant, live control and KV snapshots.
+    fn prepare_run(
+        &mut self,
+        plugin_id: &str,
+        event: &PluginEvent,
+        now_ms: u64,
+    ) -> Result<PreparedRun> {
         if event.payload.len() > MAX_EVENT_BYTES {
             return Err(PluginError::Limit("event payload over the cap".into()));
         }
@@ -399,7 +442,28 @@ impl PluginRegistry {
             } else {
                 BTreeMap::new()
             };
+        Ok(PreparedRun {
+            plugin,
+            package,
+            fingerprint,
+            book,
+            control,
+            prefs_snapshot,
+            storage_snapshot,
+        })
+    }
 
+    /// Build the engine, compile the entry module and apply
+    /// the import policy: only known `aether` host functions,
+    /// and only for capabilities granted somewhere. An
+    /// ungranted-but-known import is a denial (grant and
+    /// retry), an unknown import disables the plugin.
+    fn load_module(
+        &mut self,
+        prepared: &PreparedRun,
+        plugin_id: &str,
+        now_ms: u64,
+    ) -> Result<(Engine, Module)> {
         let mut config = Config::default();
         config.consume_fuel(true);
         config.allow_start_fn(false);
@@ -409,25 +473,21 @@ impl PluginRegistry {
         config.wasm_tail_call(false);
         config.set_max_recursion_depth(64);
         let engine = Engine::new(&config);
-        let module = match Module::new(&engine, package.entry_module()) {
+        let module = match Module::new(&engine, prepared.package.entry_module()) {
             Ok(module) => module,
             Err(e) => {
                 self.disable_after_trap(plugin_id, now_ms);
                 return Err(PluginError::Trapped(format!("module rejected: {e}")));
             }
         };
-        // Import policy: only known `aether` host functions,
-        // and only for capabilities granted somewhere. An
-        // ungranted-but-known import is a denial (grant and
-        // retry), an unknown import disables the plugin.
         for import in module.imports() {
             let known = if import.module() == HOST_MODULE {
                 host_function_capability(import.name())
             } else {
-                None
+                HostFunctionCapability::Unknown
             };
             match known {
-                None => {
+                HostFunctionCapability::Unknown => {
                     self.disable_after_trap(plugin_id, now_ms);
                     return Err(PluginError::Trapped(format!(
                         "unknown import {}.{}",
@@ -435,13 +495,13 @@ impl PluginRegistry {
                         import.name()
                     )));
                 }
-                Some(Some(capability))
-                    if !granted_anywhere(&book, &plugin.manifest, capability) =>
+                HostFunctionCapability::Gated(capability)
+                    if !granted_anywhere(&prepared.book, &prepared.plugin.manifest, capability) =>
                 {
                     self.record(
                         now_ms,
                         plugin_id,
-                        &fingerprint,
+                        &prepared.fingerprint,
                         AuditKind::HostDenied,
                         Some(capability),
                         None,
@@ -450,10 +510,32 @@ impl PluginRegistry {
                         "plugin imports a host function for an ungranted capability".into(),
                     ));
                 }
-                Some(_) => {}
+                HostFunctionCapability::Ungated | HostFunctionCapability::Gated(_) => {}
             }
         }
+        Ok((engine, module))
+    }
 
+    /// Instantiate in a fresh capped store, write the event
+    /// envelope, call the guest entry and finish the run.
+    fn execute_prepared(
+        &mut self,
+        prepared: PreparedRun,
+        engine: &Engine,
+        module: &Module,
+        plugin_id: &str,
+        event: &PluginEvent,
+        now_ms: u64,
+    ) -> Result<RunOutcome> {
+        let PreparedRun {
+            plugin,
+            package: _package,
+            fingerprint,
+            book,
+            control,
+            prefs_snapshot,
+            storage_snapshot,
+        } = prepared;
         let state = HostState {
             plugin_id: plugin_id.to_string(),
             author_fingerprint_hex: fingerprint.clone(),
@@ -484,14 +566,14 @@ impl PluginRegistry {
             kv_ops: Vec::new(),
             audits: Vec::new(),
         };
-        let mut store = Store::new(&engine, state);
+        let mut store = Store::new(engine, state);
         store.limiter(|state| &mut state.limits);
         store
             .set_fuel(RUN_FUEL)
             .map_err(|e| PluginError::Host(format!("fuel: {e}")))?;
-        let mut linker = Linker::<HostState>::new(&engine);
+        let mut linker = Linker::<HostState>::new(engine);
         define_host_functions(&mut linker, &book, &plugin.manifest)?;
-        let instance = match linker.instantiate_and_start(&mut store, &module) {
+        let instance = match linker.instantiate_and_start(&mut store, module) {
             Ok(instance) => instance,
             Err(e) => {
                 let audits = std::mem::take(&mut store.data_mut().audits);
@@ -533,6 +615,30 @@ impl PluginRegistry {
         let mut state = store.into_data();
         let audits = std::mem::take(&mut state.audits);
         self.flush_audits(now_ms, plugin_id, &fingerprint, audits);
+        self.finish_run(
+            plugin_id,
+            event,
+            now_ms,
+            &fingerprint,
+            call,
+            fuel_used,
+            state,
+        )
+    }
+
+    /// Turn the guest call result into the run outcome: a
+    /// trap disables the plugin and discards staged sends/KV;
+    /// success applies staged KV writes in order.
+    fn finish_run(
+        &mut self,
+        plugin_id: &str,
+        event: &PluginEvent,
+        now_ms: u64,
+        fingerprint: &str,
+        call: std::result::Result<i32, wasmi::Error>,
+        fuel_used: u64,
+        state: HostState,
+    ) -> Result<RunOutcome> {
         match call {
             Err(e) => {
                 self.disable_after_trap(plugin_id, now_ms);
@@ -543,7 +649,7 @@ impl PluginRegistry {
                     self.record(
                         now_ms,
                         plugin_id,
-                        &fingerprint,
+                        fingerprint,
                         AuditKind::ObserveDelivered,
                         Some(PluginCapability::ChatObserve),
                         event.conversation.as_deref(),
@@ -618,8 +724,7 @@ impl PluginRegistry {
     fn disable_after_trap(&mut self, plugin_id: &str, now_ms: u64) {
         let fingerprint = self
             .get(plugin_id)
-            .map(|plugin| plugin.manifest.author_fingerprint_hex.clone())
-            .unwrap_or_default();
+            .map_or_default(|plugin| plugin.manifest.author_fingerprint_hex.clone());
         // set_enabled(false) bumps the epoch and audit-logs
         // Disable; record the Trap first so the log reads
         // cause -> effect.
@@ -647,8 +752,62 @@ fn define_host_functions(
     book: &PluginGrantBook,
     manifest: &PluginManifest,
 ) -> Result<()> {
-    // Bounded log sink: no capability, hard output/rate caps,
-    // content kept only in the run outcome.
+    define_log(linker)?;
+    if granted_anywhere(book, manifest, PluginCapability::ChatSend) {
+        define_chat_send(linker)?;
+    }
+    if granted_anywhere(book, manifest, PluginCapability::ComposeTransform) {
+        define_text_result(
+            linker,
+            "compose_result",
+            PluginCapability::ComposeTransform,
+            |state, text| state.compose_result = Some(text),
+        )?;
+    }
+    if granted_anywhere(book, manifest, PluginCapability::DisplayTransform) {
+        define_text_result(
+            linker,
+            "display_result",
+            PluginCapability::DisplayTransform,
+            |state, text| state.display_result = Some(text),
+        )?;
+    }
+    if granted_anywhere(book, manifest, PluginCapability::UiPanel) {
+        define_text_result(
+            linker,
+            "ui_panel_result",
+            PluginCapability::UiPanel,
+            |state, text| state.ui_panel = Some(text),
+        )?;
+    }
+    if granted_anywhere(book, manifest, PluginCapability::MediaAudio) {
+        define_frame_result(
+            linker,
+            "submit_audio_frame",
+            PluginCapability::MediaAudio,
+            true,
+        )?;
+    }
+    if granted_anywhere(book, manifest, PluginCapability::MediaVideo) {
+        define_frame_result(
+            linker,
+            "submit_video_frame",
+            PluginCapability::MediaVideo,
+            false,
+        )?;
+    }
+    if granted_anywhere(book, manifest, PluginCapability::Prefs) {
+        define_kv(linker, "prefs", PluginCapability::Prefs)?;
+    }
+    if granted_anywhere(book, manifest, PluginCapability::Storage) {
+        define_kv(linker, "storage", PluginCapability::Storage)?;
+    }
+    Ok(())
+}
+
+/// Bounded log sink: no capability, hard output/rate caps,
+/// content kept only in the run outcome.
+fn define_log(linker: &mut Linker<HostState>) -> Result<()> {
     linker
         .func_wrap(
             HOST_MODULE,
@@ -674,131 +833,83 @@ fn define_host_functions(
             },
         )
         .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
+    Ok(())
+}
 
-    if granted_anywhere(book, manifest, PluginCapability::ChatSend) {
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "send_message",
-                |mut caller: Caller<'_, HostState>,
-                 conv_ptr: i32,
-                 conv_len: i32,
-                 text_ptr: i32,
-                 text_len: i32|
-                 -> i32 {
-                    send_or_edit(&mut caller, conv_ptr, conv_len, None, text_ptr, text_len)
-                },
-            )
-            .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "edit_message",
-                |mut caller: Caller<'_, HostState>,
-                 conv_ptr: i32,
-                 conv_len: i32,
-                 id_ptr: i32,
-                 id_len: i32,
-                 text_ptr: i32,
-                 text_len: i32|
-                 -> i32 {
-                    send_or_edit(
-                        &mut caller,
-                        conv_ptr,
-                        conv_len,
-                        Some((id_ptr, id_len)),
-                        text_ptr,
-                        text_len,
-                    )
-                },
-            )
-            .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
-    }
-    if granted_anywhere(book, manifest, PluginCapability::ComposeTransform) {
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "compose_result",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
-                    text_result(
-                        &mut caller,
-                        PluginCapability::ComposeTransform,
-                        ptr,
-                        len,
-                        |state, text| {
-                            state.compose_result = Some(text);
-                        },
-                    )
-                },
-            )
-            .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
-    }
-    if granted_anywhere(book, manifest, PluginCapability::DisplayTransform) {
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "display_result",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
-                    text_result(
-                        &mut caller,
-                        PluginCapability::DisplayTransform,
-                        ptr,
-                        len,
-                        |state, text| {
-                            state.display_result = Some(text);
-                        },
-                    )
-                },
-            )
-            .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
-    }
-    if granted_anywhere(book, manifest, PluginCapability::UiPanel) {
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "ui_panel_result",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
-                    text_result(
-                        &mut caller,
-                        PluginCapability::UiPanel,
-                        ptr,
-                        len,
-                        |state, text| {
-                            state.ui_panel = Some(text);
-                        },
-                    )
-                },
-            )
-            .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
-    }
-    if granted_anywhere(book, manifest, PluginCapability::MediaAudio) {
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "submit_audio_frame",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
-                    frame_result(&mut caller, PluginCapability::MediaAudio, ptr, len, true)
-                },
-            )
-            .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
-    }
-    if granted_anywhere(book, manifest, PluginCapability::MediaVideo) {
-        linker
-            .func_wrap(
-                HOST_MODULE,
-                "submit_video_frame",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
-                    frame_result(&mut caller, PluginCapability::MediaVideo, ptr, len, false)
-                },
-            )
-            .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
-    }
-    if granted_anywhere(book, manifest, PluginCapability::Prefs) {
-        define_kv(linker, "prefs", PluginCapability::Prefs)?;
-    }
-    if granted_anywhere(book, manifest, PluginCapability::Storage) {
-        define_kv(linker, "storage", PluginCapability::Storage)?;
-    }
+fn define_chat_send(linker: &mut Linker<HostState>) -> Result<()> {
+    linker
+        .func_wrap(
+            HOST_MODULE,
+            "send_message",
+            |mut caller: Caller<'_, HostState>,
+             conv_ptr: i32,
+             conv_len: i32,
+             text_ptr: i32,
+             text_len: i32|
+             -> i32 {
+                send_or_edit(&mut caller, conv_ptr, conv_len, None, text_ptr, text_len)
+            },
+        )
+        .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
+    linker
+        .func_wrap(
+            HOST_MODULE,
+            "edit_message",
+            |mut caller: Caller<'_, HostState>,
+             conv_ptr: i32,
+             conv_len: i32,
+             id_ptr: i32,
+             id_len: i32,
+             text_ptr: i32,
+             text_len: i32|
+             -> i32 {
+                send_or_edit(
+                    &mut caller,
+                    conv_ptr,
+                    conv_len,
+                    Some((id_ptr, id_len)),
+                    text_ptr,
+                    text_len,
+                )
+            },
+        )
+        .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
+    Ok(())
+}
+
+fn define_text_result(
+    linker: &mut Linker<HostState>,
+    name: &str,
+    capability: PluginCapability,
+    store: fn(&mut HostState, String),
+) -> Result<()> {
+    linker
+        .func_wrap(
+            HOST_MODULE,
+            name,
+            move |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
+                text_result(&mut caller, capability, ptr, len, store)
+            },
+        )
+        .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
+    Ok(())
+}
+
+fn define_frame_result(
+    linker: &mut Linker<HostState>,
+    name: &str,
+    capability: PluginCapability,
+    audio: bool,
+) -> Result<()> {
+    linker
+        .func_wrap(
+            HOST_MODULE,
+            name,
+            move |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
+                frame_result(&mut caller, capability, ptr, len, audio)
+            },
+        )
+        .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
     Ok(())
 }
 
@@ -939,37 +1050,15 @@ fn define_kv(
                   out_ptr: i32,
                   out_cap: i32|
                   -> i32 {
-                if !caller.data_mut().count_call() {
-                    return status::LIMIT;
-                }
-                let Some(key) = read_guest_text(&caller, key_ptr, key_len, 128) else {
-                    return status::BAD_INPUT;
-                };
-                let value = {
-                    let state = caller.data_mut();
-                    let gate = state.gate(capability, None);
-                    if gate != status::OK {
-                        return gate;
-                    }
-                    let snapshot = if namespace == "prefs" {
-                        &state.prefs_snapshot
-                    } else {
-                        &state.storage_snapshot
-                    };
-                    snapshot.get(&key).cloned()
-                };
-                let Some(value) = value else {
-                    return status::NOT_FOUND;
-                };
-                let cap = usize::try_from(out_cap).unwrap_or(0);
-                if value.len() > cap {
-                    return status::LIMIT;
-                }
-                if write_guest(&mut caller, out_ptr, &value) {
-                    i32::try_from(value.len()).unwrap_or(status::LIMIT)
-                } else {
-                    status::BAD_INPUT
-                }
+                kv_get(
+                    &mut caller,
+                    namespace,
+                    capability,
+                    key_ptr,
+                    key_len,
+                    out_ptr,
+                    out_cap,
+                )
             },
         )
         .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
@@ -983,35 +1072,15 @@ fn define_kv(
                   value_ptr: i32,
                   value_len: i32|
                   -> i32 {
-                if !caller.data_mut().count_call() {
-                    return status::LIMIT;
-                }
-                let Some(key) = read_guest_text(&caller, key_ptr, key_len, 128) else {
-                    return status::BAD_INPUT;
-                };
-                let Some(value) = read_guest(&caller, value_ptr, value_len, MAX_KV_VALUE_BYTES)
-                else {
-                    return status::BAD_INPUT;
-                };
-                let state = caller.data_mut();
-                let gate = state.gate(capability, None);
-                if gate != status::OK {
-                    return gate;
-                }
-                if key.is_empty() {
-                    return status::BAD_INPUT;
-                }
-                if namespace == "prefs" {
-                    state.prefs_snapshot.insert(key.clone(), value.clone());
-                } else {
-                    state.storage_snapshot.insert(key.clone(), value.clone());
-                }
-                state.kv_ops.push(KvOp::Set {
+                kv_set(
+                    &mut caller,
                     namespace,
-                    key,
-                    value,
-                });
-                status::OK
+                    capability,
+                    key_ptr,
+                    key_len,
+                    value_ptr,
+                    value_len,
+                )
             },
         )
         .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
@@ -1020,26 +1089,117 @@ fn define_kv(
             HOST_MODULE,
             &format!("{namespace}_delete"),
             move |mut caller: Caller<'_, HostState>, key_ptr: i32, key_len: i32| -> i32 {
-                if !caller.data_mut().count_call() {
-                    return status::LIMIT;
-                }
-                let Some(key) = read_guest_text(&caller, key_ptr, key_len, 128) else {
-                    return status::BAD_INPUT;
-                };
-                let state = caller.data_mut();
-                let gate = state.gate(capability, None);
-                if gate != status::OK {
-                    return gate;
-                }
-                if namespace == "prefs" {
-                    state.prefs_snapshot.remove(&key);
-                } else {
-                    state.storage_snapshot.remove(&key);
-                }
-                state.kv_ops.push(KvOp::Delete { namespace, key });
-                status::OK
+                kv_delete(&mut caller, namespace, capability, key_ptr, key_len)
             },
         )
         .map_err(|e| PluginError::Host(format!("host function define: {e}")))?;
     Ok(())
+}
+
+fn kv_get(
+    caller: &mut Caller<'_, HostState>,
+    namespace: &'static str,
+    capability: PluginCapability,
+    key_ptr: i32,
+    key_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+) -> i32 {
+    if !caller.data_mut().count_call() {
+        return status::LIMIT;
+    }
+    let Some(key) = read_guest_text(caller, key_ptr, key_len, 128) else {
+        return status::BAD_INPUT;
+    };
+    let value = {
+        let state = caller.data_mut();
+        let gate = state.gate(capability, None);
+        if gate != status::OK {
+            return gate;
+        }
+        let snapshot = if namespace == "prefs" {
+            &state.prefs_snapshot
+        } else {
+            &state.storage_snapshot
+        };
+        snapshot.get(&key).cloned()
+    };
+    let Some(value) = value else {
+        return status::NOT_FOUND;
+    };
+    let cap = usize::try_from(out_cap).unwrap_or(0);
+    if value.len() > cap {
+        return status::LIMIT;
+    }
+    if write_guest(caller, out_ptr, &value) {
+        i32::try_from(value.len()).unwrap_or(status::LIMIT)
+    } else {
+        status::BAD_INPUT
+    }
+}
+
+fn kv_set(
+    caller: &mut Caller<'_, HostState>,
+    namespace: &'static str,
+    capability: PluginCapability,
+    key_ptr: i32,
+    key_len: i32,
+    value_ptr: i32,
+    value_len: i32,
+) -> i32 {
+    if !caller.data_mut().count_call() {
+        return status::LIMIT;
+    }
+    let Some(key) = read_guest_text(caller, key_ptr, key_len, 128) else {
+        return status::BAD_INPUT;
+    };
+    let Some(value) = read_guest(caller, value_ptr, value_len, MAX_KV_VALUE_BYTES) else {
+        return status::BAD_INPUT;
+    };
+    let state = caller.data_mut();
+    let gate = state.gate(capability, None);
+    if gate != status::OK {
+        return gate;
+    }
+    if key.is_empty() {
+        return status::BAD_INPUT;
+    }
+    if namespace == "prefs" {
+        state.prefs_snapshot.insert(key.clone(), value.clone());
+    } else {
+        state.storage_snapshot.insert(key.clone(), value.clone());
+    }
+    state.kv_ops.push(KvOp::Set {
+        namespace,
+        key,
+        value,
+    });
+    status::OK
+}
+
+fn kv_delete(
+    caller: &mut Caller<'_, HostState>,
+    namespace: &'static str,
+    capability: PluginCapability,
+    key_ptr: i32,
+    key_len: i32,
+) -> i32 {
+    if !caller.data_mut().count_call() {
+        return status::LIMIT;
+    }
+    let Some(key) = read_guest_text(caller, key_ptr, key_len, 128) else {
+        return status::BAD_INPUT;
+    };
+    let state = caller.data_mut();
+    let gate = state.gate(capability, None);
+    if gate != status::OK {
+        return gate;
+    }
+    if namespace == "prefs" {
+        state.prefs_snapshot.remove(&key);
+    } else {
+        state.storage_snapshot.remove(&key);
+    }
+    state.kv_ops.push(KvOp::Delete { namespace, key });
+    status::OK
 }

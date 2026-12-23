@@ -163,7 +163,7 @@ pub struct InstallPreview {
     /// this is a new plugin, not an upgrade, and installing
     /// it requires uninstalling the old one first.
     pub author_changed: bool,
-    /// Declares both ChatObserve and ChatSend: observed
+    /// Declares both `ChatObserve` and `ChatSend`: observed
     /// content could be exfiltrated into a granted chat.
     /// The UI must warn before grant, not just install.
     pub exfiltration_warning: bool,

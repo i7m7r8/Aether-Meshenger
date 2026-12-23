@@ -184,7 +184,9 @@ pub(crate) fn hex_decode(text: &str) -> Result<Vec<u8>> {
         }
     };
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Ok((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }
