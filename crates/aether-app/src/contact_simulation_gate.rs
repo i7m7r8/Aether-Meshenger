@@ -257,7 +257,7 @@ fn accept_via_deposit(
 
 /// Crossed-accept deposit fallback: production crossed
 /// accepts deposit mailbox copies and watch the frame
-/// (deposit_contact_frame_copies + watcher), so when the
+/// (`deposit_contact_frame_copies` + watcher), so when the
 /// dial is disabled the captured accept frame must be
 /// deposited exactly as the node task does after a direct
 /// failure — without re-accepting in the book, which the
