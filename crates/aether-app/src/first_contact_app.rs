@@ -3778,15 +3778,14 @@ async fn ingest_deposit(
     }
     state.remember_peer_addr(
         &peer_id,
-        &match peer_id.parse::<iroh::EndpointId>() {
-            Ok(id) => iroh::EndpointAddr::new(id),
-            Err(_) => {
-                // urgent-rx permanent-invalid: authenticated
-                // sender id can never parse on republish.
-                warn!("first-contact deposit sender {peer_id} is not a valid endpoint id; permanent-invalid");
-                record_processed(state, fc, deposit_id_hex);
-                return;
-            }
+        &if let Ok(id) = peer_id.parse::<iroh::EndpointId>() {
+            iroh::EndpointAddr::new(id)
+        } else {
+            // urgent-rx permanent-invalid: authenticated
+            // sender id can never parse on republish.
+            warn!("first-contact deposit sender {peer_id} is not a valid endpoint id; permanent-invalid");
+            record_processed(state, fc, deposit_id_hex);
+            return;
         },
     );
     match deposit.kind {
@@ -3983,7 +3982,8 @@ async fn ingest_initiate(
     // are likewise synchronous before their publish await.
     let (surfaced_or_terminal, back_outcome) = surface_before_back_deposit(
         || {
-            let surfaced = surface_contact_request(state, &weak, peer_id, contact_frame.as_ref());
+            let surfaced =
+                surface_contact_request(state, weak.as_ref(), peer_id, contact_frame.as_ref());
             // Ephemeral-room redeem carried inside the seal:
             // burn + surface Accept now, pre-session — the
             // whole point is not waiting for a ratchet that
@@ -3997,23 +3997,22 @@ async fn ingest_initiate(
             // authenticated this sender. Same-peer re-ingest
             // re-surfaces Accept, never double-burns.
             if let Some(json) = deposit.room_redeem_json.as_deref() {
-                match room_redeem_custom_frame(json) {
-                    Some(custom) => {
-                        if crate::ephemeral_room_app::handle_frame_background(
-                            state, peer_id, &custom,
-                        ) {
-                            info!(
-                                "first-contact deposit from {peer_id} carried a room redeem; burned/surfaced pre-session"
-                            );
-                        } else {
-                            warn!(
-                                "first-contact deposit from {peer_id} room redeem not consumed"
-                            );
-                        }
+                if let Some(custom) = room_redeem_custom_frame(json) {
+                    if crate::ephemeral_room_app::handle_frame_background(
+                        state, peer_id, &custom,
+                    ) {
+                        info!(
+                            "first-contact deposit from {peer_id} carried a room redeem; burned/surfaced pre-session"
+                        );
+                    } else {
+                        warn!(
+                            "first-contact deposit from {peer_id} room redeem not consumed"
+                        );
                     }
-                    None => warn!(
+                } else {
+                    warn!(
                         "first-contact deposit from {peer_id} carries a malformed room redeem; ignored"
-                    ),
+                    );
                 }
             }
             surfaced
@@ -4277,7 +4276,7 @@ fn room_redeem_custom_frame(json: &str) -> Option<CustomFrame> {
 /// surfaced-or-terminal for the processed decision.
 fn surface_contact_request(
     state: &Arc<AppState>,
-    weak: &Option<Weak<AppWindow>>,
+    weak: Option<&Weak<AppWindow>>,
     peer_id: &str,
     frame: Option<&ContactFrame>,
 ) -> bool {
