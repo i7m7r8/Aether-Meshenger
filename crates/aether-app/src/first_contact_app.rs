@@ -2311,6 +2311,20 @@ async fn drive_pending_deposits(
             target == deposit.peer_id,
             SessionBlocker::DepositPublishing,
         );
+        // Stamp the attempt BEFORE the put: a phase-timeout
+        // cancel mid-publish previously left no stamp, so
+        // this same head deposit was immediately due again
+        // next round and later peers starved behind it.
+        let deposit_id_hex = deposit.deposit_id_hex.clone();
+        update_deposits(state, fc, |current| {
+            for entry in current
+                .iter_mut()
+                .filter(|entry| entry.deposit_id_hex == deposit_id_hex)
+            {
+                entry.publish_attempts = entry.publish_attempts.saturating_add(1);
+                entry.last_attempt_millis = now;
+            }
+        });
         let outcome =
             publish_deposit(dht, &deposit.recipient_fingerprint, slot, &sealed, now).await;
         let stored_at = match &outcome {
@@ -2320,14 +2334,11 @@ async fn drive_pending_deposits(
         // Merge by deposit id into fresh state; if the entry
         // was replaced/cleared while the put was in flight,
         // the outcome belongs to a dead deposit — drop it.
-        let deposit_id_hex = deposit.deposit_id_hex.clone();
         update_deposits(state, fc, |current| {
             for entry in current
                 .iter_mut()
                 .filter(|entry| entry.deposit_id_hex == deposit_id_hex)
             {
-                entry.publish_attempts = entry.publish_attempts.saturating_add(1);
-                entry.last_attempt_millis = now;
                 if stored_at > 0 {
                     entry.last_published_millis = now;
                     entry.publish_failures = 0;
