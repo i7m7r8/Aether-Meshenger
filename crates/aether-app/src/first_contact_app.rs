@@ -167,6 +167,14 @@ pub(crate) struct FirstContactState {
     /// round at once, and a round already running re-runs
     /// on completion instead of coalescing it away.
     deposit_urgent: AtomicBool,
+    /// A non-urgent (cadence/wake/foreground) round was
+    /// coalesced into a running round: re-run one ordinary
+    /// round on completion. Kept separate from
+    /// `deposit_urgent` — coalescing a receiver poll used
+    /// to flag deposit-urgent, converting every long round
+    /// into a 12x3s deposit-retry loop that delayed the
+    /// next inbox poll by >=36s even with no deposits.
+    poll_rerun: AtomicBool,
     last_identity_publish_millis: AtomicU64,
     last_published_prekey_id: AtomicU64,
     last_membership_publish_millis: AtomicU64,
@@ -945,7 +953,11 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
                 "first-contact round stale >180s; not taking over concurrently, urgent re-run flagged"
             );
         }
-        fc.deposit_urgent.store(true, Ordering::SeqCst);
+        if urgent {
+            fc.deposit_urgent.store(true, Ordering::SeqCst);
+        } else {
+            fc.poll_rerun.store(true, Ordering::SeqCst);
+        }
         return;
     }
     let generation = fc.round_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -982,6 +994,16 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
         loop {
             round(&state, urgent).await;
             if !take_deposit_urgent(fc) {
+                // Coalesced receiver poll: one ordinary
+                // re-run, bounded by the same rerun cap.
+                if fc.poll_rerun.swap(false, Ordering::SeqCst) && urgent_reruns < 3 {
+                    urgent_reruns = urgent_reruns.saturating_add(1);
+                    urgent = false;
+                    fc.round_started_millis
+                        .store(now_millis(), Ordering::SeqCst);
+                    fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
+                    continue;
+                }
                 break;
             }
             // slice2 sender: an urgent flag raised mid-round

@@ -1477,6 +1477,22 @@ pub fn surface_room_redeem_request(
     }
 }
 
+/// First of `[canonical, raw]` holding a PendingIncoming
+/// entry; canonical when neither does (error path unchanged).
+fn resolve_pending_key(state: &AppState, raw: &str, canonical: &str) -> String {
+    let pending = |key: &str| {
+        state
+            .contact_book
+            .lock()
+            .is_ok_and(|book| book.state(key) == Some(ContactState::PendingIncoming))
+    };
+    if pending(canonical) || !pending(raw) {
+        canonical.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Accept a pending incoming request from the UI.
 ///
 /// # Errors
@@ -1491,7 +1507,12 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
     // every Accept surface shares, so no surface can pass a
     // device id the book then rejects as "no pending request"
     // and leave the button looking dead.
-    let peer_id = state.session.canonical_identity(peer_id);
+    // Dual-key: an entry ingested under a device id (alias
+    // unknown then) must still accept after the alias is
+    // learned — canonicalising unconditionally dead-ended
+    // every tap with "no pending request".
+    let canonical = state.session.canonical_identity(peer_id);
+    let peer_id = resolve_pending_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
     let frame = state
         .contact_book
@@ -1543,9 +1564,10 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
 /// When the contact book is unavailable or has no pending
 /// incoming request from this peer.
 pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
-    // Same canonicalisation as `accept_contact`: Decline sits
-    // beside Accept on every surface, room included.
-    let peer_id = state.session.canonical_identity(peer_id);
+    // Same dual-key resolution as `accept_contact`: Decline
+    // sits beside Accept on every surface, room included.
+    let canonical = state.session.canonical_identity(peer_id);
+    let peer_id = resolve_pending_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
     let frame = state
         .contact_book
