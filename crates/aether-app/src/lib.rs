@@ -27631,6 +27631,12 @@ async fn poll_call(
     // session establishment / stale addresses and was lost
     // silently, so no request notification ever arrived.
     contact_presence::resend_pending_requests(state);
+    // Room redeems resume on the same tick: a pending redeem
+    // persisted at scan time whose watcher died with the
+    // process (background kill before the session landed)
+    // re-drives here instead of stranding the issuer's room
+    // at Live + Revoke with no Accept. Single-flight inside.
+    ephemeral_room_app::resume_pending_redeems(state);
     // Warm pool: pre-establish sessions + pooled
     // connections for all contacts ahead of need
     // (throttled/rotating inside; a network change forces
