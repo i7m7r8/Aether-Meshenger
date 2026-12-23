@@ -524,11 +524,13 @@ pub fn auto_register_needed(
     }
     match stored_distributor {
         // The built-in embedded fallback is not an installed
-        // package, so discovery never lists it; its endpoint
-        // is live while the subscription runs. A real
-        // distributor appearing later is handled by the
-        // registration path, not by tearing this down here.
-        Some(stored) if stored == aether_push::EMBEDDED_DISTRIBUTOR => discovered.is_empty(),
+        // package, so discovery never lists it; while no
+        // distributor exists its endpoint is the live one
+        // and there is nothing to re-register (the supervisor
+        // separately heals a dead embedded subscription).
+        // A real distributor appearing later replaces the
+        // fallback, so registration is needed again then.
+        Some(stored) if stored == aether_push::EMBEDDED_DISTRIBUTOR => !discovered.is_empty(),
         Some(stored) => !discovered.iter().any(|package| package == stored),
         None => true,
     }
@@ -623,6 +625,20 @@ async fn push_registration_supervisor(state: &Arc<AppState>) {
                 &discovered,
             ) {
                 ensure_push_registered(state);
+            } else if notifications_enabled(state)
+                && stored.as_deref() == Some(aether_push::EMBEDDED_DISTRIBUTOR)
+                && discovered.is_empty()
+            {
+                // Registered on the embedded fallback with no
+                // distributor to replace it: no re-register is
+                // needed, but the subscription task itself can
+                // have died (or its foreground hold been
+                // refused) while the stored endpoint still
+                // looks registered. `ensure_embedded_registered`
+                // is idempotent — it republishes the endpoint,
+                // restarts the hold, and respawns the
+                // subscription only when none is running.
+                ensure_embedded_registered(state);
             }
             // GMS registration runs alongside every round until
             // Play services issues a token (and re-registers
@@ -1735,7 +1751,12 @@ pub fn ringing_service_retry_due(attempts: u32, last_attempt_millis: u64, now_mi
     if attempts == 0 {
         return true;
     }
-    let index = usize::try_from(attempts - 1)
+    // `attempts` counts starts already made, so it indexes
+    // the wait before the next one directly: after the 1st
+    // start wait 2 s, after the 2nd 5 s, capped at 20 s.
+    // (Indexing `attempts - 1` read the 0 ms first-entry
+    // wait after the first start, retrying immediately.)
+    let index = usize::try_from(attempts)
         .unwrap_or(usize::MAX)
         .min(RINGING_SERVICE_RETRY_BACKOFF_MILLIS.len() - 1);
     now_millis.saturating_sub(last_attempt_millis) >= RINGING_SERVICE_RETRY_BACKOFF_MILLIS[index]

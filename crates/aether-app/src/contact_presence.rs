@@ -2616,6 +2616,15 @@ struct AnnouncementBook {
     /// for the keep-alive feed; `PresenceRefcount` exposes no
     /// owner list).
     reported: std::collections::HashSet<String>,
+    /// Owners force-expired by the wall-clock age-out: their
+    /// last real observation is older than
+    /// `announcement_max_age_millis`, so the badge is stale
+    /// even though the refcount — which only starts its
+    /// grace countdown on the first round an owner is
+    /// missing, and has no force-expire — still reports
+    /// them present. Cleared when the owner is seen again
+    /// or the refcount's own expiry lands.
+    aged_out: std::collections::HashSet<String>,
 }
 
 impl Default for AnnouncementBook {
@@ -2625,6 +2634,7 @@ impl Default for AnnouncementBook {
             demand: PresenceDemand::default(),
             refcount: aether_p2p::PresenceRefcount::new(announcement_grace_millis()),
             reported: std::collections::HashSet::new(),
+            aged_out: std::collections::HashSet::new(),
         }
     }
 }
@@ -2660,10 +2670,16 @@ impl AnnouncementBook {
             if *previous == EpochObservation::Seen {
                 observed.push((peer_id.clone(), epoch.saturating_sub(1)));
             }
+            if *current == EpochObservation::Seen || *previous == EpochObservation::Seen {
+                // Seen again: any earlier age-out no longer
+                // applies.
+                self.aged_out.remove(peer_id);
+            }
         }
         // Keep-alive for reported owners this round did not
         // observe: demand-subset/capped/incomplete rounds
         // must not expire them.
+        let mut force_expired: Vec<String> = Vec::new();
         for owner in &self.reported {
             if observed_owners.contains(owner) {
                 continue;
@@ -2671,12 +2687,22 @@ impl AnnouncementBook {
             // R3: keep-alive only while the owner's last real
             // observation is inside the age-out window; past
             // it the owner expires instead of living forever
-            // on the sentinel.
+            // on the sentinel. Dropping the keep-alive alone
+            // is not enough: the refcount starts its grace
+            // countdown on the first round an owner is
+            // missing, so a poller that stopped long ago
+            // would still report the owner present for one
+            // more grace window. Force-expire at the book
+            // level instead (the refcount has no
+            // force-expire); owners inside the window keep
+            // their keep-alive and are never expired early.
             let last_round = self
                 .freshness
                 .get(owner)
                 .map_or(0, |freshness| freshness.last_round_millis);
-            if !announcement_age_out(last_round, now_millis) {
+            if announcement_age_out(last_round, now_millis) {
+                force_expired.push(owner.clone());
+            } else {
                 observed.push((owner.clone(), ANNOUNCEMENT_KEEPALIVE_VALUE));
             }
         }
@@ -2685,24 +2711,39 @@ impl AnnouncementBook {
             .observe_complete_round_at(&observed, now_millis);
         for owner in &changes.appeared {
             self.reported.insert(owner.clone());
-        }
-        for owner in &changes.expired {
-            self.reported.remove(owner);
-        }
-        // The refcount verdict is the badge truth; sync the
-        // per-owner freshness record to it.
-        for (peer_id, freshness) in &mut self.freshness {
-            freshness.fresh = self.refcount.is_present(peer_id)
-                && !announcement_age_out(freshness.last_round_millis, now_millis);
+            self.aged_out.remove(owner);
         }
         let mut delta_owners = changes.appeared;
-        delta_owners.extend(changes.expired);
+        for owner in changes.expired {
+            self.reported.remove(&owner);
+            // An owner already force-expired by the age-out
+            // was reported in that round; the refcount's own
+            // expiry landing later is not a second change.
+            if !self.aged_out.remove(&owner) {
+                delta_owners.push(owner);
+            }
+        }
+        for owner in force_expired {
+            self.reported.remove(&owner);
+            if self.aged_out.insert(owner.clone()) && !delta_owners.contains(&owner) {
+                delta_owners.push(owner);
+            }
+        }
+        // The refcount verdict (minus force-expired owners)
+        // is the badge truth; sync the per-owner freshness
+        // record to it.
+        for (peer_id, freshness) in &mut self.freshness {
+            freshness.fresh = self.refcount.is_present(peer_id)
+                && !self.aged_out.contains(peer_id)
+                && !announcement_age_out(freshness.last_round_millis, now_millis);
+        }
         delta_owners
     }
 
-    /// Badge verdict for one owner (refcount + grace).
+    /// Badge verdict for one owner (refcount + grace, minus
+    /// wall-clock force-expired owners).
     fn is_fresh(&self, peer_id: &str) -> bool {
-        self.refcount.is_present(peer_id)
+        !self.aged_out.contains(peer_id) && self.refcount.is_present(peer_id)
     }
 }
 

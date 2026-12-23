@@ -968,9 +968,12 @@ fn suffix_all(
             UiError::NoAttemptYet.message(bn)
         );
     };
-    let primary_is_derived = matches!(deposit, Some(Derived::Observed(_)))
-        && primary.blocker.is_deposit_stage()
-        && recorded_deposit.is_none();
+    // A derived stage is observed now with unknown age,
+    // even when it replaced a contradicted recorded stage:
+    // the normalized `at = now` must never render as a
+    // fabricated "0s ago".
+    let deposit_is_observed = matches!(deposit, Some(Derived::Observed(_)));
+    let primary_is_derived = deposit_is_observed && primary.blocker.is_deposit_stage();
     let mut out = if primary_is_derived {
         // Observed fact, unknown age: no age, no deadline.
         // Suppression is bounded by its 30 min window, so
@@ -994,8 +997,8 @@ fn suffix_all(
     for secondary in &secondaries {
         out.push_str(" · ");
         // A derived deposit secondary (NODE_DOWN primary)
-        // has no honest age either.
-        if secondary.blocker.is_deposit_stage() && recorded_deposit.is_none() {
+        // has no honest age either, recorded stage or not.
+        if secondary.blocker.is_deposit_stage() && deposit_is_observed {
             out.push_str(secondary.blocker.code());
         } else {
             out.push_str(&render_secondary(*secondary, now, bn));
@@ -1557,26 +1560,31 @@ mod tests {
     fn dht_off_code_is_exact_and_explained_en_bn() {
         assert_eq!(SessionBlocker::DepositDhtOff.code(), "DHT_OFF");
         assert!(SessionBlocker::DepositDhtOff.is_deposit_stage());
-        assert_eq!(
-            suffix_observed(
+        // The recorded stage is only still true while DHT
+        // discovery is actually off: pass `dht_enabled:
+        // false` (the `suffix_observed` helper hardcodes it
+        // on, which correctly derives DEPOSIT_UNPUBLISHED
+        // instead — covered by the observed-truth test).
+        let suffix_dht_off = |bn| {
+            suffix_all(
                 None,
                 Some(Recorded::new(SessionBlocker::DepositDhtOff, 1_000_000)),
-                false,
-                true,
+                None,
+                DepositFacts {
+                    deposit_active: false,
+                    has_fingerprint: true,
+                    dht_enabled: false,
+                },
                 1_009_000,
-                false
-            ),
+                bn,
+            )
+        };
+        assert_eq!(
+            suffix_dht_off(false),
             "DHT_OFF — DHT discovery is off in Settings (9s ago)"
         );
         assert_eq!(
-            suffix_observed(
-                None,
-                Some(Recorded::new(SessionBlocker::DepositDhtOff, 1_000_000)),
-                false,
-                true,
-                1_009_000,
-                true
-            ),
+            suffix_dht_off(true),
             "DHT_OFF — Settings-এ DHT discovery বন্ধ (৯ সেকেন্ড আগে)"
         );
     }

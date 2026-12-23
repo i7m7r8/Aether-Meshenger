@@ -6234,10 +6234,24 @@ mod tests {
                 })
                 .collect()
         }
-        let xml = extract(
-            include_str!("../android/AndroidManifest.xml"),
-            "<uses-permission",
-        );
+        // XML entries may span lines (the legacy BLUETOOTH
+        // entry carries `android:maxSdkVersion="30"` on its
+        // own line), so a line-based extract misses them:
+        // parse each `<uses-permission ... />` element as a
+        // whole, bounded by its closing `/>`.
+        fn extract_xml(text: &str) -> std::collections::HashSet<String> {
+            text.match_indices("<uses-permission")
+                .filter_map(|(start, _)| {
+                    let rest = &text[start..];
+                    let element = &rest[..rest.find("/>")?];
+                    let permission_start = element.find("android.permission.")?;
+                    let permission = &element[permission_start..];
+                    let permission_end = permission.find(['"', '\''])?;
+                    Some(permission[..permission_end].to_string())
+                })
+                .collect()
+        }
+        let xml = extract_xml(include_str!("../android/AndroidManifest.xml"));
         let cargo = extract(
             include_str!("../Cargo.toml"),
             "name = \"android.permission.",

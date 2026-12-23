@@ -383,10 +383,16 @@ fn sim_gate_deposit_stored_nowhere_retries_then_lands() {
     add_contact(&a.state, &b.invite(), "B").expect("A adds B by invite");
     a.dial.drain();
 
-    // Identity records land first (puts on), then every put
-    // stores nowhere: the deposit must persist for retry,
-    // surface no session, and not be recorded processed.
-    drive(&mut a, &mut b, &store, 4, |_, _| false);
+    // Identity records land first (one round each, puts
+    // on) — no deposit exists yet, because A's first round
+    // ran before B had published. Then every put stores
+    // nowhere: the deposit create/publish attempts must
+    // actually drop, persist for retry, surface no session,
+    // and not be recorded processed. (Driving several
+    // rounds here would complete the deposit before the
+    // drop injection ever engaged.)
+    a.round(&store, &b_id);
+    b.round(&store, &a_id);
     fake.set_drop_puts(true);
     drive(&mut a, &mut b, &store, 4, |_, _| false);
     assert!(

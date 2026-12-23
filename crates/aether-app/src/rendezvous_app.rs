@@ -490,8 +490,8 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
         )
     } else if status.dht_enabled {
         (
-            "A signed identity record (signed prekey only, no one-time prekeys) is published on the DHT so contacts who cannot dial you can still send a sealed contact request.".to_string(),
-            "DHT-তে স্বাক্ষরিত পরিচয় রেকর্ড (শুধু স্বাক্ষরিত প্রিকি, একবারের প্রিকি নয়) প্রকাশিত হয়, যাতে যারা সরাসরি ডায়াল করতে পারে না তারাও সিল করা যোগাযোগের অনুরোধ পাঠাতে পারে।".to_string(),
+            "A signed identity record (signed prekey only; one-time prekeys are not included in it) is published on the DHT so contacts who cannot dial you can still send a sealed contact request.".to_string(),
+            "DHT-তে স্বাক্ষরিত পরিচয় রেকর্ড (শুধু স্বাক্ষরিত প্রিকি; একবারের প্রিকি এতে থাকে না) প্রকাশিত হয়, যাতে যারা সরাসরি ডায়াল করতে পারে না তারাও সিল করা যোগাযোগের অনুরোধ পাঠাতে পারে।".to_string(),
         )
     } else {
         (
@@ -2433,7 +2433,7 @@ mod tests {
         let stale: SocketAddr = "93.184.216.34:11111".parse().unwrap();
         let existing = iroh::EndpointAddr::new(endpoint_id).with_ip_addr(stale);
         let fresh: SocketAddr = "93.184.216.34:42420".parse().unwrap();
-        let (merged, _) = merged_candidate_addr(
+        let (merged, ranked) = merged_candidate_addr(
             endpoint_id,
             Some(&existing),
             provenanced(vec![fresh]),
@@ -2441,8 +2441,25 @@ mod tests {
             10_000_000,
         )
         .unwrap();
+        // Dial order is the ranked provenanced vec that
+        // travels with the address to persistence + node
+        // dial ordering. `EndpointAddr::ip_addrs` is a
+        // sorted set (here :11111 sorts before :42420), so
+        // its iteration order says nothing about which
+        // endpoint dials first.
+        assert_eq!(
+            ranked.first().map(|candidate| candidate.addr),
+            Some(fresh),
+            "fresh endpoint dials first"
+        );
+        let ranked_addrs: Vec<SocketAddr> = ranked.iter().map(|candidate| candidate.addr).collect();
+        assert!(
+            ranked_addrs.iter().position(|addr| *addr == fresh)
+                < ranked_addrs.iter().position(|addr| *addr == stale),
+            "fresh ranks ahead of stale: {ranked_addrs:?}"
+        );
         let addrs: Vec<SocketAddr> = merged.ip_addrs().copied().collect();
-        assert_eq!(addrs[0], fresh, "fresh endpoint dials first");
+        assert!(addrs.contains(&fresh), "fresh address merged");
         assert!(addrs.contains(&stale), "known address kept as fallback");
         // Poison flood: at most MAX_CANDIDATES_PER_PEER fresh
         // addresses merge, known fallback survives.
@@ -2487,7 +2504,7 @@ mod tests {
             .collect();
         flood.push(fresh);
         let local = vec![std::net::Ipv4Addr::new(192, 168, 0, 5)];
-        let (merged, _) = merged_candidate_addr(
+        let (merged, ranked) = merged_candidate_addr(
             endpoint_id,
             Some(&existing),
             provenanced(flood),
@@ -2495,6 +2512,10 @@ mod tests {
             10_000_000,
         )
         .unwrap();
+        assert!(
+            ranked.iter().any(|candidate| candidate.addr == fresh),
+            "global candidate survives LAN flood in the ranked dial set"
+        );
         assert_eq!(
             merged.ip_addrs().next(),
             Some(&fresh),
@@ -2557,6 +2578,11 @@ mod tests {
         let (en, bn) = format_status(&online, now);
         assert!(en.contains("signed identity record"));
         assert!(bn.contains("স্বাক্ষরিত পরিচয় রেকর্ড"));
+        // The identity record honestly excludes one-time
+        // prekeys, but with a healthy pool there is no
+        // "no one-time prekeys left" pool warning.
+        assert!(en.contains("one-time prekeys are not included in it"));
+        assert!(bn.contains("একবারের প্রিকি এতে থাকে না"));
         assert!(!en.contains("no one-time"));
     }
 

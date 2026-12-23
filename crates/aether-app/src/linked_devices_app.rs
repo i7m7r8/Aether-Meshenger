@@ -4122,6 +4122,10 @@ mod tests {
         // Revoked: re-join same primary keeps the revoked
         // book (seq floor), so the pre-revocation list
         // cannot replay-adopt; another primary is refused.
+        // Clone before unlink mutates the primary book
+        // down to one device: the demote guard below must
+        // see the book that still has linked devices.
+        let primary_with_linked = primary_book.clone();
         let revoked_list = primary_book.unlink(&primary, "tablet").unwrap();
         assert!(adopted.adopt_primary_list(revoked_list, "phone", None));
         assert!(adopted.is_revoked());
@@ -4140,7 +4144,7 @@ mod tests {
         // Primary with linked devices cannot demote itself.
         assert!(
             join_book(
-                Some(primary_book),
+                Some(primary_with_linked),
                 record("phone", true),
                 "other-phone",
                 None,

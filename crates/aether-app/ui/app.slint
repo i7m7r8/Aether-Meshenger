@@ -15485,28 +15485,38 @@ export component AppWindow inherits Window {
             + 52px + 52px
             + (sheet-msg-mine ? 52px : 0px));
         closed => { more-actions-for = ""; sheet-delete-armed = ""; }
-        if !sheet-msg-deleted: HorizontalLayout {
-            alignment: center; spacing: 2px;
-            padding-top: 2px; padding-bottom: 6px;
-            for emoji in active-reaction-emoji: Rectangle {
-                width: Math.min(48px, (root.width - 16px) / (active-reaction-emoji.length + 1)); height: 48px; border-radius: 24px;
-                background: col-raised;
-                Text { text: emoji; font-size: 20px * Theme.font-scale; horizontal-alignment: center; vertical-alignment: center; }
-                TouchArea {
-                    accessible-role: button;
-                    accessible-label: S.react + " " + emoji;
-                    accessible-action-default => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } clicked => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } }
-            }
-            // Signal "+": the full emoji sheet for any other
-            // reaction (the strip keeps the active set).
-            Rectangle {
-                width: Math.min(48px, (root.width - 16px) / (active-reaction-emoji.length + 1)); height: 48px; border-radius: 24px;
-                background: col-raised;
-                Icon { name: "plus"; size: 22px; tint: col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                TouchArea {
-                    accessible-role: button;
-                    accessible-label: S.a11y-more-emoji;
-                    accessible-action-default => { root.open-emoji-sheet(true); } clicked => { root.open-emoji-sheet(true); } }
+        // Reaction strip: every cell is a full 48px touch
+        // target, never shrunk to fit the sheet; a custom
+        // emoji set wider than the sheet scrolls sideways
+        // (48px cell + 2px spacing = 50px pitch) instead.
+        if !sheet-msg-deleted: Flickable {
+            height: 56px;
+            content-width: Math.max(self.width, (active-reaction-emoji.length + 1) * 50px - 2px);
+            content-height: 56px;
+            HorizontalLayout {
+                width: parent.content-width; height: 56px;
+                alignment: center; spacing: 2px;
+                padding-top: 2px; padding-bottom: 6px;
+                for emoji in active-reaction-emoji: Rectangle {
+                    width: 48px; height: 48px; border-radius: 24px;
+                    background: col-raised;
+                    Text { text: emoji; font-size: 20px * Theme.font-scale; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.react + " " + emoji;
+                        accessible-action-default => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } clicked => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } }
+                }
+                // Signal "+": the full emoji sheet for any other
+                // reaction (the strip keeps the active set).
+                Rectangle {
+                    width: 48px; height: 48px; border-radius: 24px;
+                    background: col-raised;
+                    Icon { name: "plus"; size: 22px; tint: col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.a11y-more-emoji;
+                        accessible-action-default => { root.open-emoji-sheet(true); } clicked => { root.open-emoji-sheet(true); } }
+                }
             }
         }
         // Rows scroll inside the capped sheet: on a short

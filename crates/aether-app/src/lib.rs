@@ -667,10 +667,20 @@ pub fn now_millis() -> u64 {
 /// renders Bengali digits via the single clock formatter.
 #[must_use]
 pub fn format_time(millis: u64) -> String {
+    format_time_bn(millis, UI_BN.load(Ordering::Relaxed))
+}
+
+/// [`format_time`] with the language passed in, for callers
+/// that already resolved it from their own state: the
+/// process-wide [`UI_BN`] mirror can flip between resolving
+/// the label language and formatting its clock (parallel
+/// tests, a language switch mid-refresh), which would mix
+/// a Bengali verb with Latin digits or the reverse.
+fn format_time_bn(millis: u64, bn: bool) -> String {
     let secs = millis / 1000;
     let hours = u32::try_from((secs / 3600) % 24).unwrap_or(0);
     let minutes = u32::try_from((secs / 60) % 60).unwrap_or(0);
-    ui_error_app::format_clock_hm(UI_BN.load(Ordering::Relaxed), hours, minutes)
+    ui_error_app::format_clock_hm(bn, hours, minutes)
 }
 
 /// UTC day number for Unix `millis` (days since 1970-01-01).
@@ -2079,7 +2089,12 @@ mod ui_refresh {
             // (the arrival patch does), so it widens to the
             // full cascade rather than losing that surface.
             mask &= !ARRIVAL;
-            mask |= MESSAGES_TARGETED;
+            // Full messages already repaints the open
+            // conversation; re-adding targeted would undo
+            // the strip above and rebuild it twice.
+            if mask & MESSAGES == 0 {
+                mask |= MESSAGES_TARGETED;
+            }
             if mask & CHATS == 0 {
                 mask = (mask & !CHAT_LIST) | CHATS;
                 mask &= !NODE_PILL;
@@ -7047,7 +7062,11 @@ fn decrypt_failure_decision(entry: &mut (u64, u32, u64), now: u64) -> bool {
         *entry = (now, 0, entry.2);
     }
     entry.1 = entry.1.saturating_add(1);
-    if entry.1 >= FAILURE_THRESHOLD && now.saturating_sub(entry.2) >= REHANDSHAKE_COOLDOWN_MILLIS {
+    // entry.2 == 0 means never forced: it is not an epoch
+    // timestamp a cooldown could run from.
+    if entry.1 >= FAILURE_THRESHOLD
+        && (entry.2 == 0 || now.saturating_sub(entry.2) >= REHANDSHAKE_COOLDOWN_MILLIS)
+    {
         entry.2 = now;
         entry.1 = 0;
         entry.0 = now;
@@ -10160,6 +10179,19 @@ pub(crate) fn is_blocked(state: &AppState, peer_id: &str) -> bool {
     canonical != peer_id && blocked_row(&canonical)
 }
 
+/// Whether the safety-number alert for `peer_id` is a
+/// signed key rotation: the predecessor key itself signed
+/// the successor statement, so acceptance continuity is
+/// cryptographically anchored and the successor stays an
+/// accepted contact. The alert (banner + history marker)
+/// is kept and `verified` never carries over — only the
+/// identity-changed *gate* is exempt, because re-verifying
+/// out of band is not what proves a signed rotation. An
+/// unsigned change has no such anchor and stays gated.
+fn signed_rotation_alert(state: &AppState, peer_id: &str) -> bool {
+    safety_change_app::alert_for(&state.store, peer_id).is_some_and(|alert| alert.signed_rotation)
+}
+
 /// Whether a peer may ring this device with a call (a 1:1
 /// offer, or hosting a group call): accepted in the contact
 /// book, or a legacy non-blocked contact row with no book
@@ -10190,8 +10222,15 @@ pub(crate) fn peer_may_call(state: &AppState, peer_id: &str) -> bool {
     // not yet re-verified) or a ban shuts message/call/
     // presence admission even for an accepted contact — the
     // keys on the other end are not the keys that were
-    // accepted. Tofu/Verified pass (accept is enough).
-    if !trust_gate_app::gate_open(state, peer_id) {
+    // accepted. Tofu/Verified pass (accept is enough). A
+    // signed rotation is the one Changed state that passes:
+    // the accepted predecessor signed the successor, so the
+    // banner warns but admission continues (a ban still
+    // shuts it: the level is then Blocked, not Changed).
+    if !trust_gate_app::gate_open(state, peer_id)
+        && !(trust_gate_app::level(state, peer_id) == aether_messaging::trust::TrustLevel::Changed
+            && signed_rotation_alert(state, peer_id))
+    {
         return false;
     }
     if direct(state, peer_id) {
@@ -13580,13 +13619,17 @@ fn seen_label_for(state: &AppState, seen: &aether_messaging::SeenState) -> Strin
     let Some(first) = first else {
         return String::new();
     };
-    let verb = tr(state, english_verb, bangla_verb);
-    if count > 1 && is_bn(state) {
-        format!("{verb} · {count} জন · প্রথম {}", format_time(first))
+    // Resolve the language once and format the clock in
+    // that same language (Bengali digits in BN mode), never
+    // via the process-wide mirror another state may flip.
+    let bn = is_bn(state);
+    let verb = if bn { bangla_verb } else { english_verb };
+    if count > 1 && bn {
+        format!("{verb} · {count} জন · প্রথম {}", format_time_bn(first, bn))
     } else if count > 1 {
-        format!("{verb} by {count} · first {}", format_time(first))
+        format!("{verb} by {count} · first {}", format_time_bn(first, bn))
     } else {
-        format!("{verb} {}", format_time(first))
+        format!("{verb} {}", format_time_bn(first, bn))
     }
 }
 
@@ -15670,7 +15713,9 @@ fn send_text_part_to_conversation(
     // text is not persisted as queued — sending it later
     // under the old assumption is exactly the silent-trust
     // failure this gate exists to stop.
-    if trust_gate_app::level(state, &peer_id) == aether_messaging::trust::TrustLevel::Changed {
+    if trust_gate_app::level(state, &peer_id) == aether_messaging::trust::TrustLevel::Changed
+        && !signed_rotation_alert(state, &peer_id)
+    {
         anyhow::bail!(
             "safety number changed for this contact — compare the new number out of band and mark it verified before sending"
         );
@@ -18598,11 +18643,11 @@ pub(crate) fn refresh_inbound_trust_cache(state: &AppState) {
             .collect()
     });
     for peer_id in &pending_identities {
-        if !matches!(
-            trust_gate_app::level(state, peer_id),
-            aether_messaging::trust::TrustLevel::Blocked
-                | aether_messaging::trust::TrustLevel::Changed
-        ) {
+        let level = trust_gate_app::level(state, peer_id);
+        if level != aether_messaging::trust::TrustLevel::Blocked
+            && (level != aether_messaging::trust::TrustLevel::Changed
+                || signed_rotation_alert(state, peer_id))
+        {
             trust_insert(&mut map, peer_id, aether_p2p::PeerTrust::Pending);
         }
     }
@@ -18611,7 +18656,10 @@ pub(crate) fn refresh_inbound_trust_cache(state: &AppState) {
             aether_messaging::trust::TrustLevel::Blocked => {
                 trust_insert(&mut map, peer_id, aether_p2p::PeerTrust::Banned);
             }
-            aether_messaging::trust::TrustLevel::Changed => {}
+            // Signed rotation: banner stays, admission does
+            // not demote (see `signed_rotation_alert`).
+            aether_messaging::trust::TrustLevel::Changed
+                if !signed_rotation_alert(state, peer_id) => {}
             _ => {
                 trust_insert(&mut map, peer_id, aether_p2p::PeerTrust::Accepted);
                 accepted_identities.push(peer_id.clone());
@@ -18626,12 +18674,11 @@ pub(crate) fn refresh_inbound_trust_cache(state: &AppState) {
             .contact_book
             .lock()
             .is_ok_and(|book| book.state(&contact.peer_id).is_some());
+        let level = trust_gate_app::level(state, &contact.peer_id);
         if !in_book
-            && !matches!(
-                trust_gate_app::level(state, &contact.peer_id),
-                aether_messaging::trust::TrustLevel::Blocked
-                    | aether_messaging::trust::TrustLevel::Changed
-            )
+            && level != aether_messaging::trust::TrustLevel::Blocked
+            && (level != aether_messaging::trust::TrustLevel::Changed
+                || signed_rotation_alert(state, &contact.peer_id))
         {
             trust_insert(&mut map, &contact.peer_id, aether_p2p::PeerTrust::Accepted);
             accepted_identities.push(contact.peer_id.clone());
@@ -45290,7 +45337,8 @@ mod tests {
             "Alice is recording voice…"
         );
         state.extra_settings.lock().unwrap().language = "bn".to_string();
-        assert_eq!(seen_label_for(&state, seen), "দেখা হয়েছে 01:01");
+        // BN mode renders the clock in Bengali digits too.
+        assert_eq!(seen_label_for(&state, seen), "দেখা হয়েছে ০১:০১");
         assert_eq!(
             typing_action_text(&state, "Alice", TypingAction::RecordingVoice),
             "Alice ভয়েস রেকর্ড করছেন…"
@@ -46186,10 +46234,17 @@ mod tests {
             .unwrap();
         assert!(!peer_is_accepted_contact(&state, &stranger));
         assert!(!inbound_conversation_allowed(&state, &stranger, direct));
-        // The contact flow itself is exempt, presence is not.
-        let custom = |kind: &str| {
+        // The contact flow itself is exempt. Presence is
+        // allowed from a peer *we* sent a request to
+        // (pending-outgoing: their heartbeat proves they
+        // accepted locally — see
+        // `contact_presence::peer_presence_eligible`), but
+        // capabilities stay accepted-only, and presence from
+        // a pending-incoming or unknown peer is refused: we
+        // have not consented to them yet.
+        let custom = |sender: &str, kind: &str| {
             aether_messaging::envelope::Envelope::for_custom(
-                stranger.clone(),
+                sender.to_string(),
                 direct,
                 aether_messaging::envelope::CustomFrame {
                     kind: kind.to_string(),
@@ -46200,17 +46255,52 @@ mod tests {
         assert!(inbound_envelope_allowed(
             &state,
             &stranger,
-            &custom("contact_request")
+            &custom(&stranger, "contact_request")
+        ));
+        assert!(inbound_envelope_allowed(
+            &state,
+            &stranger,
+            &custom(&stranger, "presence")
         ));
         assert!(!inbound_envelope_allowed(
             &state,
             &stranger,
-            &custom("presence")
+            &custom(&stranger, "capabilities")
         ));
+        // Pending-incoming: they requested us, we have not
+        // accepted — presence must not leak/land yet.
+        let incoming = "incoming-peer".to_string();
+        let request = aether_messaging::contact::ContactFrame {
+            action: aether_messaging::contact::ContactAction::Request,
+            request_id: Uuid::now_v7(),
+            peer_id: incoming.clone(),
+            conversation_id: Uuid::now_v7(),
+            display_name: Some("Incoming".to_string()),
+            greeting: None,
+            created_millis: now_millis(),
+            crossed_request_id: None,
+            crossed_conversation_id: None,
+        };
+        contact_presence::handle_frame_background(
+            &state,
+            &incoming,
+            &request.to_custom_frame().unwrap(),
+        );
+        assert_eq!(
+            state.contact_book.lock().unwrap().state(&incoming),
+            Some(aether_messaging::contact::ContactState::PendingIncoming)
+        );
         assert!(!inbound_envelope_allowed(
             &state,
-            &stranger,
-            &custom("capabilities")
+            &incoming,
+            &custom(&incoming, "presence")
+        ));
+        // Unknown peer: no presence either.
+        let unknown = "unknown-peer".to_string();
+        assert!(!inbound_envelope_allowed(
+            &state,
+            &unknown,
+            &custom(&unknown, "presence")
         ));
         // A fellow group member who is not an accepted contact
         // may act in that group, and only there.
@@ -46532,6 +46622,28 @@ mod tests {
         session
             .set_local_identity(&identity.identity().unwrap())
             .unwrap();
+        // Mirror production startup: own signed/one-time
+        // prekeys installed with a persist callback. Without
+        // this the identity-record publish finds no bundle
+        // and publishes nothing, so no first-contact deposit
+        // can ever be created against this state (the sim
+        // gate's whole deposit path silently never ran).
+        {
+            let prekeys = rendezvous_app::load_or_create_prekey_store(
+                &store,
+                &identity.identity().unwrap(),
+                now_millis(),
+            );
+            let persist_store = store.clone();
+            session
+                .set_prekey_store(
+                    prekeys,
+                    std::sync::Arc::new(move |snapshot: &[u8]| {
+                        rendezvous_app::persist_prekey_snapshot(&persist_store, snapshot);
+                    }),
+                )
+                .unwrap();
+        }
         let (node_tx, node_rx) = tokio::sync::mpsc::channel(node_channel_capacity);
         let runtime = build_runtime().unwrap();
         let push = crate::push::new_push_manager(&store, dir);
@@ -47709,6 +47821,29 @@ mod tests {
         assert!(!pending.added);
     }
 
+    /// Seed `peer` as a legacy sender: a capability
+    /// advertisement *without* `transfer_control`. Unknown
+    /// transfers from capable/unknown senders are held
+    /// until an offer is accepted (`chunk_admitted`), so a
+    /// bare chunk push only spools for legacy peers — the
+    /// setup these finalize tests exercise.
+    fn seed_legacy_peer_capabilities(state: &AppState, peer: &iroh::EndpointId) {
+        let mut book = aether_messaging::capabilities::PeerCapabilityBook::default();
+        assert!(book.record(
+            &peer.to_string(),
+            aether_messaging::capabilities::CapabilityFrame {
+                protocol: aether_messaging::capabilities::CAPABILITY_PROTOCOL,
+                app_version: "1.0".to_string(),
+                capabilities: vec!["view_once".to_string()],
+                sent_at_millis: 1,
+            },
+        ));
+        state
+            .store
+            .put_app_state("peer_capabilities", &book)
+            .unwrap();
+    }
+
     #[test]
     fn chunked_media_receive_finalizes() {
         let dir = temp_dir();
@@ -47723,6 +47858,7 @@ mod tests {
         let conversation_id = Uuid::now_v7();
         let peer_secret = iroh::SecretKey::generate();
         let peer = peer_secret.public();
+        seed_legacy_peer_capabilities(&state, &peer);
         // Chunks arrive out of order, before the header. The
         // first chunk records download progress (a refresh is
         // requested); the rest are throttled until finalize.
@@ -47785,6 +47921,7 @@ mod tests {
         let total = chunks[0].total;
         let conversation_id = Uuid::now_v7();
         let peer = iroh::SecretKey::generate().public();
+        seed_legacy_peer_capabilities(&state, &peer);
         let header = FileHeader {
             kind: "file-header".to_string(),
             transfer_id,
@@ -48154,12 +48291,27 @@ mod tests {
             .to_public_identity();
         note_peer_identity(&state, &caller_id, &caller_identity).unwrap();
         note_peer_identity(&caller_state, local_id, &local_identity).unwrap();
-        // Only an accepted contact may ring.
+        // Only an accepted contact may ring — on both sides:
+        // the contact is mutual, so the caller's state holds
+        // the reciprocal row too (opening our outgoing offer
+        // there is gated exactly like opening theirs here).
         state
             .store
             .put_contact(&ContactRecord {
                 peer_id: caller_id.clone(),
                 display_name: "Caller".to_string(),
+                safety_number: None,
+                verified: false,
+                blocked: false,
+                push_endpoint: None,
+                created_millis: now_millis(),
+            })
+            .unwrap();
+        caller_state
+            .store
+            .put_contact(&ContactRecord {
+                peer_id: local_id.to_string(),
+                display_name: "Local".to_string(),
                 safety_number: None,
                 verified: false,
                 blocked: false,

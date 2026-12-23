@@ -404,11 +404,13 @@ impl PunchTrigger {
 
 /// ICE role from the two endpoint ids, derived from the
 /// RAW id bytes exactly as the node derives its spray
-/// role (`role_for`). Display-string order is NOT byte
-/// order (base32 digit chars sort before letters in
-/// ASCII), so string comparison could put both phones in
-/// the same role offset as their own spray timing and
-/// break the controlled-first asymmetry. Unparseable ids
+/// role (`role_for`). The canonical display string is
+/// fixed-length hex, whose lexicographic order currently
+/// coincides with byte order, but the byte derivation is
+/// the contract: it stays correct whatever string
+/// representation a peer id arrives in, so both phones
+/// always land in opposite role offsets and the
+/// controlled-first asymmetry holds. Unparseable ids
 /// (never a real endpoint) fall back to string order so
 /// the schedule still terminates deterministically.
 fn punch_role(local_peer_id: &str, peer_id: &str) -> aether_p2p::Role {
@@ -978,29 +980,41 @@ mod tests {
 
     #[test]
     fn punch_role_uses_endpoint_bytes_not_string_order() {
-        let mut found = None;
+        // Canonical endpoint ids display as fixed-length
+        // hex, so string order and byte order coincide for
+        // every pair — no disagreement pair exists to find
+        // (the old search premise was a base32 display).
+        // Pin that equivalence, and pin the real contract:
+        // the role is the byte-derived `role_for`, opposite
+        // on the two phones, whatever the string form.
         for seed in 0u8..=255 {
             let a = iroh::SecretKey::from_bytes(&[seed; 32]).public();
-            for other in 0u8..=255 {
-                let b = iroh::SecretKey::from_bytes(&[other; 32]).public();
-                if (a.to_string() < b.to_string()) != (a.as_bytes() < b.as_bytes()) {
-                    found = Some((a, b));
-                    break;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
+            let b = iroh::SecretKey::from_bytes(&[seed ^ 0xff; 32]).public();
+            assert_ne!(a.as_bytes(), b.as_bytes());
+            assert_eq!(
+                a.to_string() < b.to_string(),
+                a.as_bytes() < b.as_bytes(),
+                "canonical hex order matches byte order for seed {seed}"
+            );
+            assert_eq!(
+                punch_role(&a.to_string(), &b.to_string()),
+                aether_p2p::role_for(a.as_bytes(), b.as_bytes())
+            );
+            assert_eq!(
+                punch_role(&b.to_string(), &a.to_string()),
+                aether_p2p::role_for(b.as_bytes(), a.as_bytes())
+            );
+            assert_ne!(
+                punch_role(&a.to_string(), &b.to_string()),
+                punch_role(&b.to_string(), &a.to_string()),
+                "opposite roles on the two phones for seed {seed}"
+            );
         }
-        let (a, b) = found.expect("a string/byte order disagreement exists");
-        assert_eq!(
-            punch_role(&a.to_string(), &b.to_string()),
-            aether_p2p::role_for(a.as_bytes(), b.as_bytes())
-        );
-        assert_ne!(
-            punch_role(&a.to_string(), &b.to_string()),
-            punch_role(&b.to_string(), &a.to_string())
-        );
+        // Unparseable ids (never a real endpoint) fall back
+        // to deterministic string order.
+        assert_eq!(punch_role("aaa", "bbb"), aether_p2p::Role::Controlling);
+        assert_eq!(punch_role("bbb", "aaa"), aether_p2p::Role::Controlled);
+        assert_eq!(punch_role("aaa", "aaa"), aether_p2p::Role::Controlling);
     }
 
     #[test]

@@ -1418,7 +1418,7 @@ fn select_routable(
     let mut seen_vips = BTreeSet::new();
     seen_vips.insert(own_vip);
     let mut routable = Vec::new();
-    let mut collisions = 0usize;
+    let mut collision_identities: BTreeSet<String> = BTreeSet::new();
     for endpoint in by_peer.into_values() {
         if endpoint.canonical == own_canonical || !endpoint.accepted {
             continue;
@@ -1429,7 +1429,7 @@ fn select_routable(
         };
         let vip = virtual_ip_for_peer(&endpoint.peer_id);
         if !seen_vips.insert(vip) {
-            collisions += 1;
+            collision_identities.insert(endpoint.canonical.clone());
             continue;
         }
         routable_identities.insert(endpoint.canonical.clone());
@@ -1440,7 +1440,18 @@ fn select_routable(
             vip,
         });
     }
-    let skipped = accepted_identities.difference(&routable_identities).count() + collisions;
+    // Skipped is an identity set, not a sum: an identity
+    // whose only endpoint collided is already in
+    // accepted-minus-routable, so adding a collision count
+    // on top double-counted it. Union keeps a collision on
+    // an otherwise-routable identity (a second endpoint
+    // dropped) counted once, as before.
+    let mut skipped_identities: BTreeSet<String> = accepted_identities
+        .difference(&routable_identities)
+        .cloned()
+        .collect();
+    skipped_identities.extend(collision_identities);
+    let skipped = skipped_identities.len();
     (routable, skipped)
 }
 
