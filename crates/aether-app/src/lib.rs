@@ -14470,7 +14470,7 @@ fn sync_call_diagnostics(app: &AppWindow, state: &AppState) {
         .and_then(|guard| {
             guard
                 .as_ref()
-                .filter(call_diagnostics_app::CallDiag::should_show)
+                .filter(|diag| diag.should_show())
                 .map(|diag| {
                     (
                         diag.failure.map_or("", |stage| stage.code()),
@@ -22909,7 +22909,7 @@ fn call_media_gate_open(state: &AppState) -> bool {
     };
     let one_to_one_flowing = call_guard
         .as_ref()
-        .filter(CallSession::is_live)
+        .filter(|call| call.is_live())
         .is_some_and(CallSession::media_flowing);
     let group_flowing = group_guard.local_capture_flowing();
     media_gate_verdict(one_to_one_flowing, group_flowing)
@@ -22963,7 +22963,7 @@ fn replay_pending_in_call(state: &Arc<AppState>, recipient: Option<&str>) {
     if let Some(id) = state.call.lock().ok().and_then(|guard| {
         guard
             .as_ref()
-            .filter(CallSession::is_live)
+            .filter(|call| call.is_live())
             .map(|call| call.id)
     }) {
         live_call_ids.push(id);
@@ -23020,7 +23020,7 @@ fn track_pending_in_call(
         .call
         .lock()
         .ok()
-        .and_then(|guard| guard.as_ref().filter(CallSession::is_live).map(|c| c.id))
+        .and_then(|guard| guard.as_ref().filter(|call| call.is_live()).map(|c| c.id))
         .or_else(|| {
             state.group_call.lock().ok().and_then(|m| {
                 m.session()
@@ -23798,7 +23798,7 @@ fn announce_media_state(state: &Arc<AppState>, muted: bool, video_on: Option<boo
         guard.as_ref().and_then(|guard| {
             guard
                 .as_ref()
-                .filter(CallSession::is_live) // slice7:
+                .filter(|call| call.is_live()) // slice7:
                 .map(|call| {
                     (
                         call.peer_id.clone(),
@@ -37251,7 +37251,7 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         let report = state_clone.call_diagnostics.lock().ok().and_then(|guard| {
             guard
                 .as_ref()
-                .filter(call_diagnostics_app::CallDiag::should_show)
+                .filter(|diag| diag.should_show())
                 .map(|diag| diag.report_text(is_bn(&state_clone)))
         });
         // slice12: AAudio voice-config readback (granted
