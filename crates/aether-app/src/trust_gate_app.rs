@@ -239,13 +239,19 @@ fn level_from(
         }
         Some(ContactState::PendingIncoming | ContactState::PendingOutgoing) => TrustLevel::Pending,
         Some(ContactState::Blocked) => TrustLevel::Blocked,
-        Some(ContactState::Declined) | None => match recorded {
+        Some(ContactState::Declined) | None => {
             // A trust record alone (e.g. synced from an own
             // device before the contact entry lands) still
             // counts; Unknown/Pending pass through.
-            TrustLevel::Tofu | TrustLevel::Verified | TrustLevel::Pending => recorded,
-            _ => TrustLevel::Unknown,
-        },
+            if matches!(
+                recorded,
+                TrustLevel::Tofu | TrustLevel::Verified | TrustLevel::Pending
+            ) {
+                recorded
+            } else {
+                TrustLevel::Unknown
+            }
+        }
     }
 }
 
@@ -491,7 +497,7 @@ use aether_messaging::trust::{CredentialStatus, DeviceCredential, GroupMemberGat
 pub const REVOCATION_CACHE_KEY: &str = "revocation_cache_v1";
 /// Encrypted `app_state` key for own device credentials.
 pub const CREDENTIALS_KEY: &str = "device_credentials_v1";
-/// Custom frame kind for own-device trust sync.
+// Custom frame kind for own-device trust sync.
 
 static STATE_WEAK: OnceLock<Mutex<Option<Weak<AppState>>>> = OnceLock::new();
 static LAST_TICK_MILLIS: AtomicU64 = AtomicU64::new(0);
@@ -613,7 +619,7 @@ pub fn inbound_device_banned(state: &AppState, peer_id: &str) -> bool {
     false
 }
 
-/// urgent-rx-p15: verdict for a frame-less IdentityKem
+/// urgent-rx-p15: verdict for a frame-less `IdentityKem`
 /// Initiate deposit (glare back-deposit shape: handshake
 /// only, no contact frame). `Hold` = do not process the
 /// handshake, do not record the deposit processed; retry
@@ -646,11 +652,13 @@ pub fn frameless_initiate_consent(
     canonical_state: Option<ContactState>,
     raw_state: Option<ContactState>,
 ) -> FramelessInitiateGate {
-    match canonical_state.or(raw_state) {
-        Some(ContactState::PendingOutgoing | ContactState::Accepted) => {
-            FramelessInitiateGate::Process
-        }
-        _ => FramelessInitiateGate::Hold,
+    if matches!(
+        canonical_state.or(raw_state),
+        Some(ContactState::PendingOutgoing | ContactState::Accepted)
+    ) {
+        FramelessInitiateGate::Process
+    } else {
+        FramelessInitiateGate::Hold
     }
 }
 
@@ -1097,24 +1105,22 @@ fn merge_own_revocation_entries(
 /// calls (no per-publish timestamp churn / seq bumps).
 fn own_revocation_entries(state: &AppState, now_millis: u64) -> Vec<RevokedEntry> {
     let current: std::collections::BTreeSet<String> = crate::linked_devices_app::load_book(state)
-        .map(|book| {
+        .map_or_default(|book| {
             book.list
                 .devices
                 .iter()
                 .map(|d| d.device_id.clone())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let trust_tombstones: BTreeMap<String, u64> = load_book(state)
         .get(&state.local_peer_id)
-        .map(|record| {
+        .map_or_default(|record| {
             record
                 .revoked_devices
                 .iter()
                 .map(|(id, revoked)| (id.clone(), revoked.revoked_at_millis))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let linked_seqs = crate::linked_devices_app::revoked_device_seqs(state);
     let linked: std::collections::BTreeSet<String> = linked_seqs.keys().cloned().collect();
     let entries = merge_own_revocation_entries(&trust_tombstones, &linked, &current, now_millis);
@@ -1134,7 +1140,7 @@ fn own_revocation_entries(state: &AppState, now_millis: u64) -> Vec<RevokedEntry
         with_book(state, |book| {
             for (device_id, seq, revoked_at) in &materialised {
                 book.record_revoked_device(
-                    &state.local_peer_id.clone(),
+                    &state.local_peer_id,
                     device_id,
                     *seq,
                     *revoked_at,
@@ -1172,7 +1178,7 @@ fn own_revocation_seq(state: &AppState, entries: &[RevokedEntry]) -> u64 {
 /// Publish our own revocation list (primary only): entry
 /// union above, dedicated monotonic sequence, hidden gate
 /// (Change allowed / Refresh gated), refresh cadence from
-/// the DeviceRevocation value policy.
+/// the `DeviceRevocation` value policy.
 async fn publish_own_revocation(state: &Arc<AppState>) {
     let Some(book) = crate::linked_devices_app::load_book(state) else {
         return;
@@ -1276,7 +1282,7 @@ pub fn note_own_device_revoked(state: &AppState, device_id: &str) {
         .map(|e| (e.device_id.clone(), e.revoked_at_millis))
         .collect();
     with_book(state, |book| {
-        book.apply_revocation_list(&state.local_peer_id.clone(), seq, &pairs, now);
+        book.apply_revocation_list(&state.local_peer_id, seq, &pairs, now);
     });
     LAST_PUBLISH_MILLIS.store(0, Ordering::SeqCst);
     // slice2: revoked own device refused at accept at once.
@@ -1346,7 +1352,7 @@ pub fn renew_due_credentials(state: &AppState) -> usize {
         if let Some(credential) = fresh {
             with_book(state, |trust| {
                 trust.note_device_credential(
-                    &state.local_peer_id.clone(),
+                    &state.local_peer_id,
                     &device.device_id,
                     credential.window(),
                     now,
@@ -2182,7 +2188,7 @@ mod slice4_completion_tests {
             primary_only_target("bob", "bob", &["bob".to_string(), "tablet".to_string()]),
             vec!["bob".to_string()]
         );
-        assert!(primary_only_target("tablet", "bob", &[]).is_empty());
+        assert_eq!(primary_only_target("tablet", "bob", &[]).len(), 0);
     }
 }
 
@@ -2277,7 +2283,7 @@ mod row_labels_snapshot_tests {
             state.local_peer_id.as_str(),
         ]
         .iter()
-        .map(|peer| peer.to_string())
+        .map(ToString::to_string)
         .collect();
         for bn in [false, true] {
             let snapshot = row_labels(&state, &peers, bn);

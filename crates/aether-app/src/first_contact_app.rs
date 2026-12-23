@@ -64,10 +64,10 @@ const APP_STATE_PROCESSED: &str = "first_contact_processed";
 /// hours; the registry cadence keeps live copies without
 /// hammering the DHT with chunk puts.
 /// Inbox poll cadence (foreground/background/burst) lives in
-/// the FirstContactDeposit value policy; see
+/// the `FirstContactDeposit` value policy; see
 /// `poll_interval_millis`.
 /// Listen emulation: mainline DHT has no subscription push
-/// (OpenDHT `listen` has no BEP 44 equivalent), so a wake ping
+/// (`OpenDHT` `listen` has no BEP 44 equivalent), so a wake ping
 /// opens a bounded fast-poll burst — the deposit may still be
 /// propagating when the ping lands, and waiting out the 120 s
 /// background cadence would strand the contact request.
@@ -228,17 +228,17 @@ pub(crate) fn round_once(
     fc: &FirstContactState,
     store: &aether_p2p::SharedDhtStore,
 ) {
-    if round_start_decision(fc.round_running.swap(true, Ordering::SeqCst))
-        == RoundStart::CoalesceUrgent
-    {
-        fc.deposit_urgent.store(true, Ordering::SeqCst);
-        return;
-    }
     struct RoundGuard<'a>(&'a FirstContactState);
     impl Drop for RoundGuard<'_> {
         fn drop(&mut self) {
             self.0.round_running.store(false, Ordering::SeqCst);
         }
+    }
+    if round_start_decision(fc.round_running.swap(true, Ordering::SeqCst))
+        == RoundStart::CoalesceUrgent
+    {
+        fc.deposit_urgent.store(true, Ordering::SeqCst);
+        return;
     }
     let _guard = RoundGuard(fc);
     fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
@@ -433,17 +433,17 @@ fn load_membership_publish_state(state: &Arc<AppState>, fc: &FirstContactState) 
     (millis != 0).then(|| fc.last_published_membership_seq.load(Ordering::SeqCst))
 }
 
-/// Peers whose deposit handshake is pending *this boot*, with
-/// creation millis. The pending handshake itself is in-memory
-/// only, so a persisted deposit from a previous boot must never
-/// suppress direct initiation — it is recreated fresh instead.
-/// Suppression is also time-boxed (see [`deposit_active`]): a
-/// recipient who never answers must not block the direct path
-/// for the deposit's whole 7-day life.
+// Peers whose deposit handshake is pending *this boot*, with
+// creation millis. The pending handshake itself is in-memory
+// only, so a persisted deposit from a previous boot must never
+// suppress direct initiation — it is recreated fresh instead.
+// Suppression is also time-boxed (see `deposit_active`): a
+// recipient who never answers must not block the direct path
+// for the deposit's whole 7-day life.
 
-/// Peers whose deposit actually stored somewhere on the DHT at
-/// least once this boot. A deposit that stored nowhere must not
-/// suppress direct initiation.
+// Peers whose deposit actually stored somewhere on the DHT at
+// least once this boot. A deposit that stored nowhere must not
+// suppress direct initiation.
 
 /// How long a published deposit suppresses direct re-initiation
 /// while awaiting its Respond. Past this the direct path may
@@ -457,7 +457,6 @@ const DEPOSIT_SUPPRESS_MILLIS: u64 = 30 * 60 * 1000;
 /// device fingerprint)` pairs. This is what makes
 /// first-contact fan-out possible before any session (the
 /// session-carried signed list only arrives after contact).
-
 fn note_known_membership(
     fc: &FirstContactState,
     peer_id: &str,
@@ -553,10 +552,10 @@ pub(crate) fn deposit_suppression_retry_at(peer_id: &str) -> Option<u64> {
         .map(|since| since.saturating_add(DEPOSIT_SUPPRESS_MILLIS))
 }
 
-/// Record DEPOSIT_SUPPRESSED with retry_at at a site that
+/// Record `DEPOSIT_SUPPRESSED` with `retry_at` at a site that
 /// skipped direct initiation because a deposit owns the
 /// pending handshake — the chip then explains the paused
-/// dial instead of showing a stale DIAL_FAILED. Guarded in
+/// dial instead of showing a stale `DIAL_FAILED`. Guarded in
 /// `session_blocker_app`: suppression starts at creation,
 /// before any confirmed store, so it must never erase an
 /// exact stage (`DEPOSIT_PUT_FAILED`, `RECORD_NOT_FOUND`,
@@ -668,9 +667,9 @@ fn deposit_slot_for_attempt(base_slot: u8, attempt: u64) -> u8 {
     (base_slot % INBOX_SLOTS).wrapping_add(offset) % INBOX_SLOTS
 }
 
-/// Serializes load-modify-save of the deposits vec:
-/// concurrent keeper/ingest/create paths rewriting the
-/// whole vec lost each other's deposits.
+// Serializes load-modify-save of the deposits vec:
+// concurrent keeper/ingest/create paths rewriting the
+// whole vec lost each other's deposits.
 
 /// Load-modify-save under the vec lock; closure must not
 /// await (std lock, held briefly).
@@ -682,7 +681,7 @@ fn update_deposits(
     let _guard = fc
         .deposits_vec_lock
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut deposits = load_deposits(state);
     update(&mut deposits);
     save_deposits(state, &deposits);
@@ -752,7 +751,7 @@ fn record_processed(state: &AppState, fc: &FirstContactState, deposit_id_hex: &s
     let _guard = fc
         .processed_vec_lock
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = now_millis();
     let mut processed = load_processed(state);
     if processed.iter().any(|(id, _)| id == deposit_id_hex) {
@@ -771,7 +770,13 @@ fn record_processed(state: &AppState, fc: &FirstContactState, deposit_id_hex: &s
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -1028,7 +1033,7 @@ fn clear_create_attempt(fc: &FirstContactState, peer_id: &str) {
 }
 
 /// urgent-sender-finish2 pure: preliminary fan-out
-/// membership fetch cadence = the DeviceMembership class
+/// membership fetch cadence = the `DeviceMembership` class
 /// poll interval (30 min), stamped on attempt (success or
 /// failure), so a not-found membership is negative-cached
 /// instead of refetched every deposit round. The cached
@@ -1044,7 +1049,7 @@ fn prelim_membership_fetch_due(last_attempt_millis: Option<u64>, now_millis: u64
 /// stored nowhere after an earlier confirmed store does
 /// not make `DEPOSIT_PUT_FAILED` ("deposit not stored on
 /// DHT") true — the stored copy still awaits its
-/// Respond. Only a never-stored deposit is PUT_FAILED.
+/// Respond. Only a never-stored deposit is `PUT_FAILED`.
 fn republish_failure_stage(last_published_millis: u64) -> SessionBlocker {
     if last_published_millis > 0 {
         SessionBlocker::DepositWaitingResponse
@@ -1060,7 +1065,7 @@ fn republish_failure_stage(last_published_millis: u64) -> SessionBlocker {
 /// Only deposit-eligible members (pending-outgoing, or
 /// accepted-but-sessionless — the exact create-loop
 /// eligibility) are triggered: triggering an ineligible
-/// member would clear throttles / record DHT_OFF for a
+/// member would clear throttles / record `DHT_OFF` for a
 /// deposit that can never run. Deduped, never ourselves.
 fn queued_group_deposit_targets(
     recipients: &[String],
@@ -1152,7 +1157,8 @@ fn live_glare_marker_source_id(peer_id: &str, initiate_frame: &[u8]) -> String {
 /// re-send failure persists a marker — an apparently
 /// delivered Initiate that draws no Respond still relies
 /// on heal/retransmit, and with DHT off the marker waits
-/// for the keeper (chip says DHT_OFF, exact).
+/// for the keeper (chip says `DHT_OFF`, exact).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn persist_live_glare_back_deposit(
     state: &AppState,
     peer_id: &str,
@@ -1767,8 +1773,7 @@ async fn maybe_fetch_peer_memberships(
     let peers = state
         .contact_book
         .lock()
-        .map(|book| book.accepted_peers())
-        .unwrap_or_default();
+        .map_or_default(|book| book.accepted_peers());
     for peer_id in peers {
         if peer_id == state.local_peer_id {
             continue;
@@ -1966,7 +1971,7 @@ fn deposit_republish_due(
 
 /// Pure create-throttle decision: the timestamp is taken
 /// AFTER the identity-record fetch completes, so a
-/// NotFound/Invalid/TimedOut outcome retries in
+/// `NotFound`/Invalid/`TimedOut` outcome retries in
 /// [`DEPOSIT_CREATE_THROTTLE_MILLIS`], not 2 min after the
 /// attempt merely started.
 fn deposit_create_throttled(last_attempt_millis: Option<u64>, now_millis: u64) -> bool {
@@ -1994,7 +1999,7 @@ fn is_glare_back_deposit(deposit: &PendingDeposit) -> bool {
 
 /// Pure recreation eligibility: ordinary eligibility, plus
 /// a glare winner holding a persisted back-deposit while
-/// sessionless — including PendingIncoming / never-added
+/// sessionless — including `PendingIncoming` / never-added
 /// peers the ordinary create loop never recreates for, so
 /// age/restart retirement used to lose the deposit (and
 /// the session) forever. Blocked/declined ends it; a live
@@ -2035,7 +2040,7 @@ fn deposit_fingerprint(state: &AppState, peer_id: &str) -> Option<String> {
 /// username pin, exchanged identity), without healing.
 /// The chip checked the invite pin only, so a v1-invite
 /// peer whose identity had exchanged read
-/// DEPOSIT_NO_FINGERPRINT + fresh-invite CTA until the
+/// `DEPOSIT_NO_FINGERPRINT` + fresh-invite CTA until the
 /// first deposit round healed the pin — a false blocker.
 pub(crate) fn deposit_fingerprint_held(state: &AppState, peer_id: &str) -> bool {
     state.expected_fingerprint(peer_id).is_some()
@@ -2047,6 +2052,7 @@ pub(crate) fn deposit_fingerprint_held(state: &AppState, peer_id: &str) -> bool 
 /// no session. This is the path that unblocks the CGNAT pair:
 /// no dial, no volunteer — identity record fetch + sealed
 /// deposit on the public DHT.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn drive_pending_deposits(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -2376,11 +2382,12 @@ async fn drive_pending_deposits(
 /// handshake against the peer identity learned from its
 /// original deposit, sealed to that identity, contact
 /// frame only with real outgoing consent (never fabricated
-/// for PendingIncoming / never-added winners, and never
+/// for `PendingIncoming` / never-added winners, and never
 /// through `book.request`, which would accept-convert or
 /// create a pending-outgoing entry). The persisted marker
 /// is replaced only after the fresh payload seals, so a
 /// failure keeps recreation eligible next round.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn recreate_glare_deposit(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -2709,6 +2716,7 @@ async fn create_deposits_for_peer(
 
 /// Fetch the peer's identity record, initiate the handshake
 /// against its bundle, seal + publish the deposit.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn create_deposit(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -3151,7 +3159,7 @@ fn update_pending_responds(
     let _guard = fc
         .pending_responds_vec_lock
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut pending = load_pending_responds(state);
     update(&mut pending);
     save_pending_responds(state, &pending);
@@ -3390,8 +3398,10 @@ fn note_ingest_failure_in(
         while failures.len() >= MAX_INGEST_FAILURES {
             let Some(oldest) = failures
                 .iter()
-                .min_by(|(id_a, (_, last_a)), (id_b, (_, last_b))| {
-                    last_a.cmp(last_b).then_with(|| id_a.cmp(id_b))
+                .min_by(|(left_id, (_, left_last)), (right_id, (_, right_last))| {
+                    left_last
+                        .cmp(right_last)
+                        .then_with(|| left_id.cmp(right_id))
                 })
                 .map(|(id, _)| id.clone())
             else {
@@ -3664,6 +3674,7 @@ async fn ingest_deposit(
 /// Initiate deposit: accept the handshake (responder session
 /// installs), deposit the Respond back, surface the contact
 /// request through the normal contact gate.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn ingest_initiate(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -3935,11 +3946,11 @@ impl BackDepositOutcome {
 }
 
 /// urgent-rx-p13-surface pure processed decision:
-/// `back_stored || keeper_owns_source ||
-/// (ReplayConverged && has_session &&
-/// surfaced_or_terminal)`, and Transient never consumes
+/// `back_stored || keeper_owns_source`, or
+/// `ReplayConverged` with `has_session` and
+/// `surfaced_or_terminal`; Transient never consumes
 /// (the identical republish must retry).
-/// urgent-rx-p13-surface-fix: RespondCompleted is proven
+/// urgent-rx-p13-surface-fix: `RespondCompleted` is proven
 /// converged at the source — it is only produced when
 /// `complete_session` succeeded, so the session is
 /// installed and no reply is owed; the only thing that
@@ -3949,9 +3960,10 @@ impl BackDepositOutcome {
 /// key check (raw-or-canonical keying could read false
 /// for the just-installed session and strand the deposit
 /// in a retry loop whose re-ingest can only fail).
-/// PermanentInvalid alone never consumes either — the
+/// `PermanentInvalid` alone never consumes either — the
 /// sender's rotation, not a poison record, ends it.
 /// Full truth table unit-tested.
+#[expect(clippy::fn_params_excessive_bools)] // truth-table inputs, unit-tested exhaustively
 fn deposit_processed_decision(
     back_stored: bool,
     keeper_owns_source: bool,
@@ -4028,7 +4040,7 @@ fn contact_surfaced_or_terminal(
 /// identity, dedupes — that is the notify/resurrection
 /// suppression. Accepted still runs the gate so the
 /// Ignored heal re-sends a lost accept, and
-/// PendingOutgoing still runs it so the crossed accept
+/// `PendingOutgoing` still runs it so the crossed accept
 /// lands on the canonical entry; both outrank a spurious
 /// raw pending entry for the same request.
 fn surface_deduped(entries: &[Option<(ContactState, uuid::Uuid)>], request_id: uuid::Uuid) -> bool {
@@ -4058,8 +4070,8 @@ fn surface_deduped(entries: &[Option<(ContactState, uuid::Uuid)>], request_id: u
 /// (`surface_deduped` over device + identity entries) —
 /// the raw-only check created a spurious sibling-device
 /// entry + notification beside a canonical
-/// Accepted/PendingIncoming, lost a canonical
-/// PendingOutgoing crossed accept, and resurrected a
+/// Accepted/`PendingIncoming`, lost a canonical
+/// `PendingOutgoing` crossed accept, and resurrected a
 /// canonical Declined. The gate itself now transitions
 /// the canonical entry (`handle_frame` ->
 /// `apply_remote_frame_canonical`). Returns
@@ -4079,19 +4091,15 @@ fn surface_contact_request(
             .map(|id| book.get(id).map(|entry| (entry.state, entry.request_id)));
         surface_deduped(&entries, frame.request_id)
     });
-    if deduped {
-        // Re-notify (rate-limited): first post may have been
-        // dropped by permission/channel; retransmit heals it.
-        if crate::contact_presence::duplicate_frame_gate(
+    // Re-notify (rate-limited): first post may have been
+    // dropped by permission/channel; retransmit heals it.
+    if deduped
+        && crate::contact_presence::duplicate_frame_gate(
             &format!("renotify|{canonical}"),
             crate::now_millis(),
-        ) {
-            crate::contact_presence::notify_contact_request(
-                state,
-                &canonical,
-                frame.conversation_id,
-            );
-        }
+        )
+    {
+        crate::contact_presence::notify_contact_request(state, &canonical, frame.conversation_id);
     }
     if !deduped && let Ok(custom) = frame.to_custom_frame() {
         match weak {
@@ -4116,6 +4124,7 @@ fn surface_contact_request(
 /// publish await (keeper owns it), and any older pending
 /// Respond this replaces has its orphaned source recorded
 /// processed with a log.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn deposit_respond(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -4276,6 +4285,7 @@ fn replace_pending_respond(
 /// as a pending deposit so the keeper republishes it and
 /// age-limited recreation rotates it; returns the typed
 /// [`BackDepositOutcome`] (urgent-rx-p13-surface).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn deposit_glare_initiate(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -4759,7 +4769,7 @@ mod tests {
     /// canonical-aware and only suppresses the notify for
     /// an already-pending/terminal exact request. Accepted
     /// still runs the gate (Ignored heal re-sends the lost
-    /// accept) and PendingOutgoing still runs it (crossed
+    /// accept) and `PendingOutgoing` still runs it (crossed
     /// accept), even when a spurious raw device entry for
     /// the same request also exists.
     #[test]
@@ -4817,8 +4827,8 @@ mod tests {
     }
 
     /// urgent-rx-p13-surface-fix P2: full processed-decision
-    /// truth table. RespondCompleted proves the session
-    /// (complete_session succeeded; no reply owed), so it
+    /// truth table. `RespondCompleted` proves the session
+    /// (`complete_session` succeeded; no reply owed), so it
     /// consumes exactly when the request surfaced/terminal
     /// — `has_session` (keyed raw-or-canonical) must not
     /// strand it in a retry loop — and never when the
@@ -4907,7 +4917,7 @@ mod tests {
             now - DEPOSIT_TTL_MILLIS - 25 * 60 * 60 * 1000,
         )];
         assert_eq!(prune_processed(&mut processed, now), 0);
-        assert!(processed.is_empty());
+        assert_eq!(processed, Vec::<(String, u64)>::new());
         // Hard cap: bounded even under a young-id flood,
         // evicting oldest and reporting the young eviction.
         let mut processed: Vec<(String, u64)> = (0..=MAX_PROCESSED_DEPOSITS_HARD)
@@ -4960,7 +4970,10 @@ mod tests {
         );
         // Replacing with no prior keeper orphans nothing.
         let mut empty: Vec<PendingRespond> = Vec::new();
-        assert!(replace_pending_respond(&mut empty, respond("peer", "src", "00")).is_empty());
+        assert_eq!(
+            replace_pending_respond(&mut empty, respond("peer", "src", "00")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -5200,13 +5213,13 @@ mod tests {
         // precede identity/membership maintenance (the
         // starvation fix); deposits still before maintenance.
         assert_eq!(ROUND_ORDER[0], "inbox_poll");
-        let pos = |step: &str| ROUND_ORDER.iter().position(|s| *s == step).unwrap();
-        assert!(pos("inbox_poll") < pos("deposits"));
-        assert!(pos("pending_responds") < pos("deposits"));
-        assert!(pos("deposits") < pos("identity_record"));
-        assert!(pos("deposits") < pos("membership_publish"));
-        assert!(pos("deposits") < pos("membership_fetch"));
-        assert!(pos("deposits") < pos("channel_descriptors"));
+        let normal_pos = |step: &str| ROUND_ORDER.iter().position(|s| *s == step).unwrap();
+        assert!(normal_pos("inbox_poll") < pos("deposits"));
+        assert!(normal_pos("pending_responds") < pos("deposits"));
+        assert!(normal_pos("deposits") < pos("identity_record"));
+        assert!(normal_pos("deposits") < pos("membership_publish"));
+        assert!(normal_pos("deposits") < pos("membership_fetch"));
+        assert!(normal_pos("deposits") < pos("channel_descriptors"));
         assert_eq!(ROUND_ORDER.len(), 7);
         assert_eq!(ROUND_ORDER[6], "channel_descriptors");
         // Urgent rounds deposit FIRST: the event (add
@@ -5214,10 +5227,10 @@ mod tests {
         // re-flag) must not queue behind poll/respond.
         assert_eq!(round_order(true)[0], "deposits");
         assert_eq!(round_order(false), &ROUND_ORDER);
-        let upos = |step: &str| URGENT_ROUND_ORDER.iter().position(|s| *s == step).unwrap();
-        assert!(upos("deposits") < upos("inbox_poll"));
-        assert!(upos("deposits") < upos("pending_responds"));
-        assert!(upos("pending_responds") < upos("identity_record"));
+        let urgent_pos = |step: &str| URGENT_ROUND_ORDER.iter().position(|s| *s == step).unwrap();
+        assert!(urgent_pos("deposits") < upos("inbox_poll"));
+        assert!(urgent_pos("deposits") < upos("pending_responds"));
+        assert!(urgent_pos("pending_responds") < upos("identity_record"));
         assert_eq!(URGENT_ROUND_ORDER.len(), 7);
         assert_eq!(URGENT_ROUND_ORDER[6], "channel_descriptors");
     }

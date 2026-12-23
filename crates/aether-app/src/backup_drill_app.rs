@@ -16,6 +16,7 @@
 //! and the registration-lock gate are never touched: a drill
 //! is not a restore and must not burn a PIN attempt.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -250,23 +251,25 @@ pub(crate) fn drill_report_line(report: &DrillReport, bn: bool) -> String {
     // and the byte count is what the scratch tree held.
     let media_bytes = crate::backup_stream_app::format_bytes(report.media_bytes_on_disk);
     if bn {
-        line.push_str(&format!(
+        let _ = write!(
+            line,
             " ফরম্যাট: {} · ডিস্কে মিডিয়া {media_bytes}।",
             if report.streaming {
                 "স্ট্রিমিং v4"
             } else {
                 "লিগ্যাসি v1–v3"
             }
-        ));
+        );
     } else {
-        line.push_str(&format!(
+        let _ = write!(
+            line,
             " Format: {} · media on disk {media_bytes}.",
             if report.streaming {
                 "streaming v4"
             } else {
                 "legacy v1–v3"
             }
-        ));
+        );
     }
     if !report.counts_match() {
         line.push_str(if bn {

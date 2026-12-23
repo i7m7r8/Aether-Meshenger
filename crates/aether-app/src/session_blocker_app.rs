@@ -107,7 +107,7 @@ pub(crate) enum SessionBlocker {
     /// candidate/volunteer counts via [`record_relay`]
     /// (urgent-sender-finish2: the dedicated
     /// `record_relay_no_candidate` wrapper here had zero
-    /// production callers — relay_forward routes through
+    /// production callers — `relay_forward` routes through
     /// `record_refusal` -> `record_relay` — so the dead
     /// wrapper was removed, not left as a fake contract),
     /// so the chip shows whether the swarm is empty or
@@ -122,7 +122,7 @@ pub(crate) enum SessionBlocker {
     /// A volunteer rejected the bind (capacity/consent/
     /// audience/declined/cooldown/invalid session).
     RelayBindRejected,
-    /// Volunteer rejected with TargetOffline: the peer has
+    /// Volunteer rejected with `TargetOffline`: the peer has
     /// no live presence registration at that volunteer.
     /// Distinct from a dead volunteer — no relay cooldown,
     /// re-drive through other volunteers / discovery.
@@ -196,7 +196,7 @@ pub(crate) enum SessionBlocker {
     /// (DHT off / no fingerprint derive their own codes). Recorded at the skip site when known;
     /// otherwise the chip derives it from observed facts
     /// (fingerprint present, deposit not active, nothing
-    /// recorded) rather than showing DIAL_FAILED alone.
+    /// recorded) rather than showing `DIAL_FAILED` alone.
     DepositUnpublished,
     /// urgent-sender-finish2: DHT discovery is off in
     /// Settings, so no deposit fetch/publish was even
@@ -266,7 +266,7 @@ impl SessionBlocker {
     /// their own slot: a later generic dial failure or
     /// deposit stage must never overwrite the exact relay
     /// refusal (the previous single-slot design lost it
-    /// the moment the caller recorded DIAL_FAILED).
+    /// the moment the caller recorded `DIAL_FAILED`).
     pub(crate) const fn is_relay_stage(self) -> bool {
         matches!(
             self,
@@ -290,7 +290,7 @@ impl SessionBlocker {
 
     /// slice15: the typed cause behind this blocker. The
     /// retry chip and error surfaces render from the
-    /// UiError arms (code + retryable + action + EN/BN),
+    /// `UiError` arms (code + retryable + action + EN/BN),
     /// not from string matching.
     pub(crate) const fn to_ui_error(self) -> UiError {
         match self {
@@ -326,7 +326,7 @@ impl SessionBlocker {
     }
 
     /// Short human explanation, EN/BN (delegates to the
-    /// typed UiError arms; one source of truth).
+    /// typed `UiError` arms; one source of truth).
     pub(crate) fn explain(self, bn: bool) -> String {
         // UiError::message returns Cow<'_, str> borrowed from
         // the temporary UiError, so it cannot be returned as
@@ -723,9 +723,9 @@ const PUBLISHING_STALE_MILLIS: u64 = 30 * 60 * 1_000;
 /// - `DEPOSIT_UNPUBLISHED` / ineligible recordings while a
 ///   deposit is in fact active (pending, dial paused);
 /// - stale `DEPOSIT_PUBLISHING` (see above).
-/// `DEPOSIT_WAITING_RESPONSE` is exempt: a copy stored on
-/// the DHT stays stored whatever local fingerprint/DHT
-/// settings do afterwards, and its age is shown.
+///   `DEPOSIT_WAITING_RESPONSE` is exempt: a copy stored on
+///   the DHT stays stored whatever local fingerprint/DHT
+///   settings do afterwards, and its age is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Derived {
     Recorded(Recorded),
@@ -845,10 +845,10 @@ fn render_primary(recorded: Recorded, now: u64, bn: bool) -> String {
         out.push_str(" · ");
         out.push_str(&relay_counts_label(counts, bn));
     }
-    out.push_str(&format!(
-        " ({})",
-        age_label(now.saturating_sub(recorded.at), bn)
-    ));
+    {
+        use std::fmt::Write as _;
+        let _ = write!(out, " ({})", age_label(now.saturating_sub(recorded.at), bn));
+    }
     if let Some(retry_at) = recorded.retry_at {
         out.push_str(" · ");
         out.push_str(&retry_label(retry_at, now, bn));
@@ -899,29 +899,43 @@ fn suffix_observed(
         session,
         recorded_deposit,
         None,
-        deposit_active,
-        has_fingerprint,
-        true,
+        DepositFacts {
+            deposit_active,
+            has_fingerprint,
+            dht_enabled: true,
+        },
         now,
         bn,
     )
 }
 
+/// Observed deposit facts for [`suffix_all`]: bundled
+/// so the pure chip selection takes one facts value
+/// instead of loose bools.
+#[derive(Clone, Copy)]
+struct DepositFacts {
+    deposit_active: bool,
+    has_fingerprint: bool,
+    dht_enabled: bool,
+}
+
 /// Pure chip suffix from all three slots. Priority:
-/// NODE_DOWN > deposit > session > relay for primary;
+/// `NODE_DOWN` > deposit > session > relay for primary;
 /// every other recorded stage rides compact — no slot
 /// overwrites or hides another.
-#[expect(clippy::too_many_arguments)]
 fn suffix_all(
     session: Option<Recorded>,
     recorded_deposit: Option<Recorded>,
     relay: Option<Recorded>,
-    deposit_active: bool,
-    has_fingerprint: bool,
-    dht_enabled: bool,
+    facts: DepositFacts,
     now: u64,
     bn: bool,
 ) -> String {
+    let DepositFacts {
+        deposit_active,
+        has_fingerprint,
+        dht_enabled,
+    } = facts;
     let deposit = derive_deposit(
         session,
         recorded_deposit,
@@ -1004,6 +1018,7 @@ fn suffix_all(
 /// and `has_fingerprint` (invite fingerprint held). This
 /// is the no-session chip path: `DIAL_FAILED` alone is
 /// never shown while the deposit stage explains more.
+#[expect(clippy::fn_params_excessive_bools)] // caller contract in retry_chip_app; facts bundled internally
 pub(crate) fn chip_suffix_observed(
     peer_id: &str,
     bn: bool,
@@ -1024,9 +1039,11 @@ pub(crate) fn chip_suffix_observed(
         session,
         deposit,
         relay,
-        deposit_active,
-        has_fingerprint,
-        dht_enabled,
+        DepositFacts {
+            deposit_active,
+            has_fingerprint,
+            dht_enabled,
+        },
         now_millis(),
         bn,
     )
@@ -1093,7 +1110,7 @@ mod tests {
     #[test]
     fn codes_are_stable_and_explained_in_both_languages() {
         for blocker in ALL {
-            assert!(!blocker.code().is_empty());
+            assert_ne!(blocker.code(), "");
             assert!(
                 blocker
                     .code()
@@ -1102,8 +1119,8 @@ mod tests {
             );
             // Code shown verbatim equals the typed cause.
             assert_eq!(blocker.code(), blocker.to_ui_error().code().as_ref());
-            assert!(!blocker.explain(false).is_empty());
-            assert!(!blocker.explain(true).is_empty());
+            assert_ne!(blocker.explain(false), "");
+            assert_ne!(blocker.explain(true), "");
             assert_ne!(blocker.explain(false), blocker.explain(true));
         }
         // Exact contract codes (sender/receiver record
@@ -1663,7 +1680,18 @@ mod tests {
     fn dht_off_observed_truth_both_directions() {
         let at = 1_000_000;
         let suffix_dht = |recorded, active, fp, dht_on| {
-            suffix_all(None, recorded, None, active, fp, dht_on, at + 9_000, false)
+            suffix_all(
+                None,
+                recorded,
+                None,
+                DepositFacts {
+                    deposit_active: active,
+                    has_fingerprint: fp,
+                    dht_enabled: dht_on,
+                },
+                at + 9_000,
+                false,
+            )
         };
         // Nothing recorded + DHT off: exact root cause,
         // not a bare DEPOSIT_UNPUBLISHED.
@@ -1705,7 +1733,18 @@ mod tests {
         );
         // BN exact text for the derived stage.
         assert_eq!(
-            suffix_all(None, None, None, false, true, false, at, true),
+            suffix_all(
+                None,
+                None,
+                None,
+                DepositFacts {
+                    deposit_active: false,
+                    has_fingerprint: true,
+                    dht_enabled: false,
+                },
+                at,
+                true,
+            ),
             "DHT_OFF — Settings-এ DHT discovery বন্ধ"
         );
     }

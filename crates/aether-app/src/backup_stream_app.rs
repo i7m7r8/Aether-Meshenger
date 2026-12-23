@@ -67,7 +67,7 @@ use crate::{
 /// loudly rather than restore wrong data.
 pub(crate) const MAGIC: &[u8; 16] = b"AETHER-BACKUP-V4";
 /// V5: identical stream, but the passphrase key uses the
-/// strong Argon2id profile (64 MiB, t=3) instead of the
+/// strong Argon2id profile (64 `MiB`, t=3) instead of the
 /// OWASP-minimum profile v4 inherited from `derive_store_key`.
 /// New exports are always v5; v4 files stay readable.
 pub(crate) const MAGIC_V5: &[u8; 16] = b"AETHER-BACKUP-V5";
@@ -126,7 +126,7 @@ fn chunk_aad(magic: &[u8; 16], salt: &[u8; 16], seq: u64, is_final: bool) -> Vec
     aad
 }
 
-/// Plaintext writer that seals 256 KiB chunks as they fill.
+/// Plaintext writer that seals 256 `KiB` chunks as they fill.
 struct ChunkWriter<W: Write> {
     inner: W,
     key: zeroize::Zeroizing<[u8; 32]>,
@@ -361,7 +361,7 @@ fn write_record<W: Write>(writer: &mut W, record_type: u8, payload: &[u8]) -> an
 /// Export a v4 streaming backup to any writer (file, in tests a
 /// `Vec`). Media files are hash-verified streaming before they
 /// are embedded (missing/mismatched files are skipped and
-/// logged, never faked), then copied through a 64 KiB buffer
+/// logged, never faked), then copied through a 64 `KiB` buffer
 /// with a second hash pass over the copied bytes so a file
 /// changing mid-export fails the export instead of embedding
 /// bytes that do not match their hash.
@@ -1474,6 +1474,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // export + legacy-import filter proof in one fixture
     fn archive_filter_export_and_old_archive_import() {
         // Export: device-bound rows/fields never enter the
         // stream. Import of a hand-built pre-filter archive:
@@ -1794,7 +1795,7 @@ mod tests {
         let mut short = Cursor::new(vec![1u8, 2, 3]);
         assert!(read_payload(&mut short, u64::MAX).is_err());
         let mut exact = Cursor::new(vec![1u8, 2, 3]);
-        assert_eq!(&*read_payload(&mut exact, 3).unwrap(), &[1, 2, 3]);
+        assert_eq!(read_payload(&mut exact, 3).unwrap(), [1, 2, 3]);
     }
 
     #[test]

@@ -170,7 +170,7 @@ const FAST_POLL_MILLIS: u64 = 4_000;
 /// round can finish instantly (no DHT client yet, no
 /// session peers, every slot read refused locally), and
 /// wake sources are not rate-limited by the cadence:
-/// push WakeFetch spam, a flapping foreground signal, or
+/// push `WakeFetch` spam, a flapping foreground signal, or
 /// a network-change storm each re-arm `WAKE_PENDING` /
 /// `wake_poll`, so the rerun loop re-fetched back-to-back
 /// with no wait at all — a pure CPU (and, when a client
@@ -241,9 +241,10 @@ const ACK_CONCURRENCY: usize = 16;
 /// (peer, epoch, slot, message id). Memory-only by
 /// design: process death mid-ack leaves the manifest
 /// live and the next poll's dedupe branch re-acks.
-fn acks_in_flight() -> &'static Mutex<HashSet<(String, String, u64, u8, Uuid)>> {
-    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<(String, String, u64, u8, Uuid)>>> =
-        std::sync::OnceLock::new();
+type AckClaim = (String, String, u64, u8, Uuid);
+
+fn acks_in_flight() -> &'static Mutex<HashSet<AckClaim>> {
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<AckClaim>>> = std::sync::OnceLock::new();
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
@@ -601,8 +602,7 @@ async fn publish_queued_inner(
         .get_message(&message.id.to_string())
         .ok()
         .flatten()
-        .map(|record| record.kind.clone())
-        .unwrap_or_default();
+        .map_or_default(|record| record.kind.clone());
     if transfer_offer_app::any_held(state, message.id)
         || transfer_offer_app::outgoing_paused(state, message.id)
         || !transfer_offer_app::outgoing_bytes_allowed(state, peer_id, message.id, &record_kind)
@@ -755,7 +755,7 @@ async fn publish_queued_inner(
     match publish_payload_streaming(
         &*dht,
         MailboxStreamingDeposit {
-            secret: &*secret,
+            secret: &secret,
             from_peer: &state.local_peer_id,
             to_peer: peer_id,
             slot,
@@ -1210,7 +1210,7 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore
             let _permit = semaphore.acquire_owned().await.ok()?;
             let slot_state = read_manifest_slot(
                 &*dht,
-                &*secret,
+                &secret,
                 &local,
                 &entry.to_peer,
                 entry.epoch,
@@ -1284,7 +1284,7 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore
         );
         match read_manifest_slot(
             dht,
-            &*secret,
+            &secret,
             &state.local_peer_id,
             &peer_id,
             epoch,
@@ -1324,7 +1324,7 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore
         };
         let outcome = ensure_seeded(
             dht,
-            &*secret,
+            &secret,
             &state.local_peer_id,
             &mut book.entries[outbox_index],
             &mut seed_entries[seed_index],
@@ -1349,6 +1349,24 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore
 
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore) -> usize {
+    struct SlotHit {
+        order: usize,
+        peer: String,
+        secret: [u8; 32],
+        epoch: u64,
+        slot: u8,
+        manifest: MailboxManifest,
+    }
+    enum SlotAction {
+        Media(
+            SlotHit,
+            Option<std::result::Result<std::path::PathBuf, IngestOutcome>>,
+        ),
+        Payload(
+            SlotHit,
+            Option<std::result::Result<Option<Vec<u8>>, String>>,
+        ),
+    }
     let now = now_millis();
     let epoch = mailbox_epoch(now);
     let mut inbox = load_inbox(state);
@@ -1363,14 +1381,6 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
     // is where mailbox latency actually lived. Phase 2
     // (ingest + ack) stays serial in the original
     // peer/epoch/slot order: ingest mutates session/store.
-    struct SlotHit {
-        order: usize,
-        peer: String,
-        secret: [u8; 32],
-        epoch: u64,
-        slot: u8,
-        manifest: MailboxManifest,
-    }
     let semaphore = Arc::new(tokio::sync::Semaphore::new(SLOT_READ_CONCURRENCY));
     let mut joins = tokio::task::JoinSet::new();
     let mut order = 0usize;
@@ -1389,7 +1399,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                     let _permit = semaphore.acquire_owned().await.ok()?;
                     let slot_state = read_manifest_slot(
                         &*dht,
-                        &*secret,
+                        &secret,
                         &peer,
                         &local,
                         check_epoch,
@@ -1398,16 +1408,17 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                         LOOKUP_TIMEOUT,
                     )
                     .await;
-                    match slot_state {
-                        ManifestSlotState::Manifest(manifest) => Some(SlotHit {
+                    if let ManifestSlotState::Manifest(manifest) = slot_state {
+                        Some(SlotHit {
                             order,
                             peer,
                             secret: *secret,
                             epoch: check_epoch,
                             slot,
                             manifest,
-                        }),
-                        _ => None,
+                        })
+                    } else {
+                        None
                     }
                 });
                 order += 1;
@@ -1461,16 +1472,6 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
     // `fetch_payload_to_writer`) — only finalize/ingest
     // stays serial in phase 2b, so a large media deposit
     // no longer blocks ingest of every later message.
-    enum SlotAction {
-        Media(
-            SlotHit,
-            Option<std::result::Result<std::path::PathBuf, IngestOutcome>>,
-        ),
-        Payload(
-            SlotHit,
-            Option<std::result::Result<Option<Vec<u8>>, String>>,
-        ),
-    }
     let fetch_semaphore = Arc::new(tokio::sync::Semaphore::new(PAYLOAD_FETCH_CONCURRENCY));
     let byte_semaphore = Arc::new(tokio::sync::Semaphore::new(PAYLOAD_FETCH_BUDGET_KIB));
     let media_semaphore = Arc::new(tokio::sync::Semaphore::new(MEDIA_FETCH_CONCURRENCY));
@@ -1792,6 +1793,7 @@ enum IngestOutcome {
     Retry,
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive ingest dispatch
 fn ingest(
     state: &Arc<AppState>,
     peer: &str,
@@ -1907,12 +1909,14 @@ fn ingest(
                 warn!("dht mailbox key-rotation payload from {peer} is malformed or non-gossip");
                 return IngestOutcome::Refused;
             };
-            match key_rotation_app::handle_frame_outcome(state, peer, &frame) {
-                key_rotation_app::GossipOutcome::Landed => {
-                    info!("dht mailbox key-rotation gossip from {peer} applied");
-                    IngestOutcome::Landed
-                }
-                _ => IngestOutcome::Refused,
+            if matches!(
+                key_rotation_app::handle_frame_outcome(state, peer, &frame),
+                key_rotation_app::GossipOutcome::Landed
+            ) {
+                info!("dht mailbox key-rotation gossip from {peer} applied");
+                IngestOutcome::Landed
+            } else {
+                IngestOutcome::Refused
             }
         }
         MailboxPayloadKind::LeaveFrame => {
@@ -2610,7 +2614,7 @@ async fn publish_and_register_deposit(
     let (receipt, seq, published_millis, expires_millis) = match publish_payload_streaming(
         dht,
         MailboxStreamingDeposit {
-            secret: &*secret,
+            secret: &secret,
             from_peer: &state.local_peer_id,
             to_peer: recipient,
             slot,

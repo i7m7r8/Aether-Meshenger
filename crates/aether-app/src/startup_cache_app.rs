@@ -34,6 +34,7 @@ const CACHE_KEY: &str = "chat_list_cache_v1";
 /// One cached chat row: exactly the fields the list paints,
 /// minus presence/typing (never cached — see module docs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools)] // serde mirror of the painted chat row; schema is persisted
 struct CachedChat {
     id: String,
     name: String,
@@ -183,7 +184,9 @@ pub(crate) fn load_cached(store: &aether_store::Store) -> CachedPaint {
     }
     CachedPaint {
         // white-default: explicit dark only; first frame white.
-        theme_dark: settings.as_ref().map(|s| s.theme_dark()),
+        theme_dark: settings
+            .as_ref()
+            .map(aether_store::SettingsRecord::theme_dark),
         display_name: settings.map(|s| s.display_name),
         cache,
     }

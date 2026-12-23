@@ -222,23 +222,23 @@ const MAX_CANDIDATES_PER_PEER: usize = 8;
 /// still trivial traffic — and halves the time until the
 /// last contact's presence is known.
 const REFRESH_CONCURRENCY: usize = 16;
-/// Peer candidate refresh cadence comes from the battery
-/// schedule (`NodeSchedule::candidate_refresh_interval`),
-/// decoupled from the announce cadence: announce runs on
-/// the battery schedule (5-30 min), and candidate refresh
-/// used to ride along with it — a peer whose IP/port
-/// churned (WiFi -> mobile data, CGNAT remap) left every
-/// queued message dialling its stale invite address for up
-/// to half an hour ("Online retry" forever) even though the
-/// peer was online and announcing fresh candidates. The
-/// fast round is 30 s (foreground / call / pending mail /
-/// unconstrained), which bounds how long a peer who just
-/// came online stays undiscovered; background saver /
-/// critical / metered stretch the round to minutes instead
-/// of paying three DHT lookups per contact every 30 s on a
-/// dying battery. Lookups are read-only `get_peers`, and
-/// repeat resolutions inside the window are served by the
-/// p2p lookup cache.
+// Peer candidate refresh cadence comes from the battery
+// schedule (`NodeSchedule::candidate_refresh_interval`),
+// decoupled from the announce cadence: announce runs on
+// the battery schedule (5-30 min), and candidate refresh
+// used to ride along with it — a peer whose IP/port
+// churned (WiFi -> mobile data, CGNAT remap) left every
+// queued message dialling its stale invite address for up
+// to half an hour ("Online retry" forever) even though the
+// peer was online and announcing fresh candidates. The
+// fast round is 30 s (foreground / call / pending mail /
+// unconstrained), which bounds how long a peer who just
+// came online stays undiscovered; background saver /
+// critical / metered stretch the round to minutes instead
+// of paying three DHT lookups per contact every 30 s on a
+// dying battery. Lookups are read-only `get_peers`, and
+// repeat resolutions inside the window are served by the
+// p2p lookup cache.
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BundleRequestFrame {
@@ -294,7 +294,7 @@ pub struct RendezvousState {
     /// A change (rename/delete/privacy) forces the next tick to
     /// publish the new claim or a tombstone for the old one.
     published_username: Option<String>,
-    /// slice1 (V4 P1): persisted published_username loaded
+    /// slice1 (V4 P1): persisted `published_username` loaded
     /// once, so hidden-at-restart still tombstones the
     /// claim a previous boot published.
     published_username_loaded: bool,
@@ -391,6 +391,7 @@ impl RendezvousState {
 /// `signed_prekey_id` is `None` only before the store is
 /// installed at startup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)] // independent status facts for Settings
 pub struct PrekeyStatus {
     pub signed_prekey_id: Option<u32>,
     pub signed_created_at_millis: u64,
@@ -553,12 +554,12 @@ pub fn status_text(state: &AppState) -> (String, String) {
     let username_en = username_age_mins.map_or_else(String::new, |mins| {
         format!("\nUsername claim last published {mins} minute(s) ago.")
     });
-    let username_bn = username_age_mins.map_or_else(String::new, |mins| {
+    let username_bangla = username_age_mins.map_or_else(String::new, |mins| {
         format!("\nব্যবহারকারীর নামের দাবি শেষ প্রকাশিত {mins} মিনিট আগে।")
     });
     (
         format!("{en}\nRendezvous: {rendezvous}{username_en}"),
-        format!("{bn}\nরঁদেভু: {rendezvous}{username_bn}"),
+        format!("{bn}\nরঁদেভু: {rendezvous}{username_bangla}"),
     )
 }
 
@@ -862,6 +863,7 @@ fn merge_refresh_peers(
 /// for known peers we have no live address for. No prekey
 /// advertisement is published: bundles move only over the
 /// live direct connection.
+#[expect(clippy::too_many_lines)] // one cohesive announce/refresh cycle
 pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     // Jittered per device, capped at the announce invariant:
     // +10% jitter must never stretch past 30 minutes.
@@ -1100,7 +1102,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                 // claimed published any more; a failed
                 // withdrawal keeps `published_username` set,
                 // so the next tick retries it.
-                let note = username_lifecycle(
+                let lifecycle_note = username_lifecycle(
                     &state,
                     &dht,
                     ports.first().copied().unwrap_or(0),
@@ -1114,7 +1116,8 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                     .rendezvous
                     .lock()
                     .is_ok_and(|guard| guard.published_username.is_none());
-                let status = format!("listen-only (hidden presence): announce gated; {note}");
+                let status =
+                    format!("listen-only (hidden presence): announce gated; {lifecycle_note}");
                 info!("rendezvous tick: {status}");
                 if let Ok(mut guard) = state.rendezvous.lock() {
                     guard.status = status;
@@ -1170,16 +1173,16 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                 while let Some(joined) = announces.join_next().await {
                     match joined {
                         Ok((purpose, results)) => {
-                            let mut purpose_ok = false;
+                            let mut any_port_stored = false;
                             for (port, result) in results {
                                 match result {
                                     Ok(epochs) => {
-                                        purpose_ok = true;
+                                        any_port_stored = true;
                                         if purpose == RendezvousPurpose::Presence {
                                             // dial-p0: bound+mapped both announced.
-                                            for announced in &ports {
-                                                if !announced_ports.contains(announced) {
-                                                    announced_ports.push(*announced);
+                                            for live_port in &ports {
+                                                if !announced_ports.contains(live_port) {
+                                                    announced_ports.push(*live_port);
                                                 }
                                             }
                                             let _ = port;
@@ -1195,7 +1198,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                                     }
                                 }
                             }
-                            if purpose_ok {
+                            if any_port_stored {
                                 purposes_ok += 1;
                             }
                         }
@@ -1210,18 +1213,16 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
                 // unset and re-ran the full announce set
                 // every retry spacing forever.
                 announce_ok = purposes_ok == 2;
-                if announce_ok {
-                    if let Ok(mut guard) = state.rendezvous.lock() {
-                        guard.last_announce_millis = now;
-                        guard.last_announced_ports = announced_ports;
-                        guard.last_success_millis = now_millis();
-                        // slice1: ledger records only stored
-                        // announces, judged by the announce
-                        // class's own refresh interval.
-                        guard
-                            .refresh_ledger
-                            .note_published(aether_p2p::DhtValueClass::RendezvousAnnounce, now);
-                    }
+                if announce_ok && let Ok(mut guard) = state.rendezvous.lock() {
+                    guard.last_announce_millis = now;
+                    guard.last_announced_ports = announced_ports;
+                    guard.last_success_millis = now_millis();
+                    // slice1: ledger records only stored
+                    // announces, judged by the announce
+                    // class's own refresh interval.
+                    guard
+                        .refresh_ledger
+                        .note_published(aether_p2p::DhtValueClass::RendezvousAnnounce, now);
                 }
                 notes.push(
                     username_lifecycle(
@@ -1544,20 +1545,18 @@ fn merged_candidate_addr(
     // address corroborate each other; known addresses are
     // Stored claims stamped old (age bucket last) so fresh
     // claims win without evicting the fallback set.
-    let known: Vec<aether_p2p::endpoints::ProvenancedCandidate> = existing
-        .map(|addr| {
-            addr.ip_addrs()
-                .copied()
-                .map(|a| {
-                    aether_p2p::endpoints::ProvenancedCandidate::new(
-                        a,
-                        aether_p2p::endpoints::CandidateProvenance::Stored,
-                        0, // dial-p0: unknown age, never synthetic
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let known: Vec<aether_p2p::endpoints::ProvenancedCandidate> = existing.map_or_default(|addr| {
+        addr.ip_addrs()
+            .copied()
+            .map(|a| {
+                aether_p2p::endpoints::ProvenancedCandidate::new(
+                    a,
+                    aether_p2p::endpoints::CandidateProvenance::Stored,
+                    0, // dial-p0: unknown age, never synthetic
+                )
+            })
+            .collect()
+    });
     if candidates.is_empty() && known.is_empty() {
         return None;
     }
@@ -1602,6 +1601,7 @@ fn merged_candidate_addr(
 /// known endpoint id, and the identity handshake verifies who
 /// actually answers. Lookups run with bounded concurrency so
 /// many contacts cannot serialise lookup timeouts.
+#[expect(clippy::too_many_lines)] // one cohesive candidate-refresh round
 async fn refresh_peer_candidates(
     state: &Arc<AppState>,
     dht: &RendezvousDht,
@@ -1635,16 +1635,16 @@ async fn refresh_peer_candidates(
     // lookup + pending trigger still run); see
     // `merge_refresh_peers`.
     let peers: Vec<(String, Option<String>)> = {
-        let pinned: Vec<(String, String)> = state
-            .expected_fingerprints
-            .lock()
-            .map(|fingerprints| {
-                fingerprints
-                    .iter()
-                    .map(|(peer_id, fingerprint)| (peer_id.clone(), fingerprint.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pinned: Vec<(String, String)> =
+            state
+                .expected_fingerprints
+                .lock()
+                .map_or_default(|fingerprints| {
+                    fingerprints
+                        .iter()
+                        .map(|(peer_id, fingerprint)| (peer_id.clone(), fingerprint.clone()))
+                        .collect()
+                });
         let mut extra_ids: Vec<String> = Vec::new();
         if let Ok(book) = state.contact_book.lock() {
             extra_ids.extend(book.accepted_peers());
@@ -1752,16 +1752,13 @@ async fn refresh_peer_candidates(
                                 let lookup =
                                     pkarr.lookup_with_timeout(endpoint_id, LOOKUP_TIMEOUT).await;
                                 let authored = lookup.authored_at_millis();
-                                lookup
-                                    .into_endpoint_addr()
-                                    .map(|addr| {
-                                        (
-                                            addr.ip_addrs().copied().collect::<Vec<_>>(),
-                                            addr.relay_urls().cloned().collect::<Vec<_>>(),
-                                            authored,
-                                        )
-                                    })
-                                    .unwrap_or_default()
+                                lookup.into_endpoint_addr().map_or_default(|addr| {
+                                    (
+                                        addr.ip_addrs().copied().collect::<Vec<_>>(),
+                                        addr.relay_urls().cloned().collect::<Vec<_>>(),
+                                        authored,
+                                    )
+                                })
                             }
                             None => (Vec::new(), Vec::new(), None),
                         }
@@ -2135,6 +2132,7 @@ pub fn has_fetched_bundle(state: &AppState, peer_id: &str) -> bool {
 
 /// Handle a bundle request/response frame. Returns `true` when
 /// the kind matched (handled or honestly rejected).
+#[expect(clippy::too_many_lines)] // one cohesive frame dispatch
 pub async fn handle_frame(
     state: &Arc<AppState>,
     node: &Node,

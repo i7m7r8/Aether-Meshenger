@@ -116,7 +116,7 @@ pub fn save_contact_book(state: &AppState) {
             &state.data_dir,
             APP_STATE_CONTACT_BOOK,
             LEGACY_CONTACT_BOOK_FILE,
-            &*book,
+            &book,
         );
     }
 }
@@ -161,7 +161,7 @@ fn save_presence(state: &AppState) {
             &state.data_dir,
             APP_STATE_PRESENCE_TRACKER,
             LEGACY_PRESENCE_FILE,
-            &*tracker,
+            &tracker,
         );
     }
 }
@@ -194,7 +194,7 @@ pub fn hidden_presence(state: &AppState) -> bool {
 
 /// slice1: hidden decision from the persisted settings
 /// string, for node build — the publish gate must be born
-/// in this state, before AppState exists to ask.
+/// in this state, before `AppState` exists to ask.
 #[must_use]
 pub fn hidden_presence_from_stored(stored: &str) -> bool {
     stored == "hidden"
@@ -255,9 +255,10 @@ pub fn presence_badge(state: &AppState, peer_id: &str) -> Option<PresenceBadge> 
         .lock()
         .ok()?
         .status_with_privacy(peer_id, now, privacy, eligible);
-    let last_seen = match status {
-        PresenceStatus::LastSeen(millis) => last_seen_label(state, millis, now),
-        _ => String::new(),
+    let last_seen = if let PresenceStatus::LastSeen(millis) = status {
+        last_seen_label(state, millis, now)
+    } else {
+        String::new()
     };
     let base = badge_for_status(
         status,
@@ -300,7 +301,9 @@ pub fn presence_badge(state: &AppState, peer_id: &str) -> Option<PresenceBadge> 
     let note = presence_note_for(state, peer_id);
     match (base, note) {
         (Some(mut badge), Some(note)) => {
-            badge.label = format!("{} \u{b7} {note}", badge.label);
+            use std::fmt::Write as _;
+
+            let _ = write!(badge.label, " \u{b7} {note}");
             badge.a11y_label.clone_from(&badge.label);
             Some(badge)
         }
@@ -550,7 +553,7 @@ pub fn peer_freshly_present(state: &AppState, peer_id: &str) -> bool {
     })
 }
 
-/// slice1: per-identity device fan-out cap (see capped_device_fanout).
+/// slice1: per-identity device fan-out cap (see [`capped_device_fanout`]).
 pub const MAX_PRESENCE_FANOUT_DEVICES: usize = 16;
 
 /// slice1: bound one frame's device fan-out (see above).
@@ -595,8 +598,8 @@ fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> 
         return false;
     }
     let mut sent_any = false;
-    for device in devices {
-        if send_custom(state, &device, frame.conversation_id, custom.clone()) {
+    for device_id in devices {
+        if send_custom(state, &device_id, frame.conversation_id, custom.clone()) {
             sent_any = true;
         }
     }
@@ -656,10 +659,10 @@ pub(crate) fn deposit_contact_frame_copies(
         map.retain(|_, at| now.saturating_sub(*at) < 3_600_000);
         map.insert(key, now);
     }
-    for device in targets {
+    for device_id in targets {
         crate::dht_mailbox_app::deposit_contact_frame(
             state,
-            &device,
+            &device_id,
             frame.conversation_id,
             &custom,
         );
@@ -837,7 +840,7 @@ pub(crate) fn duplicate_frame_gate(key: &str, now_millis: u64) -> bool {
     let mut gates = GATES
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Bound the map: gates idle past the quiet reset carry
     // no information worth keeping.
     gates.retain(|_, gate| now_millis.saturating_sub(gate.last_millis) < 600_000);
@@ -859,6 +862,7 @@ pub(crate) fn duplicate_frame_gate(key: &str, now_millis: u64) -> bool {
 /// requests are harmless receiver-side (adopted ids, no
 /// second notification), and an already-accepted peer
 /// re-sends its accept, which also heals a lost accept.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn resend_pending_requests(state: &Arc<AppState>) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_ROUND_MILLIS: AtomicU64 = AtomicU64::new(0);
@@ -897,18 +901,18 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
         let mut gates = GATES
             .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         gates.retain(|peer_id, _| pending.iter().any(|(pending_id, _)| pending_id == peer_id));
         pending
             .into_iter()
             .filter(|(peer_id, request_id)| {
-                let gate = gates
+                let entry_gate = gates
                     .entry(peer_id.clone())
                     .or_insert((*request_id, ResendGate::default()));
-                if gate.0 != *request_id {
-                    *gate = (*request_id, ResendGate::default());
+                if entry_gate.0 != *request_id {
+                    *entry_gate = (*request_id, ResendGate::default());
                 }
-                gate.1.allow(now, 15_000, 60_000, u64::MAX)
+                entry_gate.1.allow(now, 15_000, 60_000, u64::MAX)
             })
             .map(|(peer_id, _)| peer_id)
             .collect()
@@ -1225,8 +1229,8 @@ fn resend_due_accepts(state: &Arc<AppState>) {
         actions
     };
 
-    for (peer_id, action) in actions {
-        match action {
+    for (peer_id, due_action) in actions {
+        match due_action {
             AcceptResendAction::HealSession => {
                 let state = Arc::clone(state);
                 let peer_id = peer_id.clone();
@@ -1320,11 +1324,11 @@ pub(crate) fn spawn_contact_frame_watcher(
                         .lock()
                         .ok()
                         .and_then(|book| book.state(&peer_id));
-                    let done = match frame.action {
-                        aether_messaging::contact::ContactAction::Request => {
-                            book_state != Some(ContactState::PendingOutgoing)
-                        }
-                        _ => book_state != Some(ContactState::Accepted),
+                    let done = if frame.action == aether_messaging::contact::ContactAction::Request
+                    {
+                        book_state != Some(ContactState::PendingOutgoing)
+                    } else {
+                        book_state != Some(ContactState::Accepted)
                     };
                     if done {
                         break;
@@ -1346,7 +1350,7 @@ pub(crate) fn spawn_contact_frame_watcher(
 
 /// Room redeem surface: a redeemed one-time room is proof
 /// the scanner holds our invite, but redeem alone created
-/// no PendingIncoming, no notification and no Accept
+/// no `PendingIncoming`, no notification and no Accept
 /// button — the receiver could not accept at all. Synthesise
 /// the request transition through the exact contact-outcome
 /// path (book, notification with Accept/Decline, pending UI,
@@ -1365,7 +1369,7 @@ pub fn surface_room_redeem_request(
         .ok()
         .and_then(|book| book.state(&canonical).or_else(|| book.state(peer)));
     match existing {
-        Some(ContactState::Accepted) => return,
+        Some(ContactState::Accepted | ContactState::Blocked | ContactState::Declined) => return,
         Some(ContactState::PendingIncoming) => {
             // Already surfaced: a redeem retransmit / mailbox
             // re-delivery must not re-notify at frame rate.
@@ -1387,8 +1391,7 @@ pub fn surface_room_redeem_request(
         // redeem (retransmit, mailbox copy, or a second room
         // from the same peer) must not resurrect it into a
         // fresh PendingIncoming + notification. Blocked
-        // likewise stays.
-        Some(ContactState::Blocked | ContactState::Declined) => return,
+        // likewise stays (both merged into the return above).
         _ => {}
     }
     let frame = ContactFrame {
@@ -1417,6 +1420,11 @@ pub fn surface_room_redeem_request(
 }
 
 /// Accept a pending incoming request from the UI.
+///
+/// # Errors
+///
+/// When the contact book is unavailable or has no pending
+/// incoming request from this peer.
 pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
     // Slice5 in-app Accept (contact list, banner, pending
     // route and the conversation room): the book is keyed by
@@ -1471,6 +1479,11 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
 }
 
 /// Decline a pending incoming request from the UI.
+///
+/// # Errors
+///
+/// When the contact book is unavailable or has no pending
+/// incoming request from this peer.
 pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     // Same canonicalisation as `accept_contact`: Decline sits
     // beside Accept on every surface, room included.
@@ -1520,6 +1533,7 @@ pub fn handle_frame_background(state: &Arc<AppState>, peer: &str, custom: &Custo
     handle_frame_inner(state, None, peer, custom)
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn handle_frame_inner(
     state: &Arc<AppState>,
     weak: Option<&Weak<AppWindow>>,
@@ -1593,7 +1607,7 @@ fn handle_frame_inner(
         let canonical_frame = PresenceFrame {
             peer_id: canonical.clone(),
             state: aggregated,
-            ..frame.clone()
+            ..frame
         };
         let (recorded, save_due) =
             state
@@ -1769,6 +1783,7 @@ pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: 
     state.push.notify_request(request);
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn on_contact_outcome(
     state: &Arc<AppState>,
     weak: Option<&Weak<AppWindow>>,
@@ -2145,6 +2160,7 @@ pub(crate) fn note_heartbeat_send_failed(state: &AppState, peer_id: &str) {
     }
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn send_heartbeats(
     state: &AppState,
     only_peers: Option<&[String]>,
@@ -2183,13 +2199,13 @@ fn send_heartbeats(
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|contact| !contact.blocked)
-                .map(|contact| contact.peer_id.clone())
+                .map(|contact| contact.peer_id)
                 .collect();
             if let Ok(book) = state.contact_book.lock() {
                 for peer_id in book.accepted_peers().into_iter().chain(
                     book.pending_outgoing()
                         .into_iter()
-                        .map(|entry| entry.peer_id.clone()),
+                        .map(|entry| entry.peer_id),
                 ) {
                     if !peers.contains(&peer_id) {
                         peers.push(peer_id);
@@ -2270,15 +2286,14 @@ fn send_heartbeats(
                     send_custom_logged(state, &device, conversation_id, custom.clone(), false);
             }
         }
-        if !queued {
-            // Nothing went out (no known address yet / queue
-            // full): retry soon instead of marking the peer
-            // beaten for the whole battery cadence.
-            if let Ok(mut beats) = state.presence_heartbeats.lock()
-                && let Some(beat) = beats.get_mut(&peer_id)
-            {
-                beat.note_failed(now, announced_interval);
-            }
+        // Nothing went out (no known address yet / queue
+        // full): retry soon instead of marking the peer
+        // beaten for the whole battery cadence.
+        if !queued
+            && let Ok(mut beats) = state.presence_heartbeats.lock()
+            && let Some(beat) = beats.get_mut(&peer_id)
+        {
+            beat.note_failed(now, announced_interval);
         }
     }
 }
@@ -2415,7 +2430,7 @@ impl AnnouncementFreshness {
 /// peers somebody is looking at (visible rows/header, leased
 /// by [`presence_label`]) or recently active contacts are
 /// polled — never the whole contact list, never strangers
-/// under ContactsOnly/Hidden.
+/// under `ContactsOnly`/`Hidden`.
 #[derive(Clone, Debug, Default)]
 pub struct PresenceDemand {
     entries: HashMap<String, u64>, // peer -> lease expiry millis
@@ -2471,7 +2486,7 @@ impl PresenceDemand {
 }
 
 /// slice10: announcement poll cadence from the slice1 DHT
-/// value-policy registry (RendezvousAnnounce listen
+/// value-policy registry (`RendezvousAnnounce` listen
 /// emulation), never a local literal: foreground/background
 /// poll intervals come from the one auditable table.
 #[must_use]
@@ -2494,7 +2509,7 @@ pub const fn announcement_grace_millis() -> u64 {
         .poll_background_millis
 }
 
-/// slice10: shared announcement state (one AppState per
+/// slice10: shared announcement state (one `AppState` per
 /// phone; pure cores above are unit-tested directly).
 ///
 /// The badge verdict is driven per-owner by slice1's
@@ -2512,7 +2527,7 @@ struct AnnouncementBook {
     demand: PresenceDemand,
     refcount: aether_p2p::PresenceRefcount,
     /// Owners the refcount currently reports present (mirror
-    /// for the keep-alive feed; PresenceRefcount exposes no
+    /// for the keep-alive feed; `PresenceRefcount` exposes no
     /// owner list).
     reported: std::collections::HashSet<String>,
 }
@@ -2766,6 +2781,7 @@ pub fn start_announcement_poller(state: Arc<AppState>) {
     });
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn announcement_poll_round(state: &Arc<AppState>) {
     let privacy = presence_privacy(state);
     if privacy == PresencePrivacy::Hidden || !state.dht_enabled() {
@@ -2774,8 +2790,7 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
     let now = now_millis();
     let mut peers: Vec<String> = announcement_book()
         .lock()
-        .map(|mut book| book.demand.demanded(now))
-        .unwrap_or_default();
+        .map_or_default(|mut book| book.demand.demanded(now));
     // Recently-active contacts join the poll set even without
     // a visible surface (heartbeat fresh or last-seen < 1 h):
     // their announcement state is what the chat list will ask
@@ -2799,7 +2814,7 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
                 }
             });
             if recent {
-                peers.push(contact.peer_id.clone());
+                peers.push(contact.peer_id);
             }
         }
     }
@@ -2816,7 +2831,7 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
             if now.saturating_sub(entry.updated_millis) < 24 * 60 * 60 * 1_000
                 && !peers.contains(&entry.peer_id)
             {
-                peers.push(entry.peer_id.clone());
+                peers.push(entry.peer_id);
             }
         }
     }
@@ -2879,8 +2894,8 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
         }));
     }
     let mut round: Vec<(String, EpochObservation, EpochObservation)> = Vec::new();
-    for task in tasks {
-        if let Ok((peer_id, current, previous)) = task.await {
+    for lookup_task in tasks {
+        if let Ok((peer_id, current, previous)) = lookup_task.await {
             // Incomplete observations (any Unknown, no Seen)
             // are not fed as complete: the owner keeps its
             // reported state via the keep-alive feed.
@@ -2903,8 +2918,7 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
     // owners are logged by id only, next label read repaints.
     let changed = announcement_book()
         .lock()
-        .map(|mut book| book.observe_round(&round, epoch, now))
-        .unwrap_or_default();
+        .map_or_default(|mut book| book.observe_round(&round, epoch, now));
     for peer_id in changed {
         tracing::info!("announcement presence changed for {peer_id}");
         // Announcement-presence trigger: peer is publishing
@@ -3063,7 +3077,7 @@ fn record_presence_note(state: &AppState, peer: &str, frame: &PresenceNoteFrame)
 }
 
 /// slice10: the note to render for a peer, privacy-gated:
-/// Hidden shows nothing, ContactsOnly only eligible
+/// `Hidden` shows nothing, `ContactsOnly` only eligible
 /// contacts, Everyone anyone we hold a note from (notes only
 /// ever arrive over a session, so in practice contacts).
 /// Stale notes never render.
@@ -3189,7 +3203,7 @@ pub fn share_presence_note(state: &AppState, force: bool) {
         .unwrap_or_default()
         .into_iter()
         .filter(|contact| !contact.blocked)
-        .map(|contact| contact.peer_id.clone())
+        .map(|contact| contact.peer_id)
         .collect();
     if let Ok(book) = state.contact_book.lock() {
         for peer_id in book.accepted_peers() {
@@ -3560,6 +3574,8 @@ mod tests {
 
     #[test]
     fn announcement_age_out_when_poller_stops() {
+        use EpochObservation::{Empty, Seen};
+
         // R3: badge cannot stay fresh forever on keep-alive.
         let max_age = announcement_max_age_millis();
         assert!(!announcement_age_out(1_000, 1_000 + max_age));
@@ -3567,7 +3583,6 @@ mod tests {
         assert!(announcement_age_out(0, 1_000));
         // Book level: unobserved owner expires past age-out
         // instead of living on the sentinel.
-        use EpochObservation::{Empty, Seen};
         let mut book = AnnouncementBook::default();
         book.observe_round(&[("bob".into(), Seen, Empty)], 100, 1_000);
         assert!(book.is_fresh("bob"));

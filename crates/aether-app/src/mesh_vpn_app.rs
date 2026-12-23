@@ -102,7 +102,7 @@ pub struct MeshVpnExitConfig {
 /// spaces/wildcard. Normalisation mirrors the link parser
 /// (`normalize_sni` in `aether-media`): trimmed, trailing
 /// root dot stripped, lowercased — so what is persisted is
-/// exactly what is sent in the ClientHello.
+/// exactly what is sent in the `ClientHello`.
 ///
 /// # Errors
 ///
@@ -223,7 +223,7 @@ fn chosen_exit_peer(config: &MeshVpnExitConfig, routable_ids: &[&str]) -> Option
         return None;
     }
     if config.exit_peer_id.is_empty() {
-        return routable_ids.first().map(|id| (*id).to_string());
+        return routable_ids.first().copied().map(String::from);
     }
     if routable_ids.iter().any(|id| *id == config.exit_peer_id) {
         Some(config.exit_peer_id.clone())
@@ -847,12 +847,14 @@ impl MeshVpnLoop {
             };
             write_packet_once(file, packet)
         };
-        if let Ok(mut inner) = self.inner.lock() {
-            if written {
+        match (self.inner.lock(), written) {
+            (Ok(mut inner), true) => {
                 inner.stats.tun_written = inner.stats.tun_written.saturating_add(1);
-            } else {
+            }
+            (Ok(mut inner), false) => {
                 inner.stats.io_errors = inner.stats.io_errors.saturating_add(1);
             }
+            (Err(_), _) => {}
         }
         written
     }
@@ -987,6 +989,7 @@ fn ensure_route_current(
 }
 
 #[cfg(unix)]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn read_loop(
     mut tun: std::fs::File,
     inner: &Arc<Mutex<Inner>>,
@@ -1054,11 +1057,10 @@ fn read_loop(
                         .map(|(peer, (fingerprint, _))| (peer.clone(), *fingerprint))
                         .collect();
                     let outcome = guard.core.route_outbound(packet);
-                    let sealed_under = match &outcome {
-                        Ok(VpnOutbound::Sealed { peer_id, .. }) => {
-                            routes_before.get(peer_id).copied()
-                        }
-                        _ => None,
+                    let sealed_under = if let Ok(VpnOutbound::Sealed { peer_id, .. }) = &outcome {
+                        routes_before.get(peer_id).copied()
+                    } else {
+                        None
                     };
                     (outcome, sealed_under)
                 };
@@ -1098,12 +1100,14 @@ fn read_loop(
                                 .is_some_and(|file| write_packet_once(file, packet)),
                             Err(_) => false,
                         };
-                        if let Ok(mut guard) = inner.lock() {
-                            if written {
+                        match (inner.lock(), written) {
+                            (Ok(mut guard), true) => {
                                 guard.stats.tun_written = guard.stats.tun_written.saturating_add(1);
-                            } else {
+                            }
+                            (Ok(mut guard), false) => {
                                 guard.stats.io_errors = guard.stats.io_errors.saturating_add(1);
                             }
+                            (Err(_), _) => {}
                         }
                     }
                     Err(_drop) => {
@@ -1236,8 +1240,7 @@ impl MeshVpnPhase {
     fn state_code(&self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::AwaitingConsent => "starting",
-            Self::Starting => "starting",
+            Self::AwaitingConsent | Self::Starting => "starting",
             Self::Running { .. } | Self::Stopping => "on",
             Self::Failed(..) => "error",
         }
@@ -1397,16 +1400,16 @@ fn select_routable(
     // Dedupe endpoints, merging facts (a candidate seen via
     // the book and via a legacy row is one endpoint).
     let mut by_peer: BTreeMap<String, Candidate> = BTreeMap::new();
-    for candidate in candidates {
-        match by_peer.get_mut(&candidate.peer_id) {
+    for endpoint in candidates {
+        match by_peer.get_mut(&endpoint.peer_id) {
             Some(existing) => {
-                existing.accepted |= candidate.accepted;
+                existing.accepted |= endpoint.accepted;
                 if existing.secret.is_none() {
-                    existing.secret = candidate.secret;
+                    existing.secret = endpoint.secret;
                 }
             }
             None => {
-                by_peer.insert(candidate.peer_id.clone(), candidate);
+                by_peer.insert(endpoint.peer_id.clone(), endpoint);
             }
         }
     }
@@ -1416,23 +1419,23 @@ fn select_routable(
     seen_vips.insert(own_vip);
     let mut routable = Vec::new();
     let mut collisions = 0usize;
-    for candidate in by_peer.into_values() {
-        if candidate.canonical == own_canonical || !candidate.accepted {
+    for endpoint in by_peer.into_values() {
+        if endpoint.canonical == own_canonical || !endpoint.accepted {
             continue;
         }
-        accepted_identities.insert(candidate.canonical.clone());
-        let Some(secret) = candidate.secret else {
+        accepted_identities.insert(endpoint.canonical.clone());
+        let Some(secret) = endpoint.secret else {
             continue;
         };
-        let vip = virtual_ip_for_peer(&candidate.peer_id);
+        let vip = virtual_ip_for_peer(&endpoint.peer_id);
         if !seen_vips.insert(vip) {
             collisions += 1;
             continue;
         }
-        routable_identities.insert(candidate.canonical.clone());
+        routable_identities.insert(endpoint.canonical.clone());
         routable.push(RoutablePeer {
-            peer_id: candidate.peer_id,
-            canonical: candidate.canonical,
+            peer_id: endpoint.peer_id,
+            canonical: endpoint.canonical,
             secret,
             vip,
         });
@@ -1454,10 +1457,9 @@ fn collect_routable_peers(state: &AppState) -> (Vec<RoutablePeer>, usize) {
     let mut candidate_ids: Vec<String> = state
         .contact_book
         .lock()
-        .map(|book| book.accepted_peers())
-        .unwrap_or_default();
+        .map_or_default(|book| book.accepted_peers());
     for contact in state.store.list_contacts().unwrap_or_default() {
-        candidate_ids.push(contact.peer_id.clone());
+        candidate_ids.push(contact.peer_id);
     }
     for conversation in state.store.list_conversations().unwrap_or_default() {
         candidate_ids.extend(conversation.members);
@@ -1584,7 +1586,7 @@ fn running_status_text(
     let exit_label_en = ctx
         .exit_peer_label
         .map_or_else(String::new, |label| format!(" ({label})"));
-    let (exit_en, exit_bn) = if exit_use && exit_selected {
+    let (exit_en, exit_bangla) = if exit_use && exit_selected {
         (
             format!(
                 "on — this phone uses the selected exit peer{exit_label_en} for non-mesh traffic; DNS is set to 1.1.1.1 and queries travel via that exit peer, which can see them unless the app uses encrypted DNS"
@@ -1604,7 +1606,7 @@ fn running_status_text(
             "বন্ধ — শুধু পিয়ারদের মেশ ঠিকানাই রুট হয়; ইন্টারনেট ট্রাফিক, DNS ও IPv6 মেশের বাইরে সরাসরি যায়".to_string(),
         )
     };
-    let (volunteer_en, volunteer_bn) = if stats.is_some_and(|s| s.exit_volunteer) {
+    let (volunteer_en, volunteer_bangla) = if stats.is_some_and(|s| s.exit_volunteer) {
         (
             " This phone also accepts exit traffic from trusted contacts.",
             " এই ফোন বিশ্বস্ত যোগাযোগদের এক্সিট ট্রাফিকও গ্রহণ করে।",
@@ -1622,7 +1624,7 @@ fn running_status_text(
     } else {
         String::new()
     };
-    let sync_bn = if ctx.sync_failed > 0 {
+    let sync_bangla = if ctx.sync_failed > 0 {
         format!(
             " শেষ হালনাগাদে {}টি পিয়ার রুট যোগ হয়নি, সেগুলো রুট হচ্ছে না।",
             ctx.sync_failed
@@ -1636,7 +1638,7 @@ fn running_status_text(
             forwarder.failed, forwarder.dropped
         ),
         format!(
-            "চালু। আপনার মেশ ঠিকানা {own_vip}; {peers}টি পিয়ার রুট।{sync_bn} পাঠানোর জন্য {queued}টি প্যাকেট সারিতে গেছে ({dropped}টি বাদ পড়েছে), পাওয়া {written}টি প্যাকেট মেশে লেখা হয়েছে। ইন্টারনেট এক্সিট: {exit_bn}।{volunteer_bn} {exit_forwarded}টি এক্সিট প্যাকেট ফরওয়ার্ড ও {exit_replies}টি এক্সিট রিপ্লাই পাঠানো হয়েছে, {exit_dropped}টি প্রত্যাখ্যাত; এক্সিট ফরওয়ার্ডার: {active_flows}টি সক্রিয় ফ্লো, {}টি ব্যর্থ, {}টি বাদ। কোনো kill switch নেই: Android এই VPN-এর অনুমতি তুলে নিলে, বন্ধ করলে বা মেরে ফেললে ট্রাফিক সরাসরি যেতে পারে, যদি না Android সেটিংসে Always-on VPN ও Block connections without VPN চালু করেন (এই অ্যাপ তা সেট করতে পারে না)। Aether-এর নিজের ট্রাফিক নকশা অনুযায়ী TUN-এর বাইরে যায়। এক্সিট নোড গন্তব্যের IP ও DNS দেখতে পায়; শুধু IPv4 (এক্সিট চালু থাকলে IPv6 TUN-এ ধরা হয় ও বাদ পড়ে); কী সেশনের জন্য স্থির: রেকর্ড করা প্যাকেটের ফরওয়ার্ড সিক্রেসি নেই।",
+            "চালু। আপনার মেশ ঠিকানা {own_vip}; {peers}টি পিয়ার রুট।{sync_bangla} পাঠানোর জন্য {queued}টি প্যাকেট সারিতে গেছে ({dropped}টি বাদ পড়েছে), পাওয়া {written}টি প্যাকেট মেশে লেখা হয়েছে। ইন্টারনেট এক্সিট: {exit_bangla}।{volunteer_bangla} {exit_forwarded}টি এক্সিট প্যাকেট ফরওয়ার্ড ও {exit_replies}টি এক্সিট রিপ্লাই পাঠানো হয়েছে, {exit_dropped}টি প্রত্যাখ্যাত; এক্সিট ফরওয়ার্ডার: {active_flows}টি সক্রিয় ফ্লো, {}টি ব্যর্থ, {}টি বাদ। কোনো kill switch নেই: Android এই VPN-এর অনুমতি তুলে নিলে, বন্ধ করলে বা মেরে ফেললে ট্রাফিক সরাসরি যেতে পারে, যদি না Android সেটিংসে Always-on VPN ও Block connections without VPN চালু করেন (এই অ্যাপ তা সেট করতে পারে না)। Aether-এর নিজের ট্রাফিক নকশা অনুযায়ী TUN-এর বাইরে যায়। এক্সিট নোড গন্তব্যের IP ও DNS দেখতে পায়; শুধু IPv4 (এক্সিট চালু থাকলে IPv6 TUN-এ ধরা হয় ও বাদ পড়ে); কী সেশনের জন্য স্থির: রেকর্ড করা প্যাকেটের ফরওয়ার্ড সিক্রেসি নেই।",
             forwarder.failed, forwarder.dropped
         ),
     )
@@ -1646,14 +1648,14 @@ fn running_status_text(
 fn status_text(phase: &MeshVpnPhase, ctx: &StatusContext<'_>) -> (String, String) {
     match phase {
         MeshVpnPhase::Off => {
-            let (settings_en, settings_bn) = exit_settings_text(ctx.exit_settings);
+            let (settings_en, settings_bangla) = exit_settings_text(ctx.exit_settings);
             if ctx.routable == 0 {
                 (
                     format!(
                         "Off. No accepted contact has a completed session yet, so there is no peer to route to. Message a contact first, then start Mesh VPN on both phones.{settings_en}"
                     ),
                     format!(
-                        "বন্ধ। কোনো গৃহীত যোগাযোগের সঙ্গে এখনো সম্পূর্ণ সেশন নেই, তাই রুট করার মতো পিয়ার নেই। আগে কোনো যোগাযোগকে বার্তা পাঠান, তারপর দুই ফোনেই মেশ VPN চালু করুন।{settings_bn}"
+                        "বন্ধ। কোনো গৃহীত যোগাযোগের সঙ্গে এখনো সম্পূর্ণ সেশন নেই, তাই রুট করার মতো পিয়ার নেই। আগে কোনো যোগাযোগকে বার্তা পাঠান, তারপর দুই ফোনেই মেশ VPN চালু করুন।{settings_bangla}"
                     ),
                 )
             } else {
@@ -1665,7 +1667,7 @@ fn status_text(phase: &MeshVpnPhase, ctx: &StatusContext<'_>) -> (String, String
                 } else {
                     String::new()
                 };
-                let skipped_bn = if ctx.skipped > 0 {
+                let skipped_bangla = if ctx.skipped > 0 {
                     format!(
                         " {} জন গৃহীত যোগাযোগ বাদ পড়েছেন (এখনো সেশন নেই বা ঠিকানার সংঘর্ষ)।",
                         ctx.skipped
@@ -1679,7 +1681,7 @@ fn status_text(phase: &MeshVpnPhase, ctx: &StatusContext<'_>) -> (String, String
                         ctx.routable
                     ),
                     format!(
-                        "বন্ধ। {} জন গৃহীত যোগাযোগকে রুট করা যাবে। দুই ফোনেই মেশ VPN চালু করতে হবে।{skipped_bn}{settings_bn}",
+                        "বন্ধ। {} জন গৃহীত যোগাযোগকে রুট করা যাবে। দুই ফোনেই মেশ VPN চালু করতে হবে।{skipped_bangla}{settings_bangla}",
                         ctx.routable
                     ),
                 )
@@ -1717,6 +1719,7 @@ fn status_text(phase: &MeshVpnPhase, ctx: &StatusContext<'_>) -> (String, String
 /// no loop it states the settings that will apply, never
 /// claiming traffic is moving. A settings error is shown
 /// as-is instead of a fabricated status.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn exit_status_text(
     config: Option<&MeshVpnExitConfig>,
     stats: Option<&VpnLoopStats>,
@@ -1737,7 +1740,7 @@ fn exit_status_text(
         return (String::new(), String::new());
     };
     let label_en = exit_peer_label.map_or_else(String::new, |label| format!(" ({label})"));
-    let (use_en, use_bn) = match stats {
+    let (use_en, use_bangla) = match stats {
         Some(stats) if stats.exit_use && stats.exit_selected => (
             format!("Using the selected exit peer{label_en} for non-mesh traffic."),
             format!("মেশ নয় এমন ট্রাফিকের জন্য নির্বাচিত এক্সিট পিয়ার{label_en} ব্যবহার হচ্ছে।"),
@@ -1760,7 +1763,7 @@ fn exit_status_text(
         ),
     };
     let volunteer = stats.map_or(config.volunteer_exit, |stats| stats.exit_volunteer);
-    let (volunteer_en, volunteer_bn) = if volunteer {
+    let (volunteer_en, volunteer_bangla) = if volunteer {
         let flows = stats.map_or_else(String::new, |stats| {
             let active = stats.exit_forwarder.active_tcp + stats.exit_forwarder.active_udp;
             format!(" ({active} active forwarded flow(s))")
@@ -1779,14 +1782,14 @@ fn exit_status_text(
             " এই ফোন এক্সিট নোড হিসেবে নিজেকে দেয় না।".to_string(),
         )
     };
-    let (upstream_en, upstream_bn) = match &config.proxy_link {
+    let (upstream_en, upstream_bangla) = match &config.proxy_link {
         Some(link) => {
             let source_en = if config.proxy_sni_override.is_empty() {
                 "from the proxy link"
             } else {
                 "explicit SNI override"
             };
-            let source_bn = if config.proxy_sni_override.is_empty() {
+            let source_bangla = if config.proxy_sni_override.is_empty() {
                 "প্রক্সি লিংক থেকে"
             } else {
                 "স্পষ্ট SNI ওভাররাইড"
@@ -1797,7 +1800,7 @@ fn exit_status_text(
                     proxy_link_summary(link, &config.proxy_sni_override)
                 ),
                 format!(
-                    " নতুন ফ্লোতে ফরওয়ার্ড করা এক্সিট ট্রাফিক {} দিয়ে যাবে। SNI-এর উৎস: {source_bn}।",
+                    " নতুন ফ্লোতে ফরওয়ার্ড করা এক্সিট ট্রাফিক {} দিয়ে যাবে। SNI-এর উৎস: {source_bangla}।",
                     proxy_link_summary(link, &config.proxy_sni_override)
                 ),
             )
@@ -1819,7 +1822,7 @@ fn exit_status_text(
     };
     (
         format!("{use_en}{volunteer_en}{upstream_en}"),
-        format!("{use_bn}{volunteer_bn}{upstream_bn}"),
+        format!("{use_bangla}{volunteer_bangla}{upstream_bangla}"),
     )
 }
 
@@ -1827,10 +1830,11 @@ fn exit_status_text(
 /// state. A Running phase whose read thread died (system
 /// revoke, another VPN took over) is corrected to a failed
 /// status and cleaned up here — never left claiming "On".
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let generation = UI_GENERATION.load(Ordering::SeqCst);
     let mut current = phase();
-    let (loop_alive, mut stats) = state.mesh_vpn.lock().map_or((false, None), |guard| {
+    let (loop_alive, mut loop_stats) = state.mesh_vpn.lock().map_or((false, None), |guard| {
         guard
             .as_ref()
             .map_or((false, None), |vpn| (vpn.is_alive(), Some(vpn.stats())))
@@ -1860,7 +1864,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             set_phase_if_current(generation, dead.clone());
         }
         current = dead;
-        stats = None;
+        loop_stats = None;
     }
     let (routable, skipped) = collect_routable_peers(state);
     let exit_config = exit_config_from_settings(state);
@@ -1883,7 +1887,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
         let (routes, failed) = vpn.sync_peers(&routable);
         sync_failed = failed;
         route_ids = Some(vpn.peer_ids());
-        stats = Some(vpn.stats());
+        loop_stats = Some(vpn.stats());
         if set_phase_if_current(
             generation,
             MeshVpnPhase::Running {
@@ -1961,11 +1965,14 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let listed_total = route_ids.as_ref().map_or(routable.len(), Vec::len);
     let mut peers_text = peer_lines.join("\n");
     if listed_total > peer_lines.len() {
+        use std::fmt::Write as _;
+
         let more = listed_total - peer_lines.len();
-        peers_text.push_str(&format!(
+        let _ = write!(
+            peers_text,
             "\n{}",
             tr(state, &format!("+{more} more"), &format!("আরও {more} জন"),)
-        ));
+        );
     }
     let routable_count = routable.len();
     // Routable secrets are Zeroizing: dropping wipes them.
@@ -1973,7 +1980,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     // Name the selected exit peer (canonical display name,
     // never the raw endpoint id) so "selected exit peer"
     // is a person the user can recognise and revoke.
-    let exit_peer_label = stats
+    let exit_peer_label = loop_stats
         .as_ref()
         .and_then(|s| s.exit_peer_id.as_deref())
         .map(|peer_id| {
@@ -1984,7 +1991,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
         routable: routable_count,
         skipped,
         sync_failed,
-        stats: stats.as_ref(),
+        stats: loop_stats.as_ref(),
         exit_peer_label: exit_peer_label.as_deref(),
         exit_settings: exit_config
             .as_ref()
@@ -1992,9 +1999,9 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             .map(|config| (config.use_exit_node, config.volunteer_exit)),
     };
     let (en, bn) = status_text(&current, &ctx);
-    let (exit_en, exit_bn) = exit_status_text(
+    let (exit_en, exit_bangla) = exit_status_text(
         exit_config.as_ref().ok(),
-        stats.as_ref(),
+        loop_stats.as_ref(),
         exit_peer_label.as_deref(),
         exit_error.as_deref(),
     );
@@ -2003,7 +2010,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     app.set_mesh_vpn_status(SharedString::from(tr(state, &en, &bn).to_string()));
     app.set_mesh_vpn_peers(SharedString::from(peers_text));
     app.set_mesh_exit_status(SharedString::from(
-        tr(state, &exit_en, &exit_bn).to_string(),
+        tr(state, &exit_en, &exit_bangla).to_string(),
     ));
     apply_exit_settings_ui(app, state, exit_error.as_deref());
 }
@@ -2148,7 +2155,7 @@ fn sni_field_unsaved(last_applied: Option<&str>, field: &str, persisted: &str) -
     last_applied.is_some_and(|last| last != field)
 }
 
-/// (EN, BN, is_error) validation line for the SNI field:
+/// (EN, BN, `is_error`) validation line for the SNI field:
 /// unsaved-invalid and persisted-invalid are errors
 /// (`mesh-sni-error`, amber); unsaved-valid is neutral
 /// info (`mesh-sni-info`); a saved valid override (or
@@ -2355,6 +2362,7 @@ fn update_exit_settings(
 /// Wire the Mesh VPN tab and Settings -> Network Mesh
 /// VPN controls (both surfaces share the same properties
 /// and callbacks).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     refresh(app, state);
     let weak = app.as_weak();
@@ -2606,12 +2614,11 @@ fn apply_consent_gate(
     } else {
         MeshVpnPhase::Starting
     };
-    match phase {
-        MeshVpnPhase::Failed(en, bn) => {
-            fail(generation, en, bn);
-            false
-        }
-        phase => set_phase_if_current(generation, phase),
+    if let MeshVpnPhase::Failed(en, bn) = phase {
+        fail(generation, en, bn);
+        false
+    } else {
+        set_phase_if_current(generation, phase)
     }
 }
 
@@ -2623,6 +2630,7 @@ fn apply_consent_gate(
 /// exits WITHOUT tearing anything down (teardown is the
 /// queued worker's job — doing it here killed newer VPNs).
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn run_start(weak: &slint::Weak<AppWindow>, state: &Arc<AppState>, generation: u64) {
     use crate::android::MeshVpnServiceStart;
     let Ok(_lifecycle) = LIFECYCLE.lock() else {
@@ -2899,7 +2907,7 @@ mod tests {
         // and oversized datagrams never encode.
         let huge = vec![b'a'; MAX_VPN_FRAME_BYTES + 1];
         assert_eq!(decode_vpn_frame(&huge), None);
-        assert_eq!(encode_vpn_frame(&vec![0u8; VPN_MTU + 65]).len(), 0);
+        assert!(encode_vpn_frame(&[0u8; VPN_MTU + 65]).is_empty());
         // Undersized datagrams cannot be legitimate.
         assert_eq!(decode_vpn_frame(&encode_vpn_frame(&[1, 2, 3, 4])), None);
     }
@@ -3104,16 +3112,16 @@ mod tests {
         // Revoked after start (blocked/declined): next
         // packet is dropped, route removed, counter exact.
         *current.lock().unwrap() = None;
-        let packet2 = ipv4_packet(
+        let revoked_packet = ipv4_packet(
             virtual_ip_for_peer("bob-gate"),
             alice.own_vip(),
             b"after revoke",
         );
-        let sealed2 = match bob.route_outbound(&packet2).unwrap() {
+        let revoked_sealed = match bob.route_outbound(&revoked_packet).unwrap() {
             VpnOutbound::Sealed { datagram, .. } => datagram,
             VpnOutbound::Local => panic!("must seal"),
         };
-        assert!(!alice.deliver_inbound("bob-gate", &sealed2));
+        assert!(!alice.deliver_inbound("bob-gate", &revoked_sealed));
         assert!(alice.peer_ids().is_empty(), "route removed on revoke");
         assert_eq!(alice.stats().revoked_dropped, 1);
 
@@ -3129,16 +3137,16 @@ mod tests {
         bob_rekeyed
             .add_peer("alice-gate", &new_secret, VpnPeerPolicy::default())
             .unwrap();
-        let packet3 = ipv4_packet(
+        let rekeyed_packet = ipv4_packet(
             virtual_ip_for_peer("bob-gate"),
             alice.own_vip(),
             b"after rekey",
         );
-        let sealed3 = match bob_rekeyed.route_outbound(&packet3).unwrap() {
+        let rekeyed_sealed = match bob_rekeyed.route_outbound(&rekeyed_packet).unwrap() {
             VpnOutbound::Sealed { datagram, .. } => datagram,
             VpnOutbound::Local => panic!("must seal"),
         };
-        assert!(alice.deliver_inbound("bob-gate", &sealed3));
+        assert!(alice.deliver_inbound("bob-gate", &rekeyed_sealed));
         assert_eq!(alice.peer_ids(), ["bob-gate"]);
         alice.stop();
     }
@@ -3330,6 +3338,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn status_text_is_honest_in_en_and_bn() {
         // Off with no routable peer: says why, states the
         // default-on exit settings, and the consent

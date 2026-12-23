@@ -29,7 +29,7 @@
 //! accepted contacts, voice-processing toggles, mic/speaker/
 //! camera pickers + mic meter). Applying the device choice and
 //! the voice-processing toggles inside the media pipeline is
-//! slice7's AAudio/pipeline work: this module owns the settings,
+//! slice7's `AAudio`/pipeline work: this module owns the settings,
 //! the enumeration and the plumbing accessors
 //! ([`call_settings`], [`selected_camera_index`],
 //! [`voice_processing`]) it consumes.
@@ -123,7 +123,7 @@ pub(crate) struct CallSettings {
     #[serde(default = "default_true")]
     pub voice_aec: bool,
     /// Chosen microphone name ("" = system default). Desktop
-    /// enumeration names; Android AAudio routing is slice7.
+    /// enumeration names; Android `AAudio` routing is slice7.
     #[serde(default)]
     pub mic_name: String,
     /// Chosen speaker name ("" = system default).
@@ -203,6 +203,7 @@ pub(crate) fn ring_timeout_millis(state: &AppState) -> u64 {
 /// (slice7: consumed in `PipelineConfig`; order there is
 /// AEC -> NS/VAD gate -> AGC, matching `voice_processing.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)] // independent voice-processing toggles
 pub(crate) struct VoiceProcessing {
     /// Noise gate.
     pub ns: bool,
@@ -427,7 +428,7 @@ fn sanitise_profile_text(text: &str, max_chars: usize) -> String {
 /// # Errors
 /// A user-safe reason when the file is not a decodable image
 /// or cannot be brought under the cap.
-pub(crate) fn process_avatar(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, &'static str, String)> {
+pub(crate) fn process_avatar(bytes: &[u8]) -> anyhow::Result<ProcessedAvatar> {
     if bytes.len() > 32 * 1024 * 1024 {
         anyhow::bail!("image is too large");
     }
@@ -482,7 +483,7 @@ pub(crate) fn process_avatar(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, &'static 
             // Second pass: strip anything the encoder emitted
             // beyond the image itself (EXIF/XMP/comments).
             let stripped = aether_media::strip_media_metadata(&out)
-                .map_or_else(|_| out.clone(), |outcome| outcome.bytes.into_owned());
+                .map_or_else(|_| out, |outcome| outcome.bytes.into_owned());
             if stripped.len() <= AVATAR_MAX_BYTES {
                 let hash = aether_crypto::blake3_hex(&stripped);
                 return Ok((stripped, mime, hash));
@@ -495,6 +496,18 @@ pub(crate) fn process_avatar(bytes: &[u8]) -> anyhow::Result<(Vec<u8>, &'static 
     anyhow::bail!("image could not be reduced to avatar size")
 }
 
+/// A processed avatar ready to publish: `(bytes, mime, hash)`.
+type ProcessedAvatar = (Vec<u8>, &'static str, String);
+
+/// What an own-profile publish does with the avatar: keep
+/// the current one, remove it, or replace it with a freshly
+/// processed image.
+enum AvatarChange {
+    Keep,
+    Remove,
+    Replace(ProcessedAvatar),
+}
+
 /// Build the next own profile version from current stored
 /// state plus the given fields, sign and persist it. The
 /// display name also lands in the store settings record so
@@ -503,20 +516,20 @@ fn update_own_profile(
     state: &AppState,
     display_name: &str,
     bio: &str,
-    avatar: Option<Option<(Vec<u8>, &'static str, String)>>,
+    avatar: AvatarChange,
     deleted: bool,
 ) -> anyhow::Result<ProfileRecord> {
     let previous = load_own_profile(state);
     let (avatar_hash, avatar_mime) = match avatar {
         // Keep the previous avatar.
-        None => (
+        AvatarChange::Keep => (
             previous.as_ref().and_then(|r| r.avatar_hash.clone()),
             previous.as_ref().and_then(|r| r.avatar_mime.clone()),
         ),
         // Remove the avatar.
-        Some(None) => (None, None),
+        AvatarChange::Remove => (None, None),
         // Replace it (bytes cached by hash first).
-        Some(Some((bytes, mime, hash))) => {
+        AvatarChange::Replace((bytes, mime, hash)) => {
             cache_avatar(state, &hash, &bytes)?;
             (Some(hash), Some(mime.to_string()))
         }
@@ -553,7 +566,7 @@ fn ensure_own_profile(state: &AppState) -> Option<ProfileRecord> {
         .store
         .settings()
         .map_or_default(|settings| settings.display_name);
-    update_own_profile(state, &name, "", None, false).ok()
+    update_own_profile(state, &name, "", AvatarChange::Keep, false).ok()
 }
 
 fn accepted_peers(state: &AppState) -> Vec<String> {
@@ -650,7 +663,7 @@ pub(crate) fn note_display_name_saved(state: &AppState, display_name: &str) {
         return;
     }
     let bio = previous.map_or_default(|record| record.bio);
-    if update_own_profile(state, &name, &bio, None, false).is_ok() {
+    if update_own_profile(state, &name, &bio, AvatarChange::Keep, false).is_ok() {
         let sent = broadcast_profile(state);
         info!("profile rename propagated to {sent} accepted contacts");
     }
@@ -960,7 +973,7 @@ pub(crate) fn import_identity(
                 .max(previous_version)
                 .saturating_add(1),
             display_name: name.clone(),
-            bio: bio.clone(),
+            bio,
             avatar_hash: None,
             avatar_mime: None,
             deleted: false,
@@ -972,7 +985,7 @@ pub(crate) fn import_identity(
             warn!("identity imported but profile record not saved: {e}");
         }
     } else {
-        update_own_profile(state, &name, &bio, None, false)?;
+        update_own_profile(state, &name, &bio, AvatarChange::Keep, false)?;
     }
     if let Ok(mut settings) = state.store.settings()
         && settings.display_name != name
@@ -1008,15 +1021,21 @@ pub(crate) fn import_identity(
 ///    expires within its 24h TTL if that never runs);
 /// 3. linked devices unlinked (membership revocation);
 /// 4. local data files wiped + keychain store key deleted.
+///
 /// The in-memory identity survives until restart, so the UI
-/// demands one; nothing here claims otherwise.
-/// Returns `(tombstones_queued, files_removed)`.
+/// demands one; nothing here claims otherwise. Returns
+/// `(tombstones_queued, files_removed)`.
+///
+/// # Errors
+/// Returns an error when publishing the deletion tombstone
+/// or saving the cleared settings fails; the remaining steps
+/// are best-effort and never fail the delete.
 pub(crate) fn delete_account(state: &AppState) -> anyhow::Result<(usize, usize)> {
     let previous = load_own_profile(state);
     let name = previous
         .as_ref()
         .map_or_default(|record| record.display_name.clone());
-    update_own_profile(state, &name, "", Some(None), true)?;
+    update_own_profile(state, &name, "", AvatarChange::Remove, true)?;
     let tombstones = accepted_peers(state)
         .iter()
         .filter(|peer| send_profile_to_inner(state, peer, true))
@@ -1082,7 +1101,7 @@ fn device_items(labels: Vec<String>, default_label: &str) -> ModelRc<crate::Devi
 
 /// Refresh device pickers from real enumeration. Desktop:
 /// cpal mic/speaker names + camera list. Android: camera list
-/// is real; AAudio named mic/speaker routing is not wired
+/// is real; `AAudio` named mic/speaker routing is not wired
 /// so only the system-default entry is offered there — never
 /// an invented device name.
 fn refresh_devices(app: &AppWindow, state: &AppState) {
@@ -1380,17 +1399,17 @@ fn set_profile_sent_status(
     app: &AppWindow,
     state: &AppState,
     saved_en: &str,
-    saved_bn: &str,
+    saved_bangla: &str,
     queued: usize,
 ) {
     let text = if queued > 0 {
         if is_bn(state) {
-            format!("{saved_bn} {queued} জন গৃহীত যোগাযোগের কাছে পাঠানোর জন্য সারিবদ্ধ।")
+            format!("{saved_bangla} {queued} জন গৃহীত যোগাযোগের কাছে পাঠানোর জন্য সারিবদ্ধ।")
         } else {
             format!("{saved_en} Queued to {queued} accepted contact(s).")
         }
     } else if is_bn(state) {
-        format!("{saved_bn} এখনো কাউকে পাঠানো যায়নি — যোগাযোগ পৌঁছানো গেলে বা পরের গ্রহণে পাঠানো হবে।")
+        format!("{saved_bangla} এখনো কাউকে পাঠানো যায়নি — যোগাযোগ পৌঁছানো গেলে বা পরের গ্রহণে পাঠানো হবে।")
     } else {
         format!(
             "{saved_en} Not sent yet — it will go to accepted contacts when they are reachable or on next accept."
@@ -1429,9 +1448,15 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_save_profile(move |name, bio| {
         let Some(app) = weak.upgrade() else { return };
         app.set_settings_error(SharedString::default());
-        match update_own_profile(&state_clone, name.as_str(), bio.as_str(), None, false) {
+        match update_own_profile(
+            &state_clone,
+            name.as_str(),
+            bio.as_str(),
+            AvatarChange::Keep,
+            false,
+        ) {
             Ok(record) => {
-                app.set_display_name(SharedString::from(record.display_name.clone()));
+                app.set_display_name(SharedString::from(record.display_name));
                 refresh_profile_ui(&app, &state_clone);
                 let sent = broadcast_profile(&state_clone);
                 info!(
@@ -1466,7 +1491,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         let state_for_done = state_clone.clone();
         crate::run_in_background(
             weak.clone(),
-            move || -> Result<Option<(Vec<u8>, &'static str, String)>, String> {
+            move || -> Result<Option<ProcessedAvatar>, String> {
                 let Some(local) = crate::pick_any_file().map_err(|e| e.to_string())? else {
                     return Ok(None);
                 };
@@ -1486,7 +1511,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
                         &state_for_done,
                         &name,
                         &bio,
-                        Some(Some(avatar)),
+                        AvatarChange::Replace(avatar),
                         false,
                     ) {
                         Ok(_) => {
@@ -1534,7 +1559,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             |r| r.display_name.clone(),
         );
         let bio = profile.map_or_default(|r| r.bio);
-        match update_own_profile(&state_clone, &name, &bio, Some(None), false) {
+        match update_own_profile(&state_clone, &name, &bio, AvatarChange::Remove, false) {
             Ok(_) => {
                 refresh_profile_ui(&app, &state_clone);
                 let sent = broadcast_profile(&state_clone);

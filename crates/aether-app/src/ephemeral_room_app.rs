@@ -355,14 +355,18 @@ fn restore_permanent_if_showing(app: &AppWindow, killed: Option<Uuid>) {
     let showing = app.get_invite_text().to_string();
     let showing_killed = EphemeralRoomInvite::parse(&showing, now_millis())
         .is_ok_and(|invite| killed.is_none_or(|room_id| invite.room_id == room_id));
-    if showing_killed && let Some(permanent) = permanent_invite() {
-        if let Some(png) = invite_qr_png(&permanent) {
-            app.set_invite_qr_image(
-                slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-            );
-        }
-        app.set_invite_text(SharedString::from(permanent));
+    if !showing_killed {
+        return;
     }
+    let Some(permanent) = permanent_invite() else {
+        return;
+    };
+    if let Some(png) = invite_qr_png(&permanent) {
+        app.set_invite_qr_image(
+            slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+        );
+    }
+    app.set_invite_text(SharedString::from(permanent));
 }
 
 /// Wire the "One-time room QR" button in the My QR panel,

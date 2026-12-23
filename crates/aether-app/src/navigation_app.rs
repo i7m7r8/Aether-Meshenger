@@ -85,6 +85,7 @@ impl ConversationMode {
 /// Facts the mode derivation reads. All booleans are
 /// record-backed at the call site.
 #[derive(Clone, Copy, Debug, Default)]
+#[expect(clippy::struct_excessive_bools)] // independent record-backed facts, not a state machine
 pub struct ModeFacts {
     pub is_saved_messages: bool,
     pub is_group_or_channel: bool,
@@ -268,6 +269,7 @@ impl BackAction {
 
 /// Which layers are currently up.
 #[derive(Clone, Copy, Debug, Default)]
+#[expect(clippy::struct_excessive_bools)] // independent layer-visibility flags, not a state machine
 pub struct BackState {
     pub exit_confirm_visible: bool,
     pub locked: bool,
@@ -408,6 +410,12 @@ fn canonical_uuid(text: &str) -> Option<Uuid> {
 /// `aether://invite/<percent-encoded invite>`. No query
 /// spelling, no surrounding whitespace, no fragment, no
 /// extra segments. Everything else is malformed.
+///
+/// # Errors
+/// Returns the [`DeepLinkError`] naming why the link was
+/// refused (too long, bad scheme/host, empty or extra
+/// segments, fragment, control characters, bad percent
+/// encoding, or a malformed chat id / invite payload).
 pub fn parse_deep_link(text: &str) -> Result<DeepLink, DeepLinkError> {
     if text.chars().count() > DEEP_LINK_MAX_CHARS {
         return Err(DeepLinkError::TooLong);
@@ -458,7 +466,7 @@ pub fn parse_deep_link(text: &str) -> Result<DeepLink, DeepLinkError> {
                     .strip_prefix("aether://u/")
                     .is_some_and(|rest| !rest.is_empty()))
                 && !payload.chars().any(char::is_whitespace)
-                && !payload.chars().any(|c| c.is_control());
+                && !payload.chars().any(char::is_control);
             if !plausible {
                 return Err(DeepLinkError::BadInvitePayload);
             }
@@ -599,6 +607,7 @@ impl LookupState {
 /// (DHT off / node down) is never reported as "no such
 /// person", and a failed lookup is never "no results".
 #[must_use]
+#[expect(clippy::fn_params_excessive_bools)] // independent lookup inputs, mirroring the UI row state
 pub fn lookup_state(
     query_is_endpoint_id: bool,
     searching: bool,
@@ -670,6 +679,7 @@ impl PreviewKind {
 /// A draft never hides a live typing signal, and a failed
 /// send is never dressed up as delivered text.
 #[must_use]
+#[expect(clippy::fn_params_excessive_bools)] // independent preview inputs in precedence order
 pub fn preview_kind(
     typing: bool,
     has_draft: bool,
@@ -861,6 +871,7 @@ fn stage_share_text(app: &AppWindow, weak: &Weak<AppWindow>, state: &AppState, r
 }
 
 /// Wire the slice11 callbacks. Called once from init.
+#[expect(clippy::too_many_lines)] // one cohesive wiring flow; splitting hurts locality
 pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     // Back precedence: the shipped Slint dispatcher asks
     // this table, so tests and behaviour cannot drift.
@@ -988,7 +999,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         // edit and clear the unsent draft on success.)
         let mode = conversation_record(&state_clone, conversation_id)
             .map(|record| mode_for_record(&state_clone, &record).0);
-        if !mode.is_some_and(|mode| mode.composer_visible()) {
+        if !mode.is_some_and(ConversationMode::composer_visible) {
             show_error(
                 &weak,
                 tr(
@@ -1048,7 +1059,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
 }
 
 /// Take the staged Android intent from the
-/// DeepLinkActivity trampoline: `("view", uri)` for
+/// `DeepLinkActivity` trampoline: `("view", uri)` for
 /// `aether://…` links, `("send", text)` for shared text.
 /// `None` on desktop or when nothing is staged. Taking
 /// clears the slot, so repeats route again.
@@ -1435,7 +1446,7 @@ mod tests {
         let long = sanitise_share_text(&"x".repeat(SHARE_TEXT_MAX_CHARS + 10));
         assert!(long.truncated);
         assert_eq!(long.text.chars().count(), SHARE_TEXT_MAX_CHARS + 1);
-        assert!(sanitise_share_text("\u{0001}\u{202E}").text.is_empty());
+        assert_eq!(sanitise_share_text("\u{0001}\u{202E}").text, "");
         // Lone CR is a line break, not a deletion; plain
         // CRLF normalises without claiming stripped controls.
         let cr = sanitise_share_text("a\rb\r\nc\nd");

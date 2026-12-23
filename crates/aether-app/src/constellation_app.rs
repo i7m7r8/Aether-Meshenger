@@ -97,6 +97,7 @@ fn bootstrap_detail(bn: bool, health: &BootstrapNodeHealth) -> (String, bool) {
 /// Repaint bootstrap health, cached routing nodes and online
 /// contacts. Synchronous and cheap; the routing fetch itself
 /// runs only on open ([`refresh_routing`]).
+#[expect(clippy::too_many_lines)] // bootstrap, routing and contacts paint in one pass
 pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let bn = is_bn(state);
     let mut items: Vec<ConstellationNodeItem> = Vec::new();
@@ -139,7 +140,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
 
     // Middle rings: closest secure routing nodes from the
     // last live snapshot; radius follows XOR distance.
-    let routing = ROUTING.lock().map_or_else(|_| None, |guard| guard.clone());
+    let routing = ROUTING.lock().ok().and_then(|guard| guard.clone());
     if let Some(snapshot) = &routing {
         for (index, node) in snapshot.nodes.iter().enumerate() {
             // Golden-angle spread: deterministic, no overlap

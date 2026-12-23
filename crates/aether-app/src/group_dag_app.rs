@@ -104,9 +104,19 @@ struct GroupDag {
     lease_issued: bool,
 }
 
-fn registry() -> &'static Mutex<HashMap<String, GroupDag>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, GroupDag>>> = OnceLock::new();
+type DagRegistry = Mutex<HashMap<String, GroupDag>>;
+
+fn registry() -> &'static DagRegistry {
+    static REGISTRY: OnceLock<DagRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Lock the registry, recovering from poisoning: a panicked
+/// holder must not wedge every later DAG operation.
+fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, GroupDag>> {
+    registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn last_tick() -> &'static Mutex<u64> {
@@ -117,6 +127,7 @@ fn last_tick() -> &'static Mutex<u64> {
 /// Swarm member id for a peer id: the 32 endpoint bytes when the
 /// id is hex (the normal case), else a deterministic expansion
 /// (topology only; never an identity proof).
+#[must_use]
 pub(crate) fn member_id(peer_id: &str) -> MemberId {
     if let Ok(bytes) = hex_decode(peer_id)
         && bytes.len() == 32
@@ -129,10 +140,10 @@ pub(crate) fn member_id(peer_id: &str) -> MemberId {
     let mut state: u64 = 0xcbf2_9ce4_8422_2325;
     for (index, slot) in id.iter_mut().enumerate() {
         for byte in peer_id.bytes() {
-            state ^= u64::from(byte).wrapping_add(index as u64);
+            state ^= u64::from(byte).wrapping_add(u64::try_from(index).unwrap_or(u64::MAX));
             state = state.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        *slot = (state >> 32) as u8;
+        *slot = state.to_le_bytes()[4];
     }
     id
 }
@@ -151,11 +162,11 @@ fn resolver(
 ) -> impl Fn(&str) -> Option<HybridVerifyingKey> + use<> {
     let session = state.session.clone();
     let me = my_author_id(state);
-    let my_key = state
-        .identity
-        .identity()
-        .ok()
-        .map(|identity| identity.signing_public());
+    let my_key = if let Ok(identity) = state.identity.identity() {
+        Some(identity.signing_public())
+    } else {
+        None
+    };
     let members = state.session.group_members(group_id).unwrap_or_default();
     move |author: &str| {
         if author == me {
@@ -207,7 +218,7 @@ fn sign_closure(state: &AppState) -> Option<impl Fn(&[u8]) -> aether_crypto::Hyb
 fn ensure(state: &AppState, group_id: Uuid, bootstrap: bool) -> bool {
     let key = group_id.to_string();
     {
-        let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_registry();
         if guard.contains_key(&key) {
             return true;
         }
@@ -231,7 +242,7 @@ fn ensure(state: &AppState, group_id: Uuid, bootstrap: bool) -> bool {
                         );
                     }
                     let persisted: HashSet<String> =
-                        dag.linearized().iter().map(|c| c.id()).collect();
+                        dag.linearized().iter().map(Commit::id).collect();
                     (dag, persisted)
                 }
                 Err(e) => {
@@ -261,7 +272,7 @@ fn ensure(state: &AppState, group_id: Uuid, bootstrap: bool) -> bool {
     if entry.node.dag.is_empty() && bootstrap {
         bootstrap_genesis(state, group_id, &mut entry);
     }
-    let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_registry();
     guard.entry(key).or_insert(entry);
     true
 }
@@ -393,7 +404,7 @@ fn persist(state: &AppState, group_id: Uuid, entry: &mut GroupDag) {
 /// it): the caller then rotates legacy raw-key.
 pub(crate) fn epoch_key_binding(state: &AppState, group_id: Uuid) -> Option<EpochKeyBinding> {
     ensure(state, group_id, true);
-    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_registry();
     let entry = guard.get(&group_id.to_string())?;
     let dag_id = entry.node.dag.conversation_id()?.to_string();
     let (_, binding) = entry.node.dag.epoch_binding();
@@ -471,11 +482,10 @@ fn peer_id_for_member(member: MemberId, roster: &[String], me: &str) -> Option<S
 /// action always execute.
 fn drain_pending(state: &AppState, group_id: Uuid, offers_covered: bool) {
     let actions = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get_mut(&group_id.to_string()) {
-            Some(entry) => std::mem::take(&mut entry.pending_actions),
-            None => Vec::new(),
-        }
+        let mut guard = lock_registry();
+        guard
+            .get_mut(&group_id.to_string())
+            .map_or_else(Vec::new, |entry| std::mem::take(&mut entry.pending_actions))
     };
     let actions: Vec<SwarmAction> = actions
         .into_iter()
@@ -504,7 +514,7 @@ fn execute_actions(state: &AppState, group_id: Uuid, actions: Vec<SwarmAction>) 
                     && let Some(peer) = peer_for_member(state, group_id, member)
                     && !send_frame(state, group_id, &peer, frame)
                 {
-                    let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = lock_registry();
                     if let Some(entry) = guard.get_mut(&group_id.to_string()) {
                         entry
                             .node
@@ -518,13 +528,13 @@ fn execute_actions(state: &AppState, group_id: Uuid, actions: Vec<SwarmAction>) 
                     && let Some(peer) = peer_for_member(state, group_id, member)
                 {
                     let hello = {
-                        let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                        let guard = lock_registry();
                         guard
                             .get(&group_id.to_string())
                             .map(|entry| entry.node.hello(None))
                     };
                     let sent = hello.is_some_and(|hello| send_frame(state, group_id, &peer, hello));
-                    let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = lock_registry();
                     if let Some(entry) = guard.get_mut(&group_id.to_string()) {
                         if sent {
                             entry.node.maintainer.mark_connected(member, now_millis());
@@ -541,7 +551,7 @@ fn execute_actions(state: &AppState, group_id: Uuid, actions: Vec<SwarmAction>) 
                 }
             }
             SwarmAction::Drop(member) => {
-                let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_registry();
                 if let Some(entry) = guard.get_mut(&group_id.to_string()) {
                     entry
                         .node
@@ -576,7 +586,7 @@ fn execute_actions(state: &AppState, group_id: Uuid, actions: Vec<SwarmAction>) 
             }
             SwarmAction::RenewLease => renew_lease(state, group_id),
             SwarmAction::Persist => {
-                let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_registry();
                 if let Some(entry) = guard.get_mut(&group_id.to_string()) {
                     persist(state, group_id, entry);
                 }
@@ -598,7 +608,7 @@ fn renew_lease(state: &AppState, group_id: Uuid) {
         &sign,
     );
     let actions = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         match guard.get_mut(&group_id.to_string()) {
             Some(entry) => {
                 entry.lease_issued = true;
@@ -614,7 +624,7 @@ fn renew_lease(state: &AppState, group_id: Uuid) {
 fn broadcast_offer(state: &AppState, group_id: Uuid) {
     drain_pending(state, group_id, true);
     let (offer, members) = {
-        let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_registry();
         let Some(entry) = guard.get(&group_id.to_string()) else {
             return;
         };
@@ -642,7 +652,7 @@ fn hello_peer(state: &AppState, group_id: Uuid, peer_id: &str, force: bool) {
     ensure(state, group_id, true);
     let now = now_millis();
     let frames = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         let Some(entry) = guard.get_mut(&group_id.to_string()) else {
             return;
         };
@@ -667,7 +677,7 @@ fn hello_peer(state: &AppState, group_id: Uuid, peer_id: &str, force: bool) {
         sent_any |= send_frame(state, group_id, peer_id, frame);
     }
     {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         if let Some(entry) = guard.get_mut(&group_id.to_string()) {
             if sent_any {
                 entry
@@ -713,7 +723,7 @@ pub(crate) fn record_member_added(
     ensure(state, group_id, true);
     let peer = state.session.canonical_identity(member_id_str);
     {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         if let Some(entry) = guard.get_mut(&group_id.to_string())
             && !entry.node.dag.is_empty()
         {
@@ -756,7 +766,7 @@ pub(crate) fn record_member_removed(
 ) -> Option<EpochKeyBinding> {
     ensure(state, group_id, true);
     let peer = state.session.canonical_identity(member_id_str);
-    let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_registry();
     if let Some(entry) = guard.get_mut(&group_id.to_string())
         && !entry.node.dag.is_empty()
     {
@@ -784,7 +794,7 @@ pub(crate) fn announce_member_removed(state: &AppState, group_id: Uuid) {
 pub(crate) fn on_left_group(state: &AppState, group_id: Uuid) {
     ensure(state, group_id, false);
     {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         if let Some(entry) = guard.get_mut(&group_id.to_string())
             && !entry.node.dag.is_empty()
         {
@@ -829,7 +839,8 @@ pub(crate) fn on_peer_connected(state: &AppState, peer_id: &str) {
 /// past the referenced-body cap (or empty). Large bodies are
 /// no longer skipped: history anchors exactly what was sent.
 fn event_for_body(text: &str, reply_to: Option<String>) -> Option<DagEvent> {
-    if text.is_empty() || text.len() as u64 > MAX_REFERENCED_BODY_BYTES {
+    if text.is_empty() || u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_REFERENCED_BODY_BYTES
+    {
         return None;
     }
     if text.len() > MAX_BODY_BYTES {
@@ -857,14 +868,14 @@ pub(crate) fn dual_write_send(
     text: &str,
     reply_to_message: Option<&str>,
 ) -> Option<String> {
-    if text.len() as u64 > MAX_REFERENCED_BODY_BYTES {
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_REFERENCED_BODY_BYTES {
         warn!("dag dual-write skipped for {group_id}: body over referenced-body cap");
         return None;
     }
     ensure(state, group_id, true);
     let me = my_author_id(state);
     let commit_id = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         let entry = guard.get_mut(&group_id.to_string())?;
         if entry.node.dag.is_empty() {
             return None; // genesis not cloned yet
@@ -927,7 +938,7 @@ pub(crate) fn dual_write_receive(
     }
     let mut need_sync = false;
     {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         if let Some(entry) = guard.get_mut(&group_id.to_string()) {
             if let Some(commit_id) = dag_commit_id {
                 entry
@@ -952,7 +963,7 @@ pub(crate) fn commit_id_for_message(
     message_id: &str,
 ) -> Option<String> {
     ensure(state, group_id, false);
-    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_registry();
     guard
         .get(&group_id.to_string())
         .and_then(|entry| entry.msg_map.get(message_id).cloned())
@@ -1004,11 +1015,12 @@ fn plan_reconcile(
         let Some(message) = dag_state.messages.get(commit_id) else {
             continue;
         };
-        let existing = reverse
-            .get(commit_id.as_str())
-            .and_then(|msg_id| live(msg_id))
-            .or_else(|| live(commit_id))
-            .filter(|row| row.conversation_id == group_id);
+        let existing = if let Some(msg_id) = reverse.get(commit_id.as_str()) {
+            live(msg_id).or_else(|| live(commit_id))
+        } else {
+            live(commit_id)
+        }
+        .filter(|row| row.conversation_id == group_id);
         if message.deleted {
             if let Some(row) = existing {
                 actions.push(ReconcileAction::Delete {
@@ -1045,7 +1057,7 @@ fn plan_reconcile(
                     reply_to: message
                         .reply_to
                         .as_deref()
-                        .and_then(|anchor| reverse.get(anchor).map(|id| (*id).to_string())),
+                        .and_then(|anchor| reverse.get(anchor).copied().map(str::to_string)),
                     wall_millis: message.wall_millis,
                 });
             }
@@ -1059,7 +1071,7 @@ fn plan_reconcile(
 /// notification — cloned/caught-up history is not new mail.
 fn reconcile_history(state: &AppState, group_id: Uuid) -> usize {
     let (dag_state, msg_map) = {
-        let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_registry();
         match guard.get(&group_id.to_string()) {
             Some(entry) if !entry.node.dag.is_empty() => {
                 (entry.node.dag.state(), entry.msg_map.clone())
@@ -1155,11 +1167,12 @@ fn reconcile_history(state: &AppState, group_id: Uuid) -> usize {
 
 /// Cast a ban/unban vote (vote-policy conversations; also
 /// usable elsewhere). Returns whether the vote commit landed.
+#[must_use]
 pub(crate) fn cast_vote(state: &AppState, group_id: Uuid, peer: &str, unban: bool) -> bool {
     ensure(state, group_id, true);
     let peer = state.session.canonical_identity(peer);
     let landed = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         match guard.get_mut(&group_id.to_string()) {
             Some(entry) if !entry.node.dag.is_empty() => {
                 let event = if unban {
@@ -1184,6 +1197,7 @@ pub(crate) fn cast_vote(state: &AppState, group_id: Uuid, peer: &str, unban: boo
 
 /// Handle an incoming sealed DAG sync frame. Returns true when
 /// consumed (recognised kind), whatever the inner outcome.
+#[must_use]
 pub(crate) fn handle_sync_frame(state: &AppState, peer: &iroh::EndpointId, payload: &[u8]) -> bool {
     let Ok(outer) = serde_json::from_slice::<DagSyncOuter>(payload) else {
         return false;
@@ -1214,7 +1228,7 @@ pub(crate) fn handle_sync_frame(state: &AppState, peer: &iroh::EndpointId, paylo
     }
     ensure(state, group_id, false);
     let actions = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         match guard.get_mut(&group_id.to_string()) {
             Some(entry) => {
                 entry
@@ -1246,7 +1260,9 @@ pub(crate) fn handle_sync_frame(state: &AppState, peer: &iroh::EndpointId, paylo
 pub(crate) fn tick(state: &AppState) {
     let now = now_millis();
     {
-        let mut last = last_tick().lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = last_tick()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if now.saturating_sub(*last) < TICK_EVERY_MILLIS {
             return;
         }
@@ -1261,7 +1277,7 @@ pub(crate) fn tick(state: &AppState) {
         }
     }
     let group_ids: Vec<Uuid> = {
-        let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_registry();
         guard
             .keys()
             .filter_map(|k| k.parse::<Uuid>().ok())
@@ -1271,7 +1287,7 @@ pub(crate) fn tick(state: &AppState) {
         // Learn roster members into the maintainer.
         let members = state.session.group_members(group_id).unwrap_or_default();
         let (actions, need_lease, checkpoint_due) = {
-            let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_registry();
             let Some(entry) = guard.get_mut(&group_id.to_string()) else {
                 continue;
             };
@@ -1311,7 +1327,7 @@ fn checkpoint_and_prune(state: &AppState, group_id: Uuid) {
         return;
     };
     let dropped = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_registry();
         let Some(entry) = guard.get_mut(&group_id.to_string()) else {
             return;
         };
@@ -1357,16 +1373,16 @@ fn checkpoint_and_prune(state: &AppState, group_id: Uuid) {
 /// target closest to threshold, with a `×N` suffix when
 /// several targets have open votes (was: whichever target
 /// sorted first, silently hiding the rest). Language-neutral
-/// numerals, EN/BN labels stay in strings.slint.
-fn vote_progress(
-    votes: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-    threshold: usize,
-) -> String {
+/// numerals, EN/BN labels stay in `strings.slint`.
+type VoteMap = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+fn vote_progress(votes: &VoteMap, threshold: usize) -> String {
     let Some(best) = votes.values().map(std::collections::BTreeSet::len).max() else {
         return String::new();
     };
     if votes.len() > 1 {
-        format!("{best}/{threshold} \u{d7}{}", votes.len())
+        let targets = votes.len();
+        format!("{best}/{threshold} \u{d7}{targets}")
     } else {
         format!("{best}/{threshold}")
     }
@@ -1374,11 +1390,11 @@ fn vote_progress(
 
 /// slice3: fill the Slint DAG status row (mode badge,
 /// sync/clone progress, invited/banned/left, vote progress,
-/// fork banner). Labels are `S.dag-*` in strings.slint
+/// fork banner). Labels are `S.dag-*` in `strings.slint`
 /// (EN/BN); Rust supplies only codes and counts.
 pub(crate) fn apply_status(app: &crate::AppWindow, state: &AppState, group_id: Uuid) {
     ensure(state, group_id, false);
-    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_registry();
     let Some(entry) = guard.get(&group_id.to_string()) else {
         drop(guard);
         clear_status(app);
@@ -1421,16 +1437,20 @@ pub(crate) fn apply_status(app: &crate::AppWindow, state: &AppState, group_id: U
         0
     });
     let count = |role: DagRole| {
-        i32::try_from(dag_state.roles.values().filter(|r| **r == role).count()).unwrap_or(i32::MAX)
+        i32::try_from(
+            dag_state
+                .roles
+                .values()
+                .filter(|held| *held == &role)
+                .count(),
+        )
+        .unwrap_or(i32::MAX)
     };
     app.set_dag_invited(count(DagRole::Invited));
     app.set_dag_banned(count(DagRole::Banned));
     app.set_dag_left(count(DagRole::Left));
     let threshold = dag_state.vote_threshold();
-    let progress = |votes: &std::collections::BTreeMap<
-        String,
-        std::collections::BTreeSet<String>,
-    >| { vote_progress(votes, threshold) };
+    let progress = |votes: &VoteMap| vote_progress(votes, threshold);
     app.set_dag_ban_vote_progress(progress(&dag_state.ban_votes).into());
     app.set_dag_unban_vote_progress(progress(&dag_state.unban_votes).into());
     app.set_dag_fork(entry.node.dag.heads().len() > 1);
@@ -1489,11 +1509,10 @@ mod tests {
         let small = event_for_body("hi", None).unwrap();
         assert!(matches!(small, DagEvent::Message { .. }));
         let large_body = "y".repeat(MAX_BODY_BYTES + 5);
-        match event_for_body(&large_body, None).unwrap() {
-            DagEvent::MessageRef { body_ref, .. } => {
-                assert!(verify_body_ref(&large_body, &body_ref));
-            }
-            other => panic!("expected MessageRef, got {other:?}"),
+        if let DagEvent::MessageRef { body_ref, .. } = event_for_body(&large_body, None).unwrap() {
+            assert!(verify_body_ref(&large_body, &body_ref));
+        } else {
+            panic!("expected MessageRef");
         }
         assert!(event_for_body("", None).is_none());
     }

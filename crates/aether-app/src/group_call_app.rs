@@ -1358,9 +1358,11 @@ impl GroupCallManager {
         // would otherwise poison the whole authorship
         // config at pipeline arm time and silently leave
         // the call membership-only.
-        match ed25519_dalek::VerifyingKey::from_bytes(&key) {
-            Ok(verifying) if !verifying.is_weak() => {}
-            _ => return false,
+        if !matches!(
+            ed25519_dalek::VerifyingKey::from_bytes(&key),
+            Ok(verifying) if !verifying.is_weak()
+        ) {
+            return false;
         }
         let on_roster = self.session.as_ref().is_some_and(|session| {
             session.id() == call_id
@@ -2289,6 +2291,7 @@ mod tests {
     // the host, which rotates (or re-sends the current
     // epoch), and only the newer epoch clears the queue.
     #[test]
+    #[expect(clippy::too_many_lines)] // one cohesive scenario; splitting hurts locality
     fn slice6_falsify_fix_non_host_kick_host_offline_queues_rotation() {
         let call_id = Uuid::now_v7();
         // "me" is a non-host moderator; alice is the target.
@@ -3649,7 +3652,7 @@ async fn send_leg_signal(
     state: &AppState,
     peer_id: &str,
     call_id: Uuid,
-    signal: CallSignaling,
+    signal: &CallSignaling,
 ) -> bool {
     // Legs are addressed by roster identity; the wire goes
     // to the device that joined for that identity, sealed
@@ -3658,7 +3661,7 @@ async fn send_leg_signal(
         .group_call
         .lock()
         .map_or_else(|_| peer_id.to_string(), |m| m.fork_resolve(peer_id));
-    let Some(envelope) = crate::seal_group_leg_envelope(state, &device, call_id, &signal) else {
+    let Some(envelope) = crate::seal_group_leg_envelope(state, &device, call_id, signal) else {
         warn!("group leg signal to {peer_id} not sent: could not seal hybrid-signed envelope");
         return false;
     };
@@ -3687,7 +3690,7 @@ fn spawn_leg_ice_forwarder(
             if let CallSignaling::IceCandidate(json) = &signal {
                 diag_with_leg(&state, &peer_id, |leg| leg.note_local_candidate(json));
             }
-            if !send_leg_signal(&state, &peer_id, call_id, signal).await {
+            if !send_leg_signal(&state, &peer_id, call_id, &signal).await {
                 diag_with_leg(&state, &peer_id, |leg| leg.local_send_failed += 1);
             }
         }
@@ -3848,7 +3851,7 @@ async fn create_leg(
                 return Err(error);
             }
         };
-        if send_leg_signal(state, peer_id, call_id, CallSignaling::Offer(offer)).await {
+        if send_leg_signal(state, peer_id, call_id, &CallSignaling::Offer(offer)).await {
             diag_with_leg(state, peer_id, |leg| {
                 if leg.offer_millis.is_none() {
                     leg.offer_millis = Some(now_millis());
@@ -3942,7 +3945,7 @@ async fn reoffer_leg(
             return;
         }
     };
-    if send_leg_signal(state, peer_id, call_id, CallSignaling::Offer(offer)).await {
+    if send_leg_signal(state, peer_id, call_id, &CallSignaling::Offer(offer)).await {
         diag_with_leg(state, peer_id, |leg| leg.note_reoffer(now_millis()));
         if let Ok(mut manager) = state.group_call.lock()
             && let Some(session) = manager.session_mut()
@@ -4273,6 +4276,7 @@ impl LegSetupTracker {
 // it replaced), the foreground service and call audio
 // mode all come down instead of leaking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)] // independent teardown decisions, not a state machine
 struct HostedTeardownPlan {
     close_leg_pcs: bool,
     stop_current_pipeline: bool,
@@ -4300,13 +4304,12 @@ const fn hosted_teardown_plan(keep_one_to_one: bool, pipeline_changed: bool) -> 
 // handles), stop/restore pipelines per the plan above,
 // stop the foreground service and restore audio when no
 // 1:1 call remains, and finish call history as failed.
-#[expect(clippy::too_many_lines)] // one cohesive teardown; splitting hurts locality
 async fn teardown_failed_hosted_group(
     state: &Arc<AppState>,
     call_id: Uuid,
     fork_seed: &[(String, Vec<String>)],
     reached: &[String],
-    previous_pipeline: Option<Arc<aether_media::MediaPipeline>>,
+    previous_pipeline: &Option<Arc<aether_media::MediaPipeline>>,
     keep_one_to_one: bool,
 ) {
     let current_pipeline = state
@@ -4314,7 +4317,7 @@ async fn teardown_failed_hosted_group(
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
-    let pipeline_changed = match (&previous_pipeline, &current_pipeline) {
+    let pipeline_changed = match (previous_pipeline, &current_pipeline) {
         (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
         (None, None) => false,
         _ => true,
@@ -4368,9 +4371,9 @@ async fn teardown_failed_hosted_group(
         }
         let taken = guard.take();
         if plan.restore_previous_pipeline {
-            *guard = previous_pipeline.clone();
+            guard.clone_from(previous_pipeline);
         } else if !plan.stop_current_pipeline {
-            *guard = taken.clone();
+            guard.clone_from(&taken);
         }
         taken
     });
@@ -4381,7 +4384,7 @@ async fn teardown_failed_hosted_group(
         pipeline.stop();
     }
     if plan.stop_previous_pipeline
-        && let Some(previous) = &previous_pipeline
+        && let Some(previous) = previous_pipeline
     {
         previous.set_media_tap(None);
         previous.stop();
@@ -4655,7 +4658,7 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                previous_pipeline,
+                &previous_pipeline,
                 false,
             )
             .await;
@@ -4703,7 +4706,7 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                previous_pipeline,
+                &previous_pipeline,
                 false,
             )
             .await;
@@ -4861,7 +4864,7 @@ pub fn host_escalated_group(
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                previous_pipeline,
+                &previous_pipeline,
                 true,
             )
             .await;
@@ -4916,7 +4919,7 @@ pub fn host_escalated_group(
                 call_id,
                 &fork_seed,
                 &reached_identities,
-                previous_pipeline,
+                &previous_pipeline,
                 true,
             )
             .await;
@@ -6299,7 +6302,8 @@ async fn handle_leg_signal(
                                 u32::try_from(total - applied).unwrap_or(u32::MAX);
                         });
                     }
-                    if send_leg_signal(state, peer_id, call_id, CallSignaling::Answer(answer)).await
+                    if send_leg_signal(state, peer_id, call_id, &CallSignaling::Answer(answer))
+                        .await
                     {
                         diag_with_leg(state, peer_id, |leg| {
                             if leg.answer_millis.is_none() {
@@ -6432,25 +6436,19 @@ async fn handle_leg_signal(
             Box::pin(reconcile_legs(state, call_id, kind, None)).await;
             true
         }
-        // Group legs auto-answer; there is no ringing
-        // surface to ack. A 1:1 ringing ack on a leg is
-        // meaningless and changes nothing.
-        CallSignaling::Ringing => false,
-        // Hold is a 1:1 concept; a group leg has no hold
-        // surface (mute/camera state rides MediaState).
-        CallSignaling::Hold { .. } => false,
-        // Media-change consent is a 1:1 audio->video
-        // upgrade; a group call's kind is fixed by the
-        // signed invite and camera state rides MediaState,
-        // so there is nothing to consent to on a leg.
-        CallSignaling::MediaChangeRequest { .. } | CallSignaling::MediaChangeResponse { .. } => {
-            false
-        }
-        // Stepped-away on a group call rides the roster
-        // Presence signal (which also reconciles legs /
-        // re-arms the pipeline); the 1:1 leg signal must
-        // not fold presence in behind that path's back.
-        CallSignaling::SteppedAway(_) => false,
+        // 1:1-only leg signals change nothing on a group leg:
+        // ringing ack (group legs auto-answer, no ringing
+        // surface), hold (mute/camera rides MediaState),
+        // media-change consent (call kind is fixed by the
+        // signed invite), and stepped-away (presence rides
+        // the roster Presence signal, which also reconciles
+        // legs / re-arms the pipeline; the 1:1 leg signal
+        // must not fold presence in behind that path's back).
+        CallSignaling::Ringing
+        | CallSignaling::Hold { .. }
+        | CallSignaling::MediaChangeRequest { .. }
+        | CallSignaling::MediaChangeResponse { .. }
+        | CallSignaling::SteppedAway(_) => false,
         CallSignaling::ScreenShare(sharing) => {
             if let Ok(mut manager) = state.group_call.lock() {
                 let _ = manager.apply_signal(
@@ -6511,6 +6509,7 @@ async fn handle_leg_signal(
 /// Also feeds mixer/mic audio levels into the core's
 /// active-speaker tracking, so tile order and the speaking
 /// marker follow real voices.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn poll_group_legs(state: &Arc<AppState>) -> bool {
     if let Some(pipeline) = state
         .media_pipeline
@@ -6965,6 +6964,7 @@ pub fn group_leg_diagnostics_report(state: &AppState) -> Option<String> {
 /// live audio level, the level-ring intensity derived from
 /// it, and whether this tile holds the spotlight.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(clippy::struct_excessive_bools)] // UI snapshot flags rendered independently per tile
 pub struct GroupTileView {
     /// Remote peer id.
     pub peer_id: String,
@@ -6986,11 +6986,11 @@ pub struct GroupTileView {
     // slice6: moderation/presence tile facts for the UI.
     /// Pinned by a moderator.
     pub pinned: bool,
-    /// Hand raised (moderator LowerHand target).
+    /// Hand raised (moderator `LowerHand` target).
     pub hand_raised: bool,
     /// This participant may moderate.
     pub moderator: bool,
-    /// Presence code: active/stepped_away/detached.
+    /// Presence code: `active`/`stepped_away`/`detached`.
     pub presence: &'static str,
     /// Transport code: live/reconnecting/dead.
     pub transport: &'static str,
@@ -7034,7 +7034,7 @@ pub fn spotlight_peer<'a>(
 /// recipient, if any. Moderation and Presence are slice6
 /// variants an older build drops (silently diverging its
 /// roster); the baseline signals broadcast here
-/// (ScreenShare release) predate them and stay ungated.
+/// (`ScreenShare` release) predate them and stay ungated.
 fn roster_signal_capability(signal: &GroupCallSignal) -> Option<&'static str> {
     match signal {
         GroupCallSignal::Moderation { .. } => Some("group_call_moderation"),
@@ -7187,14 +7187,14 @@ mod wire_gate_roster_broadcast_tests {
 /// before anything applies locally or is broadcast — a
 /// non-moderator tap errors and sends nothing. Kick
 /// removes the target locally and broadcasts the order;
-/// the host rotates the SFrame epoch and redistributes
+/// the host rotates the `SFrame` epoch and redistributes
 /// only to joined, non-detached members. A non-host
 /// moderator cannot rotate: with the host offline the
 /// rotation is queued + surfaced and exclusion is not
 /// claimed until the host's new epoch lands
 /// (slice6-falsify-fix P0-4). The target's own client
 /// leaves on receipt.
-/// MuteRequest only asks: the target's client enforces
+/// `MuteRequest` only asks: the target's client enforces
 /// and announces, we never flip their roster entry.
 ///
 /// # Errors
@@ -7434,6 +7434,7 @@ pub fn group_call_live(state: &AppState) -> bool {
 /// call, so lock ordering with the media paths cannot
 /// form. No fake 1:1 session is ever synthesised.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)] // UI snapshot flags rendered independently
 pub struct GroupCallUiState {
     pub kind: GroupCallKind,
     pub local_muted: bool,
@@ -7451,7 +7452,7 @@ pub struct GroupCallUiState {
     pub local_joined_millis: u64,
     pub host_id: String,
     pub local_id: String,
-    /// SFrame media key held for this session.
+    /// `SFrame` media key held for this session.
     pub sframe_armed: bool,
     // slice6: moderation/presence/transport snapshot.
     /// Local participant may issue moderation orders.

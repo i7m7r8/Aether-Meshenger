@@ -4,7 +4,7 @@
 //! "End-to-end encrypted" unconditionally — while ringing
 //! (no media path exists yet), to a peer whose safety
 //! number was never compared, and in group calls during
-//! the pre-SFrame window where media is only per-leg
+//! the pre-`SFrame` window where media is only per-leg
 //! DTLS-SRTP inside the relay tree. A security label that
 //! never changes teaches users to ignore it and overclaims
 //! in exactly the windows that matter.
@@ -63,6 +63,7 @@ pub enum CallSecurityKind {
 /// `""` (hide), `"pending"`, `"verified"`, `"unverified"`,
 /// `"group-e2e"`, `"group-partial"`.
 #[must_use]
+#[expect(clippy::too_many_lines)] // exhaustive phase/kind/language claim table
 pub fn call_security_status(
     bn: bool,
     phase: CallSecurityPhase,
@@ -224,7 +225,7 @@ mod tests {
                 },
             );
             assert_eq!(code, "");
-            assert_eq!(text.len(), 0);
+            assert!(text.is_empty());
         }
     }
 

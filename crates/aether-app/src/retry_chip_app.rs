@@ -148,7 +148,7 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
 /// landed) so the code never prints twice. Unparseable
 /// text falls back to the bare code — presence is still
 /// honest, counts are never invented.
-fn compact_relay_suffix(relay_chip: Option<String>, suffix: &str, bn: bool) -> String {
+fn compact_relay_suffix(relay_chip: Option<&str>, suffix: &str, bn: bool) -> String {
     let Some(text) = relay_chip else {
         return String::new();
     };
@@ -211,6 +211,7 @@ fn partial_mailbox_label(published: usize, total: usize, bn: bool) -> String {
 
 /// Chip text for one conversation, from the planner book.
 /// Read-only: computing the label never dials or mutates.
+#[expect(clippy::too_many_lines)] // one cohesive chip-label decision flow
 pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uuid) -> String {
     let Some(record) = conversation_record(state, conversation_id) else {
         return String::new();
@@ -311,7 +312,7 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
         // 360px) and suppressed when the session slot
         // already carries the typed relay refusal.
         let relay_suffix = compact_relay_suffix(
-            crate::relay_forward_app::relay_no_candidate_chip(state, others[0], bn),
+            crate::relay_forward_app::relay_no_candidate_chip(state, others[0], bn).as_deref(),
             &suffix,
             bn,
         );
@@ -345,7 +346,7 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
                 state.dht_enabled(),
             );
             let relay_suffix = compact_relay_suffix(
-                crate::relay_forward_app::relay_no_candidate_chip(state, chosen, bn),
+                crate::relay_forward_app::relay_no_candidate_chip(state, chosen, bn).as_deref(),
                 &suffix,
                 bn,
             );
@@ -374,7 +375,8 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
             .map(|suffix| format!(" · {suffix}"))
             .unwrap_or_else(|| {
                 compact_relay_suffix(
-                    crate::relay_forward_app::relay_no_candidate_chip(state, others[0], bn),
+                    crate::relay_forward_app::relay_no_candidate_chip(state, others[0], bn)
+                        .as_deref(),
                     "",
                     bn,
                 )
@@ -399,8 +401,7 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
     let relay_suffix = others
         .iter()
         .find_map(|peer_id| session_blocker_app::relay_chip_suffix(peer_id, bn))
-        .map(|suffix| format!(" · {suffix}"))
-        .unwrap_or_default();
+        .map_or_default(|suffix| format!(" · {suffix}"));
     format!("{label}{relay_suffix}")
 }
 
@@ -639,19 +640,19 @@ mod tests {
         let en = "RELAY_NO_CANDIDATE — no volunteer relay known (known 0, ranked 0); discovering"
             .to_string();
         assert_eq!(
-            compact_relay_suffix(Some(en), "DEPOSIT_UNPUBLISHED — x", false),
+            compact_relay_suffix(Some(&en), "DEPOSIT_UNPUBLISHED — x", false),
             " · RELAY_NO_CANDIDATE (known 0, ranked 0)"
         );
         let bn = "RELAY_NO_CANDIDATE — কোনো স্বেচ্ছাসেবী রিলে জানা নেই (জানা 3, ranked 0); খোঁজ চলছে"
             .to_string();
         assert_eq!(
-            compact_relay_suffix(Some(bn), "DEPOSIT_UNPUBLISHED — x", true),
+            compact_relay_suffix(Some(&bn), "DEPOSIT_UNPUBLISHED — x", true),
             " · RELAY_NO_CANDIDATE (জানা ৩, ranked ০)"
         );
         // Typed recorder already in the suffix: no dup.
         assert_eq!(
             compact_relay_suffix(
-                Some("RELAY_NO_CANDIDATE (known 0, ranked 0)".to_string()),
+                Some("RELAY_NO_CANDIDATE (known 0, ranked 0)"),
                 "DEPOSIT_PUT_FAILED — x · RELAY_NO_CANDIDATE (0 candidates, 0 volunteers, 9s ago)",
                 false
             ),
@@ -660,7 +661,7 @@ mod tests {
         assert_eq!(compact_relay_suffix(None, "DIAL_FAILED", false), "");
         // Unparseable: bare code, counts never invented.
         assert_eq!(
-            compact_relay_suffix(Some("RELAY_NO_CANDIDATE".to_string()), "x", false),
+            compact_relay_suffix(Some("RELAY_NO_CANDIDATE"), "x", false),
             " · RELAY_NO_CANDIDATE"
         );
     }

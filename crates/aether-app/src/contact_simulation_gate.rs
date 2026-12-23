@@ -459,7 +459,7 @@ fn publish_frameless_initiate(
     .expect("seal frameless initiate");
     let slot = inbox_slot(&sender.state.fingerprint, &recipient.state.fingerprint);
     let receipt = sender.state.runtime.block_on(publish_deposit(
-        &**store,
+        store,
         &recipient.state.fingerprint,
         slot,
         &sealed,
@@ -484,9 +484,9 @@ fn keeper_respond_for(instance: &Instance, peer_id: &str) -> bool {
         .ok()
         .flatten()
         .is_some_and(|pending| {
-            pending
-                .iter()
-                .any(|entry| entry.get("peer_id").and_then(|v| v.as_str()) == Some(peer_id))
+            pending.iter().any(|entry| {
+                entry.get("peer_id").and_then(serde_json::Value::as_str) == Some(peer_id)
+            })
         })
 }
 

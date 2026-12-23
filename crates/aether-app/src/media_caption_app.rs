@@ -108,7 +108,7 @@ fn stream_copy(source: &Path, dest: &Path) -> anyhow::Result<u64> {
             break;
         }
         output.write_all(&buffer[..read])?;
-        total += read as u64;
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
     }
     output.sync_all()?;
     Ok(total)
@@ -119,7 +119,7 @@ fn stream_copy(source: &Path, dest: &Path) -> anyhow::Result<u64> {
 /// non-alphanumeric is dropped rather than trusted).
 fn safe_extension(path: &Path) -> String {
     path.extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .map(|ext| {
             ext.chars()
                 .filter(char::is_ascii_alphanumeric)
@@ -207,7 +207,7 @@ fn stage_one(state: &AppState, picked_path: &Path) -> anyhow::Result<PendingItem
     };
     let original_name = picked_path
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("file")
         .to_string();
     // The send path re-derives kind from the staged name,

@@ -219,7 +219,7 @@ pub fn stage_story_media(
     let duration_ms = probe.map_or(0, |probe| probe.duration_us / 1000);
     let ext = safe_story_ext(
         path.file_name()
-            .and_then(|name| name.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .unwrap_or(""),
         match kind {
             StoryMediaKind::Photo => "jpg",
@@ -265,7 +265,7 @@ pub fn stage_story_media(
         .unwrap_or_default();
     let picked_name = path
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("story")
         .replace(['/', '\\'], "_");
     let media = aether_messaging::drafts::StoryDraftMedia {
@@ -750,7 +750,7 @@ pub fn post_story(state: &AppState, text: &str, color_index: u8) -> anyhow::Resu
 fn story_media_type(path: &Path) -> Option<(StoryMediaKind, &'static str)> {
     match path
         .extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase()
         .as_str()
@@ -774,7 +774,7 @@ fn story_media_type(path: &Path) -> Option<(StoryMediaKind, &'static str)> {
 fn safe_story_ext(file_name: &str, fallback: &str) -> String {
     let ext = Path::new(file_name)
         .extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
     if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -786,7 +786,7 @@ fn safe_story_ext(file_name: &str, fallback: &str) -> String {
 
 /// Post a photo/video story from a picked file: spool it to
 /// disk, store the descriptor in the encrypted book, fan the
-/// descriptor + 64 KiB chunks out to the audience. Size is
+/// descriptor + 64 `KiB` chunks out to the audience. Size is
 /// unlimited; photo dimensions come from the real decoder
 /// and an undecodable photo is refused.
 ///
@@ -837,7 +837,7 @@ pub fn post_media_story_trim(
     let quality = crate::media_send_quality(state);
     let mut ext = path
         .extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("bin")
         .to_ascii_lowercase();
     let mut transcoded_image: Option<Vec<u8>> = None;
@@ -954,7 +954,7 @@ pub fn post_media_story_trim(
     // (capture time, subject) never reaches the audience.
     let picked_name = path
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("story")
         .replace(['/', '\\'], "_");
     let file_name = outgoing_file_name(
@@ -1512,7 +1512,7 @@ fn pending_map() -> std::sync::MutexGuard<
 }
 
 /// Exact byte length chunk `index` of `media` must carry:
-/// full 64 KiB except the last chunk. `None` out of range.
+/// full 64 `KiB` except the last chunk. `None` out of range.
 /// A short non-final chunk would leave sparse zeros and
 /// only fail the hash after the whole transfer — reject it
 /// on arrival instead.
@@ -1837,6 +1837,7 @@ pub(crate) fn ingest_dht_frame(
     Some(outcome)
 }
 
+#[expect(clippy::too_many_lines)] // sweep + paint one cohesive refresh
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     let (rings, own_count) = state.story_book.lock().map_or((Vec::new(), 0), |mut book| {
@@ -1888,7 +1889,7 @@ pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
                 }
                 let stem = path
                     .file_stem()
-                    .and_then(|stem| stem.to_str())
+                    .and_then(std::ffi::OsStr::to_str)
                     .unwrap_or_default()
                     .to_string();
                 let is_partial = path.extension().is_some_and(|ext| ext == "partial");

@@ -166,7 +166,9 @@ fn book_lock() -> &'static std::sync::Mutex<()> {
 }
 
 fn upsert(state: &AppState, entry: WaitingTransfer) {
-    let _guard = book_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = book_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut book = load(state);
     // slice9: keyed by (transfer, peer, direction) so a
     // group/multi-device send holds one entry per
@@ -193,7 +195,9 @@ fn upsert(state: &AppState, entry: WaitingTransfer) {
 
 // slice9: remove only one peer's entry for a transfer.
 fn remove_peer(state: &AppState, transfer_id: Uuid, peer_id: &str) {
-    let _guard = book_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = book_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut book = load(state);
     book.retain(|item| !(item.offer.transfer_id == transfer_id && item.peer_id == peer_id));
     save(state, &book);
@@ -392,7 +396,7 @@ pub fn restore_waiting(state: &AppState) {
 }
 
 /// slice9 R3: unknown-transfer admission by capability:
-/// only a peer that advertised WITHOUT transfer_control
+/// only a peer that advertised WITHOUT `transfer_control`
 /// is legacy push. Capable or unknown-capability senders
 /// must offer first — their chunks/headers never spool
 /// pre-accept (hold is receiver-enforced, not merely
@@ -464,7 +468,6 @@ pub fn chunk_admitted(state: &AppState, peer_id: &str, transfer_id: Uuid) -> boo
 /// size and conversation): accepting one file must not
 /// admit a different file under the same transfer id.
 #[must_use]
-#[expect(clippy::too_many_arguments)]
 pub fn header_admitted(
     state: &AppState,
     peer_id: &str,
@@ -502,7 +505,6 @@ pub fn header_admitted(
 /// and a known non-Active entry (offered/paused/declined)
 /// stays held. Returns true only when bytes may land.
 #[must_use]
-#[expect(clippy::too_many_arguments)]
 pub fn dht_file_admitted(
     state: &AppState,
     peer_id: &str,
@@ -559,7 +561,7 @@ pub fn dht_file_admitted(
 }
 
 /// slice9 falsify (DHT bypass, direct mailbox): whether a
-/// MediaBytes deposit for `transfer_id` from `peer_id`
+/// `MediaBytes` deposit for `transfer_id` from `peer_id`
 /// should be downloaded at all. A known incoming entry
 /// that is not Active (offered/paused/declined) means a
 /// held file: skip the download (no spool, no bandwidth)
@@ -875,7 +877,7 @@ pub fn note_legacy_sent(state: &AppState, transfer_id: Uuid, peer_id: &str) {
 /// honestly via `on_fail` instead of serving bad bytes.
 /// Pause/cancel (entry paused/removed) stops between
 /// chunks. Runs on a worker thread.
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn send_ranges_verified(
     state: Arc<AppState>,
     peer_id: String,
@@ -896,13 +898,13 @@ fn send_ranges_verified(
         return;
     }
     std::thread::spawn(move || {
-        let transfer_id = header.transfer_id;
         struct Release(Uuid, String);
         impl Drop for Release {
             fn drop(&mut self) {
                 release_inflight(self.0, &self.1);
             }
         }
+        let transfer_id = header.transfer_id;
         let _release = Release(transfer_id, peer_id.clone());
         let fail = |state: &AppState| {
             if let Some(control) = &on_fail {
@@ -930,7 +932,9 @@ fn send_ranges_verified(
             return;
         }
         // Persist per-chunk hashes for future verifies.
-        let _book_guard = book_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _book_guard = book_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut index = load_content_index(&state);
         index.register(ContentEntry {
             blake3_hex: hash.clone(),
@@ -949,12 +953,12 @@ fn send_ranges_verified(
         // (slow) verify, before the header moves — a pause/
         // cancel during hashing must not emit header+chunks.
         if let Some(gate_peer) = &gate_entry_peer {
-            match get_peer(&state, transfer_id, gate_peer) {
-                Some(current) if current.phase == Phase::Active => {}
-                _ => {
-                    info!("transfer {transfer_id} serve stopped before header (paused/cancelled)");
-                    return;
-                }
+            if !matches!(
+                get_peer(&state, transfer_id, gate_peer),
+                Some(current) if current.phase == Phase::Active
+            ) {
+                info!("transfer {transfer_id} serve stopped before header (paused/cancelled)");
+                return;
             }
         }
         let Some(addr) = state.peer_addr(&peer_id) else {
@@ -985,12 +989,12 @@ fn send_ranges_verified(
                 // slice9: outgoing pause/cancel in bubble
                 // stops the resend between chunks.
                 if let Some(gate_peer) = &gate_entry_peer {
-                    match get_peer(&state, transfer_id, gate_peer) {
-                        Some(current) if current.phase == Phase::Active => {}
-                        _ => {
-                            info!("transfer {transfer_id} resend stopped (paused/cancelled)");
-                            return;
-                        }
+                    if !matches!(
+                        get_peer(&state, transfer_id, gate_peer),
+                        Some(current) if current.phase == Phase::Active
+                    ) {
+                        info!("transfer {transfer_id} resend stopped (paused/cancelled)");
+                        return;
                     }
                 }
                 let offset = u64::from(chunk_index) * crate::FILE_CHUNK_BYTES as u64;
@@ -1101,7 +1105,9 @@ fn claim_incoming_active(
     peer_id: &str,
     first_accept: bool,
 ) -> Option<WaitingTransfer> {
-    let _guard = book_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = book_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut book = load(state);
     let entry = book.iter_mut().find(|item| {
         item.offer.transfer_id == transfer_id
@@ -1129,7 +1135,9 @@ fn claim_outgoing_active(
     peer_id: &str,
     first_accept: bool,
 ) -> Option<WaitingTransfer> {
-    let _guard = book_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = book_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut book = load(state);
     let entry = book.iter_mut().find(|item| {
         item.offer.transfer_id == transfer_id
@@ -1159,7 +1167,9 @@ fn take_incoming_offered(
     transfer_id: Uuid,
     peer_id: &str,
 ) -> Option<WaitingTransfer> {
-    let _guard = book_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = book_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut book = load(state);
     let at = book.iter().position(|item| {
         item.offer.transfer_id == transfer_id
@@ -1184,14 +1194,14 @@ fn inflight_book() -> &'static std::sync::Mutex<std::collections::HashSet<(Uuid,
 fn claim_inflight(transfer_id: Uuid, peer_id: &str) -> bool {
     inflight_book()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert((transfer_id, peer_id.to_string()))
 }
 
 fn release_inflight(transfer_id: Uuid, peer_id: &str) {
     inflight_book()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&(transfer_id, peer_id.to_string()));
 }
 
@@ -1237,7 +1247,9 @@ fn serve_budget_reserve(peer_id: &str, bytes: u64) -> bool {
         std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
     > = std::sync::OnceLock::new();
     let book = BOOK.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut guard = book.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = book
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = now_millis();
     guard.retain(|_, (_, window_start)| now.saturating_sub(*window_start) < 3_600_000);
     let entry = guard.entry(peer_id.to_string()).or_insert((0, now));
@@ -1252,7 +1264,7 @@ fn serve_budget_reserve(peer_id: &str, bytes: u64) -> bool {
 // ranges across advertised holders, fetch those, and ask
 // the author only for uncovered ranges. Wakes the author
 // device only when it cannot be reached live.
-fn accept_entry(state: &Arc<AppState>, entry: WaitingTransfer, first_accept: bool) {
+fn accept_entry(state: &Arc<AppState>, entry: &WaitingTransfer, first_accept: bool) {
     // slice9 falsify (decline race): atomic claim — a
     // decline/cancel that landed while a thread verified
     // wins, and this snapshot can never resurrect it.
@@ -1545,7 +1557,7 @@ pub fn retry_waiting_for_peer(state: &Arc<AppState>, peer_id: &str) {
                 // a pause/decline landing after `load` must
                 // not restart a held download.
                 if dht_download_wanted(state, entry.offer.transfer_id) {
-                    accept_entry(state, entry, false);
+                    accept_entry(state, &entry, false);
                 }
             }
             _ => {}
@@ -1719,6 +1731,7 @@ fn control_direction_allowed(entries: &[WaitingTransfer], control: &TransferCont
 
 /// Inbound transfer-control frame. Returns true when the
 /// kind was ours (handled or honestly refused).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn handle_frame(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -1838,7 +1851,7 @@ pub fn handle_frame(
                     {
                         complete_already_have(&state, &entry, &content);
                     } else if consented {
-                        accept_entry(&state, entry, true);
+                        accept_entry(&state, &entry, true);
                     }
                     refresh_from_event_loop(&state, &weak);
                 });
@@ -1939,7 +1952,7 @@ pub fn handle_frame(
                 upsert(state, entry.clone());
                 if active {
                     // Re-plan missing across holders now.
-                    accept_entry(state, entry, false);
+                    accept_entry(state, &entry, false);
                 }
             }
         }
@@ -1974,7 +1987,7 @@ pub fn handle_frame(
             {
                 entry.holders.retain(|holder| holder.peer_id != peer);
                 upsert(state, entry.clone());
-                accept_entry(state, entry, false);
+                accept_entry(state, &entry, false);
             }
         }
     }
@@ -1992,6 +2005,7 @@ fn refresh_from_event_loop(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     });
 }
 
+#[expect(clippy::cast_precision_loss)] // display only, 1 decimal
 fn human_size(bytes: u64, bn: bool) -> String {
     // slice9 P1: Bengali units + numerals.
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -2079,17 +2093,19 @@ pub fn refresh_offers(app: &AppWindow, state: &AppState) {
             } else {
                 "Save to Downloads"
             };
+            // slice9: in-banner progress bar fraction.
+            #[expect(clippy::cast_precision_loss)] // display fraction only
+            let progress = if entry.offer.total_chunks == 0 {
+                0.0
+            } else {
+                entry.received.len() as f32 / entry.offer.total_chunks as f32
+            };
             TransferOfferItem {
                 transfer_id: SharedString::from(entry.offer.transfer_id.to_string()),
                 file_name: SharedString::from(entry.offer.name.clone()),
                 detail: SharedString::from(detail),
                 phase: SharedString::from(phase),
-                // slice9: in-banner progress bar fraction.
-                progress: if entry.offer.total_chunks == 0 {
-                    0.0
-                } else {
-                    entry.received.len() as f32 / entry.offer.total_chunks as f32
-                },
+                progress,
                 dest_label: SharedString::from(dest_label),
             }
         })
@@ -2121,6 +2137,7 @@ pub fn act(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str, act
     });
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn act_blocking(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str, action: &str) {
     let Ok(transfer_id) = Uuid::parse_str(transfer_id) else {
         return;
@@ -2226,13 +2243,13 @@ fn act_blocking(state: &Arc<AppState>, weak: &Weak<AppWindow>, transfer_id: &str
                 {
                     complete_already_have(&state, &entry, &content);
                 } else {
-                    accept_entry(&state, entry, true);
+                    accept_entry(&state, &entry, true);
                 }
                 refresh_from_event_loop(&state, &weak);
             });
             return;
         }
-        "resume" => accept_entry(state, entry, false),
+        "resume" => accept_entry(state, &entry, false),
         // slice9: save-as/export choice at accept.
         "dest" => {
             entry.dest_choice = if entry.dest_choice == "documents" {
@@ -2374,8 +2391,8 @@ pub fn storage_room_for(state: &AppState, size_bytes: u64) -> bool {
         unsafe {
             let mut stat: libc::statvfs = std::mem::zeroed();
             if libc::statvfs(path.as_ptr(), &mut stat) == 0 {
-                let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-                return free >= size_bytes.saturating_add(16 * 1024 * 1024);
+                let free = u128::from(stat.f_bavail).saturating_mul(u128::from(stat.f_frsize));
+                return free >= u128::from(size_bytes.saturating_add(16 * 1024 * 1024));
             }
         }
         true
@@ -2406,8 +2423,8 @@ pub fn authorize_bulk(state: &AppState, peer_id: &str, conversation_id: Option<U
         )
 }
 
-/// slice9: auto-accept size setting in MiB: 0 = off
-/// (default), -1 = unlimited, else the MiB limit.
+/// slice9: auto-accept size setting in `MiB`: 0 = off
+/// (default), -1 = unlimited, else the `MiB` limit.
 #[must_use]
 pub fn auto_accept_mb(state: &AppState) -> i64 {
     state
@@ -2447,12 +2464,13 @@ fn load_content_index(state: &AppState) -> ContentIndex {
 /// content index (re-share/forward dedupe + holder
 /// serving). Chunk hashes are filled in on first serve.
 pub fn register_content(state: &AppState, blake3_hex: &str, size_bytes: u64, local_path: &str) {
-    let _guard = book_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = book_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut index = load_content_index(state);
     let chunk_hashes = index
         .lookup(blake3_hex, size_bytes)
-        .map(|entry| entry.chunk_blake3_hex.clone())
-        .unwrap_or_default();
+        .map_or_default(|entry| entry.chunk_blake3_hex.clone());
     index.register(ContentEntry {
         blake3_hex: blake3_hex.to_ascii_lowercase(),
         size_bytes,
@@ -2537,7 +2555,11 @@ fn rate_label(transfer_id: Uuid, bytes_done: u64, total: u64, bn: bool) -> Strin
     });
     match (rate, eta) {
         (Some(rate), Some(eta)) if total > bytes_done => {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            // estimator rates are finite and non-negative; display only
             let rate = human_size(rate as u64, bn);
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            // estimator ETA is finite and non-negative; display only
             let secs = eta.ceil() as u64;
             if bn {
                 format!("{rate}/s · আর ~{secs}s")
@@ -2584,12 +2606,10 @@ fn dest_dir(state: &AppState, choice: &str) -> std::path::PathBuf {
 /// slice9: final destination path for a completed
 /// transfer: the accept-time save-as choice, with
 /// conflict rename `name (1).ext` — never overwriting.
-/// Used by finalization in lib.rs.
+/// Used by finalization in `lib.rs`.
 #[must_use]
 pub fn destination_for(state: &AppState, transfer_id: Uuid, safe_name: &str) -> std::path::PathBuf {
-    let choice = get(state, transfer_id)
-        .map(|entry| entry.dest_choice)
-        .unwrap_or_else(|| default_dest());
+    let choice = get(state, transfer_id).map_or_else(default_dest, |entry| entry.dest_choice);
     let dir = dest_dir(state, &choice);
     let _ = std::fs::create_dir_all(&dir);
     let name = conflict_free_name(safe_name, &|candidate| dir.join(candidate).exists());

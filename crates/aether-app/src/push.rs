@@ -303,6 +303,7 @@ pub fn choose_distributor(stored: Option<&str>, discovered: &[String]) -> Option
 /// and the event forwarder (Android), then register with a
 /// distributor when notifications are on. Safe to call once at
 /// startup; on desktop this only logs (`UnifiedPush` is Android-only).
+#[expect(clippy::too_many_lines)] // one cohesive push startup wiring
 pub fn start_push(state: &Arc<AppState>) {
     #[cfg(target_os = "android")]
     {
@@ -666,9 +667,12 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
         // same distributor; a fresh UUIDv4 otherwise (and after a
         // REGISTRATION_FAILED, which clears the token — the spec
         // says the token MUST change before the next attempt).
-        let token = match state.push.registration_token() {
-            Some(token) if stored_distributor.as_deref() == Some(distributor.as_str()) => token,
-            _ => Uuid::new_v4().to_string().into(),
+        let token = if let Some(token) = state.push.registration_token()
+            && stored_distributor.as_deref() == Some(distributor.as_str())
+        {
+            token
+        } else {
+            Uuid::new_v4().to_string().into()
         };
         // Persist the pending token BEFORE the broadcast: a
         // fast distributor can answer NEW_ENDPOINT before this
@@ -781,6 +785,7 @@ static EMBEDDED_SUBSCRIPTION: Mutex<Option<String>> = Mutex::new(None);
 /// calls this on every re-check while no distributor exists,
 /// which also heals a subscription task that died.
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)] // one cohesive embedded registration flow
 fn ensure_embedded_registered(state: &Arc<AppState>) {
     let existing = state
         .push
@@ -856,8 +861,7 @@ fn ensure_embedded_registered(state: &Arc<AppState>) {
     start_push_watch_service();
     let already_running = EMBEDDED_SUBSCRIPTION
         .lock()
-        .map(|guard| guard.as_deref() == Some(endpoint.as_str()))
-        .unwrap_or(false);
+        .map_or(false, |guard| guard.as_deref() == Some(endpoint.as_str()));
     if already_running {
         return;
     }
@@ -1121,7 +1125,10 @@ fn push_event_id_seen(seen: &mut std::collections::VecDeque<String>, key: Option
 
 /// Handle one UnifiedPush distributor event, on the runtime.
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)] // one cohesive distributor event dispatch
 async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
+    static SEEN_EVENT_IDS: Mutex<std::collections::VecDeque<String>> =
+        Mutex::new(std::collections::VecDeque::new());
     // Every event echoes the connection token: ignore anything
     // that is not for our current registration (a stale broadcast
     // for a previous token, or a token from before a
@@ -1148,8 +1155,6 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
     // id, after the token check (an event ignored for a stale
     // token must not burn its id for the real registration).
     // Kind-prefixed: ids are only unique within their kind.
-    static SEEN_EVENT_IDS: Mutex<std::collections::VecDeque<String>> =
-        Mutex::new(std::collections::VecDeque::new());
     let dedupe_key = if let PushEvent::NewEndpoint { id, .. } = &event {
         id.as_ref().map(|id| format!("endpoint:{id}"))
     } else if let PushEvent::Message { id, .. } = &event {
@@ -1822,6 +1827,7 @@ fn ringing_service_allowed_cached(
 /// start and every node poll), before the notification gate,
 /// so start retries and recovery expiry converge even when
 /// the notification itself does not change.
+#[expect(clippy::too_many_lines)] // one cohesive ring-episode sync
 fn sync_ringing_episode(state: &Arc<AppState>, ringing: Option<&RingingEpisode>) {
     let now = crate::now_millis();
     let mut missed_recovered: Option<RingingEpisode> = None;
@@ -1949,9 +1955,13 @@ fn sync_ringing_episode(state: &Arc<AppState>, ringing: Option<&RingingEpisode>)
                 .call_id
                 .parse::<Uuid>()
                 .unwrap_or_else(|_| Uuid::now_v7());
-            let title = match group_id.and_then(|id| crate::conversation_record(state, id)) {
-                Some(record) if !record.title.trim().is_empty() => record.title,
-                _ => crate::display_name_for(state, &episode.peer_id),
+            let title = if let Some(record) =
+                group_id.and_then(|id| crate::conversation_record(state, id))
+                && !record.title.trim().is_empty()
+            {
+                record.title
+            } else {
+                crate::display_name_for(state, &episode.peer_id)
             };
             crate::calls_app::begin(
                 state,
@@ -2063,9 +2073,12 @@ pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
         state.push.cancel_incoming_call();
         return;
     }
-    let title = match group.and_then(|id| crate::conversation_record(state, id)) {
-        Some(record) if !record.title.trim().is_empty() => record.title,
-        _ => crate::display_name_for(state, &peer_id),
+    let title = if let Some(record) = group.and_then(|id| crate::conversation_record(state, id))
+        && !record.title.trim().is_empty()
+    {
+        record.title
+    } else {
+        crate::display_name_for(state, &peer_id)
     };
     let body = if !allow_actions {
         // Screen lock engaged (or due): action-less post,
@@ -2209,37 +2222,34 @@ fn note_peer_push_endpoint_inner(
         state.push.set_peer_endpoint(peer_id, endpoint.clone());
     }
     let encoded = endpoint.to_contact_string();
-    match state.store.get_contact(peer_id) {
-        Ok(Some(mut contact)) => {
-            contact.push_endpoint = encoded;
-            if let Err(e) = state.store.put_contact(&contact) {
-                warn!("push: could not persist {peer_id}'s push endpoint: {e}");
-            }
+    if let Ok(Some(mut contact)) = state.store.get_contact(peer_id) {
+        contact.push_endpoint = encoded;
+        if let Err(e) = state.store.put_contact(&contact) {
+            warn!("push: could not persist {peer_id}'s push endpoint: {e}");
         }
+    } else {
         // No contact record yet (endpoint learned from a DHT
         // lookup while the contact request is still in
         // flight): persist it in the pending map instead of
         // dropping it, so the wake path survives a restart
         // and contact creation. The old code returned here
         // and the endpoint lived only in this process.
-        _ => {
-            let Some(encoded) = encoded else {
-                return;
-            };
-            let mut pending = state
-                .store
-                .get_app_state::<std::collections::BTreeMap<String, String>>(PENDING_PEER_PUSH_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            if pending.len() >= PENDING_PEER_PUSH_MAX && !pending.contains_key(peer_id) {
-                warn!("push: pending peer endpoint map full; not persisting {peer_id}");
-                return;
-            }
-            pending.insert(peer_id.to_string(), encoded);
-            if let Err(e) = state.store.put_app_state(PENDING_PEER_PUSH_KEY, &pending) {
-                warn!("push: could not persist pending endpoint for {peer_id}: {e}");
-            }
+        let Some(encoded) = encoded else {
+            return;
+        };
+        let mut pending = state
+            .store
+            .get_app_state::<std::collections::BTreeMap<String, String>>(PENDING_PEER_PUSH_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if pending.len() >= PENDING_PEER_PUSH_MAX && !pending.contains_key(peer_id) {
+            warn!("push: pending peer endpoint map full; not persisting {peer_id}");
+            return;
+        }
+        pending.insert(peer_id.to_string(), encoded);
+        if let Err(e) = state.store.put_app_state(PENDING_PEER_PUSH_KEY, &pending) {
+            warn!("push: could not persist pending endpoint for {peer_id}: {e}");
         }
     }
 }
@@ -2376,6 +2386,7 @@ pub fn fcm_token_status_text(state: &AppState) -> String {
 /// Never contains a token or a full capability URL.
 #[must_use]
 pub fn push_status_text(state: &AppState) -> String {
+    use std::fmt::Write as _;
     let base = state.push.status_text(notifications_enabled(state));
     // slice6 visible diagnostics: peer endpoints held by kind,
     // last wake outcome, last GMS error — counts/codes only,
@@ -2388,15 +2399,16 @@ pub fn push_status_text(state: &AppState) -> String {
             "Diagnostics: contact wake endpoints held — Google {gms}, UnifiedPush {unified}, FCM-project {fcm}."
         );
         if let Some(wake) = state.push.last_wake_summary() {
-            diag.push_str(&format!(" {wake}."));
+            let _ = write!(&mut diag, " {wake}.");
         }
         if let Ok(guard) = LAST_GMS_ERROR.lock()
             && let Some(error) = guard.as_deref()
             && !state.push.gms_registered()
         {
-            diag.push_str(&format!(
+            let _ = write!(
+                &mut diag,
                 " Last Google registration error: {error} (retrying automatically)."
-            ));
+            );
         }
         format!("{base} {diag}")
     } else {
@@ -3523,7 +3535,7 @@ extern "system" fn push_temp_unavailable_native(
 /// `start_push` installs the channel before registering the
 /// natives, so a native-delivered action always has a channel;
 /// before that the Java side queues it in the pending-actions
-/// file instead (UnsatisfiedLinkError), which `start_push`
+/// file instead (`UnsatisfiedLinkError`), which `start_push`
 /// replays through here.
 #[cfg(target_os = "android")]
 fn forward_notification_action(action: NotificationAction) {
@@ -3848,42 +3860,40 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // this notification was posted for. If it already
             // settled and a different call is ringing, the
             // tap answers nothing.
-            match ringing_call(state) {
-                Some(episode)
-                    if incoming_call_action_matches(
-                        &episode.peer_id,
-                        &episode.group_id,
-                        &peer_id,
-                        &group_id,
-                    ) =>
-                {
-                    match crate::accept_pending_call(state) {
-                        Ok(true) => info!("push: answered incoming call from {peer_id}"),
-                        Ok(false) => {
-                            warn!("push: answer tap for {peer_id} found no ringing call")
-                        }
-                        Err(e) => warn!("push: answering incoming call failed: {e}"),
+            if let Some(episode) = ringing_call(state)
+                && incoming_call_action_matches(
+                    &episode.peer_id,
+                    &episode.group_id,
+                    &peer_id,
+                    &group_id,
+                )
+            {
+                match crate::accept_pending_call(state) {
+                    Ok(true) => info!("push: answered incoming call from {peer_id}"),
+                    Ok(false) => {
+                        warn!("push: answer tap for {peer_id} found no ringing call")
                     }
+                    Err(e) => warn!("push: answering incoming call failed: {e}"),
                 }
-                _ => warn!("push: stale answer tap for {peer_id} ignored"),
+            } else {
+                warn!("push: stale answer tap for {peer_id} ignored");
             }
             sync_incoming_call_notification(state);
         }
         NotificationAction::DeclineCall { peer_id, group_id } => {
-            match ringing_call(state) {
-                Some(episode)
-                    if incoming_call_action_matches(
-                        &episode.peer_id,
-                        &episode.group_id,
-                        &peer_id,
-                        &group_id,
-                    ) =>
-                {
-                    if crate::decline_pending_call(state) {
-                        info!("push: declined incoming call from {peer_id}");
-                    }
+            if let Some(episode) = ringing_call(state)
+                && incoming_call_action_matches(
+                    &episode.peer_id,
+                    &episode.group_id,
+                    &peer_id,
+                    &group_id,
+                )
+            {
+                if crate::decline_pending_call(state) {
+                    info!("push: declined incoming call from {peer_id}");
                 }
-                _ => warn!("push: stale decline tap for {peer_id} ignored"),
+            } else {
+                warn!("push: stale decline tap for {peer_id} ignored");
             }
             sync_incoming_call_notification(state);
         }
@@ -4312,8 +4322,7 @@ fn accepted_peer_ids(state: &AppState) -> Vec<String> {
     let mut peers: Vec<String> = state
         .contact_book
         .lock()
-        .map(|book| book.accepted_peers())
-        .unwrap_or_default();
+        .map_or_default(|book| book.accepted_peers());
     if let Ok(contacts) = state.store.list_contacts() {
         for contact in contacts {
             if !contact.blocked
@@ -4501,6 +4510,7 @@ fn clear_peer_push_endpoint(state: &Arc<AppState>, peer_id: &str) {
 /// The lease endpoint is our published UnifiedPush/embedded
 /// endpoint when present (wake-only capability), else GMS.
 pub fn send_key_watch_lease(state: &AppState, peers: &[String]) {
+    use rand::TryRng as _;
     let Some(endpoint) = our_push_endpoint(state).or_else(|| our_gms_push_endpoint(state)) else {
         return;
     };
@@ -4508,7 +4518,6 @@ pub fn send_key_watch_lease(state: &AppState, peers: &[String]) {
         return;
     };
     let mut nonce = [0u8; 16];
-    use rand::TryRng as _;
     if rand::rngs::SysRng.try_fill_bytes(&mut nonce).is_err() {
         return;
     }
@@ -4637,8 +4646,7 @@ fn load_watcher_leases(state: &AppState) {
     let identities = state
         .peer_identities
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .map_or_default(|guard| guard.clone());
     if let Ok(mut watcher) = key_watcher().lock() {
         for lease in leases {
             let owner = identities
@@ -4663,6 +4671,7 @@ fn load_watcher_leases(state: &AppState) {
 /// Returns true when the kind was ours. Every path requires
 /// an accepted contact: endpoint wake keys and watch leases
 /// are never accepted from strangers.
+#[expect(clippy::too_many_lines)] // one cohesive push frame dispatch
 pub fn handle_frame(
     state: &Arc<AppState>,
     peer: &str,
@@ -4802,8 +4811,7 @@ async fn key_watch_poll_round(state: &Arc<AppState>) {
     let now = crate::now_millis();
     let leases = key_watcher()
         .lock()
-        .map(|mut watcher| watcher.poll_plan(now))
-        .unwrap_or_default();
+        .map_or_default(|mut watcher| watcher.poll_plan(now));
     if leases.is_empty() {
         return;
     }
@@ -5017,7 +5025,7 @@ mod tests {
         // No id: never deduped, nothing recorded.
         assert!(!push_event_id_seen(&mut seen, None));
         assert!(!push_event_id_seen(&mut seen, Some("")));
-        assert!(seen.is_empty());
+        assert_eq!(seen.len(), 0);
         // First sighting acts, redelivery is dropped; kinds
         // are namespaced by the caller's prefix.
         assert!(!push_event_id_seen(&mut seen, Some("message:1")));

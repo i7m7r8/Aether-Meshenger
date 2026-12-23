@@ -528,9 +528,6 @@ pub fn call_platform_facts() -> CallPlatformFacts {
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<CallPlatformFacts> {
-        // Safety: live activity reference, non-owning borrow
-        // tied to this JNI frame (as elsewhere in this file).
-        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
         fn service<'local>(
             env: &mut jni::Env<'local>,
             activity: &jni::objects::JObject<'local>,
@@ -545,6 +542,9 @@ pub fn call_platform_facts() -> CallPlatformFacts {
             )?
             .l()
         }
+        // Safety: live activity reference, non-owning borrow
+        // tied to this JNI frame (as elsewhere in this file).
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
         let mut facts = CallPlatformFacts::default();
         if let Ok(battery) = service(env, &activity, "batterymanager") {
             // BATTERY_PROPERTY_CAPACITY = 4.
@@ -1018,7 +1018,7 @@ pub fn set_portrait_orientation_lock(locked: bool) {
 #[cfg(not(target_os = "android"))]
 pub fn set_portrait_orientation_lock(_locked: bool) {}
 
-/// Re-request POST_NOTIFICATIONS when the user turns
+/// Re-request `POST_NOTIFICATIONS` when the user turns
 /// notifications on in Settings (API 33+ only). Startup asks
 /// once; a plain denial there meant no dialog ever again and
 /// contact/message/call notifications silently dropped until
@@ -1637,6 +1637,12 @@ fn location_providers_enabled_via_vm(
 /// on desktop, which has no GPS source. Never returns a
 /// fabricated coordinate: every failure is an error the UI
 /// reports, with manual entry as the fallback.
+///
+/// # Errors
+/// Returns the
+/// [`LocationFixError`](aether_messaging::location::LocationFixError)
+/// variant naming the failure: no permission, location
+/// disabled, timeout, or unavailable on this platform.
 pub fn request_gps_fix(
     timeout_millis: u64,
 ) -> Result<aether_messaging::location::LocationFix, aether_messaging::location::LocationFixError> {
@@ -2893,6 +2899,12 @@ const INTENT_FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 /// or the JNI call fails; a missing viewer app is reported as a
 /// plain error string, so the caller can say so honestly
 /// instead of pretending the file opened.
+///
+/// # Errors
+/// Returns an error string when the file is outside the
+/// provider-served storage, the activity/VM is not
+/// published yet, or the JNI intent call fails (including
+/// no viewer app for the type).
 #[cfg(target_os = "android")]
 pub fn open_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<(), String> {
     let uri = content_uri_for_file(data_dir, path)
@@ -2912,6 +2924,11 @@ pub fn open_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<()
 /// file provider's `content://` URI as `EXTRA_STREAM`).
 /// Returns `false` when the activity is not published yet or
 /// the JNI call fails.
+///
+/// # Errors
+/// Returns an error string when the file is outside the
+/// provider-served storage, the activity/VM is not
+/// published yet, or the JNI intent call fails.
 #[cfg(target_os = "android")]
 pub fn share_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<(), String> {
     let uri = content_uri_for_file(data_dir, path)
@@ -3062,7 +3079,12 @@ fn open_file_intent_via_vm(
 /// permission needed for the app's own directory). Returns the
 /// location the user can find the file at, as shown in the UI.
 /// Returns an error when the activity is not published yet, the
-/// file cannot be read, or the MediaStore write fails.
+/// file cannot be read, or the `MediaStore` write fails.
+///
+/// # Errors
+/// Returns an error string when the file has no name, the
+/// activity/VM is not published yet, the file cannot be
+/// read, or the `MediaStore`/copy write fails.
 #[cfg(target_os = "android")]
 pub fn export_received_file(path: &Path, mime: &str) -> Result<String, String> {
     let file_name = path
@@ -3667,11 +3689,11 @@ pub fn stop_mesh_vpn_service() -> bool {
     }
 }
 
-/// `AudioManager` modes (slice12): MODE_NORMAL = 0,
-/// MODE_IN_COMMUNICATION = 3. The previous mode and
+/// `AudioManager` modes (slice12): `MODE_NORMAL` = 0,
+/// `MODE_IN_COMMUNICATION` = 3. The previous mode and
 /// speakerphone state are saved on call start and restored
 /// verbatim on call end — restoring a hardcoded mode left
-/// the device in MODE_IN_CALL (2) after every call.
+/// the device in `MODE_IN_CALL` (2) after every call.
 #[cfg(target_os = "android")]
 const AUDIO_MODE_IN_COMMUNICATION: i32 = slice12::AUDIO_MODE_IN_COMMUNICATION;
 #[cfg(target_os = "android")]
@@ -3959,6 +3981,7 @@ fn set_audio_mode_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, mode
 /// (see below); a failure clearing it is logged, not
 /// fatal, so the mode restore still runs.
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)] // one cohesive JNI restore flow; splitting hurts locality
 fn restore_audio_mode_via_vm(
     vm: &jni::JavaVM,
     activity_raw: jni::sys::jobject,
@@ -4381,8 +4404,8 @@ pub mod slice12 {
         live && !video && !speakerphone && matches!(selected_kind, "" | "earpiece")
     }
 
-    /// `AudioManager.MODE_NORMAL`. (MODE_RINGTONE=1,
-    /// MODE_IN_CALL=2, MODE_IN_COMMUNICATION=3 — restoring
+    /// `AudioManager.MODE_NORMAL`. (`MODE_RINGTONE=1`,
+    /// `MODE_IN_CALL=2`, `MODE_IN_COMMUNICATION=3` — restoring
     /// "normal" as 2 put the device in cellular-call mode
     /// after every aether call.)
     pub const AUDIO_MODE_NORMAL: i32 = 0;
@@ -4529,7 +4552,7 @@ pub mod slice12 {
         /// System changed the call audio route
         /// (`CallAudioState` ROUTE_* mask + mute flag).
         AudioRouteChanged {
-            /// ROUTE_EARPIECE=1, BLUETOOTH=2, WIRED=4, SPEAKER=8.
+            /// `ROUTE_EARPIECE=1`, `BLUETOOTH=2`, `WIRED=4`, `SPEAKER=8`.
             route_mask: i32,
             /// System mute state.
             muted: bool,
@@ -4658,6 +4681,7 @@ pub mod slice12 {
     /// live call state on every sync; `sync_call_platform`
     /// dedups it, so only real changes cross JNI.
     #[derive(Clone, Debug, PartialEq, Eq)]
+    #[expect(clippy::struct_excessive_bools)] // independent call-platform snapshot flags
     pub struct CallPlatformSnapshot {
         /// Opaque per-call id (Telecom address; never the
         /// peer fingerprint).
@@ -4724,8 +4748,7 @@ static CALL_PLATFORM_EVENTS: std::sync::Mutex<Vec<CallPlatformEvent>> =
 pub fn take_call_platform_events() -> Vec<CallPlatformEvent> {
     let events = CALL_PLATFORM_EVENTS
         .lock()
-        .map(|mut guard| std::mem::take(&mut *guard))
-        .unwrap_or_default();
+        .map_or_default(|mut guard| std::mem::take(&mut *guard));
     if events
         .iter()
         .any(|event| matches!(event, CallPlatformEvent::RoutesChanged))
@@ -4929,8 +4952,7 @@ extern "system" fn call_platform_event_native(
 pub fn sync_call_platform(snapshot: Option<&CallPlatformSnapshot>) {
     let previous = LAST_CALL_PLATFORM_SNAPSHOT
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .map_or_default(|guard| guard.clone());
     if previous.as_ref() == snapshot
         && !CALL_PLATFORM_RETRY.load(std::sync::atomic::Ordering::SeqCst)
     {
@@ -5188,7 +5210,7 @@ pub fn audio_routes() -> Vec<AudioRoute> {
 /// the route goes through Telecom `setAudioRoute` (mask by
 /// kind, scoped to the current call); without one,
 /// `setCommunicationDevice`/legacy owns it. Never both.
-/// slice7: tell AAudio which device the route layer just
+/// slice7: tell `AAudio` which device the route layer just
 /// selected, so live streams reopen onto it (earpiece /
 /// speaker / wired / Bluetooth). Output only: the route
 /// list names communication (sink) devices; the mic keeps
@@ -5459,7 +5481,7 @@ fn telecom_connection_live() -> bool {
 }
 
 /// Route the current call through Telecom
-/// (ROUTE_SPEAKER=8 / ROUTE_EARPIECE=1), scoped to the
+/// (`ROUTE_SPEAKER=8` / `ROUTE_EARPIECE=1`), scoped to the
 /// committed snapshot's call id — never an arbitrary
 /// connection from the registry.
 #[cfg(target_os = "android")]
@@ -5525,6 +5547,11 @@ static SCREEN_TX: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<aether_med
 /// This only starts the flow: the user can still decline the
 /// system dialog, in which case no frames ever arrive and the
 /// caller times out on the receiver.
+///
+/// # Errors
+/// Returns an error string when the Android app or Java VM
+/// is not published yet, or registering the native callback
+/// / requesting capture over JNI fails.
 #[cfg(target_os = "android")]
 pub fn start_android_screen_capture(
     width: u32,
@@ -5987,6 +6014,12 @@ fn multi_pick_take_cancelled() {
 /// result arrives on the Java side, so blocking this worker
 /// thread cannot deadlock the dialog (same shape as the
 /// robius single-file bridge).
+///
+/// # Errors
+/// Returns an error string when a picker is already open,
+/// the picker cannot be started, its result cannot be
+/// read, or it closes without answering. `Ok(None)` is a
+/// user cancel, not an error.
 #[cfg(target_os = "android")]
 pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>>, String> {
     match multi_pick_request(gallery) {
@@ -6072,6 +6105,10 @@ pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>
 
 /// Desktop: no Android picker; the native multi-select in
 /// `pick_files_to_send` is the path there.
+///
+/// # Errors
+/// Always returns an error: the multi-select picker is
+/// Android-only.
 #[cfg(not(target_os = "android"))]
 pub fn pick_multiple_files_blocking(_gallery: bool) -> Result<Option<Vec<PathBuf>>, String> {
     Err("multi-select picker is Android-only".to_string())
@@ -6203,7 +6240,8 @@ mod tests {
         );
         let declared: std::collections::HashSet<String> = MANIFEST_PERMISSIONS
             .iter()
-            .map(|p| (*p).to_string())
+            .copied()
+            .map(str::to_string)
             .collect();
         assert_eq!(declared, xml, "MANIFEST_PERMISSIONS vs AndroidManifest.xml");
         assert_eq!(declared, cargo, "MANIFEST_PERMISSIONS vs Cargo.toml");

@@ -265,16 +265,12 @@ pub fn tick(state: &Arc<AppState>, force: bool) {
         // `schedule_punch`), so simultaneous open is finally
         // two-sided even when no arrival trigger fired (e.g.
         // request landed while the app was backgrounded).
-        let fresh_pending: Vec<(String, u64)> = state
-            .contact_book
-            .lock()
-            .map(|book| {
-                book.pending_incoming()
-                    .into_iter()
-                    .map(|entry| (entry.peer_id.clone(), entry.updated_millis))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let fresh_pending: Vec<(String, u64)> = state.contact_book.lock().map_or_default(|book| {
+            book.pending_incoming()
+                .into_iter()
+                .map(|entry| (entry.peer_id.clone(), entry.updated_millis))
+                .collect()
+        });
         let (selected, deferred) = select_pending_punch(fresh_pending, now_millis());
         if deferred > 0 {
             warn!(
@@ -677,6 +673,7 @@ fn punch_eligible(state: &AppState, peer_id: &str) -> Option<bool> {
 /// the outbound dial alone opens our NAT filtering and
 /// pools a connection the peer's identity exchange can land
 /// on / answer through.
+#[expect(clippy::must_use_candidate)] // fire-and-forget scheduler; most callers ignore admission
 pub fn schedule_punch(state: &Arc<AppState>, peer_id: &str, trigger: PunchTrigger) -> bool {
     let Some(pending_incoming) = punch_eligible(state, peer_id) else {
         return false;
@@ -879,20 +876,20 @@ mod tests {
         // On a shared boundary the controlled side starts
         // first and both bursts overlap inside the window.
         let boundary = shared[0];
-        let start_a = starts_a
+        let a_start = starts_a
             .iter()
             .copied()
             .find(|s| s - s % PUNCH_EPOCH_MILLIS == boundary)
             .unwrap();
-        let start_b = starts_b
+        let b_start = starts_b
             .iter()
             .copied()
             .find(|s| s - s % PUNCH_EPOCH_MILLIS == boundary)
             .unwrap();
         let (controlled, controlling) = if role_a == aether_p2p::Role::Controlled {
-            (start_a, start_b)
+            (a_start, b_start)
         } else {
-            (start_b, start_a)
+            (b_start, a_start)
         };
         assert_eq!(controlling - controlled, 250);
         let window = aether_p2p::simultaneous_window(role_a).window;
@@ -967,8 +964,8 @@ mod tests {
 
     #[test]
     fn punch_tick_selects_oldest_pending_not_first_two() {
-        let pending: Vec<(String, u64)> = (0..12)
-            .map(|index| (format!("peer{index:02}"), 12_000 - index as u64 * 1_000))
+        let pending: Vec<(String, u64)> = (0_u64..12)
+            .map(|index| (format!("peer{index:02}"), 12_000 - index * 1_000))
             .collect();
         let (selected, deferred) = select_pending_punch(pending, 10_000);
         assert_eq!(selected.len(), PUNCH_PENDING_GLOBAL_CAP);

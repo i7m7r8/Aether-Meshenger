@@ -294,7 +294,7 @@ pub fn publish_one(state: &AppState, channel_id: &str) -> PublishOutcome {
     let store: aether_p2p::SharedDhtStore = Arc::new(dht);
     match state
         .runtime
-        .block_on(publish_descriptor(&*store, &meta, &identity, now))
+        .block_on(publish_descriptor(&store, &meta, &identity, now))
     {
         Ok(receipt) if receipt.stored_at > 0 => {
             if let Some(hash) = meta_hash(&channel) {
@@ -329,7 +329,7 @@ fn load_pending_joins(state: &AppState) -> Vec<PendingJoin> {
 }
 
 fn save_pending_joins(state: &AppState, pending: &[PendingJoin]) {
-    if let Err(e) = state.store.put_app_state(APP_STATE_PENDING_JOINS, &pending) {
+    if let Err(e) = state.store.put_app_state(APP_STATE_PENDING_JOINS, pending) {
         warn!("could not save pending channel joins: {e}");
     }
 }
@@ -402,6 +402,7 @@ pub fn flush_pending_joins(state: &AppState) {
 /// # Errors
 /// Bad link, DHT off, descriptor not found / invalid /
 /// timed out, owner identity mismatch, or already subscribed.
+#[expect(clippy::too_many_lines)] // fetch, verify, seed and queue one join flow
 pub fn join_via_link(state: &AppState, link: &str) -> anyhow::Result<String> {
     let (channel_id, secret) = ChannelState::parse_join_link(link)
         .ok_or_else(|| anyhow::anyhow!("invalid channel link"))?;
@@ -427,7 +428,7 @@ pub fn join_via_link(state: &AppState, link: &str) -> anyhow::Result<String> {
     let store: aether_p2p::SharedDhtStore = Arc::new(dht);
     let now = now_millis();
     let fetched = state.runtime.block_on(fetch_descriptor(
-        &*store,
+        &store,
         &channel_id,
         None,
         now,

@@ -87,9 +87,9 @@ pub(crate) fn font_scale_percent_from_system(scale: f32) -> u32 {
     FONT_SCALE_BUCKETS
         .into_iter()
         .min_by(|a, b| {
-            (*a as f32 - percent)
-                .abs()
-                .total_cmp(&(*b as f32 - percent).abs())
+            let a = f32::from(u16::try_from(*a).unwrap_or(u16::MAX));
+            let b = f32::from(u16::try_from(*b).unwrap_or(u16::MAX));
+            (a - percent).abs().total_cmp(&(b - percent).abs())
         })
         .unwrap_or(100)
 }
@@ -136,14 +136,8 @@ pub(crate) const fn seed_decision(
     font_scale_chosen: Option<bool>,
 ) -> (bool, bool) {
     (
-        match language_chosen {
-            Some(chosen) => chosen,
-            None => true,
-        },
-        match font_scale_chosen {
-            Some(chosen) => chosen,
-            None => true,
-        },
+        language_chosen.unwrap_or(true),
+        font_scale_chosen.unwrap_or(true),
     )
 }
 
@@ -814,6 +808,7 @@ impl Connectivity {
 /// `peer_waiting_offline` is true only when something is
 /// actually waiting on a peer known to be offline, so the
 /// banner never cries peer-offline on an idle app.
+#[expect(clippy::fn_params_excessive_bools)] // observed connectivity facts
 pub(crate) const fn connectivity_candidate(
     network_kind_code: u8,
     dht_enabled: bool,
@@ -865,14 +860,15 @@ impl ConnectivityDebouncer {
             self.pending = None;
             return self.shown;
         }
-        match self.pending {
-            Some((pending, since)) if pending == candidate => {
-                if now_millis.saturating_sub(since) >= CONNECTIVITY_DWELL_MILLIS {
-                    self.shown = candidate;
-                    self.pending = None;
-                }
+        if let Some((pending, since)) = self.pending
+            && pending == candidate
+        {
+            if now_millis.saturating_sub(since) >= CONNECTIVITY_DWELL_MILLIS {
+                self.shown = candidate;
+                self.pending = None;
             }
-            _ => self.pending = Some((candidate, now_millis)),
+        } else {
+            self.pending = Some((candidate, now_millis));
         }
         self.shown
     }
@@ -1413,6 +1409,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one cohesive Slint geometry audit
     fn touch_target_floor_enforced_on_every_interactive_element() {
         // Full audit, not a spot check: parse both Slint
         // sources into an element tree (brace matching with
@@ -1569,14 +1566,17 @@ mod tests {
         fn px(expr: &str) -> Option<f32> {
             expr.strip_suffix("px")?.parse().ok()
         }
+        fn touch_min_px() -> f32 {
+            f32::from(u16::try_from(TOUCH_TARGET_MIN_PX).unwrap_or(u16::MAX))
+        }
         fn expr_ok(nodes: &[Node], idx: usize, dim: &str, expr: &str) -> bool {
             let e = expr.trim();
             if let Some(v) = px(e) {
-                return v >= TOUCH_TARGET_MIN_PX as f32;
+                return v >= touch_min_px();
             }
             if let Some(base) = e.strip_suffix(" * Theme.layout-scale") {
                 // layout-scale is >= 1.0 by construction.
-                return px(base).is_some_and(|v| v >= TOUCH_TARGET_MIN_PX as f32);
+                return px(base).is_some_and(|v| v >= touch_min_px());
             }
             if e == format!("Math.max(parent.{dim}, 48px)")
                 || e == format!("clickable ? Math.max(parent.{dim}, 48px) : parent.{dim}")
@@ -1652,10 +1652,10 @@ mod tests {
         }
         fn dim_ok(nodes: &[Node], idx: usize, dim: &str) -> bool {
             let node = &nodes[idx];
-            if let Some(min) = node.prop(&format!("min-{dim}")) {
-                if px(min).is_some_and(|v| v >= 48.0) {
-                    return true;
-                }
+            if let Some(min) = node.prop(&format!("min-{dim}"))
+                && px(min).is_some_and(|v| v >= 48.0)
+            {
+                return true;
             }
             if let Some(expr) = node.prop(dim) {
                 return expr_ok(nodes, idx, dim, expr);
@@ -1663,12 +1663,11 @@ mod tests {
             // slice15: no own size = fills the parent cell; a
             // parent min-size of 48px bounds that cell (chip
             // min-width), so the hit area is at least 48px.
-            if let Some(parent) = node.parent {
-                if let Some(min) = nodes[parent].prop(&format!("min-{dim}")) {
-                    if px(min).is_some_and(|v| v >= 48.0) {
-                        return true;
-                    }
-                }
+            if let Some(parent) = node.parent
+                && let Some(min) = nodes[parent].prop(&format!("min-{dim}"))
+                && px(min).is_some_and(|v| v >= 48.0)
+            {
+                return true;
             }
             let Some(parent) = node.parent else {
                 return false;
@@ -1815,15 +1814,16 @@ mod tests {
                     }
                     // TextInput height parent.height - 20px in a
                     // >=68px parent (caption/import boxes).
-                    if node.name == "TextInput" && dim == "height" {
-                        if let (Some(h), Some(ph)) = (
+                    if node.name == "TextInput"
+                        && dim == "height"
+                        && let (Some(h), Some(ph)) = (
                             node.prop("height"),
                             parent.and_then(|p| p.prop("height")).and_then(px),
-                        ) {
-                            if h == "parent.height - 20px" && ph - 20.0 >= 48.0 {
-                                continue;
-                            }
-                        }
+                        )
+                        && h == "parent.height - 20px"
+                        && ph - 20.0 >= 48.0
+                    {
+                        continue;
                     }
                     failures.push(format!(
                         "{file}:{} {} {dim} below/unproven 48px floor \

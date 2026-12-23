@@ -58,6 +58,15 @@ const APP_STATE_RELAY_HELPERS: &str = "mailbox_helpers";
 const APP_STATE_VOLUNTEER_CACHE: &str = "relay_volunteer_cache_v1";
 /// Presence pre-registration breadth on refresh triggers.
 const PREWARM_TOP_K: usize = 8;
+/// Bootstrap payload cap for a non-accepted remote: identity,
+/// bundle and handshake frames are tens of KiB at most, so a
+/// relay session must not become a bulk pipe before the user
+/// accepts the contact.
+const BOOTSTRAP_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Minimum spacing between bootstrap invites from one
+/// initiator, and the cap on concurrent bootstrap sessions.
+const BOOTSTRAP_INVITE_SPACING_MILLIS: u64 = 30_000;
+const MAX_BOOTSTRAP_SESSIONS: usize = 4;
 /// Persisted volunteer cache cap (ranked, freshest kept).
 const VOLUNTEER_CACHE_CAP: usize = 64;
 /// Legacy offline-custody app-state keys, purged on load.
@@ -307,10 +316,10 @@ pub struct RelayForwardState {
     last_advertised_load: u8,
     refresh_requested: bool,
     pub relay_datagrams_sent: u64,
-    /// slice8 R2: relay id -> (provenance, seen_millis).
+    /// slice8 R2: relay id -> (provenance, `seen_millis`).
     candidate_provenance: HashMap<String, (String, u64)>,
     /// slice8: peer -> (millis, known, ranked) last
-    /// RELAY_NO_CANDIDATE refusal for the chip.
+    /// `RELAY_NO_CANDIDATE` refusal for the chip.
     last_relay_no_candidate: HashMap<String, (u64, usize, usize)>,
 }
 
@@ -507,18 +516,18 @@ fn volunteer_tier(state: &AppState, consent: RelayForwardConsent) -> VolunteerTi
     let (may_help, may_signalling) = state.node_schedule.lock().map_or((false, false), |guard| {
         (guard.may_help_peers, guard.may_help_signalling)
     });
-    volunteer_tier_for(consent.volunteer, may_help, may_signalling, hidden)
+    volunteer_tier_for(consent, may_help, may_signalling, hidden)
 }
 
 /// Pure tier decision (slice8): hidden presence overrides
 /// volunteer consent; visible resumes the battery tier.
 fn volunteer_tier_for(
-    volunteer: bool,
+    consent: RelayForwardConsent,
     may_help_peers: bool,
     may_help_signalling: bool,
     hidden_presence: bool,
 ) -> VolunteerTier {
-    if !volunteer || hidden_presence {
+    if !consent.volunteer || hidden_presence {
         VolunteerTier::Off
     } else if may_help_peers {
         VolunteerTier::Full
@@ -722,14 +731,11 @@ impl RelayRefusal {
             Self::PayloadTooLarge => Some(SessionBlocker::RelayPayloadTooLarge),
             Self::NoCandidate { .. } => Some(SessionBlocker::RelayNoCandidate),
             Self::CallNoCandidate { .. } => Some(SessionBlocker::RelayCallNoCandidate),
-            Self::Rejected(aether_p2p::RelayRejectReason::TargetOffline) => {
+            Self::Rejected(aether_p2p::RelayRejectReason::TargetOffline)
+            | Self::Closed(aether_p2p::RelayCloseReason::InviteExpired) => {
                 Some(SessionBlocker::RelayTargetOffline)
             }
-            Self::Rejected(_) => Some(SessionBlocker::RelayBindRejected),
-            Self::Closed(aether_p2p::RelayCloseReason::InviteExpired) => {
-                Some(SessionBlocker::RelayTargetOffline)
-            }
-            Self::Closed(_) => Some(SessionBlocker::RelayBindRejected),
+            Self::Rejected(_) | Self::Closed(_) => Some(SessionBlocker::RelayBindRejected),
             Self::BindTimeout => Some(SessionBlocker::RelayBindTimeout),
             Self::InvalidPeer | Self::PayloadUnavailable => None,
         }
@@ -746,19 +752,21 @@ impl RelayRefusal {
 }
 
 /// Whether this refusal cools the volunteer for
-/// [`RELAY_COOLDOWN_MILLIS`]. TargetOffline / invite-expired
+/// [`RELAY_COOLDOWN_MILLIS`]. `TargetOffline` / invite-expired
 /// indict the target's presence registration at that
 /// volunteer, not the volunteer: cooling it for 2 min
 /// removed possibly the only volunteer and stranded the
 /// payload with no re-drive. Those re-drive at once
 /// through other volunteers + discovery instead.
 const fn refusal_cools_relay(refusal: RelayRefusal) -> bool {
-    match refusal {
+    matches!(
+        refusal,
+        RelayRefusal::Rejected(_) | RelayRefusal::Closed(_) | RelayRefusal::BindTimeout
+    ) && !matches!(
+        refusal,
         RelayRefusal::Rejected(aether_p2p::RelayRejectReason::TargetOffline)
-        | RelayRefusal::Closed(aether_p2p::RelayCloseReason::InviteExpired) => false,
-        RelayRefusal::Rejected(_) | RelayRefusal::Closed(_) | RelayRefusal::BindTimeout => true,
-        _ => false,
-    }
+            | RelayRefusal::Closed(aether_p2p::RelayCloseReason::InviteExpired)
+    )
 }
 
 /// Pure re-drive rule: our unbound bind died, no parallel
@@ -771,7 +779,7 @@ const fn redrive_due(we_initiated_unbound: bool, other_carrier: bool, work: usiz
 /// Record a typed refusal in the blocker relay slot with
 /// exact known/ranked counts. `ranked` for reject/timeout
 /// is the candidate count at refusal time (the bind did
-/// rank); retry_at is the cooldown end when one applies.
+/// rank); `retry_at` is the cooldown end when one applies.
 fn record_refusal(state: &AppState, peer_id: &str, refusal: RelayRefusal) {
     let Some(blocker) = refusal.blocker() else {
         return;
@@ -1134,11 +1142,11 @@ fn relay_payloads(state: &AppState, message: &Message, peer_id: &str) -> Option<
 /// Returns `true` when a bind was started. The message stays
 /// in online retry until the recipient's delivered receipt — starting a
 /// bind is not delivery.
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn dial_relay_for_message(state: &AppState, message: &Message) -> bool {
     dial_relay_for_message_excluding(state, message, None, true)
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn dial_relay_for_message_excluding(
     state: &AppState,
     message: &Message,
@@ -1433,6 +1441,7 @@ fn send_payload_via_relay(
     send_payload_via_relay_excluding(state, peer_id, payload, tag_prefix, None, true)
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn send_payload_via_relay_excluding(
     state: &AppState,
     peer_id: &str,
@@ -1461,7 +1470,7 @@ fn send_payload_via_relay_excluding(
     // Bound session: send now. In-flight bind(s): queue on
     // every one (first Bound wins and cancels the losers, so
     // the winner must hold a copy), deduped by bytes.
-    let queued_or_sent: Option<Option<(iroh::EndpointId, Vec<u8>)>> = {
+    let (bound_frame, queued): (Option<(iroh::EndpointId, Vec<u8>)>, bool) = {
         let Ok(mut guard) = state.relay_forward.lock() else {
             return RelayPayloadOutcome::Refused;
         };
@@ -1499,25 +1508,18 @@ fn send_payload_via_relay_excluding(
         }
         if bound_frame.is_some() {
             guard.relay_datagrams_sent += 1;
-            Some(bound_frame)
-        } else if queued {
-            Some(None)
-        } else {
-            None
         }
+        (bound_frame, queued)
     };
-    match queued_or_sent {
-        Some(Some((relay, frame))) => {
-            send_raw(state, addr_for(state, relay), frame);
-            session_blocker_app::clear_relay(peer_id);
-            info!("{tag_prefix} frame relayed via bound session to {peer_id}");
-            return RelayPayloadOutcome::DeliveredBound;
-        }
-        Some(None) => {
-            info!("{tag_prefix} frame queued on in-flight relay bind to {peer_id}");
-            return RelayPayloadOutcome::Queued;
-        }
-        None => {}
+    if let Some((relay, frame)) = bound_frame {
+        send_raw(state, addr_for(state, relay), frame);
+        session_blocker_app::clear_relay(peer_id);
+        info!("{tag_prefix} frame relayed via bound session to {peer_id}");
+        return RelayPayloadOutcome::DeliveredBound;
+    }
+    if queued {
+        info!("{tag_prefix} frame queued on in-flight relay bind to {peer_id}");
+        return RelayPayloadOutcome::Queued;
     }
     // No session at all: parallel binds, frame queued.
     let (known, ranked) = {
@@ -1727,6 +1729,7 @@ pub fn dial_relay_for_call(state: &AppState, peer_id: &str) -> bool {
     dial_relay_for_call_excluding(state, peer_id, None, true)
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn dial_relay_for_call_excluding(
     state: &AppState,
     peer_id: &str,
@@ -2053,11 +2056,8 @@ pub async fn handle_relay_frame(
                     // inner payload; drop it instead of letting
                     // it re-enter relay dispatch as the remote.
                     // A non-accepted remote is capped at
-                    // bootstrap size (identity/bundle/handshake
-                    // are tens of KiB at most): the session
-                    // must not become a bulk pipe before the
-                    // user accepts the contact.
-                    const BOOTSTRAP_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+                    // bootstrap size (see
+                    // `BOOTSTRAP_MAX_PAYLOAD_BYTES`).
                     if is_relay_frame(&datagram.ciphertext)
                         || (!crate::peer_is_accepted_contact(state, &remote.to_string())
                             && datagram.ciphertext.len() > BOOTSTRAP_MAX_PAYLOAD_BYTES)
@@ -2239,7 +2239,7 @@ fn handle_bind_refusal(
 /// refusing relay), instead of dropping queued payloads
 /// and waiting for the next flush/tick — with the refusing
 /// relay cooled 2 min, that wait was the whole story for
-/// TargetOffline. Parallel binds still carrying a copy
+/// `TargetOffline`. Parallel binds still carrying a copy
 /// suppress the re-drive (first Bound wins). The original
 /// refusal stays recorded; the re-drive does not overwrite
 /// it with a secondary no-candidate.
@@ -2370,8 +2370,6 @@ async fn handle_client_control(
             {
                 return false;
             }
-            const BOOTSTRAP_INVITE_SPACING_MILLIS: u64 = 30_000;
-            const MAX_BOOTSTRAP_SESSIONS: usize = 4;
             // Set when the spacing/cap checks pass; the stamp
             // itself lands only after the client/session
             // checks below also pass (see accept block).
@@ -2441,16 +2439,13 @@ async fn handle_client_control(
                 // drop its queued payloads and rebind the remote
                 // party. Only an identical still-pending invite
                 // may re-accept (relay retransmit).
-                match guard.sessions.get(&hex_encode(&session_id.0)) {
-                    Some(existing)
-                        if existing.relay != relay
-                            || existing.remote != initiator
-                            || existing.we_initiated
-                            || existing.bound =>
-                    {
-                        return false;
-                    }
-                    _ => {}
+                if let Some(existing) = guard.sessions.get(&hex_encode(&session_id.0))
+                    && (existing.relay != relay
+                        || existing.remote != initiator
+                        || existing.we_initiated
+                        || existing.bound)
+                {
+                    return false;
                 }
                 if stamp_bootstrap_invite {
                     // All refusal checks passed: stamp now.
@@ -3346,25 +3341,65 @@ mod tests {
     fn hidden_presence_gates_volunteer_advert() {
         // Hidden + volunteer + battery allows: no advert tier.
         assert_eq!(
-            volunteer_tier_for(true, true, true, true),
+            volunteer_tier_for(
+                RelayForwardConsent {
+                    volunteer: true,
+                    use_help: true
+                },
+                true,
+                true,
+                true
+            ),
             VolunteerTier::Off
         );
         assert_eq!(
-            volunteer_tier_for(true, false, true, true),
+            volunteer_tier_for(
+                RelayForwardConsent {
+                    volunteer: true,
+                    use_help: true
+                },
+                false,
+                true,
+                true
+            ),
             VolunteerTier::Off
         );
         // Visible + volunteer: advert tier resumes.
         assert_eq!(
-            volunteer_tier_for(true, true, true, false),
+            volunteer_tier_for(
+                RelayForwardConsent {
+                    volunteer: true,
+                    use_help: true
+                },
+                true,
+                true,
+                false
+            ),
             VolunteerTier::Full
         );
         assert_eq!(
-            volunteer_tier_for(true, false, true, false),
+            volunteer_tier_for(
+                RelayForwardConsent {
+                    volunteer: true,
+                    use_help: true
+                },
+                false,
+                true,
+                false
+            ),
             VolunteerTier::Signalling
         );
         // Consent off stays off either way.
         assert_eq!(
-            volunteer_tier_for(false, true, true, false),
+            volunteer_tier_for(
+                RelayForwardConsent {
+                    volunteer: false,
+                    use_help: true
+                },
+                true,
+                true,
+                false
+            ),
             VolunteerTier::Off
         );
     }
