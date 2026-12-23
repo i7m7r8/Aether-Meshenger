@@ -2398,7 +2398,19 @@ pub(crate) fn open_calls_from_notification(state: &Arc<AppState>) {
 /// forward wherever it happened to be, and the request was
 /// nowhere to be seen.
 #[cfg(target_os = "android")]
-pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>) {
+pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>, conversation_id: &str) {
+    // The tap was taken unlocked (the PIN gate in
+    // `handle_notification_action` already passed): settle
+    // exactly this request's notification. Java deliberately
+    // does not cancel on tap any more, so a locked tap keeps
+    // its Accept surface; this is the unlocked counterpart.
+    // The request itself stays pending in Contacts until
+    // accepted or declined there.
+    if !conversation_id.is_empty() {
+        state
+            .push
+            .cancel_contact_request_notification(conversation_id);
+    }
     let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
     let Some(weak) = weak else { return };
     let state = state.clone();
@@ -4755,6 +4767,17 @@ enum NodeRequest {
         purpose: aether_p2p::ChannelPurpose,
         intent: aether_p2p::DialIntent,
     },
+    /// Replay ratchet frames parked before their session
+    /// existed, after a deposit ingest installed that
+    /// session off the node task (first-contact inbox).
+    /// Live handshake ingest replays inline; deposit ingest
+    /// has no node handle, so it queues this instead —
+    /// otherwise a parked contact accept/request that beat
+    /// the handshake live stayed parked forever when the
+    /// session landed via deposit.
+    ReplayParkedFrames {
+        peer_id: iroh::EndpointId,
+    },
 }
 
 /// What one P2P send attempt established, from
@@ -6972,6 +6995,23 @@ async fn replay_pending_ratchet_frames(
             },
         )
         .await;
+    }
+}
+
+/// Queue parked-frame replay on the node task (deposit
+/// ingest installed the session; see
+/// [`NodeRequest::ReplayParkedFrames`]). No-op when
+/// nothing is parked for the peer.
+pub(crate) fn queue_replay_parked_frames(state: &AppState, peer_id: &str) {
+    let parked = state.pending_ratchet_frames.lock().is_ok_and(|pending| {
+        pending
+            .get(peer_id)
+            .is_some_and(|frames| !frames.is_empty())
+    });
+    if parked && let Ok(endpoint) = peer_id.parse::<iroh::EndpointId>() {
+        let _ = state
+            .node_tx
+            .try_send(NodeRequest::ReplayParkedFrames { peer_id: endpoint });
     }
 }
 
@@ -10991,7 +11031,7 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> anyhow::Result<(Vec<i16>, u32, u16)> {
         anyhow::bail!("WAV file has no audio data");
     };
     let mut samples = Vec::with_capacity(data.len() / 2);
-    for pair in data.as_chunks::<2>().0 {
+    for pair in data.chunks_exact(2) {
         samples.push(i16::from_le_bytes([pair[0], pair[1]]));
     }
     Ok((samples, sample_rate, channels))
@@ -28518,6 +28558,9 @@ async fn node_task(
                         );
                         refresh_messages_from_event_loop(&state, &weak);
                     }
+                    NodeRequest::ReplayParkedFrames { peer_id } => {
+                        replay_pending_ratchet_frames(&state, &node, &weak, peer_id).await;
+                    }
                     NodeRequest::PunchConnection {
                         addr,
                         start_millis,
@@ -29706,6 +29749,9 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                         // slice11: mode + pending route update.
                         refresh_messages(&app, &state_clone);
                         contact_presence::refresh_pending_contacts(&app, &state_clone);
+                        // Room row Accept (redeemed room) must
+                        // clear with the pending list.
+                        ephemeral_room_app::refresh_rooms(&app, &state_clone);
                     }
                 }
                 Err(e) => show_error(&weak, &e.to_string()),
@@ -29723,6 +29769,7 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                         refresh_chats(&app, &state_clone);
                         refresh_messages(&app, &state_clone); // slice11
                         contact_presence::refresh_pending_contacts(&app, &state_clone);
+                        ephemeral_room_app::refresh_rooms(&app, &state_clone);
                     }
                 }
                 Err(e) => show_error(&weak, &e.to_string()),
@@ -35594,9 +35641,7 @@ fn play_voice_path(
                 file.read_exact(&mut raw)?;
                 remaining -= raw.len() as u64;
                 let samples: Vec<i16> = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
+                    .chunks_exact(2)
                     .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
                     .collect();
                 let samples48 = resample_pcm_i16(&samples, sample_rate, 48_000, channels);
