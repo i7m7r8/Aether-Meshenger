@@ -4079,6 +4079,20 @@ fn surface_contact_request(
             .map(|id| book.get(id).map(|entry| (entry.state, entry.request_id)));
         surface_deduped(&entries, frame.request_id)
     });
+    if deduped {
+        // Re-notify (rate-limited): first post may have been
+        // dropped by permission/channel; retransmit heals it.
+        if crate::contact_presence::duplicate_frame_gate(
+            &format!("renotify|{canonical}"),
+            crate::now_millis(),
+        ) {
+            crate::contact_presence::notify_contact_request(
+                state,
+                &canonical,
+                frame.conversation_id,
+            );
+        }
+    }
     if !deduped && let Ok(custom) = frame.to_custom_frame() {
         match weak {
             Some(weak) => {

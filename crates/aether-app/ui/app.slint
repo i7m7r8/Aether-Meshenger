@@ -878,6 +878,7 @@ export component AppWindow inherits Window {
     property <color> col-amber-bg: Theme.amber-bg;
     property <color> col-danger: Theme.danger;
     property <color> col-danger-bg: Theme.danger-bg;
+    property <color> col-danger-soft: Theme.danger-soft;
     // slice11: dead col-danger-deep removed (never read).
     property <color> col-scrim: Theme.scrim;
     property <color> col-camera: Theme.call-bg;
@@ -3026,6 +3027,7 @@ export component AppWindow inherits Window {
                 // clips to the window height instead of forcing
                 // the row (and the main area beside it) taller.
                 min-height: 0px;
+                clip: true;
                 background: col-bg;
                 VerticalLayout {
                     padding-left: 0px; padding-right: 0px;
@@ -3477,7 +3479,7 @@ export component AppWindow inherits Window {
                                         }
                                         // slice11: Block in the request row.
                                         Rectangle {
-                                            height: 40px; horizontal-stretch: 1; background: col-danger-bg; border-radius: 20px;
+                                            height: 40px; horizontal-stretch: 1; background: col-danger-soft; border-radius: 20px;
                                             Text { text: S.block; font-size: 13px * Theme.font-scale; color: col-danger; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                             TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                                 accessible-role: button;
@@ -4430,6 +4432,7 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 min-height: 0px;
+                clip: true;
                 background: col-window;
                 // Chat view
                 // Chat view — Jami structure, Signal vibe (W3 redesign):
@@ -6873,7 +6876,7 @@ export component AppWindow inherits Window {
                             if conversation-mode == "trust-request": HorizontalLayout {
                                 spacing: 8px;
                                 Rectangle {
-                                    height: 44px; horizontal-stretch: 1; background: col-danger-bg; border-radius: 22px;
+                                    height: 44px; horizontal-stretch: 1; background: col-danger-soft; border-radius: 22px;
                                     Text { text: S.block; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); accessible-role: button; accessible-label: S.block; accessible-action-default => { root.toggle-block-contact(conversation-peer-id); } clicked => { root.toggle-block-contact(conversation-peer-id); } }
                                 }
@@ -6896,7 +6899,7 @@ export component AppWindow inherits Window {
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); accessible-role: button; accessible-label: S.add-contact; accessible-action-default => { current-page = "contacts"; contacts-error = ""; } clicked => { current-page = "contacts"; contacts-error = ""; } }
                                 }
                                 Rectangle {
-                                    height: 44px; horizontal-stretch: 1; background: col-danger-bg; border-radius: 22px;
+                                    height: 44px; horizontal-stretch: 1; background: col-danger-soft; border-radius: 22px;
                                     Text { text: S.block; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); accessible-role: button; accessible-label: S.block; accessible-action-default => { root.toggle-block-contact(conversation-peer-id); } clicked => { root.toggle-block-contact(conversation-peer-id); } }
                                 }
@@ -7217,7 +7220,7 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
                         Rectangle {
-                            height: 44px; background: col-danger-bg; border-width: 1px; border-color: col-border; border-radius: 22px;
+                            height: 44px; background: col-danger-soft; border-width: 1px; border-color: col-border; border-radius: 22px;
                             HorizontalLayout {
                                 alignment: center; spacing: 6px; cross-axis-alignment: center;
                                 Icon { name: "trash"; size: 16px; tint: col-danger; }
@@ -7667,7 +7670,7 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Rectangle {
-                                            height: 44px; horizontal-stretch: 1; background: col-danger-bg; border-radius: 22px;
+                                            height: 44px; horizontal-stretch: 1; background: col-danger-soft; border-radius: 22px;
                                             Text { text: S.block; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                             TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); accessible-role: button; accessible-label: S.block + " " + pending.name; accessible-action-default => { root.toggle-block-contact(pending.peer-id); } clicked => { root.toggle-block-contact(pending.peer-id); } }
                                         }
@@ -8056,7 +8059,7 @@ export component AppWindow inherits Window {
                                         Text { text: room.detail; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                                     }
                                     if room.revocable: Rectangle {
-                                        width: 92px; height: 44px; background: col-danger-bg; border-radius: 22px;
+                                        width: 92px; height: 44px; background: col-danger-soft; border-radius: 22px;
                                         Text { text: S.ephemeral-room-revoke; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                         TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
                                             accessible-role: button;
@@ -14951,7 +14954,7 @@ export component AppWindow inherits Window {
                         clicked => { external-handoff-kind = ""; external-handoff-message-id = ""; } }
                 }
                 Rectangle {
-                    horizontal-stretch: 1; min-width: 0px; height: 52px; background: col-danger-bg; border-radius: 26px;
+                    horizontal-stretch: 1; min-width: 0px; height: 52px; background: col-danger-soft; border-radius: 26px;
                     Text { text: S.external-handoff-continue; font-size: 15px * Theme.font-scale; font-weight: 700; color: col-danger; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea {
                         accessible-role: button; accessible-label: S.external-handoff-continue;
@@ -16285,7 +16288,7 @@ export component AppWindow inherits Window {
         x: 12px; y: 12px + Theme.safe-top;
         width: root.width - 24px;
         height: sos-layout.preferred-height;
-        background: col-danger-bg;
+        background: col-danger-soft;
         border-radius: 14px;
         border-width: 2px; border-color: col-danger;
         sos-layout := VerticalLayout {
@@ -16330,7 +16333,7 @@ export component AppWindow inherits Window {
         x: 12px; y: 12px + Theme.safe-top;
         width: root.width - 24px;
         height: equivocation-layout.preferred-height;
-        background: col-danger-bg;
+        background: col-danger-soft;
         border-radius: 14px;
         border-width: 1px; border-color: col-danger;
         equivocation-layout := VerticalLayout {

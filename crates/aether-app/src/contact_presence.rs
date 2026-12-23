@@ -821,7 +821,7 @@ impl ResendGate {
 /// `accept|<peer>` / `renotify|<peer>`. In-memory only:
 /// a restart may heal once immediately, which is the
 /// lost-accept recovery working as intended.
-fn duplicate_frame_gate(key: &str, now_millis: u64) -> bool {
+pub(crate) fn duplicate_frame_gate(key: &str, now_millis: u64) -> bool {
     static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ResendGate>>> =
         std::sync::OnceLock::new();
     let mut gates = GATES
@@ -1357,18 +1357,20 @@ pub fn surface_room_redeem_request(
     match existing {
         Some(ContactState::Accepted) => return,
         Some(ContactState::PendingIncoming) => {
-            if let Some(conversation_id) = state
-                .contact_book
-                .lock()
-                .ok()
-                .and_then(|book| book.get(&canonical).map(|entry| entry.conversation_id))
-            {
+            if let Some(conversation_id) = state.contact_book.lock().ok().and_then(|book| {
+                book.get(&canonical)
+                    .or_else(|| book.get(peer))
+                    .map(|entry| entry.conversation_id)
+            }) {
                 notify_contact_request(state, &canonical, conversation_id);
             }
             refresh_ui(state, weak);
             return;
         }
-        Some(ContactState::Declined | ContactState::Blocked) => return,
+        // Token possession is issuer consent: a prior decline
+        // must not permanently eat a room redeem. Blocked stays.
+        Some(ContactState::Blocked) => return,
+        Some(ContactState::Declined) => {}
         _ => {}
     }
     let frame = ContactFrame {

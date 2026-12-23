@@ -365,6 +365,17 @@ impl EphemeralRoomBook {
         };
         match record.state {
             EphemeralRoomState::Redeemed => {
+                // Idempotent for the same authenticated peer
+                // with the same token: retransmits re-surface
+                // Accept instead of being silently rejected.
+                if record.redeemed_by.as_deref() == Some(peer_id)
+                    && token_hash(token) == record.token_hash
+                {
+                    return EphemeralRoomOutcome::Redeemed {
+                        room_id,
+                        pseudonym: record.pseudonym.clone(),
+                    };
+                }
                 return EphemeralRoomOutcome::Rejected {
                     reason: "room already redeemed",
                 };

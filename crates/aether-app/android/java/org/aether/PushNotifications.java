@@ -484,8 +484,8 @@ public class PushNotifications {
     }
 
     private static int smallIcon(Context context) {
-        int icon = context.getApplicationInfo().icon;
-        return icon == 0 ? android.R.drawable.ic_dialog_info : icon;
+        // Adaptive launcher icon is not a valid stat icon.
+        return android.R.drawable.stat_notify_chat;
     }
 
     /**
