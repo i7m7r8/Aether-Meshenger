@@ -3559,19 +3559,20 @@ async fn poll_and_ingest(
 ) {
     let now = now_millis();
     let archive = archive_poll_due(fc.last_archive_poll_millis.load(Ordering::SeqCst), now);
+    if archive {
+        // Stamp the attempt BEFORE the fetch: the phase is
+        // wrapped in a 45s timeout, and a cancelled archive
+        // fetch that never stamps re-arms every round —
+        // fetch-all, zero ingest, forever. Routine polls
+        // still cover current+previous epochs meanwhile.
+        fc.last_archive_poll_millis.store(now, Ordering::SeqCst);
+    }
     let fetches = match if archive {
         poll_inbox_archive(dht, &state.fingerprint, now, LOOKUP_TIMEOUT).await
     } else {
         poll_inbox(dht, &state.fingerprint, now, LOOKUP_TIMEOUT).await
     } {
-        Ok(fetches) => {
-            if archive {
-                // Stamp only on success: a failed boot sweep
-                // must retry next round, not in an hour.
-                fc.last_archive_poll_millis.store(now, Ordering::SeqCst);
-            }
-            fetches
-        }
+        Ok(fetches) => fetches,
         Err(e) => {
             warn!("first-contact inbox poll failed: {e}");
             return;
@@ -3819,13 +3820,28 @@ async fn ingest_initiate(
         .as_ref()
         .map_or(deposit.created_millis, |frame| frame.created_millis);
     let admission = crate::trust_gate_app::admit_contact_request(state, peer_id, created_millis);
-    if !matches!(
-        admission,
-        aether_messaging::trust::RequestAdmission::Admit
-            | aether_messaging::trust::RequestAdmission::Discard(
-                aether_messaging::trust::DiscardReason::AlreadyAccepted
+    // A deposit carrying a room redeem proves the sender
+    // scanned a QR we issued — issuer consent that must
+    // burn/surface even inside a decline cooldown/cutoff,
+    // or the room row stays Live/Revoke with no Accept.
+    // Blocked/Changed/Revoked still discard below.
+    let redeem_consent = deposit.room_redeem_json.is_some()
+        && matches!(
+            admission,
+            aether_messaging::trust::RequestAdmission::Discard(
+                aether_messaging::trust::DiscardReason::Cooldown
+                    | aether_messaging::trust::DiscardReason::DiscardedByCutoff
             )
-    ) {
+        );
+    if !redeem_consent
+        && !matches!(
+            admission,
+            aether_messaging::trust::RequestAdmission::Admit
+                | aether_messaging::trust::RequestAdmission::Discard(
+                    aether_messaging::trust::DiscardReason::AlreadyAccepted
+                )
+        )
+    {
         warn!(
             "first-contact initiate from {peer_id} discarded by trust gate: {admission:?}; held for retry, not surfaced"
         );

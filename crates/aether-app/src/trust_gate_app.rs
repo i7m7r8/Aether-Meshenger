@@ -338,6 +338,23 @@ pub fn admit_contact_request(
             );
         }
     }
+    // Crossed request: we already sent them a request
+    // (PendingOutgoing, either key) — that is explicit
+    // consent, so a decline cooldown/cutoff must not eat
+    // their crossing request forever.
+    if matches!(
+        admission,
+        RequestAdmission::Discard(
+            aether_messaging::trust::DiscardReason::Cooldown
+                | aether_messaging::trust::DiscardReason::DiscardedByCutoff
+        )
+    ) && state.contact_book.lock().is_ok_and(|book| {
+        book.state(peer_id) == Some(aether_messaging::contact::ContactState::PendingOutgoing)
+            || book.state(&identity)
+                == Some(aether_messaging::contact::ContactState::PendingOutgoing)
+    }) {
+        return RequestAdmission::Admit;
+    }
     if let RequestAdmission::Discard(reason) = admission {
         warn!("contact request from {peer_id} discarded by trust gate: {reason:?}"); // urgent-rx: diagnosable, not info-only
     }

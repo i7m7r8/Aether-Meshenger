@@ -723,9 +723,16 @@ pub(crate) fn request_contact_with_trigger(
                 .settings()
                 .map_or_default(|settings| settings.display_name);
             let frames = state.contact_book.lock().ok().and_then(|mut book| {
-                let accept = book.accept_frame_for(&state.local_peer_id, &canonical)?;
+                // Entry may be device-keyed; build frames from
+                // the key that actually matched Accepted.
+                let key = if book.state(&canonical) == Some(ContactState::Accepted) {
+                    canonical.clone()
+                } else {
+                    peer_id.to_string()
+                };
+                let accept = book.accept_frame_for(&state.local_peer_id, &key)?;
                 let request = book
-                    .request(&state.local_peer_id, &canonical, Some(&display_name), None)
+                    .request(&state.local_peer_id, &key, Some(&display_name), None)
                     .ok()?;
                 Some((request, accept))
             });
@@ -736,9 +743,11 @@ pub(crate) fn request_contact_with_trigger(
                 deposit_contact_frame_copies(state, &canonical, &accept);
                 let _ = send_contact_frame(state, &canonical, &accept);
                 spawn_contact_frame_watcher(state, &canonical, &accept);
-                schedule_accept_resends(state, &canonical);
             }
         }
+        // Outside the duplicate gate: a closed gate must not
+        // leave the heal unscheduled forever.
+        schedule_accept_resends(state, &canonical);
         // Accepted but sessionless/cold (message/call path
         // lands here): epoch punch still drives the path.
         crate::warm_pool_app::schedule_punch(
@@ -1330,15 +1339,21 @@ pub(crate) fn spawn_contact_frame_watcher(
         let mut delay = std::time::Duration::from_millis(500);
         let deadline = now_millis().saturating_add(10 * 60 * 1000);
         loop {
+            let canonical = state.session.canonical_identity(&peer_id);
             let book_state = state
                 .contact_book
                 .lock()
                 .ok()
-                .and_then(|book| book.state(&peer_id));
+                .and_then(|book| book.state(&peer_id).or_else(|| book.state(&canonical)));
             let still_pending = match frame.action {
-                aether_messaging::contact::ContactAction::Request => {
-                    book_state == Some(ContactState::PendingOutgoing)
-                }
+                // Accepted re-add also sends the real Request
+                // (fresh receiver needs PendingIncoming); the
+                // watcher must stay live for it or the request
+                // dies when the session lands after the send.
+                aether_messaging::contact::ContactAction::Request => matches!(
+                    book_state,
+                    Some(ContactState::PendingOutgoing | ContactState::Accepted)
+                ),
                 aether_messaging::contact::ContactAction::Accept => {
                     book_state == Some(ContactState::Accepted)
                 }
@@ -1358,14 +1373,17 @@ pub(crate) fn spawn_contact_frame_watcher(
                 // receiver dedup makes duplicates harmless.
                 for gap_secs in [5_u64, 30, 300] {
                     std::thread::sleep(std::time::Duration::from_secs(gap_secs));
-                    let book_state = state
-                        .contact_book
-                        .lock()
-                        .ok()
-                        .and_then(|book| book.state(&peer_id));
+                    let canonical = state.session.canonical_identity(&peer_id);
+                    let book_state =
+                        state.contact_book.lock().ok().and_then(|book| {
+                            book.state(&peer_id).or_else(|| book.state(&canonical))
+                        });
                     let done = if frame.action == aether_messaging::contact::ContactAction::Request
                     {
-                        book_state != Some(ContactState::PendingOutgoing)
+                        !matches!(
+                            book_state,
+                            Some(ContactState::PendingOutgoing | ContactState::Accepted)
+                        )
                     } else {
                         book_state != Some(ContactState::Accepted)
                     };

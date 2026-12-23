@@ -462,8 +462,12 @@ impl EphemeralRoomBook {
     /// tombstones live until expiry so replays inside the
     /// window are recognised as replays, not unknown rooms.
     pub fn prune(&mut self, now_millis: u64) {
-        self.rooms
-            .retain(|_, record| now_millis < record.expires_millis);
+        // Keep Redeemed rooms past expiry: the row carries
+        // the issuer's Accept/Decline until the contact
+        // settles; pruning at TTL deleted the Accept button.
+        self.rooms.retain(|_, record| {
+            now_millis < record.expires_millis || record.state == EphemeralRoomState::Redeemed
+        });
     }
 }
 

@@ -1890,6 +1890,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // signed-prekey + plain + glare + refusal proof in one fixture
     fn initiate_deposit_carries_room_redeem_inside_seal() {
         let sender = Identity::generate();
         let recipient = Identity::generate();
