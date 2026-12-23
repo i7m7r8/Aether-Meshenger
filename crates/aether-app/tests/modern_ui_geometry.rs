@@ -279,42 +279,47 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     // --- Search empty state: "Clear search", no Add Contact. ---
     app.set_current_chat(SharedString::from(""));
     app.set_chats(ModelRc::new(VecModel::from(Vec::<ChatItem>::new())));
+    // Production Rust sets this on first refresh; without it
+    // the sidebar paints the loading state and the empty
+    // state (Add Contact / Clear search) never instantiates.
+    app.set_chats_loaded(true);
     app.set_current_page(SharedString::from("chats"));
     tick(200);
     // No search: the empty state paints, including the blue
-    // "Add Contact" pill.
+    // "Add Contact" pill. The pill is measured in the
+    // empty-state band only (x 80..280, y 320..640): whole-
+    // screen blue is not differential, because searching
+    // reveals the filter-chip row whose default-selected
+    // "All" / "Any date" chips are blue, which offsets the
+    // removed pill. The band excludes the folder-tab pill,
+    // the chip row and the bottom nav; the grey FABs sit at
+    // x >= 288.
     let plain = snapshot_counts(&app);
+    let plain_pill = count_blue_in_rect(&app, 80, 280, 320, 640);
     assert!(
         plain.non_bg > 2_000,
         "empty chat list should render, got {} content pixels",
         plain.non_bg
     );
     assert!(
-        plain.blue > 3_000,
-        "empty chat list should show the blue Add Contact button, got {} blue pixels",
-        plain.blue
+        plain_pill > 3_000,
+        "empty chat list should show the blue Add Contact pill, got {plain_pill} blue pixels in the empty-state band"
     );
-    // With a search that matches nothing: the empty state paints
-    // instead, with the grey "Clear search" pill — and no blue
-    // Add Contact button. Blue is used elsewhere in the list
-    // (folder-tab pill, compose button, bottom-nav active tab),
-    // so the check is differential: the two states differ only
-    // in the search text, so every other blue element paints
-    // identically in both, and the 180x48 blue Add Contact pill
-    // is the only difference.
+    // With a search that matches nothing: the empty state
+    // paints instead, with the grey "Clear search" pill —
+    // and no blue Add Contact pill in the band.
     app.set_search_text(SharedString::from("zzz-no-match"));
     tick(200);
     let searched = snapshot_counts(&app);
+    let searched_pill = count_blue_in_rect(&app, 80, 280, 320, 640);
     assert!(
         searched.non_bg > 2_000,
         "search empty state should render, got {} content pixels",
         searched.non_bg
     );
     assert!(
-        plain.blue > searched.blue + 3_000,
-        "search empty state must drop the blue Add Contact button, plain has {} blue pixels vs searched {}",
-        plain.blue,
-        searched.blue
+        plain_pill > searched_pill + 3_000,
+        "search empty state must drop the blue Add Contact pill, plain band has {plain_pill} blue pixels vs searched band {searched_pill}"
     );
     app.set_search_text(SharedString::from(""));
 
