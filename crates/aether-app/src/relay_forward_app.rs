@@ -922,7 +922,9 @@ fn register_presence_now(state: &AppState, candidate: &RelayCandidate) {
 /// dropped the sender without reporting. `Empty` proves
 /// nothing (the dial may still be running) and `Ok(true)`
 /// is confirmed sent — neither is a definite failure.
-fn done_definitely_failed(result: Result<bool, tokio::sync::oneshot::error::TryRecvError>) -> bool {
+fn done_definitely_failed(
+    result: &Result<bool, tokio::sync::oneshot::error::TryRecvError>,
+) -> bool {
     matches!(
         result,
         Ok(false) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)
@@ -954,7 +956,7 @@ fn send_raw(state: &AppState, addr: iroh::EndpointAddr, payload: Vec<u8>) -> boo
     {
         return false;
     }
-    !done_definitely_failed(done_rx.try_recv())
+    !done_definitely_failed(&done_rx.try_recv())
 }
 
 /// Roll back the optimistic `relay_datagrams_sent` count
@@ -3421,12 +3423,12 @@ mod tests {
         use tokio::sync::oneshot::error::TryRecvError;
         // Confirmed sent and still-dialling both keep the
         // queue-accepted verdict.
-        assert!(!done_definitely_failed(Ok(true)));
-        assert!(!done_definitely_failed(Err(TryRecvError::Empty)));
+        assert!(!done_definitely_failed(&Ok(true)));
+        assert!(!done_definitely_failed(&Err(TryRecvError::Empty)));
         // Node reported failure, or dropped the sender
         // without reporting: the frame will not be sent.
-        assert!(done_definitely_failed(Ok(false)));
-        assert!(done_definitely_failed(Err(TryRecvError::Closed)));
+        assert!(done_definitely_failed(&Ok(false)));
+        assert!(done_definitely_failed(&Err(TryRecvError::Closed)));
     }
 
     #[test]

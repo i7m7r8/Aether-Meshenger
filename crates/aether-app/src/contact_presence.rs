@@ -734,7 +734,7 @@ fn deposit_contact_frame_copies_dispatched(
 /// failed. This used to no-op after the deposit trigger:
 /// no watcher, no retransmit arming from this call,
 /// nothing in the log — the request silently never
-/// existed. If the book still holds a PendingOutgoing
+/// existed. If the book still holds a `PendingOutgoing`
 /// row, rebuild the (idempotent) frame so the caller's
 /// send/watcher path runs exactly as on success; the
 /// retransmit tick also re-arms the watcher for every
@@ -1615,7 +1615,7 @@ fn rearm_contact_watchers(state: &Arc<AppState>, pending: &[(String, Uuid)]) {
                 pending_sessionless
                     .iter()
                     .filter_map(|peer_id| {
-                        book.get(*peer_id).and_then(|entry| {
+                        book.get(peer_id).and_then(|entry| {
                             (entry.state == ContactState::PendingOutgoing).then(|| {
                                 (
                                     (*peer_id).to_string(),
@@ -3785,6 +3785,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // heal + persist proof in one fixture
     fn accept_resend_sessionless_heals_without_burning_send_rounds_and_persists() {
         // Sessionless due rounds must heal, not burn the
         // bounded send rounds; the schedule must survive a

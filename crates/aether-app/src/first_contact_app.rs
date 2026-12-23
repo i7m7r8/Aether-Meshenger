@@ -264,8 +264,8 @@ fn note_inbox_drop(fc: &FirstContactState, code: u64) {
 }
 
 /// Receiver ledger for the DHT status line: last completed
-/// inbox poll (finished millis + found/not_found/invalid/
-/// timed_out slot counts) and last ingest drop code/time.
+/// inbox poll (finished millis + found/`not_found`/invalid/
+/// `timed_out` slot counts) and last ingest drop code/time.
 /// Codes/numbers only — no peer ids, no new UI strings.
 pub(crate) fn inbox_poll_ledger_line() -> String {
     let fc = global_fc();
@@ -414,7 +414,7 @@ fn publish_attempt_due(
 /// churn erases the record and a new contact's identity
 /// fetch finds nothing — so it retries in 90 s instead of
 /// waiting out the 30 min refresh (mirrors the degraded
-/// stored_at handling elsewhere: weak store = short retry,
+/// `stored_at` handling elsewhere: weak store = short retry,
 /// never full cadence).
 const IDENTITY_PUBLISH_DEGRADED_STORED_AT: u32 = 5;
 const IDENTITY_PUBLISH_DEGRADED_RETRY_MILLIS: u64 = 90 * 1000;
@@ -1733,6 +1733,7 @@ async fn round_with(
 
 /// Publish/refresh our signed identity record when due or when
 /// the signed prekey rotated.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn maybe_publish_identity_record(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -3987,6 +3988,7 @@ async fn ingest_poll_fetches(
 /// failures retry with backoff: the sender republishes the
 /// identical deposit for 7 days and any of those can clear
 /// (clock skew, prekey store, unblock, pin update).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn ingest_deposit(
     state: &Arc<AppState>,
     fc: &FirstContactState,
