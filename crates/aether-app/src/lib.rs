@@ -8216,12 +8216,17 @@ async fn handle_identity_exchange(
         }
     }
     let is_new = state.peer_public_identity(&peer_id).is_none();
+    // Zombie-session heal: a repeat identity from an
+    // accepted peer is the restart signal — their ratchet
+    // is gone, ours is a zombie. Re-establish even though
+    // `has_session` is true (rate-limited inside).
     if let Err(e) = note_peer_identity(state, &peer_id, &identity) {
         warn!("rejected public identity from {peer_id}: {e}");
         // Repaint: the rejection may have recorded a
         // safety-change alert the header banner must show.
         return true;
     }
+    let healed = contact_presence::on_peer_identity_restart_signal(state, &peer_id);
     // A held Initiate goes first: the sender is waiting on
     // the Respond, and the identity reply dial below can
     // burn its full 8 s timeout (CGNAT peer we never added)
@@ -8280,7 +8285,8 @@ async fn handle_identity_exchange(
     // a stranger cannot make us dial in a tight loop.
     // Worker thread, never inline: establishment blocks on
     // this node task.
-    if !state.session.has_session(&peer_id)
+    if !healed
+        && !state.session.has_session(&peer_id)
         && (reply_due
             || (state.local_peer_id.as_str() < peer_id.as_str()
                 && (state.peer_addr(&peer_id).is_some()
@@ -10560,6 +10566,7 @@ pub fn delete_contact_and_chat(state: &AppState, peer_id: &str) -> anyhow::Resul
     // slice4: contact removal tombstone (merge CRDT) so a
     // stale own-device sync cannot resurrect the contact.
     trust_gate_app::note_contact_removed_peer(state, peer_id);
+    first_contact_app::clear_verified_invite_bundle(peer_id);
     state.store.delete_contact(peer_id)?;
     for conversation in state.store.list_conversations()? {
         if conversation.kind == "direct" && conversation.members.contains(&peer_id.to_string()) {
@@ -18397,10 +18404,19 @@ fn dht_status_full(node: &Node) -> String {
         _ => message,
     };
     let ledger = crate::first_contact_app::inbox_poll_ledger_line();
+    // Build/wire stamp: version skew between two phones was
+    // invisible (both showed the same store version), yet an old
+    // build refuses newer first-contact deposits whole. The
+    // Settings DHT line now names the exact build and wire so a
+    // screenshot from each phone proves they match.
+    let stamp = format!(
+        "build={} wire=aether/2 contact-r2",
+        env!("CARGO_PKG_VERSION")
+    );
     if ledger.is_empty() {
-        base
+        format!("{base} · {stamp}")
     } else {
-        format!("{base} · {ledger}")
+        format!("{base} · {ledger} · {stamp}")
     }
 }
 
@@ -21364,6 +21380,11 @@ fn copy_text_to_clipboard(text: &str) -> bool {
 /// a possibly-good QR would be the worse failure.
 #[must_use]
 pub fn invite_qr_png(invite_text: &str) -> Option<Vec<u8>> {
+    // A text invite's `;pk1=` bundle cannot fit one QR;
+    // the code carries the stripped invite (identity
+    // record redundancy covers the QR path).
+    let stripped = invite_qr::strip_invite_prekey_bundle(invite_text);
+    let invite_text = stripped.as_str();
     let png = invite_qr::invite_qr_png(invite_text)?;
     match qr_scan::decode_qr_png(&png) {
         Some(decoded) if decoded != invite_text => {
@@ -24877,6 +24898,10 @@ async fn handle_ratchet_frame(
     let peer_id = frame.peer.to_string();
     if !state.session.has_session(&peer_id) {
         let parked = park_pending_ratchet_frame(state, &peer_id, &frame.payload);
+        // Parked-frame side initiates the handshake itself
+        // instead of only requesting identity and waiting
+        // for a designated initiator that may never come.
+        contact_presence::on_parked_ratchet_frame(state, &peer_id);
         if identity_reply_due(state, &peer_id, false) {
             let addr = reply_addr(state, &frame.peer);
             send_public_identity_async(state, node, &addr).await;
@@ -27768,6 +27793,9 @@ async fn poll_call(
     // for every peer with queued or unreceipted mail
     // (flip-only store scan; the flush below scans anyway).
     if foreground_returned {
+        // Repaint pending contact requests + repost any
+        // notification that died with the old process.
+        contact_presence::on_foreground_resume(state, Some(weak));
         let mut gated_peers: Vec<String> = Vec::new();
         if let Ok(records) = state.store.list_messages() {
             for record in records.iter().filter(|record| {
@@ -34265,6 +34293,33 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
         &link_username
     } else {
         name
+    };
+    // Signed prekey bundle in a text invite (`;pk1=`):
+    // verify + cache it, and hand it to first-contact so
+    // the deposit seals without a DHT identity fetch.
+    // Rejected/absent falls back to the fetch path; the
+    // stripped invite parses exactly as before.
+    let stripped_invite;
+    let invite = if invite.contains(";pk1=") {
+        match invite_qr::import_invite_prekey_bundle(state, invite, now_millis()) {
+            invite_qr::InvitePrekeyOutcome::Verified(verified) => {
+                first_contact_app::note_verified_invite_bundle(
+                    first_contact_app::VerifiedInviteBundle {
+                        endpoint_id: verified.endpoint_id.clone(),
+                        fingerprint: verified.fingerprint.clone(),
+                        bundle: verified.bundle.clone(),
+                    },
+                );
+            }
+            invite_qr::InvitePrekeyOutcome::Rejected(reason) => {
+                warn!("invite prekey bundle rejected ({reason}); identity fetch fallback");
+            }
+            invite_qr::InvitePrekeyOutcome::Absent => {}
+        }
+        stripped_invite = invite_qr::strip_invite_prekey_bundle(invite);
+        &stripped_invite
+    } else {
+        invite
     };
     let mut parsed = KnownPeerCache::parse_invite_full(invite)
         .map_err(|e| anyhow::anyhow!("invalid invite: {e}"))?;
@@ -42190,6 +42245,29 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "no invite text to copy yet");
             return;
         }
+        // Text invite carries our signed-only prekey bundle
+        // (`;pk1=`): the adder seals the contact deposit
+        // directly, with no DHT identity-record fetch to
+        // hard-fail on. QR/display text stay bundle-free
+        // (a PQ bundle cannot fit one QR).
+        let text = state_clone
+            .identity
+            .identity()
+            .ok()
+            .and_then(|identity| {
+                let now = now_millis();
+                state_clone
+                    .session
+                    .with_prekey_store(|prekeys| {
+                        prekeys.maintain(now);
+                        prekeys.bundle(&identity, now, 0)
+                    })
+                    .and_then(Result::ok)
+                    .and_then(|bundle| {
+                        invite_qr::append_invite_prekey_bundle(&text, &bundle, now)
+                    })
+            })
+            .unwrap_or(text);
         if copy_text_to_clipboard(&text) {
             app.set_status_text(SharedString::from(localise_ui("Invite copied to clipboard.")));
             app.set_settings_status(SharedString::from(localise_ui("Invite copied to clipboard.")));

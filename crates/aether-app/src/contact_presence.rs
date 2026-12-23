@@ -1071,6 +1071,24 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
         return;
     }
     retry_dirty_contact_book_save(state);
+    // Foreground return observed on this tick: repost any
+    // dropped pending-incoming notification (the repaint
+    // half needs a window handle this tick does not hold;
+    // see `on_foreground_resume`). Starts backgrounded so
+    // the first foreground tick after a process restart
+    // reposts a request whose notification died with the
+    // old process; the renotify gate inside bounds it.
+    {
+        use std::sync::atomic::AtomicBool;
+        static LAST_FOREGROUND: AtomicBool = AtomicBool::new(false);
+        let foreground = crate::android::app_in_foreground();
+        if foreground_returned(
+            LAST_FOREGROUND.swap(foreground, Ordering::Relaxed),
+            foreground,
+        ) {
+            on_foreground_resume(state, None);
+        }
+    }
     resend_due_accepts(state);
     let pending: Vec<(String, Uuid)> = state.contact_book.lock().map_or_default(|book| {
         book.pending_outgoing()
@@ -1480,6 +1498,262 @@ fn schedule_accept_resends(state: &AppState, peer_id: &str) {
     }
     schedule.insert(peer_id.to_string(), AcceptResend::new(now_millis()));
     save_accept_resend_schedule(&state.store, &schedule);
+}
+
+/// Restore one accept-resend entry to the fast budget, due
+/// now. A peer-restart signal (see
+/// [`on_peer_identity_restart_signal`]) is proof the
+/// previous rounds may have sealed under a ratchet the
+/// peer no longer holds: leaving an exhausted entry in
+/// slow mode would abandon the accept for up to an hour
+/// after the session heals, and a missing entry (accepted
+/// before the schedule existed, or via a path that never
+/// armed one) would never re-send at all.
+fn accept_resend_expedite(entry: &mut AcceptResend, now_millis: u64) {
+    entry.rounds_left = entry.rounds_left.max(ACCEPT_RESEND_SEND_ROUNDS);
+    entry.heal_rounds_left = entry.heal_rounds_left.max(ACCEPT_RESEND_HEAL_ROUNDS);
+    entry.interval_millis = ACCEPT_RESEND_INTERVAL_MILLIS;
+    entry.next_millis = now_millis;
+}
+
+/// Expedite (or arm) the accept-resend schedule for a peer
+/// under both its device and canonical keys: entries are
+/// armed under whichever key the arming path held, and
+/// expediting only one would leave a slow-mode twin
+/// behind. With no entry under either key, arm one under
+/// the canonical key, due now.
+fn expedite_accept_resends(state: &AppState, peer_id: &str, canonical: &str) {
+    let _guard = accept_resend_lock().lock();
+    let mut schedule = load_accept_resend_schedule(&state.store);
+    let now = now_millis();
+    let mut found = false;
+    for key in [peer_id, canonical] {
+        if let Some(entry) = schedule.get_mut(key) {
+            accept_resend_expedite(entry, now);
+            found = true;
+        }
+    }
+    if !found {
+        let mut entry = AcceptResend::new(now);
+        accept_resend_expedite(&mut entry, now);
+        schedule.insert(canonical.to_string(), entry);
+    }
+    save_accept_resend_schedule(&state.store, &schedule);
+}
+
+/// What a peer-restart / parked-frame signal must do about
+/// the session. `Reestablish` forces a fresh handshake
+/// even though `has_session` holds; `InitiateHandshake`
+/// starts one from this side regardless of the
+/// deterministic-initiator rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZombieSessionAction {
+    None,
+    Reestablish,
+    InitiateHandshake,
+}
+
+/// Pure decision for an identity restart signal: the peer
+/// re-sent its public identity, which a peer with a live
+/// session never needs to do — it restarted and lost the
+/// ratchet our installed session seals under (the zombie
+/// session). Both-Accepted plus a restart on the
+/// non-initiator side wedged permanently: the restarted
+/// side waited for the designated initiator, and this
+/// side's identity handler gated every re-establish on
+/// `!has_session`, so the zombie was kept forever and
+/// every frame sealed under it parked undecryptable on
+/// the restarted side. An accepted (or pending-outgoing)
+/// peer therefore re-establishes *even when* `has_session`
+/// holds; with no session a plain initiate suffices (and
+/// must not force past a first-contact deposit that owns
+/// the pending handshake). Pending-incoming / declined /
+/// blocked / unknown peers get nothing: no session is
+/// initiated before accept, and a stranger's identity
+/// re-send must not make us dial.
+fn identity_restart_action(
+    book_state: Option<ContactState>,
+    accepted_contact: bool,
+    has_session: bool,
+) -> ZombieSessionAction {
+    if accepted_contact || book_state == Some(ContactState::PendingOutgoing) {
+        if has_session {
+            ZombieSessionAction::Reestablish
+        } else {
+            ZombieSessionAction::InitiateHandshake
+        }
+    } else {
+        ZombieSessionAction::None
+    }
+}
+
+/// Pure decision for a parked pre-session ratchet frame:
+/// the peer sealed under a session this side no longer
+/// holds (we restarted), so the parked-frame side must
+/// initiate the handshake itself instead of waiting for
+/// the deterministic initiator — the restarted side is
+/// often the non-initiator, and waiting left the parked
+/// contact request/accept undecryptable forever. Only
+/// peers with a live contact state qualify; a stranger's
+/// parked frame keeps the existing identity-request path
+/// and cannot make us dial.
+fn parked_frame_action(
+    book_state: Option<ContactState>,
+    accepted_contact: bool,
+) -> ZombieSessionAction {
+    if accepted_contact
+        || matches!(
+            book_state,
+            Some(ContactState::PendingOutgoing | ContactState::PendingIncoming)
+        )
+    {
+        ZombieSessionAction::InitiateHandshake
+    } else {
+        ZombieSessionAction::None
+    }
+}
+
+/// Book state under the device or canonical key, whichever
+/// holds an entry.
+fn book_state_either_key(state: &AppState, peer_id: &str, canonical: &str) -> Option<ContactState> {
+    state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(peer_id).or_else(|| book.state(canonical)))
+}
+
+/// Spawn session establishment on a worker thread (it
+/// blocks on the node task). `force` re-handshakes even
+/// with a session installed — the zombie-session heal;
+/// the old ratchet stays installed until the peer
+/// answers, so a failed attempt loses nothing.
+fn spawn_session_establish(state: &Arc<AppState>, peer_id: &str, force: bool) {
+    let state = Arc::clone(state);
+    let peer_id = peer_id.to_string();
+    std::thread::spawn(move || {
+        let result = if force {
+            crate::reestablish_peer_session(&state, &peer_id)
+        } else {
+            crate::establish_peer_session(&state, &peer_id)
+        };
+        if let Err(e) = result {
+            warn!("zombie-session heal for {peer_id} deferred: {e}");
+        }
+    });
+}
+
+/// Identity restart signal from `peer_id`: its public
+/// identity arrived again while (typically) a session is
+/// installed here. See [`identity_restart_action`] for
+/// why `has_session` must not gate the re-establish.
+/// Rate-limited on the shared duplicate-frame gate so a
+/// peer re-sending identity at frame rate cannot make us
+/// re-handshake in a loop; the first signal always acts.
+/// Also expedites the accept-resend schedule (never
+/// abandons the accept to slow mode after a restart) and
+/// re-arms the accept watcher, whose repeats re-send the
+/// accept once the fresh session lands. Returns whether
+/// a heal was triggered.
+pub fn on_peer_identity_restart_signal(state: &Arc<AppState>, peer_id: &str) -> bool {
+    let canonical = state.session.canonical_identity(peer_id);
+    let action = identity_restart_action(
+        book_state_either_key(state, peer_id, &canonical),
+        peer_is_accepted_contact(state, peer_id),
+        state.session.has_session(peer_id),
+    );
+    if action == ZombieSessionAction::None
+        || !duplicate_frame_gate(&format!("zombie-reestablish|{canonical}"), now_millis())
+    {
+        return false;
+    }
+    warn!("identity restart signal from {peer_id} ({action:?}); healing session even if installed");
+    expedite_accept_resends(state, peer_id, &canonical);
+    crate::warm_pool_app::schedule_punch(
+        state,
+        peer_id,
+        crate::warm_pool_app::PunchTrigger::ContactRequest,
+    );
+    spawn_session_establish(state, peer_id, action == ZombieSessionAction::Reestablish);
+    if let Some(accept) = state.contact_book.lock().ok().and_then(|book| {
+        book.accept_frame_for(&state.local_peer_id, peer_id)
+            .or_else(|| book.accept_frame_for(&state.local_peer_id, &canonical))
+    }) {
+        spawn_contact_frame_watcher(state, peer_id, &accept);
+    }
+    true
+}
+
+/// A ratchet frame from `peer_id` was parked pre-session
+/// (this side holds no session for it). The parked-frame
+/// side initiates the handshake — see
+/// [`parked_frame_action`] — instead of only asking for
+/// the peer's identity and waiting on the deterministic
+/// initiator. Rate-limited like the restart signal; a
+/// first-contact deposit that already owns the pending
+/// handshake still wins inside establishment. Returns
+/// whether initiation was triggered.
+pub fn on_parked_ratchet_frame(state: &Arc<AppState>, peer_id: &str) -> bool {
+    let canonical = state.session.canonical_identity(peer_id);
+    let book_state = book_state_either_key(state, peer_id, &canonical);
+    let action = parked_frame_action(book_state, peer_is_accepted_contact(state, peer_id));
+    if action == ZombieSessionAction::None
+        || !duplicate_frame_gate(&format!("parked-handshake|{canonical}"), now_millis())
+    {
+        return false;
+    }
+    crate::warm_pool_app::schedule_punch(
+        state,
+        peer_id,
+        crate::warm_pool_app::PunchTrigger::ContactRequest,
+    );
+    // Accepted / pending-outgoing is deposit-eligible: the
+    // sealed deposit is the path that lands when the dial
+    // cannot (CGNAT pair). Pending-incoming is not — no
+    // deposit before accept.
+    if peer_is_accepted_contact(state, peer_id) || book_state == Some(ContactState::PendingOutgoing)
+    {
+        crate::first_contact_app::request_deposit_now(state, peer_id);
+    }
+    spawn_session_establish(state, peer_id, false);
+    true
+}
+
+/// Whether this tick observes a foreground return.
+fn foreground_returned(previous_foreground: bool, foreground: bool) -> bool {
+    !previous_foreground && foreground
+}
+
+/// Foreground return: repaint the pending-contact
+/// surfaces (a request that landed while backgrounded —
+/// or whose repaint was skipped for want of a window —
+/// must show its Accept button without waiting for the
+/// next contact outcome) and repost the notification for
+/// every still-pending incoming request, so one dropped
+/// while backgrounded/killed surfaces again. Reposts
+/// share the duplicate-request renotify gate, so repeated
+/// resumes back off instead of heads-up spamming, and a
+/// request the user is looking at is not re-notified at
+/// frame rate. `weak` is `None` on the retransmit-tick
+/// path (no window handle there): the repost still runs,
+/// only the repaint waits for the wired call. Returns
+/// how many notifications were reposted.
+pub fn on_foreground_resume(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>>) -> usize {
+    refresh_ui(state, weak);
+    let pending: Vec<(String, Uuid)> = state.contact_book.lock().map_or_default(|book| {
+        book.pending_incoming()
+            .into_iter()
+            .map(|entry| (entry.peer_id.clone(), entry.conversation_id))
+            .collect()
+    });
+    let mut reposted = 0;
+    for (peer_id, conversation_id) in pending {
+        if duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis()) {
+            notify_contact_request(state, &peer_id, conversation_id);
+            reposted += 1;
+        }
+    }
+    reposted
 }
 
 /// One due accept-retransmit round, called from
@@ -4361,5 +4635,120 @@ mod tests {
             PresenceState::Away,
             "grace passed; expired phone pruned, only tablet"
         );
+    }
+
+    #[test]
+    fn identity_restart_reestablishes_even_with_a_session_installed() {
+        // Zombie-session wedge: both Accepted, peer
+        // restarted (identity re-sent), we still hold the
+        // old ratchet. `has_session` must not gate the
+        // re-establish, whichever side is the designated
+        // initiator.
+        assert_eq!(
+            identity_restart_action(Some(ContactState::Accepted), true, true),
+            ZombieSessionAction::Reestablish
+        );
+        // Legacy accepted row with no book entry: same.
+        assert_eq!(
+            identity_restart_action(None, true, true),
+            ZombieSessionAction::Reestablish
+        );
+        // Pending-outgoing under a zombie session: the
+        // accept would seal under a ratchet the peer lost.
+        assert_eq!(
+            identity_restart_action(Some(ContactState::PendingOutgoing), false, true),
+            ZombieSessionAction::Reestablish
+        );
+        // No session: plain initiate, never forced past a
+        // first-contact deposit owning the handshake.
+        assert_eq!(
+            identity_restart_action(Some(ContactState::Accepted), true, false),
+            ZombieSessionAction::InitiateHandshake
+        );
+        assert_eq!(
+            identity_restart_action(Some(ContactState::PendingOutgoing), false, false),
+            ZombieSessionAction::InitiateHandshake
+        );
+        // No session is initiated before accept, and a
+        // declined/blocked/unknown peer cannot make us dial
+        // by re-sending identity.
+        for book_state in [
+            Some(ContactState::PendingIncoming),
+            Some(ContactState::Declined),
+            Some(ContactState::Blocked),
+            None,
+        ] {
+            assert_eq!(
+                identity_restart_action(book_state, false, true),
+                ZombieSessionAction::None
+            );
+            assert_eq!(
+                identity_restart_action(book_state, false, false),
+                ZombieSessionAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn parked_frame_side_initiates_the_handshake() {
+        // The side holding the parked frame (restarted, no
+        // session) initiates itself instead of waiting for
+        // the deterministic initiator.
+        for book_state in [
+            Some(ContactState::Accepted),
+            Some(ContactState::PendingOutgoing),
+            Some(ContactState::PendingIncoming),
+        ] {
+            assert_eq!(
+                parked_frame_action(book_state, false),
+                ZombieSessionAction::InitiateHandshake
+            );
+        }
+        assert_eq!(
+            parked_frame_action(None, true),
+            ZombieSessionAction::InitiateHandshake,
+            "legacy accepted row"
+        );
+        for book_state in [
+            Some(ContactState::Declined),
+            Some(ContactState::Blocked),
+            None,
+        ] {
+            assert_eq!(
+                parked_frame_action(book_state, false),
+                ZombieSessionAction::None,
+                "a stranger's parked frame must not make us dial"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_resend_expedite_restores_fast_budget_due_now() {
+        // Exhausted slow-mode entry: a restart signal must
+        // not leave the accept abandoned for up to an hour.
+        let mut entry = AcceptResend {
+            rounds_left: 0,
+            heal_rounds_left: 0,
+            next_millis: 10_000_000,
+            interval_millis: ACCEPT_RESEND_SLOW_INTERVAL_MILLIS,
+        };
+        accept_resend_expedite(&mut entry, 5_000_000);
+        assert_eq!(entry.rounds_left, ACCEPT_RESEND_SEND_ROUNDS);
+        assert_eq!(entry.heal_rounds_left, ACCEPT_RESEND_HEAL_ROUNDS);
+        assert_eq!(entry.interval_millis, ACCEPT_RESEND_INTERVAL_MILLIS);
+        assert_eq!(entry.next_millis, 5_000_000, "due on the next tick");
+        // A partially-spent entry keeps the larger budget,
+        // never shrinks.
+        entry.rounds_left = ACCEPT_RESEND_SEND_ROUNDS + 2;
+        accept_resend_expedite(&mut entry, 6_000_000);
+        assert_eq!(entry.rounds_left, ACCEPT_RESEND_SEND_ROUNDS + 2);
+    }
+
+    #[test]
+    fn foreground_return_is_an_edge_not_a_level() {
+        assert!(foreground_returned(false, true));
+        assert!(!foreground_returned(true, true));
+        assert!(!foreground_returned(true, false));
+        assert!(!foreground_returned(false, false));
     }
 }

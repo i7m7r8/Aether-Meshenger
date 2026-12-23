@@ -74,7 +74,18 @@
 //!   pairwise secret still needs an established session, so
 //!   identity/handshake bootstrap itself remains live/relay
 //!   only; the deposit covers peer-offline *after* session
-//!   establishment.
+//!   establishment. A locally-live copy can still be sealed
+//!   to a zombie session hash the receiver never polls
+//!   (accepted contact, asymmetric sessions), so every
+//!   contact-frame deposit also triggers the first-contact
+//!   deposit route the receiver polls regardless of session
+//!   state (throttled), and a contact deposit that cannot
+//!   take a manifest slot preempts a re-depositable copy or
+//!   queues durably for the poll drain — never silently
+//!   undeposited. Contact publishes are read back from the
+//!   DHT slot; an unverified read-back marks the copy
+//!   at-risk so the next retransmit republishes instead of
+//!   deduping against a copy nobody can fetch.
 //! - Maintenance: ack tombstones retire the deposit
 //!   (delivered); expired unacked entries mark the message
 //!   failed — honestly, never as delivered. Ack/expire
@@ -144,6 +155,7 @@ const APP_STATE_SEED_ENTRIES: &str = "dht_mailbox_seed_entries";
 const APP_STATE_STORAGE_HEALTH: &str = "dht_storage_health";
 const APP_STATE_PENDING_ROTATION_DEPOSITS: &str = "dht_mailbox_pending_rotation_deposits";
 const APP_STATE_PENDING_LEAVE_DEPOSITS: &str = "dht_mailbox_pending_leave_deposits";
+const APP_STATE_PENDING_CONTACT_DEPOSITS: &str = "dht_mailbox_pending_contact_deposits";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 static LAST_POLL_MILLIS: AtomicU64 = AtomicU64::new(0);
@@ -1105,6 +1117,7 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
                     LAST_HOUSEKEEPING_MILLIS.store(now, Ordering::SeqCst);
                     drain_pending_rotation_deposits(&state, &*dht).await;
                     drain_pending_leave_deposits(&state, &*dht).await;
+                    drain_pending_contact_deposits(&state, &*dht).await;
                     maintain_outbox(&state, &dht).await;
                     keeper_tick(&state, &*dht).await;
                 }
@@ -1157,6 +1170,7 @@ pub(crate) fn mailbox_round_once(
         let landed = fetch_incoming(state, store).await;
         drain_pending_rotation_deposits(state, &**store).await;
         drain_pending_leave_deposits(state, &**store).await;
+        drain_pending_contact_deposits(state, &**store).await;
         maintain_outbox(state, store).await;
         keeper_tick(state, &**store).await;
         // Detached acks: bounded wait for quiescence.
@@ -2566,17 +2580,293 @@ fn contact_deposit_kind_allowed(kind: &str) -> bool {
     )
 }
 
+/// How often a contact-frame deposit may re-trigger the
+/// first-contact heal route for one peer. The mailbox copy
+/// is sealed to the local session handshake hash; when the
+/// sessions are asymmetric (accepted contact, one side
+/// re-handshaked or sessionless) the receiver polls a
+/// different hash — or no mailbox at all — and the copy is
+/// stranded however live it looks locally. The first-contact
+/// inbox is the one slot the receiver polls regardless of
+/// session state, and its deposit re-establishes a symmetric
+/// session, so contact deposits dual-route there. Throttled
+/// because the trigger clears first-contact create throttles:
+/// one heal round per interval is enough, the deposit it
+/// creates is keeper-seeded between rounds.
+const CONTACT_HEAL_ROUTE_INTERVAL_MILLIS: u64 = 600_000;
+
+/// Whether the first-contact heal route is due for a peer
+/// last triggered at `last_millis`. Pure for tests; a future
+/// stamp (clock step) is not due.
+fn heal_route_due(last_millis: Option<u64>, now_millis: u64) -> bool {
+    last_millis
+        .is_none_or(|last| now_millis.saturating_sub(last) >= CONTACT_HEAL_ROUTE_INTERVAL_MILLIS)
+}
+
+/// Trigger the first-contact deposit route for `peer_id`
+/// (see [`CONTACT_HEAL_ROUTE_INTERVAL_MILLIS`]), throttled
+/// per peer unless `force` (slot-full / undeposited: the
+/// mailbox copy does not exist at all, so the heal route is
+/// the only store-forward path and must not wait out the
+/// throttle). Memory-only throttle: a restart re-triggers
+/// once, which is the safe direction.
+fn trigger_first_contact_heal(state: &AppState, peer_id: &str, now: u64, force: bool) {
+    static LAST_HEAL: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+    let due = {
+        let Ok(mut guard) = LAST_HEAL.lock() else {
+            return;
+        };
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if !force && !heal_route_due(map.get(peer_id).copied(), now) {
+            false
+        } else {
+            map.retain(|_, at| now.saturating_sub(*at) < CONTACT_HEAL_ROUTE_INTERVAL_MILLIS * 2);
+            map.insert(peer_id.to_string(), now);
+            true
+        }
+    };
+    if due {
+        info!(
+            "dht mailbox contact deposit for {peer_id}: also triggering first-contact route (receiver may never poll this session hash)"
+        );
+        crate::first_contact_app::request_deposit_now(state, peer_id);
+    }
+}
+
+/// Whether an outbox payload is itself a contact-frame
+/// envelope (request/accept/redeem): such copies have no
+/// queued message row to re-deposit from, so slot
+/// preemption must never evict one for another.
+fn payload_is_contact_frame(payload: &[u8]) -> bool {
+    serde_json::from_slice::<Envelope>(payload).is_ok_and(|envelope| {
+        envelope
+            .custom
+            .is_some_and(|custom| contact_deposit_kind_allowed(&custom.kind))
+    })
+}
+
+/// Manifest slot a contact frame may preempt when all
+/// [`MANIFEST_SLOTS`] slots for `peer_id` are busy, as
+/// `(slot, victim message id)`. A contact frame is the
+/// bootstrap every other copy depends on and has no queued
+/// row: undeposited, it waits for a retransmit round that
+/// may never run, while the copies it displaces here all
+/// re-deposit from durable local state (queued message/media
+/// rows) or are stale by design (call signal past its ring
+/// window). Never evicted: another contact frame, SOS,
+/// leave and key-rotation deposits (no re-deposit source, or
+/// safety/group state). Within a class, never-published
+/// copies go first, then earliest expiry. Pure for tests.
+fn contact_slot_victim(
+    entries: &[MailboxOutboxEntry],
+    peer_id: &str,
+    now: u64,
+    self_id: Uuid,
+) -> Option<(u8, Uuid)> {
+    entries
+        .iter()
+        .filter(|entry| entry.to_peer == peer_id && entry.message_id != self_id)
+        .filter_map(|entry| {
+            let rank = if entry.is_expired(now) {
+                0
+            } else {
+                match entry.kind {
+                    MailboxPayloadKind::CallSignalFrame => 1,
+                    MailboxPayloadKind::MediaBytes | MailboxPayloadKind::MediaPointer => 2,
+                    MailboxPayloadKind::Envelope if !payload_is_contact_frame(&entry.payload) => 3,
+                    MailboxPayloadKind::StoryFrame => 4,
+                    MailboxPayloadKind::Envelope
+                    | MailboxPayloadKind::SosFrame
+                    | MailboxPayloadKind::LeaveFrame
+                    | MailboxPayloadKind::KeyRotationGossipFrame => return None,
+                }
+            };
+            Some((
+                rank,
+                u8::from(entry.last_published_millis > 0),
+                entry.expires_millis,
+                entry.slot,
+                entry.message_id,
+            ))
+        })
+        .min()
+        .map(|(_, _, _, slot, message_id)| (slot, message_id))
+}
+
+/// One contact-frame deposit waiting for a manifest slot
+/// (or a session, or the DHT client): persisted encrypted
+/// like the rotation/leave queues, drained by the mailbox
+/// poll. Without it a slot-full contact frame existed only
+/// in the caller's retransmit schedule — if that schedule
+/// ended (accept rounds exhausted, app killed), the frame
+/// was silently never deposited.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PendingContactDeposit {
+    message_id: Uuid,
+    recipient: String,
+    /// Serialized envelope carrying the contact frame.
+    payload: Vec<u8>,
+    expires_millis: u64,
+}
+
+/// Anti-DoS bound on pending contact deposits; expired
+/// entries prune first and a full queue refuses loudly.
+const MAX_PENDING_CONTACT_DEPOSITS: usize = 256;
+
+fn load_pending_contact_deposits(state: &AppState) -> Vec<PendingContactDeposit> {
+    state
+        .store
+        .get_app_state::<Vec<PendingContactDeposit>>(APP_STATE_PENDING_CONTACT_DEPOSITS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_pending_contact_deposits(state: &AppState, pending: &[PendingContactDeposit]) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PENDING_CONTACT_DEPOSITS, &pending)
+    {
+        warn!("dht mailbox pending contact deposits persist failed: {e}");
+    }
+}
+
+/// Queue (or refresh) a pending contact deposit. Returns
+/// `false` only when the bounded queue is full of live
+/// entries — named in the log, never silent.
+fn queue_pending_contact_deposit(
+    state: &AppState,
+    message_id: Uuid,
+    recipient: &str,
+    payload: Vec<u8>,
+    now: u64,
+) -> bool {
+    let mut pending = load_pending_contact_deposits(state);
+    pending.retain(|entry| entry.expires_millis > now);
+    let entry = PendingContactDeposit {
+        message_id,
+        recipient: recipient.to_string(),
+        payload,
+        expires_millis: now.saturating_add(DEFAULT_MAILBOX_TTL_MILLIS),
+    };
+    if let Some(existing) = pending
+        .iter_mut()
+        .find(|existing| existing.message_id == message_id)
+    {
+        *existing = entry;
+    } else if pending.len() >= MAX_PENDING_CONTACT_DEPOSITS {
+        warn!("dht mailbox pending contact deposits full; {message_id} for {recipient} NOT queued");
+        save_pending_contact_deposits(state, &pending);
+        return false;
+    } else {
+        pending.push(entry);
+    }
+    save_pending_contact_deposits(state, &pending);
+    true
+}
+
+/// Publish pending contact deposits onto the DHT. Runs
+/// inside the mailbox poll housekeeping (and the simulation
+/// round) before maintenance, so a deposit queued behind
+/// full slots lands as soon as an ack frees one — or
+/// preempts a re-depositable copy, exactly like the direct
+/// path. Entries stay pending while no session exists (the
+/// first-contact heal route is what establishes one);
+/// expired/blocked/already-registered entries drop.
+async fn drain_pending_contact_deposits(
+    state: &Arc<AppState>,
+    dht: &dyn aether_p2p::DhtRecordStore,
+) {
+    let now = now_millis();
+    let pending = load_pending_contact_deposits(state);
+    if pending.is_empty() {
+        return;
+    }
+    let mut remaining: Vec<PendingContactDeposit> = Vec::new();
+    let mut stuck = 0usize;
+    for entry in pending {
+        if entry.expires_millis <= now {
+            warn!(
+                "dht mailbox pending contact deposit {} for {} expired undeposited",
+                entry.message_id, entry.recipient
+            );
+            continue;
+        }
+        if is_blocked(state, &entry.recipient) || load_outbox(state).contains(entry.message_id) {
+            continue;
+        }
+        if !state.session.has_session(&entry.recipient) {
+            trigger_first_contact_heal(state, &entry.recipient, now, false);
+            stuck += 1;
+            remaining.push(entry);
+            continue;
+        }
+        let book = load_outbox(state);
+        let (slot, superseded) = match book.free_slot_at(&entry.recipient, now) {
+            Some(slot) => (Some(slot), Vec::new()),
+            None => {
+                match contact_slot_victim(&book.entries, &entry.recipient, now, entry.message_id) {
+                    Some((slot, victim)) => {
+                        warn!(
+                            "dht mailbox contact deposit {} for {} preempts slot {slot} from {victim} (slots full; victim re-deposits from its queued row)",
+                            entry.message_id, entry.recipient
+                        );
+                        (Some(slot), vec![victim])
+                    }
+                    None => (None, Vec::new()),
+                }
+            }
+        };
+        let Some(slot) = slot else {
+            stuck += 1;
+            remaining.push(entry);
+            continue;
+        };
+        let registered = publish_and_register_deposit(
+            state,
+            dht,
+            DepositPublish {
+                message_id: entry.message_id,
+                recipient: &entry.recipient,
+                payload: entry.payload.clone(),
+                kind: MailboxPayloadKind::Envelope,
+                label: "contact",
+                slot,
+                last_seq: 0,
+                ttl_millis: entry.expires_millis.saturating_sub(now),
+                superseded_ids: &superseded,
+            },
+        )
+        .await;
+        if registered {
+            wake_recipient(state, &entry.recipient);
+        } else {
+            stuck += 1;
+            remaining.push(entry);
+        }
+    }
+    if stuck > 0 {
+        warn!(
+            "dht mailbox: {stuck} pending contact deposit(s) still undeposited (slots full or no session); retrying next poll"
+        );
+    }
+    save_pending_contact_deposits(state, &remaining);
+}
+
 /// Deposit a contact request/accept (or room-redeem) frame
 /// on the recipient's pairwise DHT mailbox and wake-ping them: the store-forward
 /// path when the live dial fails (peer offline/backgrounded,
 /// stale address, hard CGNAT). Without it the request only
 /// ever travelled while both apps were simultaneously alive
 /// for a retransmit round. Fire-and-forget; deduped by frame
-/// identity. No-op with DHT off, no session (the pairwise
-/// secret is the session handshake hash, so a pre-session
-/// request cannot deposit — identity/handshake bootstrap is
-/// live/relay only), a blocked peer, or no free manifest
-/// slot; the live/relay retransmits keep running regardless.
+/// identity. With DHT off, no session (the pairwise secret
+/// is the session handshake hash, so a pre-session request
+/// cannot seal), no DHT client, or no free/preemptable
+/// manifest slot, the frame queues durably for the poll
+/// drain and the first-contact heal route triggers — never
+/// silently undeposited; only a blocked peer or an
+/// unallowed kind is refused outright. The live/relay
+/// retransmits keep running regardless.
 pub(crate) fn deposit_contact_frame(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -2622,10 +2912,8 @@ async fn deposit_contact_frame_async(
     frame: &CustomFrame,
     injected_store: Option<aether_p2p::SharedDhtStore>,
 ) -> bool {
-    if !state.dht_enabled()
-        || peer_id == state.local_peer_id
+    if peer_id == state.local_peer_id
         || is_blocked(state, peer_id)
-        || !state.session.has_session(peer_id)
         || !contact_deposit_kind_allowed(&frame.kind)
     {
         return false;
@@ -2633,11 +2921,42 @@ async fn deposit_contact_frame_async(
     let envelope =
         Envelope::for_custom(state.local_peer_id.clone(), conversation_id, frame.clone());
     let Ok(payload) = serde_json::to_vec(&envelope) else {
+        warn!("dht mailbox contact frame for {peer_id} could not be encoded; not deposited");
         return false;
     };
     let message_id = contact_deposit_id(frame, peer_id);
-    let book = load_outbox(state);
     let now = now_millis();
+    // Every undeposited outcome below queues durably and
+    // names itself: a contact frame has no queued message
+    // row, so returning `false` into a retransmit schedule
+    // that may already have ended was silent loss. The heal
+    // route is production-only (an injected store is the
+    // simulation gate; its first-contact state is separate).
+    let heal = injected_store.is_none();
+    if !state.dht_enabled() {
+        if heal {
+            warn!(
+                "dht mailbox contact deposit {message_id} for {peer_id} queued: DHT discovery off"
+            );
+            queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
+        }
+        return false;
+    }
+    if !state.session.has_session(peer_id) {
+        // No session hash to seal under. The first-contact
+        // inbox is the slot the receiver actually polls in
+        // this state; queue the mailbox copy for the poll
+        // drain once that route establishes the session.
+        warn!(
+            "dht mailbox contact deposit {message_id} for {peer_id} queued: no session yet; first-contact route triggered"
+        );
+        queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
+        if heal {
+            trigger_first_contact_heal(state, peer_id, now, true);
+        }
+        return false;
+    }
+    let book = load_outbox(state);
     let existing = book
         .entries
         .iter()
@@ -2656,6 +2975,14 @@ async fn deposit_contact_frame_async(
         && !entry.republish_due(now)
         && entry_live_published(entry, load_health(state).get(message_id), now)
     {
+        // Live under our session hash is not proof the
+        // receiver polls that hash (zombie/asymmetric
+        // session): keep the first-contact heal route armed
+        // (throttled) for as long as the copy stays unacked
+        // and retransmit rounds keep arriving.
+        if heal {
+            trigger_first_contact_heal(state, peer_id, now, false);
+        }
         return true;
     }
     // A republish reuses the existing slot and sequence and
@@ -2674,8 +3001,32 @@ async fn deposit_contact_frame_async(
             DEFAULT_MAILBOX_TTL_MILLIS,
         ),
     };
+    // Slots full: the contact frame outranks copies that
+    // re-deposit from a queued row (see
+    // `contact_slot_victim`); only when every slot holds a
+    // non-evictable copy does it queue for the poll drain.
+    let mut superseded: Vec<Uuid> = Vec::new();
+    let slot = match slot {
+        Some(slot) => Some(slot),
+        None => match contact_slot_victim(&book.entries, peer_id, now, message_id) {
+            Some((slot, victim)) => {
+                warn!(
+                    "dht mailbox slots full for {peer_id}; contact deposit {message_id} preempts slot {slot} from {victim} (victim re-deposits from its queued row)"
+                );
+                superseded.push(victim);
+                Some(slot)
+            }
+            None => None,
+        },
+    };
     let Some(slot) = slot else {
-        info!("dht mailbox slots full for {peer_id}; contact frame not deposited");
+        warn!(
+            "dht mailbox slots full for {peer_id} with no preemptable copy; contact deposit {message_id} queued pending, not deposited yet"
+        );
+        queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
+        if heal {
+            trigger_first_contact_heal(state, peer_id, now, true);
+        }
         wake_recipient(state, peer_id);
         return false;
     };
@@ -2683,9 +3034,16 @@ async fn deposit_contact_frame_async(
         Some(store) => store,
         None => match rendezvous_app::dht_client(state) {
             Some(client) => Arc::new(client),
-            None => return false,
+            None => {
+                warn!(
+                    "dht mailbox contact deposit {message_id} for {peer_id} queued: rendezvous DHT client unavailable"
+                );
+                queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
+                return false;
+            }
         },
     };
+    let queued_payload = payload.clone();
     let registered = publish_and_register_deposit(
         state,
         &*dht,
@@ -2698,12 +3056,28 @@ async fn deposit_contact_frame_async(
             slot,
             last_seq,
             ttl_millis,
-            superseded_ids: &[],
+            superseded_ids: &superseded,
         },
     )
     .await;
     if registered {
         wake_recipient(state, peer_id);
+        // Dual-route from the first copy, not only after an
+        // unacked age threshold: asymmetry is undetectable
+        // from the sender side (read-back under our own hash
+        // succeeds either way), so waiting would strand the
+        // frame for exactly that threshold.
+        if heal {
+            trigger_first_contact_heal(state, peer_id, now, false);
+        }
+    } else {
+        warn!(
+            "dht mailbox contact deposit {message_id} for {peer_id} not registered; queued pending"
+        );
+        queue_pending_contact_deposit(state, message_id, peer_id, queued_payload, now);
+        if heal {
+            trigger_first_contact_heal(state, peer_id, now, true);
+        }
     }
     registered
 }
@@ -2719,6 +3093,33 @@ struct DepositPublish<'a> {
     last_seq: i64,
     ttl_millis: u64,
     superseded_ids: &'a [Uuid],
+}
+
+/// What a deposit read-back probe proved. `Unknown` (lookup
+/// timed out) says nothing about the slot and must not
+/// downgrade a stored copy; `Unverified` (empty, invalid,
+/// expired, or a foreign manifest/tombstone where our
+/// manifest should be) means the publish receipt cannot be
+/// trusted as fetchable. Pure for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepositProbe {
+    Verified,
+    Acked,
+    Unknown,
+    Unverified,
+}
+
+fn classify_deposit_probe(state: &ManifestSlotState, message_id: Uuid) -> DepositProbe {
+    match state {
+        ManifestSlotState::Manifest(manifest) if manifest.message_id == message_id => {
+            DepositProbe::Verified
+        }
+        ManifestSlotState::Tombstone { message_id: acked } if *acked == message_id => {
+            DepositProbe::Acked
+        }
+        ManifestSlotState::TimedOut => DepositProbe::Unknown,
+        _ => DepositProbe::Unverified,
+    }
 }
 
 /// Streaming-publish one deposit (chained, uncapped) and
@@ -2781,6 +3182,54 @@ async fn publish_and_register_deposit(
         }
     };
     let min_stored_at = receipt.as_ref().map_or(0, |r| r.min_stored_at);
+    // Read-back probe for contact deposits: a publish
+    // receipt (`min_stored_at >= 1`) is one node's claim,
+    // and the dedupe above parks every later retransmit
+    // round on it. Reading the manifest slot back under the
+    // same secret proves the copy is fetchable at the key
+    // the receiver polls *if* their session hash matches
+    // ours — asymmetry stays undetectable here and is what
+    // the first-contact heal route covers. An unverified
+    // read-back marks health at-risk below, so the next
+    // retransmit republishes instead of deduping; a probe
+    // timeout downgrades nothing.
+    let mut probe_unverified = false;
+    if label == "contact" && min_stored_at >= 1 {
+        let slot_state = read_manifest_slot(
+            dht,
+            &secret,
+            &state.local_peer_id,
+            recipient,
+            epoch,
+            slot,
+            now,
+            LOOKUP_TIMEOUT,
+        )
+        .await;
+        match classify_deposit_probe(&slot_state, message_id) {
+            DepositProbe::Verified => {
+                info!(
+                    "dht mailbox contact deposit {message_id} for {recipient} read-back verified in slot {slot}"
+                );
+            }
+            DepositProbe::Acked => {
+                info!(
+                    "dht mailbox contact deposit {message_id} for {recipient} already acked at read-back"
+                );
+            }
+            DepositProbe::Unknown => {
+                warn!(
+                    "dht mailbox contact deposit {message_id} for {recipient} read-back timed out; keeping publish receipt"
+                );
+            }
+            DepositProbe::Unverified => {
+                probe_unverified = true;
+                warn!(
+                    "dht mailbox contact deposit {message_id} for {recipient} read-back UNVERIFIED in slot {slot}; marking at-risk for republish"
+                );
+            }
+        }
+    }
     let entry = MailboxOutboxEntry {
         to_peer: recipient.to_string(),
         message_id,
@@ -2829,8 +3278,17 @@ async fn publish_and_register_deposit(
         retire_deposit(&mut book, &mut seed_entries, &mut health, *superseded_id);
     }
     let record = health.entry_mut(message_id);
-    record.min_stored_at = Some(min_stored_at);
-    record.missing_chunks = u32::from(min_stored_at == 0);
+    if probe_unverified {
+        // Receipt claimed storage the slot does not show:
+        // at-risk health makes `entry_live_published` false,
+        // so dedupe cannot park retransmits on this copy and
+        // the keeper re-seeds it.
+        record.min_stored_at = Some(0);
+        record.missing_chunks = record.missing_chunks.max(1);
+    } else {
+        record.min_stored_at = Some(min_stored_at);
+        record.missing_chunks = u32::from(min_stored_at == 0);
+    }
     record.last_checked_millis = Some(now);
     book.upsert(entry);
     persist_sender_books(state, &book, &seed_entries, &health);
@@ -3443,6 +3901,147 @@ mod tests {
         assert_eq!(iv(Critical, false, false, false, 99), 30_000);
         assert_eq!(iv(Full, true, false, false, 99), 4_000);
         assert_eq!(iv(Full, false, false, true, 99), 4_000);
+    }
+
+    #[test]
+    fn heal_route_throttle_bounds_first_contact_triggers() {
+        // Never triggered: due. Inside the interval: not
+        // due, so retransmit rounds cannot clear first-contact
+        // throttles every round. At/after it: due again, so an
+        // unacked zombie-hash copy keeps the heal route armed.
+        assert!(heal_route_due(None, 1_000));
+        assert!(!heal_route_due(Some(1_000), 1_000));
+        assert!(!heal_route_due(
+            Some(1_000),
+            1_000 + CONTACT_HEAL_ROUTE_INTERVAL_MILLIS - 1
+        ));
+        assert!(heal_route_due(
+            Some(1_000),
+            1_000 + CONTACT_HEAL_ROUTE_INTERVAL_MILLIS
+        ));
+        // Clock step backwards: not due.
+        assert!(!heal_route_due(Some(9_999), 1_000));
+    }
+
+    #[test]
+    fn contact_slot_victim_preempts_redepositable_only() {
+        let contact_payload = serde_json::to_vec(&Envelope::for_custom(
+            "me".into(),
+            Uuid::from_u128(900),
+            CustomFrame {
+                kind: "contact_accept".into(),
+                payload_json: "{}".into(),
+            },
+        ))
+        .unwrap();
+        let mut entries: Vec<MailboxOutboxEntry> = Vec::new();
+        let mut push = |id: u128, slot: u8, kind: MailboxPayloadKind, payload: Vec<u8>| {
+            let mut entry = outbox_entry(id);
+            entry.slot = slot;
+            entry.kind = kind;
+            entry.payload = payload;
+            entry.expires_millis = 10_000;
+            entries.push(entry);
+        };
+        // All 16 slots busy: contact/SOS/leave/rotation are
+        // never evicted; a message envelope is.
+        push(1, 0, MailboxPayloadKind::Envelope, contact_payload);
+        push(2, 1, MailboxPayloadKind::SosFrame, Vec::new());
+        push(3, 2, MailboxPayloadKind::LeaveFrame, Vec::new());
+        push(4, 3, MailboxPayloadKind::KeyRotationGossipFrame, Vec::new());
+        for slot in 4..MANIFEST_SLOTS {
+            push(
+                u128::from(slot) + 10,
+                slot,
+                MailboxPayloadKind::Envelope,
+                b"message".to_vec(),
+            );
+        }
+        let (slot, victim) =
+            contact_slot_victim(&entries, "bob", 1_500, Uuid::from_u128(999)).unwrap();
+        assert_eq!(slot, 4);
+        assert_eq!(victim, Uuid::from_u128(14));
+        // A stale call signal outranks media, which outranks
+        // a message envelope.
+        entries[5].kind = MailboxPayloadKind::MediaBytes;
+        entries[6].kind = MailboxPayloadKind::CallSignalFrame;
+        let (slot, victim) =
+            contact_slot_victim(&entries, "bob", 1_500, Uuid::from_u128(999)).unwrap();
+        assert_eq!((slot, victim), (6, Uuid::from_u128(16)));
+        entries[6].kind = MailboxPayloadKind::Envelope;
+        let (slot, _) = contact_slot_victim(&entries, "bob", 1_500, Uuid::from_u128(999)).unwrap();
+        assert_eq!(slot, 5);
+        // Only non-evictable copies: no victim (caller queues).
+        let protected: Vec<MailboxOutboxEntry> = entries[..4].to_vec();
+        assert_eq!(
+            contact_slot_victim(&protected, "bob", 1_500, Uuid::from_u128(999)),
+            None
+        );
+        // Other peers and self are never victims.
+        assert_eq!(
+            contact_slot_victim(&entries, "carol", 1_500, Uuid::from_u128(999)),
+            None
+        );
+        assert_eq!(
+            contact_slot_victim(&entries[4..5], "bob", 1_500, Uuid::from_u128(14)),
+            None
+        );
+    }
+
+    #[test]
+    fn deposit_probe_classification_never_downgrades_on_timeout() {
+        let id = Uuid::from_u128(7);
+        let manifest = MailboxManifest {
+            message_id: id,
+            kind: MailboxPayloadKind::Envelope,
+            slot: 0,
+            created_millis: 1_000,
+            expires_millis: 2_000,
+            chunk_count: 1,
+            sealed_len: 10,
+            sealed_hash: [0; 32],
+            payload_len: 1,
+            segment_count: 0,
+            media_kind: None,
+        };
+        assert_eq!(
+            classify_deposit_probe(&ManifestSlotState::Manifest(manifest.clone()), id),
+            DepositProbe::Verified
+        );
+        assert_eq!(
+            classify_deposit_probe(&ManifestSlotState::Manifest(manifest), Uuid::from_u128(8)),
+            DepositProbe::Unverified
+        );
+        assert_eq!(
+            classify_deposit_probe(&ManifestSlotState::Tombstone { message_id: id }, id),
+            DepositProbe::Acked
+        );
+        // Timeout says nothing: never at-risk on no answer.
+        assert_eq!(
+            classify_deposit_probe(&ManifestSlotState::TimedOut, id),
+            DepositProbe::Unknown
+        );
+        for state in [
+            ManifestSlotState::Empty,
+            ManifestSlotState::Invalid,
+            ManifestSlotState::Expired { message_id: id },
+        ] {
+            assert_eq!(classify_deposit_probe(&state, id), DepositProbe::Unverified);
+        }
+    }
+
+    #[test]
+    fn pending_contact_deposit_round_trips() {
+        let pending = PendingContactDeposit {
+            message_id: Uuid::from_u128(3),
+            recipient: "bob".into(),
+            payload: b"envelope".to_vec(),
+            expires_millis: 2_000,
+        };
+        let back: PendingContactDeposit =
+            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert_eq!(back.message_id, pending.message_id);
+        assert_eq!(back.payload, pending.payload);
     }
 
     #[test]

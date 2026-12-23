@@ -405,6 +405,76 @@ pub fn note_unblocked(state: &AppState, peer_id: &str) {
     });
 }
 
+/// Whether observing an identity may sync acceptance into
+/// the trust record (promoting it to `Tofu`) before the pin
+/// is evaluated. Pure core of [`note_identity_observed`].
+///
+/// The contact book's `Accepted` is the only unconditional
+/// proof. The legacy heuristic — a contact row carrying a
+/// safety number — is honoured only with no contact-book
+/// entry at all and no decline/block evidence: a declined
+/// (or merely pending-incoming) requester also has a contact
+/// row with a safety number, and syncing acceptance from it
+/// on a re-deposit flipped the record to `Tofu` *before*
+/// admission ran, so `admit_trust_request` answered
+/// `AlreadyAccepted` and the decline cooldown/cutoff was
+/// bypassed entirely (contact round 2). `decline_evidence`
+/// is any armed request cutoff/cooldown on the trust record.
+#[must_use]
+fn observed_acceptance_sync(
+    contact_state: Option<ContactState>,
+    row_blocked: bool,
+    row_has_safety_number: bool,
+    decline_evidence: bool,
+) -> bool {
+    match contact_state {
+        Some(ContactState::Accepted) => true,
+        // A book entry in any other state is a decision (or
+        // a pending decision) the safety-number row must not
+        // override: Declined/Blocked obviously, and
+        // PendingIncoming is not yet accepted — accept is
+        // the consent.
+        Some(_) => false,
+        None => row_has_safety_number && !row_blocked && !decline_evidence,
+    }
+}
+
+/// Whether a pin must be refused because admission would
+/// discard this presentation right now: pin only after
+/// admission, never before it. Pure core of
+/// [`note_identity_observed`].
+///
+/// Refused while blocked (record or contact row), while a
+/// decline cooldown is still running, and while `Changed`
+/// with a fingerprint that is not the existing pin (the
+/// pinned identity reappearing is the one presentation that
+/// resolves `Changed`, so it is never refused). A sender-time
+/// cutoff alone (cooldown already expired) does not refuse:
+/// without the request's creation time this layer cannot
+/// tell a replay from a genuine re-request, and refusing
+/// would block pinning the genuine re-request forever, since
+/// the cutoff stamp never clears. Callers that know the
+/// admission verdict should use
+/// [`note_identity_observed_admitted`], which refuses on any
+/// discard including cutoff replays.
+#[must_use]
+fn pin_refused_before_admission(
+    record_level: TrustLevel,
+    pinned_fingerprint: Option<&str>,
+    presented_fingerprint: &str,
+    request_cooldown_until_millis: u64,
+    row_or_book_blocked: bool,
+    now_millis: u64,
+) -> bool {
+    if row_or_book_blocked || record_level == TrustLevel::Blocked {
+        return true;
+    }
+    if now_millis < request_cooldown_until_millis {
+        return true;
+    }
+    record_level == TrustLevel::Changed && pinned_fingerprint != Some(presented_fingerprint)
+}
+
 /// Present an exchanged identity fingerprint + safety
 /// number. Pins on first sight; a different fingerprint for
 /// an accepted identity flips the record to `Changed`
@@ -412,31 +482,109 @@ pub fn note_unblocked(state: &AppState, peer_id: &str) {
 /// alert. The contact-book state is synced into the record
 /// first, so a legacy accepted contact with no trust record
 /// still gates on change instead of silently re-pinning.
+///
+/// Pin-after-admission (contact round 2): a presentation
+/// admission would discard right now — blocked, inside a
+/// decline cooldown, or a non-pin fingerprint while
+/// `Changed` — is refused without pinning or syncing
+/// acceptance, returning `ObserveOutcome::RejectedBlocked`
+/// (the outcome enum has no cooldown variant; the log line
+/// carries the real reason). Deposit ingest calls this
+/// before `admit_contact_request`, and previously the
+/// safety-number heuristic promoted a declined requester to
+/// `Tofu` here, laundering the re-deposit past the cooldown
+/// as `AlreadyAccepted`. Callers that already hold an
+/// admission verdict should prefer
+/// [`note_identity_observed_admitted`].
 pub fn note_identity_observed(
     state: &AppState,
     peer_id: &str,
     fingerprint: &str,
     safety_number: &str,
 ) -> aether_messaging::trust::ObserveOutcome {
+    note_identity_observed_inner(state, peer_id, fingerprint, safety_number, None)
+}
+
+/// [`note_identity_observed`] for callers that already ran
+/// [`admit_contact_request`] for this presentation: the pin
+/// (and any acceptance sync) happens only when admission
+/// admitted it (`Admit`, or `AlreadyAccepted` for an
+/// established contact re-presenting its identity). Any
+/// discard — cooldown, cutoff replay, blocked, changed,
+/// revoked — refuses the pin, so a discarded deposit leaves
+/// no trust state behind.
+pub fn note_identity_observed_admitted(
+    state: &AppState,
+    peer_id: &str,
+    fingerprint: &str,
+    safety_number: &str,
+    admission: RequestAdmission,
+) -> aether_messaging::trust::ObserveOutcome {
+    note_identity_observed_inner(state, peer_id, fingerprint, safety_number, Some(admission))
+}
+
+fn note_identity_observed_inner(
+    state: &AppState,
+    peer_id: &str,
+    fingerprint: &str,
+    safety_number: &str,
+    admission: Option<RequestAdmission>,
+) -> aether_messaging::trust::ObserveOutcome {
     let identity = canonical(state, peer_id);
     let mut book = load_book(state);
     let now = now_millis();
+    let contact_state = contact_state_for(state, peer_id, &identity);
+    let contact_row = state.store.get_contact(&identity).ok().flatten();
+    let row_blocked = contact_row.as_ref().is_some_and(|contact| contact.blocked)
+        || is_blocked(state, peer_id)
+        || is_blocked(state, &identity);
+    let record = book.get(&identity);
+    let decline_evidence = record.is_some_and(|record| {
+        record.discard_requests_until_millis > 0 || now < record.request_cooldown_until_millis
+    });
+    // Pin only after admission: an explicit discard verdict
+    // refuses outright; without one, refuse the presentations
+    // admission would certainly discard (blocked / cooldown /
+    // non-pin while Changed), plus revoked devices, whose
+    // tombstone may live under another identity.
+    let admission_refused = matches!(
+        admission,
+        Some(RequestAdmission::Discard(
+            reason
+        )) if reason
+            != aether_messaging::trust::DiscardReason::AlreadyAccepted
+    );
+    let pin_refused = admission_refused
+        || book.device_revoked_anywhere(peer_id)
+        || pin_refused_before_admission(
+            book.level(&identity),
+            record.and_then(|record| record.pinned_fingerprint.as_deref()),
+            fingerprint,
+            record.map_or(0, |record| record.request_cooldown_until_millis),
+            row_blocked,
+            now,
+        );
+    if pin_refused {
+        warn!(
+            "identity presentation from {peer_id} not pinned: admission would discard it \
+             (blocked, decline cooldown, changed, or revoked); pin waits for an admitted request"
+        );
+        return aether_messaging::trust::ObserveOutcome::RejectedBlocked;
+    }
     // Sync acceptance into the record before observing, or
     // `observe_identity` would treat an accepted legacy
-    // contact as a stranger and re-pin on change.
-    let accepted = state.contact_book.lock().is_ok_and(|contacts| {
-        matches!(
-            contacts
-                .state(&identity)
-                .or_else(|| contacts.state(peer_id)),
-            Some(ContactState::Accepted)
-        )
-    }) || state
-        .store
-        .get_contact(&identity)
-        .ok()
-        .flatten()
-        .is_some_and(|contact| !contact.blocked && contact.safety_number.is_some());
+    // contact as a stranger and re-pin on change. The
+    // safety-number heuristic is fenced by
+    // `observed_acceptance_sync`: it can no longer promote a
+    // declined/pending requester past the cooldown.
+    let accepted = observed_acceptance_sync(
+        contact_state,
+        row_blocked,
+        contact_row
+            .as_ref()
+            .is_some_and(|contact| contact.safety_number.is_some()),
+        decline_evidence,
+    );
     if accepted {
         book.on_contact_accepted(&identity, now);
     }
@@ -452,6 +600,175 @@ pub fn note_identity_observed(
         crate::refresh_inbound_trust_cache(state);
     }
     outcome
+}
+
+#[cfg(test)]
+mod declined_redeposit_tests {
+    use super::{DECLINE_COOLDOWN_MILLIS, observed_acceptance_sync, pin_refused_before_admission};
+    use aether_messaging::contact::ContactState;
+    use aether_messaging::trust::{DiscardReason, RequestAdmission, TrustBook, TrustLevel};
+
+    const PEER: &str = "peer-endpoint-id";
+    const FINGERPRINT: &str = "ab";
+    const SAFETY: &str = "12345";
+
+    /// Regression (contact round 2): decline, then the same
+    /// peer re-deposits inside the cooldown. Deposit ingest
+    /// observes the identity *before* admission, and the
+    /// contact row still carries a safety number from the
+    /// first request. The old safety-number heuristic synced
+    /// acceptance here, flipping the record to `Tofu`, so
+    /// admission answered `AlreadyAccepted` and the cooldown
+    /// never discarded anything. Now: no acceptance sync, no
+    /// pin, admission discards with `Cooldown`; after the
+    /// cooldown a genuine re-request is admitted as a fresh
+    /// request, not laundered into an accepted contact.
+    #[test]
+    fn declined_redeposit_inside_cooldown_is_discarded_not_accepted() {
+        let declined_at = 1_800_000_000_000;
+        let mut book = TrustBook::default();
+        book.on_contact_pending(PEER, declined_at - 1_000);
+        // First presentation pinned (admitted then).
+        book.observe_identity(PEER, FINGERPRINT, SAFETY, declined_at - 1_000);
+        book.on_contact_declined(PEER, declined_at, DECLINE_COOLDOWN_MILLIS);
+        assert_eq!(book.level(PEER), TrustLevel::Unknown);
+
+        // Re-deposit inside the cooldown: identity observed
+        // before admission, contact row has a safety number,
+        // contact book says Declined.
+        let redeposit_at = declined_at + 60_000;
+        let record = book.get(PEER).unwrap();
+        let decline_evidence = record.discard_requests_until_millis > 0
+            || redeposit_at < record.request_cooldown_until_millis;
+        assert!(decline_evidence);
+        assert!(
+            !observed_acceptance_sync(Some(ContactState::Declined), false, true, decline_evidence),
+            "safety-number row must not sync acceptance for a declined peer"
+        );
+        assert!(
+            pin_refused_before_admission(
+                book.level(PEER),
+                record.pinned_fingerprint.as_deref(),
+                FINGERPRINT,
+                record.request_cooldown_until_millis,
+                false,
+                redeposit_at,
+            ),
+            "pin must wait for admission inside the cooldown"
+        );
+        // Admission still discards: not AlreadyAccepted.
+        assert_eq!(
+            book.admit_trust_request(PEER, None, redeposit_at, redeposit_at),
+            RequestAdmission::Discard(DiscardReason::Cooldown)
+        );
+        assert_eq!(book.level(PEER), TrustLevel::Unknown);
+
+        // After the cooldown, a genuinely fresh re-request
+        // is admitted — as a request for the user to decide,
+        // never auto-accepted by the heuristic.
+        let after_cooldown = declined_at + DECLINE_COOLDOWN_MILLIS + 1;
+        assert!(!observed_acceptance_sync(
+            Some(ContactState::Declined),
+            false,
+            true,
+            true
+        ));
+        assert_eq!(
+            book.admit_trust_request(PEER, None, after_cooldown, after_cooldown),
+            RequestAdmission::Admit
+        );
+        assert_eq!(book.level(PEER), TrustLevel::Unknown);
+    }
+
+    #[test]
+    fn acceptance_sync_heuristic_is_fenced_to_legacy_rows() {
+        // Contact book Accepted always syncs (legacy record
+        // with no trust entry still gates on change).
+        assert!(observed_acceptance_sync(
+            Some(ContactState::Accepted),
+            false,
+            false,
+            false
+        ));
+        // Pending-incoming is not accepted yet: accept is
+        // the consent, a safety-number row changes nothing.
+        assert!(!observed_acceptance_sync(
+            Some(ContactState::PendingIncoming),
+            false,
+            true,
+            false
+        ));
+        assert!(!observed_acceptance_sync(
+            Some(ContactState::Blocked),
+            false,
+            true,
+            false
+        ));
+        // The legacy row-only heuristic survives only with
+        // no book entry, no block, and no decline evidence.
+        assert!(observed_acceptance_sync(None, false, true, false));
+        assert!(!observed_acceptance_sync(None, false, true, true));
+        assert!(!observed_acceptance_sync(None, true, true, false));
+        assert!(!observed_acceptance_sync(None, false, false, false));
+    }
+
+    #[test]
+    fn pin_refusal_covers_blocked_cooldown_and_changed() {
+        // Blocked record or row: never pin.
+        assert!(pin_refused_before_admission(
+            TrustLevel::Blocked,
+            None,
+            FINGERPRINT,
+            0,
+            false,
+            1_000
+        ));
+        assert!(pin_refused_before_admission(
+            TrustLevel::Unknown,
+            None,
+            FINGERPRINT,
+            0,
+            true,
+            1_000
+        ));
+        // Changed: a non-pin fingerprint is refused, the
+        // pinned identity reappearing is not (it resolves
+        // the change alert).
+        assert!(pin_refused_before_admission(
+            TrustLevel::Changed,
+            Some(FINGERPRINT),
+            "cd",
+            0,
+            false,
+            1_000
+        ));
+        assert!(!pin_refused_before_admission(
+            TrustLevel::Changed,
+            Some(FINGERPRINT),
+            FINGERPRINT,
+            0,
+            false,
+            1_000
+        ));
+        // Ordinary first sight / accepted re-presentation:
+        // pin proceeds.
+        assert!(!pin_refused_before_admission(
+            TrustLevel::Unknown,
+            None,
+            FINGERPRINT,
+            0,
+            false,
+            1_000
+        ));
+        assert!(!pin_refused_before_admission(
+            TrustLevel::Tofu,
+            Some(FINGERPRINT),
+            FINGERPRINT,
+            0,
+            false,
+            1_000
+        ));
+    }
 }
 
 /// Mark verified after out-of-band comparison. Only the

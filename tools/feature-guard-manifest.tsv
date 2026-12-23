@@ -74,11 +74,11 @@ crates/aether-app/src/chat_export_app.rs	643
 crates/aether-app/src/chat_organization_app.rs	245
 crates/aether-app/src/clipboard_app.rs	233
 crates/aether-app/src/constellation_app.rs	172
-crates/aether-app/src/contact_presence.rs	1760
+crates/aether-app/src/contact_presence.rs	2377
 crates/aether-app/src/contact_simulation_gate.rs	425
 crates/aether-app/src/cover_traffic_app.rs	63
 crates/aether-app/src/delivery_planner_app.rs	155
-crates/aether-app/src/dht_mailbox_app.rs	1566
+crates/aether-app/src/dht_mailbox_app.rs	2032
 crates/aether-app/src/dht_storage_health_app.rs	62
 crates/aether-app/src/early_ice_app.rs	107
 crates/aether-app/src/emoji_catalog.rs	985
@@ -86,7 +86,7 @@ crates/aether-app/src/emoji_sheet_app.rs	259
 crates/aether-app/src/ephemeral_room_app.rs	384
 crates/aether-app/src/equivocation_import_app.rs	231
 crates/aether-app/src/file_transfer_app.rs	445
-crates/aether-app/src/first_contact_app.rs	2662
+crates/aether-app/src/first_contact_app.rs	3582
 crates/aether-app/src/group_call_app.rs	3881
 crates/aether-app/src/group_dag_app.rs	799
 crates/aether-app/src/group_fork_app.rs	259
@@ -94,7 +94,7 @@ crates/aether-app/src/group_media_app.rs	445
 crates/aether-app/src/group_roster_signature_app.rs	493
 crates/aether-app/src/group_typing_app.rs	136
 crates/aether-app/src/incoming_flood_app.rs	73
-crates/aether-app/src/invite_qr.rs	53
+crates/aether-app/src/invite_qr.rs	333
 crates/aether-app/src/key_rotation_app.rs	540
 crates/aether-app/src/leave_app.rs	239
 crates/aether-app/src/lib.rs	22726
@@ -145,7 +145,7 @@ crates/aether-app/src/transcode_progress_app.rs	123
 crates/aether-app/src/transfer_offer_app.rs	1368
 crates/aether-app/src/translate_app.rs	1150
 crates/aether-app/src/translate_dict_bn.rs	1261
-crates/aether-app/src/trust_gate_app.rs	1062
+crates/aether-app/src/trust_gate_app.rs	1393
 crates/aether-app/src/typing_indicators_app.rs	50
 crates/aether-app/src/ui_error_app.rs	928
 crates/aether-app/src/unread_reminder_app.rs	198
