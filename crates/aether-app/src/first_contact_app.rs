@@ -2136,6 +2136,23 @@ pub(crate) fn deposit_fingerprint_held(state: &AppState, peer_id: &str) -> bool 
         || state.peer_public_identity(peer_id).is_some()
 }
 
+/// Re-resolve a missing fingerprint from the peer's
+/// endpoint-signed DHT record (the same source add-time
+/// uses for bare/v1 invites) and pin it. Only called when
+/// no pin exists, so a DHT read can never replace one.
+async fn resolve_fingerprint_from_dht(state: &AppState, peer_id: &str) -> Option<String> {
+    let endpoint = peer_id.parse::<iroh::EndpointId>().ok()?;
+    let dht = state.dht.lock().ok().and_then(|guard| guard.clone())?;
+    let found =
+        aether_p2p::search_by_endpoint_id_with_timeout(&dht, endpoint, Duration::from_secs(5))
+            .await
+            .filter(|found| found.endpoint_id == endpoint)?;
+    let fingerprint = found.fingerprint?;
+    info!("first-contact fingerprint for {peer_id} re-resolved from signed DHT record");
+    record_expected_fingerprint(state, peer_id, &fingerprint);
+    Some(fingerprint)
+}
+
 /// Create/republish deposits for pending-outgoing contacts with
 /// no session. This is the path that unblocks the CGNAT pair:
 /// no dial, no volunteer — identity record fetch + sealed
@@ -2444,18 +2461,43 @@ async fn drive_pending_deposits(
             // pending handshake only; the live ratchet is
             // untouched until a Respond completes.
         }
-        let Some(fingerprint) = deposit_fingerprint(state, &peer_id) else {
-            // No fingerprint from invite, username pin, or
-            // exchanged identity: the identity record cannot
-            // be addressed or verified. Never deposit to an
-            // unverified identity — and never silently: log
-            // + exact chip blocker (this silent skip was
-            // indistinguishable from a dead dial on device).
-            warn!(
-                "first-contact deposit for {peer_id} skipped: no invite/username/exchanged fingerprint (DEPOSIT_NO_FINGERPRINT)"
-            );
-            session_blocker_app::record_deposit(&peer_id, SessionBlocker::DepositNoFingerprint);
-            continue;
+        let fingerprint = match deposit_fingerprint(state, &peer_id) {
+            Some(fingerprint) => fingerprint,
+            None => {
+                // No fingerprint from invite, username pin, or
+                // exchanged identity. Add-time resolve was
+                // one-shot: a peer offline / not yet propagated
+                // then, behind CGNAT now, could never heal —
+                // deposit skipped forever. Re-resolve here
+                // (same endpoint-signed trust as add-time,
+                // throttled by the create-attempt stamp) and
+                // pin on endpoint match, then fall through to
+                // create in this same round.
+                let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
+                    deposit_create_throttled(attempts.get(&peer_id).copied(), now)
+                });
+                let resolved = if throttled {
+                    None
+                } else {
+                    if let Ok(mut attempts) = fc.create_attempts.lock() {
+                        attempts.insert(peer_id.clone(), now_millis());
+                    }
+                    resolve_fingerprint_from_dht(state, &peer_id).await
+                };
+                match resolved {
+                    Some(fingerprint) => fingerprint,
+                    None => {
+                        warn!(
+                            "first-contact deposit for {peer_id} skipped: no invite/username/exchanged fingerprint (DEPOSIT_NO_FINGERPRINT)"
+                        );
+                        session_blocker_app::record_deposit(
+                            &peer_id,
+                            SessionBlocker::DepositNoFingerprint,
+                        );
+                        continue;
+                    }
+                }
+            }
         };
         // Throttle CHECK only here; the timestamp is taken
         // after the identity fetch in create_deposit.
