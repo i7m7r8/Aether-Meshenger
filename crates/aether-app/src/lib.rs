@@ -588,12 +588,10 @@ const IDENTITY_FILE_VERSION: u32 = 2;
 /// Backoff (millis) before attempt `n` (0-based) of a pending
 /// reaction / group delivery.
 const DELIVERY_BACKOFF_MILLIS: [u64; 6] = [2_000, 5_000, 10_000, 20_000, 30_000, 30_000];
-/// No-miss retention: pending reaction / group-delivery rows
-/// (and queued direct rows with no DHT deposit yet) are kept
-/// retrying for a week, not dropped when the short online
-/// window passes — a peer who returns later still receives
-/// them. Backoff caps at 30 s, so retention is cheap.
-const NO_MISS_RETENTION_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
+/// No-miss retention is unbounded: pending reaction /
+/// group-delivery / queued direct rows retry until they
+/// land or the user deletes them — never dropped on age.
+/// Backoff caps at 30 s, so retention is cheap.
 /// How often the node task retries due pending reactions and
 /// group deliveries (millis). The loop itself polls every ~50 ms;
 /// this throttle keeps the retry scan cheap.
@@ -20829,14 +20827,11 @@ async fn flush_queued_messages_pass(
                 group_media_app::has_deposits(state, id) || dht_mailbox_app::is_published(state, id)
             })
         {
-            let published = dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
-            if !published && age_millis > NO_MISS_RETENTION_MILLIS {
-                set_message_status(state, &record, "failed");
-                let _ = state
-                    .session
-                    .drop_queued(Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()));
-                continue;
-            }
+            // Never fail on age alone: a peer returning after
+            // any absence must still receive it. Deposit is
+            // re-attempted every flush past the window and
+            // live retry continues below, unbounded.
+            let _published = dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
         }
         // Set when the unreceipted-resend deposit below
         // stored nowhere: this flush must fall through to
@@ -25101,12 +25096,23 @@ fn record_seen_receipt(state: &AppState, receipt: &Receipt) {
     let Some(status) = SeenStatus::from_delivery_status(receipt.status) else {
         return;
     };
-    let sent_millis = state
+    let record = state
         .store
         .get_message(&receipt.message_id.to_string())
         .ok()
-        .flatten()
-        .map_or(0, |record| record.sent_millis);
+        .flatten();
+    // A delivered/read receipt retires a still-queued row:
+    // relay/mailbox delivery left it `queued`, so flush kept
+    // re-sending until the 7-day wall marked it failed
+    // despite the receipt.
+    if let Some(record) = &record
+        && record.sender_id == state.local_peer_id
+        && record.status == "queued"
+    {
+        set_message_status(state, record, "delivered");
+        let _ = state.session.drop_queued(receipt.message_id);
+    }
+    let sent_millis = record.map_or(0, |record| record.sent_millis);
     let changed = state.seen_book.lock().is_ok_and(|mut book| {
         book.apply(
             &receipt.message_id.to_string(),
@@ -30378,14 +30384,6 @@ fn schedule_reaction_retry(state: &AppState, pending: &PendingReactionRecord, er
     {
         return false;
     }
-    if now_millis().saturating_sub(pending.created_millis) > NO_MISS_RETENTION_MILLIS {
-        let _ = state.store.remove_pending_reaction(
-            &pending.message_id,
-            &pending.peer_id,
-            &pending.emoji,
-        );
-        return pending.attempts == 0;
-    }
     let mut next = pending.clone();
     next.last_error = Some(error.to_string());
     let first_failure = next.attempts == 0;
@@ -30465,15 +30463,6 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
     let mut failed_peers: HashSet<String> = HashSet::new();
     let mut failed_dials = 0usize;
     for record in pending {
-        if now.saturating_sub(record.created_millis) > NO_MISS_RETENTION_MILLIS {
-            let _ = state.store.remove_pending_reaction(
-                &record.message_id,
-                &record.peer_id,
-                &record.emoji,
-            );
-            changed = true;
-            continue;
-        }
         // slice6-falsify-fix: reactions have no force
         // group; the stray force check that referenced
         // `force_group`/`record.group_id` here (neither
@@ -30637,14 +30626,6 @@ fn schedule_group_delivery_retry(
     pending: &PendingGroupDeliveryRecord,
     error: &str,
 ) -> bool {
-    if now_millis().saturating_sub(pending.created_millis) > NO_MISS_RETENTION_MILLIS {
-        let _ = state.store.remove_pending_group_delivery(
-            &pending.group_id,
-            &pending.message_id,
-            &pending.member_id,
-        );
-        return false;
-    }
     let mut next = pending.clone();
     next.last_error = Some(error.to_string());
     let delay = delivery_backoff_millis(next.attempts);
@@ -30701,15 +30682,6 @@ async fn flush_pending_group_deliveries(
     let mut failed_members: HashSet<String> = HashSet::new();
     let mut failed_attempts = 0usize;
     for record in pending {
-        if now.saturating_sub(record.created_millis) > NO_MISS_RETENTION_MILLIS {
-            let _ = state.store.remove_pending_group_delivery(
-                &record.group_id,
-                &record.message_id,
-                &record.member_id,
-            );
-            changed = true;
-            continue;
-        }
         let drop_row = |state: &AppState, record: &PendingGroupDeliveryRecord| {
             let _ = state.store.remove_pending_group_delivery(
                 &record.group_id,
@@ -34323,6 +34295,17 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     } else {
         peer_id.chars().take(12).collect()
     };
+    // Blocked re-add must fail honestly: the book refuses
+    // the request, and swallowing that showed a successful
+    // add whose request never left the phone.
+    let canonical = state.session.canonical_identity(&peer_id);
+    let book_blocked = state.contact_book.lock().is_ok_and(|book| {
+        book.state(&peer_id) == Some(aether_messaging::contact::ContactState::Blocked)
+            || book.state(&canonical) == Some(aether_messaging::contact::ContactState::Blocked)
+    });
+    if existing.as_ref().is_some_and(|contact| contact.blocked) || book_blocked {
+        anyhow::bail!("this contact is blocked — unblock them first, then add again");
+    }
     state.store.put_contact(&ContactRecord {
         peer_id: peer_id.clone(),
         display_name: display_name.clone(),
