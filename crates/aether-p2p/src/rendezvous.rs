@@ -387,7 +387,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         padded_message.push(0);
     }
     padded_message.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded_message.as_chunks::<64>().0 {
+    for chunk in padded_message.chunks_exact(64) {
         let mut schedule = [0u32; 80];
         for word_index in 0..16 {
             schedule[word_index] = u32::from_be_bytes([

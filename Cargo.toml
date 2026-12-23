@@ -49,6 +49,10 @@ missing_docs = "allow"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "allow", priority = -1 }
+# as_chunks/split_first_chunk (slice_as_chunks) errored as unstable
+# in CI run 729, so chunk iteration uses stable chunks_exact /
+# split_at_checked; do not let clippy suggest as_chunks back.
+chunks_exact_to_as_chunks = "allow"
 # Selectively promoted nursery lints (2026-12-19,
 # docs/audit/nursery-lints.md): each is verified clean across
 # the tree (pattern absent, or its sites fixed in the same

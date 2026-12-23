@@ -1511,16 +1511,14 @@ fn strip_ole(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
         dir_bytes.extend_from_slice(&bytes[at..at + sector_size]);
     }
     let mut dir: Vec<DirEntry> = Vec::new();
-    for chunk in dir_bytes.as_chunks::<128>().0 {
+    for chunk in dir_bytes.chunks_exact(128) {
         let name_len = usize::from(u16le(chunk, 64).unwrap_or(0));
         if !(2..=64).contains(&name_len) {
             continue;
         }
         let units: Vec<u16> = chunk[..name_len - 2]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         dir.push(DirEntry {
             name: String::from_utf16_lossy(&units),

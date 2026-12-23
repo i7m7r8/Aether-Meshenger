@@ -2028,7 +2028,7 @@ pub fn canvas_base64_decode(data: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (index, quad) in bytes.as_chunks::<4>().0.iter().enumerate() {
+    for (index, quad) in bytes.chunks_exact(4).enumerate() {
         let last = (index + 1) * 4 == bytes.len();
         let pad = if last { padding } else { 0 };
         let mut n: u32 = 0;

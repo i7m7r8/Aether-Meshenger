@@ -1346,11 +1346,11 @@ fn is_timeout(error: &io::Error) -> bool {
 }
 
 fn checksum_add(sum: &mut u32, data: &[u8]) {
-    let (pairs, remainder) = data.as_chunks::<2>();
-    for pair in pairs {
+    let mut pairs = data.chunks_exact(2);
+    for pair in &mut pairs {
         *sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
-    if let Some(&odd) = remainder.first() {
+    if let Some(&odd) = pairs.remainder().first() {
         *sum += u32::from(odd) << 8;
     }
 }

@@ -2327,9 +2327,7 @@ mod tests {
         // Trail cobalt and fence amber actually rasterised.
         let has_colour = |want: Rgba| {
             pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
+                .chunks_exact(4)
                 .any(|px| px[0] == want.0 && px[1] == want.1 && px[2] == want.2 && px[3] == 255)
         };
         assert!(has_colour(TRAIL), "trail polyline missing");

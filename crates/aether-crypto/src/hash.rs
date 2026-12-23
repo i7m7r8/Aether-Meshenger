@@ -117,8 +117,10 @@ pub fn safety_number(fingerprint_a: &str, fingerprint_b: &str) -> String {
     let mut xof = [0u8; 40];
     hasher.finalize_xof().fill(&mut xof);
     let mut groups = Vec::with_capacity(5);
-    for chunk in xof.as_chunks::<8>().0 {
-        let value = u64::from_be_bytes(*chunk);
+    for chunk in xof.chunks_exact(8) {
+        let value = u64::from_be_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
         groups.push(format!("{:012}", value % 1_000_000_000_000));
     }
     groups.join(" ")

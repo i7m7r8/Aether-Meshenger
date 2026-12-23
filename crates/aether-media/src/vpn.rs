@@ -982,7 +982,7 @@ pub fn parse_ipv4(packet: &[u8]) -> std::result::Result<Ipv4Info, VpnDrop> {
 
 fn header_checksum_valid(header: &[u8]) -> bool {
     let mut sum: u32 = 0;
-    for pair in header.as_chunks::<2>().0 {
+    for pair in header.chunks_exact(2) {
         sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
     while sum >> 16 != 0 {
@@ -1008,7 +1008,7 @@ pub fn build_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload: &[
     packet[16..20].copy_from_slice(&dst.octets());
     packet[20..].copy_from_slice(payload);
     let mut sum: u32 = 0;
-    for pair in packet[..20].as_chunks::<2>().0 {
+    for pair in packet[..20].chunks_exact(2) {
         sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
     while sum >> 16 != 0 {

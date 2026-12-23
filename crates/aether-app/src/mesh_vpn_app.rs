@@ -312,7 +312,7 @@ pub fn decode_vpn_frame(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let raw = hex.as_bytes();
-    for pair in raw.as_chunks::<2>().0 {
+    for pair in raw.chunks_exact(2) {
         let hi = char::from(pair[0]).to_digit(16)?;
         let lo = char::from(pair[1]).to_digit(16)?;
         out.push(u8::try_from(hi * 16 + lo).ok()?);

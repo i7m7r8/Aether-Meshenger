@@ -78,7 +78,7 @@ pub fn rgba_to_grayscale(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>
         return None;
     }
     let mut gray = Vec::with_capacity(pixels);
-    for pixel in rgba.as_chunks::<4>().0 {
+    for pixel in rgba.chunks_exact(4) {
         gray.push(luma(pixel[0], pixel[1], pixel[2]));
     }
     Some(gray)
@@ -180,15 +180,11 @@ pub fn decode_qr_png(png_bytes: &[u8]) -> Option<String> {
     let gray = match info.color_type {
         png::ColorType::Grayscale => bytes.to_vec(),
         png::ColorType::Rgb => bytes
-            .as_chunks::<3>()
-            .0
-            .iter()
+            .chunks_exact(3)
             .map(|pixel| luma(pixel[0], pixel[1], pixel[2]))
             .collect(),
         png::ColorType::Rgba => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
+            .chunks_exact(4)
             .map(|pixel| luma(pixel[0], pixel[1], pixel[2]))
             .collect(),
         _ => return None,

@@ -1346,16 +1346,14 @@ fn strip_ole_streaming<R: Read + Seek, W: Write>(
     let mut dir: Vec<OleDirEntry> = Vec::new();
     for sid in dir_chain {
         let sector = read_sector(reader, sid).map_err(|_| malformed("directory"))?;
-        for chunk in sector.as_chunks::<128>().0 {
+        for chunk in sector.chunks_exact(128) {
             let name_len = usize::from(u16le(chunk, 64).unwrap_or(0));
             if !(2..=64).contains(&name_len) {
                 continue;
             }
             let units: Vec<u16> = chunk[..name_len - 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_le_bytes(*pair))
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
             dir.push(OleDirEntry {
                 name: String::from_utf16_lossy(&units),

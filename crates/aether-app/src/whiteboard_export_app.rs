@@ -531,7 +531,7 @@ fn fill_polygon(rgb: &mut [u8], side: usize, points: &[[i32; 2]], scale: f64, co
             }
         }
         crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for span in crossings.as_chunks::<2>().0 {
+        for span in crossings.chunks_exact(2) {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let x_start = (span[0].ceil().max(0.0) as usize).min(side - 1);
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

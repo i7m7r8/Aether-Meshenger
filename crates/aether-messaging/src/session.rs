@@ -234,12 +234,13 @@ fn parse_initiate_payload(payload: &[u8]) -> Result<(&[u8], Option<PrekeyTrailer
     let Some(rest) = payload.strip_prefix(PREKEY_INITIATE_MAGIC.as_slice()) else {
         return Ok((payload, None));
     };
-    let Some((len_bytes, rest)) = rest.split_first_chunk::<4>() else {
+    let Some((len_bytes, rest)) = rest.split_at_checked(4) else {
         return Err(crate::MessagingError::Invalid(
             "prekey initiate frame truncated before msg1 length".into(),
         ));
     };
-    let msg1_len = u32::from_be_bytes(*len_bytes) as usize;
+    let msg1_len =
+        u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
     let Some((msg1, trailer)) = rest.split_at_checked(msg1_len) else {
         return Err(crate::MessagingError::Invalid(
             "prekey initiate frame msg1 length exceeds the frame".into(),
