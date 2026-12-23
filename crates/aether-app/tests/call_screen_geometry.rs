@@ -113,19 +113,23 @@ fn set_connected_call(app: &AppWindow, video: bool, remote_live: bool) {
     app.set_call_video_status(SharedString::from("Camera — 1080p · Peer video is live"));
 }
 
-/// The bottom control strip (narrow 360x800): the overlaid bar
-/// is the bottom 196px; the strip sampled here (y 640..800)
-/// holds the status line and the single Signal-style control
-/// row. The End call circle is red and sits in that row.
+/// The bottom control strip (narrow 360x800): the control
+/// sheet is the bottom 128px on desktop (y 672..800); the
+/// strip sampled here (y 680..800) holds the status line and
+/// the single Signal-style control row, and stays below the
+/// volume pill floating above the sheet (y 616..664), whose
+/// speaker glyph would otherwise be the leftmost painted
+/// pixel. The End call circle is red and sits in that row.
 ///
-/// `span` states (video: mute / camera / share / end, plus
+/// `span` states (video: camera / mute / share / end, plus
 /// speaker on Android) spread evenly across the bar, so the
 /// painted controls must reach near both edges. The desktop
-/// audio state has only mute + end (speaker is Android-only,
-/// camera/share are video-only): two circles spread evenly are
-/// legitimately centred (painted x ≈ 89..271), so that state
-/// asserts centring/symmetry instead of a fake full span. On a
-/// phone the audio row is mute / speaker / end and does span.
+/// audio state has add-video / mute / end (speaker is
+/// Android-only, share is video-only): three circles spread
+/// evenly are legitimately centred (painted x ≈ 54..305), so
+/// that state asserts centring/symmetry instead of a fake
+/// full span. On a phone the audio row is add-video / mute /
+/// speaker / end and does span.
 fn assert_controls_visible(counts: &Counts, span: bool) {
     assert!(
         counts.red > 500,
@@ -200,7 +204,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     // old layout painted ~200px of video on this screen.
     set_connected_call(&app, true, true);
     show_call(&app);
-    let full = snapshot_counts(&app, 640, 800);
+    let full = snapshot_counts(&app, 680, 800);
     let band = {
         let buf = app.window().take_snapshot().expect("take_snapshot failed");
         let (w, h) = (buf.width() as usize, buf.height() as usize);
@@ -264,7 +268,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     // blank the stage or push anything off-screen.
     app.set_call_video_swapped(true);
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
-    let swapped = snapshot_counts(&app, 640, 800);
+    let swapped = snapshot_counts(&app, 680, 800);
     assert!(
         swapped.non_bg > 100_000,
         "swapped call screen should still paint, got {} painted pixels",
@@ -277,12 +281,12 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     // The band shows only the avatar ring + "Waiting for peer
     // video…" text (a few thousand bright pixels at most), never
     // a full-screen bright box pretending to be video. The band
-    // stops at y 540 because the bottom control bar starts at
-    // y 604 (196px bar on narrow); the bar's white status text
-    // and button glyphs are not video.
+    // stops at y 540 because the bottom control sheet starts
+    // at y 672 (128px sheet on desktop); the sheet's white
+    // status text and button glyphs are not video.
     set_connected_call(&app, true, false);
     show_call(&app);
-    let waiting = snapshot_counts(&app, 640, 800);
+    let waiting = snapshot_counts(&app, 680, 800);
     let band = {
         let buf = app.window().take_snapshot().expect("take_snapshot failed");
         let (w, h) = (buf.width() as usize, buf.height() as usize);
@@ -320,7 +324,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     set_connected_call(&app, false, false);
     app.set_call_video_status(SharedString::from("Audio call — Opus 48 kHz."));
     show_call(&app);
-    let audio = snapshot_counts(&app, 640, 800);
+    let audio = snapshot_counts(&app, 680, 800);
     let center = {
         let buf = app.window().take_snapshot().expect("take_snapshot failed");
         let (w, h) = (buf.width() as usize, buf.height() as usize);

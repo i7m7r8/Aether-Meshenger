@@ -143,22 +143,24 @@ fn call_refinements_paint_without_shrinking_the_call_screen() {
         "refined call screen should still paint, got {whole} painted pixels"
     );
 
-    // Active toggle: a solid white #FFFFFF circle (52px at
-    // 360px wide, ~2,100px of disc) in the bottom strip
-    // (y 620..800). Idle circles are translucent white over the
-    // dark scrim and labels are #E8E8E8, so near-pure-white
-    // pixels there are only the idle icons' strokes; assert the
-    // differential so icon/label paint cannot mask a missing
-    // active disc.
+    // Active toggle: a solid white #FFFFFF circle (56px,
+    // ~2,400px of disc) in the bottom control sheet strip
+    // (y 680..800; the sheet is the bottom 128px on desktop,
+    // and the strip stays below the volume pill and the
+    // exposed video stage above it). Idle circles are
+    // translucent white over the dark sheet and the status
+    // text is #C9C9C9, so near-pure-white pixels there are
+    // only the idle icons' strokes; assert the differential
+    // so icon paint cannot mask a missing active disc.
     let active_white = |p: slint::Rgba8Pixel| p.r > 240 && p.g > 240 && p.b > 240;
-    let unmuted = count_in_band(&app, 620, 800, active_white);
+    let unmuted = count_in_band(&app, 680, 800, active_white);
     assert!(
         unmuted < 1_000,
         "unmuted call should not paint an active disc, got {unmuted} white pixels"
     );
     app.set_call_muted(true);
     tick(200);
-    let muted = count_in_band(&app, 620, 800, active_white);
+    let muted = count_in_band(&app, 680, 800, active_white);
     assert!(
         muted > unmuted + 1_000,
         "muted call should paint the white active Mute disc, got {muted} white pixels (unmuted {unmuted})"
@@ -167,14 +169,14 @@ fn call_refinements_paint_without_shrinking_the_call_screen() {
     tick(200);
 
     // Sharing: the same white active disc on the Share circle.
-    let idle = count_in_band(&app, 620, 800, active_white);
+    let idle = count_in_band(&app, 680, 800, active_white);
     assert!(
         idle < 1_000,
         "idle call should not paint an active disc, got {idle} white pixels"
     );
     app.set_call_sharing_screen(true);
     tick(200);
-    let sharing = count_in_band(&app, 620, 800, active_white);
+    let sharing = count_in_band(&app, 680, 800, active_white);
     assert!(
         sharing > idle + 1_000,
         "sharing call should paint the white active Share disc, got {sharing} white pixels (idle {idle})"
