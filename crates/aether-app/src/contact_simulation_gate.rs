@@ -459,7 +459,7 @@ fn publish_frameless_initiate(
     .expect("seal frameless initiate");
     let slot = inbox_slot(&sender.state.fingerprint, &recipient.state.fingerprint);
     let receipt = sender.state.runtime.block_on(publish_deposit(
-        store,
+        &**store,
         &recipient.state.fingerprint,
         slot,
         &sealed,
