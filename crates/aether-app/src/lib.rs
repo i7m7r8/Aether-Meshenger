@@ -381,10 +381,6 @@ mod navigation_app;
 /// (manual/scheduled, allowed exceptions) and per-chat mute
 /// presets over the encrypted store.
 mod notification_profiles_app;
-/// slice14: Settings -> Plugins over `aether-plugin`
-/// (`src/plugin_app.rs`): verify -> preview -> install
-/// disabled -> enable + per-conversation grants.
-mod plugin_app;
 /// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
 /// toggle, reciprocity, receipts on open not on arrival.
 /// Identity-level privacy settings sync between own linked
@@ -13331,7 +13327,6 @@ fn message_item_for(
         edited: record.edited_millis.is_some(),
         deleted,
         forwarded_from: SharedString::from(forwarded_from),
-        plugin_attribution: SharedString::from(""), // slice14
         expiry_hint: SharedString::from(expiry_hint),
         download_progress,
         // slice9: in-bubble transfer label/rate/ETA.
@@ -13703,36 +13698,6 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
             )
         })
         .collect();
-    // slice14: DisplayTransform plugins render text rows
-    // (cached; stored text untouched) and plugin-sent rows
-    // carry their attribution label in the bubble.
-    {
-        let labels = plugin_app::attribution_labels(state, is_bn(state));
-        if !labels.is_empty() {
-            for item in &mut items {
-                if let Some(label) = labels.get(item.id.as_str()) {
-                    item.plugin_attribution = SharedString::from(label.as_str());
-                }
-            }
-        }
-        if let Some(mut registry) = plugin_app::load_for_display(state) {
-            let conversation = conversation_id.to_string();
-            for (record, item) in records.iter().zip(items.iter_mut()) {
-                if matches!(record.kind.as_str(), "text" | "reply") && !item.deleted {
-                    let transformed = plugin_app::display_text(
-                        state,
-                        &mut registry,
-                        &conversation,
-                        &record.id,
-                        item.text.as_str(),
-                        now,
-                    );
-                    item.text = SharedString::from(transformed);
-                }
-            }
-            plugin_app::save_after_display(state, &registry);
-        }
-    }
     // Album photo grid: consecutive album items collapse
     // into one bubble. Skipped while a selection is live
     // (select acts per message) and in channels (view
@@ -28973,12 +28938,6 @@ async fn node_task(
                 // slice2: socket sighting for presence fusion.
                 note_socket_presence(&state, &frame.peer.to_string());
                 let outcome = Box::pin(handle_incoming_frame(&state, &node, frame, &weak)).await;
-                // slice14: deliver the arrived message copy to
-                // ChatObserve-granted plugins (worker thread,
-                // deduped); sends return via normal messaging.
-                if let FrameOutcome::MessageArrived(conversation_id) = outcome {
-                    plugin_app::observe_arrival(&state, conversation_id);
-                }
                 if !matches!(outcome, FrameOutcome::Ignored) {
                     // A frame from a peer means the peer is
                     // reachable now: flush the online retry queue to
@@ -40668,147 +40627,6 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
         );
     });
 
-    // slice14: Settings -> Plugins. Picking a package only
-    // verifies + previews it (fingerprint, capability diff,
-    // exfiltration warning); confirming installs it DISABLED
-    // with no grants. Enable/grant/revoke/uninstall are
-    // separate explicit actions on the typed plugin id.
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_plugin_refresh(move || {
-        if let Some(app) = weak.upgrade() {
-            let bn = is_bn(&state_clone);
-            app.set_plugin_list_text(SharedString::from(plugin_app::list_text(&state_clone, bn)));
-        }
-    });
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_plugin_pick_package(move || {
-        if weak.upgrade().is_none() {
-            return;
-        }
-        let bn = is_bn(&state_clone);
-        set_busy(&weak, "Opening plugin package…");
-        let weak_for_done = weak.clone();
-        let state_for_done = state_clone.clone();
-        run_in_background(
-            weak.clone(),
-            move || -> Result<Option<Vec<u8>>, String> {
-                let local = pick_equivocation_proof_file().map_err(|e| e.to_string())?;
-                let Some(local) = local else {
-                    return Ok(None);
-                };
-                let metadata = std::fs::metadata(local.path()).map_err(|e| e.to_string())?;
-                if metadata.len() > u64::try_from(aether_plugin::MAX_PACKAGE_BYTES).unwrap_or(0) {
-                    return Err(if bn {
-                        "প্যাকেজটি আকারের সীমার বেশি।".to_string()
-                    } else {
-                        "Package is over the size cap.".to_string()
-                    });
-                }
-                std::fs::read(local.path())
-                    .map(Some)
-                    .map_err(|e| e.to_string())
-            },
-            move |app, result| {
-                clear_busy(&weak_for_done);
-                match result {
-                    Ok(None) => {}
-                    Ok(Some(bytes)) => match plugin_app::stage_package(&state_for_done, &bytes, bn)
-                    {
-                        Ok(preview) => {
-                            app.set_plugin_preview_text(SharedString::from(preview));
-                            app.set_plugin_status_text(SharedString::from(""));
-                        }
-                        Err(text) => {
-                            app.set_plugin_preview_text(SharedString::from(""));
-                            app.set_plugin_status_text(SharedString::from(text));
-                        }
-                    },
-                    Err(text) => {
-                        app.set_plugin_status_text(SharedString::from(text));
-                    }
-                }
-            },
-        );
-    });
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_plugin_confirm_install(move || {
-        if let Some(app) = weak.upgrade() {
-            let bn = is_bn(&state_clone);
-            match plugin_app::confirm_install(&state_clone, bn) {
-                Ok(text) => {
-                    app.set_plugin_preview_text(SharedString::from(""));
-                    app.set_plugin_status_text(SharedString::from(text));
-                }
-                Err(text) => app.set_plugin_status_text(SharedString::from(text)),
-            }
-            app.set_plugin_list_text(SharedString::from(plugin_app::list_text(&state_clone, bn)));
-        }
-    });
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_plugin_cancel_install(move || {
-        if let Some(app) = weak.upgrade() {
-            let bn = is_bn(&state_clone);
-            let text = plugin_app::cancel_install(&state_clone, bn).unwrap_or_else(|e| e);
-            app.set_plugin_status_text(SharedString::from(text));
-        }
-    });
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_plugin_set_enabled(move |plugin_id, enabled| {
-        if let Some(app) = weak.upgrade() {
-            let bn = is_bn(&state_clone);
-            let text = plugin_app::set_enabled(&state_clone, &plugin_id, enabled, bn)
-                .unwrap_or_else(|e| e);
-            app.set_plugin_status_text(SharedString::from(text));
-            app.set_plugin_list_text(SharedString::from(plugin_app::list_text(&state_clone, bn)));
-        }
-    });
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_plugin_grant_or_revoke(
-        move |plugin_id, capability, conversation, expiry_days, grant| {
-            if let Some(app) = weak.upgrade() {
-                let bn = is_bn(&state_clone);
-                let text = plugin_app::grant_or_revoke(
-                    &state_clone,
-                    &plugin_id,
-                    &capability,
-                    &conversation,
-                    &expiry_days,
-                    grant,
-                    bn,
-                )
-                .unwrap_or_else(|e| e);
-                app.set_plugin_status_text(SharedString::from(text));
-                app.set_plugin_list_text(SharedString::from(plugin_app::list_text(
-                    &state_clone,
-                    bn,
-                )));
-            }
-        },
-    );
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_plugin_uninstall(move |plugin_id| {
-        if let Some(app) = weak.upgrade() {
-            let bn = is_bn(&state_clone);
-            let text = plugin_app::uninstall(&state_clone, &plugin_id, bn).unwrap_or_else(|e| e);
-            app.set_plugin_status_text(SharedString::from(text));
-            app.set_plugin_list_text(SharedString::from(plugin_app::list_text(&state_clone, bn)));
-        }
-    });
-
-    // slice14: user-invoked compose transform from the
-    // composer button; runs granted plugins over the draft.
-    let state_clone = state.clone();
-    app.on_plugin_transform_draft(move |draft| {
-        SharedString::from(plugin_app::transform_draft(&state_clone, &draft))
-    });
-
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_dismiss_dht_notice(move || {
@@ -46583,88 +46401,6 @@ mod tests {
             },
         );
         assert!(called.get(), "the DHT trigger must run");
-    }
-
-    /// slice14 e2e: stage -> confirm (disabled) -> enable ->
-    /// grant -> composer transform actually runs the WASM
-    /// guest through `plugin_app::transform_draft` ->
-    /// `PluginRegistry::run_event`, and the registry audit
-    /// persists. Before enable+grant the draft is untouched.
-    #[test]
-    fn slice14_plugin_install_grant_transform_e2e() {
-        fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
-            out.push(id);
-            out.push(u8::try_from(body.len()).unwrap());
-            out.extend_from_slice(body);
-        }
-        // Guest: imports aether.compose_result, on_event
-        // returns compose_result(0, 7) over data "SHOUTED".
-        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-        section(1, &[1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f], &mut wasm);
-        let mut imports = vec![1u8, 6];
-        imports.extend_from_slice(b"aether");
-        imports.push(14);
-        imports.extend_from_slice(b"compose_result");
-        imports.extend_from_slice(&[0, 0]);
-        section(2, &imports, &mut wasm);
-        section(3, &[1, 0], &mut wasm);
-        section(5, &[1, 0, 1], &mut wasm);
-        let mut exports = vec![2u8, 6];
-        exports.extend_from_slice(b"memory");
-        exports.extend_from_slice(&[2, 0, 8]);
-        exports.extend_from_slice(b"on_event");
-        exports.extend_from_slice(&[0, 1]);
-        section(7, &exports, &mut wasm);
-        section(10, &[1, 9, 0, 0x41, 0, 0x41, 7, 0x10, 0, 0x0b], &mut wasm);
-        let mut data = vec![1u8, 0, 0x41, 0, 0x0b, 7];
-        data.extend_from_slice(b"SHOUTED");
-        section(11, &data, &mut wasm);
-
-        let keypair = HybridSigningKeypair::generate();
-        let manifest = aether_messaging::transfer_control::PluginManifest {
-            id: "org.example.shout".into(),
-            name: "Shout".into(),
-            version: "1.0.0".into(),
-            host_api_min: 1,
-            host_api_max: 1,
-            capabilities: [aether_messaging::transfer_control::PluginCapability::ComposeTransform]
-                .into_iter()
-                .collect(),
-            author_fingerprint_hex: String::new(),
-        };
-        let package = aether_plugin::sign_package(
-            manifest,
-            vec![aether_plugin::PackageFile {
-                path: "plugin.wasm".into(),
-                bytes: wasm,
-            }],
-            &keypair,
-        )
-        .unwrap();
-
-        let dir = temp_dir();
-        let state = test_state(dir.path());
-        let preview = plugin_app::stage_package(&state, &package, false).unwrap();
-        assert!(preview.contains("org.example.shout"), "{preview}");
-        plugin_app::confirm_install(&state, false).unwrap();
-        // Installed disabled + ungranted: draft untouched.
-        assert_eq!(plugin_app::transform_draft(&state, "hello"), "hello");
-        plugin_app::set_enabled(&state, "org.example.shout", true, false).unwrap();
-        assert_eq!(plugin_app::transform_draft(&state, "hello"), "hello");
-        plugin_app::grant_or_revoke(
-            &state,
-            "org.example.shout",
-            "compose_transform",
-            "",
-            "0",
-            true,
-            false,
-        )
-        .unwrap();
-        assert_eq!(plugin_app::transform_draft(&state, "hello"), "SHOUTED");
-        let list = plugin_app::list_text(&state, false);
-        assert!(list.contains("enabled"), "{list}");
-        assert!(list.contains("compose_transform"), "{list}");
     }
 
     fn test_state_with_id(dir: &Path, local_peer_id: &str) -> Arc<AppState> {
