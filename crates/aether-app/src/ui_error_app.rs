@@ -136,8 +136,14 @@ pub(crate) const fn seed_decision(
     font_scale_chosen: Option<bool>,
 ) -> (bool, bool) {
     (
-        language_chosen.unwrap_or(true),
-        font_scale_chosen.unwrap_or(true),
+        match language_chosen {
+            Some(chosen) => chosen,
+            None => true,
+        },
+        match font_scale_chosen {
+            Some(chosen) => chosen,
+            None => true,
+        },
     )
 }
 
