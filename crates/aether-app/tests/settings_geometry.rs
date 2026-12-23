@@ -93,7 +93,7 @@ fn settings_page_renders_at_360px_with_realistic_phone_state() {
     // broken — fail loudly instead of passing vacuously.
     app.set_current_page(SharedString::from("contacts"));
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
-    let (contacts_content, contacts_heading) = snapshot_stats(&app);
+    let (contacts_content, _) = snapshot_stats(&app);
     assert!(
         contacts_content > 5_000,
         "contacts control should render, got {contacts_content} content pixels"
@@ -106,63 +106,109 @@ fn settings_page_renders_at_360px_with_realistic_phone_state() {
     app.set_my_fingerprint(SharedString::from(LONG_FP));
     app.set_my_safety_number(SharedString::from("1234 5678 9012"));
     let invite = long_invite();
-    if let Some(png) = aether::invite_qr_png(&invite) {
-        app.set_invite_qr_image(
-            slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-        );
-    }
+    // Non-optional: if QR generation or PNG decode breaks, the
+    // test must fail here, not silently photograph a QR-less page.
+    let png = aether::invite_qr_png(&invite).expect("invite QR PNG should generate");
+    app.set_invite_qr_image(
+        slint::Image::load_from_data(&png, Some("png")).expect("invite QR PNG should decode"),
+    );
     app.set_invite_text(SharedString::from(invite));
     app.set_display_name(SharedString::from("Tester"));
+
+    // Index first (`settings-section == ""`): header, profile
+    // hero, nav rows. Heading assertion is unconditional — the
+    // 24px bold "Settings" title plus back icon paint several
+    // hundred dark pixels in the y16..44 strip; a blanked page
+    // paints 0 there (only the bottom nav survives, ~1k content
+    // pixels total, none in the strip).
     show_settings(&app);
     let (content, heading) = snapshot_stats(&app);
-    // Threshold is 5,000: the 48px touch-target fields (the
-    // minimum, never shrunk to game this count) push the white
-    // invite QR below the 800px fold, so a correct 360x800
-    // viewport paints well above this; a blank page paints ~0.
-    // The tall-window assertion below is the completeness check
-    // (whole page paints, QR included); this one only trips on a
-    // blank page.
     assert!(
         content > 5_000,
-        "settings page should render with a real v2 invite, got {content} content pixels (blank page paints ~0)"
+        "settings index should render with a real v2 invite, got {content} content pixels"
     );
-    if contacts_heading > 100 {
-        assert!(
-            heading > 100,
-            "settings heading should paint, got {heading} dark pixels in the heading strip"
-        );
-    }
+    assert!(
+        heading > 100,
+        "settings heading should paint, got {heading} dark pixels in the heading strip"
+    );
+
+    // The invite/QR live in the "invite" subpage, not the index
+    // — open it at phone size. Copy button (180x48 accent) plus
+    // the QR's dark modules alone are ~24,000 content pixels and
+    // both sit above the 800px fold, so >18,000 proves the
+    // subpage painted (the index alone is ~12,500) with margin.
+    app.set_settings_section(SharedString::from("invite"));
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
+    let (content, heading) = snapshot_stats(&app);
+    assert!(
+        content > 18_000,
+        "invite section should render at 360x800 with a real v2 invite, got {content} content pixels"
+    );
+    assert!(
+        heading > 100,
+        "invite heading should paint, got {heading} dark pixels in the heading strip"
+    );
 
     // The class fix: a long value in ANY settings field must not
-    // blank the page again (a 150-char relay URL and a 100-char
-    // backup passphrase are both single-line TextInputs).
+    // blank the page again. The relay URL lives in "network" and
+    // the backup passphrase in "backup" — photograph those
+    // subpages, not the index. The Flickable instantiates all
+    // children regardless of fold, so a min-width blowup would
+    // push the whole page (heading included) off-screen.
     app.set_relay_url(SharedString::from(
         "https://relay.example.org:3478/a-very-long-path/that-keeps-going/on-and-on/and-on-and-on/and-on-and-on/and-on-and-on/and-on",
     ));
     app.set_backup_passphrase(SharedString::from(
         "correct horse battery staple correct horse battery staple correct horse battery staple correct horse",
     ));
+    app.set_settings_section(SharedString::from("network"));
     show_settings(&app);
     let (content, heading) = snapshot_stats(&app);
     assert!(
-        content > 5_000,
-        "settings page should survive long relay URL / passphrase, got {content} content pixels (blank page paints ~0)"
+        content > 3_000,
+        "network section should survive a long relay URL, got {content} content pixels"
     );
-    if contacts_heading > 100 {
-        assert!(
-            heading > 100,
-            "settings heading should paint with long field values, got {heading} dark pixels"
-        );
-    }
+    assert!(
+        heading > 100,
+        "network heading should paint with a long relay URL, got {heading} dark pixels"
+    );
+    app.set_settings_section(SharedString::from("backup"));
+    show_settings(&app);
+    let (content, heading) = snapshot_stats(&app);
+    assert!(
+        content > 3_000,
+        "backup section should survive a long passphrase, got {content} content pixels"
+    );
+    assert!(
+        heading > 100,
+        "backup heading should paint with a long passphrase, got {heading} dark pixels"
+    );
 
-    // The full page is reachable: in a tall window the whole
-    // content (invite, QR, backup, passphrase, back button) paints.
-    // Before the fix the tall window still painted ~0 content pixels.
+    // Settings is an index + subpages now (`settings-section ==
+    // ""` paints only the header, profile hero and nav rows;
+    // the invite/QR live in "invite"). A tall window on the
+    // index only adds white below its ~732px of content
+    // (~12,500 content pixels), so photograph the index first,
+    // then open the invite subpage: in a tall window its whole
+    // content (invite text, QR, buttons) paints — well over
+    // 50,000 content pixels in total. The >20,000 and
+    // >index+8,000 thresholds keep wide margin against theme
+    // restyles while still proving the
+    // subpage painted whole. Before the blanking fix the tall
+    // window still painted ~0 content pixels.
     app.window().set_size(slint::PhysicalSize::new(360, 4000));
+    app.set_settings_section(SharedString::from(""));
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
+    let (index, _) = snapshot_stats(&app);
+    assert!(
+        index > 8_000,
+        "settings index should paint in a tall window, got {index} content pixels"
+    );
+    app.set_settings_section(SharedString::from("invite"));
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
     let (content, _) = snapshot_stats(&app);
     assert!(
-        content > 50_000,
-        "full settings page should paint in a tall window, got {content} content pixels"
+        content > 20_000 && content > index + 8_000,
+        "invite section should paint in a tall window, got {content} content pixels (index: {index})"
     );
 }

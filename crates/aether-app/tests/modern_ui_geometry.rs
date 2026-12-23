@@ -451,26 +451,44 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
         "Push: not registered — no UnifiedPush distributor found on this device yet. Install one (e.g. ntfy) and AetherMesh will register automatically.",
     ));
     app.set_push_endpoint(SharedString::from("UnifiedPush via ntfy.example.com"));
+    // Settings is an index + subpages (`settings-section == ""`
+    // paints only the header, profile hero and nav rows; every
+    // control lives in a subpage). The push block above is in
+    // "privacy", so photograph the index first, then open the
+    // subpage — a tall window alone only adds white below the
+    // ~732px index (CI787: 12,583 content pixels).
     app.window().set_size(slint::PhysicalSize::new(360, 4000));
     tick(200);
-    let counts = snapshot_counts(&app);
+    let index = snapshot_counts(&app);
     assert!(
-        counts.non_bg > 50_000,
-        "full settings page should paint in a tall window, got {} content pixels",
-        counts.non_bg
+        index.non_bg > 8_000,
+        "settings index should paint in a tall window, got {} content pixels",
+        index.non_bg
     );
-    // Blue on the full page: the on-state toggles (52x32 blue
-    // pills) and the blue Register push button.
+    // Blue on the index: the 56px hero avatar circle alone is
+    // ~2,200 blue pixels.
     assert!(
-        counts.blue > 300,
-        "settings should paint blue toggles / buttons, got {} blue pixels",
-        counts.blue
+        index.blue > 1_500,
+        "settings index should paint the blue hero avatar, got {} blue pixels",
+        index.blue
+    );
+    app.set_settings_section(SharedString::from("privacy"));
+    tick(200);
+    let counts = snapshot_counts(&app);
+    // The Register/Unregister/Copy row is three ~104x44 filled
+    // buttons (~13,500 content pixels) the index does not have,
+    // on top of the section's toggles, chips and text.
+    assert!(
+        counts.non_bg > index.non_bg + 4_000,
+        "privacy section should paint beyond the index, got {} content pixels vs index {}",
+        counts.non_bg,
+        index.non_bg
     );
     // The push section paints blue controls when notifications
-    // are on: the Notifications toggle itself plus the Register
-    // push button.
+    // are on: the Register button (~4,300 blue pixels) plus the
+    // on-state Notifications toggle pill (~950).
     assert!(
-        counts.blue > 3_000,
+        counts.blue > 3_500,
         "push section should paint the blue Notifications toggle + Register button, got {} blue pixels",
         counts.blue
     );

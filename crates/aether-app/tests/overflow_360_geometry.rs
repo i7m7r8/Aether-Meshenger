@@ -119,8 +119,11 @@ fn key_controls_fit_360px_on_every_screen() {
     tick(100);
 
     // Reaction strip with an oversized custom set (8 emoji +
-    // the "+" cell): every cell shrinks to fit instead of the
-    // last ones clipping off-screen.
+    // the "+" cell): cells are full 48px touch targets, never
+    // shrunk to fit — a set wider than the sheet scrolls
+    // sideways at a 50px pitch (48px cell + 2px spacing), so
+    // the first cell lies inside 360px and the last sits at
+    // x=350 in the scrollable content, still 48px wide.
     app.set_active_reaction_emoji(ModelRc::new(VecModel::from(
         ["❤", "👍", "😂", "😮", "😢", "🙏", "🔥", "🎉"]
             .iter()
@@ -129,7 +132,13 @@ fn key_controls_fit_360px_on_every_screen() {
     )));
     app.set_more_actions_for(SharedString::from("msg-1"));
     tick(500);
-    assert_inside(&app, "React 🎉");
+    assert_inside(&app, "React ❤");
+    let (x, _y, width, _height) =
+        labelled_bounds(&app, "React 🎉").expect("last reaction cell exists");
+    assert!(
+        (x - 350.0).abs() < 1.0 && (width - 48.0).abs() < 0.5,
+        "oversized reaction set should scroll at 50px pitch with 48px cells: x={x} width={width}"
+    );
     app.set_more_actions_for(SharedString::from(""));
     tick(400);
 
