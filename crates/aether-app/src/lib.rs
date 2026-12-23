@@ -18424,10 +18424,10 @@ fn bind_node(
     bind_node_cached(runtime, settings, relay_url, use_dht, store_key, &[])
 }
 
-/// Bind with cached public-DHT routing nodes from
-/// the previous session, so the pkarr publish/resolve client
-/// joins even when router hostnames do not resolve at launch
-/// (same cache the rendezvous client persists).
+// Bind with cached public-DHT routing nodes from
+// the previous session, so the pkarr publish/resolve client
+// joins even when router hostnames do not resolve at launch
+// (same cache the rendezvous client persists).
 
 // slice2: inbound trust snapshot for the protocol accept
 // gate. The gate callback reads only this cache (no store
@@ -19768,7 +19768,7 @@ pub(crate) fn warm_call_for_peer(state: &Arc<AppState>, peer_id: &str) {
                         ))
                     }
                 };
-                let built = state.runtime.block_on(Box::pin(async {
+                let gathered = state.runtime.block_on(Box::pin(async {
                     let mut join_set = tokio::task::JoinSet::new();
                     for kind in kinds.iter().copied() {
                         join_set.spawn(build(kind));
@@ -19782,7 +19782,7 @@ pub(crate) fn warm_call_for_peer(state: &Arc<AppState>, peer_id: &str) {
                     results
                 }));
                 let mut warmed = Vec::new();
-                for result in built {
+                for result in gathered {
                     match result {
                         Ok((
                             kind,
@@ -28310,12 +28310,28 @@ async fn node_task(
                         // (the direct attempt already consumed
                         // its step); duplicates are dropped by
                         // the ratchet/contact book receiver-side.
-                        let contact_relay =
-                            matches!(frame.kind.as_str(), "contact_request" | "contact_accept")
-                                .then(|| (addr.id.to_string(), frame.clone()));
+                        let contact_relay = matches!(
+                            frame.kind.as_str(),
+                            "contact_request" | "contact_accept" | "ephemeral_room_redeem"
+                        )
+                        .then(|| (addr.id.to_string(), frame.clone()));
+                        // Explicit user bootstrap frames must not
+                        // sit in reconnect backoff as Background.
+                        let intent = if contact_relay.is_some() {
+                            aether_p2p::DialIntent::User
+                        } else {
+                            aether_p2p::DialIntent::Background
+                        };
                         if let Err(e) = state
                             .session
-                            .send_custom_frame_via_node(&node, addr, conversation_id, frame)
+                            .send_custom_frame_via_node_with(
+                                &node,
+                                addr,
+                                conversation_id,
+                                frame,
+                                aether_p2p::ChannelPurpose::Messaging,
+                                intent,
+                            )
                             .await
                         {
                             warn!("custom frame could not be sent: {e}");
@@ -34327,10 +34343,10 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     contact_presence::request_contact(state, &peer_id, conversation_id);
     // The address is recorded above, so the handshake (and the
     // identity exchange that precedes it) can start now.
-    establish_peer_session(state, &peer_id)?;
     if let Some(room) = &room_invite {
         ephemeral_room_app::send_redeem(state, &peer_id, conversation_id, room);
     }
+    establish_peer_session(state, &peer_id)?;
     // slice10/R3: pin only now that the add succeeded.
     if !tofu_username.is_empty()
         && let Some(fingerprint) = &parsed.identity_fingerprint
@@ -36186,9 +36202,6 @@ fn message_file_for_sharing(
     Ok((path, mime))
 }
 
-// `wire_calls` is flat callback wiring (one closure per call
-// button); splitting it would scatter the call UI across helpers.
-#[expect(clippy::too_many_lines)]
 // slice12: shared local call actions. The in-app buttons
 // and the Android platform surfaces (Telecom system actions,
 // ongoing-call shade actions, PiP remote actions) must run
@@ -36921,6 +36934,9 @@ fn slice12_route_label(state: &AppState, route: &crate::android::AudioRoute) -> 
     }
 }
 
+// `wire_calls` is flat callback wiring (one closure per call
+// button); splitting it would scatter the call UI across helpers.
+#[expect(clippy::too_many_lines)]
 fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     // slice12: platform-event wake thread. Shade/PiP/Telecom
     // answer/hangup in the background must act promptly,
