@@ -711,17 +711,33 @@ pub(crate) fn request_contact_with_trigger(
         // duplicate-request accept heal. Previously this
         // branch only punched, so healing depended entirely
         // on the peer's next retransmitted request arriving.
-        if duplicate_frame_gate(&format!("accept|{canonical}"), now_millis())
-            && let Some(frame) = state
-                .contact_book
-                .lock()
-                .ok()
-                .and_then(|book| book.accept_frame_for(&state.local_peer_id, &canonical))
-        {
-            deposit_contact_frame_copies(state, &canonical, &frame);
-            let _ = send_contact_frame(state, &canonical, &frame);
-            spawn_contact_frame_watcher(state, &canonical, &frame);
-            schedule_accept_resends(state, &canonical);
+        if duplicate_frame_gate(&format!("accept|{canonical}"), now_millis()) {
+            // Room redeem surfaces on a fresh receiver because
+            // it synthesises PendingIncoming; an accept frame
+            // for an unknown peer is ignored there. So also
+            // send the real Request: fresh receiver gets
+            // PendingIncoming + Accept button, truly-accepted
+            // receiver ignores it and re-sends its accept.
+            let display_name = state
+                .store
+                .settings()
+                .map_or_default(|settings| settings.display_name);
+            let frames = state.contact_book.lock().ok().and_then(|mut book| {
+                let accept = book.accept_frame_for(&state.local_peer_id, &canonical)?;
+                let request = book
+                    .request(&state.local_peer_id, &canonical, Some(&display_name), None)
+                    .ok()?;
+                Some((request, accept))
+            });
+            if let Some((request, accept)) = frames {
+                deposit_contact_frame_copies(state, &canonical, &request);
+                let _ = send_contact_frame(state, &canonical, &request);
+                spawn_contact_frame_watcher(state, &canonical, &request);
+                deposit_contact_frame_copies(state, &canonical, &accept);
+                let _ = send_contact_frame(state, &canonical, &accept);
+                spawn_contact_frame_watcher(state, &canonical, &accept);
+                schedule_accept_resends(state, &canonical);
+            }
         }
         // Accepted but sessionless/cold (message/call path
         // lands here): epoch punch still drives the path.
