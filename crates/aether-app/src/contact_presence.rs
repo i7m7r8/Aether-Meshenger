@@ -759,11 +759,14 @@ fn recover_request_frame(
                     .ok()
             });
             if frame.is_none() {
-                warn!(concat!(
-                    "request_contact for {peer_id}: book is PendingOutgoing but the ",
-                    "request frame still cannot be built; deposit trigger + punch + ",
-                    "retransmit tick watcher re-arm are the remaining paths"
-                ));
+                warn!(
+                    concat!(
+                        "request_contact for {peer_id}: book is PendingOutgoing but the ",
+                        "request frame still cannot be built; deposit trigger + punch + ",
+                        "retransmit tick watcher re-arm are the remaining paths"
+                    ),
+                    peer_id = peer_id
+                );
                 crate::warm_pool_app::schedule_punch(
                     state,
                     peer_id,
@@ -773,10 +776,14 @@ fn recover_request_frame(
             frame
         }
         other => {
-            warn!(concat!(
-                "request_contact for {peer_id}: no request frame and no ",
-                "pending-outgoing book row (state: {other:?}); nothing to retransmit"
-            ));
+            warn!(
+                concat!(
+                    "request_contact for {peer_id}: no request frame and no ",
+                    "pending-outgoing book row (state: {other:?}); nothing to retransmit"
+                ),
+                peer_id = peer_id,
+                other = other
+            );
             None
         }
     }
@@ -862,10 +869,13 @@ pub(crate) fn request_contact_with_trigger(
                 // the accept-resend schedule below still arms,
                 // and the retransmit tick re-arms the watcher,
                 // but never fail this silently.
-                warn!(concat!(
-                    "request_contact for {peer_id}: book is Accepted but heal frames ",
-                    "could not be built; relying on accept-resend schedule + watcher re-arm"
-                ));
+                warn!(
+                    concat!(
+                        "request_contact for {peer_id}: book is Accepted but heal frames ",
+                        "could not be built; relying on accept-resend schedule + watcher re-arm"
+                    ),
+                    peer_id = peer_id
+                );
             }
         }
         // Outside the duplicate gate: a closed gate must not
@@ -1552,16 +1562,22 @@ fn send_due_accept(state: &Arc<AppState>, peer_id: &str) {
                 save_accept_resend_schedule(&state.store, &schedule);
             }
         } else {
-            warn!(concat!(
-                "accept resend for {peer_id}: frame neither queued nor ",
-                "deposited; send round not burned, retrying at backoff"
-            ));
+            warn!(
+                concat!(
+                    "accept resend for {peer_id}: frame neither queued nor ",
+                    "deposited; send round not burned, retrying at backoff"
+                ),
+                peer_id = peer_id
+            );
         }
     } else {
-        warn!(concat!(
-            "accept resend for {peer_id}: no accept frame could be ",
-            "built; send round not burned"
-        ));
+        warn!(
+            concat!(
+                "accept resend for {peer_id}: no accept frame could be ",
+                "built; send round not burned"
+            ),
+            peer_id = peer_id
+        );
     }
 }
 
