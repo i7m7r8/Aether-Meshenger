@@ -1065,6 +1065,7 @@ const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10 as DWORD
 #[cfg(windows)]
 const ENABLE_ECHO_INPUT: u32 = 0x0004;
 #[cfg(windows)]
+#[allow(unsafe_code)] // Win32 console FFI declarations
 unsafe extern "system" {
     fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
     fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
@@ -24206,7 +24207,6 @@ pub fn accept_waiting_call(state: &Arc<AppState>) -> Result<bool, String> {
 
 /// Handle one incoming P2P frame: try a media chunk first, then a
 /// messaging envelope. Returns `true` when the UI should refresh.
-#[expect(clippy::too_many_lines)]
 // one cohesive flow; splitting hurts locality
 
 // slice2: payload class for purpose cross-check. A peer
