@@ -2617,12 +2617,12 @@ fn trigger_first_contact_heal(state: &AppState, peer_id: &str, now: u64, force: 
             return;
         };
         let map = guard.get_or_insert_with(std::collections::HashMap::new);
-        if !force && !heal_route_due(map.get(peer_id).copied(), now) {
-            false
-        } else {
+        if force || heal_route_due(map.get(peer_id).copied(), now) {
             map.retain(|_, at| now.saturating_sub(*at) < CONTACT_HEAL_ROUTE_INTERVAL_MILLIS * 2);
             map.insert(peer_id.to_string(), now);
             true
+        } else {
+            false
         }
     };
     if due {
@@ -2905,6 +2905,7 @@ pub(crate) fn deposit_contact_frame_once(
     ))
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn deposit_contact_frame_async(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -3128,6 +3129,7 @@ fn classify_deposit_probe(state: &ManifestSlotState, message_id: Uuid) -> Deposi
 /// register with `min_stored_at = 0` for instant keeper
 /// re-seed: a deposit must not silently vanish. Returns
 /// `true` when registered (or already in flight).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn publish_and_register_deposit(
     state: &Arc<AppState>,
     dht: &dyn aether_p2p::DhtRecordStore,

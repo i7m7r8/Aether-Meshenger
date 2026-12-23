@@ -513,6 +513,7 @@ pub fn note_identity_observed(
 /// discard — cooldown, cutoff replay, blocked, changed,
 /// revoked — refuses the pin, so a discarded deposit leaves
 /// no trust state behind.
+#[allow(dead_code)] // no caller yet; -D warnings in CI
 pub fn note_identity_observed_admitted(
     state: &AppState,
     peer_id: &str,

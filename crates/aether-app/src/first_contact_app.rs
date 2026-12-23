@@ -2998,8 +2998,7 @@ async fn drive_pending_deposits(
                 outcome
                     .last_error
                     .as_deref()
-                    .map(|e| format!(": {e}"))
-                    .unwrap_or_default(),
+                    .map_or_default(|e| format!(": {e}")),
                 deposit.publish_failures.saturating_add(1)
             );
         }
@@ -3358,8 +3357,7 @@ async fn recreate_glare_deposit(
             outcome
                 .last_error
                 .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default()
+                .map_or_default(|e| format!(": {e}"))
         );
     }
 }
@@ -3969,8 +3967,7 @@ async fn create_deposit(
             outcome
                 .last_error
                 .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default()
+                .map_or_default(|e| format!(": {e}"))
         );
     }
 }
@@ -4267,8 +4264,7 @@ async fn drive_pending_responds(
                 outcome
                     .last_error
                     .as_deref()
-                    .map(|e| format!(": {e}"))
-                    .unwrap_or_default()
+                    .map_or_default(|e| format!(": {e}"))
             );
         }
     }
@@ -5425,8 +5421,7 @@ async fn deposit_respond(
             outcome
                 .last_error
                 .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default()
+                .map_or_default(|e| format!(": {e}"))
         );
         if keeper_persisted {
             BackDepositOutcome::KeeperPersisted
@@ -5663,8 +5658,7 @@ async fn deposit_glare_initiate(
             outcome
                 .last_error
                 .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default()
+                .map_or_default(|e| format!(": {e}"))
         );
         if keeper_persisted {
             BackDepositOutcome::KeeperPersisted

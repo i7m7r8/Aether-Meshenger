@@ -1557,7 +1557,7 @@ enum ZombieSessionAction {
 /// re-sent its public identity, which a peer with a live
 /// session never needs to do — it restarted and lost the
 /// ratchet our installed session seals under (the zombie
-/// session). Both-Accepted plus a restart on the
+/// session). Both-accepted plus a restart on the
 /// non-initiator side wedged permanently: the restarted
 /// side waited for the designated initiator, and this
 /// side's identity handler gated every re-establish on

@@ -661,7 +661,8 @@ mod tests {
                 .all(|cached| cached.endpoint_id != "endpoint-0")
         );
         let before = entries.len();
-        upsert_cached_invite_bundle(&mut entries, entries[0].clone());
+        let duplicate = entries[0].clone();
+        upsert_cached_invite_bundle(&mut entries, duplicate);
         assert_eq!(entries.len(), before);
     }
 }
