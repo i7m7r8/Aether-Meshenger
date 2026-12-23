@@ -1837,7 +1837,6 @@ pub(crate) fn ingest_dht_frame(
     Some(outcome)
 }
 
-#[expect(clippy::too_many_lines)] // sweep + paint one cohesive refresh
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     let (rings, own_count) = state.story_book.lock().map_or((Vec::new(), 0), |mut book| {

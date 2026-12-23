@@ -673,7 +673,6 @@ fn punch_eligible(state: &AppState, peer_id: &str) -> Option<bool> {
 /// the outbound dial alone opens our NAT filtering and
 /// pools a connection the peer's identity exchange can land
 /// on / answer through.
-#[expect(clippy::must_use_candidate)] // fire-and-forget scheduler; most callers ignore admission
 pub fn schedule_punch(state: &Arc<AppState>, peer_id: &str, trigger: PunchTrigger) -> bool {
     let Some(pending_incoming) = punch_eligible(state, peer_id) else {
         return false;

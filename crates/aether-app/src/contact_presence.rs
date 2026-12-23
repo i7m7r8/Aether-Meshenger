@@ -2187,7 +2187,6 @@ pub(crate) fn note_heartbeat_send_failed(state: &AppState, peer_id: &str) {
     }
 }
 
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn send_heartbeats(
     state: &AppState,
     only_peers: Option<&[String]>,

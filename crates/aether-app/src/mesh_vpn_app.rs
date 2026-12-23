@@ -1719,7 +1719,6 @@ fn status_text(phase: &MeshVpnPhase, ctx: &StatusContext<'_>) -> (String, String
 /// no loop it states the settings that will apply, never
 /// claiming traffic is moving. A settings error is shown
 /// as-is instead of a fabricated status.
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn exit_status_text(
     config: Option<&MeshVpnExitConfig>,
     stats: Option<&VpnLoopStats>,
@@ -2362,7 +2361,6 @@ fn update_exit_settings(
 /// Wire the Mesh VPN tab and Settings -> Network Mesh
 /// VPN controls (both surfaces share the same properties
 /// and callbacks).
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     refresh(app, state);
     let weak = app.as_weak();
