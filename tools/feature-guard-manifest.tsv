@@ -13,6 +13,11 @@
 # are NOT listed here; they are allowlisted in the guard script.
 # manifest-update 2026-12-20: lower crates/aether-app/src/constellation_app.rs 49->17 reason: owner directive 2026-12-20: LAN/mDNS removed, constellation no longer plots nearby peers
 # manifest-update 2026-12-23: remove crates/aether-app/src/plugin_app.rs (floor 460) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost
+# manifest-update 2026-12-23: remove crates/aether-plugin/src/lib.rs (floor 95) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
+# manifest-update 2026-12-23: remove crates/aether-plugin/src/package.rs (floor 215) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
+# manifest-update 2026-12-23: remove crates/aether-plugin/src/registry.rs (floor 348) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
+# manifest-update 2026-12-23: remove crates/aether-plugin/src/runtime.rs (floor 491) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
+# manifest-update 2026-12-23: remove crates/aether-plugin/src/sdk.rs (floor 55) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
 crates/aether-app/android/java/org/aether/AetherConnectionService.java	206
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
@@ -302,11 +307,6 @@ crates/aether-p2p/src/stun.rs	372
 crates/aether-p2p/src/swarm_maintainer.rs	229
 crates/aether-p2p/src/swarm_topology.rs	186
 crates/aether-p2p/src/transport.rs	130
-crates/aether-plugin/src/lib.rs	95
-crates/aether-plugin/src/package.rs	215
-crates/aether-plugin/src/registry.rs	348
-crates/aether-plugin/src/runtime.rs	491
-crates/aether-plugin/src/sdk.rs	55
 crates/aether-push/src/embedded.rs	232
 crates/aether-push/src/endpoint.rs	302
 crates/aether-push/src/fcm.rs	353
