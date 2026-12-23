@@ -139,6 +139,27 @@ public class PushNotifications {
 
     private PushNotifications() {}
 
+    /**
+     * True once Rust `start_push` ran in this process.
+     * Process death resets it, which is exactly the signal
+     * {@link WakeService} needs: a fetch wake in a live
+     * process is fetched by Rust and surfaces as the real
+     * (contact-request) notification, while a cold process
+     * whose background launch is refused needs the
+     * persistent generic fallback or it leaves no trace.
+     */
+    private static volatile boolean rustAlive;
+
+    /** Called from Rust at push startup (JNI). */
+    public static void markRustAlive() {
+        rustAlive = true;
+    }
+
+    /** Whether Rust push startup ran in this process. */
+    public static boolean isRustAlive() {
+        return rustAlive;
+    }
+
     /** Stable notification id for one conversation. */
     public static int notificationIdFor(String conversationId) {
         return notificationIdFor(KIND_MESSAGE, conversationId);
@@ -392,6 +413,31 @@ public class PushNotifications {
     }
 
     /**
+     * Whether the contact-request channel can still alert as
+     * a heads-up. Below IMPORTANCE_HIGH a PendingIncoming
+     * request posts silently into the shade: permission on,
+     * channel on, and the receiver still never sees the
+     * Accept surface unless they open the shade. A channel
+     * that does not exist yet is fine: it is created at HIGH
+     * on the first request.
+     */
+    public static boolean contactRequestChannelCanAlert(Context context) {
+        if (context == null
+                || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return true;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        NotificationChannel channel =
+                manager.getNotificationChannel(CONTACT_CHANNEL_ID_V2);
+        return channel == null
+                || channel.getImportance() >= NotificationManager.IMPORTANCE_HIGH;
+    }
+
+    /**
      * Open this app's system notification settings — the
      * only place a permanently denied POST_NOTIFICATIONS
      * (Android 13+) or a silenced channel can be turned
@@ -483,9 +529,55 @@ public class PushNotifications {
         return builder;
     }
 
-    private static int smallIcon(Context context) {
-        // Adaptive launcher icon is not a valid stat icon.
-        return android.R.drawable.stat_notify_chat;
+    private static volatile int statIconId;
+
+    /**
+     * Branded stat icon ({@code ic_stat_aether}: white æ
+     * alpha silhouette). The adaptive launcher icon is not a
+     * valid stat icon, and the old system
+     * {@code stat_notify_chat} made every AetherMesh
+     * notification look like a generic system chat. No app
+     * {@code R} class is visible to this Java (cargo-apk2
+     * compiles it without one), so resolve by name once and
+     * fall back to the system icon if the resource is ever
+     * missing — a generic icon beats a refused post.
+     */
+    public static int smallIcon(Context context) {
+        int id = statIconId;
+        if (id == 0 && context != null) {
+            id = context.getResources().getIdentifier(
+                    "ic_stat_aether", "drawable", context.getPackageName());
+            statIconId = id;
+        }
+        return id != 0 ? id : android.R.drawable.stat_notify_chat;
+    }
+
+    /**
+     * Whether {@code notify()} will actually surface on
+     * {@code channelId}: app-level notifications on
+     * (POST_NOTIFICATIONS granted on API 33+, app toggle on
+     * below) and the channel not switched off. Android
+     * silently drops the post otherwise while {@code notify}
+     * returns normally, so callers reported success for a
+     * contact request nobody ever saw.
+     */
+    static boolean canPost(NotificationManager manager, String channelId) {
+        if (manager == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                && !manager.areNotificationsEnabled()) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = manager.getNotificationChannel(channelId);
+            if (channel != null
+                    && channel.getImportance()
+                            == NotificationManager.IMPORTANCE_NONE) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -519,6 +611,11 @@ public class PushNotifications {
         NotificationManager manager =
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) {
+            return false;
+        }
+        if (!canPost(manager, channelId)) {
+            Log.w(TAG, "notification not posted: permission/channel off"
+                    + " kind=" + kind);
             return false;
         }
         String convId = conversationId == null ? "" : conversationId;
@@ -573,19 +670,21 @@ public class PushNotifications {
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
                 .setNumber(Math.max(1, unreadCount))
-                // Not auto-cancel for a real conversation:
-                // while the PIN lock is on, Rust refuses the
-                // tap-to-open (app opens onto the pad) and the
-                // notification must stay in the shade until
-                // the user unlocks and taps again — auto-cancel
-                // made it vanish with nothing opened. Rust
-                // cancels it on every settle path (chat
-                // opened, marked read, replied, chat gone).
-                // Swipe-dismiss still works. The plain
-                // no-conversation form (contact requests)
-                // keeps auto-cancel: there is no chat for
-                // Rust to settle.
-                .setAutoCancel(!isMessage || convId.isEmpty())
+                // Not auto-cancel for a real conversation or
+                // a contact request: while the PIN lock is
+                // on, Rust refuses the tap-to-open (app opens
+                // onto the pad) and the notification must
+                // stay in the shade until the user unlocks
+                // and taps again — auto-cancel made it vanish
+                // with nothing opened, and for a contact
+                // request that erased the only Accept surface
+                // a background/killed receiver had. Rust
+                // cancels it on every settle path (chat or
+                // Contacts opened unlocked, marked read,
+                // replied, accepted/declined, chat gone).
+                // Swipe-dismiss still works.
+                .setAutoCancel(kind != KIND_CONTACT_REQUEST
+                        && (!isMessage || convId.isEmpty()))
                 // Flood-coalesced updates refresh the count
                 // without re-alerting (sound/vibration/heads-up).
                 .setOnlyAlertOnce(silentUpdate)
@@ -772,6 +871,11 @@ public class PushNotifications {
         if (manager == null) {
             return false;
         }
+        if (!canPost(manager, channelId)) {
+            Log.w(TAG, "missed-call notification not posted:"
+                    + " permission/channel off");
+            return false;
+        }
         String peer = peerId == null ? "" : peerId;
         String group = groupId == null ? "" : groupId;
         String key = missedKey(peer, group);
@@ -935,6 +1039,11 @@ public class PushNotifications {
         NotificationManager manager =
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) {
+            return false;
+        }
+        if (!canPost(manager, channelId)) {
+            Log.w(TAG, "incoming-call notification not posted:"
+                    + " permission/channel off");
             return false;
         }
         String peer = peerId == null ? "" : peerId;

@@ -208,7 +208,11 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                 PushNotifications.queuePendingAction(
                         context, accept ? "accept_contact" : "decline_contact",
                         peerId, convId);
-                launchApp(context, "");
+                // Land on Contacts: if the PIN lock refuses
+                // the replayed decision, the pending request
+                // is right there after unlock instead of the
+                // user hunting for where Accept lives.
+                launchApp(context, "", true);
             }
             // No cancel here: Rust cancels on success and
             // reposts an action-less "unlock first" notice
@@ -249,12 +253,20 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     }
 
     private static void launchApp(Context context, String conversationId) {
+        launchApp(context, conversationId, false);
+    }
+
+    private static void launchApp(
+            Context context, String conversationId, boolean openContacts) {
         try {
             Intent launch = context.getPackageManager()
                     .getLaunchIntentForPackage(context.getPackageName());
             if (launch != null) {
                 if (conversationId != null && !conversationId.isEmpty()) {
                     launch.putExtra(PushNotifications.EXTRA_CONVERSATION_ID, conversationId);
+                }
+                if (openContacts) {
+                    launch.putExtra(PushNotifications.EXTRA_OPEN_CONTACTS, true);
                 }
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP);

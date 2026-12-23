@@ -57,8 +57,20 @@ import android.util.Log;
 public class WakeService extends Service {
     private static final String TAG = "aether-wake";
 
-    /** Notification channel id for the wake notice. */
+    /** Notification channel id for the call-wake notice. */
     public static final String CHANNEL_ID = "aether-wake-v3";
+
+    /**
+     * Fetch-wake (first-contact / transfer / message) holds
+     * ride the existing low-importance sync channel, not the
+     * HIGH call-wake channel in the Calls group: a contact
+     * request fetch is not a call, and two HIGH heads-ups
+     * (this hold + the persistent generic fallback) for one
+     * wake trained users to swipe both away. The generic
+     * fallback is the alerting surface; this hold is the
+     * quiet foreground-importance notice.
+     */
+    static final String FETCH_CHANNEL_ID = "aether-push-watch-v3";
 
     private static final int NOTIFICATION_ID = 7;
 
@@ -149,6 +161,25 @@ public class WakeService extends Service {
         }
         handler.removeCallbacks(stop);
         handler.postDelayed(stop, HOLD_MILLIS);
+        if (!callWake && !PushNotifications.isRustAlive()) {
+            // Persistent accept surface for a killed /
+            // background receiver: background activity launch
+            // is silently refused on many builds (no
+            // exception to catch), and this hold's own
+            // notification is removed when it stops after
+            // HOLD_MILLIS — so a first-contact wake could
+            // leave no trace at all and PendingIncoming was
+            // never even created until a manual open. The
+            // generic notification stays in the shade until
+            // tapped (replay + pending banner) or Rust
+            // cancels it once a verified ping starts the
+            // fetch and the real notification takes over.
+            // Warm process (Rust alive) skips this: Rust
+            // already took the ping and posts the real
+            // notification, so a generic beside it would
+            // only duplicate the Accept surface.
+            GmsPushReceiver.postGenericNotification(this);
+        }
         launchApp();
         return START_NOT_STICKY;
     }
@@ -180,14 +211,13 @@ public class WakeService extends Service {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(
+                        this, callWake ? CHANNEL_ID : FETCH_CHANNEL_ID)
                 .setContentTitle("AetherMesh")
                 .setContentText(callWake
                         ? "Checking for an incoming call…"
                         : "Checking for new activity…")
-                .setSmallIcon(callWake
-                        ? android.R.drawable.ic_menu_call
-                        : android.R.drawable.ic_dialog_email)
+                .setSmallIcon(PushNotifications.smallIcon(this))
                 .setCategory(callWake
                         ? Notification.CATEGORY_CALL
                         : Notification.CATEGORY_STATUS)
@@ -277,10 +307,23 @@ public class WakeService extends Service {
         if (grouped) {
             channel.setGroup(CallPlatform.GROUP_CALLS);
         }
+        // Fetch hold channel: same id/name/importance/group
+        // PushWatchService creates, so whichever runs first
+        // on a cold process creates the one sync channel.
+        boolean bengali = "bn".equals(java.util.Locale.getDefault().getLanguage());
+        NotificationChannel fetchChannel = new NotificationChannel(
+                FETCH_CHANNEL_ID,
+                bengali ? "বার্তার সংযোগ" : "Message connection",
+                NotificationManager.IMPORTANCE_LOW);
+        fetchChannel.setShowBadge(false);
+        if (grouped) {
+            fetchChannel.setGroup(CallPlatform.GROUP_SYNC);
+        }
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) {
             try {
                 manager.createNotificationChannel(channel);
+                manager.createNotificationChannel(fetchChannel);
             } catch (RuntimeException e) {
                 Log.w(TAG, "wake channel creation failed", e);
             }

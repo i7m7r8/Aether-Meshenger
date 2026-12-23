@@ -285,7 +285,7 @@ public class CallService extends Service {
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(ringing ? "Incoming AetherMesh call" : "AetherMesh call")
                 .setContentText(ringing ? "Ringing" : "Call in progress")
-                .setSmallIcon(android.R.drawable.ic_menu_call)
+                .setSmallIcon(PushNotifications.smallIcon(this))
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setOngoing(true)

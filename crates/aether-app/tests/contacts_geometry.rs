@@ -105,13 +105,19 @@ fn contacts_and_rooms_fit_360px_en_and_bn() {
                 "Expires in 6 days 23 hours · created just now · one scan only",
             ),
             revocable: true,
+            peer_id: SharedString::default(),
+            pending_accept: false,
         },
+        // Redeemed + PendingIncoming: Accept/Decline on the
+        // room row must fit 360px beside the pseudonym.
         EphemeralRoomItem {
             id: SharedString::from("room-2"),
             pseudonym: SharedString::from("brave-fox"),
-            status: SharedString::from("Revoked — QR dead"),
-            detail: SharedString::from("Expired"),
+            status: SharedString::from("Redeemed — waiting for your accept"),
+            detail: SharedString::from("Expires in 9 min"),
             revocable: false,
+            peer_id: SharedString::from("peer-pending-1"),
+            pending_accept: true,
         },
     ])));
     app.set_invite_text(SharedString::from(

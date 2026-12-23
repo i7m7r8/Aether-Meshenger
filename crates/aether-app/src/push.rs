@@ -164,7 +164,14 @@ pub enum NotificationAction {
     OpenCalls,
     /// Contact-request notification tapped: open Contacts,
     /// where the pending request can be accepted/declined.
-    OpenContacts,
+    /// Carries the request's conversation id so Rust can
+    /// cancel exactly that notification once Contacts opens
+    /// unlocked — Java no longer cancels it on tap, or a
+    /// PIN-locked tap erased the Accept surface.
+    OpenContacts {
+        /// Conversation the request named (notification key).
+        conversation_id: String,
+    },
     /// "Accept" tapped on a contact-request notification.
     AcceptContact {
         /// Requester to accept.
@@ -349,6 +356,7 @@ pub fn start_push(state: &Arc<AppState>) {
             }
         });
         register_push_natives();
+        mark_rust_alive();
         // Actions taken while the process was dead (queued by the
         // Java receiver) and a cold-start notification tap (launch
         // extra) replay now that the store is open. The screen
@@ -439,14 +447,22 @@ pub fn start_push(state: &Arc<AppState>) {
                 _ => {}
             }
         }
-        if let Some(conversation_id) = consume_launch_conversation_id() {
+        // Contacts before conversation: a cold contact-
+        // request tap carries both extras (the conversation
+        // id is the notification key Rust cancels on an
+        // unlocked open), and forwarding Open first would
+        // open the not-yet-accepted chat instead of the
+        // pending-request surface.
+        let launch_conversation_id = consume_launch_conversation_id();
+        if consume_launch_open_contacts() {
+            forward_notification_action(NotificationAction::OpenContacts {
+                conversation_id: launch_conversation_id.unwrap_or_default(),
+            });
+        } else if let Some(conversation_id) = launch_conversation_id {
             forward_notification_action(NotificationAction::Open { conversation_id });
         }
         if consume_launch_open_calls() {
             forward_notification_action(NotificationAction::OpenCalls);
-        }
-        if consume_launch_open_contacts() {
-            forward_notification_action(NotificationAction::OpenContacts);
         }
     }
     #[cfg(not(target_os = "android"))]
@@ -1335,6 +1351,30 @@ async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether
         .node_tx
         .send(NodeRequest::WakeFetch { peer_id: sender_id })
         .await;
+}
+
+/// Tell Java Rust push startup ran in this process
+/// (`PushNotifications.markRustAlive`): `WakeService` uses
+/// it to post the persistent generic fallback only for a
+/// cold process, never beside the real notification a warm
+/// process is about to post. Best-effort JNI.
+#[cfg(target_os = "android")]
+fn mark_rust_alive() {
+    let _ = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            // Safety: as in `discover_distributors`.
+            let _activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("markRustAlive"),
+                jni::jni_sig!("()V"),
+                &[],
+            )?
+            .v()
+        })
+    });
 }
 
 /// Cancel `GmsPushReceiver`'s generic cold-wake notification.
@@ -2459,6 +2499,22 @@ pub fn push_status_text(state: &AppState) -> String {
             )
         );
     }
+    if notifications_enabled(state) && !android_contact_request_channel_can_alert() {
+        // The user lowered the Contact requests channel
+        // below high importance: POST_NOTIFICATIONS can be
+        // granted and a PendingIncoming request still posts
+        // silently into the shade, so the receiver never
+        // sees the Accept surface. Name the repair instead
+        // of reporting push healthy.
+        return format!(
+            "{base} {}",
+            crate::tr(
+                state,
+                "The Contact requests notification channel is set too low to alert — raise it to Urgent in system Settings with the button below, or contact requests will sit silently in the shade.",
+                "যোগাযোগের অনুরোধের নোটিফিকেশন চ্যানেল অ্যালার্টের জন্য খুব নিচে সেট করা — নিচের বোতাম দিয়ে সিস্টেম সেটিংসে Urgent করুন, নাহলে যোগাযোগের অনুরোধ নীরবে শেডে পড়ে থাকবে।",
+            )
+        );
+    }
     base
 }
 
@@ -2470,7 +2526,8 @@ pub fn push_status_text(state: &AppState) -> String {
 pub fn notification_settings_needed(state: &AppState) -> bool {
     notifications_enabled(state)
         && (!android_notifications_allowed()
-            || (android_can_use_full_screen_intent() && !android_incoming_call_channel_can_alert()))
+            || (android_can_use_full_screen_intent() && !android_incoming_call_channel_can_alert())
+            || !android_contact_request_channel_can_alert())
 }
 
 /// Whether Settings should offer the Android 14+
@@ -2514,6 +2571,13 @@ fn android_incoming_call_channel_can_alert() -> bool {
     android_push_bool_or("incomingCallChannelCanAlert", true)
 }
 
+/// Whether the contact-request channel is still at high
+/// importance, so a PendingIncoming request heads-up instead
+/// of sitting silently in the shade. Desktop: always true.
+fn android_contact_request_channel_can_alert() -> bool {
+    android_push_bool_or("contactRequestChannelCanAlert", true)
+}
+
 /// Call a `PushNotifications` static `(Context) -> boolean`
 /// helper, returning `fallback` on desktop or when the JNI
 /// call cannot run. The check helpers fall back to `true`
@@ -2552,6 +2616,7 @@ fn android_push_bool_or(method: &str, fallback: bool) -> bool {
         "canUseFullScreenIntent" => call_bool!("canUseFullScreenIntent"),
         "areNotificationsEnabled" => call_bool!("areNotificationsEnabled"),
         "incomingCallChannelCanAlert" => call_bool!("incomingCallChannelCanAlert"),
+        "contactRequestChannelCanAlert" => call_bool!("contactRequestChannelCanAlert"),
         "openNotificationSettings" => call_bool!("openNotificationSettings"),
         "openFullScreenIntentSettings" => call_bool!("openFullScreenIntentSettings"),
         _ => return fallback,
@@ -3263,7 +3328,7 @@ pub fn register_push_natives() {
             unsafe {
                 jni::NativeMethod::from_raw_parts(
                     jni::jni_str!("nativeOnNotificationOpenContacts"),
-                    jni::jni_str!("()V"),
+                    jni::jni_str!("(Ljava/lang/String;)V"),
                     notification_open_contacts_native as *mut std::ffi::c_void,
                 )
             },
@@ -3721,7 +3786,7 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // is nothing to repost.
             NotificationAction::Open { .. }
             | NotificationAction::OpenCalls
-            | NotificationAction::OpenContacts => {}
+            | NotificationAction::OpenContacts { .. } => {}
             // Accept / Decline behind the PIN pad: refused
             // like every shade action. Java did not cancel
             // the notification, so replace it in place with
@@ -3794,8 +3859,8 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
         NotificationAction::OpenCalls => {
             crate::open_calls_from_notification(state);
         }
-        NotificationAction::OpenContacts => {
-            crate::open_contacts_from_notification(state);
+        NotificationAction::OpenContacts { conversation_id } => {
+            crate::open_contacts_from_notification(state, &conversation_id);
         }
         NotificationAction::AcceptContact {
             peer_id,
@@ -4267,9 +4332,11 @@ extern "system" fn notification_open_calls_native(
 extern "system" fn notification_open_contacts_native(
     mut env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
+    conversation_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|_env| -> jni::errors::Result<()> {
-        forward_notification_action(NotificationAction::OpenContacts);
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let conversation_id = java_string(env, conversation_id).unwrap_or_default();
+        forward_notification_action(NotificationAction::OpenContacts { conversation_id });
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>();

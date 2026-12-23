@@ -602,12 +602,19 @@ struct LinkedDeviceItem {
 // One issued one-time room row (My QR panel). Rust fills
 // status/detail from the real issuer book; `revocable` is
 // true only while the room is live (active, unexpired).
+// `pending-accept` is true once the room was redeemed and
+// the redeemer is a PendingIncoming contact: the row then
+// carries Accept/Decline for `peer-id` (the canonical
+// redeemer), so the receiver can accept from the room row
+// itself instead of only seeing Revoke / a burned QR.
 struct EphemeralRoomItem {
     id: string,
     pseudonym: string,
     status: string,
     detail: string,
     revocable: bool,
+    peer-id: string,
+    pending-accept: bool,
 }
 
 struct GroupItem {
@@ -8026,6 +8033,26 @@ export component AppWindow inherits Window {
                                             accessible-role: button;
                                             accessible-label: S.ephemeral-room-revoke + " " + room.pseudonym;
                                             accessible-action-default => { root.revoke-ephemeral-room(room.id); } clicked => { root.revoke-ephemeral-room(room.id); } }
+                                    }
+                                    // Redeemed + PendingIncoming: Accept/
+                                    // Decline on the room row itself, wired
+                                    // to the same callbacks as the pending
+                                    // list (lib.rs on_accept_contact_request).
+                                    if room.pending-accept: Rectangle {
+                                        width: 76px; height: 40px; background: col-accent; border-radius: 20px;
+                                        Text { text: S.accept; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                        TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
+                                            accessible-role: button;
+                                            accessible-label: S.accept + " " + room.pseudonym;
+                                            accessible-action-default => { root.accept-contact-request(room.peer-id); } clicked => { root.accept-contact-request(room.peer-id); } }
+                                    }
+                                    if room.pending-accept: Rectangle {
+                                        width: 76px; height: 40px; background: col-btn; border-radius: 20px;
+                                        Text { text: S.decline-request; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                        TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
+                                            accessible-role: button;
+                                            accessible-label: S.decline-request + " " + room.pseudonym;
+                                            accessible-action-default => { root.decline-contact-request(room.peer-id); } clicked => { root.decline-contact-request(room.peer-id); } }
                                     }
                                 }
                             }

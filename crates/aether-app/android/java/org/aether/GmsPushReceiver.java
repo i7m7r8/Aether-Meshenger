@@ -293,9 +293,18 @@ public class GmsPushReceiver extends BroadcastReceiver {
             // this fallback itself. Ensure first; fall back
             // to ungrouped if that fails.
             boolean grouped = CallPlatform.ensureChannelGroups(context);
+            // Named for what it is: this channel also
+            // carries first-contact wakes, and a second
+            // "Messages" channel beside aether-messages-v3
+            // made system Settings a guessing game (silencing
+            // one did not silence the other).
+            boolean bengali = "bn".equals(
+                    java.util.Locale.getDefault().getLanguage());
             NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Messages", NotificationManager.IMPORTANCE_HIGH);
-            channel.setDescription("New AetherMesh messages");
+                    CHANNEL_ID,
+                    bengali ? "নতুন কার্যকলাপ" : "New activity",
+                    NotificationManager.IMPORTANCE_HIGH);
+            channel.setDescription("AetherMesh activity waiting to be fetched");
             if (grouped) {
                 channel.setGroup(CallPlatform.GROUP_SYNC);
             }
@@ -313,16 +322,36 @@ public class GmsPushReceiver extends BroadcastReceiver {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        // "New activity", never "New message": a
+        // first-contact wake is a contact request awaiting
+        // Accept, and calling it a message sent the receiver
+        // hunting through chats for a message that does not
+        // exist yet. Tap opens the app, which replays the
+        // queued ping and surfaces the pending request.
+        boolean bengali = "bn".equals(java.util.Locale.getDefault().getLanguage());
         Notification.Builder builder = new Notification.Builder(context, CHANNEL_ID)
                 .setContentTitle("AetherMesh")
-                .setContentText("New message")
-                .setSmallIcon(android.R.drawable.ic_dialog_email)
+                .setContentText(bengali
+                        ? "নতুন কার্যকলাপ — খুলতে ট্যাপ করুন"
+                        : "New activity — tap to open")
+                .setSmallIcon(PushNotifications.smallIcon(context))
                 .setCategory(Notification.CATEGORY_MESSAGE)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true);
         if (contentIntent != null) {
             builder.setContentIntent(contentIntent);
+        }
+        if (!PushNotifications.canPost(manager, CHANNEL_ID)) {
+            // POST_NOTIFICATIONS denied / channel off: the
+            // post would be silently dropped. Log it — the
+            // queued ping still replays on manual open, and
+            // Settings push status names the repair.
+            Log.w(TAG, "generic notification not posted:"
+                    + " permission/channel off");
+            return;
         }
         try {
             manager.notify(NOTIFICATION_ID, builder.build());

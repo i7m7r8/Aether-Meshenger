@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Notification small (stat) icon: the æ mark as a white
+     alpha silhouette on transparency, per Android stat-icon
+     rules (the system tints the alpha mask; colour/detail
+     from the adaptive launcher icon would render as a grey
+     blob). Geometry is the launcher foreground scaled into
+     the 24dp stat grid: a-bowl + shared stem + e-bowl/bar,
+     no mesh nodes (illegible at stat size). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <!-- a-bowl -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8"
+        android:pathData="M2.5,12 A4.2,4.2 0 1,1 10.9,12 A4.2,4.2 0 1,1 2.5,12 Z" />
+    <!-- shared stem -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8"
+        android:pathData="M10.9,6.8 V17.2" />
+    <!-- e-bowl, open at lower right -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8"
+        android:pathData="M20,14.6 A4.2,4.2 0 1,1 20.8,12" />
+    <!-- e-bar -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8"
+        android:pathData="M11.5,12 H20.8" />
+</vector>

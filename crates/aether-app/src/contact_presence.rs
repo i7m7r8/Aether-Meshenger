@@ -693,13 +693,36 @@ pub(crate) fn request_contact_with_trigger(
     // the old request frame and the peer would re-notify.
     // A crossed PendingIncoming still goes through: the
     // book turns our request into the accept.
-    if state
-        .contact_book
-        .lock()
-        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::Accepted))
-    {
+    let canonical = state.session.canonical_identity(peer_id);
+    if state.contact_book.lock().is_ok_and(|book| {
+        book.state(peer_id) == Some(ContactState::Accepted)
+            || book.state(&canonical) == Some(ContactState::Accepted)
+    }) {
         // Preserve the explicit event for accepted contacts as well.
         trigger(state, peer_id);
+        // Accepted here does not prove the peer ever got
+        // our accept: if it was lost they stay
+        // PendingOutgoing while we show Accepted, and this
+        // re-add / message-path call is the explicit event
+        // that must heal it. Re-send the bound accept frame
+        // (never a fresh request, so no re-notify), its
+        // deduped mailbox copy, and the session-landed
+        // watcher — rate-limited on the same gate as the
+        // duplicate-request accept heal. Previously this
+        // branch only punched, so healing depended entirely
+        // on the peer's next retransmitted request arriving.
+        if duplicate_frame_gate(&format!("accept|{canonical}"), now_millis())
+            && let Some(frame) = state
+                .contact_book
+                .lock()
+                .ok()
+                .and_then(|book| book.accept_frame_for(&state.local_peer_id, &canonical))
+        {
+            deposit_contact_frame_copies(state, &canonical, &frame);
+            let _ = send_contact_frame(state, &canonical, &frame);
+            spawn_contact_frame_watcher(state, &canonical, &frame);
+            schedule_accept_resends(state, &canonical);
+        }
         // Accepted but sessionless/cold (message/call path
         // lands here): epoch punch still drives the path.
         crate::warm_pool_app::schedule_punch(
@@ -1973,6 +1996,10 @@ fn refresh_ui(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>>) {
             refresh_folder_tabs(&app, &state);
             refresh_contacts(&app, &state);
             refresh_pending_contacts(&app, &state);
+            // A redeemed room's Accept row derives from the
+            // same book state; keep it in sync with the
+            // pending list on every contact outcome.
+            crate::ephemeral_room_app::refresh_rooms(&app, &state);
             // Slice5: the open room's mode derives from the
             // book too — a request arriving (or an accept
             // landing) while that room is open must swap its

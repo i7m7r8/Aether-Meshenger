@@ -1823,13 +1823,46 @@ fn ingest(
                         // here acked the deposit as landed while
                         // the request never reached the contact
                         // book — deposited, fetched, and lost.
-                        let Some(weak) = app_weak() else {
-                            warn!(
-                                "dht mailbox custom frame from {peer}: no UI handle yet; retry next poll"
-                            );
-                            return IngestOutcome::Retry;
-                        };
-                        let _ = handle_custom_frame(state, &weak, peer, &custom);
+                        // Contact bootstrap frames must surface
+                        // with no live window (push-woken /
+                        // background process): book transition,
+                        // notification and Accept surface run
+                        // from stored state, exactly like the
+                        // first-contact deposit surface. Gating
+                        // them on `app_weak()` left a deposited
+                        // request unacked and unsurfaced until
+                        // the user happened to open the UI —
+                        // the receiver never saw PendingIncoming
+                        // or the notification. Other custom
+                        // kinds still retry for a UI handle.
+                        match app_weak() {
+                            Some(weak) => {
+                                let _ = handle_custom_frame(state, &weak, peer, &custom);
+                            }
+                            None if matches!(
+                                custom.kind.as_str(),
+                                "contact_request"
+                                    | "contact_accept"
+                                    | "contact_decline"
+                                    | "contact_block"
+                            ) =>
+                            {
+                                let _ = crate::contact_presence::handle_frame_background(
+                                    state, peer, &custom,
+                                );
+                            }
+                            None if custom.kind == "ephemeral_room_redeem" => {
+                                let _ = crate::ephemeral_room_app::handle_frame_background(
+                                    state, peer, &custom,
+                                );
+                            }
+                            None => {
+                                warn!(
+                                    "dht mailbox custom frame from {peer}: no UI handle yet; retry next poll"
+                                );
+                                return IngestOutcome::Retry;
+                            }
+                        }
                         info!("dht mailbox custom frame from {peer} ingested");
                         return IngestOutcome::Landed;
                     }

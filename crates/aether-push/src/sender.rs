@@ -251,7 +251,19 @@ impl PushManager {
                 // notification.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
                     NotifyOp::Request(request) => {
-                        let _ = notifier.notify_request(&request);
+                        // A refused post (POST_NOTIFICATIONS
+                        // denied / channel off) must not read
+                        // as shown: log it, so a PendingIncoming
+                        // request with no shade surface is
+                        // diagnosable and the duplicate-frame
+                        // re-notify is the retry.
+                        if !notifier.notify_request(&request) {
+                            eprintln!(
+                                "aether-push: local notification not posted \
+                                 kind={:?} (permission/channel/backend)",
+                                request.kind
+                            );
+                        }
                     }
                     NotifyOp::MissedCall(request) => {
                         let _ = notifier.notify_missed_call(&request);

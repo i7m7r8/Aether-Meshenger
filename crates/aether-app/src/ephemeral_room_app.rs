@@ -244,6 +244,24 @@ pub fn handle_frame(
     peer: &str,
     custom: &CustomFrame,
 ) -> bool {
+    handle_frame_inner(state, Some(weak), peer, custom)
+}
+
+/// Background form (mailbox ingest with no live window):
+/// burn + PendingIncoming + notification run from stored
+/// state; only the repaint is skipped. A redeemed room
+/// must surface its Accept surface even when the deposit
+/// is fetched before any UI exists.
+pub fn handle_frame_background(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
+    handle_frame_inner(state, None, peer, custom)
+}
+
+fn handle_frame_inner(
+    state: &Arc<AppState>,
+    weak: Option<&Weak<AppWindow>>,
+    peer: &str,
+    custom: &CustomFrame,
+) -> bool {
     let Ok(Some(frame)) = EphemeralRoomRedeemFrame::from_custom_frame(custom) else {
         return false;
     };
@@ -255,20 +273,27 @@ pub fn handle_frame(
             // Wire receiver UI: PendingIncoming + notification
             // Accept/Decline + pending list/room row. Redeem
             // alone left no accept surface at all.
-            crate::contact_presence::surface_room_redeem_request(
-                state,
-                Some(weak),
-                peer,
-                &pseudonym,
-            );
+            crate::contact_presence::surface_room_redeem_request(state, weak, peer, &pseudonym);
         }
         EphemeralRoomOutcome::Rejected { reason } => {
             warn!("ephemeral room redeem from {peer} rejected: {reason}");
         }
     }
-    // The list must show the burn immediately if it is open.
-    if let Some(app) = weak.upgrade() {
-        refresh_rooms(&app, state);
+    // The list must show the burn (and the Accept row) at
+    // once if it is open. This handler runs on the node /
+    // mailbox-poll thread, never the UI thread: repainting
+    // the Slint model inline left the row stale at
+    // "Live — one scan left" + Revoke even though the book
+    // had burned and PendingIncoming existed. Go through
+    // the event loop, like contact_presence::refresh_ui.
+    if let Some(weak) = weak {
+        let weak = weak.clone();
+        let state = Arc::clone(state);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                refresh_rooms(&app, &state);
+            }
+        });
     }
     true
 }
@@ -310,41 +335,89 @@ fn room_detail(state: &AppState, expires_millis: u64, now: u64) -> String {
     }
 }
 
+/// Whether a room row carries Accept/Decline: the room was
+/// redeemed and the redeemer is still `PendingIncoming`
+/// (the state `surface_room_redeem_request` creates). Pure
+/// for tests; the caller resolves the book state under both
+/// the device and canonical identity keys.
+fn room_pending_accept(
+    room_state: EphemeralRoomState,
+    redeemed_by: Option<&str>,
+    contact_state: Option<aether_messaging::contact::ContactState>,
+) -> bool {
+    room_state == EphemeralRoomState::Redeemed
+        && redeemed_by.is_some_and(|peer| !peer.is_empty())
+        && contact_state == Some(aether_messaging::contact::ContactState::PendingIncoming)
+}
+
 /// Repaint the one-time rooms list from the issuer book.
 /// Prunes expired rooms first (their QRs are already dead),
 /// then lists live rooms plus redeemed/revoked tombstones
 /// until expiry so the issuer can see a QR really died.
+/// A redeemed room whose redeemer is `PendingIncoming`
+/// carries Accept/Decline on the row (`peer_id` = canonical
+/// redeemer, the key `accept_contact` expects).
 /// Never shows a token or token hash.
 pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
     let now = now_millis();
-    let items: Vec<EphemeralRoomItem> = with_book(state, |book| {
+    // Snapshot first: the contact-book join below must not
+    // run under the room-book lock.
+    let records: Vec<_> = with_book(state, |book| {
         book.prune(now);
         book.rooms_newest_first()
             .into_iter()
-            .map(|record| {
-                let (status, revocable) = match record.state {
-                    EphemeralRoomState::Active => (
-                        tr(state, "Live — one scan left", "Live — একবার স্ক্যান বাকি"),
-                        true,
-                    ),
-                    EphemeralRoomState::Redeemed => (
-                        tr(state, "Redeemed — QR burned", "স্ক্যান হয়ে গেছে — QR পুড়ে গেছে"),
-                        false,
-                    ),
-                    EphemeralRoomState::Revoked => {
-                        (tr(state, "Revoked — QR dead", "বাতিল — QR মরে গেছে"), false)
-                    }
-                };
-                EphemeralRoomItem {
-                    id: SharedString::from(record.room_id.to_string()),
-                    pseudonym: SharedString::from(record.pseudonym.clone()),
-                    status: SharedString::from(status),
-                    detail: SharedString::from(room_detail(state, record.expires_millis, now)),
-                    revocable,
-                }
-            })
-            .collect()
+            .cloned()
+            .collect::<Vec<_>>()
     });
+    let items: Vec<EphemeralRoomItem> = records
+        .iter()
+        .map(|record| {
+            let peer_id = record
+                .redeemed_by
+                .as_deref()
+                .map(|peer| state.session.canonical_identity(peer))
+                .unwrap_or_default();
+            let contact_state = record.redeemed_by.as_deref().and_then(|peer| {
+                state
+                    .contact_book
+                    .lock()
+                    .ok()
+                    .and_then(|book| book.state(&peer_id).or_else(|| book.state(peer)))
+            });
+            let pending_accept =
+                room_pending_accept(record.state, record.redeemed_by.as_deref(), contact_state);
+            let (status, revocable) = match record.state {
+                EphemeralRoomState::Active => (
+                    tr(state, "Live — one scan left", "Live — একবার স্ক্যান বাকি"),
+                    true,
+                ),
+                EphemeralRoomState::Redeemed if pending_accept => (
+                    tr(
+                        state,
+                        "Redeemed — waiting for your accept",
+                        "স্ক্যান হয়ে গেছে — আপনার গ্রহণের অপেক্ষায়",
+                    ),
+                    false,
+                ),
+                EphemeralRoomState::Redeemed => (
+                    tr(state, "Redeemed — QR burned", "স্ক্যান হয়ে গেছে — QR পুড়ে গেছে"),
+                    false,
+                ),
+                EphemeralRoomState::Revoked => {
+                    (tr(state, "Revoked — QR dead", "বাতিল — QR মরে গেছে"), false)
+                }
+            };
+            EphemeralRoomItem {
+                id: SharedString::from(record.room_id.to_string()),
+                pseudonym: SharedString::from(record.pseudonym.clone()),
+                status: SharedString::from(status),
+                detail: SharedString::from(room_detail(state, record.expires_millis, now)),
+                revocable,
+                peer_id: SharedString::from(peer_id),
+                pending_accept,
+            }
+        })
+        .collect();
     app.set_ephemeral_rooms(ModelRc::new(VecModel::from(items)));
 }
 
@@ -463,4 +536,48 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     // First paint: rooms issued in an earlier session (book
     // is persisted) must be listed/revocable immediately.
     refresh_rooms(app, state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_messaging::contact::ContactState;
+
+    #[test]
+    fn redeemed_pending_incoming_room_row_offers_accept() {
+        assert!(room_pending_accept(
+            EphemeralRoomState::Redeemed,
+            Some("peer-a"),
+            Some(ContactState::PendingIncoming),
+        ));
+    }
+
+    #[test]
+    fn live_or_settled_room_row_offers_no_accept() {
+        // Live room: Revoke only, nobody to accept yet.
+        assert!(!room_pending_accept(
+            EphemeralRoomState::Active,
+            None,
+            Some(ContactState::PendingIncoming),
+        ));
+        // Already accepted / declined / unknown: no stale
+        // Accept button on the tombstone row.
+        for contact_state in [
+            Some(ContactState::Accepted),
+            Some(ContactState::Declined),
+            Some(ContactState::Blocked),
+            None,
+        ] {
+            assert!(!room_pending_accept(
+                EphemeralRoomState::Redeemed,
+                Some("peer-a"),
+                contact_state,
+            ));
+        }
+        assert!(!room_pending_accept(
+            EphemeralRoomState::Redeemed,
+            None,
+            Some(ContactState::PendingIncoming),
+        ));
+    }
 }

@@ -128,7 +128,7 @@ public class PushWatchService extends Service {
                         : (bengali
                                 ? "বার্তা ও কলের জন্য সংযুক্ত"
                                 : "Connected for messages and calls"))
-                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setSmallIcon(PushNotifications.smallIcon(this))
                 .setContentIntent(contentIntent)
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_SERVICE)

@@ -3883,6 +3883,16 @@ async fn ingest_initiate(
         );
         note_ingest_failure(fc, deposit_id_hex, now);
     }
+    // Session may have just installed here (Respond reply /
+    // completed pending handshake / replay-converged with a
+    // live session): ratchet frames that beat the handshake
+    // live are parked and only live-handshake ingest used
+    // to replay them. Queue the replay so a parked contact
+    // accept/request surfaces instead of waiting on the
+    // sender's retransmit round.
+    if has_session {
+        crate::queue_replay_parked_frames(state, peer_id);
+    }
     info!("first-contact deposit from {peer_id} ingested; contact request surfaced");
     // Deposit-arrival punch (receiver side): the requester
     // is actively dialling/retransmitting; dial back on
@@ -4494,6 +4504,11 @@ fn ingest_respond(
             state.clear_handshake_inflight(peer_id);
             clear_deposit(state, fc, peer_id, false);
             record_processed(state, fc, deposit_id_hex);
+            // Parked pre-session ratchet frames (a contact
+            // accept above all) decrypt under the session
+            // this deposit just completed; replay them via
+            // the node task like live-handshake ingest does.
+            crate::queue_replay_parked_frames(state, peer_id);
             info!("first-contact session with {peer_id} established via DHT deposit");
             // slice1: Respond may come from a sibling device
             // (fan-out copy); the contact book names the
@@ -4518,8 +4533,16 @@ fn ingest_respond(
                 // Re-send the request over the fresh session; the
                 // node dispatch deposits it on the pairwise
                 // mailbox + relay if the direct dial still fails.
+                // PendingOutgoing re-sends the request;
+                // Accepted re-sends the bound accept heal
+                // (the peer may still be PendingOutgoing if
+                // our accept was the frame that got lost).
+                // `request_contact` dispatches on book state.
                 if state.contact_book.lock().is_ok_and(|book| {
-                    matches!(book.state(&canonical), Some(ContactState::PendingOutgoing))
+                    matches!(
+                        book.state(&canonical),
+                        Some(ContactState::PendingOutgoing | ContactState::Accepted)
+                    )
                 }) {
                     contact_presence::request_contact(state, &canonical, conversation_id);
                 }
