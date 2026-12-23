@@ -89,6 +89,14 @@ while_float = "warn"
 opt-level = 0
 debug = true
 
+# CI test job died with runner shutdown (exit 143) while still
+# compiling/linking ~30 test binaries with full debuginfo.
+# Tests keep opt-level 0 and assertions; dropping debuginfo
+# and incremental artifacts cuts link memory/time sharply.
+[profile.test]
+debug = false
+incremental = false
+
 [profile.release]
 # Smoothness over size (measured 2026-12-19, docs/audit/performance.md):
 # opt-level "z" made generic code (sort/iterator-heavy list building)
