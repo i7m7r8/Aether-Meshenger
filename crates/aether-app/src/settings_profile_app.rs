@@ -483,7 +483,9 @@ pub(crate) fn process_avatar(bytes: &[u8]) -> anyhow::Result<ProcessedAvatar> {
             // Second pass: strip anything the encoder emitted
             // beyond the image itself (EXIF/XMP/comments).
             let stripped = aether_media::strip_media_metadata(&out)
-                .map_or_else(|_| out, |outcome| outcome.bytes.into_owned());
+                .ok()
+                .map(|outcome| outcome.bytes.into_owned())
+                .unwrap_or(out);
             if stripped.len() <= AVATAR_MAX_BYTES {
                 let hash = aether_crypto::blake3_hex(&stripped);
                 return Ok((stripped, mime, hash));

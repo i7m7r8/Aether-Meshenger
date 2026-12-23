@@ -116,7 +116,7 @@ pub fn save_contact_book(state: &AppState) {
             &state.data_dir,
             APP_STATE_CONTACT_BOOK,
             LEGACY_CONTACT_BOOK_FILE,
-            &book,
+            &*book,
         );
     }
 }
@@ -161,7 +161,7 @@ fn save_presence(state: &AppState) {
             &state.data_dir,
             APP_STATE_PRESENCE_TRACKER,
             LEGACY_PRESENCE_FILE,
-            &tracker,
+            &*tracker,
         );
     }
 }
@@ -2226,13 +2226,13 @@ fn send_heartbeats(
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|contact| !contact.blocked)
-                .map(|contact| contact.peer_id)
+                .map(|contact| contact.peer_id.clone())
                 .collect();
             if let Ok(book) = state.contact_book.lock() {
                 for peer_id in book.accepted_peers().into_iter().chain(
                     book.pending_outgoing()
                         .into_iter()
-                        .map(|entry| entry.peer_id),
+                        .map(|entry| entry.peer_id.clone()),
                 ) {
                     if !peers.contains(&peer_id) {
                         peers.push(peer_id);
@@ -2841,7 +2841,7 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
                 }
             });
             if recent {
-                peers.push(contact.peer_id);
+                peers.push(contact.peer_id.clone());
             }
         }
     }
@@ -2858,7 +2858,7 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
             if now.saturating_sub(entry.updated_millis) < 24 * 60 * 60 * 1_000
                 && !peers.contains(&entry.peer_id)
             {
-                peers.push(entry.peer_id);
+                peers.push(entry.peer_id.clone());
             }
         }
     }
@@ -3230,7 +3230,7 @@ pub fn share_presence_note(state: &AppState, force: bool) {
         .unwrap_or_default()
         .into_iter()
         .filter(|contact| !contact.blocked)
-        .map(|contact| contact.peer_id)
+        .map(|contact| contact.peer_id.clone())
         .collect();
     if let Ok(book) = state.contact_book.lock() {
         for peer_id in book.accepted_peers() {

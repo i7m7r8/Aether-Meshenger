@@ -1459,7 +1459,7 @@ fn collect_routable_peers(state: &AppState) -> (Vec<RoutablePeer>, usize) {
         .lock()
         .map_or_default(|book| book.accepted_peers());
     for contact in state.store.list_contacts().unwrap_or_default() {
-        candidate_ids.push(contact.peer_id);
+        candidate_ids.push(contact.peer_id.clone());
     }
     for conversation in state.store.list_conversations().unwrap_or_default() {
         candidate_ids.extend(conversation.members);

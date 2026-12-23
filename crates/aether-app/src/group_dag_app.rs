@@ -242,7 +242,7 @@ fn ensure(state: &AppState, group_id: Uuid, bootstrap: bool) -> bool {
                         );
                     }
                     let persisted: HashSet<String> =
-                        dag.linearized().iter().map(Commit::id).collect();
+                        dag.linearized().iter().map(|c| c.id()).collect();
                     (dag, persisted)
                 }
                 Err(e) => {
