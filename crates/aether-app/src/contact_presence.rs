@@ -376,7 +376,19 @@ impl PresenceSnapshot {
         (!stored.note.is_empty()).then(|| stored.note.clone())
     }
 
-    fn badge(&self, state: &AppState, peer_id: &str, eligible: bool) -> Option<PresenceBadge> {
+    /// `live` is the single-peer (header/profile) path: the
+    /// freshest announcement verdict + presence note read
+    /// live via [`announcement_freshness`] /
+    /// [`presence_note_for`], so a poll/note landing after
+    /// the snapshot load still renders. Row loops pass
+    /// `None` and use the snapshot only (no per-row reload).
+    fn badge(
+        &self,
+        state: &AppState,
+        peer_id: &str,
+        eligible: bool,
+        live: Option<(Option<AnnouncementFreshness>, Option<String>)>,
+    ) -> Option<PresenceBadge> {
         let now = self.now;
         let status = self
             .tracker
@@ -395,10 +407,11 @@ impl PresenceSnapshot {
         .or_else(|| {
             // slice10: announcement layer under the heartbeat.
             let freshness = if self.privacy.may_see(eligible) {
-                self.freshness
-                    .get(peer_id)
-                    .copied()
-                    .filter(|freshness| freshness.fresh)
+                match &live {
+                    Some((live_freshness, _)) => *live_freshness,
+                    None => self.freshness.get(peer_id).copied(),
+                }
+                .filter(|freshness| freshness.fresh)
             } else {
                 None
             }?;
@@ -418,7 +431,11 @@ impl PresenceSnapshot {
         });
         // slice10: presence note appended to the header label,
         // privacy-gated; a fresh note alone still renders.
-        match (base, self.note_for(state, peer_id, eligible)) {
+        let note = match live {
+            Some((_, live_note)) => live_note,
+            None => self.note_for(state, peer_id, eligible),
+        };
+        match (base, note) {
             (Some(mut badge), Some(note)) => {
                 use std::fmt::Write as _;
                 let _ = write!(badge.label, " \u{b7} {note}");
@@ -440,7 +457,15 @@ impl PresenceSnapshot {
 /// [`presence_label`].
 pub fn presence_badge(state: &AppState, peer_id: &str) -> Option<PresenceBadge> {
     let eligible = peer_presence_eligible(state, peer_id);
-    PresenceSnapshot::load(state, &[(peer_id, eligible)])?.badge(state, peer_id, eligible)
+    PresenceSnapshot::load(state, &[(peer_id, eligible)])?.badge(
+        state,
+        peer_id,
+        eligible,
+        Some((
+            announcement_freshness(peer_id),
+            presence_note_for(state, peer_id),
+        )),
+    )
 }
 
 /// Badges for many peers from one snapshot (chat/contact
@@ -472,7 +497,7 @@ pub fn presence_badges(
         .map(|(peer_id, eligible)| {
             (
                 peer_id.to_string(),
-                snapshot.badge(state, peer_id, eligible),
+                snapshot.badge(state, peer_id, eligible, None),
             )
         })
         .collect()
