@@ -119,7 +119,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle, Orientation};
+use i_slint_backend_testing::{
+    AccessibleLiveness, AccessibleRole, ElementHandle, ElementRoot, Orientation,
+};
 use serde::Serialize;
 use slint::ComponentHandle;
 
