@@ -166,6 +166,7 @@ impl AndroidPlayer {
     /// # Errors
     /// Human-readable reason when the container or codec is
     /// unsupported on this device.
+    #[expect(clippy::too_many_lines)]
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("open video: {e}"))?;
         let len = file

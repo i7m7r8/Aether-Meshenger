@@ -4041,6 +4041,7 @@ impl VideoTrackSender {
     /// cannot take within 10 ms is dropped and counted, never
     /// queued; an encoder failure is recorded and the send
     /// skipped.
+    #[expect(clippy::too_many_lines)]
     fn send(
         &mut self,
         pipeline: &MediaPipeline,

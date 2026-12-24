@@ -1250,6 +1250,7 @@ impl AndroidCamera {
 }
 
 impl VideoCapture for AndroidCamera {
+    #[expect(clippy::too_many_lines)]
     fn start(&mut self, width: u32, height: u32, _fps: u32) -> Result<(), CaptureError> {
         if self.poisoned {
             return Err(CaptureError::Unavailable(

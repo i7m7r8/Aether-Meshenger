@@ -6216,6 +6216,7 @@ pub fn capture_photo_blocking() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)]
 fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf>>, String> {
     let generation = match multi_pick_request_mode(gallery, camera) {
         MultiPickStart::Started(generation) => generation,
