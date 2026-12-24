@@ -972,7 +972,7 @@ pub fn apk_cert_sha256_fingerprints(apk: &[u8]) -> Result<Vec<String>, UpdateErr
         let pair_len = usize::try_from(read_le_u64(block, cursor)?)
             .map_err(|_| verification("APK signing block pair is out of bounds"))?;
         cursor += 8;
-        let pair_end = cursor
+        let entry_boundary = cursor
             .checked_add(pair_len)
             .filter(|end| *end <= pairs_end)
             .ok_or_else(|| verification("APK signing block pair is out of bounds"))?;
@@ -980,11 +980,11 @@ pub fn apk_cert_sha256_fingerprints(apk: &[u8]) -> Result<Vec<String>, UpdateErr
             return Err(verification("APK signing block pair is out of bounds"));
         }
         let id = read_le_u32(block, cursor)?;
-        let value = &block[cursor + 4..pair_end];
+        let value = &block[cursor + 4..entry_boundary];
         if matches!(id, 0x7109_871a | 0xf053_68c0 | 0x1b93_ad61) {
             collect_signer_certs(value, &mut fingerprints)?;
         }
-        cursor = pair_end;
+        cursor = entry_boundary;
     }
     if fingerprints.is_empty() {
         return Err(verification(
