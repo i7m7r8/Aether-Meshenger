@@ -20483,7 +20483,7 @@ fn startup_painting_cached(
         // startup worker; the event-loop closure only
         // writes properties (no store I/O on the UI
         // thread, however slow the decrypt/parse is).
-        let paint = startup_cache_app::load_cached(&store);
+        let paint = startup_cache_app::load_cached(&store, &data_dir);
         let paint_weak = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = paint_weak.upgrade() {
@@ -45376,7 +45376,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_screenshot_block(extra.screenshot_block);
     // Apply before the first frame the user can capture:
     // FLAG_SECURE must already be on when the window shows.
-    apply_screenshot_block(extra.screenshot_block);
+    apply_screenshot_block(extra.screenshot_block || extra.app_lock_enabled);
     app.set_incognito_keyboard(extra.incognito_keyboard);
     app.set_spatial_audio(extra.spatial_audio);
     // Install the anchor view before the first keyboard
