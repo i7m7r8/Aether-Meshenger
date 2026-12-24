@@ -2135,6 +2135,7 @@ static UI_REFRESH_ARRIVAL: Mutex<Option<Uuid>> = Mutex::new(None);
 /// turn instead of one full cascade freezing the UI
 /// (accept-freeze). Producer posts during the drain
 /// widen the pending mask and ride the trailing drain.
+#[expect(clippy::too_many_lines)] // one budgeted drain; splitting hurts locality
 fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     let started = std::time::Instant::now();
     let mut mask = ui_refresh::normalize(UI_REFRESH_PENDING.swap(0, Ordering::AcqRel));
@@ -2551,19 +2552,24 @@ pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>, conversatio
     // its Accept surface; this is the unlocked counterpart.
     // The request itself stays pending in Contacts until
     // accepted or declined there.
-    if !conversation_id.is_empty() {
-        state
-            .push
-            .cancel_contact_request_notification(conversation_id);
-    }
     let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
     let Some(weak) = weak else { return };
     let state = state.clone();
+    let conversation_id = conversation_id.to_string();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             app.set_current_page(SharedString::from("contacts"));
             // refresh_contacts rebuilds pending itself.
             refresh_contacts(&app, &state);
+            // Cancel the shade copy only after the in-app
+            // pending row rendered: cancelling first could
+            // erase the only Accept surface if the UI was
+            // gone or the refresh failed.
+            if !conversation_id.is_empty() {
+                state
+                    .push
+                    .cancel_contact_request_notification(&conversation_id);
+            }
             // Crossed room row: settling/tapping the request
             // notification must repaint the redeemed room's
             // Accept row too, or it stays stale in background.
@@ -8586,6 +8592,7 @@ async fn handle_incoming_handshake(
             // install nothing, so parked frames stay parked
             // for the session this Initiate will create.
             if !own_initiate {
+                on_session_installed(state, &peer_id);
                 replay_pending_ratchet_frames(state, node, weak, frame.peer).await;
             }
             replied
@@ -8596,6 +8603,7 @@ async fn handle_incoming_handshake(
             state.clear_handshake_inflight(&peer_id);
             info!("handshake with {peer_id} complete");
             redistribute_group_keys_to_peer(state, &peer_id);
+            on_session_installed(state, &peer_id);
             replay_pending_ratchet_frames(state, node, weak, frame.peer).await;
             true
         }
@@ -11678,6 +11686,15 @@ pub fn delete_contact_and_chat(state: &AppState, peer_id: &str) -> anyhow::Resul
     // slice4: contact removal tombstone (merge CRDT) so a
     // stale own-device sync cannot resurrect the contact.
     trust_gate_app::note_contact_removed_peer(state, peer_id);
+    // Forget the contact book too (all identity keys):
+    // a surviving Accepted/PendingOutgoing row replayed
+    // the old request pair on re-add and no Accept ever
+    // surfaced again (re-request wedge).
+    contact_presence::forget_contact_book_identity(state, peer_id);
+    // Delete-while-blocked must be recoverable: clear the
+    // trust ban/cutoffs too, or re-add is discarded
+    // forever with no unblock surface left.
+    trust_gate_app::note_unblocked(state, peer_id);
     first_contact_app::clear_verified_invite_bundle(peer_id);
     state.store.delete_contact(peer_id)?;
     for conversation in state.store.list_conversations()? {
@@ -11704,27 +11721,51 @@ pub fn delete_contact_and_chat(state: &AppState, peer_id: &str) -> anyhow::Resul
 /// Returns an error when the contact does not exist or the store fails.
 pub fn set_contact_blocked(state: &AppState, peer_id: &str, blocked: bool) -> anyhow::Result<()> {
     let Some(mut contact) = state.store.get_contact(peer_id)? else {
-        anyhow::bail!("no such contact");
+        if blocked {
+            anyhow::bail!("no such contact");
+        }
+        // Book/trust-only blocked identity (contact row
+        // deleted): unblock still forgets + clears
+        // cutoffs, or it is unrecoverable in the UI.
+        contact_presence::forget_contact_book_identity(state, peer_id);
+        trust_gate_app::note_unblocked(state, peer_id);
+        linked_devices_app::sync_trust_to_own_devices(state);
+        refresh_inbound_trust_cache(state);
+        return Ok(());
     };
     contact.blocked = blocked;
     state.store.put_contact(&contact)?;
     // Block/unblock is per identity: mirror it into the
     // contact book and sync to own linked devices, so the
     // tablet does not keep accepting a blocked peer.
-    if let Ok(mut book) = state.contact_book.lock() {
-        if blocked {
+    if blocked {
+        if let Ok(mut book) = state.contact_book.lock() {
             let _ = book.block(&state.local_peer_id, peer_id);
-        } else if let Some(mut entry) = book.get(peer_id).cloned() {
-            // Unblock forgets locally; the synced form is a
-            // declined entry (fresh request allowed, row
-            // unblocked everywhere) because a deletion
-            // cannot travel as an entry.
-            entry.state = aether_messaging::contact::ContactState::Declined;
-            entry.updated_millis = now_millis();
-            book.apply_synced_entry(entry);
+        }
+        contact_presence::save_contact_book(state);
+    } else {
+        // Unblock forgets the book entry (all identity
+        // keys) and clears the trust cutoffs below: the
+        // old Declined-same-id rewrite permanently
+        // suppressed the sender's still-pending request.
+        // Own devices still get a Declined synced entry
+        // (a deletion cannot travel as an entry) so their
+        // row unblocks too.
+        let synced = state
+            .contact_book
+            .lock()
+            .ok()
+            .and_then(|book| book.get(peer_id).cloned())
+            .map(|mut entry| {
+                entry.state = aether_messaging::contact::ContactState::Declined;
+                entry.updated_millis = now_millis();
+                entry
+            });
+        contact_presence::forget_contact_book_identity(state, peer_id);
+        if let Some(entry) = synced {
+            linked_devices_app::sync_contact_entry_to_own_devices(state, entry);
         }
     }
-    contact_presence::save_contact_book(state);
     if blocked {
         trust_gate_app::note_blocked(state, peer_id);
     } else {
@@ -16907,6 +16948,29 @@ pub(crate) fn queue_flush_after_accept(state: &AppState, peer_id: &str, conversa
     let _ = state
         .node_tx
         .try_send(NodeRequest::ForceRetryQueued { conversation_id });
+}
+
+/// Session just installed (either handshake outcome):
+/// flush queued direct messages now instead of waiting
+/// for the periodic retry — accept-time flush fires
+/// pre-session and the heal bridge throttles, so a
+/// queued "Hello" sat waiting after the session landed.
+pub(crate) fn on_session_installed(state: &AppState, peer_id: &str) {
+    let canonical = state.session.canonical_identity(peer_id);
+    let conversation_id = state.store.list_conversations().ok().and_then(|rows| {
+        rows.into_iter()
+            .find(|row| {
+                row.kind == "direct"
+                    && row
+                        .members
+                        .iter()
+                        .any(|member| member == peer_id || member == &canonical)
+            })
+            .and_then(|row| Uuid::parse_str(&row.id).ok())
+    });
+    if let Some(conversation_id) = conversation_id {
+        queue_flush_after_accept(state, peer_id, conversation_id);
+    }
 }
 
 pub(crate) fn send_text_to_conversation(
@@ -36358,7 +36422,13 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     if let Some(room) = &room_invite {
         ephemeral_room_app::send_redeem(state, &peer_id, conversation_id, room);
     }
-    contact_presence::request_contact(state, &peer_id, conversation_id);
+    if existing.is_some() {
+        // Explicit re-add: rotate a pending request id so
+        // a silent decline on their side cannot wedge it.
+        contact_presence::request_contact_explicit_readd(state, &peer_id, conversation_id);
+    } else {
+        contact_presence::request_contact(state, &peer_id, conversation_id);
+    }
     // The address is recorded above, so the handshake (and the
     // identity exchange that precedes it) can start now. A
     // failure here is not an add failure: the contact and the
@@ -44519,6 +44589,36 @@ fn wire_trust_ui(app: &AppWindow, state: &Arc<AppState>) {
             app.set_trust_blocked_rows(to_model(blocked));
             app.set_trust_revoked_rows(to_model(revoked));
             app.set_trust_overview_visible(true);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_unblock_contact(move |peer_id| {
+        let peer_id = peer_id.to_string();
+        match set_contact_blocked(&state_clone, &peer_id, false) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    let bn = is_bn(&state_clone);
+                    let (overview, blocked, revoked) = trust_gate_app::overview(&state_clone, bn);
+                    let to_model = |rows: Vec<trust_gate_app::TrustOverviewRow>| {
+                        ModelRc::new(VecModel::from(
+                            rows.into_iter()
+                                .map(|row| TrustRowItem {
+                                    label: SharedString::from(row.label),
+                                    detail: SharedString::from(row.detail),
+                                })
+                                .collect::<Vec<_>>(),
+                        ))
+                    };
+                    app.set_trust_overview_rows(to_model(overview));
+                    app.set_trust_blocked_rows(to_model(blocked));
+                    app.set_trust_revoked_rows(to_model(revoked));
+                    refresh_chats(&app, &state_clone);
+                    ephemeral_room_app::refresh_rooms(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
         }
     });
     let weak = app.as_weak();
