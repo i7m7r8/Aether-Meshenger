@@ -142,6 +142,7 @@ public class MultiPickActivity extends Activity {
     private boolean galleryMode;
     private boolean cameraMode;
     private volatile String capturePath = "";
+    private volatile Uri captureUri;
     // Fallback candidates for this instance, in order, and
     // the one currently launched (see launchPicker).
     private List<Intent> candidates;
@@ -559,6 +560,7 @@ public class MultiPickActivity extends Activity {
                     .appendPath(dirName)
                     .appendPath(name)
                     .build();
+            captureUri = uri;
             Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
             intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
             intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -587,7 +589,21 @@ public class MultiPickActivity extends Activity {
     }
 
     /** Delete this instance's capture file (never a newer pick's). */
+    private void revokeCaptureGrant() {
+        Uri uri = captureUri;
+        captureUri = null;
+        if (uri != null) {
+            try {
+                revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (RuntimeException ignored) {
+                // Grant already gone; deletion still proceeds.
+            }
+        }
+    }
+
     private void deleteCaptureFile() {
+        revokeCaptureGrant();
         if (capturePath.isEmpty()) {
             return;
         }
@@ -619,6 +635,7 @@ public class MultiPickActivity extends Activity {
                     terminalMillis = System.currentTimeMillis();
                 }
             }
+            revokeCaptureGrant();
         } else if (resultCode == RESULT_OK) {
             deleteCaptureFile();
             fail("the camera returned no photo; please try again", pickGeneration);

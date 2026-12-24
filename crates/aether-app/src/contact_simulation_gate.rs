@@ -733,13 +733,28 @@ fn keeper_respond_for(instance: &Instance, peer_id: &str) -> bool {
 }
 
 fn deposit_processed(instance: &Instance, deposit_id_hex: &str) -> bool {
-    instance
+    // Production records consumed deposits in the v2 list
+    // (objects with an `id` field) and clears the legacy
+    // tuple list in the same batch; check both.
+    let v2 = instance
+        .state
+        .store
+        .get_app_state::<Vec<serde_json::Value>>("first_contact_processed_v2")
+        .ok()
+        .flatten()
+        .is_some_and(|processed| {
+            processed.iter().any(|entry| {
+                entry.get("id").and_then(serde_json::Value::as_str) == Some(deposit_id_hex)
+            })
+        });
+    let legacy = instance
         .state
         .store
         .get_app_state::<Vec<(String, u64)>>("first_contact_processed")
         .ok()
         .flatten()
-        .is_some_and(|processed| processed.iter().any(|(id, _)| id == deposit_id_hex))
+        .is_some_and(|processed| processed.iter().any(|(id, _)| id == deposit_id_hex));
+    v2 || legacy
 }
 
 /// One recipient round (inbox ingest first) + assertions

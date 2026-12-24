@@ -1023,8 +1023,9 @@ fn redeemer_contact_entry(
 /// Never shows a token or token hash.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
-    static ROOM_REPAIR_CLAIMS: std::sync::Mutex<std::collections::HashMap<String, u64>> =
-        std::sync::Mutex::new(std::collections::HashMap::new());
+    static ROOM_REPAIR_CLAIMS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let now = now_millis();
     // Snapshot first: the contact-book join below must not
     // run under the room-book lock.

@@ -40448,6 +40448,17 @@ fn start_call_with_kind(
     // A denial falls through to the readiness gate, whose
     // error names the Settings repair path.
     let _ = crate::android::wait_for_call_permissions(kind == MediaKind::Video);
+    // Claim the call foreground service now, while the app
+    // is still foreground from the call tap (same ordering
+    // as answering): microphone/camera FGS types are
+    // while-in-use, and claiming only after session/media
+    // setup + offer send meant backgrounding during those
+    // waits opened the mic with no microphone FGS held and
+    // the late claim was refused. The post-offer start
+    // re-claims/upgrades the same service.
+    #[cfg(target_os = "android")]
+    let claimed_call_service = call_permissions_granted_for_kind(kind)
+        && crate::android::start_call_service(kind == MediaKind::Video);
     // A new call resets the duration clock: the previous call's
     // connect time must never time this one (the clock itself
     // only starts again at ICE Connected — see
@@ -40576,6 +40587,10 @@ fn start_call_with_kind(
             call_diagnostics_app::FailureStage::BlockedPreflight,
             Some(message.clone()),
         );
+        #[cfg(target_os = "android")]
+        if claimed_call_service {
+            let _ = crate::android::stop_call_service();
+        }
         return Err(message);
     }
     // Pre-gathered ICE: a warm entry for this peer+kind
