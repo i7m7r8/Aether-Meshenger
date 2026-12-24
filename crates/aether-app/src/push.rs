@@ -1229,7 +1229,6 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
 
 /// Handle one distributor event, on the runtime.
 #[cfg(target_os = "android")]
-#[expect(clippy::too_many_lines)]
 async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
     // GMS events carry no UnifiedPush connection token (Play
     // services is authenticated by the c2dm SEND signature

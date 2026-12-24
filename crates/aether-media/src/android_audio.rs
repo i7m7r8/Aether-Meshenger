@@ -586,7 +586,6 @@ impl RawStream {
 /// Open one stream through the raw builder with the voice-
 /// communication configuration (dlsym setters when the
 /// platform has them), then read back what was granted.
-#[expect(clippy::too_many_lines)]
 fn open_raw_stream(
     direction: i32,
     sample_rate: Option<i32>,
@@ -1074,7 +1073,6 @@ impl AndroidMic {
 }
 
 impl MicSource for AndroidMic {
-    #[expect(clippy::too_many_lines)]
     fn capture_frame(&mut self) -> Result<Vec<i16>> {
         // slice7: route selection changed the preferred
         // device: reopen (same ladder rung) so the mic
@@ -1270,7 +1268,6 @@ impl AndroidSpeaker {
 }
 
 impl SpeakerSink for AndroidSpeaker {
-    #[expect(clippy::too_many_lines)]
     fn play_pcm(&self, samples: &[i16]) -> Result<()> {
         if samples.is_empty() {
             return Ok(());

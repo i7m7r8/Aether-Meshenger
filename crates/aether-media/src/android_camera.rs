@@ -1083,7 +1083,6 @@ impl AndroidCamera {
     /// was still live and freed the outputs after the device was
     /// closed, which could leave the HAL holding a half-torn-down
     /// session and make the next open fail.
-    #[expect(clippy::too_many_lines)]
     fn teardown(&mut self) {
         // Watchdog epochs belong to the stream being torn
         // down; a restart must not inherit a stale
@@ -1251,6 +1250,7 @@ impl AndroidCamera {
 }
 
 impl VideoCapture for AndroidCamera {
+    #[expect(clippy::too_many_lines)]
     fn start(&mut self, width: u32, height: u32, _fps: u32) -> Result<(), CaptureError> {
         if self.poisoned {
             return Err(CaptureError::Unavailable(

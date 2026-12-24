@@ -7469,7 +7469,8 @@ pub struct GroupCallUiState {
     pub local_joined_millis: u64,
     pub host_id: String,
     pub local_id: String,
-    /// `SFrame` media key held for this session.
+    /// Pipeline `SFrame` sealing actually armed (media
+    /// key held and arm accepted), not merely key-held.
     pub sframe_armed: bool,
     // slice6: moderation/presence/transport snapshot.
     /// Local participant may issue moderation orders.
@@ -7546,9 +7547,21 @@ impl GroupCallUiState {
 /// callers must not hold it across pipeline/UI calls.
 #[must_use]
 pub fn group_call_ui_state(state: &AppState) -> Option<GroupCallUiState> {
+    // Pipeline first, manager second: never hold both.
+    // UI may claim SFrame armed only when the pipeline
+    // actually armed it — a held media key whose arm was
+    // refused (direct-mode pipeline, stale epoch, bad
+    // authorship config) must not read as sealed.
+    let pipeline_armed = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|pipeline| pipeline.sframe_armed()))
+        .unwrap_or(false);
     let manager = state.group_call.lock().ok()?;
     let session = manager.session()?;
-    let mut snapshot = GroupCallUiState::from_session(session, manager.media_key().is_some())?;
+    let mut snapshot =
+        GroupCallUiState::from_session(session, pipeline_armed && manager.media_key().is_some())?;
     snapshot.epoch_rotation_pending = manager.epoch_rotation_pending();
     Some(snapshot)
 }
@@ -7614,8 +7627,17 @@ pub fn broadcast_local_screen_share(state: &Arc<AppState>, sharing: bool) -> boo
 /// security status line: the E2E group-media claim is
 /// allowed only while a key for the live session is held.
 pub fn group_call_security_facts(state: &AppState) -> (bool, bool) {
+    let pipeline_armed = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|pipeline| pipeline.sframe_armed()))
+        .unwrap_or(false);
     state.group_call.lock().map_or((false, false), |manager| {
-        (manager.is_active(), manager.media_key().is_some())
+        (
+            manager.is_active(),
+            pipeline_armed && manager.media_key().is_some(),
+        )
     })
 }
 
