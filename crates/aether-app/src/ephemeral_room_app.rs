@@ -804,8 +804,14 @@ fn handle_frame_inner(
     peer: &str,
     custom: &CustomFrame,
 ) -> RedeemConsumption {
-    let Ok(Some(frame)) = EphemeralRoomRedeemFrame::from_custom_frame(custom) else {
-        return RedeemConsumption::NotRedeem;
+    let frame = match EphemeralRoomRedeemFrame::from_custom_frame(custom) {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return RedeemConsumption::NotRedeem,
+        // Our kind, malformed token: sealed bytes immutable, retry cannot heal.
+        Err(e) => {
+            warn!("ephemeral room redeem from {peer} malformed: {e}");
+            return RedeemConsumption::TerminalRejected;
+        }
     };
     // Alias-aware idempotent re-redeem: the first burn may
     // have recorded a device id, this retransmit may name
@@ -863,6 +869,7 @@ fn handle_frame_inner(
             match reason {
                 "room revoked"
                 | "room expired"
+                | "wrong token"
                 | "room already redeemed"
                 | "room consent expired" => RedeemConsumption::TerminalRejected,
                 // "unknown room" (book load/restore race) and

@@ -182,7 +182,6 @@ impl GmsKeys {
         decrypt_webpush(
             &secret_from_b64url(&self.subscription_private, "subscription private key").ok()?,
             &URL_SAFE_NO_PAD.decode(&*self.auth_secret).ok()?,
-            body,
         )
     }
 }
@@ -424,7 +423,6 @@ impl GmsSender {
             .collect();
         Err(PushError::Rejected {
             status: status.as_u16(),
-            body: body_text,
         })
     }
 }

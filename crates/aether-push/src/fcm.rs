@@ -243,11 +243,8 @@ impl FcmSender {
                 .unwrap_or_default()
                 .to_string());
         }
-        let body_text = response.text().await.unwrap_or_default();
-        let body_text: String = body_text.chars().take(500).collect();
         Err(PushError::Rejected {
             status: status.as_u16(),
-            body: body_text,
         })
     }
 }
@@ -420,16 +417,8 @@ impl FcmServiceAccount {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let body: String = response
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(500)
-                .collect();
             return Err(PushError::Rejected {
                 status: status.as_u16(),
-                body,
             });
         }
         let value: serde_json::Value = response.json().await?;

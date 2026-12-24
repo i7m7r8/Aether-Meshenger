@@ -135,14 +135,12 @@ pub enum PushError {
     InvalidEndpoint(String),
     /// The HTTP request to a distributor / FCM failed.
     #[error("push HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     /// The push service rejected the request (non-2xx).
-    #[error("push service rejected the request (HTTP {status}): {body}")]
+    #[error("push service rejected the request (HTTP {status})")]
     Rejected {
         /// HTTP status code.
         status: u16,
-        /// Response body, truncated for logging.
-        body: String,
     },
     /// An FCM operation needs the Firebase Messaging SDK, which
     /// this build cannot package (see [`FCM_GAP`]).
@@ -162,4 +160,11 @@ pub enum PushError {
     /// The push state file could not be parsed.
     #[error("push state file is not valid JSON: {0}")]
     InvalidState(#[from] serde_json::Error),
+}
+
+impl From<reqwest::Error> for PushError {
+    fn from(error: reqwest::Error) -> Self {
+        // reqwest Display embeds request URL: GMS token / UP capability. Never log it.
+        Self::Http(error.without_url())
+    }
 }

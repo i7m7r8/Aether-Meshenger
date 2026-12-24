@@ -484,6 +484,7 @@ fn drop_counts_token(fc: &FirstContactState) -> String {
     }
 }
 
+/// Scrubbed at source: raw epoch never emitted; age carries staleness.
 pub(crate) fn inbox_poll_ledger_line() -> String {
     let fc = global_fc();
     let now = now_millis();
@@ -491,10 +492,9 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} finished_ms={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={}",
+        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
-        finished,
         fc.inbox_last_found.load(Ordering::SeqCst),
         fc.inbox_last_not_found.load(Ordering::SeqCst),
         fc.inbox_last_invalid.load(Ordering::SeqCst),

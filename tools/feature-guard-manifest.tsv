@@ -313,7 +313,7 @@ crates/aether-push/src/embedded.rs	232
 crates/aether-push/src/endpoint.rs	380
 crates/aether-push/src/fcm.rs	353
 crates/aether-push/src/gms.rs	242
-crates/aether-push/src/lib.rs	67
+crates/aether-push/src/lib.rs	85
 crates/aether-push/src/notifier.rs	282
 crates/aether-push/src/ringtone.rs	108
 crates/aether-push/src/rotation.rs	195

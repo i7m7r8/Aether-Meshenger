@@ -387,11 +387,8 @@ impl UnifiedPushSender {
         if status.is_success() {
             return Ok(());
         }
-        let body = response.text().await.unwrap_or_default();
-        let body: String = body.chars().take(200).collect();
         Err(PushError::Rejected {
             status: status.as_u16(),
-            body,
         })
     }
 }
