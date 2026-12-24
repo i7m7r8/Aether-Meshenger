@@ -390,10 +390,7 @@ impl EphemeralRoomBook {
                 // Idempotent for the same authenticated peer
                 // with the same token: retransmits re-surface
                 // Accept instead of being silently rejected.
-                if record
-                    .redeemed_by
-                    .as_deref()
-                    .is_some_and(|recorded| same_peer(recorded))
+                if record.redeemed_by.as_deref().is_some_and(same_peer)
                     && token_hash(token) == record.token_hash
                 {
                     // Normalise to the caller's current
