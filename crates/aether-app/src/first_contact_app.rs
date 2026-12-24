@@ -847,6 +847,7 @@ fn note_known_membership(
 /// or a just-completed Respond (`respond_recent`) proves
 /// the session is live, so neither bypass may create a
 /// redundant Initiate that overwrites the Respond's slot.
+#[expect(clippy::fn_params_excessive_bools)] // truth-table inputs, unit-tested exhaustively
 fn deposit_session_skip(
     has_session: bool,
     pending_outgoing: bool,
