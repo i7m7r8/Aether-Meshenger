@@ -2176,6 +2176,7 @@ export component AppWindow inherits Window {
     callback clear-reply();
     callback pick-media();
     callback pick-gallery();
+    callback pick-camera();
     callback send-media-caption(string);
     callback cancel-media-caption();
     callback replace-media-caption(string);
@@ -6535,10 +6536,22 @@ export component AppWindow inherits Window {
                     if mode-normal && attach-open: VerticalLayout { // slice11
                         spacing: 6px;
                         // Signal attach sheet primary row:
-                        // Gallery / File / Contact / Location,
-                        // big rounded-square icon + label below.
+                        // Camera / Gallery / File / Contact /
+                        // Location, big rounded-square icon +
+                        // label below.
                         HorizontalLayout {
                             spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1; height: 92px; background: transparent; min-width: 0px;
+                                VerticalLayout { spacing: 6px; alignment: center; cross-axis-alignment: center;
+                                    Rectangle { width: 56px; height: 56px; background: col-btn; border-radius: 16px; Icon { name: "camera"; size: 26px; tint: col-text; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; } }
+                                    Text { text: S.attach-camera; font-size: 13px * Theme.font-scale; color: col-text; horizontal-alignment: center; overflow: elide; }
+                                }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.attach-camera;
+                                    accessible-action-default => { attach-open = false; root.pick-camera(); } clicked => { attach-open = false; root.pick-camera(); } }
+                            }
                             Rectangle {
                                 horizontal-stretch: 1; height: 92px; background: transparent; min-width: 0px;
                                 VerticalLayout { spacing: 6px; alignment: center; cross-axis-alignment: center;
@@ -6757,7 +6770,7 @@ export component AppWindow inherits Window {
                                 TouchArea { x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px);
                                     accessible-role: button;
                                     accessible-label: S.a11y-camera;
-                                    accessible-action-default => { root.pick-gallery(); } clicked => { root.pick-gallery(); } }
+                                    accessible-action-default => { root.pick-camera(); } clicked => { root.pick-camera(); } }
                             }
                             if !composer-sendable && !voice-recording: Rectangle {
                                 width: 48px; height: 48px; x: parent.width - 48px; /* slice15 */ y: parent.height - 48px; background: transparent;
