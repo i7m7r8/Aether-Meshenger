@@ -202,6 +202,27 @@ fn presence_save_due_at(
         || now - last_save_millis >= 60_000
 }
 
+/// Whether a recorded heartbeat changes anything the UI
+/// renders. A repeat online/away beat only advances the
+/// freshness window — the badge, label and header are
+/// identical, so posting `patch_chat_presence` would make
+/// the UI thread re-derive the badge (trust/safety books,
+/// notes blob) and decrypt the whole conversation list
+/// just to discover nothing changed, once per peer per
+/// 15 s beat. Expiry is not lost: the 30 s patch-all
+/// cadence repaints a peer whose beats stop, and a note
+/// change patches through its own frame. Last-seen is
+/// bucketed to the minute, the finest grain its label
+/// renders.
+fn presence_repaint_due(previous: PresenceStatus, current: PresenceStatus) -> bool {
+    match (previous, current) {
+        (PresenceStatus::LastSeen(before), PresenceStatus::LastSeen(after)) => {
+            before / 60_000 != after / 60_000
+        }
+        _ => previous != current,
+    }
+}
+
 fn save_presence(state: &AppState) {
     if let Ok(tracker) = state.presence_tracker.lock() {
         let _ = save_record(
@@ -429,11 +450,18 @@ pub fn presence_badges(
     state: &AppState,
     peer_ids: &[String],
 ) -> HashMap<String, Option<PresenceBadge>> {
+    // Trust gate for every row from one snapshot, not a
+    // book reload per peer inside eligibility.
+    let gates = crate::trust_gate_app::gates_open(state, peer_ids);
     let mut eligible: HashMap<&str, bool> = HashMap::new();
     for peer_id in peer_ids {
-        eligible
-            .entry(peer_id.as_str())
-            .or_insert_with(|| peer_presence_eligible(state, peer_id));
+        eligible.entry(peer_id.as_str()).or_insert_with(|| {
+            peer_presence_eligible_with_gate(
+                state,
+                peer_id,
+                gates.get(peer_id).copied().unwrap_or(false),
+            )
+        });
     }
     let visible: Vec<(&str, bool)> = eligible.iter().map(|(id, e)| (*id, *e)).collect();
     let Some(snapshot) = PresenceSnapshot::load(state, &visible) else {
@@ -591,7 +619,15 @@ fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
 /// pending window (and forever if the accept was lost).
 /// Pending-incoming / declined / blocked / unknown stay gated.
 pub(crate) fn peer_presence_eligible(state: &AppState, peer_id: &str) -> bool {
-    if !crate::trust_gate_app::gate_open(state, peer_id) {
+    peer_presence_eligible_with_gate(
+        state,
+        peer_id,
+        crate::trust_gate_app::gate_open(state, peer_id),
+    )
+}
+
+fn peer_presence_eligible_with_gate(state: &AppState, peer_id: &str, gate_open: bool) -> bool {
+    if !gate_open {
         return false;
     }
     if peer_is_accepted_contact(state, peer_id) {
@@ -849,7 +885,7 @@ fn recover_request_frame(
         .ok()
         .and_then(|book| book.state(peer_id).or_else(|| book.state(canonical)));
     match book_state {
-        Some(ContactState::PendingOutgoing) => {
+        Some((ContactState::PendingOutgoing, _)) => {
             let frame = state.contact_book.lock().ok().and_then(|mut book| {
                 book.request(&state.local_peer_id, peer_id, Some(display_name), None)
                     .ok()
@@ -1554,20 +1590,88 @@ fn book_is_accepted(state: &AppState, peer_id: &str) -> bool {
     })
 }
 
-fn load_accept_resend_schedule(store: &aether_store::Store) -> HashMap<String, AcceptResend> {
-    store
-        .get_app_state(APP_STATE_ACCEPT_RESEND_SCHEDULE)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+/// In-memory copy of the persisted accept-resend
+/// schedule, keyed on `(store instance, app-state
+/// generation)`. Every schedule path used to decrypt the
+/// blob from the encrypted store on every call — the
+/// retransmit tick alone loaded it twice (due-round step
+/// + watcher re-arm), and the accept tail re-loaded it
+/// just to find the entry the transition had armed. The
+/// persisted blob stays the source of truth across
+/// restarts; this only skips re-decrypting it while
+/// nothing has written app-state since. Any app-state
+/// write through the store (a direct put of this key, a
+/// backup restore, an unrelated book) bumps the
+/// generation and invalidates the entry, and a reopened
+/// store is a new instance, so a stale schedule can
+/// never be served — or saved back over a newer one.
+/// All schedule load/modify/save paths already serialise
+/// on [`accept_resend_lock`]; the cache lock only guards
+/// the slot itself and is never held across a store read.
+static ACCEPT_RESEND_CACHE: std::sync::Mutex<Option<(u64, u64, HashMap<String, AcceptResend>)>> =
+    std::sync::Mutex::new(None);
+
+fn accept_resend_cache()
+-> std::sync::MutexGuard<'static, Option<(u64, u64, HashMap<String, AcceptResend>)>> {
+    ACCEPT_RESEND_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn save_accept_resend_schedule(
+/// Tag the cache with `schedule` as of the store's
+/// current generation. Callers that just persisted the
+/// schedule (single put or the accept batch) use this so
+/// the next load hits instead of re-decrypting.
+fn cache_accept_resend_schedule(
     store: &aether_store::Store,
     schedule: &HashMap<String, AcceptResend>,
 ) {
-    if let Err(e) = store.put_app_state(APP_STATE_ACCEPT_RESEND_SCHEDULE, schedule) {
-        warn!("could not save accept resend schedule: {e}");
+    *accept_resend_cache() = Some((
+        store.instance_id(),
+        store.app_state_generation(),
+        schedule.clone(),
+    ));
+}
+
+fn load_accept_resend_schedule(store: &aether_store::Store) -> HashMap<String, AcceptResend> {
+    // Capture the generation BEFORE reading: a write that
+    // lands during the read bumps it, so the entry cached
+    // below is tagged stale and the next load re-reads
+    // instead of serving a schedule that predates it.
+    let key = (store.instance_id(), store.app_state_generation());
+    if let Some((instance, generation, schedule)) = &*accept_resend_cache()
+        && (*instance, *generation) == key
+    {
+        return schedule.clone();
+    }
+    let schedule: HashMap<String, AcceptResend> = store
+        .get_app_state(APP_STATE_ACCEPT_RESEND_SCHEDULE)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    *accept_resend_cache() = Some((key.0, key.1, schedule.clone()));
+    schedule
+}
+
+/// Persist the schedule and refresh the cache to the
+/// post-write generation. Returns whether the write
+/// landed; on failure the cache is dropped so the next
+/// load re-reads the persisted truth instead of serving
+/// a schedule that never reached disk.
+fn save_accept_resend_schedule(
+    store: &aether_store::Store,
+    schedule: &HashMap<String, AcceptResend>,
+) -> bool {
+    match store.put_app_state(APP_STATE_ACCEPT_RESEND_SCHEDULE, schedule) {
+        Ok(()) => {
+            cache_accept_resend_schedule(store, schedule);
+            true
+        }
+        Err(e) => {
+            warn!("could not save accept resend schedule: {e}");
+            *accept_resend_cache() = None;
+            false
+        }
     }
 }
 
@@ -2137,6 +2241,121 @@ pub(crate) fn spawn_contact_frame_watcher(
     });
 }
 
+/// Whether a room was issued after the decline that
+/// settled this peer (`updated_millis` is stamped by
+/// decline). Strictly after: a room created in the same
+/// millisecond as the decline cannot be proven fresh
+/// consent, so the decline stands. Pure for tests.
+pub(crate) fn room_issued_after_decline(room_created_millis: u64, declined_millis: u64) -> bool {
+    room_created_millis > declined_millis
+}
+
+/// Effective contact entry for a room redeemer across every
+/// book key of one identity. Entries are
+/// `(is_canonical_key, state, updated_millis,
+/// conversation_id)`. Checking only `[canonical, raw]` left
+/// a decline/block recorded under a sibling-device alias
+/// key invisible: a pre-decline room replay then resurfaced
+/// Accept beside the settled alias entry, and an alias
+/// `PendingIncoming` row showed no Accept at all.
+/// Precedence: canonical Accepted/Blocked, then any
+/// Blocked, then any Declined stamped at/after this room
+/// was issued (replay of the declined invite — beats a
+/// stale pending entry under another key), then pending
+/// (canonical first, incoming before outgoing), then any
+/// Accepted, then the freshest Declined (a room issued
+/// after it is fresh consent and surfaces). Pure for tests.
+pub(crate) fn room_redeem_effective_entry(
+    entries: &[(bool, ContactState, u64, Uuid)],
+    room_created_millis: u64,
+) -> Option<(ContactState, u64, Uuid)> {
+    let pick = |want: &dyn Fn(&(bool, ContactState, u64, Uuid)) -> bool| {
+        entries
+            .iter()
+            .filter(|entry| want(entry))
+            .max_by_key(|entry| entry.2)
+            .map(|entry| (entry.1, entry.2, entry.3))
+    };
+    pick(&|entry| entry.0 && matches!(entry.1, ContactState::Accepted | ContactState::Blocked))
+        .or_else(|| pick(&|entry| entry.1 == ContactState::Blocked))
+        .or_else(|| {
+            pick(&|entry| {
+                entry.1 == ContactState::Declined
+                    && !room_issued_after_decline(room_created_millis, entry.2)
+            })
+        })
+        .or_else(|| {
+            pick(&|entry| entry.0 && entry.1 == ContactState::PendingIncoming)
+                .or_else(|| pick(&|entry| entry.0 && entry.1 == ContactState::PendingOutgoing))
+                .or_else(|| pick(&|entry| entry.1 == ContactState::PendingIncoming))
+                .or_else(|| pick(&|entry| entry.1 == ContactState::PendingOutgoing))
+        })
+        .or_else(|| pick(&|entry| entry.1 == ContactState::Accepted))
+        .or_else(|| pick(&|entry| entry.1 == ContactState::Declined))
+}
+
+/// Snapshot every book entry belonging to `peer`'s identity
+/// (canonical key, the raw key, and any sibling-device
+/// alias key learned since ingest) as
+/// [`room_redeem_effective_entry`] input. The alias scan
+/// runs after the book lock drops: `canonical_identity`
+/// takes the session lock, never the book lock.
+fn room_redeemer_entries(
+    state: &AppState,
+    peer: &str,
+    canonical: &str,
+) -> Vec<(bool, ContactState, u64, Uuid)> {
+    let snapshot: Vec<(String, ContactState, u64, Uuid)> = state.contact_book.lock().map_or_else(
+        |_| Vec::new(),
+        |book| {
+            book.keys()
+                .into_iter()
+                .filter_map(|key| {
+                    book.get(&key).map(|entry| {
+                        (
+                            key,
+                            entry.state,
+                            entry.updated_millis,
+                            entry.conversation_id,
+                        )
+                    })
+                })
+                .collect()
+        },
+    );
+    snapshot
+        .into_iter()
+        .filter(|(key, ..)| {
+            key == canonical || key == peer || state.session.canonical_identity(key) == canonical
+        })
+        .map(|(key, entry_state, updated_millis, conversation_id)| {
+            (
+                key == canonical,
+                entry_state,
+                updated_millis,
+                conversation_id,
+            )
+        })
+        .collect()
+}
+
+/// Effective `(state, updated_millis)` for a room redeemer
+/// (see [`room_redeem_effective_entry`]); shared by the
+/// redeem surface and the rooms-list repair/row join so
+/// they can never disagree about a decline.
+pub(crate) fn room_redeemer_entry(
+    state: &AppState,
+    peer: &str,
+    room_created_millis: u64,
+) -> Option<(ContactState, u64)> {
+    let canonical = state.session.canonical_identity(peer);
+    room_redeem_effective_entry(
+        &room_redeemer_entries(state, peer, &canonical),
+        room_created_millis,
+    )
+    .map(|(entry_state, updated_millis, _)| (entry_state, updated_millis))
+}
+
 /// Room redeem surface: a redeemed one-time room is proof
 /// the scanner holds our invite, but redeem alone created
 /// no `PendingIncoming`, no notification and no Accept
@@ -2144,7 +2363,12 @@ pub(crate) fn spawn_contact_frame_watcher(
 /// the request transition through the exact contact-outcome
 /// path (book, notification with Accept/Decline, pending UI,
 /// conversation row) unless already accepted/pending/
-/// declined/blocked. The synthesised ids are fresh: the
+/// blocked, or declined by a decision newer than this
+/// room. A room issued *after* the decline is the
+/// issuer's fresh consent (they created a new QR), so it
+/// surfaces again; a room issued before the decline is a
+/// replay/retransmit of the declined invite and stays
+/// declined. The synthesised ids are fresh: the
 /// redeem frame carries no request pair, so our Accept
 /// echoes them and the scanner crossed-binds it to their
 /// real pair via their redeem-peer record
@@ -2159,33 +2383,36 @@ pub fn surface_room_redeem_request(
     weak: Option<&Weak<AppWindow>>,
     peer: &str,
     pseudonym: &str,
+    room_created_millis: u64,
 ) {
     let canonical = state.session.canonical_identity(peer);
-    let existing = state
-        .contact_book
-        .lock()
-        .ok()
-        .and_then(|book| book.state(&canonical).or_else(|| book.state(peer)));
+    // Alias-aware: a decline/block under a sibling-device
+    // key settles this identity exactly like a canonical
+    // one (see `room_redeem_effective_entry`).
+    let existing = room_redeem_effective_entry(
+        &room_redeemer_entries(state, peer, &canonical),
+        room_created_millis,
+    );
     match existing {
-        Some(ContactState::Accepted | ContactState::Blocked | ContactState::Declined) => return,
-        Some(ContactState::PendingIncoming) => {
+        Some((ContactState::Accepted | ContactState::Blocked, _, _)) => return,
+        Some((ContactState::Declined, declined_millis, _))
+            if !room_issued_after_decline(room_created_millis, declined_millis) =>
+        {
+            return;
+        }
+        Some((ContactState::PendingIncoming, _, conversation_id)) => {
             // Already surfaced: a redeem retransmit / mailbox
             // re-delivery must not re-notify at frame rate.
             // Share the duplicate-request renotify gate
             // (15 s -> 60 s backoff) with every other
             // re-notify path for this peer.
-            if let Some(conversation_id) = state.contact_book.lock().ok().and_then(|book| {
-                book.get(&canonical)
-                    .or_else(|| book.get(peer))
-                    .map(|entry| entry.conversation_id)
-            }) && duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis())
-            {
+            if duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis()) {
                 notify_contact_request(state, &canonical, conversation_id);
             }
             refresh_ui(state, weak);
             return;
         }
-        Some(ContactState::PendingOutgoing) => {
+        Some((ContactState::PendingOutgoing, _, conversation_id)) => {
             // Crossed: we already requested the scanner and
             // their redeem proved consent, but auto-accept
             // left no Accept button (user report). Keep
@@ -2195,21 +2422,16 @@ pub fn surface_room_redeem_request(
             // `accept_redeemed_crossed`. Notify once per
             // renotify gate; no refresh here (refresh_rooms
             // repair re-enters this and would loop).
-            if let Some(conversation_id) = state.contact_book.lock().ok().and_then(|book| {
-                book.get(&canonical)
-                    .or_else(|| book.get(peer))
-                    .map(|entry| entry.conversation_id)
-            }) && duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis())
-            {
+            if duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis()) {
                 notify_contact_request(state, &canonical, conversation_id);
             }
             return;
         }
-        // A prior decline is the user's decision: a room
-        // redeem (retransmit, mailbox copy, or a second room
-        // from the same peer) must not resurrect it into a
-        // fresh PendingIncoming + notification. Blocked
-        // likewise stays (both merged into the return above).
+        // Declined with a room issued after the decline
+        // falls through: creating that fresh QR was the
+        // issuer's new consent, so the redeem surfaces a
+        // fresh PendingIncoming + notification. A room
+        // issued at/before the decline returned above.
         _ => {}
     }
     let frame = ContactFrame {
@@ -2339,6 +2561,171 @@ fn resolve_actionable_key(state: &AppState, raw: &str, canonical: &str) -> Strin
 /// When the contact book is unavailable or has no pending
 /// incoming request from this peer.
 pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
+    let transition = accept_contact_transition(state, peer_id)?;
+    accept_contact_tail(state, transition);
+    Ok(())
+}
+
+/// Shade Accept variant (freeze audit 6, shade split): the
+/// book transition + persist run synchronously on the
+/// caller's serial notification-action thread, preserving
+/// tap order against a following Decline/Open, but the
+/// heavy tail (deposit copies, frame send/watcher,
+/// presence/push fan-out, mailbox wake) runs on its own
+/// thread. Before this split the whole tail ran on the
+/// sole action thread, so every later shade action queued
+/// behind serial encrypted-store writes and fan-out, and
+/// the shade read as frozen. The tail repaints once more
+/// (coalesced) when it lands; the caller repaints right
+/// after the transition so the accepted row shows at once.
+///
+/// # Errors
+///
+/// Same as [`accept_contact`]: the transition is the only
+/// fallible part, and it stays synchronous, so a stale or
+/// unavailable request still errors to the caller.
+pub fn accept_contact_shade(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
+    let transition = accept_contact_transition(state, peer_id)?;
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        // A panicking tail must not take the repaint (or
+        // the process) with it: the transition already
+        // persisted, and the deposit/resend machinery
+        // re-drives an accepted-but-unannounced peer.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            accept_contact_tail(&state, transition);
+        }))
+        .is_err()
+        {
+            warn!("push: shade accept tail panicked; transition already persisted");
+        }
+        crate::refresh_contacts_from_notification(&state);
+    });
+    Ok(())
+}
+
+/// What the synchronous accept transition hands to the
+/// tail: the resolved book key (canonical or alias) and
+/// the accept frame to announce.
+struct AcceptTransition {
+    peer_id: String,
+    frame: ContactFrame,
+}
+
+/// Persist an accept transition's three app-state books
+/// — contact book, trust book, accept-resend schedule —
+/// in ONE `put_app_state_batch` commit. The serial form
+/// paid three fsync'd commits on the accept tap (shade
+/// Accept runs this on the sole notification-action
+/// thread) and could crash between them, leaving e.g.
+/// Accepted persisted with no resend schedule armed.
+/// Lock order is save lock → resend lock, held across
+/// the batch: the save lock keeps clone+write ordered
+/// against other contact-book saves (an older clone can
+/// never overwrite a newer save), and the resend lock
+/// keeps the schedule load-modify-write atomic against
+/// the retransmit tick. A live schedule entry is never
+/// reset (same rule as [`schedule_accept_resends`]).
+/// On any batch failure nothing was written (the batch
+/// is atomic), so fall back to the old serial writes —
+/// each piece keeps its previous failure isolation and
+/// the dirty-book retry still arms.
+fn persist_accept_transition(state: &AppState, peer_id: &str) {
+    use std::sync::atomic::Ordering;
+    let _save_guard = CONTACT_BOOK_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let book = match state.contact_book.lock().map(|book| book.clone()) {
+        Ok(book) => book,
+        Err(e) => {
+            CONTACT_BOOK_SAVE_DIRTY.store(true, Ordering::Relaxed);
+            warn!("accept persist: contact book lock poisoned: {e}; will retry book save");
+            crate::trust_gate_app::note_accepted(state, peer_id);
+            schedule_accept_resends(state, peer_id);
+            return;
+        }
+    };
+    let _resend_guard = accept_resend_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut schedule = load_accept_resend_schedule(&state.store);
+    schedule
+        .entry(peer_id.to_string())
+        .or_insert_with(|| AcceptResend::new(now_millis()));
+    let trust = crate::trust_gate_app::prepare_accepted(state, peer_id);
+    let values = (serde_json::to_value(&book), serde_json::to_value(&schedule));
+    let (Ok(book_value), Ok(schedule_value)) = values else {
+        warn!("accept persist: book/schedule serialise failed; serial fallback");
+        persist_accept_serial(state, peer_id, &book, &schedule);
+        return;
+    };
+    let mut entries = vec![
+        (APP_STATE_CONTACT_BOOK, book_value),
+        (APP_STATE_ACCEPT_RESEND_SCHEDULE, schedule_value),
+    ];
+    if let Some((key, value)) = trust {
+        entries.push((key, value));
+    }
+    match state.store.put_app_state_batch(&entries) {
+        Ok(()) => {
+            CONTACT_BOOK_SAVE_DIRTY.store(false, Ordering::Relaxed);
+            remove_legacy(&state.data_dir, LEGACY_CONTACT_BOOK_FILE);
+            if entries.len() == 2 {
+                // Trust book could not be prepared for the
+                // batch; its own write still runs.
+                crate::trust_gate_app::note_accepted(state, peer_id);
+            }
+            // Tag the cache at the post-write generation so
+            // the tail's `schedule_accept_resends` and the
+            // next tick hit it instead of re-decrypting.
+            cache_accept_resend_schedule(&state.store, &schedule);
+        }
+        Err(e) => {
+            warn!("accept persist: batch put failed ({e}); serial fallback");
+            persist_accept_serial(state, peer_id, &book, &schedule);
+        }
+    }
+}
+
+/// Serial fallback for [`persist_accept_transition`]:
+/// the pre-batch writes, in the pre-batch order, each
+/// failing independently. Caller holds the save and
+/// resend locks. The trust write is always owed here:
+/// preparing it for the batch wrote nothing.
+fn persist_accept_serial(
+    state: &AppState,
+    peer_id: &str,
+    book: &ContactBook,
+    schedule: &HashMap<String, AcceptResend>,
+) {
+    use std::sync::atomic::Ordering;
+    if save_record(
+        &state.store,
+        &state.data_dir,
+        APP_STATE_CONTACT_BOOK,
+        LEGACY_CONTACT_BOOK_FILE,
+        book,
+    ) {
+        CONTACT_BOOK_SAVE_DIRTY.store(false, Ordering::Relaxed);
+    } else {
+        CONTACT_BOOK_SAVE_DIRTY.store(true, Ordering::Relaxed);
+        warn!("contact book save failed; will retry on the retransmit tick");
+    }
+    crate::trust_gate_app::note_accepted(state, peer_id);
+    let _ = save_accept_resend_schedule(&state.store, schedule);
+}
+
+/// Fast, fallible half of accept: resolve the book key,
+/// transition the entry to Accepted, persist the book,
+/// arm the trust gate, ensure the conversation row and
+/// persist the accept-resend schedule. Everything that
+/// must survive process death or be visible to the very
+/// next repaint/action happens here; only fan-out is
+/// deferred to [`accept_contact_tail`].
+fn accept_contact_transition(
+    state: &Arc<AppState>,
+    peer_id: &str,
+) -> anyhow::Result<AcceptTransition> {
     // Slice5 in-app Accept (contact list, banner, pending
     // route and the conversation room): the book is keyed by
     // canonical identity, but a room's member row can name a
@@ -2374,12 +2761,39 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
         }
         .map_err(|e| anyhow::anyhow!("{e}"))?
     };
-    save_contact_book(state);
-    crate::trust_gate_app::note_accepted(state, peer_id);
+    // Contact book + trust book + accept-resend schedule
+    // in one batch commit (see `persist_accept_transition`).
+    // The schedule persists in the transition, not the
+    // tail: if the process dies before the tail runs, the
+    // schedule (plus the sessionless-accept deposit path)
+    // still re-drives the accept announcement.
+    persist_accept_transition(state, peer_id);
     state
         .push
         .cancel_contact_request_notification(&frame.conversation_id.to_string());
     ensure_conversation(state, &frame.conversation_id.to_string(), peer_id);
+    Ok(AcceptTransition {
+        peer_id: peer_id.to_string(),
+        frame,
+    })
+}
+
+/// Heavy, infallible half of accept: punch, session
+/// setup, deposit copies, live frame + watcher, trust
+/// cache, presence/push fan-out and the mailbox wake.
+/// Runs inline for in-app Accept (already on a worker)
+/// and on a spawned thread for shade Accept.
+fn accept_contact_tail(state: &Arc<AppState>, transition: AcceptTransition) {
+    let AcceptTransition { peer_id, frame } = transition;
+    let peer_id = peer_id.as_str();
+    // slice2: accept is live at the accept gate at once —
+    // first in the tail, before punch/deposit/send fan-out,
+    // so a shade accept's background tail cannot leave the
+    // peer Pending-gated behind deposit store work. It stays
+    // out of the fast transition: the rebuild scans contacts
+    // + trust levels, exactly the store work the split keeps
+    // off the serial notification-action thread.
+    crate::refresh_inbound_trust_cache(state);
     crate::warm_pool_app::schedule_punch(
         state,
         peer_id,
@@ -2398,23 +2812,30 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
     deposit_contact_frame_copies(state, peer_id, &frame);
     let _ = send_contact_frame(state, peer_id, &frame);
     spawn_contact_frame_watcher(state, peer_id, &frame);
-    schedule_accept_resends(state, peer_id);
-    // slice2: accept is live at the accept gate at once.
-    crate::refresh_inbound_trust_cache(state);
-    send_presence_heartbeats_to(state, &[peer_id.to_string()], current_presence_state());
-    // slice10: endpoint exchange + key-watch lease to the
-    // newly accepted contact (GMS wake keys only ever travel
-    // to accepted contacts, over the sealed session).
-    crate::push::on_contact_accepted(state, peer_id);
-    // slice10: share our presence note with the new contact.
-    share_presence_note(state, true);
+    // Shade split gap: the tail runs behind the tap, so a
+    // block/delete landing in between must not still receive
+    // presence, endpoint exchange (GMS wake keys) or our
+    // presence note. The accept frame above was the tap's
+    // own announcement; this fan-out is not. Re-check the
+    // book at fan-out time (in-app accept takes the same
+    // guard — a concurrent block wins there too).
+    if peer_is_accepted_contact(state, peer_id) {
+        send_presence_heartbeats_to(state, &[peer_id.to_string()], current_presence_state());
+        // slice10: endpoint exchange + key-watch lease to the
+        // newly accepted contact (GMS wake keys only ever travel
+        // to accepted contacts, over the sealed session).
+        crate::push::on_contact_accepted(state, peer_id);
+        // slice10: share our presence note with the new contact.
+        share_presence_note(state, true);
+    } else {
+        warn!("accept tail for {peer_id}: no longer accepted; presence/push fan-out skipped");
+    }
     // Deposits from this peer were gate-refused while
     // pending; fetch them now instead of at the next
     // cadence. Safe from any thread: the poll spawns on
     // the app runtime, not the caller's (accept runs on
     // UI/background threads with no runtime context).
     crate::dht_mailbox_app::wake_poll(state);
-    Ok(())
 }
 
 /// Decline a pending incoming request from the UI.
@@ -2424,6 +2845,42 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
 /// When the contact book is unavailable or has no pending
 /// incoming request from this peer.
 pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
+    let peer_id = decline_contact_transition(state, peer_id)?;
+    decline_contact_tail(state, &peer_id);
+    Ok(())
+}
+
+/// Shade Decline variant, same split as
+/// [`accept_contact_shade`]: transition + persist stay
+/// synchronous on the serial action thread (tap order,
+/// trust cooldown armed before any later action), the
+/// own-device sync + trust-cache refresh tail runs on
+/// its own thread and repaints (coalesced) when done.
+///
+/// # Errors
+///
+/// Same as [`decline_contact`].
+pub fn decline_contact_shade(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
+    let peer_id = decline_contact_transition(state, peer_id)?;
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decline_contact_tail(&state, &peer_id);
+        }))
+        .is_err()
+        {
+            warn!("push: shade decline tail panicked; transition already persisted");
+        }
+        crate::refresh_contacts_from_notification(&state);
+    });
+    Ok(())
+}
+
+/// Fast, fallible half of decline: resolve the book key,
+/// transition to Declined, persist, arm the trust
+/// cooldown and cancel the shade entry. Returns the
+/// resolved book key for the tail.
+fn decline_contact_transition(state: &AppState, peer_id: &str) -> anyhow::Result<String> {
     // Same dual-key resolution as `accept_contact`: Decline
     // sits beside Accept on every surface, room included.
     let canonical = state.session.canonical_identity(peer_id);
@@ -2463,10 +2920,18 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
         .push
         .cancel_contact_request_notification(&frame.conversation_id.to_string());
     let _ = frame;
-    crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
-    // slice2: decline demotes at the accept gate at once.
+    Ok(peer_id.to_string())
+}
+
+/// Infallible decline tail: sync the decline to own
+/// devices and demote at the accept gate.
+fn decline_contact_tail(state: &AppState, peer_id: &str) {
+    // slice2: decline demotes at the accept gate at once —
+    // before the own-device sync, so the background tail
+    // never leaves a declined peer Accepted-gated behind
+    // sync fan-out.
     crate::refresh_inbound_trust_cache(state);
-    Ok(())
+    crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
 }
 
 /// Bind a redeem peer's accept/decline reply to the real
@@ -2696,11 +3161,11 @@ fn handle_frame_inner(
             state: aggregated,
             ..frame
         };
-        let (recorded, save_due) =
+        let (recorded, save_due, repaint_due) =
             state
                 .presence_tracker
                 .lock()
-                .map_or((false, false), |mut tracker| {
+                .map_or((false, false, false), |mut tracker| {
                     let previous = tracker.status(&canonical, now);
                     let recorded = tracker.record(&canonical, &canonical_frame, now);
                     let current = tracker.status(&canonical, now);
@@ -2708,9 +3173,13 @@ fn handle_frame_inner(
                     // heartbeat only advances last-seen, so its
                     // encrypted-store write is throttled (below)
                     // instead of one write per peer per beat.
+                    // The repaint is gated the same way: a repeat
+                    // beat renders identically, so it must not
+                    // queue UI-thread badge/conversation work.
                     (
                         recorded,
                         recorded && presence_save_due(previous, current, now),
+                        recorded && presence_repaint_due(previous, current),
                     )
                 });
         if recorded {
@@ -2739,9 +3208,10 @@ fn handle_frame_inner(
             // Targeted: patch only this peer's presence on
             // its chat rows / the open header, and only when
             // the rendered value changed. A repeat heartbeat
-            // repaints nothing; previously every heartbeat
-            // rebuilt the chat list with its full cascade.
-            if let Some(weak) = weak {
+            // posts nothing at all (`repaint_due` gate above);
+            // previously every heartbeat queued a UI-thread
+            // badge derivation + conversation-list decrypt.
+            if repaint_due && let Some(weak) = weak {
                 let weak = weak.clone();
                 let state = state.clone();
                 let peer = canonical;
@@ -2755,8 +3225,21 @@ fn handle_frame_inner(
         return true;
     }
     // slice10: sealed presence note (privacy-gated record).
+    // A changed note is part of the rendered badge label, so
+    // it patches this peer's rows/header at once; an
+    // unchanged re-share (periodic refresh) posts nothing.
     if let Some(frame) = PresenceNoteFrame::from_custom_frame(custom) {
-        record_presence_note(state, peer, &frame);
+        if let Some(canonical) = record_presence_note(state, peer, &frame)
+            && let Some(weak) = weak
+        {
+            let weak = weak.clone();
+            let state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    patch_chat_presence(&app, &state, &canonical);
+                }
+            });
+        }
         return true;
     }
     match ContactFrame::from_custom_frame(custom) {
@@ -4269,27 +4752,36 @@ fn load_notes(state: &AppState) -> HashMap<String, StoredNote> {
 
 /// slice10: record a received note (eligible peers only,
 /// monotonic sender clock, cleared notes remove the entry).
-fn record_presence_note(state: &AppState, peer: &str, frame: &PresenceNoteFrame) {
+/// Returns the canonical peer id when the *rendered* note
+/// changed (new text, or a clear that removed a held note)
+/// and the change persisted — the caller patches that
+/// peer's presence rows. A periodic re-share of the same
+/// text only extends the TTL and returns `None`, so it
+/// queues no UI work.
+fn record_presence_note(state: &AppState, peer: &str, frame: &PresenceNoteFrame) -> Option<String> {
     if !peer_presence_eligible(state, peer) {
-        return;
+        return None;
     }
     let canonical = state.session.canonical_identity(peer);
     if frame.peer_id != peer && frame.peer_id != canonical {
         warn!("presence note from {peer} names {}; dropped", frame.peer_id);
-        return;
+        return None;
     }
     let mut notes = load_notes(state);
     if notes
         .get(&canonical)
         .is_some_and(|held| frame.sent_millis <= held.sent_millis)
     {
-        return;
+        return None;
     }
+    let rendered_changed = notes
+        .get(&canonical)
+        .map_or(!frame.note.is_empty(), |held| held.note != frame.note);
     if frame.note.is_empty() {
         notes.remove(&canonical);
     } else {
         notes.insert(
-            canonical,
+            canonical.clone(),
             StoredNote {
                 note: frame.note.clone(),
                 received_millis: now_millis(),
@@ -4299,7 +4791,9 @@ fn record_presence_note(state: &AppState, peer: &str, frame: &PresenceNoteFrame)
     }
     if let Err(e) = state.store.put_app_state(APP_STATE_PRESENCE_NOTES, &notes) {
         warn!("could not save presence notes: {e}");
+        return None;
     }
+    rendered_changed.then_some(canonical)
 }
 
 /// slice10: the note to render for a peer, privacy-gated:
@@ -5046,6 +5540,52 @@ mod tests {
     }
 
     #[test]
+    fn presence_repaint_gates_repeat_beats_only() {
+        // Repeat online/away beats render identically: no
+        // UI-thread patch is queued for them.
+        assert!(!presence_repaint_due(
+            PresenceStatus::Online,
+            PresenceStatus::Online
+        ));
+        assert!(!presence_repaint_due(
+            PresenceStatus::Away,
+            PresenceStatus::Away
+        ));
+        assert!(!presence_repaint_due(
+            PresenceStatus::Unknown,
+            PresenceStatus::Unknown
+        ));
+        // Every visible transition repaints at once.
+        assert!(presence_repaint_due(
+            PresenceStatus::Unknown,
+            PresenceStatus::Online
+        ));
+        assert!(presence_repaint_due(
+            PresenceStatus::Online,
+            PresenceStatus::Away
+        ));
+        assert!(presence_repaint_due(
+            PresenceStatus::Online,
+            PresenceStatus::LastSeen(115_000)
+        ));
+        assert!(presence_repaint_due(
+            PresenceStatus::LastSeen(115_000),
+            PresenceStatus::Online
+        ));
+        // Repeat offline frames inside one minute render
+        // the same last-seen label; crossing a minute does
+        // not.
+        assert!(!presence_repaint_due(
+            PresenceStatus::LastSeen(115_000),
+            PresenceStatus::LastSeen(119_000)
+        ));
+        assert!(presence_repaint_due(
+            PresenceStatus::LastSeen(115_000),
+            PresenceStatus::LastSeen(180_000)
+        ));
+    }
+
+    #[test]
     fn badge_is_tri_state_with_a11y_label() {
         // slice1: away is its own state (not offline-grey),
         // offline carries last-seen, unknown shows nothing.
@@ -5410,6 +5950,81 @@ mod tests {
             .lock()
             .ok()
             .and_then(|book| book.state(key))
+    }
+
+    #[test]
+    fn fresh_room_after_decline_surfaces_pre_decline_room_does_not() {
+        // Room issued after the decline stamp: issuer's
+        // fresh consent, surface. At/before: replay of the
+        // declined invite, decline stands.
+        assert!(room_issued_after_decline(501, 500));
+        assert!(!room_issued_after_decline(500, 500));
+        assert!(!room_issued_after_decline(499, 500));
+    }
+
+    #[test]
+    fn room_redeem_effective_entry_honours_alias_decline_and_block() {
+        let conv = Uuid::new_v4();
+        let entry = |canonical: bool, state: ContactState, updated_millis: u64| {
+            (canonical, state, updated_millis, conv)
+        };
+        // Decline under a sibling-device alias key, room
+        // issued before it: replay, decline stands even
+        // beside a stale canonical outgoing entry or no
+        // canonical entry at all.
+        for entries in [
+            vec![entry(false, ContactState::Declined, 500)],
+            vec![
+                entry(true, ContactState::PendingOutgoing, 400),
+                entry(false, ContactState::Declined, 500),
+            ],
+        ] {
+            assert_eq!(
+                room_redeem_effective_entry(&entries, 499).map(|e| e.0),
+                Some(ContactState::Declined)
+            );
+            // Same millisecond cannot prove fresh consent.
+            assert_eq!(
+                room_redeem_effective_entry(&entries, 500).map(|e| e.0),
+                Some(ContactState::Declined)
+            );
+        }
+        // Fresh room issued after the alias decline: the
+        // Declined entry is what surfaces (fresh consent),
+        // unless a pending entry already carries Accept.
+        let declined = [entry(false, ContactState::Declined, 500)];
+        assert_eq!(
+            room_redeem_effective_entry(&declined, 501),
+            Some((ContactState::Declined, 500, conv))
+        );
+        let pending_alias = [
+            entry(false, ContactState::Declined, 500),
+            entry(false, ContactState::PendingIncoming, 600),
+        ];
+        assert_eq!(
+            room_redeem_effective_entry(&pending_alias, 501).map(|e| e.0),
+            Some(ContactState::PendingIncoming)
+        );
+        // Alias block beats any pending entry; a fresh
+        // room never resurrects a blocked identity.
+        let blocked = [
+            entry(true, ContactState::PendingIncoming, 600),
+            entry(false, ContactState::Blocked, 500),
+        ];
+        assert_eq!(
+            room_redeem_effective_entry(&blocked, 501).map(|e| e.0),
+            Some(ContactState::Blocked)
+        );
+        // Canonical accepted settles it; no entries, none.
+        let accepted = [
+            entry(true, ContactState::Accepted, 600),
+            entry(false, ContactState::Declined, 500),
+        ];
+        assert_eq!(
+            room_redeem_effective_entry(&accepted, 501).map(|e| e.0),
+            Some(ContactState::Accepted)
+        );
+        assert_eq!(room_redeem_effective_entry(&[], 501), None);
     }
 
     #[test]

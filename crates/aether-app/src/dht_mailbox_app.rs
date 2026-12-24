@@ -101,9 +101,9 @@
 //! size is uncapped (chained segment manifests, streaming
 //! deposit), and nothing runs with DHT discovery off.
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aether_messaging::dht_mailbox::{
@@ -156,6 +156,7 @@ const APP_STATE_STORAGE_HEALTH: &str = "dht_storage_health";
 const APP_STATE_PENDING_ROTATION_DEPOSITS: &str = "dht_mailbox_pending_rotation_deposits";
 const APP_STATE_PENDING_LEAVE_DEPOSITS: &str = "dht_mailbox_pending_leave_deposits";
 const APP_STATE_PENDING_CONTACT_DEPOSITS: &str = "dht_mailbox_pending_contact_deposits";
+const APP_STATE_REFUSED_DEPOSITS: &str = "dht_mailbox_refused_deposits";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Whole fetch-round bound: per-lookup 8 s bounds do not
 /// bound the round (slot scan is peers x epochs x slots,
@@ -243,6 +244,50 @@ const BURST_WINDOW_MILLIS: u64 = 120_000;
 /// few semaphore batches; a found deposit exits early
 /// instead of waiting out the scan either way.
 const SLOT_READ_CONCURRENCY: usize = 32;
+/// Session peers scanned per fetch round. Phase 1 spawns
+/// peers x 2 epochs x 16 slots lookups; uncapped, an
+/// all-empty scan with many contacts ran minutes of
+/// 8 s-timeout batches holding `POLL_RUNNING` (wakes
+/// coalescing behind it, housekeeping starved) and the
+/// join set itself grew without bound. 8 peers is at
+/// most 256 slot reads — 8 semaphore batches — while
+/// the rotation cursor below walks the sorted peer list
+/// so every peer is scanned once per cycle instead of
+/// the same first peers winning every round. A round
+/// that finds a deposit rewinds the cursor to its window
+/// start, so the burst follow-up drains sibling deposits
+/// from the same peers before rotation moves on; an
+/// empty window advances. With 8 or fewer peers nothing
+/// changes.
+const MAILBOX_PEERS_PER_ROUND: usize = 8;
+/// Rotation start (index into the sorted session-peer
+/// list) for the next fetch round. Approximate fairness
+/// only: the peer set changing between rounds shifts
+/// indices, which can repeat or skip a peer for one
+/// cycle, never starve one — the cursor keeps advancing
+/// through whatever list exists.
+static MAILBOX_PEER_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// Take at most `cap` items starting at `cursor`
+/// (wrapping), returning the window, its start index,
+/// and the cursor for the next round. Pure for tests.
+/// `cap == 0` or an empty list scans nothing and keeps
+/// the cursor; a list no longer than `cap` is taken
+/// whole from 0 so small contact lists never rotate.
+fn peer_scan_window<T>(items: Vec<T>, cursor: usize, cap: usize) -> (Vec<T>, usize, usize) {
+    if items.is_empty() || cap == 0 {
+        return (Vec::new(), 0, cursor);
+    }
+    if items.len() <= cap {
+        return (items, 0, 0);
+    }
+    let start = cursor % items.len();
+    let next = (start + cap) % items.len();
+    let mut items = items;
+    items.rotate_left(start);
+    items.truncate(cap);
+    (items, start, next)
+}
 /// Parallel payload fetches per round (different peers /
 /// slots are independent deposits; ingest stays serial
 /// in slot order). Bounded by count AND in-flight bytes
@@ -298,19 +343,55 @@ fn acks_in_flight() -> &'static Mutex<HashSet<AckClaim>> {
 /// expiry — media re-downloaded the whole file each
 /// round — saturating the 2-4 Tokio workers and
 /// re-forming the same wedge after every reopen.
-/// Memory-only by design (like the ack claims): a
-/// restart retries once immediately, then backs off
-/// again; nothing is acked or deduped here, so no
-/// mail can be lost by this cache, only delayed.
-/// A deposit noted while the accepted-contact gate
-/// was closed becomes due the moment the gate opens
-/// (accept), so acceptance never waits out a backoff.
+/// Persisted encrypted (like the inbox/outbox books)
+/// so a restart no longer resets the backoff and
+/// re-forms that wedge at full rate until it rebuilds:
+/// attempts/retry-after survive, clamped on load to
+/// one max backoff so a clock step or stale row can
+/// never strand a deposit longer than that. Nothing
+/// is acked or deduped here, so no mail can be lost
+/// by this cache, only delayed. A deposit noted while
+/// the accepted-contact gate was closed becomes due
+/// the moment the gate opens (accept), so acceptance
+/// never waits out a backoff.
 type RefusedEntry = (u32, u64, bool);
 
-fn refused_deposits() -> &'static Mutex<std::collections::HashMap<Uuid, RefusedEntry>> {
-    static REFUSED: std::sync::OnceLock<Mutex<std::collections::HashMap<Uuid, RefusedEntry>>> =
-        std::sync::OnceLock::new();
-    REFUSED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+/// Anti-DoS bound on the refused cache, in memory and
+/// persisted alike.
+const MAX_REFUSED_DEPOSITS: usize = 1024;
+
+/// One persisted refused-deposit backoff row.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedRefusedDeposit {
+    message_id: Uuid,
+    attempts: u32,
+    retry_after_millis: u64,
+    gate_open: bool,
+}
+
+#[derive(Default)]
+struct RefusedCache {
+    /// Persisted rows merged in (once per process).
+    loaded: bool,
+    /// Mutated since the last successful persist.
+    dirty: bool,
+    entries: HashMap<Uuid, RefusedEntry>,
+}
+
+fn refused_deposits() -> &'static Mutex<RefusedCache> {
+    static REFUSED: std::sync::OnceLock<Mutex<RefusedCache>> = std::sync::OnceLock::new();
+    REFUSED.get_or_init(|| Mutex::new(RefusedCache::default()))
+}
+
+/// Lock the refused cache, recovering a poisoned lock:
+/// the map is plain data with no invariant a panic
+/// mid-update can break, and treating poison as
+/// "everything due" (the old fail-open) re-formed the
+/// refused-flood wedge this cache exists to stop.
+fn lock_refused() -> MutexGuard<'static, RefusedCache> {
+    refused_deposits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Backoff after the `attempts`-th refusal: 15 s
@@ -319,55 +400,184 @@ fn refused_backoff_millis(attempts: u32) -> u64 {
     15_000u64 << attempts.saturating_sub(1).min(5)
 }
 
-/// Whether a deposit may be fetched again now. Due
-/// when never refused, when its backoff elapsed, or
-/// when it was refused behind a closed mailbox gate
-/// that has since opened.
-fn refused_retry_due(message_id: Uuid, gate_open: bool, now: u64) -> bool {
-    let Ok(mut guard) = refused_deposits().lock() else {
-        return true;
-    };
-    match guard.get(&message_id) {
-        None => true,
+/// Whether a deposit may be fetched again now, over
+/// one entries map. Due when never refused, when its
+/// backoff elapsed, or when it was refused behind a
+/// closed mailbox gate that has since opened (the
+/// entry is then dropped). Returns (due, changed).
+/// Pure for tests.
+fn refused_due_in(
+    entries: &mut HashMap<Uuid, RefusedEntry>,
+    message_id: Uuid,
+    gate_open: bool,
+    now: u64,
+) -> (bool, bool) {
+    match entries.get(&message_id) {
+        None => (true, false),
         Some(&(_, retry_after, gate_open_at_note)) => {
             if gate_open && !gate_open_at_note {
-                guard.remove(&message_id);
-                true
+                entries.remove(&message_id);
+                (true, true)
             } else {
-                now >= retry_after
+                (now >= retry_after, false)
             }
         }
     }
 }
 
-fn note_refused_deposit(message_id: Uuid, gate_open: bool, now: u64) {
-    if let Ok(mut guard) = refused_deposits().lock() {
-        // Bound the cache: expired entries go first,
-        // then the soonest-due, so a flood of refused
-        // deposits cannot grow it without limit.
-        if guard.len() >= 1024 && !guard.contains_key(&message_id) {
-            guard.retain(|_, &mut (_, retry_after, _)| retry_after > now);
-            while guard.len() >= 1024 {
-                let Some(victim) = guard
-                    .iter()
-                    .min_by_key(|(_, &(_, retry_after, _))| retry_after)
-                    .map(|(id, _)| *id)
-                else {
-                    break;
-                };
-                guard.remove(&victim);
+/// Note one refusal into an entries map, bounded:
+/// expired entries go first, then the soonest-due, so
+/// a flood of refused deposits cannot grow it without
+/// limit. Pure for tests.
+fn note_refused_in(
+    entries: &mut HashMap<Uuid, RefusedEntry>,
+    message_id: Uuid,
+    gate_open: bool,
+    now: u64,
+) {
+    if entries.len() >= MAX_REFUSED_DEPOSITS && !entries.contains_key(&message_id) {
+        entries.retain(|_, &mut (_, retry_after, _)| retry_after > now);
+        while entries.len() >= MAX_REFUSED_DEPOSITS {
+            let Some(victim) = entries
+                .iter()
+                .min_by_key(|(_, &(_, retry_after, _))| retry_after)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            entries.remove(&victim);
+        }
+    }
+    let entry = entries.entry(message_id).or_insert((0, 0, gate_open));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = now.saturating_add(refused_backoff_millis(entry.0));
+    entry.2 = gate_open;
+}
+
+/// Persisted rows for an entries map, in a stable
+/// order. Pure for tests.
+fn refused_snapshot(entries: &HashMap<Uuid, RefusedEntry>) -> Vec<PersistedRefusedDeposit> {
+    let mut rows: Vec<PersistedRefusedDeposit> = entries
+        .iter()
+        .map(
+            |(&message_id, &(attempts, retry_after_millis, gate_open))| PersistedRefusedDeposit {
+                message_id,
+                attempts,
+                retry_after_millis,
+                gate_open,
+            },
+        )
+        .collect();
+    rows.sort_by_key(|row| row.message_id);
+    rows
+}
+
+/// Entries map from persisted rows: retry-after is
+/// clamped to one max backoff from `now` (a clock
+/// step backwards or a stale/tampered row must not
+/// strand a deposit past that), and an over-cap row
+/// set keeps the longest-backed-off entries. Pure
+/// for tests.
+fn refused_from_persisted(
+    mut rows: Vec<PersistedRefusedDeposit>,
+    now: u64,
+) -> HashMap<Uuid, RefusedEntry> {
+    let latest = now.saturating_add(refused_backoff_millis(u32::MAX));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.retry_after_millis));
+    rows.truncate(MAX_REFUSED_DEPOSITS);
+    let mut entries = HashMap::new();
+    for row in rows {
+        entries.entry(row.message_id).or_insert((
+            row.attempts,
+            row.retry_after_millis.min(latest),
+            row.gate_open,
+        ));
+    }
+    entries
+}
+
+/// Merge the persisted refused rows into the cache,
+/// once per process. In-memory entries (noted this
+/// process before the first load) win over persisted
+/// ones. An unreadable row resets the backoff — the
+/// same fail-open as the other mailbox books — and
+/// the next flush overwrites it, so it self-heals
+/// instead of warning on every poll.
+fn ensure_refused_loaded(state: &AppState, cache: &mut RefusedCache, now: u64) {
+    if cache.loaded {
+        return;
+    }
+    cache.loaded = true;
+    match state
+        .store
+        .get_app_state::<Vec<PersistedRefusedDeposit>>(APP_STATE_REFUSED_DEPOSITS)
+    {
+        Ok(Some(rows)) => {
+            for (message_id, entry) in refused_from_persisted(rows, now) {
+                cache.entries.entry(message_id).or_insert(entry);
             }
         }
-        let entry = guard.entry(message_id).or_insert((0, 0, gate_open));
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = now.saturating_add(refused_backoff_millis(entry.0));
-        entry.2 = gate_open;
+        Ok(None) => {}
+        Err(e) => warn!("dht mailbox refused deposits load failed: {e}"),
     }
 }
 
-fn clear_refused_deposit(message_id: Uuid) {
-    if let Ok(mut guard) = refused_deposits().lock() {
-        guard.remove(&message_id);
+/// Persist the refused cache if it changed since the
+/// last flush. Batched per fetch round (the caller
+/// flushes at round start — covering a previous
+/// round cancelled by the fetch timeout — and at
+/// round end) instead of one encrypted write per
+/// refused deposit. A failed write re-marks dirty so
+/// the next flush retries; the in-memory backoff
+/// holds either way.
+fn flush_refused_deposits(state: &AppState) {
+    let snapshot = {
+        let mut cache = lock_refused();
+        if !cache.loaded || !cache.dirty {
+            return;
+        }
+        cache.dirty = false;
+        refused_snapshot(&cache.entries)
+    };
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_REFUSED_DEPOSITS, &snapshot)
+    {
+        warn!("dht mailbox refused deposits persist failed: {e}");
+        lock_refused().dirty = true;
+    }
+}
+
+/// Round-start refused sync: load persisted rows,
+/// then flush anything a cancelled round left dirty.
+fn sync_refused_deposits(state: &AppState, now: u64) {
+    {
+        let mut cache = lock_refused();
+        ensure_refused_loaded(state, &mut cache, now);
+    }
+    flush_refused_deposits(state);
+}
+
+fn refused_retry_due(state: &AppState, message_id: Uuid, gate_open: bool, now: u64) -> bool {
+    let mut cache = lock_refused();
+    ensure_refused_loaded(state, &mut cache, now);
+    let (due, changed) = refused_due_in(&mut cache.entries, message_id, gate_open, now);
+    cache.dirty |= changed;
+    due
+}
+
+fn note_refused_deposit(state: &AppState, message_id: Uuid, gate_open: bool, now: u64) {
+    let mut cache = lock_refused();
+    ensure_refused_loaded(state, &mut cache, now);
+    note_refused_in(&mut cache.entries, message_id, gate_open, now);
+    cache.dirty = true;
+}
+
+fn clear_refused_deposit(state: &AppState, message_id: Uuid, now: u64) {
+    let mut cache = lock_refused();
+    ensure_refused_loaded(state, &mut cache, now);
+    if cache.entries.remove(&message_id).is_some() {
+        cache.dirty = true;
     }
 }
 
@@ -387,9 +597,13 @@ fn spawn_ack(
     now: u64,
 ) {
     let claim = (peer.clone(), local.clone(), epoch, slot, message_id);
+    // Poison-recovering lock (plain set, no breakable
+    // invariant): a poisoned claim set must not refuse
+    // every future ack for the process lifetime.
     let claimed = acks_in_flight()
         .lock()
-        .is_ok_and(|mut guard| guard.insert(claim.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(claim.clone());
     if !claimed {
         return;
     }
@@ -402,9 +616,10 @@ fn spawn_ack(
         struct ClaimGuard(AckClaim);
         impl Drop for ClaimGuard {
             fn drop(&mut self) {
-                if let Ok(mut guard) = acks_in_flight().lock() {
-                    guard.remove(&self.0);
-                }
+                acks_in_flight()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.0);
             }
         }
         static SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
@@ -413,7 +628,13 @@ fn spawn_ack(
         let semaphore = SEMAPHORE
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(ACK_CONCURRENCY)))
             .clone();
-        let _permit = semaphore.acquire_owned().await.ok();
+        // Fail-closed: a closed semaphore must not turn
+        // into unbounded ack publishes. Skipping is
+        // safe — the claim drops with this task and the
+        // next poll's dedupe branch re-acks.
+        let Ok(_permit) = semaphore.acquire_owned().await else {
+            return;
+        };
         let _ =
             ack_manifest_slot(&*dht, &secret, &peer, &local, epoch, slot, message_id, now).await;
     });
@@ -481,12 +702,6 @@ fn load_outbox(state: &AppState) -> MailboxOutboxBook {
         .unwrap_or_default()
 }
 
-fn save_outbox(state: &AppState, book: &MailboxOutboxBook) {
-    if let Err(e) = state.store.put_app_state(APP_STATE_OUTBOX, book) {
-        warn!("dht mailbox outbox persist failed: {e}");
-    }
-}
-
 fn load_inbox(state: &AppState) -> MailboxInboxBook {
     state
         .store
@@ -526,12 +741,6 @@ fn load_health(state: &AppState) -> StorageHealthBook {
         .unwrap_or_default()
 }
 
-fn save_health(state: &AppState, book: &StorageHealthBook) {
-    if let Err(e) = state.store.put_app_state(APP_STATE_STORAGE_HEALTH, book) {
-        warn!("dht storage health persist failed: {e}");
-    }
-}
-
 /// Persist all three sender-side books encrypted. Called
 /// after every publish, keeper round and retire so a crash
 /// or restart never loses the keeper's memory of a live
@@ -542,9 +751,25 @@ fn persist_sender_books(
     seed_entries: &[SeedEntry],
     health: &StorageHealthBook,
 ) {
-    save_outbox(state, outbox);
-    save_seed_entries(state, seed_entries);
-    save_health(state, health);
+    // One batch transaction for all three books: this runs
+    // after every publish/keeper round, and three serial
+    // puts meant three fsync'd commits plus a crash window
+    // where outbox/seed/health disagreed.
+    let batch = (|| -> Result<Vec<(&str, serde_json::Value)>, serde_json::Error> {
+        Ok(vec![
+            (APP_STATE_OUTBOX, serde_json::to_value(outbox)?),
+            (APP_STATE_SEED_ENTRIES, serde_json::to_value(seed_entries)?),
+            (APP_STATE_STORAGE_HEALTH, serde_json::to_value(health)?),
+        ])
+    })();
+    match batch {
+        Ok(entries) => {
+            if let Err(e) = state.store.put_app_state_batch(&entries) {
+                warn!("dht mailbox sender books persist failed: {e}");
+            }
+        }
+        Err(e) => warn!("dht mailbox sender books serialise failed: {e}"),
+    }
 }
 
 fn upsert_seed_entry(entries: &mut Vec<SeedEntry>, entry: SeedEntry) {
@@ -1049,16 +1274,15 @@ fn media_deposit_source(state: &AppState, message: &Message) -> MediaDeposit {
 }
 
 fn session_peers(state: &AppState) -> Vec<String> {
-    let mut peers: Vec<String> = state
+    // HashSet dedupe: the three source maps overlap
+    // heavily and `Vec::contains` made building this
+    // list O(peers^2) sync work on the poll task.
+    let mut seen: HashSet<String> = state
         .known_peers
         .lock()
         .map_or_default(|guard| guard.keys().cloned().collect());
     if let Ok(guard) = state.chat_peer.lock() {
-        for peer in guard.values() {
-            if !peers.contains(peer) {
-                peers.push(peer.clone());
-            }
-        }
+        seen.extend(guard.values().cloned());
     }
     // A first-contact requester we never added is in neither
     // map above: no invite address was recorded and no
@@ -1068,15 +1292,19 @@ fn session_peers(state: &AppState) -> Vec<String> {
     // otherwise their deposited contact request sits in
     // slots nobody ever reads.
     if let Ok(guard) = state.peer_identities.lock() {
-        for peer in guard.keys() {
-            if !peers.contains(peer) {
-                peers.push(peer.clone());
-            }
-        }
+        seen.extend(guard.keys().cloned());
     }
-    peers.retain(|peer| {
-        peer != &state.local_peer_id && !is_blocked(state, peer) && state.session.has_session(peer)
-    });
+    let mut peers: Vec<String> = seen
+        .into_iter()
+        .filter(|peer| {
+            peer != &state.local_peer_id
+                && !is_blocked(state, peer)
+                && state.session.has_session(peer)
+        })
+        .collect();
+    // Sorted so the per-round scan rotation cursor
+    // walks a stable order instead of hash order.
+    peers.sort_unstable();
     peers
 }
 
@@ -1550,25 +1778,47 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
     }
     let now = now_millis();
     let epoch = mailbox_epoch(now);
+    // Persisted refused backoff in before any fetch
+    // decision; dirty rows from a timeout-cancelled
+    // round flush here too.
+    sync_refused_deposits(state, now);
     let mut inbox = load_inbox(state);
     inbox.prune(now);
     let mut inbox_changed = false;
     let mut messages_changed = false;
     let mut landed = 0usize;
-    // Phase 1: every manifest slot of every session peer
-    // read in parallel (bounded). Serial reads made one
-    // poll peers x 2 epochs x 4 slots sequential DHT
-    // lookups — minutes with a handful of contacts, which
-    // is where mailbox latency actually lived. Phase 2
-    // (ingest + ack) stays serial in the original
-    // peer/epoch/slot order: ingest mutates session/store.
+    // Phase 1: every manifest slot of this round's
+    // session peers read in parallel (bounded). Serial
+    // reads made one poll peers x 2 epochs x 4 slots
+    // sequential DHT lookups — minutes with a handful of
+    // contacts, which is where mailbox latency actually
+    // lived. The peer list itself is capped per round
+    // with rotation (see MAILBOX_PEERS_PER_ROUND): the
+    // cap counts peers actually scanned, so peers whose
+    // handshake hash is unavailable never eat a slot in
+    // the window. Phase 2 (ingest + ack) stays serial in
+    // the original peer/epoch/slot order: ingest mutates
+    // session/store.
+    let eligible: Vec<(String, _)> = session_peers(state)
+        .into_iter()
+        .filter_map(|peer| {
+            state
+                .session
+                .session_handshake_hash(&peer)
+                .ok()
+                .map(|secret| (peer, secret))
+        })
+        .collect();
+    let (scan_peers, scan_start, scan_next) = peer_scan_window(
+        eligible,
+        MAILBOX_PEER_CURSOR.load(Ordering::SeqCst),
+        MAILBOX_PEERS_PER_ROUND,
+    );
+    MAILBOX_PEER_CURSOR.store(scan_next, Ordering::SeqCst);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(SLOT_READ_CONCURRENCY));
     let mut joins = tokio::task::JoinSet::new();
     let mut order = 0usize;
-    for peer in session_peers(state) {
-        let Ok(secret) = state.session.session_handshake_hash(&peer) else {
-            continue;
-        };
+    for (peer, secret) in scan_peers {
         for check_epoch in [epoch, epoch.saturating_sub(1)] {
             for slot in 0..MANIFEST_SLOTS {
                 let dht = dht.clone();
@@ -1640,6 +1890,14 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
         }
     }
     hits.sort_by_key(|hit| hit.order);
+    if !hits.is_empty() {
+        // Drain before rotating: the burst follow-up
+        // rescans this same window for sibling deposits
+        // (early exit above abandoned their slot reads)
+        // instead of waiting a full rotation cycle. An
+        // empty window keeps the advanced cursor.
+        MAILBOX_PEER_CURSOR.store(scan_start, Ordering::SeqCst);
+    }
     // Phase 2a: classify in slot order (gates + dedupe,
     // cheap local reads) and start every payload fetch
     // concurrently — deposits in different slots/peers
@@ -1720,7 +1978,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
         // No ack, no dedupe: the deposit stays live and
         // lands on the first due poll — immediately if
         // the mailbox gate has opened since the refusal.
-        if !refused_retry_due(hit.manifest.message_id, gate_open, now) {
+        if !refused_retry_due(state, hit.manifest.message_id, gate_open, now) {
             continue;
         }
         if hit.manifest.kind == MailboxPayloadKind::MediaBytes
@@ -1763,7 +2021,14 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
             let epoch = hit.epoch;
             let manifest = hit.manifest.clone();
             media_fetches.spawn(async move {
-                let _permit = media_semaphore.acquire_owned().await.ok();
+                // Fail-closed: no permit, no download —
+                // proceeding unbounded is how a closed
+                // semaphore becomes a spool/bandwidth
+                // flood. Retry backs off like any other
+                // refused deposit; nothing is acked.
+                let Ok(_permit) = media_semaphore.acquire_owned().await else {
+                    return (action_index, Err(IngestOutcome::Retry));
+                };
                 let downloaded = download_media_deposit(
                     &data_dir, &local, &*dht, &secret, &peer, epoch, &manifest,
                 )
@@ -1783,7 +2048,16 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
         let epoch = hit.epoch;
         let manifest = hit.manifest.clone();
         fetches.spawn(async move {
-            let _permit = fetch_semaphore.acquire_owned().await.ok();
+            // Fail-closed, as for media above: a closed
+            // fetch/byte semaphore refuses the fetch
+            // (backed off, unacked) instead of running
+            // it outside the count/byte bounds.
+            let Ok(_permit) = fetch_semaphore.acquire_owned().await else {
+                return (
+                    action_index,
+                    Err("dht mailbox fetch semaphore closed".to_string()),
+                );
+            };
             // Byte budget: a 30 MiB envelope fetches alone,
             // text envelopes fetch fully parallel.
             let kib = u32::try_from(
@@ -1793,7 +2067,12 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                     .clamp(1, PAYLOAD_FETCH_BUDGET_KIB as u64),
             )
             .unwrap_or(1);
-            let _bytes = byte_semaphore.acquire_many_owned(kib).await.ok();
+            let Ok(_bytes) = byte_semaphore.acquire_many_owned(kib).await else {
+                return (
+                    action_index,
+                    Err("dht mailbox fetch byte semaphore closed".to_string()),
+                );
+            };
             let payload_outcome = fetch_payload(
                 &*dht,
                 &secret,
@@ -1911,7 +2190,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                         }
                     };
                     if outcome == IngestOutcome::Landed {
-                        clear_refused_deposit(hit.manifest.message_id);
+                        clear_refused_deposit(state, hit.manifest.message_id, now);
                         landed += 1;
                         messages_changed = true;
                         inbox.record(hit.manifest.message_id, now);
@@ -1935,6 +2214,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                         // of re-downloading the whole file on
                         // every burst poll.
                         note_refused_deposit(
+                            state,
                             hit.manifest.message_id,
                             peer_may_use_mailbox(state, &hit.peer),
                             now,
@@ -1974,7 +2254,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             .await
                             .unwrap_or(IngestOutcome::Retry);
                             if outcome == IngestOutcome::Landed {
-                                clear_refused_deposit(hit.manifest.message_id);
+                                clear_refused_deposit(state, hit.manifest.message_id, now);
                                 landed += 1;
                                 messages_changed = true;
                                 // Dedupe + ack only after a
@@ -1998,6 +2278,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                 );
                             } else {
                                 note_refused_deposit(
+                                    state,
                                     hit.manifest.message_id,
                                     peer_may_use_mailbox(state, &hit.peer),
                                     now,
@@ -2010,6 +2291,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                 hit.manifest.message_id, hit.peer
                             );
                             note_refused_deposit(
+                                state,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
                                 now,
@@ -2018,6 +2300,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                         Some(Err(e)) => {
                             warn!("dht mailbox fetch from {} failed: {e}", hit.peer);
                             note_refused_deposit(
+                                state,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
                                 now,
@@ -2029,6 +2312,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                 hit.peer
                             );
                             note_refused_deposit(
+                                state,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
                                 now,
@@ -2042,6 +2326,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
     if inbox_changed {
         save_inbox(state, &inbox);
     }
+    flush_refused_deposits(state);
     if messages_changed && let Some(weak) = app_weak() {
         refresh_messages_from_event_loop(state, &weak);
     }
@@ -4392,20 +4677,102 @@ mod tests {
         assert_eq!(refused_backoff_millis(6), 480_000);
         assert_eq!(refused_backoff_millis(99), 480_000);
         let id = Uuid::from_u128(0xBEEF);
-        clear_refused_deposit(id);
-        assert!(refused_retry_due(id, true, 1_000));
+        let mut entries: HashMap<Uuid, RefusedEntry> = HashMap::new();
+        assert_eq!(refused_due_in(&mut entries, id, true, 1_000), (true, false));
         // Refused behind a closed gate: not due inside
         // the backoff while the gate stays closed, due
-        // immediately once it opens (accept).
-        note_refused_deposit(id, false, 1_000);
-        assert!(!refused_retry_due(id, false, 2_000));
-        assert!(refused_retry_due(id, true, 2_000));
+        // immediately once it opens (accept), and the
+        // entry drops so the removal persists.
+        note_refused_in(&mut entries, id, false, 1_000);
+        assert_eq!(
+            refused_due_in(&mut entries, id, false, 2_000),
+            (false, false)
+        );
+        assert_eq!(refused_due_in(&mut entries, id, true, 2_000), (true, true));
+        assert!(entries.is_empty());
         // Refused with the gate open: only time opens it.
-        note_refused_deposit(id, true, 1_000);
-        assert!(!refused_retry_due(id, true, 15_999));
-        assert!(refused_retry_due(id, true, 16_000));
-        clear_refused_deposit(id);
-        assert!(refused_retry_due(id, true, 2_000));
+        note_refused_in(&mut entries, id, true, 1_000);
+        assert!(!refused_due_in(&mut entries, id, true, 15_999).0);
+        assert!(refused_due_in(&mut entries, id, true, 16_000).0);
+        entries.remove(&id);
+        assert!(refused_due_in(&mut entries, id, true, 2_000).0);
+    }
+
+    #[test]
+    fn refused_deposits_persist_round_trip_clamped_and_capped() {
+        let id = Uuid::from_u128(0xBEEF);
+        let mut entries: HashMap<Uuid, RefusedEntry> = HashMap::new();
+        note_refused_in(&mut entries, id, false, 1_000);
+        note_refused_in(&mut entries, id, false, 2_000);
+        // Snapshot -> JSON (the encrypted-store shape)
+        // -> entries: attempts and retry-after survive
+        // a restart, so the backoff does not reset.
+        let rows: Vec<PersistedRefusedDeposit> =
+            serde_json::from_slice(&serde_json::to_vec(&refused_snapshot(&entries)).unwrap())
+                .unwrap();
+        let back = refused_from_persisted(rows, 3_000);
+        assert_eq!(back.get(&id), Some(&(2, 32_000, false)));
+        // A retry-after far in the future (clock step /
+        // stale row) clamps to one max backoff from
+        // load, never stranding the deposit past it.
+        let stale = vec![PersistedRefusedDeposit {
+            message_id: id,
+            attempts: 99,
+            retry_after_millis: u64::MAX,
+            gate_open: true,
+        }];
+        let back = refused_from_persisted(stale, 3_000);
+        assert_eq!(back.get(&id), Some(&(99, 3_000 + 480_000, true)));
+        // Over-cap persisted rows keep the
+        // longest-backed-off entries only.
+        let rows: Vec<PersistedRefusedDeposit> = (0..MAX_REFUSED_DEPOSITS as u128 + 10)
+            .map(|i| PersistedRefusedDeposit {
+                message_id: Uuid::from_u128(i),
+                attempts: 1,
+                retry_after_millis: 10_000 + u64::try_from(i).unwrap(),
+                gate_open: true,
+            })
+            .collect();
+        let back = refused_from_persisted(rows, 3_000);
+        assert_eq!(back.len(), MAX_REFUSED_DEPOSITS);
+        assert!(!back.contains_key(&Uuid::from_u128(0)));
+        assert!(back.contains_key(&Uuid::from_u128(MAX_REFUSED_DEPOSITS as u128 + 9)));
+    }
+
+    #[test]
+    fn peer_scan_window_caps_and_rotates() {
+        let peers: Vec<u32> = (0..20).collect();
+        // One round scans at most the cap, starting at
+        // the cursor.
+        let (window, start, next) = peer_scan_window(peers.clone(), 0, 8);
+        assert_eq!(window, (0..8).collect::<Vec<_>>());
+        assert_eq!((start, next), (0, 8));
+        // Successive rounds walk the whole list: every
+        // peer scanned within ceil(20/8) rounds, wrapping
+        // past the end instead of restarting early.
+        let (window, start, next) = peer_scan_window(peers.clone(), next, 8);
+        assert_eq!(window, (8..16).collect::<Vec<_>>());
+        assert_eq!((start, next), (8, 16));
+        let (window, start, next) = peer_scan_window(peers.clone(), next, 8);
+        assert_eq!(window, vec![16, 17, 18, 19, 0, 1, 2, 3]);
+        assert_eq!((start, next), (16, 4));
+        // A stale cursor past a shrunk list wraps into
+        // range instead of scanning nothing.
+        let (window, start, _) = peer_scan_window(peers, 999, 8);
+        assert_eq!(start, 999 % 20);
+        assert_eq!(window.len(), 8);
+        // At or under the cap: whole list, no rotation,
+        // so small contact lists behave exactly as
+        // before the cap existed.
+        let (window, start, next) = peer_scan_window(vec![1, 2, 3], 2, 8);
+        assert_eq!(window, vec![1, 2, 3]);
+        assert_eq!((start, next), (0, 0));
+        // Empty / zero cap scan nothing.
+        let (window, _, next) = peer_scan_window(Vec::<u32>::new(), 5, 8);
+        assert!(window.is_empty());
+        assert_eq!(next, 5);
+        let (window, _, _) = peer_scan_window(vec![1, 2, 3], 0, 0);
+        assert!(window.is_empty());
     }
 
     #[test]

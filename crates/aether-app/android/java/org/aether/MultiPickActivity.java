@@ -41,9 +41,15 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@link #request(Activity)}. The result is left in statics
  * for Rust to poll, matching the NativeActivity shape (no
  * onActivityResult forwarding to Rust):
- * {@link #pollState()} is 0 = pending, 1 = done (paths in
- * {@link #takePathsJoined()}), 2 = user cancelled,
- * 3 = error (message in {@link #takeError()}).
+ * {@link #request(Activity, boolean)} returns the pick's
+ * generation, and every poll/take/cancel is scoped to it:
+ * {@link #pollState(long)} is 0 = pending, 1 = done (paths
+ * in {@link #takePathsJoined(long)}), 2 = user cancelled,
+ * 3 = error (message in {@link #takeError(long)}), and
+ * 4 = superseded (a newer pick replaced this generation;
+ * its result can never land in the newer pick, and a
+ * stale cancel/take can never kill or steal the newer
+ * pick).
  *
  * Picked {@code content://} URIs are stream-copied (64 KiB
  * blocks, count and size unlimited) into a fresh directory
@@ -61,14 +67,17 @@ public class MultiPickActivity extends Activity {
     public static final int STATE_DONE = 1;
     public static final int STATE_CANCELLED = 2;
     public static final int STATE_ERROR = 3;
+    /** This generation was replaced by a newer pick. */
+    public static final int STATE_SUPERSEDED = 4;
 
-    /** {@link #request(Activity, boolean)} started a pick. */
-    public static final int START_STARTED = 0;
     /**
-     * A pick is genuinely in flight (system picker open or
-     * copying): the caller must not stack a second picker.
+     * {@link #request(Activity, boolean)} returns the new
+     * pick's generation (&gt; 0) when it starts one, or this
+     * when a pick is genuinely in flight (system picker
+     * open or copying): the caller must not stack a second
+     * picker.
      */
-    public static final int START_ALREADY_OPEN = 1;
+    public static final long START_ALREADY_OPEN = -1;
 
     // Lifecycle phase of the in-flight pick, distinct from
     // the result state Rust polls: it is what lets a later
@@ -89,14 +98,6 @@ public class MultiPickActivity extends Activity {
     private static volatile int phase = PHASE_IDLE;
     private static volatile String pathsJoined = "";
     private static volatile String error = "";
-    private static volatile boolean galleryMode;
-    // Camera mode: ACTION_IMAGE_CAPTURE delegated to the
-    // system camera app (no CAMERA permission needed for
-    // the delegate), writing full-size JPEG into
-    // filesDir/camera-capture/<uuid>/ via AetherFileProvider
-    // write grant. Result path is published like a pick.
-    private static volatile boolean cameraMode;
-    private static volatile String capturePath = "";
     private static volatile long requestStartedMillis;
     private static volatile long terminalMillis;
     // Phase start + last copy progress: lets Rust bound
@@ -130,7 +131,17 @@ public class MultiPickActivity extends Activity {
     private static final AtomicLong GENERATION = new AtomicLong(0);
 
     private boolean launched;
-    private long pickGeneration;
+    private volatile long pickGeneration;
+    // Per-instance mode (rides the intent): a stale
+    // activity from a superseded pick must never act on
+    // the newer pick's mode. Camera mode delegates
+    // ACTION_IMAGE_CAPTURE to the system camera app,
+    // writing full-size JPEG into
+    // filesDir/camera-capture/<uuid>/ via AetherFileProvider
+    // write grant; the result path publishes like a pick.
+    private boolean galleryMode;
+    private boolean cameraMode;
+    private volatile String capturePath = "";
     // Fallback candidates for this instance, in order, and
     // the one currently launched (see launchPicker).
     private List<Intent> candidates;
@@ -139,7 +150,7 @@ public class MultiPickActivity extends Activity {
 
     /**
      * Open the multi-select picker. Call from any thread.
-     * Returns {@link #START_STARTED}, or
+     * Returns the new pick's generation (&gt; 0), or
      * {@link #START_ALREADY_OPEN} when a pick is genuinely
      * in flight (the caller reports that instead of
      * stacking pickers). A dead pick — terminal result
@@ -147,17 +158,17 @@ public class MultiPickActivity extends Activity {
      * reclaimed and replaced instead of refusing every
      * later tap for the life of the process.
      */
-    public static int request(Activity activity, boolean gallery) {
+    public static long request(Activity activity, boolean gallery) {
         return requestMode(activity, gallery, false);
     }
 
     /** Open the system camera to take one photo. Same
-     *  start codes / poll states as {@link #request}. */
-    public static int requestCamera(Activity activity) {
+     *  generation / poll states as {@link #request}. */
+    public static long requestCamera(Activity activity) {
         return requestMode(activity, false, true);
     }
 
-    private static synchronized int requestMode(
+    private static synchronized long requestMode(
             Activity activity, boolean gallery, boolean camera) {
         long now = System.currentTimeMillis();
         if (ACTIVE.get() && !isStale(now)) {
@@ -168,14 +179,20 @@ public class MultiPickActivity extends Activity {
         phase = PHASE_WAITING_CREATE;
         pathsJoined = "";
         error = "";
-        galleryMode = gallery;
-        cameraMode = camera;
-        capturePath = "";
         requestStartedMillis = now;
         phaseStartedMillis = now;
         lastProgressMillis = now;
         terminalMillis = 0;
         long generation = GENERATION.incrementAndGet();
+        // Reclaiming a dead pick: finish its host activity
+        // so a stale picker/camera result cannot stack over
+        // (or publish into) this pick. Its generation is
+        // already superseded, so every late callback from
+        // it is discarded by the generation checks below.
+        MultiPickActivity stale = current.get();
+        if (stale != null && stale.pickGeneration != generation) {
+            stale.runOnUiThread(stale::finish);
+        }
         // Rust calls this from a worker thread; starting an
         // activity must happen on the UI thread. The
         // generation rides the intent so a launch that
@@ -183,7 +200,7 @@ public class MultiPickActivity extends Activity {
         // reclaim) recognises itself as stale and finishes
         // instead of opening a picker nobody polls.
         activity.runOnUiThread(() -> {
-            if (generation != GENERATION.get()) {
+            if (generation != GENERATION.get() || !ACTIVE.get()) {
                 return;
             }
             if (activity.isFinishing() || activity.isDestroyed()) {
@@ -193,6 +210,8 @@ public class MultiPickActivity extends Activity {
             try {
                 Intent intent = new Intent(activity, MultiPickActivity.class);
                 intent.putExtra("generation", generation);
+                intent.putExtra("gallery", gallery);
+                intent.putExtra("camera", camera);
                 activity.startActivity(intent);
             } catch (RuntimeException e) {
                 fail("could not open the file picker: " + e.getMessage(), generation);
@@ -218,7 +237,7 @@ public class MultiPickActivity extends Activity {
                 }
             }
         }, CREATE_TIMEOUT_MILLIS);
-        return START_STARTED;
+        return generation;
     }
 
     /**
@@ -251,38 +270,114 @@ public class MultiPickActivity extends Activity {
         return false;
     }
 
-    /** Current pick state; terminal states stay until taken. */
-    public static int pollState() {
-        return state;
+    /**
+     * State of {@code generation}; terminal states stay
+     * until taken. A superseded generation reports
+     * {@link #STATE_SUPERSEDED} instead of the newer
+     * pick's state, so a stale poller can neither wait on
+     * nor consume a pick it does not own.
+     */
+    public static synchronized int pollState(long generation) {
+        if (!ACTIVE.get()) {
+            return STATE_SUPERSEDED;
+        }
+        if (generation == GENERATION.get()) {
+            return state;
+        }
+        // Predecessor terminal: onDestroy (cancel) and the
+        // create timeout (error) bump the generation past
+        // the owning poller to invalidate late callbacks,
+        // while leaving the terminal result for that poller
+        // to take. Report it instead of SUPERSEDED, or the
+        // error/cancel is never taken and ACTIVE stays set
+        // until the stale reclaim — every pick in between
+        // refused as already open. A newer pick has moved
+        // the generation/state on, so this cannot leak its
+        // state to a stale poller.
+        if (generation == GENERATION.get() - 1
+                && phase == PHASE_TERMINAL
+                && state != STATE_PENDING) {
+            return state;
+        }
+        return STATE_SUPERSEDED;
     }
 
-    /** Current lifecycle phase (see PHASE_* constants). */
-    public static int pollPhase() {
+    /**
+     * Lifecycle phase of {@code generation} (see PHASE_*
+     * constants), or -1 when superseded.
+     */
+    public static synchronized int pollPhase(long generation) {
+        if (generation != GENERATION.get() || !ACTIVE.get()) {
+            return -1;
+        }
         return phase;
     }
 
     /**
-     * Milliseconds since the current phase last made
-     * progress: copy heartbeat while copying, phase age
-     * otherwise. Rust bounds each phase on this.
+     * Milliseconds since {@code generation}'s phase last
+     * made progress: copy heartbeat while copying, phase
+     * age otherwise. Rust bounds each phase on this. A
+     * superseded generation reports 0 (its poller learns
+     * the truth from {@link #pollState(long)}).
      */
-    public static long pollStallMillis() {
+    public static synchronized long pollStallMillis(long generation) {
+        if (generation != GENERATION.get() || !ACTIVE.get()) {
+            return 0;
+        }
         long since = phase == PHASE_COPYING ? lastProgressMillis : phaseStartedMillis;
         return Math.max(0, System.currentTimeMillis() - since);
     }
 
     /**
-     * Abort the in-flight pick from Rust (stall timeout):
+     * Abort {@code generation} from Rust (stall timeout):
      * bump the generation so a late launch/copy result is
-     * discarded, and clear ACTIVE so the next pick opens.
+     * discarded, clear ACTIVE so the next pick opens, and
+     * finish the host activity so the system picker/camera
+     * does not linger over the next pick. A cancel naming
+     * a superseded generation is a no-op — it must never
+     * kill the newer pick that replaced it (the old
+     * unscoped cancel could, leaving that pick's poller
+     * waiting on an idle phase forever). Returns whether
+     * this call cancelled the pick.
      */
-    public static synchronized void cancelPick() {
-        GENERATION.incrementAndGet();
-        state = STATE_PENDING;
-        phase = PHASE_IDLE;
-        pathsJoined = "";
-        error = "";
-        ACTIVE.set(false);
+    public static boolean cancelPick(long generation) {
+        MultiPickActivity activity;
+        synchronized (MultiPickActivity.class) {
+            if (generation != GENERATION.get() || !ACTIVE.get()) {
+                return false;
+            }
+            GENERATION.incrementAndGet();
+            state = STATE_PENDING;
+            phase = PHASE_IDLE;
+            pathsJoined = "";
+            error = "";
+            ACTIVE.set(false);
+            activity = current.get();
+        }
+        // Outside the lock: file IO + finish. Both are
+        // scoped to this generation's own instance, so a
+        // newer pick starting meanwhile is untouched.
+        if (activity != null && activity.pickGeneration == generation) {
+            activity.deleteCaptureFile();
+            activity.runOnUiThread(activity::finish);
+        }
+        return true;
+    }
+
+    /**
+     * Atomically enter {@code nextPhase} for
+     * {@code generation}; false when superseded/cancelled,
+     * so a stale activity can never overwrite the newer
+     * pick's phase/stall accounting.
+     */
+    private static synchronized boolean beginPhase(int nextPhase, long generation) {
+        if (generation != GENERATION.get() || !ACTIVE.get()) {
+            return false;
+        }
+        phase = nextPhase;
+        phaseStartedMillis = System.currentTimeMillis();
+        lastProgressMillis = phaseStartedMillis;
+        return true;
     }
 
     /**
@@ -290,30 +385,68 @@ public class MultiPickActivity extends Activity {
      * (display names are sanitised of newlines, so the join
      * is unambiguous), clearing the result for the next pick.
      */
-    public static synchronized String takePathsJoined() {
+    public static synchronized String takePathsJoined(long generation) {
+        if (generation != GENERATION.get() || !ACTIVE.get()) {
+            return null;
+        }
         String value = pathsJoined;
         pathsJoined = "";
         state = STATE_PENDING;
         phase = PHASE_IDLE;
         ACTIVE.set(false);
+        GENERATION.incrementAndGet();
         return value;
     }
 
-    /** Error message for {@link #STATE_ERROR}, clearing it. */
-    public static synchronized String takeError() {
+    /**
+     * Error message for {@link #STATE_ERROR}, clearing it;
+     * null when {@code generation} is superseded (the
+     * newer pick's error is not this poller's to take).
+     */
+    public static synchronized String takeError(long generation) {
+        // Accept the create-timeout predecessor exactly as
+        // takeCancelled accepts the onDestroy predecessor:
+        // the timeout bumped past this generation while
+        // leaving its error terminal for the owning poller.
+        boolean timeoutError = generation == GENERATION.get() - 1
+                && state == STATE_ERROR && phase == PHASE_TERMINAL;
+        if (!ACTIVE.get()
+                || (generation != GENERATION.get() && !timeoutError)) {
+            return null;
+        }
         String value = error;
         error = "";
         state = STATE_PENDING;
         phase = PHASE_IDLE;
         ACTIVE.set(false);
+        GENERATION.incrementAndGet();
         return value;
     }
 
-    /** Acknowledge a cancellation, clearing the result. */
-    public static synchronized void takeCancelled() {
+    /**
+     * Acknowledge {@code generation}'s cancellation,
+     * clearing the result. A stale acknowledgement is a
+     * no-op and never clears the newer pick.
+     */
+    public static synchronized boolean takeCancelled(long generation) {
+        // onDestroy already bumped past this generation to
+        // invalidate its copy thread while leaving the
+        // cancel for the poller to take: accept exactly
+        // that predecessor while the cancel is still the
+        // terminal state. Any newer pick has moved the
+        // generation/state on, so a stale take still
+        // cannot clear it.
+        boolean destroyCancel = generation == GENERATION.get() - 1
+                && state == STATE_CANCELLED && phase == PHASE_TERMINAL;
+        if (!ACTIVE.get()
+                || (generation != GENERATION.get() && !destroyCancel)) {
+            return false;
+        }
         state = STATE_PENDING;
         phase = PHASE_IDLE;
         ACTIVE.set(false);
+        GENERATION.incrementAndGet();
+        return true;
     }
 
     private static synchronized void fail(String message, long generation) {
@@ -339,8 +472,9 @@ public class MultiPickActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        current = new WeakReference<>(this);
         pickGeneration = getIntent().getLongExtra("generation", GENERATION.get());
+        galleryMode = getIntent().getBooleanExtra("gallery", false);
+        cameraMode = getIntent().getBooleanExtra("camera", false);
         if (savedInstanceState != null) {
             launched = savedInstanceState.getBoolean("launched", false);
             galleryMode = savedInstanceState.getBoolean("gallery", galleryMode);
@@ -357,6 +491,11 @@ public class MultiPickActivity extends Activity {
             finish();
             return;
         }
+        // Only a live-generation instance becomes current:
+        // a stale launch overwriting it would make
+        // cancelPick/finishCurrent aim at the dead instance
+        // and leave the newer pick's host activity behind.
+        current = new WeakReference<>(this);
         createdGeneration = pickGeneration;
         if (launched) {
             // Recreated (rotation / process restore) while the
@@ -432,8 +571,11 @@ public class MultiPickActivity extends Activity {
                                 | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             }
             candidateLaunchedMillis = System.currentTimeMillis();
-            phase = PHASE_PICKER_OPEN;
-            phaseStartedMillis = candidateLaunchedMillis;
+            if (!beginPhase(PHASE_PICKER_OPEN, pickGeneration)) {
+                deleteCaptureFile();
+                finish();
+                return;
+            }
             startActivityForResult(intent, REQUEST_PICK);
         } catch (ActivityNotFoundException e) {
             fail("no camera app is available on this device", pickGeneration);
@@ -444,8 +586,28 @@ public class MultiPickActivity extends Activity {
         }
     }
 
+    /** Delete this instance's capture file (never a newer pick's). */
+    private void deleteCaptureFile() {
+        if (capturePath.isEmpty()) {
+            return;
+        }
+        File file = new File(capturePath);
+        file.delete();
+        File parent = file.getParentFile();
+        if (parent != null) {
+            parent.delete();
+        }
+    }
+
     /** Camera result: data is usually null with EXTRA_OUTPUT. */
     private void handleCameraResult(int resultCode) {
+        if (pickGeneration != GENERATION.get() || !ACTIVE.get()) {
+            // Superseded while the camera was open: drop
+            // this instance's photo, touch nothing global.
+            deleteCaptureFile();
+            finish();
+            return;
+        }
         File file = capturePath.isEmpty() ? null : new File(capturePath);
         if (resultCode == RESULT_OK && file != null
                 && file.isFile() && file.length() > 0) {
@@ -458,18 +620,10 @@ public class MultiPickActivity extends Activity {
                 }
             }
         } else if (resultCode == RESULT_OK) {
-            if (file != null) {
-                file.delete();
-            }
+            deleteCaptureFile();
             fail("the camera returned no photo; please try again", pickGeneration);
         } else {
-            if (file != null) {
-                file.delete();
-                File parent = file.getParentFile();
-                if (parent != null) {
-                    parent.delete();
-                }
-            }
+            deleteCaptureFile();
             publishTerminal(STATE_CANCELLED, pickGeneration);
         }
         finish();
@@ -538,8 +692,10 @@ public class MultiPickActivity extends Activity {
             try {
                 candidateIndex = i;
                 candidateLaunchedMillis = System.currentTimeMillis();
-                phase = PHASE_PICKER_OPEN;
-                phaseStartedMillis = candidateLaunchedMillis;
+                if (!beginPhase(PHASE_PICKER_OPEN, pickGeneration)) {
+                    finish();
+                    return;
+                }
                 startActivityForResult(candidates.get(i), REQUEST_PICK);
                 return;
             } catch (ActivityNotFoundException | SecurityException e) {
@@ -554,10 +710,14 @@ public class MultiPickActivity extends Activity {
         finish();
     }
 
-    /** Finish the live instance (copy runs off-thread). */
-    private static void finishCurrent() {
+    /**
+     * Finish the live instance if it still belongs to
+     * {@code generation} (copy runs off-thread). A stale
+     * copy must never finish the newer pick's activity.
+     */
+    private static void finishCurrent(long generation) {
         MultiPickActivity activity = current.get();
-        if (activity != null) {
+        if (activity != null && activity.pickGeneration == generation) {
             activity.runOnUiThread(activity::finish);
         }
     }
@@ -573,15 +733,21 @@ public class MultiPickActivity extends Activity {
         // teardown): report a cancel instead of leaving the
         // Rust poll pending forever and ACTIVE stuck true,
         // which made every later pick fail to open.
-        if (isFinishing() && state == STATE_PENDING
-                && pickGeneration == GENERATION.get()) {
-            // Invalidate any copy thread still running for
-            // this pick: its late DONE must not land in the
-            // next pick after Rust took this cancel.
-            state = STATE_CANCELLED;
-            phase = PHASE_TERMINAL;
-            terminalMillis = System.currentTimeMillis();
-            GENERATION.incrementAndGet();
+        synchronized (MultiPickActivity.class) {
+            if (isFinishing() && ACTIVE.get() && state == STATE_PENDING
+                    && pickGeneration == GENERATION.get()) {
+                // Invalidate any copy thread still running
+                // for this pick: its late DONE must not land
+                // in the next pick after Rust took this
+                // cancel. takeCancelled accepts exactly
+                // this predecessor generation while the
+                // cancel is terminal, so the owning poller
+                // can still clear ACTIVE.
+                state = STATE_CANCELLED;
+                phase = PHASE_TERMINAL;
+                terminalMillis = System.currentTimeMillis();
+                GENERATION.incrementAndGet();
+            }
         }
     }
 
@@ -599,6 +765,16 @@ public class MultiPickActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_PICK) {
+            return;
+        }
+        if (pickGeneration != GENERATION.get() || !ACTIVE.get()) {
+            // Superseded/cancelled while the picker/camera
+            // was open: discard the result, set no phase,
+            // start no copy, delete only our own capture.
+            if (cameraMode) {
+                deleteCaptureFile();
+            }
+            finish();
             return;
         }
         if (cameraMode) {
@@ -658,27 +834,38 @@ public class MultiPickActivity extends Activity {
             }
         }
         // Copying can be gigabytes; never on the UI thread.
-        phase = PHASE_COPYING;
-        phaseStartedMillis = System.currentTimeMillis();
-        lastProgressMillis = phaseStartedMillis;
         long generation = pickGeneration;
+        if (!beginPhase(PHASE_COPYING, generation)) {
+            finish();
+            return;
+        }
         new Thread(() -> copyPicks(pickedUris, generation), "aether-multi-pick-copy").start();
     }
 
     private void copyPicks(List<Uri> uris, long generation) {
         File dir = new File(getCacheDir(), "multi-pick/" + UUID.randomUUID());
         List<File> copied = new ArrayList<>();
+        File currentDest = null;
         try {
             if (!dir.mkdirs() && !dir.isDirectory()) {
                 throw new IOException("could not create the pick cache directory");
             }
             ContentResolver resolver = getContentResolver();
             for (int i = 0; i < uris.size(); i++) {
+                if (generation != GENERATION.get()) {
+                    // Cancelled/superseded: stop copying a
+                    // (possibly gigabyte) album nobody will
+                    // take, instead of only discarding it at
+                    // the end while its progress heartbeat
+                    // masks the newer pick's copy stall.
+                    throw new PickSupersededException();
+                }
                 Uri uri = uris.get(i);
                 String name = displayName(resolver, uri, i);
                 // Index prefix: two picks may share a display
                 // name; pick order stays visible in the name.
                 File dest = new File(dir, i + "-" + name);
+                currentDest = dest;
                 try (InputStream input = resolver.openInputStream(uri)) {
                     if (input == null) {
                         throw new IOException("could not open a picked file");
@@ -687,22 +874,27 @@ public class MultiPickActivity extends Activity {
                         byte[] buffer = new byte[64 * 1024];
                         int read;
                         while ((read = input.read(buffer)) != -1) {
+                            if (generation != GENERATION.get()) {
+                                throw new PickSupersededException();
+                            }
                             output.write(buffer, 0, read);
-                            lastProgressMillis = System.currentTimeMillis();
+                            if (generation == GENERATION.get()) {
+                                lastProgressMillis = System.currentTimeMillis();
+                            }
                         }
                     }
                 }
                 copied.add(dest);
+                currentDest = null;
             }
+        } catch (PickSupersededException e) {
+            deleteCopies(copied, currentDest, dir);
+            finishCurrent(generation);
+            return;
         } catch (IOException | RuntimeException | Error e) {
-            for (File file : copied) {
-                // Best effort: Rust's staging sweep owns the
-                // cache dir, but do not leave partial albums.
-                file.delete();
-            }
-            dir.delete();
+            deleteCopies(copied, currentDest, dir);
             fail("could not read the picked files: " + e.getMessage(), generation);
-            finishCurrent();
+            finishCurrent(generation);
             return;
         }
         StringBuilder joined = new StringBuilder();
@@ -712,25 +904,13 @@ public class MultiPickActivity extends Activity {
             }
             joined.append(file.getAbsolutePath());
         }
-        if (generation != GENERATION.get()) {
-            // Cancelled (or superseded) while copying: drop
-            // the temp copies instead of publishing them
-            // into a later pick.
-            for (File file : copied) {
-                file.delete();
-            }
-            dir.delete();
-            finishCurrent();
-            return;
-        }
         synchronized (MultiPickActivity.class) {
-            if (generation != GENERATION.get()) {
-                // Reclaimed while copying (see above).
-                for (File file : copied) {
-                    file.delete();
-                }
-                dir.delete();
-                finishCurrent();
+            if (generation != GENERATION.get() || !ACTIVE.get()) {
+                // Cancelled/superseded while copying: drop
+                // the temp copies instead of publishing
+                // them into a later pick.
+                deleteCopies(copied, null, dir);
+                finishCurrent(generation);
                 return;
             }
             pathsJoined = joined.toString();
@@ -738,7 +918,23 @@ public class MultiPickActivity extends Activity {
             phase = PHASE_TERMINAL;
             terminalMillis = System.currentTimeMillis();
         }
-        finishCurrent();
+        finishCurrent(generation);
+    }
+
+    /** Control-flow signal: this copy's generation died. */
+    private static final class PickSupersededException extends RuntimeException {
+    }
+
+    private static void deleteCopies(List<File> copied, File currentDest, File dir) {
+        // Best effort: Rust's staging sweep owns the cache
+        // dir, but do not leave partial albums behind.
+        for (File file : copied) {
+            file.delete();
+        }
+        if (currentDest != null) {
+            currentDest.delete();
+        }
+        dir.delete();
     }
 
     private static String displayName(ContentResolver resolver, Uri uri, int index) {

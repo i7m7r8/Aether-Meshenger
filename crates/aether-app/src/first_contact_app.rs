@@ -53,7 +53,7 @@ use tracing::{info, warn};
 
 use crate::session_blocker_app::{self, SessionBlocker};
 use crate::{
-    AppState, AppWindow, InitiateOutcome, NodeRequest, app_weak, contact_presence,
+    AppState, AppWindow, InitiateOutcome, NodeRequest, RecoveringMutex, app_weak, contact_presence,
     handle_handshake_bytes, is_blocked, linked_devices_app, note_peer_identity, now_millis,
     record_expected_fingerprint, relay_forward_app, rendezvous_app, username_tofu,
 };
@@ -122,15 +122,23 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// mismatch / timeout) always reaches the fallback logic.
 const IDENTITY_FETCH_DEADLINE: Duration = Duration::from_secs(20);
 
-/// Pure budget for the next slot fetch: the per-lookup
-/// timeout clamped to the remaining total deadline, or
-/// `None` once the deadline is spent.
-fn identity_fetch_budget(elapsed: Duration, per_lookup: Duration) -> Option<Duration> {
+/// Pure budget for the next slot fetch: `(per_lookup,
+/// remaining)` where `per_lookup` is the per-lookup timeout
+/// clamped to the remaining total deadline and `remaining`
+/// is the whole time left in the scan, or `None` once the
+/// deadline is spent. The two must not be conflated: a
+/// chunked fetch spends its per-lookup timeout twice
+/// (manifest lookup, then the parallel chunk lookups), so
+/// wrapping the whole slot fetch in `per_lookup` cancels a
+/// slot whose manifest already arrived and aborts the scan
+/// before later slots are tried. The outer wrap uses
+/// `remaining`; only the inner lookups use `per_lookup`.
+fn identity_fetch_budget(elapsed: Duration, per_lookup: Duration) -> Option<(Duration, Duration)> {
     let remaining = IDENTITY_FETCH_DEADLINE.checked_sub(elapsed)?;
     if remaining.is_zero() {
         None
     } else {
-        Some(per_lookup.min(remaining))
+        Some((per_lookup.min(remaining), remaining))
     }
 }
 /// urgent-rx-p13-surface-fix: processed deposit ids
@@ -314,7 +322,7 @@ pub(crate) struct FirstContactState {
     ingest_failures: Mutex<HashMap<String, (u64, u64)>>,
     /// Serializes deposit-create vs direct-dial establish
     /// claim segments (see [`establish_claim_lock`]).
-    establish_claim_lock: Mutex<()>,
+    establish_claim_lock: RecoveringMutex<()>,
 }
 
 impl FirstContactState {
@@ -1101,7 +1109,7 @@ fn release_deposit_claim(fc: &FirstContactState, peer_id: &str, claim_stamp: u64
 /// overwrites the pending handshake the other path's
 /// Respond will complete. Held only across sync code
 /// (never across an await).
-pub(crate) fn establish_claim_lock() -> &'static Mutex<()> {
+pub(crate) fn establish_claim_lock() -> &'static RecoveringMutex<()> {
     &global_fc().establish_claim_lock
 }
 
@@ -2510,12 +2518,18 @@ async fn fetch_identity_record_slots(
     let mut mismatched: Option<Box<aether_messaging::first_contact_dht::IdentityRecord>> = None;
     'scan: for epoch in record_fetch_epochs(now, IDENTITY_RECORD_TTL_MILLIS) {
         for slot in IDENTITY_RECORD_SLOTS {
-            let Some(budget) = identity_fetch_budget(started.elapsed(), timeout) else {
+            let Some((budget, remaining)) = identity_fetch_budget(started.elapsed(), timeout)
+            else {
                 saw_timeout = true;
                 break 'scan;
             };
+            // Outer wrap is the total remaining deadline, not
+            // the per-lookup budget: fetch_chunked spends the
+            // budget on the manifest and again on the chunks,
+            // so a per-lookup outer wrap would cancel a slot
+            // mid-chunks and discard every later slot.
             let fetched = tokio::time::timeout(
-                budget,
+                remaining,
                 fetch_chunked(
                     dht,
                     fingerprint,
@@ -7743,17 +7757,25 @@ mod tests {
 
     #[test]
     fn identity_fetch_budget_clamps_to_total_deadline() {
-        // Fresh scan: full per-lookup timeout.
+        // Fresh scan: full per-lookup timeout inside, whole
+        // deadline as the outer wrap — a slot may spend the
+        // per-lookup budget on manifest and again on chunks
+        // without the outer wrap cancelling it and
+        // discarding later slots.
         assert_eq!(
             identity_fetch_budget(Duration::ZERO, LOOKUP_TIMEOUT),
-            Some(LOOKUP_TIMEOUT)
+            Some((LOOKUP_TIMEOUT, IDENTITY_FETCH_DEADLINE))
+        );
+        assert!(
+            IDENTITY_FETCH_DEADLINE > LOOKUP_TIMEOUT * 2,
+            "outer wrap must fit manifest + chunk phases"
         );
         // Near the deadline: only the remainder is granted,
         // so the scan can never outlive the 20 s budget
         // (and therefore never the 120 s deposits phase).
         assert_eq!(
             identity_fetch_budget(Duration::from_secs(17), LOOKUP_TIMEOUT),
-            Some(Duration::from_secs(3))
+            Some((Duration::from_secs(3), Duration::from_secs(3)))
         );
         // Deadline spent: no further slot fetch starts.
         assert_eq!(

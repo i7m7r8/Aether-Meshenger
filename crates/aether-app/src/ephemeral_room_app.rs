@@ -629,12 +629,25 @@ fn handle_frame_inner(
             |recorded| redeem_peer_matches(state, recorded, peer),
         )
     }) {
-        EphemeralRoomOutcome::Redeemed { pseudonym, .. } => {
+        EphemeralRoomOutcome::Redeemed {
+            pseudonym,
+            created_millis,
+            ..
+        } => {
             info!("ephemeral room {pseudonym} redeemed by {peer}; QR burned");
             // Wire receiver UI: PendingIncoming + notification
             // Accept/Decline + pending list/room row. Redeem
             // alone left no accept surface at all.
-            crate::contact_presence::surface_room_redeem_request(state, weak, peer, &pseudonym);
+            // `created_millis` lets the surface tell a fresh
+            // post-decline QR (new consent) from a replay of
+            // the declined room.
+            crate::contact_presence::surface_room_redeem_request(
+                state,
+                weak,
+                peer,
+                &pseudonym,
+                created_millis,
+            );
         }
         EphemeralRoomOutcome::Rejected { reason } => {
             warn!("ephemeral room redeem from {peer} rejected: {reason}");
@@ -758,21 +771,33 @@ pub(crate) fn seed_redeemed_room_for_test(state: &AppState, redeemer: &str) {
 /// — background ingest, process kill between burn and
 /// surface, an older build) or only our own outgoing
 /// request (`PendingOutgoing`: crossed requests whose
-/// redeem surface never ran). Settled states
-/// (Accepted/Declined/Blocked) and an already-pending
-/// incoming request are never repaired: a decline is the
-/// user's decision and must not resurrect. Pure for tests.
+/// redeem surface never ran), or a `Declined` entry older
+/// than this room (the issuer declined, then issued a
+/// fresh QR — new consent — whose burn landed without
+/// the surface, e.g. kill between burn and surface).
+/// Accepted/Blocked, an already-pending incoming request,
+/// and a decline at/after this room's creation are never
+/// repaired: that decline is the user's decision on this
+/// very invite and must not resurrect. Pure for tests.
 fn room_repair_needed(
     room_state: EphemeralRoomState,
     redeemed_by: Option<&str>,
     contact_state: Option<aether_messaging::contact::ContactState>,
+    room_created_millis: u64,
+    contact_updated_millis: Option<u64>,
 ) -> bool {
     room_state == EphemeralRoomState::Redeemed
         && redeemed_by.is_some_and(|peer| !peer.is_empty())
-        && matches!(
+        && (matches!(
             contact_state,
             None | Some(aether_messaging::contact::ContactState::PendingOutgoing)
-        )
+        ) || (contact_state == Some(aether_messaging::contact::ContactState::Declined)
+            && contact_updated_millis.is_some_and(|declined_millis| {
+                crate::contact_presence::room_issued_after_decline(
+                    room_created_millis,
+                    declined_millis,
+                )
+            })))
 }
 
 /// Diagnostic contact-book state for a redeemed room row,
@@ -792,19 +817,30 @@ fn book_state_label(
     }
 }
 
-/// Contact-book state for a redeemer, under the canonical
-/// identity key first, then the raw redeemed-by key (an
-/// entry ingested before the alias was learned).
+/// Contact-book state for a redeemer, alias-aware across
+/// every book key of the identity (see
+/// `contact_presence::room_redeem_effective_entry`): a
+/// decline/block under a sibling-device key must hide the
+/// row's Accept exactly like a canonical one, and an alias
+/// pending entry must show it.
 fn redeemer_contact_state(
     state: &AppState,
     peer: &str,
+    room_created_millis: u64,
 ) -> Option<aether_messaging::contact::ContactState> {
-    let canonical = state.session.canonical_identity(peer);
-    state
-        .contact_book
-        .lock()
-        .ok()
-        .and_then(|book| book.state(&canonical).or_else(|| book.state(peer)))
+    redeemer_contact_entry(state, peer, room_created_millis).map(|(contact_state, _)| contact_state)
+}
+
+/// Contact-book state + `updated_millis` for a redeemer
+/// (same key resolution as [`redeemer_contact_state`]).
+/// The timestamp is the decline stamp the fresh-room
+/// repair compares the room's creation against.
+fn redeemer_contact_entry(
+    state: &AppState,
+    peer: &str,
+    room_created_millis: u64,
+) -> Option<(aether_messaging::contact::ContactState, u64)> {
+    crate::contact_presence::room_redeemer_entry(state, peer, room_created_millis)
 }
 
 /// Repaint the one-time rooms list from the issuer book.
@@ -854,8 +890,15 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
         let Some(peer) = record.redeemed_by.as_deref() else {
             continue;
         };
-        let contact_state = redeemer_contact_state(state, peer);
-        if !room_repair_needed(record.state, Some(peer), contact_state) {
+        let contact_entry = redeemer_contact_entry(state, peer, record.created_millis);
+        let contact_state = contact_entry.map(|(contact_state, _)| contact_state);
+        if !room_repair_needed(
+            record.state,
+            Some(peer),
+            contact_state,
+            record.created_millis,
+            contact_entry.map(|(_, updated_millis)| updated_millis),
+        ) {
             continue;
         }
         if let Some(state_arc) = state.arc_self() {
@@ -869,6 +912,7 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
                 Some(&app.as_weak()),
                 peer,
                 &record.pseudonym,
+                record.created_millis,
             );
         } else {
             warn!(
@@ -891,7 +935,7 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
             let contact_state = record
                 .redeemed_by
                 .as_deref()
-                .and_then(|peer| redeemer_contact_state(state, peer));
+                .and_then(|peer| redeemer_contact_state(state, peer, record.created_millis));
             let pending_accept =
                 room_pending_accept(record.state, record.redeemed_by.as_deref(), contact_state);
             let (status, revocable) = match record.state {
@@ -1087,42 +1131,82 @@ mod tests {
                 EphemeralRoomState::Redeemed,
                 Some("peer-a"),
                 contact_state,
+                1_000,
+                Some(500),
             ));
         }
         // Already surfaced or settled: never repair, a
-        // decline/block must not resurrect as Accept.
+        // block must not resurrect as Accept, and neither
+        // must a decline of this very room (room created
+        // at/before the decline stamp).
         for contact_state in [
             Some(ContactState::PendingIncoming),
             Some(ContactState::Accepted),
-            Some(ContactState::Declined),
             Some(ContactState::Blocked),
         ] {
             assert!(!room_repair_needed(
                 EphemeralRoomState::Redeemed,
                 Some("peer-a"),
                 contact_state,
+                2_000,
+                Some(500),
             ));
         }
+        for room_created_millis in [499, 500] {
+            assert!(!room_repair_needed(
+                EphemeralRoomState::Redeemed,
+                Some("peer-a"),
+                Some(ContactState::Declined),
+                room_created_millis,
+                Some(500),
+            ));
+        }
+        // Declined, then a fresh room issued after the
+        // decline burned without surfacing: repair it —
+        // the fresh QR was the issuer's new consent.
+        assert!(room_repair_needed(
+            EphemeralRoomState::Redeemed,
+            Some("peer-a"),
+            Some(ContactState::Declined),
+            501,
+            Some(500),
+        ));
+        // No decline stamp to compare: never guess fresh.
+        assert!(!room_repair_needed(
+            EphemeralRoomState::Redeemed,
+            Some("peer-a"),
+            Some(ContactState::Declined),
+            501,
+            None,
+        ));
         // Live/revoked rooms and a missing redeemer have
         // nobody to surface.
         assert!(!room_repair_needed(
             EphemeralRoomState::Active,
             Some("peer-a"),
             None,
+            1_000,
+            None,
         ));
         assert!(!room_repair_needed(
             EphemeralRoomState::Revoked,
             Some("peer-a"),
             None,
+            1_000,
+            None,
         ));
         assert!(!room_repair_needed(
             EphemeralRoomState::Redeemed,
             None,
-            None
+            None,
+            1_000,
+            None,
         ));
         assert!(!room_repair_needed(
             EphemeralRoomState::Redeemed,
             Some(""),
+            None,
+            1_000,
             None,
         ));
         // Diagnostic label names every state incl. missing.

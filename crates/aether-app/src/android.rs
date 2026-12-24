@@ -4927,19 +4927,27 @@ extern "system" fn call_platform_event_native(
     kind: jni::objects::JString<'_>,
     arg: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let kind: String = env
-            .cast_local::<jni::objects::JString>(kind)?
-            .try_to_string(env)?;
-        let arg: String = env
-            .cast_local::<jni::objects::JString>(arg)?
-            .try_to_string(env)?;
-        if let Some(event) = slice12::parse_call_platform_event(&kind, &arg) {
-            queue_call_platform_event(event);
-        }
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let kind: String = env
+                .cast_local::<jni::objects::JString>(kind)?
+                .try_to_string(env)?;
+            let arg: String = env
+                .cast_local::<jni::objects::JString>(arg)?
+                .try_to_string(env)?;
+            if let Some(event) = slice12::parse_call_platform_event(&kind, &arg) {
+                queue_call_platform_event(event);
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Push one call-platform snapshot to Android: Telecom
@@ -5678,48 +5686,56 @@ extern "system" fn screen_frame_native(
     u: jni::objects::JByteArray<'_>,
     v: jni::objects::JByteArray<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let y_bytes = env.convert_byte_array(&y)?;
-        let u_bytes = env.convert_byte_array(&u)?;
-        let v_bytes = env.convert_byte_array(&v)?;
-        let (Ok(width), Ok(height)) = (usize::try_from(width), usize::try_from(height)) else {
-            return Ok(());
-        };
-        let Some(rgba) = aether_media::yuv420_to_rgba(
-            aether_media::YuvPlane {
-                data: &y_bytes,
-                row_stride: width,
-                pixel_stride: 1,
-            },
-            aether_media::YuvPlane {
-                data: &u_bytes,
-                row_stride: width / 2,
-                pixel_stride: 1,
-            },
-            aether_media::YuvPlane {
-                data: &v_bytes,
-                row_stride: width / 2,
-                pixel_stride: 1,
-            },
-            width,
-            height,
-        ) else {
-            return Ok(());
-        };
-        let frame = aether_media::VideoFrame {
-            width: u32::try_from(width).unwrap_or(0),
-            height: u32::try_from(height).unwrap_or(0),
-            format: "RGBA".to_string(),
-            data: rgba,
-        };
-        if let Ok(guard) = SCREEN_TX.lock()
-            && let Some(tx) = guard.as_ref()
-        {
-            let _ = tx.try_send(frame);
-        }
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let y_bytes = env.convert_byte_array(&y)?;
+            let u_bytes = env.convert_byte_array(&u)?;
+            let v_bytes = env.convert_byte_array(&v)?;
+            let (Ok(width), Ok(height)) = (usize::try_from(width), usize::try_from(height)) else {
+                return Ok(());
+            };
+            let Some(rgba) = aether_media::yuv420_to_rgba(
+                aether_media::YuvPlane {
+                    data: &y_bytes,
+                    row_stride: width,
+                    pixel_stride: 1,
+                },
+                aether_media::YuvPlane {
+                    data: &u_bytes,
+                    row_stride: width / 2,
+                    pixel_stride: 1,
+                },
+                aether_media::YuvPlane {
+                    data: &v_bytes,
+                    row_stride: width / 2,
+                    pixel_stride: 1,
+                },
+                width,
+                height,
+            ) else {
+                return Ok(());
+            };
+            let frame = aether_media::VideoFrame {
+                width: u32::try_from(width).unwrap_or(0),
+                height: u32::try_from(height).unwrap_or(0),
+                format: "RGBA".to_string(),
+                data: rgba,
+            };
+            if let Ok(guard) = SCREEN_TX.lock()
+                && let Some(tx) = guard.as_ref()
+            {
+                let _ = tx.try_send(frame);
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Whether the device can show the biometric / device-
@@ -5910,7 +5926,11 @@ pub(crate) fn load_app_class_current<'local>(
 /// "could not open the file picker" with no recovery.
 #[cfg(target_os = "android")]
 enum MultiPickStart {
-    Started,
+    /// Generation of the pick this caller owns. Every
+    /// poll/take/cancel is scoped to it Java-side, so a
+    /// stale poller can never observe, consume, or cancel
+    /// a newer pick that replaced its own.
+    Started(i64),
     AlreadyOpen,
     Unavailable(String),
 }
@@ -5935,7 +5955,7 @@ fn multi_pick_request_mode(gallery: bool, camera: bool) -> MultiPickStart {
         return MultiPickStart::Unavailable("no Android activity or Java VM".to_string());
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i64> {
         // Safety: live activity reference, borrowed for this frame.
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
         // Safety: same live activity reference as above.
@@ -5944,27 +5964,27 @@ fn multi_pick_request_mode(gallery: bool, camera: bool) -> MultiPickStart {
             env.call_static_method(
                 class,
                 jni::jni_str!("requestCamera"),
-                jni::jni_sig!("(Landroid/app/Activity;)I"),
+                jni::jni_sig!("(Landroid/app/Activity;)J"),
                 &[jni::objects::JValue::Object(activity.as_ref())],
             )?
-            .i()
+            .j()
         } else {
             env.call_static_method(
                 class,
                 jni::jni_str!("request"),
-                jni::jni_sig!("(Landroid/app/Activity;Z)I"),
+                jni::jni_sig!("(Landroid/app/Activity;Z)J"),
                 &[
                     jni::objects::JValue::Object(activity.as_ref()),
                     jni::objects::JValue::Bool(gallery),
                 ],
             )?
-            .i()
+            .j()
         }
     });
     match outcome {
-        // MultiPickActivity.START_STARTED / START_ALREADY_OPEN.
-        Ok(0) => MultiPickStart::Started,
-        Ok(1) => MultiPickStart::AlreadyOpen,
+        // Generation > 0 = started; START_ALREADY_OPEN = -1.
+        Ok(generation) if generation > 0 => MultiPickStart::Started(generation),
+        Ok(-1) => MultiPickStart::AlreadyOpen,
         Ok(other) => MultiPickStart::Unavailable(format!("unexpected picker start code {other}")),
         Err(error) => {
             eprintln!("aether: multi-pick request failed: {error}");
@@ -5973,10 +5993,12 @@ fn multi_pick_request_mode(gallery: bool, camera: bool) -> MultiPickStart {
     }
 }
 
-/// Poll `MultiPickActivity` state: 0 pending, 1 done,
-/// 2 cancelled, 3 error; -1 when the VM is unreachable.
+/// Poll `MultiPickActivity` state for `generation`:
+/// 0 pending, 1 done, 2 cancelled, 3 error, 4 superseded
+/// (a newer pick replaced this generation); -1 when the
+/// VM is unreachable.
 #[cfg(target_os = "android")]
-fn multi_pick_state() -> i32 {
+fn multi_pick_state(generation: i64) -> i32 {
     let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
         return -1;
     };
@@ -5984,16 +6006,27 @@ fn multi_pick_state() -> i32 {
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
         // Safety: live activity reference.
         let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
-        env.call_static_method(class, jni::jni_str!("pollState"), jni::jni_sig!("()I"), &[])?
-            .i()
+        env.call_static_method(
+            class,
+            jni::jni_str!("pollState"),
+            jni::jni_sig!("(J)I"),
+            &[jni::objects::JValue::Long(generation)],
+        )?
+        .i()
     });
     outcome.unwrap_or(-1)
 }
 
 /// Take a `String` result from `MultiPickActivity`
-/// (`takePathsJoined` / `takeError`), clearing it Java-side.
+/// (`takePathsJoined` / `takeError`) for `generation`,
+/// clearing it Java-side. `None` when the generation was
+/// superseded (Java returns null: the newer pick's result
+/// is not this poller's to take) or JNI failed.
 #[cfg(target_os = "android")]
-fn multi_pick_take_string(method: &'static jni::strings::JNIStr) -> Option<String> {
+fn multi_pick_take_string(
+    method: &'static jni::strings::JNIStr,
+    generation: i64,
+) -> Option<String> {
     let app = android_app()?;
     let vm = java_vm(&app)?;
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
@@ -6001,7 +6034,12 @@ fn multi_pick_take_string(method: &'static jni::strings::JNIStr) -> Option<Strin
         // Safety: live activity reference.
         let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
         let value = env
-            .call_static_method(class, method, jni::jni_sig!("()Ljava/lang/String;"), &[])?
+            .call_static_method(
+                class,
+                method,
+                jni::jni_sig!("(J)Ljava/lang/String;"),
+                &[jni::objects::JValue::Long(generation)],
+            )?
             .l()?;
         env.cast_local::<jni::objects::JString>(value)?
             .try_to_string(env)
@@ -6009,10 +6047,11 @@ fn multi_pick_take_string(method: &'static jni::strings::JNIStr) -> Option<Strin
     outcome.ok()
 }
 
-/// Phase + stall age of the in-flight multi-pick, for
-/// bounding no-progress phases. `None` when unreachable.
+/// Phase + stall age of `generation`'s multi-pick, for
+/// bounding no-progress phases. Phase -1 = superseded.
+/// `None` when unreachable.
 #[cfg(target_os = "android")]
-fn multi_pick_phase_stall() -> Option<(i32, i64)> {
+fn multi_pick_phase_stall(generation: i64) -> Option<(i32, i64)> {
     let app = android_app()?;
     let vm = java_vm(&app)?;
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
@@ -6023,16 +6062,16 @@ fn multi_pick_phase_stall() -> Option<(i32, i64)> {
             .call_static_method(
                 &class,
                 jni::jni_str!("pollPhase"),
-                jni::jni_sig!("()I"),
-                &[],
+                jni::jni_sig!("(J)I"),
+                &[jni::objects::JValue::Long(generation)],
             )?
             .i()?;
         let stall = env
             .call_static_method(
                 &class,
                 jni::jni_str!("pollStallMillis"),
-                jni::jni_sig!("()J"),
-                &[],
+                jni::jni_sig!("(J)J"),
+                &[jni::objects::JValue::Long(generation)],
             )?
             .j()?;
         Ok((phase, stall))
@@ -6040,33 +6079,43 @@ fn multi_pick_phase_stall() -> Option<(i32, i64)> {
     .ok()
 }
 
-/// Acknowledge a cancelled multi-pick, clearing it Java-side.
+/// Acknowledge `generation`'s cancelled multi-pick,
+/// clearing it Java-side. No-op when superseded.
 #[cfg(target_os = "android")]
-fn multi_pick_take_cancelled() {
-    multi_pick_void(jni::jni_str!("takeCancelled"));
+fn multi_pick_take_cancelled(generation: i64) {
+    multi_pick_generation_bool(jni::jni_str!("takeCancelled"), generation);
 }
 
-/// Abort a stalled multi-pick: Java bumps its generation
-/// so a late launch/copy result is discarded, and clears
-/// ACTIVE so the next pick can open.
+/// Abort `generation`'s stalled multi-pick: Java bumps
+/// its generation so a late launch/copy result is
+/// discarded, finishes the host activity, and clears
+/// ACTIVE so the next pick can open. Scoped: cancelling
+/// a superseded generation never kills the newer pick
+/// (the old unscoped cancel could, stranding that pick's
+/// poller on an idle phase forever).
 #[cfg(target_os = "android")]
-fn multi_pick_cancel() {
-    multi_pick_void(jni::jni_str!("cancelPick"));
+fn multi_pick_cancel(generation: i64) {
+    multi_pick_generation_bool(jni::jni_str!("cancelPick"), generation);
 }
 
 #[cfg(target_os = "android")]
-fn multi_pick_void(method: &'static jni::strings::JNIStr) {
+fn multi_pick_generation_bool(method: &'static jni::strings::JNIStr, generation: i64) -> bool {
     let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
-        return;
+        return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
         // Safety: live activity reference.
         let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
-        env.call_static_method(class, method, jni::jni_sig!("()V"), &[])?
-            .v()?;
-        Ok(())
+        env.call_static_method(
+            class,
+            method,
+            jni::jni_sig!("(J)Z"),
+            &[jni::objects::JValue::Long(generation)],
+        )?
+        .z()
     });
+    outcome.unwrap_or(false)
 }
 
 /// Open the Android system document picker with
@@ -6107,8 +6156,8 @@ pub fn capture_photo_blocking() -> Result<Option<PathBuf>, String> {
 
 #[cfg(target_os = "android")]
 fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf>>, String> {
-    match multi_pick_request_mode(gallery, camera) {
-        MultiPickStart::Started => {}
+    let generation = match multi_pick_request_mode(gallery, camera) {
+        MultiPickStart::Started(generation) => generation,
         MultiPickStart::AlreadyOpen => {
             return Err(if camera {
                 "the camera is already open".to_string()
@@ -6123,7 +6172,7 @@ fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf
                 format!("could not open the file picker: {detail}")
             });
         }
-    }
+    };
     // Consecutive unreachable polls. One transient JNI
     // failure mid-pick must not abandon a picker the user
     // is looking at (and strand its result, which used to
@@ -6132,9 +6181,9 @@ fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf
     // cancel.
     let mut unreachable_polls = 0_u32;
     loop {
-        // 0 pending, 1 done, 2 cancelled, 3 error (see
-        // MultiPickActivity).
-        match multi_pick_state() {
+        // 0 pending, 1 done, 2 cancelled, 3 error,
+        // 4 superseded (see MultiPickActivity).
+        match multi_pick_state(generation) {
             0 => {
                 unreachable_polls = 0;
                 // Bound no-progress phases, never the
@@ -6144,7 +6193,21 @@ fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf
                 // never runs either) 15 s; provider copy
                 // with no chunk copied 120 s; picker-open
                 // only as a 30 min lost-result guard.
-                if let Some((phase, stall_ms)) = multi_pick_phase_stall() {
+                if let Some((phase, stall_ms)) = multi_pick_phase_stall(generation) {
+                    if phase < 0 {
+                        // Superseded between the state and
+                        // phase polls: a newer pick owns the
+                        // picker now. Never cancel or wait
+                        // on it from this stale poller, and
+                        // report already-open so the caller
+                        // does not stack its single-file
+                        // fallback over the newer picker.
+                        return Err(if camera {
+                            "the camera is already open".to_string()
+                        } else {
+                            "the file picker is already open".to_string()
+                        });
+                    }
                     let limit_ms = match phase {
                         1 => 15_000,
                         3 => 120_000,
@@ -6152,7 +6215,7 @@ fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf
                         _ => i64::MAX,
                     };
                     if stall_ms > limit_ms {
-                        multi_pick_cancel();
+                        multi_pick_cancel(generation);
                         return Err(
                             "the file picker stopped responding; please try again".to_string()
                         );
@@ -6169,17 +6232,28 @@ fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf
                 // call leaves the paths in place to re-read.
                 let mut joined = None;
                 for _ in 0..5 {
-                    joined = multi_pick_take_string(jni::jni_str!("takePathsJoined"));
+                    joined = multi_pick_take_string(jni::jni_str!("takePathsJoined"), generation);
                     if joined.is_some() {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 let Some(joined) = joined else {
+                    if multi_pick_state(generation) == 4 {
+                        // Superseded while taking: the newer
+                        // pick owns the picker; already-open
+                        // keeps the caller from stacking its
+                        // fallback over it.
+                        return Err(if camera {
+                            "the camera is already open".to_string()
+                        } else {
+                            "the file picker is already open".to_string()
+                        });
+                    }
                     // Reset the Java side even though reading
                     // the result failed, or ACTIVE stays set
                     // and every later pick refuses to open.
-                    multi_pick_take_cancelled();
+                    multi_pick_take_cancelled(generation);
                     return Err("could not read the picked files".to_string());
                 };
                 let paths: Vec<PathBuf> = joined
@@ -6196,11 +6270,35 @@ fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf
                 return Ok(Some(paths));
             }
             2 => {
-                multi_pick_take_cancelled();
+                multi_pick_take_cancelled(generation);
                 return Ok(None);
             }
+            4 => {
+                // A newer pick replaced this generation
+                // (reclaim after a stall, or a take by the
+                // owning poller). Never touch the newer
+                // pick, and report already-open (truthful:
+                // the newer picker is open) so the caller
+                // does not stack its single-file fallback
+                // over it.
+                return Err(if camera {
+                    "the camera is already open".to_string()
+                } else {
+                    "the file picker is already open".to_string()
+                });
+            }
             3 => {
-                let message = multi_pick_take_string(jni::jni_str!("takeError"))
+                let taken = multi_pick_take_string(jni::jni_str!("takeError"), generation);
+                if taken.is_none() && multi_pick_state(generation) == 4 {
+                    // Superseded while taking the error:
+                    // same no-stack rule as state 4 above.
+                    return Err(if camera {
+                        "the camera is already open".to_string()
+                    } else {
+                        "the file picker is already open".to_string()
+                    });
+                }
+                let message = taken
                     .filter(|text| !text.is_empty())
                     .unwrap_or_else(|| "file picker failed".to_string());
                 return Err(message);
@@ -6208,7 +6306,7 @@ fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf
             _ => {
                 unreachable_polls += 1;
                 if unreachable_polls >= 50 {
-                    multi_pick_cancel();
+                    multi_pick_cancel(generation);
                     return Err("the file picker closed without answering".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -6248,6 +6346,25 @@ pub fn capture_photo_blocking() -> Result<Option<PathBuf>, String> {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: slint::android::AndroidApp) {
+    // FFI entry from the NativeActivity glue: a panic must
+    // never unwind into the C glue (process abort, possibly
+    // before the panic log is flushed). The inner body exits
+    // the process itself on every normal path, so reaching
+    // the guard's error arm means a genuine panic: log it
+    // and exit non-zero so the next launch is a fresh
+    // process, same as the destroy path below.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        android_main_inner(app);
+    }))
+    .is_err()
+    {
+        eprintln!("aether: android_main panicked; exiting for a fresh relaunch");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_main_inner(app: slint::android::AndroidApp) {
     // One UI per process (see the module lifecycle note): a second
     // entry means the first activity was destroyed but the process
     // survived. The Slint backend/window adapter still point at the
@@ -6288,7 +6405,16 @@ pub fn android_main(app: slint::android::AndroidApp) {
     // event listener tracks foreground/background for the
     // battery node policy (see `on_android_lifecycle_event`).
     if let Err(error) = slint::android::init_with_event_listener(app.clone(), |event| {
-        on_android_lifecycle_event(event);
+        // Called from the android-activity glue: a panic here
+        // (e.g. in the PiP JNI on Pause) must not unwind into
+        // the glue and abort the process mid-lifecycle.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_android_lifecycle_event(event);
+        }))
+        .is_err()
+        {
+            eprintln!("aether: lifecycle event handler panicked; continuing");
+        }
     }) {
         eprintln!("aether: Slint Android backend already installed ({error}); continuing");
     }

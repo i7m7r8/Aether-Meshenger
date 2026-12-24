@@ -329,11 +329,21 @@ fn cityhash64(data: &[u8]) -> u64 {
 #[cfg(target_os = "android")]
 #[unsafe(export_name = "_ZNSt6__ndk113__hash_memoryEPKvm")]
 pub unsafe extern "C" fn libcxx_hash_memory(ptr: *const core::ffi::c_void, len: usize) -> usize {
-    if len == 0 {
-        return cityhash64(&[]) as usize;
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    cityhash64(bytes) as usize
+    // Called from Skia's C++: a panic must never unwind
+    // across that boundary (abort). `cityhash64` is pure
+    // arithmetic over the caller's slice and should not
+    // panic; if it ever does, hash 0 (a valid, if unlucky,
+    // bucket) instead of taking the process down.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if len == 0 {
+            return cityhash64(&[]) as usize;
+        }
+        // Safety: the caller contract above (`ptr` readable
+        // for `len` bytes).
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+        cityhash64(bytes) as usize
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -437,6 +437,7 @@ pub fn transcode_image(bytes: &[u8], quality: MediaSendQuality) -> Option<(Vec<u
     if is_animated(bytes) {
         return None;
     }
+    let _permit = crate::acquire_image_decode_permit(bytes);
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;

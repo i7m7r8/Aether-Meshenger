@@ -180,15 +180,16 @@ fn photo_thumbnail(path: &Path) -> Option<ThumbPixels> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
+    let _permit = crate::acquire_image_decode_permit(&bytes);
     let decoded = crate::decode_image_bounded(&bytes)?;
-    let thumb = decoded.thumbnail(THUMB_EDGE, THUMB_EDGE).to_rgba8();
+    let thumb = decoded.thumbnail(THUMB_EDGE, THUMB_EDGE).into_rgba8();
     let (width, height) = thumb.dimensions();
     if width == 0 || height == 0 {
         return None;
     }
     let orientation = aether_media::exif_orientation(&bytes).unwrap_or(1);
     let (rgba, width, height) =
-        aether_media::apply_orientation_rgba(thumb.as_raw(), width, height, orientation);
+        aether_media::apply_orientation_rgba_owned(thumb.into_raw(), width, height, orientation);
     Some(ThumbPixels {
         rgba,
         width,
