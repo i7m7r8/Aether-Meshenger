@@ -2082,7 +2082,8 @@ mod ui_refresh {
     /// banner, redeemed-room Accept row, open room's Accept
     /// panel — narrow steps the drain can yield between,
     /// not the full chats cascade.
-    pub(crate) const CONTACT_SETTLE: u32 = CHAT_LIST | FOLDERS | CONTACTS | ROOMS | MESSAGES;
+    pub(crate) const CONTACT_SETTLE: u32 =
+        CHAT_LIST | FOLDERS | CONTACTS | ROOMS | MESSAGES_TARGETED;
 
     /// Drop surfaces a wider surface in the same mask already
     /// repaints, so one drain never rebuilds the same list
@@ -2177,8 +2178,13 @@ fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
                             }
                         }
                     }
-                    let previous = UI_REFRESH_PENDING.fetch_or(mask, Ordering::AcqRel);
-                    if previous == 0 {
+                    // Always queue the trailing drain: a
+                    // mid-drain producer saw pending != 0
+                    // and queued nothing, trusting this
+                    // yield to requeue — guarding on
+                    // previous == 0 stranded its bits.
+                    let _ = UI_REFRESH_PENDING.fetch_or(mask, Ordering::AcqRel);
+                    {
                         let state = state.clone();
                         let weak = weak.clone();
                         if slint::invoke_from_event_loop(move || {
@@ -45491,7 +45497,11 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // repaints chats+messages+rooms (rooms included so the
     // room Accept row surfaces on cold start too).
     crash_breadcrumb("init-defer-refresh");
-    schedule_ui_refresh(&state, &app.as_weak(), ui_refresh::CONTACT_SETTLE);
+    schedule_ui_refresh(
+        &state,
+        &app.as_weak(),
+        ui_refresh::CONTACT_SETTLE | ui_refresh::MESSAGES,
+    );
     // Groups picker/list refresh deferred (ANR slice A).
     wire_chat(app, &state);
     wire_qr_scan(app, &state);
