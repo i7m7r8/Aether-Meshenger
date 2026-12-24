@@ -803,6 +803,51 @@ impl ContactBook {
         }
     }
 
+    /// Forget one entry entirely (delete / unblock): a later
+    /// genuine request must surface as fresh, never replay
+    /// against a surviving Accepted/PendingOutgoing/Declined
+    /// row. Returns true when an entry was removed.
+    pub fn forget(&mut self, peer_id: &str) -> bool {
+        self.entries.remove(peer_id).is_some()
+    }
+
+    /// Explicit re-add of a still-pending outgoing request:
+    /// rotate the request id. A silent decline on the peer
+    /// leaves this side PendingOutgoing forever, and the
+    /// peer's exact-id replay guard rejects the old id
+    /// forever; only a fresh id can surface again. Other
+    /// states return `None` (Accepted heals, Declined
+    /// already mints fresh in `request_with_conversation`).
+    pub fn rotate_pending_outgoing(
+        &mut self,
+        local_peer_id: &str,
+        peer_id: &str,
+        display_name: Option<&str>,
+        conversation_id: Uuid,
+    ) -> Option<ContactFrame> {
+        let entry = self.entries.get_mut(peer_id)?;
+        if entry.state != ContactState::PendingOutgoing || conversation_id.is_nil() {
+            return None;
+        }
+        entry.request_id = Uuid::now_v7();
+        entry.conversation_id = conversation_id;
+        entry.peer_request_id = None;
+        entry.peer_conversation_id = None;
+        entry.crossed_incoming = false;
+        entry.updated_millis = now_millis();
+        Some(ContactFrame {
+            action: ContactAction::Request,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: clean(display_name, MAX_CONTACT_NAME_CHARS),
+            greeting: None,
+            created_millis: entry.updated_millis,
+            crossed_request_id: None,
+            crossed_conversation_id: None,
+        })
+    }
+
     /// Apply a frame received from `envelope_sender` (the
     /// authenticated ratchet peer). A frame claiming a different
     /// `peer_id` is ignored, never trusted.
@@ -1296,6 +1341,31 @@ mod tests {
             ContactOutcome::Ignored { .. }
         ));
         assert_eq!(alice.state("bob"), Some(ContactState::Declined));
+    }
+
+    #[test]
+    fn explicit_readd_rotates_pending_id_and_forget_clears() {
+        let mut bob = ContactBook::new();
+        let first = bob.request("bob", "alice", None, None).unwrap();
+        // Background re-fire keeps the id.
+        let again = bob.request("bob", "alice", None, None).unwrap();
+        assert_eq!(again.request_id, first.request_id);
+        // Explicit re-add rotates: silent-decline replay
+        // guard on the peer rejects the old id forever.
+        let rotated = bob
+            .rotate_pending_outgoing("bob", "alice", None, Uuid::from_u128(9))
+            .expect("pending rotates");
+        assert_ne!(rotated.request_id, first.request_id);
+        assert_eq!(rotated.conversation_id, Uuid::from_u128(9));
+        // Forget (delete/unblock) clears the entry so a
+        // fresh request surfaces instead of replaying.
+        assert!(bob.forget("alice"));
+        assert_eq!(bob.state("alice"), None);
+        assert!(!bob.forget("alice"));
+        assert!(
+            bob.rotate_pending_outgoing("bob", "alice", None, Uuid::from_u128(9))
+                .is_none()
+        );
     }
 
     #[test]

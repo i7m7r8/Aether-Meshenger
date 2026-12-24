@@ -53,10 +53,10 @@ use crate::dht_mailbox::{
 /// How often a healthy deposit is re-verified on the DHT.
 pub const STORAGE_CHECK_INTERVAL_MILLIS: u64 = 30 * 60 * 1000;
 /// Publish age after which the deposit is re-seeded
-/// unconditionally: BEP 44 records churn out of storing
-/// nodes within hours, so refresh well before every copy
-/// can be gone. This is the expiry auto-seed.
-pub const AUTO_SEED_INTERVAL_MILLIS: u64 = 90 * 60 * 1000;
+/// unconditionally: aligned with the 30-minute mailbox
+/// republish policy — at 90 minutes a churned-out copy
+/// sat missing for up to an hour past policy.
+pub const AUTO_SEED_INTERVAL_MILLIS: u64 = 30 * 60 * 1000;
 /// Window before mailbox expiry inside which checks turn
 /// urgent and thin replication re-seeds immediately.
 pub const EXPIRY_REFRESH_WINDOW_MILLIS: u64 = 6 * 60 * 60 * 1000;

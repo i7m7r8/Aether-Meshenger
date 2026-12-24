@@ -4313,11 +4313,14 @@ fn repost_locked_missed_call_notice(
 /// Calls tab) leaves its notification in the shade — the
 /// Java side no longer cancels it — while the tap itself
 /// brings the app forward onto the PIN pad.
-/// Repost a contact-request notification without actions
-/// after a shade Accept / Decline was refused by the screen
-/// lock: same tag/id, "unlock first" body, empty peer id so
-/// Java posts no Accept / Decline. Silent update. The request
-/// itself stays pending in the banner/list.
+/// Repost a contact-request notification after a shade
+/// Accept / Decline was refused by the screen lock: same
+/// tag/id, "unlock first" body, but peer id + Accept /
+/// Decline labels preserved — stripping them destroyed
+/// the only shade Accept surface, and after unlocking
+/// there was nothing left to tap. A tap while still
+/// locked is refused again by the same gate. Silent
+/// update; the request stays pending in the banner/list.
 #[cfg(target_os = "android")]
 fn repost_locked_contact_notice(state: &Arc<AppState>, peer_id: &str, conversation_id: &str) {
     let name = crate::display_name_for(state, peer_id);
@@ -4327,8 +4330,11 @@ fn repost_locked_contact_notice(state: &Arc<AppState>, peer_id: &str, conversati
         crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন"),
         conversation_id,
     );
+    request.peer_id = peer_id.to_string();
     request.silent_update = true;
     request.labels.summary = crate::tr(state, "New messages", "নতুন বার্তা").to_string();
+    request.labels.accept = crate::tr(state, "Accept", "গ্রহণ করুন").to_string();
+    request.labels.decline = crate::tr(state, "Decline", "প্রত্যাখ্যান").to_string();
     state.push.notify_request(request);
 }
 
@@ -4464,6 +4470,52 @@ fn contact_notification_action_current_for(
         |key| crate::ephemeral_room_app::room_redeemed_by(state, key),
         conversation_id,
     )
+}
+
+/// Still-actionable pending entry for a peer (exact /
+/// canonical / alias), for reposting a notification whose
+/// conversation id was orphaned by agreed-id adoption:
+/// the stale guard must not just cancel the only Accept
+/// surface while the request is still pending.
+#[cfg(target_os = "android")]
+fn actionable_pending_entry(
+    state: &Arc<AppState>,
+    peer_id: &str,
+) -> Option<(String, aether_messaging::contact::ContactEntry)> {
+    use aether_messaging::contact::ContactState;
+    let canonical = state.session.canonical_identity(peer_id);
+    let snapshot: Vec<(String, aether_messaging::contact::ContactEntry)> =
+        state.contact_book.lock().map_or_else(
+            |_| Vec::new(),
+            |book| {
+                book.keys()
+                    .into_iter()
+                    .filter_map(|key| book.get(&key).map(|entry| (key, entry.clone())))
+                    .collect()
+            },
+        );
+    snapshot.into_iter().find(|(key, entry)| {
+        (key == peer_id || key == &canonical || state.session.canonical_identity(key) == canonical)
+            && (entry.state == ContactState::PendingIncoming
+                || (entry.state == ContactState::PendingOutgoing
+                    && (entry.crossed_incoming
+                        || crate::ephemeral_room_app::room_redeemed_by(state, key))))
+    })
+}
+
+/// Stale shade tap: if the request is still actionable
+/// under a different (adopted) conversation id, repost
+/// the notification for the live entry instead of only
+/// cancelling; truly settled requests just cancel.
+#[cfg(target_os = "android")]
+fn settle_stale_contact_tap(state: &Arc<AppState>, peer_id: &str, conversation_id: &str) {
+    if let Some((key, entry)) = actionable_pending_entry(state, peer_id) {
+        crate::contact_presence::notify_contact_request(state, &key, entry.conversation_id);
+    }
+    state
+        .push
+        .cancel_contact_request_notification(conversation_id);
+    crate::refresh_contacts_from_notification(state);
 }
 
 /// Panic guard for one shade action: a panicking handler
@@ -4606,10 +4658,7 @@ fn handle_notification_action_inner(state: &Arc<AppState>, action: NotificationA
                 contact_notification_action_current_for(state, &peer_id, &conversation_id);
             if !current {
                 warn!("push: stale shade accept tap for {peer_id} ignored");
-                state
-                    .push
-                    .cancel_contact_request_notification(&conversation_id);
-                crate::refresh_contacts_from_notification(state);
+                settle_stale_contact_tap(state, &peer_id, &conversation_id);
                 return;
             }
             // Cancel the shade entry BEFORE the accept
@@ -4646,10 +4695,7 @@ fn handle_notification_action_inner(state: &Arc<AppState>, action: NotificationA
                 contact_notification_action_current_for(state, &peer_id, &conversation_id);
             if !current {
                 warn!("push: stale shade decline tap for {peer_id} ignored");
-                state
-                    .push
-                    .cancel_contact_request_notification(&conversation_id);
-                crate::refresh_contacts_from_notification(state);
+                settle_stale_contact_tap(state, &peer_id, &conversation_id);
                 return;
             }
             // Same shade split as Accept above: cancel

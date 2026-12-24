@@ -1061,16 +1061,34 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
     // notifies — none of that may run inside a repaint
     // (accept-freeze). The surface queues its own
     // repaint, so the Accept button lands next drain.
+    // Need-check BEFORE claiming: claiming first burned
+    // the 60s window on rows that needed no repair, and
+    // keying by pseudonym let one room's claim suppress
+    // another's. Claim is per room id, only when repair
+    // is actually needed right now.
     let repair_records: Vec<_> = records
         .iter()
-        .filter(|record| record.redeemed_by.is_some())
+        .filter(|record| {
+            let Some(peer) = record.redeemed_by.as_deref() else {
+                return false;
+            };
+            let contact_entry = redeemer_contact_entry(state, peer, record.created_millis);
+            room_repair_needed(
+                record.state,
+                Some(peer),
+                contact_entry.map(|(contact_state, _)| contact_state),
+                record.created_millis,
+                contact_entry.map(|(_, updated_millis)| updated_millis),
+            )
+        })
         .filter(|record| {
             ROOM_REPAIR_CLAIMS.lock().is_ok_and(|mut claims| {
+                let key = record.room_id.to_string();
                 let due = claims
-                    .get(&record.pseudonym)
+                    .get(&key)
                     .is_none_or(|at| now.saturating_sub(*at) >= 60_000);
                 if due {
-                    claims.insert(record.pseudonym.clone(), now);
+                    claims.insert(key, now);
                 }
                 due
             })
@@ -1102,13 +1120,21 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
                         record.pseudonym,
                         book_state_label(contact_state)
                     );
-                    let _ = crate::contact_presence::surface_room_redeem_request(
+                    let surfaced = crate::contact_presence::surface_room_redeem_request(
                         &state_arc,
                         Some(&weak),
                         peer,
                         &record.pseudonym,
                         record.created_millis,
                     );
+                    if !surfaced {
+                        // Release the claim so the next
+                        // repaint retries instead of hiding
+                        // Accept for the whole 60s window.
+                        if let Ok(mut claims) = ROOM_REPAIR_CLAIMS.lock() {
+                            claims.remove(&record.room_id.to_string());
+                        }
+                    }
                 }
             });
         }

@@ -133,6 +133,37 @@ pub fn load_presence_tracker(store: &aether_store::Store, data_dir: &Path) -> Pr
 /// save that started after it.
 static CONTACT_BOOK_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Forget every contact-book entry for one identity
+/// (canonical key, raw key, sibling-device alias keys):
+/// delete/unblock must not leave a surviving
+/// Accepted/PendingOutgoing/Declined row that replays
+/// against the next genuine request. Persists the book.
+/// Returns how many entries were removed.
+pub fn forget_contact_book_identity(state: &AppState, peer_id: &str) -> usize {
+    let canonical = state.session.canonical_identity(peer_id);
+    // Alias scan after the book lock drops:
+    // `canonical_identity` takes the session lock.
+    let all_keys: Vec<String> = state
+        .contact_book
+        .lock()
+        .map_or_else(|_| Vec::new(), |book| book.keys());
+    let keys: Vec<String> = all_keys
+        .into_iter()
+        .filter(|key| {
+            key == &canonical
+                || key == peer_id
+                || state.session.canonical_identity(key) == canonical
+        })
+        .collect();
+    let removed = state.contact_book.lock().map_or(0, |mut book| {
+        keys.iter().filter(|key| book.forget(key)).count()
+    });
+    if removed > 0 {
+        save_contact_book(state);
+    }
+    removed
+}
+
 pub fn save_contact_book(state: &AppState) {
     use std::sync::atomic::Ordering;
     let _save_guard = CONTACT_BOOK_SAVE_LOCK
@@ -965,6 +996,22 @@ pub fn request_contact(state: &Arc<AppState>, peer_id: &str, conversation_id: Uu
     );
 }
 
+/// Explicit user re-add (invite/QR/username add of an
+/// existing contact): a still-pending outgoing request
+/// rotates to a fresh request id, because a silent
+/// decline leaves this side pending and the peer rejects
+/// the old id forever. Background re-fires keep using
+/// [`request_contact`] and never rotate.
+pub fn request_contact_explicit_readd(state: &Arc<AppState>, peer_id: &str, conversation_id: Uuid) {
+    request_contact_inner(
+        state,
+        peer_id,
+        conversation_id,
+        crate::first_contact_app::request_deposit_now,
+        true,
+    );
+}
+
 /// The trigger is injected so a test can inspect the request at the exact
 /// instant the node tick is allowed to observe it.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
@@ -973,6 +1020,17 @@ pub(crate) fn request_contact_with_trigger(
     peer_id: &str,
     conversation_id: Uuid,
     trigger: impl FnOnce(&AppState, &str),
+) {
+    request_contact_inner(state, peer_id, conversation_id, trigger, false);
+}
+
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
+fn request_contact_inner(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    conversation_id: Uuid,
+    trigger: impl FnOnce(&AppState, &str),
+    explicit_readd: bool,
 ) {
     // Already accepted (re-adding an existing contact): do
     // not send a fresh request — the book would hand back
@@ -1065,15 +1123,18 @@ pub(crate) fn request_contact_with_trigger(
     // Fresh / declined / crossed-pending-incoming calls
     // are transitions and always go through (and arm the
     // gate so an immediate re-fire is suppressed).
-    let already_pending = state
-        .contact_book
-        .lock()
-        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingOutgoing));
-    if already_pending && !duplicate_frame_gate(&format!("request|{peer_id}"), now_millis()) {
+    let already_pending = state.contact_book.lock().is_ok_and(|book| {
+        book.state(peer_id) == Some(ContactState::PendingOutgoing)
+            || book.state(&canonical) == Some(ContactState::PendingOutgoing)
+    });
+    if already_pending
+        && !explicit_readd
+        && !duplicate_frame_gate(&format!("request|{peer_id}"), now_millis())
+    {
         trigger(state, peer_id);
         return;
     }
-    if !already_pending {
+    if !already_pending || explicit_readd {
         let _ = duplicate_frame_gate(&format!("request|{peer_id}"), now_millis());
     }
     let display_name = state
@@ -1085,17 +1146,42 @@ pub(crate) fn request_contact_with_trigger(
     // existing entries keep their agreed id.
     let mut frame = match state.contact_book.lock() {
         Ok(mut book) => {
-            match book.request_with_conversation(
-                &state.local_peer_id,
-                peer_id,
-                Some(&display_name),
-                None,
-                conversation_id,
-            ) {
-                Ok(frame) => Some(frame),
-                Err(e) => {
-                    warn!("request_contact for {peer_id}: could not create request frame: {e}");
-                    None
+            // Explicit re-add rotates a pending request id
+            // (silent-decline wedge); fall through to the
+            // normal request for every other state.
+            let rotated = if explicit_readd {
+                book.rotate_pending_outgoing(
+                    &state.local_peer_id,
+                    peer_id,
+                    Some(&display_name),
+                    conversation_id,
+                )
+                .or_else(|| {
+                    book.rotate_pending_outgoing(
+                        &state.local_peer_id,
+                        &canonical,
+                        Some(&display_name),
+                        conversation_id,
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(frame) = rotated {
+                Some(frame)
+            } else {
+                match book.request_with_conversation(
+                    &state.local_peer_id,
+                    peer_id,
+                    Some(&display_name),
+                    None,
+                    conversation_id,
+                ) {
+                    Ok(frame) => Some(frame),
+                    Err(e) => {
+                        warn!("request_contact for {peer_id}: could not create request frame: {e}");
+                        None
+                    }
                 }
             }
         }
@@ -2589,8 +2675,10 @@ pub fn surface_room_redeem_request(
             if renotify_due(state, &canonical, now_millis()) {
                 notify_contact_request(state, &canonical, conversation_id);
             }
-            // Repaint pending surfaces (Accept row) without
-            // ROOMS: refresh_rooms repair re-enters here.
+            // Repaint pending surfaces incl. ROOMS: the
+            // redeemed room row itself carries Accept, and
+            // without ROOMS it stayed stale. No loop:
+            // refresh_rooms repair is claim-gated per room.
             if let Some(weak) = weak {
                 crate::schedule_ui_refresh(
                     state,
@@ -2598,7 +2686,8 @@ pub fn surface_room_redeem_request(
                     crate::ui_refresh::CHAT_LIST
                         | crate::ui_refresh::FOLDERS
                         | crate::ui_refresh::CONTACTS
-                        | crate::ui_refresh::MESSAGES,
+                        | crate::ui_refresh::MESSAGES
+                        | crate::ui_refresh::ROOMS,
                 );
             }
             return true;
@@ -3849,6 +3938,13 @@ fn on_contact_outcome(
                         warn!("duplicate-accept session setup for {peer_id} deferred: {e}");
                     }
                 });
+            } else if frame.action == aether_messaging::contact::ContactAction::Accept
+                && book_is_accepted(state, &peer_id)
+            {
+                // Duplicate accept with a live session:
+                // re-flush queued messages (accept-time
+                // flush may have fired pre-session).
+                crate::queue_flush_after_accept(state, &peer_id, frame.conversation_id);
             }
             // A request arriving again from a peer we already
             // accepted means our accept frame was lost: re-send

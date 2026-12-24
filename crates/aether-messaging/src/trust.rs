@@ -1037,10 +1037,13 @@ impl TrustBook {
         }
     }
 
-    /// Unblock: back to `Unknown`, but the pin, cutoffs and
-    /// revoked-device tombstones survive — unblocking a
-    /// person must not un-revoke their stolen device or let
-    /// a pre-block request replay in. Returns false when
+    /// Unblock: back to `Unknown`; pin and revoked-device
+    /// tombstones survive (unblocking a person must not
+    /// un-revoke their stolen device), but the request
+    /// cutoffs clear — explicit unblock is a fresh start,
+    /// and keeping the sender-time cutoff permanently
+    /// discarded the still-pending sender's retransmits
+    /// (they never learn of the block). Returns false when
     /// the identity was not blocked.
     pub fn on_contact_unblocked(&mut self, identity_id: &str, now_millis: u64) -> bool {
         let Some(record) = self.record_mut(identity_id, now_millis) else {
@@ -1051,6 +1054,8 @@ impl TrustBook {
         }
         record.level = TrustLevel::Unknown;
         record.verified_at_millis = None;
+        record.discard_requests_until_millis = 0;
+        record.request_cooldown_until_millis = 0;
         true
     }
 
@@ -1919,8 +1924,9 @@ mod tests {
             Some("fp1"),
             "unblock keeps the pin"
         );
-        // A pre-block request replay is still discarded.
-        assert_eq!(
+        // Explicit unblock clears the cutoffs: the sender's
+        // still-pending request can surface again.
+        assert_ne!(
             book.admit_trust_request("bob", None, 150, 500),
             RequestAdmission::Discard(DiscardReason::DiscardedByCutoff)
         );

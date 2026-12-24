@@ -1699,9 +1699,12 @@ pub fn inbox_poll_epochs(now_millis: u64, archive: bool) -> Vec<u64> {
     } else {
         1
     };
-    (0..=back)
-        .filter_map(|offset| epoch.checked_sub(offset))
-        .collect()
+    // Next epoch too: a sender clock ahead of ours
+    // publishes into E+1, which was never polled until
+    // our epoch caught up (skew = permanent delay).
+    let mut epochs = vec![epoch.saturating_add(1)];
+    epochs.extend((0..=back).filter_map(|offset| epoch.checked_sub(offset)));
+    epochs
 }
 
 /// Poll every inbox slot for the current and previous epoch in
@@ -2388,18 +2391,21 @@ mod tests {
         // current + previous.
         let epoch = 20_000u64;
         let now = (epoch + 7) * FIRST_CONTACT_EPOCH_MILLIS + FIRST_CONTACT_EPOCH_MILLIS - 1;
-        assert_eq!(inbox_poll_epochs(now, false), vec![epoch + 7, epoch + 6]);
+        assert_eq!(
+            inbox_poll_epochs(now, false),
+            vec![epoch + 8, epoch + 7, epoch + 6]
+        );
         assert_eq!(
             inbox_poll_epochs(now, true),
-            (0..=7).map(|offset| epoch + 7 - offset).collect::<Vec<_>>()
+            (0..=8).map(|offset| epoch + 8 - offset).collect::<Vec<_>>()
         );
-        assert_eq!(inbox_poll_epochs(now, true).len(), 8);
-        // Epoch 0/1 never underflow.
-        assert_eq!(inbox_poll_epochs(0, false), vec![0]);
-        assert_eq!(inbox_poll_epochs(0, true), vec![0]);
+        assert_eq!(inbox_poll_epochs(now, true).len(), 9);
+        // Epoch 0/1 never underflow; next epoch always polled.
+        assert_eq!(inbox_poll_epochs(0, false), vec![1, 0]);
+        assert_eq!(inbox_poll_epochs(0, true), vec![1, 0]);
         assert_eq!(
             inbox_poll_epochs(FIRST_CONTACT_EPOCH_MILLIS, true),
-            vec![1, 0]
+            vec![2, 1, 0]
         );
     }
 
@@ -2433,9 +2439,14 @@ mod tests {
             vec![epoch + 2, epoch + 1, epoch]
         );
         // Deposit TTL window matches the archive poll.
+        // Archive poll = TTL window plus next epoch (skew).
         assert_eq!(
-            record_fetch_epochs(fetch_now, DEPOSIT_TTL_MILLIS),
-            inbox_poll_epochs(fetch_now, true)
+            inbox_poll_epochs(fetch_now, true),
+            [
+                vec![epoch + 3],
+                record_fetch_epochs(fetch_now, DEPOSIT_TTL_MILLIS)
+            ]
+            .concat()
         );
         // Epoch 0/1 never underflow or repeat.
         assert_eq!(record_fetch_epochs(0, IDENTITY_RECORD_TTL_MILLIS), vec![0]);

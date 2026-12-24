@@ -2144,6 +2144,7 @@ export component AppWindow inherits Window {
     callback delete-contact(string);
     callback select-contact(string);
     callback toggle-block-contact(string);
+    callback unblock-contact(string);
     callback accept-contact-request(string);
     callback decline-contact-request(string);
     callback accept-transfer-offer(string);
@@ -14717,10 +14718,20 @@ export component AppWindow inherits Window {
                 }
                 Text { text: S.trust-blocked-list; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; }
                 if trust-blocked-rows.length == 0: Text { text: S.trust-none-blocked; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                for row in trust-blocked-rows: VerticalLayout {
-                    spacing: 2px;
-                    Text { text: row.label; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-danger; overflow: elide; }
-                    Text { text: row.detail; font-size: 11px * Theme.font-scale; color: col-muted; overflow: elide; }
+                for row in trust-blocked-rows: HorizontalLayout {
+                    spacing: 8px; cross-axis-alignment: center;
+                    VerticalLayout {
+                        spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                        Text { text: row.label; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-danger; overflow: elide; }
+                        Text { text: row.detail; font-size: 11px * Theme.font-scale; color: col-muted; overflow: elide; }
+                    }
+                    Rectangle {
+                        width: 96px; height: 40px; border-radius: 20px; background: col-raised;
+                        Text { text: S.unblock; font-size: 13px * Theme.font-scale; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { accessible-role: button; accessible-label: S.unblock;
+                            accessible-action-default => { root.unblock-contact(row.detail); }
+                            clicked => { root.unblock-contact(row.detail); } }
+                    }
                 }
                 Text { text: S.trust-revoked-devices; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; }
                 if trust-revoked-rows.length == 0: Text { text: S.trust-none-revoked; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }

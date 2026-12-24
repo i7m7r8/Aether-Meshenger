@@ -3071,6 +3071,74 @@ impl Node {
         }
     }
 
+    /// Dial once and pool the winner (extracted from
+    /// `pooled_connection_inner` for the clippy line cap).
+    #[expect(clippy::too_many_arguments)]
+    async fn dial_and_pool(
+        &self,
+        slot: &mut DialSlot,
+        peer: EndpointId,
+        addr: EndpointAddr,
+        source: crate::endpoints::AddrSource,
+        speculative: bool,
+        intent: DialIntent,
+        generation: u64,
+    ) -> Result<Connection> {
+        let dial_generation = generation;
+        match self
+            .connect_from_inner(addr.clone(), source, speculative)
+            .await
+        {
+            Ok(conn) => {
+                if self.generation_is_current(dial_generation) {
+                    self.pool_dialed_connection(peer, dial_generation, &conn);
+                    slot.last_failure = None;
+                    Ok(conn)
+                } else {
+                    // Stale-generation success: the network
+                    // changed mid-dial, so this path is
+                    // already dead. Close it and fail
+                    // honestly; the caller's retry redials
+                    // on the new network instead of pooling
+                    // a corpse that eats the next send.
+                    conn.close(0u32.into(), b"stale generation");
+                    slot.last_failure = Some((
+                        std::time::Instant::now(),
+                        "network changed during dial".to_string(),
+                        addr,
+                        speculative,
+                    ));
+                    Err(P2pError::Transport(
+                        "network changed during dial".to_string(),
+                    ))
+                }
+            }
+            Err(e) => {
+                if let Ok(mut mgr) = self.conn_mgr.lock() {
+                    let message = e.to_string();
+                    if message.contains("dial deferred") || message.contains("warm dial deferred") {
+                        // Local gate deferral proves
+                        // nothing about the peer: no
+                        // backoff penalty, no wedge.
+                        mgr.dial_aborted(*peer.as_bytes(), dial_generation);
+                    } else if intent == DialIntent::Punch {
+                        mgr.dial_failed_capped(
+                            *peer.as_bytes(),
+                            dial_generation,
+                            now_millis(),
+                            PUNCH_BACKOFF_CAP_MILLIS,
+                        );
+                    } else {
+                        mgr.dial_failed(*peer.as_bytes(), dial_generation, now_millis());
+                    }
+                }
+                slot.last_failure =
+                    Some((std::time::Instant::now(), e.to_string(), addr, speculative));
+                Err(e)
+            }
+        }
+    }
+
     async fn pooled_connection_inner(
         &self,
         addr: EndpointAddr,
@@ -3153,69 +3221,16 @@ impl Node {
                         P2pError::Transport("dial already in flight for peer".to_string()),
                     ),
                     DialDecision::Dial { generation } => {
-                        let dial_generation = generation;
-                        match self
-                            .connect_from_inner(addr.clone(), source, speculative)
-                            .await
-                        {
-                            Ok(conn) => {
-                                if self.generation_is_current(dial_generation) {
-                                    self.pool_dialed_connection(peer, dial_generation, &conn);
-                                    slot.last_failure = None;
-                                    Ok(conn)
-                                } else {
-                                    // Stale-generation success: the network
-                                    // changed mid-dial, so this path is
-                                    // already dead. Close it and fail
-                                    // honestly; the caller's retry redials
-                                    // on the new network instead of pooling
-                                    // a corpse that eats the next send.
-                                    conn.close(0u32.into(), b"stale generation");
-                                    slot.last_failure = Some((
-                                        std::time::Instant::now(),
-                                        "network changed during dial".to_string(),
-                                        addr,
-                                        speculative,
-                                    ));
-                                    Err(P2pError::Transport(
-                                        "network changed during dial".to_string(),
-                                    ))
-                                }
-                            }
-                            Err(e) => {
-                                if let Ok(mut mgr) = self.conn_mgr.lock() {
-                                    let message = e.to_string();
-                                    if message.contains("dial deferred")
-                                        || message.contains("warm dial deferred")
-                                    {
-                                        // Local gate deferral proves
-                                        // nothing about the peer: no
-                                        // backoff penalty, no wedge.
-                                        mgr.dial_aborted(*peer.as_bytes(), dial_generation);
-                                    } else if intent == DialIntent::Punch {
-                                        mgr.dial_failed_capped(
-                                            *peer.as_bytes(),
-                                            dial_generation,
-                                            now_millis(),
-                                            PUNCH_BACKOFF_CAP_MILLIS,
-                                        );
-                                    } else {
-                                        mgr.dial_failed(
-                                            *peer.as_bytes(),
-                                            dial_generation,
-                                            now_millis(),
-                                        );
-                                    }
-                                }
-                                slot.last_failure = Some((
-                                    std::time::Instant::now(),
-                                    e.to_string(),
-                                    addr,
-                                    speculative,
-                                ));
-                                Err(e)
-                            }
-                        }
+                        self.dial_and_pool(
+                            &mut slot,
+                            peer,
+                            addr,
+                            source,
+                            speculative,
+                            intent,
+                            generation,
+                        )
+                        .await
                     }
                 }
             }

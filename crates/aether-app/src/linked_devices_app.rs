@@ -1225,6 +1225,15 @@ pub fn sync_sent_to_own_devices(state: &AppState, record: &MessageRecord) {
 /// Self-sync one contact-book entry to own linked
 /// devices, so accept/decline/block/request state is per
 /// identity, not per device. No entry, no frame.
+/// Self-sync one explicit contact entry (unblock's
+/// Declined form, where the local entry was forgotten).
+pub fn sync_contact_entry_to_own_devices(
+    state: &AppState,
+    entry: aether_messaging::contact::ContactEntry,
+) {
+    sync_frame_to_own_devices(state, &LinkedDeviceFrame::SyncContact { entry });
+}
+
 pub fn sync_contact_to_own_devices(state: &AppState, peer_id: &str) {
     let entry = state
         .contact_book

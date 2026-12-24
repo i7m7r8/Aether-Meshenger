@@ -304,6 +304,12 @@ pub(crate) struct FirstContactState {
     /// Last trust-gate discard reason at drop code 12
     /// (see `admit_discard_code`); 0 = none this boot.
     inbox_last_admit_discard_code: AtomicU64,
+    /// Last first-contact wake outcome token code:
+    /// 0 never, 1 WAKE_PINGED, 2 WAKE_NO_ENDPOINT,
+    /// 3 WAKE_THROTTLED, 4 WAKE_FCM_NO_CREDENTIALS,
+    /// 5 WAKE_FAILED. Diagnostics token, no peer id.
+    last_wake_code: AtomicU64,
+    last_wake_millis: AtomicU64,
     /// Verified invite bundles handed in by invite parsing
     /// (see [`note_verified_invite_bundle`]): deposit
     /// creation seals to one directly, skipping the DHT
@@ -485,7 +491,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} finished_ms={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={}",
+        "inbox_poll age_ms={} outcome={} finished_ms={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         finished,
@@ -509,6 +515,8 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         fc.inbox_skip_cap_total.load(Ordering::SeqCst),
         fc.inbox_last_admit_discard_code.load(Ordering::SeqCst),
         drop_counts_token(fc),
+        fc.last_wake_code.load(Ordering::SeqCst),
+        ledger_age_millis(fc.last_wake_millis.load(Ordering::SeqCst), now),
     )
 }
 
@@ -3607,6 +3615,11 @@ async fn drive_pending_deposits(
     // below, never retired into the ordinary create loop
     // (PendingIncoming / never-added winners are not in it).
     let mut glare_recreate: Vec<PendingDeposit> = Vec::new();
+    // Two-phase recreation: deposits dead only by age /
+    // restart-inactivity stay persisted until a fresh
+    // replacement actually exists; retiring first meant
+    // an identity-fetch failure left no deposit at all.
+    let mut recreation_dead: Vec<(String, String, String, Option<u64>)> = Vec::new();
     for deposit in &deposits {
         // slice1: retire per target device — a session to
         // the phone does not retire the tablet copy, whose
@@ -3666,12 +3679,26 @@ async fn drive_pending_deposits(
                 || book_state == Some(ContactState::PendingOutgoing))
             && active_since.is_some_and(|since| !deposit_recreation_due(since, now));
         if !live {
-            dead.push((
-                deposit.deposit_id_hex.clone(),
-                target,
-                deposit.peer_id.clone(),
-                active_since,
-            ));
+            let recreation_only = deposit.expires_millis > now
+                && !redeem_missing
+                && !accept_missing
+                && (!state.session.has_session(&target)
+                    || book_state == Some(ContactState::PendingOutgoing));
+            if recreation_only {
+                recreation_dead.push((
+                    deposit.deposit_id_hex.clone(),
+                    target,
+                    deposit.peer_id.clone(),
+                    active_since,
+                ));
+            } else {
+                dead.push((
+                    deposit.deposit_id_hex.clone(),
+                    target,
+                    deposit.peer_id.clone(),
+                    active_since,
+                ));
+            }
         }
     }
     if !dead.is_empty() {
@@ -3706,6 +3733,22 @@ async fn drive_pending_deposits(
                 attempts.remove(target);
                 attempts.remove(peer_id);
             }
+        }
+    }
+    for (_, target, peer_id, active_since) in &recreation_dead {
+        if let Ok(mut active) = fc.active_deposits.lock()
+            && active.get(target) == active_since.as_ref()
+        {
+            active.remove(target);
+        }
+        if let Ok(mut published) = fc.published_deposits.lock() {
+            published.remove(target);
+        }
+        mark_recreation_refetch(fc, target);
+        forget_held_and_cached_bundle(state, fc, target);
+        if let Ok(mut attempts) = fc.create_attempts.lock() {
+            attempts.remove(target);
+            attempts.remove(peer_id);
         }
     }
     let dead_ids: HashSet<&str> = dead.iter().map(|(id, ..)| id.as_str()).collect();
@@ -3889,6 +3932,31 @@ async fn drive_pending_deposits(
         }
         recreate_glare_deposit(state, fc, dht, deposit, now).await;
     }
+    // Two-phase recreation settle: retire the old copy
+    // only when a replacement for its target now exists;
+    // otherwise restore its claim so the keeper below
+    // republishes the old copy this same round.
+    let mut recreation_retired: HashSet<String> = HashSet::new();
+    if !recreation_dead.is_empty() {
+        let current = load_deposits(state);
+        for (old_id, target, _, active_since) in &recreation_dead {
+            let replaced = current.iter().any(|deposit| {
+                deposit.deposit_id_hex != *old_id && deposit_target(deposit) == target.as_str()
+            });
+            if replaced {
+                recreation_retired.insert(old_id.clone());
+            } else if let Ok(mut active) = fc.active_deposits.lock() {
+                active
+                    .entry(target.clone())
+                    .or_insert_with(|| active_since.unwrap_or(now));
+            }
+        }
+        if !recreation_retired.is_empty() {
+            update_deposits(state, fc, |current| {
+                current.retain(|deposit| !recreation_retired.contains(&deposit.deposit_id_hex));
+            });
+        }
+    }
     // Republish active deposits on cadence (keeper + epoch
     // rollover), rotating slot per attempt — after new
     // creation above, so a slow republish queue can never
@@ -3901,6 +3969,7 @@ async fn drive_pending_deposits(
     let now = now_millis();
     for deposit in deposits.iter().filter(|deposit| {
         !dead_ids.contains(deposit.deposit_id_hex.as_str())
+            && !recreation_retired.contains(&deposit.deposit_id_hex)
             && !glare_recreate_ids.contains(deposit.deposit_id_hex.as_str())
     }) {
         let target = deposit_target(deposit).to_string();
@@ -5166,10 +5235,43 @@ fn wake_peer(state: &Arc<AppState>, peer_id: &str) {
     let state = Arc::clone(state);
     let peer_id = peer_id.to_string();
     runtime.spawn(async move {
-        let _ = state
+        // Record the outcome: discarding it made a dead
+        // wake path indistinguishable from a working one
+        // in diagnostics (WAKE_* tokens).
+        let outcome = state
             .push
             .wake_peer_first_contact(&peer_id, &state.local_peer_id)
             .await;
+        let wake_code = match &outcome {
+            aether_push::WakeOutcome::Pinged => 1,
+            aether_push::WakeOutcome::NoEndpoint => 2,
+            aether_push::WakeOutcome::Throttled => 3,
+            aether_push::WakeOutcome::FcmNeedsCredentials => 4,
+            aether_push::WakeOutcome::Failed(_) => 5,
+        };
+        global_fc()
+            .last_wake_code
+            .store(wake_code, Ordering::SeqCst);
+        global_fc()
+            .last_wake_millis
+            .store(now_millis(), Ordering::SeqCst);
+        match outcome {
+            aether_push::WakeOutcome::Pinged => {
+                info!("first-contact wake ping sent to {peer_id} (WAKE_PINGED)");
+            }
+            aether_push::WakeOutcome::NoEndpoint => {
+                warn!("first-contact wake for {peer_id}: WAKE_NO_ENDPOINT");
+            }
+            aether_push::WakeOutcome::Throttled => {
+                info!("first-contact wake for {peer_id}: WAKE_THROTTLED");
+            }
+            aether_push::WakeOutcome::FcmNeedsCredentials => {
+                warn!("first-contact wake for {peer_id}: WAKE_FCM_NO_CREDENTIALS");
+            }
+            aether_push::WakeOutcome::Failed(e) => {
+                warn!("first-contact wake for {peer_id} failed (WAKE_FAILED): {e}");
+            }
+        }
     });
 }
 

@@ -49,11 +49,13 @@ use crate::{AppState, is_blocked, now_millis, safety_change_app};
 /// Encrypted `app_state` key for the persisted trust book.
 pub const APP_STATE_KEY: &str = "trust_book_v1";
 
-/// Local no-new-request window after a decline. Long enough
-/// that a declined requester cannot immediately re-ring the
-/// notification shade, short enough that a genuine
-/// re-request the same day still lands.
-pub const DECLINE_COOLDOWN_MILLIS: u64 = 60 * 60 * 1_000;
+/// Local no-new-request window after a decline: 60s. The
+/// sender never learns of a silent decline, so a long
+/// cooldown plus the exact-id replay guard wedged genuine
+/// re-requests (worked once, then never again); 60s still
+/// stops immediate shade re-ringing, and the sender-time
+/// cutoff keeps discarding true replays.
+pub const DECLINE_COOLDOWN_MILLIS: u64 = 60 * 1_000;
 
 /// Load the persisted trust book (empty when absent/corrupt —
 /// derivation from contact records still gates correctly).
@@ -552,8 +554,8 @@ pub fn note_blocked(state: &AppState, peer_id: &str) {
     });
 }
 
-/// Record an unblock: back to Unknown, pin/cutoffs/
-/// tombstones survive in the trust book.
+/// Record an unblock: back to Unknown, pin/tombstones
+/// survive, request cutoffs clear (fresh start).
 pub fn note_unblocked(state: &AppState, peer_id: &str) {
     let identity = canonical(state, peer_id);
     with_book(state, |book| {
@@ -2102,6 +2104,7 @@ pub struct TrustOverviewRow {
 /// stay out of the counts); the local peer is not a
 /// contact and never counts.
 #[must_use]
+#[expect(clippy::too_many_lines)] // one snapshot pass; splitting hurts locality
 pub fn overview(
     state: &AppState,
     bn: bool,
