@@ -2067,6 +2067,10 @@ mod ui_refresh {
     pub(crate) const PRESENCE: u32 = 1 << 6;
     pub(crate) const ARRIVAL: u32 = 1 << 7;
     pub(crate) const GROUPS: u32 = 1 << 8;
+    pub(crate) const CONTACTS: u32 = 1 << 9;
+    pub(crate) const PENDING: u32 = 1 << 10;
+    pub(crate) const ROOMS: u32 = 1 << 11;
+    pub(crate) const FOLDERS: u32 = 1 << 12;
 
     /// Drop surfaces a wider surface in the same mask already
     /// repaints, so one drain never rebuilds the same list
@@ -2076,7 +2080,15 @@ mod ui_refresh {
     pub(crate) fn normalize(mask: u32) -> u32 {
         let mut mask = mask;
         if mask & CHATS != 0 {
-            mask &= !(CHAT_LIST | NODE_PILL);
+            // The chats cascade already rebuilds folder tabs
+            // and contacts (which rebuilds pending), so
+            // those bits would only rebuild them twice.
+            // Rooms are NOT in the cascade and survive.
+            mask &= !(CHAT_LIST | NODE_PILL | CONTACTS | PENDING | FOLDERS);
+        }
+        if mask & CONTACTS != 0 {
+            // refresh_contacts rebuilds pending itself.
+            mask &= !PENDING;
         }
         if mask & MESSAGES != 0 {
             mask &= !MESSAGES_TARGETED;
@@ -2154,6 +2166,17 @@ pub(crate) fn schedule_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>,
         }
         if mask & ui_refresh::GROUPS != 0 {
             refresh_groups(&app, &state);
+        }
+        if mask & ui_refresh::FOLDERS != 0 {
+            refresh_folder_tabs(&app, &state);
+        }
+        if mask & ui_refresh::CONTACTS != 0 {
+            refresh_contacts(&app, &state);
+        } else if mask & ui_refresh::PENDING != 0 {
+            contact_presence::refresh_pending_contacts(&app, &state);
+        }
+        if mask & ui_refresh::ROOMS != 0 {
+            ephemeral_room_app::refresh_rooms(&app, &state);
         }
         if mask & ui_refresh::MESSAGES != 0 {
             refresh_messages(&app, &state);
@@ -2286,12 +2309,29 @@ fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
             .cmp(&b.display_name.to_lowercase())
             .then_with(|| a.peer_id.cmp(&b.peer_id))
     });
+    let presence_badges = presence_badges_for(
+        state,
+        &contacts
+            .iter()
+            .map(|c| c.peer_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let contact_trust_labels = trust_gate_app::row_labels(
+        state,
+        &contacts
+            .iter()
+            .map(|c| c.peer_id.clone())
+            .collect::<Vec<_>>(),
+        is_bn(state),
+    );
     let items: Vec<ContactItem> = contacts
         .into_iter()
         .map(|contact| {
             // slice1: tri-state presence.
-            let (presence_known, _, presence_label, presence_state) =
-                presence_badge_for(state, &contact.peer_id);
+            let (presence_known, _, presence_label, presence_state) = presence_badges
+                .get(&contact.peer_id)
+                .cloned()
+                .unwrap_or_default();
             ContactItem {
                 initial: SharedString::from(avatar_initial(&contact.display_name)),
                 avatar_index: avatar_index(&contact.peer_id),
@@ -2303,11 +2343,12 @@ fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
                 presence_state: SharedString::from(presence_state),
                 presence_label: SharedString::from(presence_label),
                 // slice4: trust level in contact rows.
-                trust_label: SharedString::from(trust_gate_app::row_label(
-                    state,
-                    &contact.peer_id,
-                    is_bn(state),
-                )),
+                trust_label: SharedString::from(
+                    contact_trust_labels
+                        .get(&contact.peer_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
             }
         })
         .collect();
@@ -2431,8 +2472,8 @@ pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>, conversatio
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             app.set_current_page(SharedString::from("contacts"));
+            // refresh_contacts rebuilds pending itself.
             refresh_contacts(&app, &state);
-            contact_presence::refresh_pending_contacts(&app, &state);
             // Crossed room row: settling/tapping the request
             // notification must repaint the redeemed room's
             // Accept row too, or it stays stale in background.
@@ -2448,18 +2489,11 @@ pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>, conversatio
 pub(crate) fn refresh_contacts_from_notification(state: &Arc<AppState>) {
     let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
     let Some(weak) = weak else { return };
-    let state = state.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = weak.upgrade() {
-            refresh_chats(&app, &state);
-            refresh_contacts(&app, &state);
-            contact_presence::refresh_pending_contacts(&app, &state);
-            // Crossed room row: settling/tapping the request
-            // notification must repaint the redeemed room's
-            // Accept row too, or it stays stale in background.
-            ephemeral_room_app::refresh_rooms(&app, &state);
-        }
-    });
+    // Coalesced: repeated shade settles merge into one
+    // drain instead of queueing a full rebuild each. The
+    // chats cascade covers contacts+pending; the crossed
+    // room row needs its own bit or it stays stale.
+    schedule_ui_refresh(state, &weak, ui_refresh::CHATS | ui_refresh::ROOMS);
 }
 
 /// "Call back" from a missed-call notification: settle that
@@ -2559,6 +2593,7 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "Starting…" => Some("শুরু হচ্ছে…"),
         "Picking sticker pack…" => Some("স্টিকার প্যাক বাছা হচ্ছে…"),
         "Picking file…" => Some("ফাইল বাছা হচ্ছে…"),
+        "Opening camera…" => Some("ক্যামেরা খোলা হচ্ছে…"),
         "video send cancelled" => Some("ভিডিও পাঠানো বাতিল হয়েছে"),
         "Opening proof file…" => Some("প্রমাণের ফাইল খোলা হচ্ছে…"),
         "Setting up call…" => Some("কল সেট আপ হচ্ছে…"),
@@ -5148,7 +5183,8 @@ pub struct AppState {
     /// accept had not landed here yet), keyed by sender peer
     /// id: the ratchet step is already consumed, so parking
     /// the ciphertext could never replay — the decrypted
-    /// envelope is parked (bounded, in-memory only) and
+    /// envelope is parked (bounded, persisted in the
+    /// encrypted store so process death cannot lose it) and
     /// dispatched once the contact is accepted. See
     /// `park_gate_dropped_envelope`.
     pending_gate_envelopes: Mutex<HashMap<String, Vec<aether_messaging::envelope::Envelope>>>,
@@ -6995,6 +7031,84 @@ fn park_pending_ratchet_frame(state: &AppState, peer_id: &str, payload: &[u8]) -
 const MAX_PENDING_GATE_ENVELOPES_PER_PEER: usize = 8;
 const MAX_PENDING_GATE_PEERS: usize = 128;
 const MAX_PENDING_GATE_FRAME_BYTES: usize = 64 * 1_024;
+/// Encrypted-store key for gate-parked first messages. The
+/// ratchet step is already consumed when an envelope parks,
+/// so an in-memory-only park lost the message forever on
+/// process death (reopen, OEM kill, crash) before the
+/// sender's accept landed. Persisted envelopes are decrypted
+/// plaintext, so they live only in the encrypted store —
+/// exactly where the message itself lands after replay.
+const APP_STATE_PENDING_GATE_ENVELOPES: &str = "pending_gate_envelopes_v1";
+/// A parked first message older than this is dropped on
+/// load: the contact was never accepted in a month, and
+/// retaining a stranger-adjacent decrypted envelope forever
+/// is not justified. Sender retransmit / re-request covers
+/// a genuinely late acceptance.
+const PENDING_GATE_TTL_MILLIS: u64 = 30 * 24 * 60 * 60 * 1_000;
+
+type PendingGateEnvelopes = HashMap<String, Vec<aether_messaging::envelope::Envelope>>;
+
+/// Snapshot the parked gate envelopes into the encrypted
+/// store. The map lock is released before the store write
+/// (never hold it across disk I/O). Best-effort: on failure
+/// the in-memory park still replays this process, and the
+/// warning names the durability loss instead of hiding it.
+fn persist_pending_gate_envelopes(state: &AppState) {
+    let snapshot: PendingGateEnvelopes = state
+        .pending_gate_envelopes
+        .lock()
+        .map_or_else(|_| HashMap::new(), |pending| pending.clone());
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PENDING_GATE_ENVELOPES, &snapshot)
+    {
+        warn!("could not persist parked first messages: {e}");
+    }
+}
+
+/// Restore gate-parked first messages persisted before a
+/// process death, re-applying every park bound on load
+/// (peer/per-peer caps, sender == key, message-only, TTL)
+/// so a corrupt or oversized stored value can never grow
+/// memory or smuggle an envelope past the park rules.
+/// Replay still re-enters the accepted-contact gate.
+fn load_pending_gate_envelopes(store: &Store) -> PendingGateEnvelopes {
+    let stored: PendingGateEnvelopes = match store.get_app_state(APP_STATE_PENDING_GATE_ENVELOPES) {
+        Ok(Some(map)) => map,
+        Ok(None) => return HashMap::new(),
+        Err(e) => {
+            warn!("could not load parked first messages: {e}");
+            return HashMap::new();
+        }
+    };
+    let now = now_millis();
+    let mut restored = HashMap::new();
+    for (peer_id, envelopes) in stored {
+        if restored.len() >= MAX_PENDING_GATE_PEERS {
+            break;
+        }
+        let kept: Vec<_> = envelopes
+            .into_iter()
+            .filter(|envelope| {
+                envelope.sender == peer_id
+                    && envelope.message.as_ref().is_some_and(|message| {
+                        now.saturating_sub(message.sent_millis) < PENDING_GATE_TTL_MILLIS
+                    })
+            })
+            .take(MAX_PENDING_GATE_ENVELOPES_PER_PEER)
+            .collect();
+        if !kept.is_empty() {
+            restored.insert(peer_id, kept);
+        }
+    }
+    if !restored.is_empty() {
+        info!(
+            "restored parked first message(s) for {} peer(s) from encrypted store",
+            restored.len()
+        );
+    }
+    restored
+}
 
 /// Whether `peer_id` (or its canonical identity) is a contact
 /// we sent a request to and are still awaiting acceptance
@@ -7041,26 +7155,31 @@ fn park_gate_dropped_envelope(
     {
         return false;
     }
-    let Ok(mut pending) = state.pending_gate_envelopes.lock() else {
-        return false;
-    };
-    if !pending.contains_key(peer_id) && pending.len() >= MAX_PENDING_GATE_PEERS {
-        return false;
-    }
-    let envelopes = pending.entry(peer_id.to_string()).or_default();
-    if envelopes.len() >= MAX_PENDING_GATE_ENVELOPES_PER_PEER {
-        return false;
-    }
-    // A re-sealed retransmit of the same first message
-    // (fresh ratchet step) must not park a second copy.
-    let message_id = envelope.message.as_ref().map(|message| message.id);
-    if envelopes
-        .iter()
-        .any(|parked| parked.message.as_ref().map(|message| message.id) == message_id)
     {
-        return true;
+        let Ok(mut pending) = state.pending_gate_envelopes.lock() else {
+            return false;
+        };
+        if !pending.contains_key(peer_id) && pending.len() >= MAX_PENDING_GATE_PEERS {
+            return false;
+        }
+        let envelopes = pending.entry(peer_id.to_string()).or_default();
+        if envelopes.len() >= MAX_PENDING_GATE_ENVELOPES_PER_PEER {
+            return false;
+        }
+        // A re-sealed retransmit of the same first message
+        // (fresh ratchet step) must not park a second copy.
+        let message_id = envelope.message.as_ref().map(|message| message.id);
+        if envelopes
+            .iter()
+            .any(|parked| parked.message.as_ref().map(|message| message.id) == message_id)
+        {
+            return true;
+        }
+        envelopes.push(envelope);
     }
-    envelopes.push(envelope);
+    // Durable before we report parked: process death between
+    // park and accept must not lose the only decrypted copy.
+    persist_pending_gate_envelopes(state);
     true
 }
 
@@ -10206,13 +10325,12 @@ fn run_in_background_with_deliver<T: Send + 'static>(
         // breadcrumb trail. There is no result to deliver,
         // so the caller's repaint is skipped — the panic
         // hook has already written the crash line.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-            Ok(result) => deliver(result),
-            Err(_) => {
-                error!("background work panicked; result not delivered");
-                crash_breadcrumb("background-work-panic");
-                on_panic();
-            }
+        if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            deliver(result);
+        } else {
+            error!("background work panicked; result not delivered");
+            crash_breadcrumb("background-work-panic");
+            on_panic();
         }
     });
 }
@@ -10226,10 +10344,10 @@ static CRASH_LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new()
 const CRASH_LOG_MAX_BYTES: u64 = 256 * 1024;
 
 fn crash_log_append(line: &str) {
+    use std::io::Write as _;
     let Some(path) = CRASH_LOG_PATH.get() else {
         return;
     };
-    use std::io::Write as _;
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() > CRASH_LOG_MAX_BYTES) {
         let _ = std::fs::write(path, "");
     }
@@ -10258,7 +10376,7 @@ fn install_crash_log(data_dir: &Path) {
     std::panic::set_hook(Box::new(move |info| {
         let location = info
             .location()
-            .map_or_else(|| "unknown".to_string(), |loc| loc.to_string());
+            .map_or_else(|| "unknown".to_string(), ToString::to_string);
         let payload = info
             .payload()
             .downcast_ref::<&str>()
@@ -11707,6 +11825,32 @@ fn presence_badge_for(state: &AppState, peer_id: &str) -> (bool, bool, String, S
     )
 }
 
+/// Row-loop form of [`presence_badge_for`]: one snapshot
+/// (privacy, tracker, notes, announcement freshness) for
+/// the whole list instead of per-row store decrypts.
+fn presence_badges_for(
+    state: &AppState,
+    peer_ids: &[String],
+) -> std::collections::HashMap<String, (bool, bool, String, String)> {
+    contact_presence::presence_badges(state, peer_ids)
+        .into_iter()
+        .map(|(peer_id, badge)| {
+            let badge = badge.map_or_else(
+                || (false, false, String::new(), String::new()),
+                |badge| {
+                    (
+                        true,
+                        badge.state == "online",
+                        badge.label,
+                        badge.state.to_string(),
+                    )
+                },
+            );
+            (peer_id, badge)
+        })
+        .collect()
+}
+
 /// Node health pill state + localised label, from the real
 /// DHT status text.
 fn refresh_node_pill(app: &AppWindow, state: &AppState) {
@@ -12174,6 +12318,19 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .collect::<Vec<_>>(),
         bn,
     );
+    let presence_badges = presence_badges_for(
+        state,
+        &conversations
+            .iter()
+            .filter_map(|conversation| {
+                conversation
+                    .members
+                    .iter()
+                    .find(|member| *member != &state.local_peer_id)
+                    .cloned()
+            })
+            .collect::<Vec<_>>(),
+    );
     let verified_peers: std::collections::HashSet<String> = state
         .store
         .list_contacts()
@@ -12231,11 +12388,8 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         let peer_id = peer_id.unwrap_or_default();
         let unread = i32::try_from(conversation.unread_count).unwrap_or(0);
         total_unread += unread;
-        let (presence_known, online, presence_label, presence_state) = if peer_id.is_empty() {
-            (false, false, String::new(), String::new())
-        } else {
-            presence_badge_for(state, &peer_id)
-        };
+        let (presence_known, online, presence_label, presence_state) =
+            presence_badges.get(&peer_id).cloned().unwrap_or_default();
         let typing = peer_is_typing(state, id);
         let typing_text = chat_row_typing_text(state, id, &conversation.kind);
         let verified = verified_peers.contains(&peer_id);
@@ -12657,6 +12811,8 @@ pub(crate) fn patch_all_chat_presence(app: &AppWindow, state: &AppState) {
                 .map(|peer| (conversation.id.clone(), peer.clone()))
         })
         .collect();
+    let presence_badges =
+        presence_badges_for(state, &peer_by_id.values().cloned().collect::<Vec<_>>());
     let model = app.get_chats();
     for row in 0..model.row_count() {
         let Some(mut item) = model.row_data(row) else {
@@ -12665,7 +12821,8 @@ pub(crate) fn patch_all_chat_presence(app: &AppWindow, state: &AppState) {
         let Some(peer_id) = peer_by_id.get(item.id.as_str()) else {
             continue;
         };
-        let (known, online, label, state_code) = presence_badge_for(state, peer_id);
+        let (known, online, label, state_code) =
+            presence_badges.get(peer_id).cloned().unwrap_or_default();
         if item.online != online
             || item.presence_known != known
             || item.presence_label.as_str() != label
@@ -12685,7 +12842,8 @@ pub(crate) fn patch_all_chat_presence(app: &AppWindow, state: &AppState) {
         .and_then(|guard| *guard)
         && let Some(peer_id) = peer_by_id.get(&conversation_id.to_string())
     {
-        let (known, online, label, state_code) = presence_badge_for(state, peer_id);
+        let (known, online, label, state_code) =
+            presence_badges.get(peer_id).cloned().unwrap_or_default();
         patch_header_presence(app, state, peer_id, known, online, &label, &state_code);
     }
 }
@@ -12826,6 +12984,21 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
             .find(|contact| contact.peer_id == selected)
             .map(|contact| contact.blocked)
     };
+    let presence_badges = presence_badges_for(
+        state,
+        &contacts
+            .iter()
+            .map(|contact| contact.peer_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let contact_trust_labels = trust_gate_app::row_labels(
+        state,
+        &contacts
+            .iter()
+            .map(|c| c.peer_id.clone())
+            .collect::<Vec<_>>(),
+        is_bn(state),
+    );
     let contact_items: Vec<ContactItem> = contacts
         .into_iter()
         .map(|contact| {
@@ -12842,8 +13015,10 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
                     })
             });
             // slice1: tri-state presence in contacts.
-            let (presence_known, _, presence_label, presence_state) =
-                presence_badge_for(state, &contact.peer_id);
+            let (presence_known, _, presence_label, presence_state) = presence_badges
+                .get(&contact.peer_id)
+                .cloned()
+                .unwrap_or_default();
             ContactItem {
                 initial: SharedString::from(avatar_initial(&contact.display_name)),
                 avatar_index: avatar_index(&contact.peer_id),
@@ -12855,11 +13030,12 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
                 presence_state: SharedString::from(presence_state),
                 presence_label: SharedString::from(presence_label),
                 // slice4: trust level in contact rows.
-                trust_label: SharedString::from(trust_gate_app::row_label(
-                    state,
-                    &contact.peer_id,
-                    is_bn(state),
-                )),
+                trust_label: SharedString::from(
+                    contact_trust_labels
+                        .get(&contact.peer_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
             }
         })
         .collect();
@@ -18945,8 +19121,23 @@ pub(crate) fn refresh_inbound_trust_cache(state: &AppState) {
             .map(|entry| entry.peer_id.clone())
             .collect()
     });
+    let trust_levels = trust_gate_app::levels(
+        state,
+        &pending_identities
+            .iter()
+            .chain(accepted.iter())
+            .chain(contacts.iter().map(|c| &c.peer_id))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let level_of = |peer_id: &str| {
+        trust_levels
+            .get(peer_id)
+            .copied()
+            .unwrap_or(aether_messaging::trust::TrustLevel::Unknown)
+    };
     for peer_id in &pending_identities {
-        let level = trust_gate_app::level(state, peer_id);
+        let level = level_of(peer_id);
         if level != aether_messaging::trust::TrustLevel::Blocked
             && (level != aether_messaging::trust::TrustLevel::Changed
                 || signed_rotation_alert(state, peer_id))
@@ -18955,7 +19146,7 @@ pub(crate) fn refresh_inbound_trust_cache(state: &AppState) {
         }
     }
     for peer_id in &accepted {
-        match trust_gate_app::level(state, peer_id) {
+        match level_of(peer_id) {
             aether_messaging::trust::TrustLevel::Blocked => {
                 trust_insert(&mut map, peer_id, aether_p2p::PeerTrust::Banned);
             }
@@ -18977,7 +19168,7 @@ pub(crate) fn refresh_inbound_trust_cache(state: &AppState) {
             .contact_book
             .lock()
             .is_ok_and(|book| book.state(&contact.peer_id).is_some());
-        let level = trust_gate_app::level(state, &contact.peer_id);
+        let level = level_of(&contact.peer_id);
         if !in_book
             && level != aether_messaging::trust::TrustLevel::Blocked
             && (level != aether_messaging::trust::TrustLevel::Changed
@@ -19016,6 +19207,12 @@ pub(crate) fn refresh_inbound_trust_cache(state: &AppState) {
     trust_insert_book_bans(&mut map, &trust_gate_app::load_book(state));
     state.inbound_trust_cache.replace(map, only_accepted);
 }
+
+/// Deadline for the startup node bind. Healthy binds land
+/// in ~1-2 s (STUN probe budget alone is 1.5 s); 15 s is
+/// generous headroom that still guarantees init completes
+/// on a network where relay/DHT bootstrap wedges.
+const STARTUP_BIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 // slice8: bind with Network-settings bootstrap/UPnP.
 #[allow(clippy::too_many_arguments)]
@@ -19379,7 +19576,7 @@ fn startup_with_store(
     // accept gate is correct from the first connection.
     let inbound_trust_cache =
         seed_inbound_trust_cache(&store, &data_dir, extra.only_accepted_contacts);
-    let bind_thread = {
+    let bind_rx = {
         let handle = runtime.handle().clone();
         let settings = settings.clone();
         let relay_url = extra.relay_url.clone();
@@ -19401,8 +19598,13 @@ fn startup_with_store(
             .ok()
             .flatten()
             .unwrap_or_default();
+        // Channel, not JoinHandle: the join below is
+        // time-bounded (see STARTUP_BIND_TIMEOUT), and a
+        // detached bind thread that finishes late simply
+        // fails to send and drops its node.
+        let (bind_tx, bind_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            bind_node_network(
+            let _ = bind_tx.send(bind_node_network(
                 &handle,
                 &settings,
                 &relay_url,
@@ -19413,8 +19615,9 @@ fn startup_with_store(
                 upnp_enabled,
                 hidden_presence,
                 &trust_cache, // slice2
-            )
-        })
+            ));
+        });
+        bind_rx
     };
     let known_peers_text = load_known_peers(&store, &data_dir);
     let mut known_peers = HashMap::new();
@@ -19432,12 +19635,29 @@ fn startup_with_store(
     }
     let peer_identities = load_peer_identities(&store, &data_dir);
     let expected_fingerprints = load_expected_fingerprints(&store, &data_dir, &known_peers_text);
-    let (node, status_text) = bind_thread.join().unwrap_or_else(|_| {
-        (
+    // Bounded join: a wedged bind (relay/DHT bootstrap on a
+    // hostile network) must not hold startup — and every
+    // reopen — on the busy shell forever. On timeout the
+    // app starts offline and messages queue; the detached
+    // bind thread's late result is dropped unsent.
+    let (node, status_text) = match bind_rx.recv_timeout(STARTUP_BIND_TIMEOUT) {
+        Ok(bound) => bound,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            warn!(
+                "P2P node bind exceeded {:?}; starting offline",
+                STARTUP_BIND_TIMEOUT
+            );
+            crash_breadcrumb("startup-bind-timeout");
+            (
+                None,
+                "Offline — P2P bind timed out, messages will queue".to_string(),
+            )
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (
             None,
             "Offline — P2P bind failed, messages will queue".to_string(),
-        )
-    });
+        ),
+    };
     // slice1 (V7 P0): register the live pkarr discovery
     // at startup, before the first rendezvous tick and
     // before any settings flip can be handled, so a
@@ -19506,6 +19726,11 @@ fn startup_with_store(
     let call_history = calls_app::load_call_history(&store);
     let relay_forward = relay_forward_app::RelayForwardState::load(&store);
     let peer_candidates = load_peer_candidates(&store);
+    // First messages gate-parked before a process death:
+    // restore them so acceptance (whenever it lands) still
+    // replays the only decrypted copy.
+    let pending_gate_envelopes = load_pending_gate_envelopes(&store);
+    let restored_gate_peers: Vec<String> = pending_gate_envelopes.keys().cloned().collect();
     let incoming_dir = data_dir.join("incoming");
     let state = Arc::new(AppState {
         store,
@@ -19535,7 +19760,7 @@ fn startup_with_store(
         expected_fingerprints: Mutex::new(expected_fingerprints),
         pending_handshake_frames: Mutex::new(HashMap::new()),
         pending_ratchet_frames: Mutex::new(HashMap::new()),
-        pending_gate_envelopes: Mutex::new(HashMap::new()),
+        pending_gate_envelopes: Mutex::new(pending_gate_envelopes),
         handshake_inflight: Mutex::new(HashMap::new()),
         peer_typing: Mutex::new(HashMap::new()),
         seen_book: Mutex::new(seen_book),
@@ -19620,6 +19845,13 @@ fn startup_with_store(
         rendezvous: Mutex::new(rendezvous_app::RendezvousState::new()),
     });
     let _ = state.self_weak.set(Arc::downgrade(&state));
+    // Acceptance may already have landed (and persisted)
+    // before the process died: queue replay for every
+    // restored park now. Still-pending peers keep their
+    // envelopes parked; the gate decides on the node task.
+    for peer_id in &restored_gate_peers {
+        queue_replay_parked_frames(&state, peer_id);
+    }
     relay_forward_app::apply_consent(&state);
     // Reaction identity aliases from the signed device lists
     // already in the store, so a reaction copy arriving from
@@ -25240,6 +25472,12 @@ async fn replay_parked_gate_envelopes(
                     .collect()
             },
         );
+    // Drained envelopes must leave the persisted park too,
+    // or a restart would replay a message already dispatched
+    // (or already discarded as declined/blocked).
+    if !drained.is_empty() {
+        persist_pending_gate_envelopes(state);
+    }
     if refused {
         if !drained.is_empty() {
             info!(
@@ -30347,11 +30585,16 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                             "Connected — you can message now.",
                             "সংযুক্ত — এখন বার্তা পাঠাতে পারবেন।",
                         ))));
-                        // refresh_chats cascade already rebuilds
-                        // contacts+pending; don't rebuild twice.
-                        refresh_chats(app, &state_done);
-                        refresh_messages(app, &state_done);
-                        ephemeral_room_app::refresh_rooms(app, &state_done);
+                        // Coalesced with the contact-outcome
+                        // repaint the accept itself queued:
+                        // one drain, not two full rebuilds.
+                        // The chats cascade covers
+                        // contacts+pending.
+                        schedule_ui_refresh(
+                            &state_done,
+                            &weak_done,
+                            ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
+                        );
                     }
                     Err(e) => show_error(&weak_done, &e),
                 },
@@ -30376,11 +30619,16 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                 move |app, result| match result {
                     Ok(()) => {
                         clear_error(&weak_done);
-                        // refresh_chats cascade already rebuilds
-                        // contacts+pending; don't rebuild twice.
-                        refresh_chats(app, &state_done);
-                        refresh_messages(app, &state_done);
-                        ephemeral_room_app::refresh_rooms(app, &state_done);
+                        // Coalesced with the contact-outcome
+                        // repaint the accept itself queued:
+                        // one drain, not two full rebuilds.
+                        // The chats cascade covers
+                        // contacts+pending.
+                        schedule_ui_refresh(
+                            &state_done,
+                            &weak_done,
+                            ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
+                        );
                     }
                     Err(e) => show_error(&weak_done, &e),
                 },
@@ -30405,9 +30653,9 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                     } else {
                         "Unblocked — messages from this peer will arrive again."
                     })));
+                    // Chats cascade rebuilds contacts+pending.
                     refresh_chats(&app, &state_clone);
                     refresh_messages(&app, &state_clone); // slice11
-                    contact_presence::refresh_pending_contacts(&app, &state_clone);
                 }
             }
             Err(e) => show_error(&weak, &e.to_string()),
@@ -32180,12 +32428,17 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_pick_media(move || {
-        pick_and_send(&weak, &state_clone, false);
+        pick_and_send(&weak, &state_clone, AttachPick::File);
     });
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_pick_gallery(move || {
-        pick_and_send(&weak, &state_clone, true);
+        pick_and_send(&weak, &state_clone, AttachPick::Gallery);
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pick_camera(move || {
+        pick_and_send(&weak, &state_clone, AttachPick::Camera);
     });
 
     // Media caption preview sheet: Send / Cancel / Replace
@@ -35067,8 +35320,20 @@ fn run_picker_blocking<T: Send + 'static>(
 ) -> anyhow::Result<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     launch(tx).map_err(|e| anyhow::anyhow!("could not open the file picker: {e}"))?;
-    rx.recv()
-        .map_err(|_| anyhow::anyhow!("the file picker closed without answering"))?
+    // Bounded wait: a lost robius callback (activity
+    // result never delivered) must not wedge the busy UI
+    // forever. 15 min is far beyond a real browsing
+    // session; a late callback sends into a dropped
+    // channel and is discarded harmlessly.
+    match rx.recv_timeout(std::time::Duration::from_secs(15 * 60)) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
+            "the file picker stopped responding; please try again"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(anyhow::anyhow!("the file picker closed without answering"))
+        }
+    }
 }
 
 /// Map a picker completion to a local file: `Ok(None)` when the user
@@ -35402,7 +35667,46 @@ fn save_backup_file(path: &Path) -> anyhow::Result<bool> {
 /// spends in the system picker, and staging stream-copies
 /// the pick: both run on a worker thread; the UI thread
 /// only paints the sheet.
-fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>, gallery: bool) {
+/// Which attach source a composer tap opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachPick {
+    File,
+    Gallery,
+    /// System camera app photo capture (Android
+    /// `ACTION_IMAGE_CAPTURE`); the composer camera icon
+    /// used to open the gallery instead, so no photo
+    /// could ever be taken from the chat.
+    Camera,
+}
+
+/// Capture one photo to send. Android delegates to the
+/// system camera app; the app declares CAMERA, so the
+/// grant must be held before the capture intent fires
+/// (waited for here, on the worker thread). Desktop has
+/// no delegated camera: honest error, Gallery/File work.
+fn capture_photo_to_send() -> anyhow::Result<PickedFiles> {
+    #[cfg(target_os = "android")]
+    {
+        if !crate::android::camera_permission_granted()
+            && !crate::android::wait_for_camera_permission()
+        {
+            anyhow::bail!(
+                "camera permission is off — allow it in the system dialog, or turn it on in Android Settings, then tap Camera again"
+            );
+        }
+        match crate::android::capture_photo_blocking() {
+            Ok(Some(path)) => Ok(PickedFiles::TempPaths(vec![path])),
+            Ok(None) => Ok(PickedFiles::TempPaths(Vec::new())),
+            Err(e) => Err(anyhow::anyhow!(e)),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        anyhow::bail!("photo capture is available on Android; use Gallery or File here")
+    }
+}
+
+fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>, source: AttachPick) {
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -35416,14 +35720,25 @@ fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>, gallery: bool) {
     let caption = weak
         .upgrade()
         .map_or_default(|app| app.get_message_input().to_string());
-    set_busy(weak, "Picking file…");
+    set_busy(
+        weak,
+        if source == AttachPick::Camera {
+            "Opening camera…"
+        } else {
+            "Picking file…"
+        },
+    );
     let weak_for_done = weak.clone();
     let state_for_work = state.clone();
     let state_for_done = state.clone();
     run_in_background(
         weak.clone(),
         move || -> anyhow::Result<bool> {
-            let picked = pick_files_to_send(gallery)?;
+            let picked = match source {
+                AttachPick::Camera => capture_photo_to_send()?,
+                AttachPick::Gallery => pick_files_to_send(true)?,
+                AttachPick::File => pick_files_to_send(false)?,
+            };
             if picked.is_empty() {
                 return Ok(false);
             }
@@ -46878,6 +47193,18 @@ mod tests {
                 .get(&peer)
                 .map(Vec::len),
             Some(1)
+        );
+        // The park is durable: a fresh load from the
+        // encrypted store (the process-death path) restores
+        // exactly the one parked first message.
+        let restored = load_pending_gate_envelopes(&state.store);
+        assert_eq!(restored.get(&peer).map(Vec::len), Some(1));
+        assert_eq!(
+            restored[&peer][0]
+                .message
+                .as_ref()
+                .map(|message| message.id),
+            first.message.as_ref().map(|message| message.id)
         );
         // Sender mismatch and oversized frames never park.
         assert!(!park_gate_dropped_envelope(
