@@ -1048,11 +1048,25 @@ fn device_revoked(state: &AppState, device_id: &str, held_seq: u64) -> bool {
 #[must_use]
 pub fn peer_device_ids(state: &AppState, peer_id: &str) -> Vec<String> {
     let lists = load_peer_lists(state);
-    let best = best_peer_list(&lists, peer_id);
+    // Addressed alias absent from the best list (revoked):
+    // seal to the identity's current devices, never to the
+    // revoked alias alone. Unknown standalone peers (in no
+    // list, not tombstoned) still return themselves.
+    let addressed = if best_peer_list(&lists, peer_id).is_none() {
+        lists
+            .values()
+            .filter(|l| l.devices.iter().any(|d| d.device_id == peer_id))
+            .filter_map(peer_list_primary)
+            .next()
+            .unwrap_or(peer_id)
+    } else {
+        peer_id
+    };
+    let best = best_peer_list(&lists, addressed);
     let held_seq = best.map_or(0, |list| list.seq);
-    fan_out_targets(peer_id, best, &state.local_peer_id)
+    fan_out_targets(addressed, best, &state.local_peer_id)
         .into_iter()
-        .filter(|id| id == peer_id || !device_revoked(state, id, held_seq))
+        .filter(|id| !device_revoked(state, id, held_seq))
         .collect()
 }
 

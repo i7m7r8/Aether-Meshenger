@@ -3237,19 +3237,32 @@ async fn fetch_device_announcements(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cursors.len() >= 512 && !cursors.contains_key(peer_id) {
-            cursors.clear();
+            // Evict one owner, never reset every cursor
+            // (a full clear starved devices past the
+            // first window for interleaved owners).
+            if let Some(victim) = cursors.keys().next().cloned() {
+                cursors.remove(&victim);
+            }
         }
         let cursor = cursors.entry(peer_id.to_string()).or_insert(0);
-        let start = *cursor % eligible.len();
-        *cursor = cursor.wrapping_add(8);
-        start
+        *cursor % eligible.len()
     };
+    // Aggregate budget: 8 devices x 20s identity scan
+    // blew the 60s membership phase. Stop starting new
+    // devices after 8s; cursor advances only by devices
+    // attempted so deferred ones are not skipped.
+    let announce_started = std::time::Instant::now();
+    let mut attempted = 0usize;
     for device in eligible
         .iter()
         .cycle()
         .skip(start)
         .take(8.min(eligible.len()))
     {
+        if attempted > 0 && announce_started.elapsed() >= Duration::from_secs(8) {
+            break;
+        }
+        attempted += 1;
         match fetch_identity_record_slots(
             dht,
             &device.fingerprint,
@@ -3290,6 +3303,13 @@ async fn fetch_device_announcements(
                 device.device_id
             ),
         }
+    }
+    if attempted > 0 {
+        let mut cursors = ANNOUNCE_CURSORS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cursor = cursors.entry(peer_id.to_string()).or_insert(0);
+        *cursor = cursor.wrapping_add(attempted);
     }
 }
 

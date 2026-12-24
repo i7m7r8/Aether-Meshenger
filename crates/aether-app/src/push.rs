@@ -227,6 +227,51 @@ pub enum NotificationAction {
 static NOTIFICATION_ACTION_TX: Mutex<Option<std::sync::mpsc::Sender<NotificationAction>>> =
     Mutex::new(None);
 
+/// Bounded call-decision lane: Answer/Decline off the
+/// serial shade thread (Decline dials synchronously),
+/// FIFO so first tap wins, duplicates coalesced while
+/// queued.
+#[cfg(any(target_os = "android", test))]
+const CALL_DECISION_CAP: usize = 4;
+#[cfg(any(target_os = "android", test))]
+type CallDecisionKey = (bool, String, String);
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct CallDecisionGate {
+    queued: std::collections::HashSet<CallDecisionKey>,
+}
+#[cfg(any(target_os = "android", test))]
+impl CallDecisionGate {
+    fn admit(&mut self, key: CallDecisionKey) -> bool {
+        self.queued.len() < CALL_DECISION_CAP && self.queued.insert(key)
+    }
+    fn release(&mut self, key: &CallDecisionKey) {
+        self.queued.remove(key);
+    }
+}
+#[cfg(target_os = "android")]
+static CALL_DECISION_LANE: Mutex<
+    Option<(
+        std::sync::mpsc::SyncSender<NotificationAction>,
+        CallDecisionGate,
+    )>,
+> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+impl NotificationAction {
+    fn call_decision_key(&self) -> Option<CallDecisionKey> {
+        match self {
+            Self::AnswerCall { peer_id, group_id } => {
+                Some((true, peer_id.clone(), group_id.clone()))
+            }
+            Self::DeclineCall { peer_id, group_id } => {
+                Some((false, peer_id.clone(), group_id.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Whether the `PushReceiver` natives were registered this
 /// process lifetime (registration is once; a second activity
 /// re-creation must not re-register).
@@ -379,9 +424,7 @@ pub fn start_push(state: &Arc<AppState>) {
                 // preserving their relative order.
                 if matches!(
                     action,
-                    NotificationAction::Reply { .. }
-                        | NotificationAction::AnswerCall { .. }
-                        | NotificationAction::CallBack { .. }
+                    NotificationAction::Reply { .. } | NotificationAction::CallBack { .. }
                 ) {
                     let state_clone = state_for_actions.clone();
                     std::thread::spawn(move || {
@@ -390,6 +433,25 @@ pub fn start_push(state: &Arc<AppState>) {
                 } else {
                     handle_notification_action(&state_for_actions, action);
                 }
+            }
+        });
+        // Call-decision lane before natives register, so a
+        // live native always finds a live lane.
+        let (decision_tx, decision_rx) =
+            std::sync::mpsc::sync_channel::<NotificationAction>(CALL_DECISION_CAP);
+        if let Ok(mut guard) = CALL_DECISION_LANE.lock() {
+            *guard = Some((decision_tx, CallDecisionGate::default()));
+        }
+        let state_for_decisions = state.clone();
+        std::thread::spawn(move || {
+            while let Ok(action) = decision_rx.recv() {
+                if let Some(key) = action.call_decision_key()
+                    && let Ok(mut guard) = CALL_DECISION_LANE.lock()
+                    && let Some((_, gate)) = guard.as_mut()
+                {
+                    gate.release(&key);
+                }
+                handle_notification_action(&state_for_decisions, action);
             }
         });
         register_push_natives();
@@ -4136,6 +4198,20 @@ extern "system" fn push_temp_unavailable_native(
 /// replays through here.
 #[cfg(target_os = "android")]
 fn forward_notification_action(action: NotificationAction) {
+    if let Some(key) = action.call_decision_key() {
+        if let Ok(mut guard) = CALL_DECISION_LANE.lock()
+            && let Some((tx, gate)) = guard.as_mut()
+        {
+            if !gate.admit(key.clone()) {
+                warn!("push: call decision coalesced/dropped (lane full or duplicate)");
+                return;
+            }
+            if tx.try_send(action).is_err() {
+                gate.release(&key);
+            }
+        }
+        return;
+    }
     if let Ok(guard) = NOTIFICATION_ACTION_TX.lock()
         && let Some(tx) = guard.as_ref()
     {
@@ -4390,9 +4466,26 @@ fn contact_notification_action_current_for(
     )
 }
 
+/// Panic guard for one shade action: a panicking handler
+/// must not kill the sole notification-action thread, or
+/// every later shade tap is silently swallowed for the
+/// life of the process. The panicked action is dropped,
+/// never retried (reply/accept/dial are not idempotent).
+#[cfg(any(target_os = "android", test))]
+fn run_notification_action_guarded(run: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+        warn!("push: notification action panicked; action dropped, dispatcher kept alive");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
+    run_notification_action_guarded(|| handle_notification_action_inner(state, action));
+}
+
 #[cfg(target_os = "android")]
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
-fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
+fn handle_notification_action_inner(state: &Arc<AppState>, action: NotificationAction) {
     if crate::app_lock_app::notification_action_blocked(state) {
         match &action {
             NotificationAction::Reply {
@@ -5857,6 +5950,27 @@ pub fn wire_slice10(app: &crate::AppWindow, state: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_decision_gate_coalesces_caps_and_releases() {
+        let mut gate = CallDecisionGate::default();
+        assert!(gate.admit((false, "peer-a".into(), String::new())));
+        assert!(!gate.admit((false, "peer-a".into(), String::new())));
+        assert!(gate.admit((true, "peer-a".into(), String::new())));
+        assert!(gate.admit((false, "peer-b".into(), String::new())));
+        assert!(gate.admit((false, "peer-c".into(), String::new())));
+        assert!(!gate.admit((false, "peer-d".into(), String::new())));
+        gate.release(&(false, "peer-a".into(), String::new()));
+        assert!(gate.admit((false, "peer-a".into(), String::new())));
+    }
+
+    #[test]
+    fn notification_action_guard_survives_panic_and_runs_next_action() {
+        let ran = std::cell::Cell::new(0);
+        run_notification_action_guarded(|| panic!("shade handler boom"));
+        run_notification_action_guarded(|| ran.set(ran.get() + 1));
+        assert_eq!(ran.get(), 1);
+    }
 
     #[test]
     fn bootstrap_wake_allows_message_and_first_contact_only() {

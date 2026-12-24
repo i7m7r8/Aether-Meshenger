@@ -433,6 +433,75 @@ fn sim_gate_one_way_invite_explicit_accept_deposit_message_both_ways() {
 }
 
 #[test]
+fn sim_gate_room_redeem_burns_surfaces_accept_deposit_message_both_ways() {
+    let (fake, store) = shared_store();
+    let mut issuer = Instance::new();
+    let mut scanner = Instance::new();
+    let (issuer_id, scanner_id) = (issuer.peer_id(), scanner.peer_id());
+    let (qr_text, _pseudonym) =
+        crate::ephemeral_room_app::issue_room_qr(&issuer.state, &issuer.invite(), 60_000)
+            .expect("issue room QR");
+    add_contact(&scanner.state, &qr_text, "").expect("scanner adds issuer by room QR");
+    scanner.dial.drain();
+    assert_eq!(
+        scanner.contact_state(&issuer_id),
+        Some(ContactState::PendingOutgoing)
+    );
+    assert_eq!(issuer.contact_state(&scanner_id), None);
+    assert!(
+        crate::ephemeral_room_app::pending_redeem_frame_json(&scanner.state, &issuer_id).is_some(),
+        "pending redeem must persist on the scanner"
+    );
+    assert!(crate::ephemeral_room_app::is_redeem_peer(
+        &scanner.state,
+        &issuer_id
+    ));
+    assert!(
+        !crate::ephemeral_room_app::room_redeemed_by(&issuer.state, &scanner_id),
+        "room must not read redeemed before any deposit lands"
+    );
+    let rounds = drive(&mut issuer, &mut scanner, &store, 16, |issuer, scanner| {
+        issuer.contact_state(&scanner_id) == Some(ContactState::PendingIncoming)
+            && crate::ephemeral_room_app::room_redeemed_by(&issuer.state, &scanner_id)
+            && issuer.has_session(&scanner_id)
+            && scanner.has_session(&issuer_id)
+    });
+    assert_eq!(
+        issuer.contact_state(&scanner_id),
+        Some(ContactState::PendingIncoming),
+        "redeem must surface PendingIncoming/Accept on the issuer (rounds={rounds}, fake={:?})",
+        fake.stats()
+    );
+    assert!(
+        crate::ephemeral_room_app::room_redeemed_by(&issuer.state, &scanner_id),
+        "room QR must be burned by the deposit-carried redeem (fake={:?})",
+        fake.stats()
+    );
+    assert!(issuer.has_session(&scanner_id) && scanner.has_session(&issuer_id));
+    assert_eq!(
+        scanner.contact_state(&issuer_id),
+        Some(ContactState::PendingOutgoing)
+    );
+    accept_via_deposit(&mut issuer, &mut scanner, &store);
+    assert_eq!(
+        issuer.contact_state(&scanner_id),
+        Some(ContactState::Accepted)
+    );
+    assert_eq!(
+        scanner.contact_state(&issuer_id),
+        Some(ContactState::Accepted),
+        "room Accept deposit must land on the scanner (fake={:?})",
+        fake.stats()
+    );
+    assert!(
+        !crate::ephemeral_room_app::is_redeem_peer(&scanner.state, &issuer_id),
+        "redeem-peer record must be consumed once the Accept lands"
+    );
+    send_text_via_mailbox(&mut issuer, &mut scanner, &store, "room hello scanner");
+    send_text_via_mailbox(&mut scanner, &mut issuer, &store, "room hello issuer");
+}
+
+#[test]
 fn sim_gate_deposit_stored_nowhere_retries_then_lands() {
     let (fake, store) = shared_store();
     let mut a = Instance::new();
