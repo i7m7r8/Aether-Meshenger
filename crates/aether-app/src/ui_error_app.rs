@@ -761,6 +761,9 @@ impl UiError {
             // itself is offline.
             "Offline — P2P bind failed, messages will queue" => Self::NodeDown,
             "Call media is not running — try calling again." => Self::CallMediaDown,
+            "Call couldn't start — secure-session setup was tried automatically, but they didn't answer in time. Ask them to open AetherMesh and accept the contact request if shown, then call again — no message is needed first." => {
+                Self::HandshakeTimeout
+            }
             "no conversation open" | "select a chat first" => Self::InvalidInput,
             _ if text.starts_with("invalid ")
                 || text.starts_with("enter ")

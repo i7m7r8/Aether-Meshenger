@@ -1774,7 +1774,12 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore
         )
         .await;
         match outcome {
-            Ok(performed) => info!("dht mailbox keeper: {message_id} {action:?} -> {performed:?}"),
+            Ok(performed) => {
+                info!("dht mailbox keeper: {message_id} {action:?} -> {performed:?}");
+                if performed == StorageAction::ReseedNow && !is_blocked(state, &peer_id) {
+                    wake_recipient(state, &peer_id);
+                }
+            }
             Err(e) => warn!("dht mailbox keeper round for {message_id} failed: {e}"),
         }
         // Persist after every deposit: a crash mid-tick

@@ -8441,7 +8441,7 @@ async fn handle_incoming_handshake(
                 .peer_addr(&peer_id)
                 .unwrap_or_else(|| iroh::EndpointAddr::new(frame.peer));
             let replied = match tokio::time::timeout(
-                std::time::Duration::from_secs(8),
+                std::time::Duration::from_secs(30),
                 state.session.send_handshake_via_node(node, addr, &reply),
             )
             .await
@@ -16875,6 +16875,13 @@ pub(crate) fn request_immediate_dht_deposit(state: &AppState, conversation_id: U
         .try_send(NodeRequest::DepositQueued { conversation_id });
 }
 
+pub(crate) fn queue_flush_after_accept(state: &AppState, peer_id: &str, conversation_id: Uuid) {
+    delivery_planner_app::clear_gate(state, peer_id);
+    let _ = state
+        .node_tx
+        .try_send(NodeRequest::ForceRetryQueued { conversation_id });
+}
+
 pub(crate) fn send_text_to_conversation(
     state: &AppState,
     conversation_id: Uuid,
@@ -22316,6 +22323,7 @@ async fn flush_queued_messages_pass(
             // candidates, identity exchange, handshake, then
             // the pending contact request — and let the next
             // flush send over the established session.
+            crate::push::wake_peers_now(state, std::slice::from_ref(&peer_id));
             heal_peer_route_and_session(state, &peer_id);
             continue;
         }
@@ -29790,7 +29798,7 @@ async fn node_task(
                         // a fresh Initiate instead of hanging the UI.
                         let peer_id = addr.id.to_string();
                         let sent = tokio::time::timeout(
-                            std::time::Duration::from_secs(8),
+                            std::time::Duration::from_secs(30),
                             state.session.send_handshake_via_node(&node, addr, &frame),
                         )
                         .await
@@ -30941,16 +30949,15 @@ fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
         if text.is_empty() {
             return;
         }
-        if state_clone
+        let Some(conversation_id) = state_clone
             .current_conversation
             .lock()
             .ok()
             .and_then(|guard| *guard)
-            .is_none()
-        {
+        else {
             show_error(&weak, "select a chat first, then send a message");
             return;
-        }
+        };
         set_busy(&weak, "Sending…");
         // `send_text_message` dials the peer through the node task
         // (`send_text_via_node` blocks on the send, bounded by a
@@ -30963,41 +30970,28 @@ fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
         let state_for_work = state_clone.clone();
         run_in_background(
             weak.clone(),
-            move || send_text_message(&state_for_work, &text),
+            move || {
+                let result = send_text_message(&state_for_work, &text);
+                if result.is_ok() {
+                    send_typing(&state_for_work, false);
+                    let _ = aether_messaging::drafts::clear_draft(
+                        &state_for_work.store,
+                        conversation_id,
+                    );
+                    linked_devices_app::sync_draft_to_own_devices(&state_for_work, conversation_id);
+                }
+                result
+            },
             move |app, result| {
                 clear_busy(&weak_for_done);
                 match result {
                     Ok(()) => {
                         clear_error(&weak_for_done);
-                        // The message went out: we are no longer
-                        // typing, so the peer's indicator clears
-                        // at once instead of after its 6 s TTL.
-                        send_typing(&state_for_done, false);
-                        refresh_chats(app, &state_for_done);
-                        refresh_messages(app, &state_for_done);
-                        app.set_message_input(SharedString::from(""));
-                        app.set_composer_sendable(false);
-                        app.set_editing_message(false);
-                        // The text went out, so the draft for this
-                        // chat is gone too.
-                        if let Some(conversation_id) = state_for_done
-                            .current_conversation
-                            .lock()
-                            .ok()
-                            .and_then(|guard| *guard)
-                        {
-                            let _ = aether_messaging::drafts::clear_draft(
-                                &state_for_done.store,
-                                conversation_id,
-                            );
-                            // The clear tombstone syncs too:
-                            // the sent text must not sit in a
-                            // sibling's composer.
-                            linked_devices_app::sync_draft_to_own_devices(
-                                &state_for_done,
-                                conversation_id,
-                            );
+                        if app.get_message_input().is_empty() {
+                            app.set_composer_sendable(false);
+                            app.set_editing_message(false);
                         }
+                        refresh_after_message_arrival(app, &state_for_done, conversation_id);
                     }
                     Err(e) => {
                         show_error(&weak_for_done, &e.to_string());
@@ -36913,8 +36907,8 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         let state_wait = state.clone();
         std::thread::spawn(move || {
             let granted = crate::android::wait_for_mic_permission();
-            MIC_WAIT_IN_FLIGHT.store(false, Ordering::SeqCst);
             let _ = slint::invoke_from_event_loop(move || {
+                MIC_WAIT_IN_FLIGHT.store(false, Ordering::SeqCst);
                 clear_busy(&weak_wait);
                 if granted {
                     start_voice_record(&weak_wait, &state_wait, conversation_id);
@@ -36935,6 +36929,13 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
 /// `conversation_id`. Caller has already ensured the mic
 /// permission (Android) and that no recording is running.
 fn start_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>, conversation_id: Uuid) {
+    if state
+        .voice_recording
+        .lock()
+        .is_ok_and(|guard| guard.is_some())
+    {
+        return;
+    }
     let device = match AudioDevice::new() {
         Ok(device) => device,
         Err(e) => {

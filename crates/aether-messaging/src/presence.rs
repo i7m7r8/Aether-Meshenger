@@ -344,6 +344,16 @@ impl PresenceTracker {
         self.status(peer_id, now_millis)
     }
 
+    /// Demote live states after restart: online requires a
+    /// heartbeat this process (which requires a session).
+    pub fn age_out_live_states(&mut self) {
+        for entry in self.entries.values_mut() {
+            if matches!(entry.state, PresenceState::Online | PresenceState::Away) {
+                entry.state = PresenceState::Offline;
+            }
+        }
+    }
+
     /// Forget a peer (block / contact removal).
     pub fn forget(&mut self, peer_id: &str) -> bool {
         self.entries.remove(peer_id).is_some()

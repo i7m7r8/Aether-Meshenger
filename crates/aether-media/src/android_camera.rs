@@ -1302,7 +1302,13 @@ impl VideoCapture for AndroidCamera {
             let supported = supported_yuv_sizes(self.manager, &camera_id);
             negotiated =
                 pick_supported_camera_size(&supported, width, height).unwrap_or((width, height));
-            self.device = self.open_device(&camera_id)?;
+            self.device = match self.open_device(&camera_id) {
+                Ok(device) => device,
+                Err(e) => {
+                    self.teardown();
+                    return Err(e);
+                }
+            };
             let mut reader: *mut ffi::AImageReader = ptr::null_mut();
             let status = ffi::AImageReader_new(
                 i32::try_from(negotiated.0).unwrap_or(0),
@@ -1550,6 +1556,17 @@ impl VideoCapture for AndroidCamera {
 impl Drop for AndroidCamera {
     fn drop(&mut self) {
         self.teardown();
+        if self.callbacks_registered {
+            if let Some(b) = self.device_callbacks.take() {
+                let _ = Box::leak(b);
+            }
+            if let Some(b) = self.session_callbacks.take() {
+                let _ = Box::leak(b);
+            }
+            if let Some(b) = self.image_listener.take() {
+                let _ = Box::leak(b);
+            }
+        }
         // Safety: the manager was created by `new` and is closed
         // at most once (this `Drop` runs once); after a timed-out
         // teardown it is null here because ownership moved to

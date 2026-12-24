@@ -816,6 +816,17 @@ fn try_open_input(config: InputConfig) -> Result<RawStream> {
             stream.format()
         )));
     }
+    // Buffers are sized from negotiated channels; a HAL
+    // granting >8ch would overflow them. Reject the rung.
+    if !(1..=8).contains(&stream.channel_count())
+        || !(8_000..=192_000).contains(&stream.sample_rate())
+    {
+        return Err(MediaError::AudioUnavailable(format!(
+            "microphone negotiated unsupported {} Hz / {} channels",
+            stream.sample_rate(),
+            stream.channel_count()
+        )));
+    }
     start_stream(&stream)?;
     Ok(stream)
 }

@@ -1190,6 +1190,7 @@ fn wait_for_permissions(wanted: &[&'static str], request: impl FnOnce()) -> bool
     // Without it both cases hung the full 30 s with nothing
     // on screen — read by the user as "permission not
     // working" (device report 2026-12-21).
+    let focus_before = activity_has_window_focus();
     let mut dialog_seen = false;
     // 30 s: enough to read and answer the system dialog.
     for tick in 0..150 {
@@ -1198,6 +1199,14 @@ fn wait_for_permissions(wanted: &[&'static str], request: impl FnOnce()) -> bool
             .iter()
             .all(|permission| runtime_permission_granted(&app, permission))
         {
+            // Grant lands before dialog activity finishes;
+            // capture must not race resume/while-in-use.
+            for _ in 0..15 {
+                if activity_has_window_focus() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             return true;
         }
         // Fresh denial: rationale appeared for a permission
@@ -1227,7 +1236,7 @@ fn wait_for_permissions(wanted: &[&'static str], request: impl FnOnce()) -> bool
                 // ~10s: slow OEM dialog must not orphan
                 return false;
             }
-        } else {
+        } else if focus_before {
             dialog_seen = true;
         }
     }

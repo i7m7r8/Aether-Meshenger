@@ -6791,6 +6791,12 @@ fn surface_contact_request(
             });
         (deduped, still_pending)
     });
+    // Sessionless duplicate accept must reach handle_frame
+    // so its heal re-drives session setup (CGNAT path).
+    let deduped = deduped
+        && !(frame.action == ContactAction::Accept
+            && !state.session.has_session(peer_id)
+            && !state.session.has_session(&canonical));
     // Re-notify (gate, or owed bypass when the first post
     // was refused — this deposit is recorded processed
     // either way) and repaint the pending surface: the

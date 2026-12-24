@@ -128,7 +128,10 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                 // to answer. Never queued — a queued answer
                 // replayed at next launch would answer a
                 // different, later call.
-                Log.w(TAG, "incoming-call action before Rust init; dropped");
+                Log.w(TAG, "incoming-call action before Rust init; launching app");
+                if (answer) {
+                    launchApp(context, "");
+                }
                 return;
             }
             if (answer) {

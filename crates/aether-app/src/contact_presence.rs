@@ -115,12 +115,14 @@ pub fn load_contact_book(store: &aether_store::Store, data_dir: &Path) -> Contac
 }
 
 pub fn load_presence_tracker(store: &aether_store::Store, data_dir: &Path) -> PresenceTracker {
-    load_record(
+    let mut tracker: PresenceTracker = load_record(
         store,
         data_dir,
         APP_STATE_PRESENCE_TRACKER,
         LEGACY_PRESENCE_FILE,
-    )
+    );
+    tracker.age_out_live_states();
+    tracker
 }
 
 /// Serialises contact-book saves: the book lock is released
@@ -2903,7 +2905,11 @@ fn accept_contact_tail(state: &Arc<AppState>, transition: AcceptTransition) {
                 warn!("accept session setup for {peer_id} deferred: {e}");
             }
         });
+    } else {
+        // Zombie session: urgent deposit re-bootstraps.
+        crate::first_contact_app::request_deposit_now(state, peer_id);
     }
+    crate::queue_flush_after_accept(state, peer_id, frame.conversation_id);
     deposit_contact_frame_copies(state, peer_id, &frame);
     let _ = send_contact_frame(state, peer_id, &frame);
     spawn_contact_frame_watcher(state, peer_id, &frame);
@@ -3684,6 +3690,7 @@ fn on_contact_outcome(
                 });
             }
             ensure_conversation(state, &conversation_id.to_string(), &peer_id);
+            crate::queue_flush_after_accept(state, &peer_id, conversation_id);
             // slice10 parity with accept_contact: an accept
             // landing remotely (or crossed requests) is the
             // same newly-accepted contact — endpoint exchange
@@ -3703,6 +3710,29 @@ fn on_contact_outcome(
         }
         ContactOutcome::Declined { .. } | ContactOutcome::Blocked { .. } => {}
         ContactOutcome::Ignored { peer_id, .. } => {
+            // Duplicate accept while Accepted-but-sessionless:
+            // first trigger may have been suppressed; retransmit
+            // proves peer awake now — re-drive session setup.
+            if frame.action == aether_messaging::contact::ContactAction::Accept
+                && book_is_accepted(state, &peer_id)
+                && !state.session.has_session(&peer_id)
+                && !state.session.has_session(&frame.peer_id)
+                && duplicate_frame_gate(&format!("accept-session-heal|{peer_id}"), now_millis())
+            {
+                crate::warm_pool_app::schedule_punch(
+                    state,
+                    &peer_id,
+                    crate::warm_pool_app::PunchTrigger::Accept,
+                );
+                crate::first_contact_app::request_deposit_now(state, &peer_id);
+                let state = Arc::clone(state);
+                let peer_id = peer_id.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::establish_peer_session(&state, &peer_id) {
+                        warn!("duplicate-accept session setup for {peer_id} deferred: {e}");
+                    }
+                });
+            }
             // A request arriving again from a peer we already
             // accepted means our accept frame was lost: re-send
             // it, or they stay pending (and cannot call/message)

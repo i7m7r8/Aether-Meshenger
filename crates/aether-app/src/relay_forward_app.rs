@@ -664,7 +664,7 @@ pub fn note_candidate_signed(state: &AppState, candidate: RelayCandidate, proven
 }
 fn note_candidate_prov(state: &AppState, mut candidate: RelayCandidate, provenance: &str) {
     let relay_id = candidate.capability.relay.to_string();
-    if relay_id == state.local_peer_id {
+    if relay_id == state.local_peer_id || !candidate.capability.is_fresh(now_millis() / 1000) {
         return;
     }
     // slice8 R2 trust recheck: never trust the caller's flag.
@@ -678,9 +678,12 @@ fn note_candidate_prov(state: &AppState, mut candidate: RelayCandidate, provenan
                 .get(&relay_id)
                 .map_or(1, |(p, _)| provenance_rank(p));
             let new_rank = provenance_rank(provenance);
-            if new_rank < existing_rank
-                || (new_rank == existing_rank
-                    && candidate.capability.valid_until_unix < existing.capability.valid_until_unix)
+            let existing_fresh = existing.capability.is_fresh(now_millis() / 1000);
+            if existing_fresh
+                && (new_rank < existing_rank
+                    || (new_rank == existing_rank
+                        && candidate.capability.valid_until_unix
+                            < existing.capability.valid_until_unix))
             {
                 return;
             }
