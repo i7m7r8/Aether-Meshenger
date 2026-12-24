@@ -2048,7 +2048,16 @@ pub(crate) fn spawn_contact_frame_watcher(
 /// the request transition through the exact contact-outcome
 /// path (book, notification with Accept/Decline, pending UI,
 /// conversation row) unless already accepted/pending/
-/// declined/blocked.
+/// declined/blocked. The synthesised ids are fresh: the
+/// redeem frame carries no request pair, so our Accept
+/// echoes them and the scanner crossed-binds it to their
+/// real pair via their redeem-peer record
+/// (`bind_redeem_reply_frame`). If the scanner's real
+/// request arrives first (or later, while still pending),
+/// the book adopts its real ids and the Accept echoes
+/// those directly. Also re-driven by
+/// `ephemeral_room_app::refresh_rooms` self-repair when a
+/// redeemed room's book entry is missing/outgoing.
 pub fn surface_room_redeem_request(
     state: &Arc<AppState>,
     weak: Option<&Weak<AppWindow>>,
@@ -2078,6 +2087,26 @@ pub fn surface_room_redeem_request(
                 notify_contact_request(state, &canonical, conversation_id);
             }
             refresh_ui(state, weak);
+            return;
+        }
+        Some(ContactState::PendingOutgoing) => {
+            // Crossed: we already requested the scanner and
+            // their redeem proved consent, but auto-accept
+            // left no Accept button (user report). Keep
+            // PendingOutgoing; the redeemed room row carries
+            // Accept/Decline (`room_pending_accept`) and
+            // `accept_contact` transitions via
+            // `accept_redeemed_crossed`. Notify once per
+            // renotify gate; no refresh here (refresh_rooms
+            // repair re-enters this and would loop).
+            if let Some(conversation_id) = state.contact_book.lock().ok().and_then(|book| {
+                book.get(&canonical)
+                    .or_else(|| book.get(peer))
+                    .map(|entry| entry.conversation_id)
+            }) && duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis())
+            {
+                notify_contact_request(state, &canonical, conversation_id);
+            }
             return;
         }
         // A prior decline is the user's decision: a room
@@ -2149,12 +2178,23 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
     let canonical = state.session.canonical_identity(peer_id);
     let peer_id = resolve_pending_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
-    let frame = state
+    let crossed_redeem = state
         .contact_book
         .lock()
-        .map_err(|_| anyhow::anyhow!("contact book unavailable"))?
-        .accept(&state.local_peer_id, peer_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingOutgoing))
+        && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
+    let frame = {
+        let mut book = state
+            .contact_book
+            .lock()
+            .map_err(|_| anyhow::anyhow!("contact book unavailable"))?;
+        if crossed_redeem {
+            book.accept_redeemed_crossed(&state.local_peer_id, peer_id)
+        } else {
+            book.accept(&state.local_peer_id, peer_id)
+        }
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+    };
     save_contact_book(state);
     crate::trust_gate_app::note_accepted(state, peer_id);
     state
@@ -2204,12 +2244,23 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     let canonical = state.session.canonical_identity(peer_id);
     let peer_id = resolve_pending_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
-    let frame = state
+    let crossed_redeem = state
         .contact_book
         .lock()
-        .map_err(|_| anyhow::anyhow!("contact book unavailable"))?
-        .decline(&state.local_peer_id, peer_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingOutgoing))
+        && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
+    let frame = {
+        let mut book = state
+            .contact_book
+            .lock()
+            .map_err(|_| anyhow::anyhow!("contact book unavailable"))?;
+        if crossed_redeem {
+            book.decline_redeemed_crossed(&state.local_peer_id, peer_id)
+        } else {
+            book.decline(&state.local_peer_id, peer_id)
+        }
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+    };
     save_contact_book(state);
     // Arm the trust gate's discard cutoffs: a replayed
     // pre-decline request (fresh id included) and any
@@ -2227,6 +2278,103 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     // slice2: decline demotes at the accept gate at once.
     crate::refresh_inbound_trust_cache(state);
     Ok(())
+}
+
+/// Bind a redeem peer's accept/decline reply to the real
+/// request pair we are waiting on. The issuer surfaces a
+/// room redeem by synthesising a request with fresh random
+/// ids (the redeem frame carries no request pair), so
+/// their Accept echoes synthesised ids our book
+/// stale-ignores forever against our real
+/// `PendingOutgoing` pair — both phones wedged, issuer
+/// Accepted, scanner still pending. When the sender is a
+/// recorded redeem peer (we scanned their room) and the
+/// reply does not already match our pair, rewrite the
+/// binding to the real ids: an accept crossed-binds to our
+/// pair and adopts the issuer's pair as the agreed
+/// conversation (both sides converge, exactly the crossed
+/// path), a decline echoes our pair directly (the book
+/// checks no crossed pair for declines). Already-matching
+/// replies and non-redeem peers are untouched, so the
+/// stale-reply protection stands for everyone else.
+/// Pure frame mutation for tests; the caller gates on
+/// `PendingOutgoing` + authenticated sender.
+fn bind_redeem_reply_frame(
+    frame: &mut ContactFrame,
+    entry_request_id: Uuid,
+    entry_conversation_id: Uuid,
+    redeem_peer: bool,
+) -> bool {
+    use aether_messaging::contact::ContactAction;
+    if !redeem_peer || !matches!(frame.action, ContactAction::Accept | ContactAction::Decline) {
+        return false;
+    }
+    let already_bound = (frame.request_id == entry_request_id
+        && frame.conversation_id == entry_conversation_id)
+        || (frame.crossed_request_id == Some(entry_request_id)
+            && frame.crossed_conversation_id == Some(entry_conversation_id));
+    if already_bound {
+        return false;
+    }
+    match frame.action {
+        ContactAction::Accept => {
+            frame.crossed_request_id = Some(entry_request_id);
+            frame.crossed_conversation_id = Some(entry_conversation_id);
+        }
+        ContactAction::Decline => {
+            frame.request_id = entry_request_id;
+            frame.conversation_id = entry_conversation_id;
+        }
+        ContactAction::Request | ContactAction::Block => return false,
+    }
+    true
+}
+
+/// Stateful gate for [`bind_redeem_reply_frame`]: the frame
+/// must name the authenticated sender, our book must hold
+/// that peer `PendingOutgoing` (canonical key first, then
+/// the raw device key), and the peer must be a recorded
+/// room issuer we scanned. Returns whether the frame was
+/// rebound to our real pair.
+fn bind_redeem_reply(
+    state: &AppState,
+    peer: &str,
+    canonical: &str,
+    frame: &mut ContactFrame,
+) -> bool {
+    if frame.peer_id != peer {
+        return false;
+    }
+    let entry = state.contact_book.lock().ok().and_then(|book| {
+        book.get(canonical)
+            .or_else(|| book.get(peer))
+            .filter(|entry| entry.state == ContactState::PendingOutgoing)
+            .map(|entry| (entry.request_id, entry.conversation_id))
+    });
+    let Some((entry_request_id, entry_conversation_id)) = entry else {
+        return false;
+    };
+    // Already-bound replies (the common duplicate accept)
+    // must not pay the redeem-peer store reads below.
+    if (frame.request_id == entry_request_id && frame.conversation_id == entry_conversation_id)
+        || (frame.crossed_request_id == Some(entry_request_id)
+            && frame.crossed_conversation_id == Some(entry_conversation_id))
+    {
+        return false;
+    }
+    let bound = bind_redeem_reply_frame(
+        frame,
+        entry_request_id,
+        entry_conversation_id,
+        crate::ephemeral_room_app::is_redeem_peer(state, peer),
+    );
+    if bound {
+        warn!(
+            "contact {:?} from redeem peer {peer} carried synthesised room ids; bound to our real request pair",
+            frame.action
+        );
+    }
+    bound
 }
 
 /// Handle a contact/presence custom frame. Returns `true`
@@ -2388,7 +2536,7 @@ fn handle_frame_inner(
         return true;
     }
     match ContactFrame::from_custom_frame(custom) {
-        Ok(Some(frame)) => {
+        Ok(Some(mut frame)) => {
             // Trust gate admission for requests: blocked /
             // revoked-device / identity-changed / replayed
             // pre-decline / in-cooldown requests are discarded
@@ -2438,6 +2586,13 @@ fn handle_frame_inner(
             // The frame must still name the authenticated
             // device exactly (checked in the book).
             let canonical = state.session.canonical_identity(peer);
+            // Room-redeem accept/decline: the issuer's reply
+            // echoes the synthesised redeem ids, not our
+            // real request pair, and stale-ignored forever.
+            // Rebind it to the real pair when this peer is a
+            // recorded room issuer we scanned (see
+            // `bind_redeem_reply_frame`).
+            bind_redeem_reply(state, peer, &canonical, &mut frame);
             // ANR slice D: duplicate frames (the peer's
             // retransmit round, mailbox re-delivery,
             // first-contact re-ingest) usually change
@@ -2457,6 +2612,16 @@ fn handle_frame_inner(
             if let Ok((outcome, changed)) = outcome {
                 if changed {
                     save_contact_book(state);
+                }
+                // Relationship resolved either way: consume
+                // the redeem-peer record so a replayed
+                // synthesised-id reply can never bind a
+                // later re-request.
+                if matches!(
+                    outcome,
+                    ContactOutcome::Accepted { .. } | ContactOutcome::Declined { .. }
+                ) {
+                    crate::ephemeral_room_app::forget_redeem_peer(state, peer);
                 }
                 on_contact_outcome(state, weak, &frame, outcome, changed);
             }
@@ -4746,6 +4911,95 @@ mod tests {
         entry.rounds_left = ACCEPT_RESEND_SEND_ROUNDS + 2;
         accept_resend_expedite(&mut entry, 6_000_000);
         assert_eq!(entry.rounds_left, ACCEPT_RESEND_SEND_ROUNDS + 2);
+    }
+
+    #[test]
+    fn redeem_peer_accept_binds_to_real_request_pair() {
+        use aether_messaging::contact::ContactAction;
+        let (real_request, real_conversation) = (Uuid::now_v7(), Uuid::now_v7());
+        let frame = |action: ContactAction| ContactFrame {
+            action,
+            // Synthesised redeem ids, as surface creates.
+            request_id: Uuid::now_v7(),
+            peer_id: "issuer".to_string(),
+            conversation_id: Uuid::now_v7(),
+            display_name: None,
+            greeting: None,
+            created_millis: now_millis(),
+            crossed_request_id: None,
+            crossed_conversation_id: None,
+        };
+        // Accept: crossed-binds to our real pair, keeps the
+        // issuer pair as the agreed conversation.
+        let mut accept = frame(ContactAction::Accept);
+        let issuer_pair = (accept.request_id, accept.conversation_id);
+        assert!(bind_redeem_reply_frame(
+            &mut accept,
+            real_request,
+            real_conversation,
+            true,
+        ));
+        assert_eq!(accept.crossed_request_id, Some(real_request));
+        assert_eq!(accept.crossed_conversation_id, Some(real_conversation));
+        assert_eq!(
+            (accept.request_id, accept.conversation_id),
+            issuer_pair,
+            "agreed pair stays the issuer's, both sides converge"
+        );
+        // The bound accept lands in the core book instead of
+        // stale-ignoring: PendingOutgoing -> Accepted.
+        let mut book = ContactBook::new();
+        let ours = book.request("me", "issuer", Some("Me"), None).unwrap();
+        let mut accept = frame(ContactAction::Accept);
+        assert!(bind_redeem_reply_frame(
+            &mut accept,
+            ours.request_id,
+            ours.conversation_id,
+            true,
+        ));
+        assert!(matches!(
+            book.apply_remote_frame("issuer", &accept),
+            ContactOutcome::Accepted { .. }
+        ));
+        // Decline: echoes our real pair directly.
+        let mut decline = frame(ContactAction::Decline);
+        assert!(bind_redeem_reply_frame(
+            &mut decline,
+            real_request,
+            real_conversation,
+            true,
+        ));
+        assert_eq!(decline.request_id, real_request);
+        assert_eq!(decline.conversation_id, real_conversation);
+        // Non-redeem peer: stale protection untouched.
+        let mut accept = frame(ContactAction::Accept);
+        assert!(!bind_redeem_reply_frame(
+            &mut accept,
+            real_request,
+            real_conversation,
+            false,
+        ));
+        assert_eq!(accept.crossed_request_id, None);
+        // Already real-bound accept: no rewrite.
+        let mut accept = frame(ContactAction::Accept);
+        accept.request_id = real_request;
+        accept.conversation_id = real_conversation;
+        assert!(!bind_redeem_reply_frame(
+            &mut accept,
+            real_request,
+            real_conversation,
+            true,
+        ));
+        // Requests/blocks never bind.
+        for action in [ContactAction::Request, ContactAction::Block] {
+            let mut other = frame(action);
+            assert!(!bind_redeem_reply_frame(
+                &mut other,
+                real_request,
+                real_conversation,
+                true,
+            ));
+        }
     }
 
     #[test]

@@ -1983,6 +1983,12 @@ fn ingest(
                             );
                             return IngestOutcome::Refused;
                         }
+                        if custom.kind == "contact_accept" {
+                            // Acceptance landed off the node
+                            // task: a gate-parked first
+                            // message replays now.
+                            crate::queue_replay_parked_frames(state, peer);
+                        }
                         info!("dht mailbox custom frame from {peer} ingested");
                         return IngestOutcome::Landed;
                     }

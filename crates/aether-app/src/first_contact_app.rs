@@ -294,7 +294,8 @@ fn global_fc() -> &'static FirstContactState {
 /// 10 bad endpoint id, 11 bad contact frame, 12 trust-gate
 /// discard, 13 frame-less hold, 14 handshake transient,
 /// 15 not recorded processed (surface owed), 16 Respond
-/// transient, 17 Respond rejected, 18 inbox poll fetch error.
+/// transient, 17 Respond rejected, 18 inbox poll fetch error,
+/// 19 keeper shield lifted (unsurfaced source re-ingested).
 fn note_inbox_drop(fc: &FirstContactState, code: u64) {
     fc.inbox_last_drop_code.store(code, Ordering::SeqCst);
     fc.inbox_last_drop_millis
@@ -2886,10 +2887,175 @@ async fn drive_pending_deposits(
         .iter()
         .map(|deposit| deposit.deposit_id_hex.as_str())
         .collect();
+    // Create deposits for pending-outgoing peers FIRST,
+    // before any keeper republish below. Sender
+    // starvation: republish ran first and awaits a chunk
+    // publish per active deposit, so the 120 s deposits
+    // phase timeout could cancel round after round
+    // before a brand-new pending peer ever got its first
+    // deposit created — existing keepers (already stored
+    // at least once, or retrying on backoff) starved the
+    // one deposit that did not exist yet. Creation skips
+    // targets with a deposit already pending, and a
+    // just-created deposit is not in the republish
+    // snapshot, so nothing publishes twice this round;
+    // a phase timeout during creation leaves republish
+    // due (attempt stamps untouched) for the next round.
+    // slice1: per-device fan-out — a session/deposit for
+    // the primary no longer suppresses deposits to the
+    // peer's other known devices; each target is skipped
+    // individually inside `create_deposits_for_peer`.
+    let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
+        let mut peers: Vec<String> = book
+            .pending_outgoing()
+            .into_iter()
+            .map(|entry| entry.peer_id.clone())
+            .collect();
+        // Accepted-but-sessionless is eligible too: the
+        // accept landed once, the session is gone, and
+        // only a fresh deposit re-bootstraps cross-network.
+        for peer_id in book.accepted_peers() {
+            // Urgent-flagged accepted peers deposit even with
+            // a session: it may be a zombie the receiver
+            // lost on restart, and only the first-contact
+            // inbox deposit re-bootstraps it.
+            let urgent = fc
+                .urgent_deposit_peers
+                .lock()
+                .is_ok_and(|set| set.contains(&peer_id));
+            if (urgent
+                || deposit_eligible(
+                    Some(ContactState::Accepted),
+                    state.session.has_session(&peer_id),
+                ))
+                && !peers.contains(&peer_id)
+            {
+                peers.push(peer_id);
+            }
+        }
+        peers
+    });
+    let glare_peers: HashSet<&str> = glare_recreate
+        .iter()
+        .map(|deposit| deposit.peer_id.as_str())
+        .collect();
+    for peer_id in pending {
+        if is_blocked(state, &peer_id) || glare_peers.contains(peer_id.as_str()) {
+            // Glare recreation below owns this peer this
+            // round (ordinary create would fabricate /
+            // accept-convert the contact frame for
+            // PendingIncoming / never-added winners).
+            continue;
+        }
+        // slice2 sender: session landed != request
+        // delivered. `deposit_eligible` says a pending
+        // request is always eligible, but the create loop
+        // skipped every session-holding target and the
+        // keeper retired the sealed deposit the moment a
+        // session appeared — so a pending request whose
+        // live frame kept failing to dial (or was dropped
+        // by the bounded node queue) had NO deposit path
+        // left and stayed Pending forever, unlike
+        // room/group queue rows with mailbox copies.
+        // Re-arm the deduped mailbox copy for any
+        // session-holding device; when the primary itself
+        // holds a session that copy is the deposit path
+        // (a fresh Initiate deposit would overwrite the
+        // live ratchet), so skip first-contact creation.
+        let pending_outgoing = state
+            .contact_book
+            .lock()
+            .is_ok_and(|book| book.state(&peer_id) == Some(ContactState::PendingOutgoing));
+        if pending_outgoing {
+            let display_name = state
+                .store
+                .settings()
+                .map_or_default(|settings| settings.display_name);
+            if let Some(frame) = state.contact_book.lock().ok().and_then(|mut book| {
+                book.request(&state.local_peer_id, &peer_id, Some(&display_name), None)
+                    .ok()
+            }) {
+                contact_presence::deposit_contact_frame_copies(state, &peer_id, &frame);
+            }
+            // No session skip: PendingOutgoing is unacked by
+            // definition. A sender-side ratchet proves
+            // nothing about a fresh/reinstalled receiver,
+            // whose only fetchable copy is this deposit
+            // (mailbox copies need the handshake hash it
+            // never received). Deposit creation installs a
+            // pending handshake only; the live ratchet is
+            // untouched until a Respond completes.
+        }
+        let fingerprint = if let Some(fingerprint) = deposit_fingerprint(state, &peer_id) {
+            fingerprint
+        } else {
+            // No fingerprint from invite, username pin, or
+            // exchanged identity. Add-time resolve was
+            // one-shot: a peer offline / not yet propagated
+            // then, behind CGNAT now, could never heal —
+            // deposit skipped forever. Re-resolve here
+            // (same endpoint-signed trust as add-time,
+            // throttled by the create-attempt stamp) and
+            // pin on endpoint match, then fall through to
+            // create in this same round.
+            let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
+                deposit_create_throttled(attempts.get(&peer_id).copied(), now)
+            });
+            let resolved = if throttled {
+                None
+            } else {
+                if let Ok(mut attempts) = fc.create_attempts.lock() {
+                    attempts.insert(peer_id.clone(), now_millis());
+                }
+                resolve_fingerprint_from_dht(state, &peer_id).await
+            };
+            if let Some(fingerprint) = resolved {
+                fingerprint
+            } else {
+                warn!(
+                    "first-contact deposit for {peer_id} skipped: no invite/username/exchanged fingerprint (DEPOSIT_NO_FINGERPRINT)"
+                );
+                session_blocker_app::record_deposit(&peer_id, SessionBlocker::DepositNoFingerprint);
+                continue;
+            }
+        };
+        // Throttle CHECK only here; the timestamp is taken
+        // after the identity fetch in create_deposit.
+        let throttled = fc
+            .create_attempts
+            .lock()
+            .is_ok_and(|attempts| deposit_create_throttled(attempts.get(&peer_id).copied(), now));
+        if throttled {
+            continue;
+        }
+        create_deposits_for_peer(state, fc, dht, &peer_id, &fingerprint, now).await;
+    }
+    // Recreate glare back-deposits fresh (new handshake /
+    // payload / id), throttled like ordinary creation.
+    // Creation, like the loop above, so it also runs
+    // before keeper republish.
+    for deposit in &glare_recreate {
+        let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
+            deposit_create_throttled(attempts.get(&deposit.peer_id).copied(), now)
+        });
+        if throttled {
+            continue;
+        }
+        if let Ok(mut attempts) = fc.create_attempts.lock() {
+            attempts.insert(deposit.peer_id.clone(), now);
+        }
+        recreate_glare_deposit(state, fc, dht, deposit, now).await;
+    }
     // Republish active deposits on cadence (keeper + epoch
-    // rollover), rotating slot per attempt. Glare markers
-    // due recreation are not republished: their pending
+    // rollover), rotating slot per attempt — after new
+    // creation above, so a slow republish queue can never
+    // starve a first deposit. Glare markers due
+    // recreation are not republished: their pending
     // handshake is dead; recreation replaces the payload.
+    // Fresh clock: creation above may have awaited for
+    // minutes, and due/backoff stamps must date from the
+    // republish attempt, not the phase start.
+    let now = now_millis();
     for deposit in deposits.iter().filter(|deposit| {
         !dead_ids.contains(deposit.deposit_id_hex.as_str())
             && !glare_recreate_ids.contains(deposit.deposit_id_hex.as_str())
@@ -3019,150 +3185,6 @@ async fn drive_pending_deposits(
                 deposit.publish_failures.saturating_add(1)
             );
         }
-    }
-    // Create deposits for pending-outgoing peers. slice1:
-    // per-device fan-out — a session/deposit for the primary
-    // no longer suppresses deposits to the peer's other
-    // known devices; each target is skipped individually
-    // inside `create_deposits_for_peer`.
-    let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
-        let mut peers: Vec<String> = book
-            .pending_outgoing()
-            .into_iter()
-            .map(|entry| entry.peer_id.clone())
-            .collect();
-        // Accepted-but-sessionless is eligible too: the
-        // accept landed once, the session is gone, and
-        // only a fresh deposit re-bootstraps cross-network.
-        for peer_id in book.accepted_peers() {
-            // Urgent-flagged accepted peers deposit even with
-            // a session: it may be a zombie the receiver
-            // lost on restart, and only the first-contact
-            // inbox deposit re-bootstraps it.
-            let urgent = fc
-                .urgent_deposit_peers
-                .lock()
-                .is_ok_and(|set| set.contains(&peer_id));
-            if (urgent
-                || deposit_eligible(
-                    Some(ContactState::Accepted),
-                    state.session.has_session(&peer_id),
-                ))
-                && !peers.contains(&peer_id)
-            {
-                peers.push(peer_id);
-            }
-        }
-        peers
-    });
-    let glare_peers: HashSet<&str> = glare_recreate
-        .iter()
-        .map(|deposit| deposit.peer_id.as_str())
-        .collect();
-    for peer_id in pending {
-        if is_blocked(state, &peer_id) || glare_peers.contains(peer_id.as_str()) {
-            // Glare recreation below owns this peer this
-            // round (ordinary create would fabricate /
-            // accept-convert the contact frame for
-            // PendingIncoming / never-added winners).
-            continue;
-        }
-        // slice2 sender: session landed != request
-        // delivered. `deposit_eligible` says a pending
-        // request is always eligible, but the create loop
-        // skipped every session-holding target and the
-        // keeper retired the sealed deposit the moment a
-        // session appeared — so a pending request whose
-        // live frame kept failing to dial (or was dropped
-        // by the bounded node queue) had NO deposit path
-        // left and stayed Pending forever, unlike
-        // room/group queue rows with mailbox copies.
-        // Re-arm the deduped mailbox copy for any
-        // session-holding device; when the primary itself
-        // holds a session that copy is the deposit path
-        // (a fresh Initiate deposit would overwrite the
-        // live ratchet), so skip first-contact creation.
-        let pending_outgoing = state
-            .contact_book
-            .lock()
-            .is_ok_and(|book| book.state(&peer_id) == Some(ContactState::PendingOutgoing));
-        if pending_outgoing {
-            let display_name = state
-                .store
-                .settings()
-                .map_or_default(|settings| settings.display_name);
-            if let Some(frame) = state.contact_book.lock().ok().and_then(|mut book| {
-                book.request(&state.local_peer_id, &peer_id, Some(&display_name), None)
-                    .ok()
-            }) {
-                contact_presence::deposit_contact_frame_copies(state, &peer_id, &frame);
-            }
-            // No session skip: PendingOutgoing is unacked by
-            // definition. A sender-side ratchet proves
-            // nothing about a fresh/reinstalled receiver,
-            // whose only fetchable copy is this deposit
-            // (mailbox copies need the handshake hash it
-            // never received). Deposit creation installs a
-            // pending handshake only; the live ratchet is
-            // untouched until a Respond completes.
-        }
-        let fingerprint = if let Some(fingerprint) = deposit_fingerprint(state, &peer_id) {
-            fingerprint
-        } else {
-            // No fingerprint from invite, username pin, or
-            // exchanged identity. Add-time resolve was
-            // one-shot: a peer offline / not yet propagated
-            // then, behind CGNAT now, could never heal —
-            // deposit skipped forever. Re-resolve here
-            // (same endpoint-signed trust as add-time,
-            // throttled by the create-attempt stamp) and
-            // pin on endpoint match, then fall through to
-            // create in this same round.
-            let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
-                deposit_create_throttled(attempts.get(&peer_id).copied(), now)
-            });
-            let resolved = if throttled {
-                None
-            } else {
-                if let Ok(mut attempts) = fc.create_attempts.lock() {
-                    attempts.insert(peer_id.clone(), now_millis());
-                }
-                resolve_fingerprint_from_dht(state, &peer_id).await
-            };
-            if let Some(fingerprint) = resolved {
-                fingerprint
-            } else {
-                warn!(
-                    "first-contact deposit for {peer_id} skipped: no invite/username/exchanged fingerprint (DEPOSIT_NO_FINGERPRINT)"
-                );
-                session_blocker_app::record_deposit(&peer_id, SessionBlocker::DepositNoFingerprint);
-                continue;
-            }
-        };
-        // Throttle CHECK only here; the timestamp is taken
-        // after the identity fetch in create_deposit.
-        let throttled = fc
-            .create_attempts
-            .lock()
-            .is_ok_and(|attempts| deposit_create_throttled(attempts.get(&peer_id).copied(), now));
-        if throttled {
-            continue;
-        }
-        create_deposits_for_peer(state, fc, dht, &peer_id, &fingerprint, now).await;
-    }
-    // Recreate glare back-deposits fresh (new handshake /
-    // payload / id), throttled like ordinary creation.
-    for deposit in &glare_recreate {
-        let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
-            deposit_create_throttled(attempts.get(&deposit.peer_id).copied(), now)
-        });
-        if throttled {
-            continue;
-        }
-        if let Ok(mut attempts) = fc.create_attempts.lock() {
-            attempts.insert(deposit.peer_id.clone(), now);
-        }
-        recreate_glare_deposit(state, fc, dht, deposit, now).await;
     }
 }
 
@@ -3590,8 +3612,9 @@ fn held_identity_matches(public: &aether_crypto::PublicIdentity, fingerprint: &s
 /// the handshake against its bundle, seal + publish the
 /// deposit. A verified invite bundle skips the fetch; a
 /// failed fetch (`RECORD_NOT_FOUND` / `RECORD_INVALID` /
-/// `RECORD_TIMEOUT`) falls back to the held identity
-/// instead of hard-failing when one is held.
+/// `RECORD_TIMEOUT`) or a record naming a different
+/// endpoint falls back to the held identity instead of
+/// hard-failing when one is held.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn create_deposit(
     state: &Arc<AppState>,
@@ -3671,21 +3694,27 @@ async fn create_deposit(
                     // The record verifies against the invite
                     // fingerprint but names a different endpoint
                     // (reinstall/rotation without a fresh
-                    // invite). Depositing would start a session
-                    // keyed to an endpoint the peer no longer
-                    // uses; a fresh invite is the honest fix.
-                    warn!(
-                        "first-contact identity record for {peer_id} names endpoint {}; not depositing",
+                    // invite). Sealing to that bundle would
+                    // start a session keyed to an endpoint the
+                    // peer no longer uses — but hard-returning
+                    // starved the sender forever when an
+                    // identity for THIS endpoint was already
+                    // exchanged: every round re-fetched the
+                    // same mismatched record and never
+                    // deposited. Fall back to the held
+                    // identity (fingerprint-checked inside
+                    // `held_fallback`, exactly like the
+                    // not-found/invalid/timeout arms); with
+                    // none held it records `RecordInvalid`
+                    // and a fresh invite stays the honest fix.
+                    let why = format!(
+                        "names endpoint {} instead of {device_id}",
                         record.endpoint_id
                     );
-                    session_blocker_app::record_deposit_for_device(
-                        peer_id,
-                        device_id == peer_id,
-                        SessionBlocker::RecordInvalid,
-                    );
-                    return;
+                    held_fallback(SessionBlocker::RecordInvalid, &why)
+                } else {
+                    Some(DepositSealTarget::Bundle(record.bundle))
                 }
-                Some(DepositSealTarget::Bundle(record.bundle))
             }
             Ok(IdentityRecordFetch::NotFound) => {
                 info!("first-contact identity record for {peer_id} not on DHT yet");
@@ -4421,9 +4450,63 @@ fn archive_retry_stamp(now: u64) -> u64 {
     now.saturating_sub(ARCHIVE_POLL_INTERVAL_MILLIS - ARCHIVE_POLL_RETRY_MILLIS)
 }
 
+/// Keeper-shield surface gate (pure): a keeper may shield
+/// its source deposit from re-ingest only once the peer
+/// actually surfaced — `PendingIncoming` (Accept surface
+/// exists) or `Accepted`. Anything else (no entry,
+/// `PendingOutgoing`, `Declined`, `Blocked`) means the
+/// request never surfaced or is not terminally settled
+/// for this source, so shielding it wedges the request
+/// forever: the keeper republishes the reply while the
+/// only copy that could surface the request is skipped
+/// on every poll.
+fn keeper_shield_surfaced(book_state: Option<ContactState>) -> bool {
+    matches!(
+        book_state,
+        Some(ContactState::PendingIncoming | ContactState::Accepted)
+    )
+}
+
+/// Whether `peer_id` (raw sender endpoint or its canonical
+/// identity, matching the surface checks) is surfaced
+/// enough for a keeper to shield its source deposit.
+fn peer_keeper_shield_surfaced(state: &AppState, peer_id: &str) -> bool {
+    let canonical = state.session.canonical_identity(peer_id);
+    state.contact_book.lock().is_ok_and(|book| {
+        [peer_id, canonical.as_str()]
+            .iter()
+            .any(|id| keeper_shield_surfaced(book.state(id)))
+    })
+}
+
+/// `(peer_id, source_deposit_id_hex)` for every persisted
+/// keeper — Responds and glare back-deposits, confirmed
+/// or not — with a non-empty source.
+fn keeper_sources<'a>(
+    responds: &'a [PendingRespond],
+    deposits: &'a [PendingDeposit],
+) -> Vec<(&'a str, &'a str)> {
+    responds
+        .iter()
+        .map(|entry| (entry.peer_id.as_str(), entry.source_deposit_id_hex.as_str()))
+        .chain(
+            deposits
+                .iter()
+                .filter(|deposit| is_glare_back_deposit(deposit))
+                .map(|deposit| {
+                    (
+                        deposit.peer_id.as_str(),
+                        deposit.source_deposit_id_hex.as_str(),
+                    )
+                }),
+        )
+        .filter(|(_, source)| !source.is_empty())
+        .collect()
+}
+
 /// urgent-rx-falsify-fix P1-2/P1-3 pure: source Initiate
-/// ids owned by a persisted keeper — Responds and glare
-/// back-deposits, confirmed or not. Poll must not
+/// ids owned by a persisted keeper whose peer surfaced
+/// (see `keeper_shield_surfaced`). Poll must not
 /// re-ingest these: a glare re-ingest after the ingest
 /// backoff sealed a NEW payload and replaced the persisted
 /// keeper instead of letting it republish, and a confirmed
@@ -4431,17 +4514,37 @@ fn archive_retry_stamp(now: u64) -> u64 {
 /// (capped/pruned) while the keeper still republishes.
 /// Shielding the exact source id cannot shadow a fresh
 /// deposit: a fresh payload has a fresh id.
-fn pending_source_ids(responds: &[PendingRespond], deposits: &[PendingDeposit]) -> HashSet<String> {
-    responds
-        .iter()
-        .map(|entry| entry.source_deposit_id_hex.clone())
-        .chain(
-            deposits
-                .iter()
-                .filter(|deposit| is_glare_back_deposit(deposit))
-                .map(|deposit| deposit.source_deposit_id_hex.clone()),
-        )
-        .filter(|source| !source.is_empty())
+/// Keeper-shield wedge heal: a keeper whose peer never
+/// surfaced does NOT shield — its source re-ingests (see
+/// `unshielded_keeper_sources`) so the surface can run;
+/// once it lands `PendingIncoming`/`Accepted` the shield
+/// applies again.
+fn pending_source_ids(
+    responds: &[PendingRespond],
+    deposits: &[PendingDeposit],
+    peer_surfaced: impl Fn(&str) -> bool,
+) -> HashSet<String> {
+    keeper_sources(responds, deposits)
+        .into_iter()
+        .filter(|(peer_id, _)| peer_surfaced(peer_id))
+        .map(|(_, source)| source.to_string())
+        .collect()
+}
+
+/// Keeper sources deliberately left unshielded because
+/// the peer never surfaced, as `source_id -> peer_id` so
+/// the poll can log + ledger the heal (drop code 19) at
+/// the moment such a source is actually re-ingested —
+/// not on every poll that merely holds the keeper.
+fn unshielded_keeper_sources(
+    responds: &[PendingRespond],
+    deposits: &[PendingDeposit],
+    peer_surfaced: impl Fn(&str) -> bool,
+) -> HashMap<String, String> {
+    keeper_sources(responds, deposits)
+        .into_iter()
+        .filter(|(peer_id, _)| !peer_surfaced(peer_id))
+        .map(|(peer_id, source)| (source.to_string(), peer_id.to_string()))
         .collect()
 }
 
@@ -4540,7 +4643,21 @@ async fn ingest_poll_fetches(
     // urgent-rx-falsify-fix P1-2/P1-3: glare back-deposits
     // own their source the same way, and confirmed keepers
     // stay shielded too (see `pending_source_ids`).
-    let pending_sources = pending_source_ids(&load_pending_responds(state), &load_deposits(state));
+    // Keeper-shield wedge heal: the shield holds only for
+    // a surfaced peer (`PendingIncoming`/`Accepted`, raw
+    // or canonical). An unsurfaced peer's source is left
+    // unshielded so this poll re-ingests it and the
+    // surface finally runs, instead of the keeper
+    // shielding it forever.
+    let keeper_responds = load_pending_responds(state);
+    let keeper_deposits = load_deposits(state);
+    let pending_sources = pending_source_ids(&keeper_responds, &keeper_deposits, |peer_id| {
+        peer_keeper_shield_surfaced(state, peer_id)
+    });
+    let unshielded_sources =
+        unshielded_keeper_sources(&keeper_responds, &keeper_deposits, |peer_id| {
+            peer_keeper_shield_surfaced(state, peer_id)
+        });
     let (mut found, mut not_found, mut invalid, mut timed_out) = (0usize, 0usize, 0usize, 0usize);
     let mut invalid_slots: Vec<String> = Vec::new();
     for fetch in &fetches {
@@ -4611,6 +4728,19 @@ async fn ingest_poll_fetches(
             || !ingest_retry_due(fc, &deposit_id_hex, now)
         {
             continue;
+        }
+        // Keeper-shield wedge heal, at the moment it
+        // bites: this source has a persisted keeper but
+        // the peer never surfaced, so it was deliberately
+        // not shielded above. Ledger it (drop code 19)
+        // and re-ingest so the request surfaces; a
+        // shielded copy of the same source (another
+        // keeper, surfaced peer) already continued above.
+        if let Some(peer_id) = unshielded_sources.get(&deposit_id_hex) {
+            note_inbox_drop(fc, 19);
+            warn!(
+                "first-contact keeper shield lifted for unsurfaced {peer_id}: source deposit re-ingesting to surface the request (drop_code=19)"
+            );
         }
         ingested += 1;
         ingest_deposit(state, fc, dht, &payload, &deposit_id_hex, now).await;
@@ -4952,11 +5082,27 @@ async fn ingest_initiate(
             // already passed; the deposit signature
             // authenticated this sender. Same-peer re-ingest
             // re-surfaces Accept, never double-burns.
+            // Thread the live window through when one exists:
+            // `handle_frame_background` passes `None` for the
+            // weak, so the burn + PendingIncoming landed in
+            // the book but neither the rooms list nor the
+            // contact surface repainted — the row stayed
+            // "Live — one scan left" + Revoke with no Accept
+            // until some unrelated refresh. `handle_frame`
+            // is the same handler with the weak threaded
+            // (surface + event-loop repaint); the background
+            // form stays for push-woken ingest with no UI.
             if let Some(json) = deposit.room_redeem_json.as_deref() {
                 if let Some(custom) = room_redeem_custom_frame(json) {
-                    if crate::ephemeral_room_app::handle_frame_background(
-                        state, peer_id, &custom,
-                    ) {
+                    let consumed = match weak.as_ref() {
+                        Some(weak) => crate::ephemeral_room_app::handle_frame(
+                            state, weak, peer_id, &custom,
+                        ),
+                        None => crate::ephemeral_room_app::handle_frame_background(
+                            state, peer_id, &custom,
+                        ),
+                    };
+                    if consumed {
                         info!(
                             "first-contact deposit from {peer_id} carried a room redeem; burned/surfaced pre-session"
                         );
@@ -5253,9 +5399,9 @@ fn surface_deduped(entries: &[Option<(ContactState, uuid::Uuid)>], request_id: u
 /// Parse a deposit-carried room redeem JSON into its
 /// `CustomFrame`, accepting only the redeem kind: a deposit
 /// must never smuggle an arbitrary custom frame into the
-/// background dispatch. Token/room validation stays in
-/// `ephemeral_room_app::handle_frame_background` (book
-/// redeem). Pure for tests.
+/// room dispatch. Token/room validation stays in
+/// `ephemeral_room_app::handle_frame` /
+/// `handle_frame_background` (book redeem). Pure for tests.
 fn room_redeem_custom_frame(json: &str) -> Option<CustomFrame> {
     let custom: CustomFrame = serde_json::from_str(json).ok()?;
     (custom.kind == "ephemeral_room_redeem").then_some(custom)
@@ -7118,10 +7264,21 @@ mod tests {
     /// re-ingested after the 60 s ingest backoff and a
     /// freshly sealed payload replaces the persisted keeper
     /// instead of the keeper republishing it.
+    /// Keeper-shield wedge heal: that ownership holds only
+    /// for a surfaced peer (`PendingIncoming`/`Accepted`);
+    /// an unsurfaced peer's source is unshielded so the
+    /// poll re-ingests it and the request can surface.
     #[test]
     fn pending_sources_own_glare_and_respond_sources_including_confirmed() {
-        let respond = |source: &str, confirmed: bool| PendingRespond {
-            peer_id: "peer".into(),
+        // Shield surface gate truth table.
+        assert!(keeper_shield_surfaced(Some(ContactState::PendingIncoming)));
+        assert!(keeper_shield_surfaced(Some(ContactState::Accepted)));
+        assert!(!keeper_shield_surfaced(Some(ContactState::PendingOutgoing)));
+        assert!(!keeper_shield_surfaced(Some(ContactState::Declined)));
+        assert!(!keeper_shield_surfaced(Some(ContactState::Blocked)));
+        assert!(!keeper_shield_surfaced(None));
+        let respond = |peer: &str, source: &str, confirmed: bool| PendingRespond {
+            peer_id: peer.into(),
             recipient_fingerprint: "fp".into(),
             slot: 1,
             payload_hex: "00".into(),
@@ -7135,9 +7292,9 @@ mod tests {
             publish_attempts: 0,
             degraded_retry_after_millis: 0,
         };
-        let deposit = |source: &str, last_published: u64| PendingDeposit {
-            peer_id: "peer".into(),
-            device_id: "peer".into(),
+        let deposit = |peer: &str, source: &str, last_published: u64| PendingDeposit {
+            peer_id: peer.into(),
+            device_id: peer.into(),
             recipient_fingerprint: "fp".into(),
             slot: 1,
             payload_hex: "00".into(),
@@ -7152,21 +7309,40 @@ mod tests {
             carries_room_redeem: false,
             degraded_retry_after_millis: 0,
         };
-        let owned = pending_source_ids(
-            &[respond("respond-src", false), respond("done-src", true)],
-            &[
-                deposit("glare-src", 0),
-                deposit("glare-done-src", 5_000),
-                deposit("", 0),
-            ],
-        );
+        let responds = [
+            respond("surfaced-peer", "respond-src", false),
+            respond("surfaced-peer", "done-src", true),
+            respond("unsurfaced-peer", "wedged-respond-src", true),
+        ];
+        let deposits = [
+            deposit("surfaced-peer", "glare-src", 0),
+            deposit("surfaced-peer", "glare-done-src", 5_000),
+            deposit("unsurfaced-peer", "wedged-glare-src", 5_000),
+            deposit("surfaced-peer", "", 0),
+        ];
+        let surfaced = |peer: &str| peer == "surfaced-peer";
+        let owned = pending_source_ids(&responds, &deposits, surfaced);
         assert!(owned.contains("respond-src"));
         assert!(owned.contains("glare-src"));
         // P1-3: confirmed keepers stay shielded too.
         assert!(owned.contains("done-src"));
         assert!(owned.contains("glare-done-src"));
         assert!(!owned.contains(""));
+        // Wedge heal: confirmed or not, an unsurfaced
+        // peer's keeper never shields its source.
+        assert!(!owned.contains("wedged-respond-src"));
+        assert!(!owned.contains("wedged-glare-src"));
         assert_eq!(owned.len(), 4);
+        let unshielded = unshielded_keeper_sources(&responds, &deposits, surfaced);
+        assert_eq!(
+            unshielded.get("wedged-respond-src").map(String::as_str),
+            Some("unsurfaced-peer")
+        );
+        assert_eq!(
+            unshielded.get("wedged-glare-src").map(String::as_str),
+            Some("unsurfaced-peer")
+        );
+        assert_eq!(unshielded.len(), 2);
     }
 
     /// urgent-rx-falsify-fix P1-4: a prekey rotation / seq

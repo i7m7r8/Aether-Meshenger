@@ -444,6 +444,79 @@ impl ContactBook {
         })
     }
 
+    /// Accept a crossed room redeem: we hold `PendingOutgoing`
+    /// to the scanner and their redeem proved consent, but
+    /// the issuer still taps Accept (no auto-accept). The
+    /// frame echoes our pair; the scanner crossed-binds it
+    /// to their real pair via their redeem-peer record.
+    ///
+    /// # Errors
+    /// When there is no pending outgoing request to this peer.
+    pub fn accept_redeemed_crossed(
+        &mut self,
+        local_peer_id: &str,
+        peer_id: &str,
+    ) -> Result<ContactFrame> {
+        let Some(entry) = self.entries.get_mut(peer_id) else {
+            return Err(MessagingError::Invalid(format!(
+                "no crossed room redeem from {peer_id} to accept"
+            )));
+        };
+        if entry.state != ContactState::PendingOutgoing {
+            return Err(MessagingError::Invalid(format!(
+                "no crossed room redeem from {peer_id} to accept"
+            )));
+        }
+        entry.state = ContactState::Accepted;
+        entry.updated_millis = now_millis();
+        Ok(ContactFrame {
+            action: ContactAction::Accept,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: entry.updated_millis,
+            crossed_request_id: entry.peer_request_id,
+            crossed_conversation_id: entry.peer_conversation_id,
+        })
+    }
+
+    /// Decline a crossed room redeem (see
+    /// [`Self::accept_redeemed_crossed`]).
+    ///
+    /// # Errors
+    /// When there is no pending outgoing request to this peer.
+    pub fn decline_redeemed_crossed(
+        &mut self,
+        local_peer_id: &str,
+        peer_id: &str,
+    ) -> Result<ContactFrame> {
+        let Some(entry) = self.entries.get_mut(peer_id) else {
+            return Err(MessagingError::Invalid(format!(
+                "no crossed room redeem from {peer_id} to decline"
+            )));
+        };
+        if entry.state != ContactState::PendingOutgoing {
+            return Err(MessagingError::Invalid(format!(
+                "no crossed room redeem from {peer_id} to decline"
+            )));
+        }
+        entry.state = ContactState::Declined;
+        entry.updated_millis = now_millis();
+        Ok(ContactFrame {
+            action: ContactAction::Decline,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: entry.updated_millis,
+            crossed_request_id: entry.peer_request_id,
+            crossed_conversation_id: entry.peer_conversation_id,
+        })
+    }
+
     /// Decline a pending incoming request.
     ///
     /// # Errors

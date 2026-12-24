@@ -269,6 +269,108 @@ pub fn pending_redeem_frame_json(state: &AppState, peer: &str) -> Option<String>
     pending_redeem_frame_json_of(entry)
 }
 
+/// Scanner-side record that `peer_id` issued a room we
+/// scanned. The issuer surfaces the redeem by synthesising
+/// a contact request with fresh random ids (the redeem
+/// frame carries only room + token, never our real
+/// request/conversation pair), so the Accept they later
+/// tap echoes those synthesised ids and our book
+/// stale-ignores it against the real pair we are waiting
+/// on. This record is the binding proof
+/// `contact_presence` uses to crossed-bind that accept to
+/// our real pair instead. No token is kept here, and the
+/// record deliberately outlives the room: an accept tapped
+/// inside the room window can land by mailbox long after
+/// expiry pruned the pending redeem. It is consumed when
+/// the relationship resolves (accepted/declined), so a
+/// replayed accept cannot bind a later re-request.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct RedeemPeer {
+    peer_id: String,
+    expires_millis: u64,
+}
+
+const APP_STATE_REDEEM_PEERS: &str = "ephemeral_room_redeem_peers";
+const MAX_REDEEM_PEERS: usize = 64;
+
+fn load_redeem_peers(state: &AppState) -> Vec<RedeemPeer> {
+    state
+        .store
+        .get_app_state(APP_STATE_REDEEM_PEERS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_redeem_peers(state: &AppState, peers: &[RedeemPeer]) {
+    if let Err(e) = state.store.put_app_state(APP_STATE_REDEEM_PEERS, &peers) {
+        warn!("ephemeral room redeem peers could not be persisted: {e}");
+    }
+}
+
+/// Upsert `item` by peer id, newest last, capped at
+/// [`MAX_REDEEM_PEERS`] (oldest dropped). Pure for tests.
+fn upsert_redeem_peer(mut peers: Vec<RedeemPeer>, item: RedeemPeer) -> Vec<RedeemPeer> {
+    peers.retain(|entry| entry.peer_id != item.peer_id);
+    peers.push(item);
+    if peers.len() > MAX_REDEEM_PEERS {
+        peers.drain(..peers.len() - MAX_REDEEM_PEERS);
+    }
+    peers
+}
+
+/// Canonical-aware peer match, the same rule the pending
+/// redeem deposit lookup uses: the scanned invite may name
+/// the device while frames arrive under the identity (or
+/// the reverse).
+fn redeem_peer_matches(state: &AppState, recorded: &str, peer: &str) -> bool {
+    recorded == peer
+        || recorded == state.session.canonical_identity(peer)
+        || state.session.canonical_identity(recorded) == state.session.canonical_identity(peer)
+}
+
+/// Scanner side: remember `peer_id` as a room issuer we
+/// scanned (see [`RedeemPeer`]). Called from `send_redeem`
+/// before any send attempt, beside the pending redeem.
+fn record_redeem_peer(state: &AppState, peer_id: &str, expires_millis: u64) {
+    let updated = upsert_redeem_peer(
+        load_redeem_peers(state),
+        RedeemPeer {
+            peer_id: peer_id.to_string(),
+            expires_millis,
+        },
+    );
+    save_redeem_peers(state, &updated);
+}
+
+/// Whether `peer` issued a room we scanned and the
+/// relationship has not resolved since. Also honours a
+/// still-live pending redeem, so installs from before the
+/// redeem-peer record existed bind their first accept.
+pub fn is_redeem_peer(state: &AppState, peer: &str) -> bool {
+    load_redeem_peers(state)
+        .iter()
+        .any(|entry| redeem_peer_matches(state, &entry.peer_id, peer))
+        || load_pending_redeems(state)
+            .iter()
+            .any(|entry| redeem_peer_matches(state, &entry.peer_id, peer))
+}
+
+/// Consume the redeem-peer record for `peer` once the
+/// relationship resolves, so it can never bind a later
+/// re-request's accept/decline.
+pub fn forget_redeem_peer(state: &AppState, peer: &str) {
+    let peers = load_redeem_peers(state);
+    let kept: Vec<RedeemPeer> = peers
+        .iter()
+        .filter(|entry| !redeem_peer_matches(state, &entry.peer_id, peer))
+        .cloned()
+        .collect();
+    if kept.len() != peers.len() {
+        save_redeem_peers(state, &kept);
+    }
+}
+
 /// Rooms with a live watcher thread in this process, so the
 /// node tick's resume round never stacks duplicate watchers.
 static ACTIVE_REDEEM_WATCHERS: Mutex<Option<std::collections::HashSet<Uuid>>> = Mutex::new(None);
@@ -427,6 +529,10 @@ pub fn send_redeem(
     // scanner-side record that survives a process kill.
     let updated = upsert_pending_redeem(load_pending_redeems(state), pending.clone(), now_millis());
     save_pending_redeems(state, &updated);
+    // Bind the issuer's later Accept (which echoes the
+    // synthesised redeem ids, not our real request pair)
+    // back to this peer; see `RedeemPeer`.
+    record_redeem_peer(state, peer_id, invite.expires_millis);
     // Fast path: session already installed (re-scan of an
     // existing contact) — first copy leaves now, the watcher
     // below only covers dial failure.
@@ -561,7 +667,84 @@ fn room_pending_accept(
 ) -> bool {
     room_state == EphemeralRoomState::Redeemed
         && redeemed_by.is_some_and(|peer| !peer.is_empty())
-        && contact_state == Some(aether_messaging::contact::ContactState::PendingIncoming)
+        && matches!(
+            contact_state,
+            Some(
+                aether_messaging::contact::ContactState::PendingIncoming
+                    | aether_messaging::contact::ContactState::PendingOutgoing
+            )
+        )
+}
+
+/// Whether `peer` redeemed one of our rooms and the contact
+/// is still unsettled (crossed `PendingOutgoing` Accept/
+/// Decline gate in `contact_presence`).
+pub fn room_redeemed_by(state: &AppState, peer: &str) -> bool {
+    with_book(state, |book| {
+        book.rooms_newest_first().iter().any(|record| {
+            record.state == EphemeralRoomState::Redeemed
+                && record
+                    .redeemed_by
+                    .as_deref()
+                    .is_some_and(|redeemer| redeem_peer_matches(state, redeemer, peer))
+        })
+    })
+}
+
+/// Whether a redeemed room row must self-repair its
+/// missing Accept surface: the book burned and names the
+/// redeemer, but the contact book holds no entry for them
+/// (`None`: the redeem landed without the surface running
+/// — background ingest, process kill between burn and
+/// surface, an older build) or only our own outgoing
+/// request (`PendingOutgoing`: crossed requests whose
+/// redeem surface never ran). Settled states
+/// (Accepted/Declined/Blocked) and an already-pending
+/// incoming request are never repaired: a decline is the
+/// user's decision and must not resurrect. Pure for tests.
+fn room_repair_needed(
+    room_state: EphemeralRoomState,
+    redeemed_by: Option<&str>,
+    contact_state: Option<aether_messaging::contact::ContactState>,
+) -> bool {
+    room_state == EphemeralRoomState::Redeemed
+        && redeemed_by.is_some_and(|peer| !peer.is_empty())
+        && matches!(
+            contact_state,
+            None | Some(aether_messaging::contact::ContactState::PendingOutgoing)
+        )
+}
+
+/// Diagnostic contact-book state for a redeemed room row,
+/// so a missing Accept button is diagnosable from the row
+/// itself instead of guesswork. Pure for tests.
+fn book_state_label(
+    contact_state: Option<aether_messaging::contact::ContactState>,
+) -> &'static str {
+    use aether_messaging::contact::ContactState;
+    match contact_state {
+        None => "none",
+        Some(ContactState::PendingOutgoing) => "PendingOutgoing",
+        Some(ContactState::PendingIncoming) => "PendingIncoming",
+        Some(ContactState::Accepted) => "Accepted",
+        Some(ContactState::Declined) => "Declined",
+        Some(ContactState::Blocked) => "Blocked",
+    }
+}
+
+/// Contact-book state for a redeemer, under the canonical
+/// identity key first, then the raw redeemed-by key (an
+/// entry ingested before the alias was learned).
+fn redeemer_contact_state(
+    state: &AppState,
+    peer: &str,
+) -> Option<aether_messaging::contact::ContactState> {
+    let canonical = state.session.canonical_identity(peer);
+    state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(&canonical).or_else(|| book.state(peer)))
 }
 
 /// Repaint the one-time rooms list from the issuer book.
@@ -571,6 +754,20 @@ fn room_pending_accept(
 /// A redeemed room whose redeemer is `PendingIncoming`
 /// carries Accept/Decline on the row (`peer_id` = canonical
 /// redeemer, the key `accept_contact` expects).
+///
+/// Self-repair: a redeemed room naming its redeemer whose
+/// contact book holds no entry (or only our outgoing
+/// request) means the burn landed without the Accept
+/// surface ever running — the row showed "Redeemed — QR
+/// burned" with no Accept and nothing re-drove it. Surface
+/// the redeem request here (the exact transition the
+/// redeem handler runs), then re-read the book state for
+/// the row, so this repaint already carries the Accept
+/// button. The repair transitions the book out of the
+/// repair-needed states, so later repaints never
+/// re-notify; settled states are left alone (see
+/// [`room_repair_needed`]). Redeemed rows also carry the
+/// diagnostic book state in their status.
 /// Never shows a token or token hash.
 pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
     let now = now_millis();
@@ -583,6 +780,38 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
             .cloned()
             .collect::<Vec<_>>()
     });
+    // Self-repair pass, before building rows and holding no
+    // lock: `surface_room_redeem_request` locks the contact
+    // book, notifies and queues its own repaint through the
+    // event loop (never inline), so this cannot recurse.
+    for record in &records {
+        let Some(peer) = record.redeemed_by.as_deref() else {
+            continue;
+        };
+        let contact_state = redeemer_contact_state(state, peer);
+        if !room_repair_needed(record.state, Some(peer), contact_state) {
+            continue;
+        }
+        if let Some(state_arc) = state.arc_self() {
+            warn!(
+                "ephemeral room {} redeemed by {peer} but contact book is {}; surfacing Accept",
+                record.pseudonym,
+                book_state_label(contact_state)
+            );
+            crate::contact_presence::surface_room_redeem_request(
+                &state_arc,
+                Some(&app.as_weak()),
+                peer,
+                &record.pseudonym,
+            );
+        } else {
+            warn!(
+                "ephemeral room {} redeemed by {peer} but contact book is {} and no owning Arc; Accept surface deferred",
+                record.pseudonym,
+                book_state_label(contact_state)
+            );
+        }
+    }
     let items: Vec<EphemeralRoomItem> = records
         .iter()
         .map(|record| {
@@ -590,35 +819,44 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
                 .redeemed_by
                 .as_deref()
                 .map_or_default(|peer| state.session.canonical_identity(peer));
-            let contact_state = record.redeemed_by.as_deref().and_then(|peer| {
-                state
-                    .contact_book
-                    .lock()
-                    .ok()
-                    .and_then(|book| book.state(&peer_id).or_else(|| book.state(peer)))
-            });
+            // Re-read after the repair pass: a just-surfaced
+            // redeemer is PendingIncoming (or crossed-
+            // Accepted) in this same repaint.
+            let contact_state = record
+                .redeemed_by
+                .as_deref()
+                .and_then(|peer| redeemer_contact_state(state, peer));
             let pending_accept =
                 room_pending_accept(record.state, record.redeemed_by.as_deref(), contact_state);
             let (status, revocable) = match record.state {
                 EphemeralRoomState::Active => (
-                    tr(state, "Live — one scan left", "Live — একবার স্ক্যান বাকি"),
+                    tr(state, "Live — one scan left", "Live — একবার স্ক্যান বাকি").to_string(),
                     true,
                 ),
                 EphemeralRoomState::Redeemed if pending_accept => (
-                    tr(
-                        state,
-                        "Redeemed — waiting for your accept",
-                        "স্ক্যান হয়ে গেছে — আপনার গ্রহণের অপেক্ষায়",
+                    format!(
+                        "{} [book: {}]",
+                        tr(
+                            state,
+                            "Redeemed — waiting for your accept",
+                            "স্ক্যান হয়ে গেছে — আপনার গ্রহণের অপেক্ষায়",
+                        ),
+                        book_state_label(contact_state)
                     ),
                     false,
                 ),
                 EphemeralRoomState::Redeemed => (
-                    tr(state, "Redeemed — QR burned", "স্ক্যান হয়ে গেছে — QR পুড়ে গেছে"),
+                    format!(
+                        "{} [book: {}]",
+                        tr(state, "Redeemed — QR burned", "স্ক্যান হয়ে গেছে — QR পুড়ে গেছে"),
+                        book_state_label(contact_state)
+                    ),
                     false,
                 ),
-                EphemeralRoomState::Revoked => {
-                    (tr(state, "Revoked — QR dead", "বাতিল — QR মরে গেছে"), false)
-                }
+                EphemeralRoomState::Revoked => (
+                    tr(state, "Revoked — QR dead", "বাতিল — QR মরে গেছে").to_string(),
+                    false,
+                ),
             };
             EphemeralRoomItem {
                 id: SharedString::from(record.room_id.to_string()),
@@ -757,12 +995,103 @@ mod tests {
     use aether_messaging::contact::ContactState;
 
     #[test]
+    fn redeemed_crossed_room_row_offers_accept() {
+        assert!(room_pending_accept(
+            EphemeralRoomState::Redeemed,
+            Some("peer-a"),
+            Some(ContactState::PendingOutgoing),
+        ));
+    }
+
+    #[test]
     fn redeemed_pending_incoming_room_row_offers_accept() {
         assert!(room_pending_accept(
             EphemeralRoomState::Redeemed,
             Some("peer-a"),
             Some(ContactState::PendingIncoming),
         ));
+    }
+
+    #[test]
+    fn redeemed_room_without_book_entry_self_repairs() {
+        // Burn landed, surface never ran: no entry, or only
+        // our outgoing request (crossed) — repair both.
+        for contact_state in [None, Some(ContactState::PendingOutgoing)] {
+            assert!(room_repair_needed(
+                EphemeralRoomState::Redeemed,
+                Some("peer-a"),
+                contact_state,
+            ));
+        }
+        // Already surfaced or settled: never repair, a
+        // decline/block must not resurrect as Accept.
+        for contact_state in [
+            Some(ContactState::PendingIncoming),
+            Some(ContactState::Accepted),
+            Some(ContactState::Declined),
+            Some(ContactState::Blocked),
+        ] {
+            assert!(!room_repair_needed(
+                EphemeralRoomState::Redeemed,
+                Some("peer-a"),
+                contact_state,
+            ));
+        }
+        // Live/revoked rooms and a missing redeemer have
+        // nobody to surface.
+        assert!(!room_repair_needed(
+            EphemeralRoomState::Active,
+            Some("peer-a"),
+            None,
+        ));
+        assert!(!room_repair_needed(
+            EphemeralRoomState::Revoked,
+            Some("peer-a"),
+            None,
+        ));
+        assert!(!room_repair_needed(
+            EphemeralRoomState::Redeemed,
+            None,
+            None
+        ));
+        assert!(!room_repair_needed(
+            EphemeralRoomState::Redeemed,
+            Some(""),
+            None,
+        ));
+        // Diagnostic label names every state incl. missing.
+        assert_eq!(book_state_label(None), "none");
+        assert_eq!(
+            book_state_label(Some(ContactState::PendingOutgoing)),
+            "PendingOutgoing"
+        );
+        assert_eq!(
+            book_state_label(Some(ContactState::PendingIncoming)),
+            "PendingIncoming"
+        );
+        assert_eq!(book_state_label(Some(ContactState::Accepted)), "Accepted");
+    }
+
+    #[test]
+    fn redeem_peer_upsert_dedupes_and_caps() {
+        let peer = |peer_id: &str, expires_millis: u64| RedeemPeer {
+            peer_id: peer_id.to_string(),
+            expires_millis,
+        };
+        let list = upsert_redeem_peer(vec![peer("peer-a", 100)], peer("peer-a", 200));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].expires_millis, 200);
+        // Cap drops the oldest, never the just-scanned peer.
+        let mut list = Vec::new();
+        for i in 0..=MAX_REDEEM_PEERS {
+            list = upsert_redeem_peer(list, peer(&format!("peer-{i}"), 1_000));
+        }
+        assert_eq!(list.len(), MAX_REDEEM_PEERS);
+        assert_eq!(list[0].peer_id, "peer-1");
+        assert_eq!(
+            list[MAX_REDEEM_PEERS - 1].peer_id,
+            format!("peer-{MAX_REDEEM_PEERS}")
+        );
     }
 
     #[test]

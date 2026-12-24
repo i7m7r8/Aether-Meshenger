@@ -8,6 +8,10 @@ fn main() {
     // script output would silently skip the deny-warnings check
     // when the variable toggles or CI restores a warm target cache.
     println!("cargo:rerun-if-env-changed=SLINT_COMPILER_DENY_WARNINGS");
+    // Diag stamp embeds the CI commit (option_env in lib.rs);
+    // without this a warm cache would keep a stale SHA.
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=AETHER_GIT_SHA");
     // The TalkBack bridge walks the accessible tree through
     // `ElementHandle`, whose descendant traversal needs Slint
     // debug info in the generated code. Android (any profile)

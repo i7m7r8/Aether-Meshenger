@@ -2743,7 +2743,14 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         }
         "Restore cancelled." => Some("ফিরিয়ে আনা বাতিল হয়েছে।"),
         "Backup verified." => Some("ব্যাকআপ যাচাই হয়েছে।"),
-        "Invite copied to clipboard." => Some("Invite ক্লিপবোর্ডে কপি হয়েছে।"),
+        "Invite copied — includes a fresh pk1 prekey bundle for first contact." => {
+            Some("Invite কপি হয়েছে — first contact-এর জন্য fresh pk1 prekey bundleসহ।")
+        }
+        "Invite copied without a pk1 prekey bundle — first contact may stall; tap Copy invite again, or ask your peer to scan the QR while you are online." => {
+            Some(
+                "pk1 prekey bundle ছাড়া invite কপি হয়েছে — first contact আটকাতে পারে; আবার Copy invite ট্যাপ করুন, অথবা আপনি online থাকতে পিয়ারকে QR scan করতে বলুন।",
+            )
+        }
         "Rotation request copied. Give it to your old phone to sign." => {
             Some("Rotation request কপি হয়েছে। সই করতে পুরনো ফোনে দিন।")
         }
@@ -2957,9 +2964,9 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "Your invite isn't ready yet — the P2P node hasn't bound. Try again in a moment." => {
             Some("আপনার invite এখনো তৈরি নয় — P2P নোড bind হয়নি। একটু পরে আবার চেষ্টা করুন।")
         }
-        "Show this code to your peer — they scan it from their Contacts page. The code holds your v2 invite, fingerprint included." => {
+        "Show this code to your peer — they scan it from their Contacts page. The code holds your v2 invite, fingerprint included, but no pk1 prekey bundle (it cannot fit a QR): if a scan add stalls, send a fresh Copy invite text instead — it carries pk1. Do not reuse an old screenshot of this code." => {
             Some(
-                "এই কোড পিয়ারকে দেখান — তিনি Contacts পৃষ্ঠা থেকে scan করবেন। কোডে fingerprintসহ আপনার v2 invite আছে।",
+                "এই কোড পিয়ারকে দেখান — তিনি Contacts পৃষ্ঠা থেকে scan করবেন। কোডে fingerprintসহ v2 invite আছে, কিন্তু pk1 prekey bundle নেই (QR-এ ধরে না): scan add আটকালে fresh Copy invite text পাঠান — তাতে pk1 থাকে। এই কোডের পুরনো screenshot আবার ব্যবহার করবেন না।",
             )
         }
         "Camera is in use by a call — end the call first, then tap Scan QR again." => {
@@ -5128,6 +5135,15 @@ pub struct AppState {
     /// installs the session, instead of dropped on the floor
     /// for a sender who may already have backgrounded.
     pending_ratchet_frames: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    /// Decrypted first-message envelopes gate-dropped while
+    /// the peer was `PendingOutgoing` (we requested, their
+    /// accept had not landed here yet), keyed by sender peer
+    /// id: the ratchet step is already consumed, so parking
+    /// the ciphertext could never replay — the decrypted
+    /// envelope is parked (bounded, in-memory only) and
+    /// dispatched once the contact is accepted. See
+    /// `park_gate_dropped_envelope`.
+    pending_gate_envelopes: Mutex<HashMap<String, Vec<aether_messaging::envelope::Envelope>>>,
     /// Peers with a handshake Initiate sent and a Respond
     /// awaited, with when the Initiate was marked in flight.
     /// The timestamp matters: a Respond that never arrives
@@ -6965,6 +6981,100 @@ fn park_pending_ratchet_frame(state: &AppState, peer_id: &str, payload: &[u8]) -
     true
 }
 
+/// Bounds for parked gate-dropped envelopes: a first
+/// message is small; caps mirror the pre-session frame park
+/// so a `PendingOutgoing` peer cannot grow memory either.
+const MAX_PENDING_GATE_ENVELOPES_PER_PEER: usize = 8;
+const MAX_PENDING_GATE_PEERS: usize = 128;
+const MAX_PENDING_GATE_FRAME_BYTES: usize = 64 * 1_024;
+
+/// Whether `peer_id` (or its canonical identity) is a contact
+/// we sent a request to and are still awaiting acceptance
+/// from. Only that state may park a gate-dropped message:
+/// we already consented to this peer, so holding their first
+/// message until their accept lands is not stranger spam
+/// retention. Pending-incoming / declined / blocked /
+/// unknown peers keep the plain drop.
+fn peer_is_pending_outgoing(state: &AppState, peer_id: &str) -> bool {
+    let canonical = state.session.canonical_identity(peer_id);
+    state.contact_book.lock().is_ok_and(|book| {
+        matches!(
+            book.state(peer_id),
+            Some(aether_messaging::contact::ContactState::PendingOutgoing)
+        ) || matches!(
+            book.state(&canonical),
+            Some(aether_messaging::contact::ContactState::PendingOutgoing)
+        )
+    })
+}
+
+/// Park one decrypted message envelope the accepted-contact
+/// gate just refused, when the sender is `PendingOutgoing`:
+/// their accept frame reordered behind (or was lost ahead
+/// of) this first message. Decryption already consumed the
+/// ratchet step, so dropping here lost the message for good
+/// — a retransmit of the same frame no longer decrypts.
+/// Returns `true` when parked for replay on acceptance.
+/// Message envelopes only (typing/receipts/custom frames are
+/// not worth retaining), sender must be the authenticated
+/// frame peer, blocked peers never park.
+fn park_gate_dropped_envelope(
+    state: &AppState,
+    peer_id: &str,
+    frame_bytes: usize,
+    envelope: aether_messaging::envelope::Envelope,
+) -> bool {
+    if envelope.sender != peer_id
+        || envelope.message.is_none()
+        || frame_bytes == 0
+        || frame_bytes > MAX_PENDING_GATE_FRAME_BYTES
+        || is_blocked(state, peer_id)
+        || !peer_is_pending_outgoing(state, peer_id)
+    {
+        return false;
+    }
+    let Ok(mut pending) = state.pending_gate_envelopes.lock() else {
+        return false;
+    };
+    if !pending.contains_key(peer_id) && pending.len() >= MAX_PENDING_GATE_PEERS {
+        return false;
+    }
+    let envelopes = pending.entry(peer_id.to_string()).or_default();
+    if envelopes.len() >= MAX_PENDING_GATE_ENVELOPES_PER_PEER {
+        return false;
+    }
+    // A re-sealed retransmit of the same first message
+    // (fresh ratchet step) must not park a second copy.
+    let message_id = envelope.message.as_ref().map(|message| message.id);
+    if envelopes
+        .iter()
+        .any(|parked| parked.message.as_ref().map(|message| message.id) == message_id)
+    {
+        return true;
+    }
+    envelopes.push(envelope);
+    true
+}
+
+/// Whether any gate-dropped envelope is parked for `peer_id`
+/// or a device/identity alias of it (the book is keyed by
+/// canonical identity, frames arrive from a device id).
+fn has_parked_gate_envelopes(state: &AppState, peer_id: &str) -> bool {
+    let Ok(pending) = state.pending_gate_envelopes.lock() else {
+        return false;
+    };
+    if pending.is_empty() {
+        return false;
+    }
+    let canonical = state.session.canonical_identity(peer_id);
+    pending.iter().any(|(key, envelopes)| {
+        !envelopes.is_empty()
+            && (key == peer_id
+                || key == &canonical
+                || state.session.canonical_identity(key) == canonical)
+    })
+}
+
 /// Replay parked pre-session ratchet frames for a peer whose
 /// session a handshake just installed, in arrival order.
 /// Each frame re-enters the exact live dispatch (blocked
@@ -7017,7 +7127,7 @@ pub(crate) fn queue_replay_parked_frames(state: &AppState, peer_id: &str) {
         pending
             .get(peer_id)
             .is_some_and(|frames| !frames.is_empty())
-    });
+    }) || has_parked_gate_envelopes(state, peer_id);
     if parked && let Ok(endpoint) = peer_id.parse::<iroh::EndpointId>() {
         let _ = state
             .node_tx
@@ -18384,14 +18494,41 @@ fn dht_status_short(status: &DhtStatus) -> String {
     }
 }
 
-/// Full DHT status text for the Settings page: the status message
-/// plus the live diagnostics summary (publishes, lookups, nodes
-/// reached, last publish time, last error) when the node has a
-/// DHT handle, plus the first-contact inbox poll ledger
-/// (codes/numbers only). The diagnostics keep the page honest
-/// about whether discovery is really working, not just switched
-/// on — the pkarr summary alone said nothing about whether the
-/// inbox poll that receives contact requests ever ran.
+/// Build/wire stamp heading every DHT status line: version
+/// skew between two phones was invisible (both showed the
+/// same store version), yet an old build refuses newer
+/// first-contact deposits whole. First, not last — the line
+/// truncates on a phone screenshot, and the stamp is the
+/// one part that proves both phones match.
+fn diag_stamp() -> String {
+    // GITHUB_SHA is set by CI for every step; a local build
+    // honestly shows `+local` instead of a fake revision.
+    let sha = option_env!("AETHER_GIT_SHA")
+        .or(option_env!("GITHUB_SHA"))
+        .map_or("local", |sha| &sha[..sha.len().min(7)]);
+    format!(
+        "build={}+{sha} wire=aether/2 contact-r3",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// DHT status when no node bound (offline / DHT off): the
+/// stamp still heads the line, so a screenshot from a phone
+/// that never got online still proves its build/wire.
+fn dht_status_disabled() -> String {
+    format!("{} · {}", diag_stamp(), DhtStatus::Disabled.message())
+}
+
+/// Full DHT status text for the Settings page: the diag
+/// stamp first, then the status message plus the live
+/// diagnostics summary (publishes, lookups, nodes reached,
+/// last publish time, last error) when the node has a DHT
+/// handle, plus the first-contact inbox poll ledger
+/// (codes/numbers only). The diagnostics keep the page
+/// honest about whether discovery is really working, not
+/// just switched on — the pkarr summary alone said nothing
+/// about whether the inbox poll that receives contact
+/// requests ever ran.
 fn dht_status_full(node: &Node) -> String {
     let message = node.dht_status().message();
     let base = match node.dht_diagnostics() {
@@ -18403,20 +18540,18 @@ fn dht_status_full(node: &Node) -> String {
         }
         _ => message,
     };
-    let ledger = crate::first_contact_app::inbox_poll_ledger_line();
-    // Build/wire stamp: version skew between two phones was
-    // invisible (both showed the same store version), yet an old
-    // build refuses newer first-contact deposits whole. The
-    // Settings DHT line now names the exact build and wire so a
-    // screenshot from each phone proves they match.
-    let stamp = format!(
-        "build={} wire=aether/2 contact-r2",
-        env!("CARGO_PKG_VERSION")
-    );
+    // The ledger's raw `finished_ms=` epoch is dropped here:
+    // `age_ms=` already says how stale the poll is, and a
+    // 13-digit epoch only crowds the stamp off the line.
+    let ledger = crate::first_contact_app::inbox_poll_ledger_line()
+        .split_whitespace()
+        .filter(|token| !token.starts_with("finished_ms="))
+        .collect::<Vec<_>>()
+        .join(" ");
     if ledger.is_empty() {
-        format!("{base} · {stamp}")
+        format!("{} · {base}", diag_stamp())
     } else {
-        format!("{base} · {ledger} · {stamp}")
+        format!("{} · {base} · {ledger}", diag_stamp())
     }
 }
 
@@ -19235,7 +19370,7 @@ fn startup_with_store(
     // Disabled when no node bound (offline).
     let dht_status = node
         .as_ref()
-        .map_or_else(|| DhtStatus::Disabled.message(), dht_status_full);
+        .map_or_else(dht_status_disabled, dht_status_full);
     let seen_book = load_seen_book(&store, &data_dir);
     let contact_book = contact_presence::load_contact_book(&store, &data_dir);
     let presence_tracker = contact_presence::load_presence_tracker(&store, &data_dir);
@@ -19272,6 +19407,7 @@ fn startup_with_store(
         expected_fingerprints: Mutex::new(expected_fingerprints),
         pending_handshake_frames: Mutex::new(HashMap::new()),
         pending_ratchet_frames: Mutex::new(HashMap::new()),
+        pending_gate_envelopes: Mutex::new(HashMap::new()),
         handshake_inflight: Mutex::new(HashMap::new()),
         peer_typing: Mutex::new(HashMap::new()),
         seen_book: Mutex::new(seen_book),
@@ -24874,12 +25010,97 @@ impl FrameOutcome {
     }
 }
 
+/// Replay gate-dropped envelopes parked while `peer_id` was
+/// `PendingOutgoing`, once the contact is accepted (their
+/// `contact_accept` landed, the user accepted, or a deposit
+/// ingest accepted off the node task and queued
+/// `ReplayParkedFrames`). Each envelope re-enters the exact
+/// accepted-contact gate before dispatch, so parking never
+/// smuggles a frame past a gate it would fail now; still
+/// unaccepted peers keep their envelopes parked, and a
+/// decline/block since parking discards them. Returns the
+/// last replayed frame's outcome (`Ignored` when nothing
+/// replayed) so callers can repaint for a landed message.
+async fn replay_parked_gate_envelopes(
+    state: &Arc<AppState>,
+    node: &Node,
+    weak: &Weak<AppWindow>,
+    peer_id: &str,
+) -> FrameOutcome {
+    if !has_parked_gate_envelopes(state, peer_id) {
+        return FrameOutcome::Ignored;
+    }
+    let canonical = state.session.canonical_identity(peer_id);
+    let refused = is_blocked(state, peer_id)
+        || state.contact_book.lock().is_ok_and(|book| {
+            matches!(
+                book.state(peer_id),
+                Some(
+                    aether_messaging::contact::ContactState::Declined
+                        | aether_messaging::contact::ContactState::Blocked
+                )
+            ) || matches!(
+                book.state(&canonical),
+                Some(
+                    aether_messaging::contact::ContactState::Declined
+                        | aether_messaging::contact::ContactState::Blocked
+                )
+            )
+        });
+    if !refused && !peer_is_accepted_contact(state, peer_id) {
+        return FrameOutcome::Ignored;
+    }
+    // Drain every alias key for this identity, keeping each
+    // envelope's own sender device id for dispatch.
+    let drained: Vec<(String, aether_messaging::envelope::Envelope)> = state
+        .pending_gate_envelopes
+        .lock()
+        .map(|mut pending| {
+            let keys: Vec<String> = pending
+                .keys()
+                .filter(|key| {
+                    *key == peer_id
+                        || *key == &canonical
+                        || state.session.canonical_identity(key) == canonical
+                })
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| pending.remove(&key).map(|envelopes| (key, envelopes)))
+                .flat_map(|(key, envelopes)| {
+                    envelopes
+                        .into_iter()
+                        .map(move |envelope| (key.clone(), envelope))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if refused {
+        if !drained.is_empty() {
+            info!(
+                "discarding {} parked gate-dropped envelope(s) from {peer_id}: declined/blocked",
+                drained.len()
+            );
+        }
+        return FrameOutcome::Ignored;
+    }
+    let mut outcome = FrameOutcome::Ignored;
+    for (sender_id, envelope) in drained {
+        if !inbound_envelope_allowed(state, &sender_id, &envelope) {
+            info!("parked envelope from {sender_id} dropped on replay: gate still refuses it");
+            continue;
+        }
+        info!("replaying parked first message from {sender_id} after acceptance");
+        outcome = handle_decrypted_envelope(state, node, weak, &sender_id, envelope).await;
+    }
+    outcome
+}
+
 /// Handle a ratchet-encrypted envelope frame: without a
 /// session, park the frame for replay when the handshake
 /// lands and ask the peer for its public identity;
 /// otherwise decrypt and dispatch (typing / edit / pin /
 /// custom / message / receipt).
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn handle_ratchet_frame(
     state: &Arc<AppState>,
     node: &Node,
@@ -24956,10 +25177,76 @@ async fn handle_ratchet_frame(
         }
     };
     if !inbound_envelope_allowed(state, &peer_id, &envelope) {
-        info!("inbound frame from {peer_id} dropped: not an accepted contact");
+        // First message from a peer we requested, ahead of
+        // their accept: decryption already consumed the
+        // ratchet step, so a plain drop loses it for good.
+        // Park the decrypted envelope (bounded) for replay
+        // the moment acceptance lands; every other
+        // unaccepted sender keeps the silent drop, with no
+        // receipt/notification/conversation row either way.
+        let frame_bytes = frame.payload.len();
+        if park_gate_dropped_envelope(state, &peer_id, frame_bytes, envelope) {
+            info!(
+                "inbound first message from {peer_id} parked: pending-outgoing, accept not landed yet"
+            );
+        } else {
+            info!("inbound frame from {peer_id} dropped: not an accepted contact");
+        }
         return FrameOutcome::Ignored;
     }
-    match state.session.handle_envelope(&peer_id, envelope) {
+    // Acceptance landed through another path (deposit
+    // ingest, UI accept) while a first message sat parked:
+    // replay it ahead of this frame so message order holds.
+    let parked_outcome = replay_parked_gate_envelopes(state, node, weak, &peer_id).await;
+    let outcome = handle_decrypted_envelope(state, node, weak, &peer_id, envelope).await;
+    // This frame may itself be the contact_accept that
+    // unblocks the parked first message.
+    let replayed_outcome = replay_parked_gate_envelopes(state, node, weak, &peer_id).await;
+    merge_frame_outcomes(outcome, parked_outcome, replayed_outcome)
+}
+
+/// Strongest of three frame outcomes for repaint purposes:
+/// a landed message outranks a full refresh, which outranks
+/// a call update, which outranks a plain handled frame.
+fn merge_frame_outcomes(
+    outcome: FrameOutcome,
+    parked: FrameOutcome,
+    replayed: FrameOutcome,
+) -> FrameOutcome {
+    match (outcome, parked, replayed) {
+        (FrameOutcome::MessageArrived(conversation_id), _, _)
+        | (_, FrameOutcome::MessageArrived(conversation_id), _)
+        | (_, _, FrameOutcome::MessageArrived(conversation_id)) => {
+            FrameOutcome::MessageArrived(conversation_id)
+        }
+        (FrameOutcome::Ignored, FrameOutcome::Ignored, FrameOutcome::Ignored) => {
+            FrameOutcome::Ignored
+        }
+        (FrameOutcome::FullRefresh, _, _)
+        | (_, FrameOutcome::FullRefresh, _)
+        | (_, _, FrameOutcome::FullRefresh) => FrameOutcome::FullRefresh,
+        (FrameOutcome::CallUpdate, _, _)
+        | (_, FrameOutcome::CallUpdate, _)
+        | (_, _, FrameOutcome::CallUpdate) => FrameOutcome::CallUpdate,
+        _ => FrameOutcome::Handled,
+    }
+}
+
+/// Dispatch one decrypted, gate-passed envelope (typing /
+/// edit / pin / custom / message / receipt). Split from
+/// `handle_ratchet_frame` so a parked gate-dropped envelope
+/// replays through the exact live dispatch — unread bump,
+/// notification, delivered receipt — without re-decrypting
+/// a ratchet step that was already consumed.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
+async fn handle_decrypted_envelope(
+    state: &Arc<AppState>,
+    node: &Node,
+    weak: &Weak<AppWindow>,
+    peer_id: &str,
+    envelope: aether_messaging::envelope::Envelope,
+) -> FrameOutcome {
+    match state.session.handle_envelope(peer_id, envelope) {
         Ok(handled) => {
             if let Some(typing) = handled.typing {
                 record_peer_typing(state, weak, &typing);
@@ -25006,16 +25293,11 @@ async fn handle_ratchet_frame(
                     conversation_id, ..
                 } = poll
                 {
-                    ensure_conversation(state, &conversation_id.to_string(), &peer_id);
+                    ensure_conversation(state, &conversation_id.to_string(), peer_id);
                     bump_unread(state, conversation_id);
                     touch_conversation(state, conversation_id);
                     unarchive_on_message(state, conversation_id);
-                    crate::push::notify_for_incoming_message(
-                        state,
-                        conversation_id,
-                        &peer_id,
-                        None,
-                    );
+                    crate::push::notify_for_incoming_message(state, conversation_id, peer_id, None);
                     return FrameOutcome::MessageArrived(conversation_id);
                 }
                 refresh_messages_from_event_loop(state, weak);
@@ -25041,7 +25323,7 @@ async fn handle_ratchet_frame(
                 // Custom frames (live location, …) are dispatched
                 // by kind; unknown kinds are ignored, never an
                 // error.
-                return handle_custom_frame(state, weak, &peer_id, &custom);
+                return handle_custom_frame(state, weak, peer_id, &custom);
             }
             if let Some(duplicate) = handled.duplicate_message {
                 // Re-delivery of a message we already hold: the
@@ -25057,7 +25339,7 @@ async fn handle_ratchet_frame(
                         .ok()
                         .and_then(|guard| *guard)
                         == Some(duplicate.conversation_id);
-                if let Some(addr) = state.peer_addr(&peer_id) {
+                if let Some(addr) = state.peer_addr(peer_id) {
                     let receipt = Receipt {
                         message_id: duplicate.id,
                         peer_id: state.local_peer_id.clone(),
@@ -28675,6 +28957,25 @@ async fn node_task(
                     }
                     NodeRequest::ReplayParkedFrames { peer_id } => {
                         replay_pending_ratchet_frames(&state, &node, &weak, peer_id).await;
+                        // Acceptance may have landed off the
+                        // node task (deposit ingest, UI
+                        // accept): a first message parked by
+                        // the gate while pending-outgoing
+                        // replays now, through the same gate.
+                        let outcome = replay_parked_gate_envelopes(
+                            &state,
+                            &node,
+                            &weak,
+                            &peer_id.to_string(),
+                        )
+                        .await;
+                        if outcome.is_handled() {
+                            schedule_ui_refresh(
+                                &state,
+                                &weak,
+                                ui_refresh::CHATS | ui_refresh::MESSAGES,
+                            );
+                        }
                     }
                     NodeRequest::PunchConnection {
                         addr,
@@ -29850,6 +30151,11 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
         app.on_accept_contact_request(move |peer_id| {
             match contact_presence::accept_contact(&state_clone, &peer_id) {
                 Ok(()) => {
+                    // A first message gate-parked while this
+                    // peer was pending-outgoing (accept
+                    // reordered behind it) replays on the
+                    // node task now that acceptance landed.
+                    queue_replay_parked_frames(&state_clone, &peer_id);
                     // slice13: profile goes to the newly
                     // accepted contact (rename/bio/avatar).
                     settings_profile_app::send_profile_to(&state_clone, &peer_id);
@@ -29970,12 +30276,7 @@ fn wire_qr_scan(app: &AppWindow, state: &Arc<AppState>) {
         if let Some(permanent) = ephemeral_room_app::permanent_invite()
             && app.get_invite_text().as_str() != permanent
         {
-            app.set_invite_text(SharedString::from(permanent.clone()));
-            if let Some(png) = invite_qr_png(&permanent) {
-                app.set_invite_qr_image(
-                    slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-                );
-            }
+            app.set_invite_text(SharedString::from(permanent));
         }
         if app.get_invite_text().is_empty() {
             app.set_contacts_error(SharedString::from(localise_ui(
@@ -29983,10 +30284,19 @@ fn wire_qr_scan(app: &AppWindow, state: &Arc<AppState>) {
             )));
             return;
         }
+        // Re-render on every show, from the invite text as
+        // it stands now: the startup encode goes stale when
+        // the panel text changed under it (room QR, push
+        // endpoint), and a stale code adds a dead route.
+        if let Some(png) = invite_qr_png(app.get_invite_text().as_str()) {
+            app.set_invite_qr_image(
+                slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+            );
+        }
         app.set_contacts_error(SharedString::from(localise_ui("")));
         app.set_my_qr_visible(true);
         app.set_contacts_status(SharedString::from(localise_ui(
-            "Show this code to your peer — they scan it from their Contacts page. The code holds your v2 invite, fingerprint included.",
+            "Show this code to your peer — they scan it from their Contacts page. The code holds your v2 invite, fingerprint included, but no pk1 prekey bundle (it cannot fit a QR): if a scan add stalls, send a fresh Copy invite text instead — it carries pk1. Do not reuse an old screenshot of this code.",
         )));
     });
 
@@ -42268,13 +42578,23 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
                     })
             })
             .unwrap_or(text);
+        // Say whether the fresh `;pk1=` bundle actually
+        // rode along: a bundle-less copy (prekey store not
+        // ready) is the QR/manual-text invite, whose first
+        // contact can stall on the DHT identity record —
+        // claiming a plain success hid exactly that.
+        let copied_status = if text.contains(";pk1=") {
+            "Invite copied — includes a fresh pk1 prekey bundle for first contact."
+        } else {
+            "Invite copied without a pk1 prekey bundle — first contact may stall; tap Copy invite again, or ask your peer to scan the QR while you are online."
+        };
         if copy_text_to_clipboard(&text) {
-            app.set_status_text(SharedString::from(localise_ui("Invite copied to clipboard.")));
-            app.set_settings_status(SharedString::from(localise_ui("Invite copied to clipboard.")));
+            app.set_status_text(SharedString::from(localise_ui(copied_status)));
+            app.set_settings_status(SharedString::from(localise_ui(copied_status)));
             // The same button is offered on the Contacts page
             // next to "My QR": report the copy there too, where
             // the Settings status line never renders.
-            app.set_contacts_status(SharedString::from(localise_ui("Invite copied to clipboard.")));
+            app.set_contacts_status(SharedString::from(localise_ui(copied_status)));
         } else {
             app.set_settings_status(SharedString::from(localise_ui(
                 "Copy didn't work — share the QR code below instead.",
@@ -46313,6 +46633,81 @@ mod tests {
     }
 
     #[test]
+    fn gate_dropped_first_message_parks_only_for_pending_outgoing() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let local = state.local_peer_id.clone();
+        let peer = "pending-outgoing-peer".to_string();
+        let envelope = |sender: &str| {
+            aether_messaging::envelope::Envelope::for_message(
+                sender.to_string(),
+                Message::text(
+                    Uuid::now_v7(),
+                    sender.to_string(),
+                    "first message".to_string(),
+                ),
+            )
+        };
+        // Unknown peer: plain drop, nothing retained.
+        assert!(!park_gate_dropped_envelope(
+            &state,
+            &peer,
+            128,
+            envelope(&peer)
+        ));
+        assert!(!has_parked_gate_envelopes(&state, &peer));
+        // We requested them: their first message ahead of
+        // the accept parks (decrypted; ratchet consumed).
+        state
+            .contact_book
+            .lock()
+            .unwrap()
+            .request(&local, &peer, None, None)
+            .unwrap();
+        assert!(peer_is_pending_outgoing(&state, &peer));
+        let first = envelope(&peer);
+        assert!(park_gate_dropped_envelope(
+            &state,
+            &peer,
+            128,
+            first.clone()
+        ));
+        // Re-sealed retransmit of the same message id does
+        // not park a second copy.
+        assert!(park_gate_dropped_envelope(&state, &peer, 128, first));
+        assert_eq!(
+            state
+                .pending_gate_envelopes
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .map(Vec::len),
+            Some(1)
+        );
+        // Sender mismatch and oversized frames never park.
+        assert!(!park_gate_dropped_envelope(
+            &state,
+            &peer,
+            128,
+            envelope("someone-else")
+        ));
+        assert!(!park_gate_dropped_envelope(
+            &state,
+            &peer,
+            MAX_PENDING_GATE_FRAME_BYTES + 1,
+            envelope(&peer)
+        ));
+    }
+
+    #[test]
+    fn diag_stamp_heads_disabled_status_with_contact_r3() {
+        let disabled = dht_status_disabled();
+        assert!(disabled.starts_with(&diag_stamp()), "{disabled}");
+        assert!(disabled.contains("contact-r3"), "{disabled}");
+        assert!(!disabled.contains("finished_ms="), "{disabled}");
+    }
+
+    #[test]
     #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn inbound_gate_requires_accepted_contact_or_group_membership() {
         let dir = temp_dir();
@@ -46788,6 +47183,7 @@ mod tests {
             expected_fingerprints: Mutex::new(HashMap::new()),
             pending_handshake_frames: Mutex::new(HashMap::new()),
             pending_ratchet_frames: Mutex::new(HashMap::new()),
+            pending_gate_envelopes: Mutex::new(HashMap::new()),
             handshake_inflight: Mutex::new(HashMap::new()),
             peer_typing: Mutex::new(HashMap::new()),
             seen_book: Mutex::new(SeenBook::new()),
@@ -46805,7 +47201,7 @@ mod tests {
             group_draft_members: Mutex::new(Vec::new()),
             group_draft_id: Mutex::new(None),
             extra_settings: Mutex::new(ExtraSettings::default()),
-            dht_status: Mutex::new(DhtStatus::Disabled.message()),
+            dht_status: Mutex::new(dht_status_disabled()),
             dht_typed: Mutex::new(DhtStatus::Disabled), // slice15
             quic_diagnostics: Mutex::new(None),
             group_verified_count_cache: Mutex::new(
