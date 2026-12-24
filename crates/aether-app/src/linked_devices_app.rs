@@ -3405,6 +3405,18 @@ pub fn handle_frame(
                     );
                 }
                 refresh_ui(state, weak);
+                // Book entry changed: pending/contacts and
+                // the redeemed room's Accept row derive
+                // from it; refresh_ui paints neither.
+                crate::schedule_ui_refresh(
+                    state,
+                    weak,
+                    crate::ui_refresh::CHAT_LIST
+                        | crate::ui_refresh::FOLDERS
+                        | crate::ui_refresh::CONTACTS
+                        | crate::ui_refresh::ROOMS
+                        | crate::ui_refresh::MESSAGES,
+                );
             }
         }
         LinkedDeviceFrame::SyncSearchHistory {
@@ -3935,6 +3947,18 @@ pub fn handle_frame(
             if apply_contact_tombstone(state, peer_id, *deleted_millis) {
                 info!("contact tombstone synced from own device {peer}");
                 refresh_ui(state, weak);
+                // Book entry changed: pending/contacts and
+                // the redeemed room's Accept row derive
+                // from it; refresh_ui paints neither.
+                crate::schedule_ui_refresh(
+                    state,
+                    weak,
+                    crate::ui_refresh::CHAT_LIST
+                        | crate::ui_refresh::FOLDERS
+                        | crate::ui_refresh::CONTACTS
+                        | crate::ui_refresh::ROOMS
+                        | crate::ui_refresh::MESSAGES,
+                );
             }
         }
         LinkedDeviceFrame::SyncMetadata { registers } => {

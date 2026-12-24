@@ -271,12 +271,16 @@ impl Default for UpdateClient {
 
 impl UpdateClient {
     /// Production client: `https://api.github.com`, HTTPS-only
-    /// downloads, 60 s request timeout (APK downloads on mobile
-    /// data are slow; the size caps, not the clock, bound them).
+    /// downloads. No total request timeout: a tens-of-MB APK on
+    /// slow mobile data legitimately takes minutes, and a total
+    /// cap killed it mid-body with no resume. Connect and
+    /// per-read idle timeouts still bound a dead peer; the size
+    /// caps bound the download itself.
     #[must_use]
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(60))
             .user_agent("aether-update-client")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

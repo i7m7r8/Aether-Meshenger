@@ -2071,6 +2071,11 @@ mod ui_refresh {
     pub(crate) const PENDING: u32 = 1 << 10;
     pub(crate) const ROOMS: u32 = 1 << 11;
     pub(crate) const FOLDERS: u32 = 1 << 12;
+    /// Legacy-frame full repaint: chats cascade covers
+    /// contacts/pending/folders, but rooms (Accept row
+    /// derives from book + canonical alias) and groups
+    /// (roster) are outside it and need their own bits.
+    pub(crate) const FULL_REFRESH: u32 = CHATS | MESSAGES | CALL | ROOMS | GROUPS;
 
     /// Drop surfaces a wider surface in the same mask already
     /// repaints, so one drain never rebuilds the same list
@@ -30365,13 +30370,7 @@ async fn node_task(
                             schedule_ui_refresh(&state, &weak, ui_refresh::CALL);
                         }
                         FrameOutcome::FullRefresh => {
-                            schedule_ui_refresh(
-                                &state,
-                                &weak,
-                                ui_refresh::CHATS
-                                    | ui_refresh::MESSAGES
-                                    | ui_refresh::CALL,
-                            );
+                            schedule_ui_refresh(&state, &weak, ui_refresh::FULL_REFRESH);
                         }
                         FrameOutcome::Ignored | FrameOutcome::Handled => {}
                     }
@@ -31578,6 +31577,10 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                     // Chats cascade rebuilds contacts+pending.
                     refresh_chats(&app, &state_clone);
                     refresh_messages(&app, &state_clone); // slice11
+                    // Block/unblock rewrote the book entry:
+                    // the redeemed room's Accept row must
+                    // appear/disappear with it.
+                    ephemeral_room_app::refresh_rooms(&app, &state_clone);
                 }
             }
             Err(e) => show_error(&weak, &e.to_string()),

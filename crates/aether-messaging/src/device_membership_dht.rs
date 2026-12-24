@@ -404,7 +404,9 @@ pub async fn fetch_membership(
     public: &HybridVerifyingKey,
     now_millis: u64,
     timeout: Duration,
+    total: Duration,
 ) -> Result<MembershipFetch> {
+    let started = std::time::Instant::now();
     // slice4: fetch every epoch in the TTL window and take
     // the highest seq, exactly like the revocation list.
     // Returning the first (current-epoch) copy let a
@@ -417,17 +419,34 @@ pub async fn fetch_membership(
     let mut saw_timeout = false;
     let mut found: Vec<DeviceMembership> = Vec::new();
     for candidate in record_fetch_epochs(now_millis, DEVICE_MEMBERSHIP_TTL_MILLIS) {
-        match fetch_chunked(
-            dht,
-            fingerprint,
-            FirstContactRecordKind::Devices,
-            0,
-            candidate,
-            now_millis,
-            timeout,
+        // Total deadline across epochs: expiry before every
+        // epoch is checked discards any Found copy — applying
+        // a current-epoch record without the older-epoch
+        // revocation check reopens the stale-shadow hole.
+        let Some(remaining) = total.checked_sub(started.elapsed()) else {
+            return Ok(MembershipFetch::TimedOut);
+        };
+        if remaining.is_zero() {
+            return Ok(MembershipFetch::TimedOut);
+        }
+        let fetched = tokio::time::timeout(
+            remaining,
+            fetch_chunked(
+                dht,
+                fingerprint,
+                FirstContactRecordKind::Devices,
+                0,
+                candidate,
+                now_millis,
+                timeout.min(remaining),
+            ),
         )
-        .await?
-        {
+        .await;
+        let fetched = match fetched {
+            Ok(result) => result?,
+            Err(_elapsed) => return Ok(MembershipFetch::TimedOut),
+        };
+        match fetched {
             ChunkedFetch::Found { payload, .. } => {
                 match parse_membership(&payload, fingerprint, public, now_millis) {
                     Ok(membership) => found.push(membership),
@@ -619,6 +638,7 @@ mod tests {
                     &identity.signing_public(),
                     late + DEVICE_MEMBERSHIP_TTL_MILLIS - 1_000,
                     Duration::from_secs(1),
+                    Duration::from_secs(8),
                 )
                 .await
                 .unwrap()

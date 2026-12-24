@@ -5852,8 +5852,11 @@ pub fn poll_biometric_result() -> i32 {
 /// class loader, which cannot see `org.aether.*` in the
 /// APK — that made every picker request fail before any
 /// UI appeared ("file picker / image does nothing").
-/// Loading through `activity.getClass().getClassLoader()`
-/// is the documented route for native threads.
+/// Loading through `activity.getClassLoader()` (the Context
+/// method, LoadedApk PathClassLoader) is the route for
+/// native threads. NEVER `activity.getClass().getClassLoader()`:
+/// the activity is framework `NativeActivity`, whose class
+/// loader is the boot loader and cannot see `org.aether.*`.
 ///
 /// # Safety
 /// `activity_raw` must be the live activity reference.
@@ -5865,17 +5868,9 @@ unsafe fn load_app_class<'local>(
 ) -> jni::errors::Result<jni::objects::JClass<'local>> {
     // Safety: live activity reference, borrowed for this frame.
     let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-    let activity_class = env
-        .call_method(
-            &activity,
-            jni::jni_str!("getClass"),
-            jni::jni_sig!("()Ljava/lang/Class;"),
-            &[],
-        )?
-        .l()?;
     let loader = env
         .call_method(
-            &activity_class,
+            &activity,
             jni::jni_str!("getClassLoader"),
             jni::jni_sig!("()Ljava/lang/ClassLoader;"),
             &[],

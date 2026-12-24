@@ -3196,6 +3196,7 @@ async fn fetch_own_membership(
         &verifying,
         now,
         Duration::from_secs(4),
+        Duration::from_secs(8),
     )
     .await
     {
@@ -4217,6 +4218,7 @@ async fn prelim_membership_discovery(
                 &verifying,
                 now,
                 Duration::from_secs(4),
+                Duration::from_secs(8),
             )
             .await
     {
