@@ -2119,6 +2119,117 @@ mod ui_refresh {
 static UI_REFRESH_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static UI_REFRESH_ARRIVAL: Mutex<Option<Uuid>> = Mutex::new(None);
 
+/// Drain one coalesced repaint with an 8 ms UI budget:
+/// remaining surfaces requeue for the next event-loop
+/// turn instead of one full cascade freezing the UI
+/// (accept-freeze). Producer posts during the drain
+/// widen the pending mask and ride the trailing drain.
+fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
+    let started = std::time::Instant::now();
+    let mut mask = ui_refresh::normalize(UI_REFRESH_PENDING.swap(0, Ordering::AcqRel));
+    let arrival = if mask & ui_refresh::ARRIVAL != 0 {
+        UI_REFRESH_ARRIVAL
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    } else {
+        None
+    };
+    let Some(app) = weak.upgrade() else {
+        return;
+    };
+    // (bit, run) in cascade order; ARRIVAL/CHATS and
+    // CONTACTS/PENDING and MESSAGES/TARGETED are
+    // mutually exclusive pairs handled as one step.
+    macro_rules! step {
+        ($bit:expr, $body:block) => {
+            if mask & $bit != 0 {
+                if started.elapsed() > std::time::Duration::from_millis(8) {
+                    // Yield: requeue the rest, restoring
+                    // the arrival id for the trailing drain.
+                    if let Some(conversation_id) = arrival {
+                        if let Ok(mut guard) = UI_REFRESH_ARRIVAL.lock() {
+                            if guard.is_none() {
+                                *guard = Some(conversation_id);
+                            }
+                        }
+                    }
+                    let previous = UI_REFRESH_PENDING.fetch_or(mask, Ordering::AcqRel);
+                    if previous == 0 {
+                        let state = state.clone();
+                        let weak = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            drain_ui_refresh(&state, &weak);
+                        });
+                    }
+                    return;
+                }
+                mask &= !$bit;
+                $body
+            }
+        };
+    }
+    step!(ui_refresh::PRESENCE, {
+        patch_all_chat_presence(&app, state);
+    });
+    if mask & ui_refresh::ARRIVAL != 0 {
+        step!(ui_refresh::ARRIVAL, {
+            if let Some(conversation_id) = arrival {
+                refresh_after_message_arrival(&app, state, conversation_id);
+            }
+        });
+    } else if mask & ui_refresh::CHATS != 0 {
+        step!(ui_refresh::CHATS, {
+            refresh_chats(&app, state);
+        });
+    } else if mask & ui_refresh::CHAT_LIST != 0 {
+        step!(ui_refresh::CHAT_LIST, {
+            refresh_chat_list_only(&app, state);
+        });
+    }
+    step!(ui_refresh::GROUPS, {
+        refresh_groups(&app, state);
+    });
+    step!(ui_refresh::FOLDERS, {
+        refresh_folder_tabs(&app, state);
+    });
+    if mask & ui_refresh::CONTACTS != 0 {
+        step!(ui_refresh::CONTACTS, {
+            refresh_contacts(&app, state);
+        });
+    } else if mask & ui_refresh::PENDING != 0 {
+        step!(ui_refresh::PENDING, {
+            contact_presence::refresh_pending_contacts(&app, state);
+        });
+    }
+    step!(ui_refresh::ROOMS, {
+        ephemeral_room_app::refresh_rooms(&app, state);
+    });
+    if mask & ui_refresh::MESSAGES != 0 {
+        step!(ui_refresh::MESSAGES, {
+            refresh_messages(&app, state);
+        });
+    } else if mask & ui_refresh::MESSAGES_TARGETED != 0 {
+        step!(ui_refresh::MESSAGES_TARGETED, {
+            refresh_messages_targeted(&app, state);
+        });
+    }
+    step!(ui_refresh::CALL, {
+        sync_call_ui(&app, state);
+    });
+    step!(ui_refresh::NODE_PILL, {
+        refresh_node_pill(&app, state);
+    });
+    // Trailing producer posts during this drain.
+    if UI_REFRESH_PENDING.load(Ordering::Acquire) != 0 {
+        let state = state.clone();
+        let weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            drain_ui_refresh(&state, &weak);
+        });
+    }
+}
+
 /// Queue a coalesced repaint of `mask` surfaces (see
 /// [`ui_refresh`]). Safe from any thread; never blocks.
 pub(crate) fn schedule_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>, mask: u32) {
@@ -2136,59 +2247,7 @@ pub(crate) fn schedule_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>,
     let weak = weak.clone();
     let state = state.clone();
     let posted = slint::invoke_from_event_loop(move || {
-        let mask = ui_refresh::normalize(UI_REFRESH_PENDING.swap(0, Ordering::AcqRel));
-        // Only consume the arrival slot when this drain
-        // actually carries the ARRIVAL bit: a poster may have
-        // stored the conversation id a moment before OR-ing
-        // the bit in, and an unrelated drain must not eat it.
-        let arrival = if mask & ui_refresh::ARRIVAL != 0 {
-            UI_REFRESH_ARRIVAL
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.take())
-        } else {
-            None
-        };
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        if mask & ui_refresh::PRESENCE != 0 {
-            patch_all_chat_presence(&app, &state);
-        }
-        if mask & ui_refresh::ARRIVAL != 0 {
-            if let Some(conversation_id) = arrival {
-                refresh_after_message_arrival(&app, &state, conversation_id);
-            }
-        } else if mask & ui_refresh::CHATS != 0 {
-            refresh_chats(&app, &state);
-        } else if mask & ui_refresh::CHAT_LIST != 0 {
-            refresh_chat_list_only(&app, &state);
-        }
-        if mask & ui_refresh::GROUPS != 0 {
-            refresh_groups(&app, &state);
-        }
-        if mask & ui_refresh::FOLDERS != 0 {
-            refresh_folder_tabs(&app, &state);
-        }
-        if mask & ui_refresh::CONTACTS != 0 {
-            refresh_contacts(&app, &state);
-        } else if mask & ui_refresh::PENDING != 0 {
-            contact_presence::refresh_pending_contacts(&app, &state);
-        }
-        if mask & ui_refresh::ROOMS != 0 {
-            ephemeral_room_app::refresh_rooms(&app, &state);
-        }
-        if mask & ui_refresh::MESSAGES != 0 {
-            refresh_messages(&app, &state);
-        } else if mask & ui_refresh::MESSAGES_TARGETED != 0 && mask & ui_refresh::ARRIVAL == 0 {
-            refresh_messages_targeted(&app, &state);
-        }
-        if mask & ui_refresh::CALL != 0 {
-            sync_call_ui(&app, &state);
-        }
-        if mask & ui_refresh::NODE_PILL != 0 {
-            refresh_node_pill(&app, &state);
-        }
+        drain_ui_refresh(&state, &weak);
     });
     if posted.is_err() {
         // No event loop (shutdown): drop the pending bits so
@@ -31129,7 +31188,6 @@ fn wire_contact_selection(app: &AppWindow, state: &Arc<AppState>) {
 /// One Block toggle: it flips the stored flag either way and says
 /// what changed, instead of two buttons that are both always
 /// visible.
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
