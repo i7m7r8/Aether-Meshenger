@@ -158,27 +158,34 @@ fn mode_for_record(
     // `PendingOutgoing` owes a TrustRequest decision, not
     // Syncing. A settled canonical entry suppresses alias
     // resurrection exactly as in the pending list.
-    let snapshot: Vec<(String, Option<aether_messaging::contact::ContactState>)> =
-        if peer_id.is_empty() {
-            Vec::new()
-        } else {
-            state.contact_book.lock().map_or_else(
-                |_| Vec::new(),
-                |book| {
-                    book.keys()
-                        .into_iter()
-                        .map(|key| {
-                            let entry_state = book.state(&key);
-                            (key, entry_state)
-                        })
-                        .collect()
-                },
-            )
-        };
+    let snapshot: Vec<(
+        String,
+        Option<aether_messaging::contact::ContactState>,
+        bool,
+    )> = if peer_id.is_empty() {
+        Vec::new()
+    } else {
+        state.contact_book.lock().map_or_else(
+            |_| Vec::new(),
+            |book| {
+                book.keys()
+                    .into_iter()
+                    .map(|key| {
+                        let entry = book.get(&key);
+                        (
+                            key,
+                            entry.map(|entry| entry.state),
+                            entry.is_some_and(|entry| entry.crossed_incoming),
+                        )
+                    })
+                    .collect()
+            },
+        )
+    };
     let book_state = snapshot
         .iter()
-        .find(|(key, _)| key == &peer_id)
-        .and_then(|(_, entry_state)| *entry_state);
+        .find(|(key, _, _)| key == &peer_id)
+        .and_then(|(_, entry_state, _)| *entry_state);
     let (pending_incoming, pending_outgoing, accepted) = {
         use aether_messaging::contact::ContactState;
         let settled = matches!(
@@ -186,15 +193,18 @@ fn mode_for_record(
             Some(ContactState::Accepted | ContactState::Declined | ContactState::Blocked)
         );
         let alias_incoming = !settled
-            && snapshot.iter().any(|(key, entry_state)| {
+            && snapshot.iter().any(|(key, entry_state, _)| {
                 *entry_state == Some(ContactState::PendingIncoming)
                     && state.session.canonical_identity(key) == peer_id
             });
+        // Crossed marker (their request crossed ours) owes
+        // the same Accept row as a redeemed room.
         let crossed_redeemed = !settled
-            && snapshot.iter().any(|(key, entry_state)| {
+            && snapshot.iter().any(|(key, entry_state, crossed)| {
                 *entry_state == Some(ContactState::PendingOutgoing)
                     && state.session.canonical_identity(key) == peer_id
-                    && (crate::ephemeral_room_app::room_redeemed_by(state, key)
+                    && (*crossed
+                        || crate::ephemeral_room_app::room_redeemed_by(state, key)
                         || crate::ephemeral_room_app::room_redeemed_by(state, &peer_id))
             });
         (

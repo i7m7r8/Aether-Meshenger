@@ -161,6 +161,27 @@ pub fn level(state: &AppState, peer_id: &str) -> TrustLevel {
     level_and_contact_state_from(state, peer_id, &identity, &snapshot).0
 }
 
+/// Trust levels for many peers from one snapshot: books/contacts
+/// load once, not per peer (inbound-cache refresh previously
+/// called `level` in three loops, reloading both books each time).
+#[must_use]
+pub fn levels(
+    state: &AppState,
+    peer_ids: &[String],
+) -> std::collections::HashMap<String, TrustLevel> {
+    let snapshot = LevelSnapshot::load_all(state);
+    peer_ids
+        .iter()
+        .map(|peer_id| {
+            let identity = canonical(state, peer_id);
+            (
+                peer_id.clone(),
+                level_and_contact_state_from(state, peer_id, &identity, &snapshot).0,
+            )
+        })
+        .collect()
+}
+
 /// Trust labels for many peers from one snapshot (chat-list
 /// rows). Empty label for ourselves / empty id, matching
 /// [`row_label`].

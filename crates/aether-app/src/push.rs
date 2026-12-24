@@ -352,7 +352,28 @@ pub fn start_push(state: &Arc<AppState>) {
         let state_for_actions = state.clone();
         std::thread::spawn(move || {
             while let Ok(action) = action_rx.recv() {
-                handle_notification_action(&state_for_actions, action);
+                // Head-of-line split (freeze audit 6/12): Reply
+                // blocks on the P2P dial and AnswerCall/CallBack
+                // can wait up to 30s on the mic permission
+                // dialog. Running them on this sole serial thread
+                // queued a shade Accept/Decline tapped meanwhile
+                // behind that wait, so the contact tap looked
+                // dead. Heavy actions get their own thread;
+                // contact decisions and opens stay serial here,
+                // preserving their relative order.
+                if matches!(
+                    action,
+                    NotificationAction::Reply { .. }
+                        | NotificationAction::AnswerCall { .. }
+                        | NotificationAction::CallBack { .. }
+                ) {
+                    let state_clone = state_for_actions.clone();
+                    std::thread::spawn(move || {
+                        handle_notification_action(&state_clone, action);
+                    });
+                } else {
+                    handle_notification_action(&state_for_actions, action);
+                }
             }
         });
         register_push_natives();
@@ -3798,7 +3819,8 @@ fn contact_notification_action_current(
         return false;
     };
     let actionable = entry.state == ContactState::PendingIncoming
-        || (entry.state == ContactState::PendingOutgoing && room_redeemed);
+        || (entry.state == ContactState::PendingOutgoing
+            && (entry.crossed_incoming || room_redeemed));
     if !actionable {
         return false;
     }
@@ -4030,15 +4052,19 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
                 crate::refresh_contacts_from_notification(state);
                 return;
             }
+            // Cancel the shade entry BEFORE the heavy accept
+            // tail (freeze audit 6): accept_contact does serial
+            // encrypted-store writes, deposit copies and
+            // presence fan-out, and the notification lingering
+            // through all of it read as a frozen shade. The
+            // request stays actionable in-app if accept errors.
+            state
+                .push
+                .cancel_contact_request_notification(&conversation_id);
             match crate::contact_presence::accept_contact(state, &peer_id) {
                 Ok(()) => info!("push: contact request from {peer_id} accepted from shade"),
                 Err(e) => warn!("push: shade accept for {peer_id} failed: {e}"),
             }
-            // Settled either way (accepted, or no longer
-            // pending): the shade entry must not linger.
-            state
-                .push
-                .cancel_contact_request_notification(&conversation_id);
             crate::refresh_contacts_from_notification(state);
         }
         NotificationAction::DeclineContact {
@@ -4059,13 +4085,15 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
                 crate::refresh_contacts_from_notification(state);
                 return;
             }
+            // Same shade-first split as Accept above: cancel
+            // before the decline tail, repaint after it.
+            state
+                .push
+                .cancel_contact_request_notification(&conversation_id);
             match crate::contact_presence::decline_contact(state, &peer_id) {
                 Ok(()) => info!("push: contact request from {peer_id} declined from shade"),
                 Err(e) => warn!("push: shade decline for {peer_id} failed: {e}"),
             }
-            state
-                .push
-                .cancel_contact_request_notification(&conversation_id);
             crate::refresh_contacts_from_notification(state);
         }
         NotificationAction::AnswerCall { peer_id, group_id } => {
@@ -5291,6 +5319,7 @@ mod tests {
             updated_millis: 0,
             peer_request_id: None,
             peer_conversation_id,
+            crossed_incoming: false,
         };
         let pending = entry(ContactState::PendingIncoming, None);
         // The exact request the notification was posted for.
@@ -5386,6 +5415,7 @@ mod tests {
             updated_millis: 0,
             peer_request_id: None,
             peer_conversation_id: None,
+            crossed_incoming: false,
         };
         // raw device id + alias device id both canonicalise
         // to "canon"; "other" is a different identity.
