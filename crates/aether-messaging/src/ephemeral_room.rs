@@ -270,6 +270,12 @@ pub enum EphemeralRoomOutcome {
         room_id: Uuid,
         /// Pseudonym of the room.
         pseudonym: String,
+        /// Unix millis when the issuer created the room.
+        /// A room issued after a decline is the issuer's
+        /// fresh consent and must surface again; a room
+        /// issued before it is a replay of the declined
+        /// invite and must not.
+        created_millis: u64,
     },
     /// Replay, forgery, expiry, revocation or unknown room:
     /// nothing changed (a wrong token never burns the room).
@@ -400,6 +406,7 @@ impl EphemeralRoomBook {
                     return EphemeralRoomOutcome::Redeemed {
                         room_id,
                         pseudonym: record.pseudonym.clone(),
+                        created_millis: record.created_millis,
                     };
                 }
                 return EphemeralRoomOutcome::Rejected {
@@ -428,6 +435,7 @@ impl EphemeralRoomBook {
         EphemeralRoomOutcome::Redeemed {
             room_id,
             pseudonym: record.pseudonym.clone(),
+            created_millis: record.created_millis,
         }
     }
 

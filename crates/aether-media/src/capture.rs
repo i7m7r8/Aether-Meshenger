@@ -307,6 +307,134 @@ pub fn normalize_sensor_orientation(degrees: i32) -> i32 {
     }
 }
 
+/// Pick the supported stream size nearest to a request.
+///
+/// Camera2 does **not** scale to an arbitrary `AImageReader`
+/// size: the reader size must be one of the camera's
+/// `ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS` output
+/// sizes for the format, or session configuration can fail on
+/// the HAL. The Android backend therefore negotiates here
+/// instead of handing the request through unchecked (the old
+/// "the camera scales to it" assumption).
+///
+/// Preference order: an exact match; otherwise the largest
+/// size that fits inside the request in both dimensions
+/// (never more pixels than the caller budgeted for — call
+/// encode and the frame callback's RGBA conversion are sized
+/// by it), ties broken by aspect-ratio closeness; otherwise
+/// (every supported size is larger than the request) the
+/// smallest supported size, so capture still starts and the
+/// delivered `VideoFrame` honestly reports its real size.
+/// `None` when no usable size is reported, in which case the
+/// caller falls back to the requested size (a HAL that
+/// reports nothing is no worse off than before this check).
+#[must_use]
+pub fn pick_supported_camera_size(
+    supported: &[(u32, u32)],
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32)> {
+    let mut fitting: Option<(u32, u32)> = None;
+    let mut smallest: Option<(u32, u32)> = None;
+    for &(w, h) in supported {
+        if w == 0
+            || h == 0
+            || w > MAX_CAPTURE_DIMENSION
+            || h > MAX_CAPTURE_DIMENSION
+            || u64::from(w) * u64::from(h) > MAX_CAPTURE_PIXELS
+        {
+            continue;
+        }
+        if w == width && h == height {
+            return Some((w, h));
+        }
+        // Aspect closeness as a cross-multiplied difference;
+        // smaller is closer. Only a tie-break, never the
+        // primary key: resolution is what the caller asked
+        // for, and frames are delivered at their real size,
+        // never stretched to the request.
+        let aspect_diff = |cand: (u32, u32)| {
+            (i64::from(cand.0) * i64::from(height) - i64::from(cand.1) * i64::from(width))
+                .unsigned_abs()
+        };
+        if w <= width && h <= height {
+            let better = match fitting {
+                None => true,
+                Some(best) => {
+                    let area = u64::from(w) * u64::from(h);
+                    let best_area = u64::from(best.0) * u64::from(best.1);
+                    area > best_area
+                        || (area == best_area && aspect_diff((w, h)) < aspect_diff(best))
+                }
+            };
+            if better {
+                fitting = Some((w, h));
+            }
+        }
+        let better_smallest = match smallest {
+            None => true,
+            Some(best) => {
+                let area = u64::from(w) * u64::from(h);
+                let best_area = u64::from(best.0) * u64::from(best.1);
+                area < best_area || (area == best_area && aspect_diff((w, h)) < aspect_diff(best))
+            }
+        };
+        if better_smallest {
+            smallest = Some((w, h));
+        }
+    }
+    fitting.or(smallest)
+}
+
+/// How long a started camera may produce no first frame
+/// before it is declared dead. Session creation succeeding
+/// is not proof of streaming: a HAL that accepted an
+/// unsupported reader size (or wedged configuring) can
+/// simply never deliver, and without this bound the QR
+/// scan polls a frozen preview for its full 60 s and a
+/// call shows black forever. 5 s is far beyond a healthy
+/// first frame (tens of ms, ~1 s on a slow HAL) and far
+/// below any user-visible hang.
+pub const CAMERA_FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a streaming camera may go without a frame
+/// before it is declared stalled. At any real frame rate
+/// (15-60 fps) 5 s of silence is a frozen HAL, not a slow
+/// frame; the caller stops and reopens the source instead
+/// of previewing/encoding a dead stream indefinitely.
+pub const CAMERA_FRAME_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why the camera frame watchdog fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraWatchdog {
+    /// No frame arrived within
+    /// [`CAMERA_FIRST_FRAME_TIMEOUT`] of `start`.
+    FirstFrameTimeout,
+    /// Frames were flowing, then none arrived within
+    /// [`CAMERA_FRAME_STALL_TIMEOUT`].
+    FrameStall,
+}
+
+/// Pure watchdog decision for a started camera with no
+/// frame ready right now: `since_start` is the age of the
+/// stream, `since_last_frame` the age of the newest
+/// delivered frame (`None` before the first). Callers
+/// check for a queued frame first, so a caller that
+/// paused polling while frames queued never trips this.
+#[must_use]
+pub fn camera_watchdog(
+    since_start: std::time::Duration,
+    since_last_frame: Option<std::time::Duration>,
+) -> Option<CameraWatchdog> {
+    match since_last_frame {
+        None if since_start >= CAMERA_FIRST_FRAME_TIMEOUT => {
+            Some(CameraWatchdog::FirstFrameTimeout)
+        }
+        Some(age) if age >= CAMERA_FRAME_STALL_TIMEOUT => Some(CameraWatchdog::FrameStall),
+        _ => None,
+    }
+}
+
 /// Screen capture (for screen sharing).
 pub trait ScreenCapture: Send {
     /// Start capturing the primary display at the requested fps.
@@ -1030,6 +1158,68 @@ mod tests {
         assert_eq!(screen.next_frame().unwrap().unwrap().data, vec![2; 16]);
         assert!(screen.start(0).is_err());
         assert!(validate_capture_request(u32::MAX, u32::MAX, 30).is_err());
+    }
+
+    #[test]
+    fn supported_camera_size_negotiates_down_to_a_real_size() {
+        let supported = [
+            (1920, 1080),
+            (1280, 720),
+            (640, 480),
+            (640, 360),
+            (320, 240),
+            (0, 480),
+            (99_999, 99_999),
+        ];
+        // Exact request is honoured.
+        assert_eq!(
+            pick_supported_camera_size(&supported, 640, 480),
+            Some((640, 480))
+        );
+        // Unsupported request negotiates to the largest size
+        // inside it, never above the caller's pixel budget.
+        assert_eq!(
+            pick_supported_camera_size(&supported, 800, 600),
+            Some((640, 480))
+        );
+        assert_eq!(
+            pick_supported_camera_size(&supported, 1280, 960),
+            Some((1280, 720))
+        );
+        // Every supported size larger than the request: the
+        // smallest one, so capture still starts.
+        assert_eq!(
+            pick_supported_camera_size(&supported, 160, 120),
+            Some((320, 240))
+        );
+        // Nothing usable reported: caller falls back.
+        assert_eq!(pick_supported_camera_size(&[], 640, 480), None);
+        assert_eq!(
+            pick_supported_camera_size(&[(0, 0), (99_999, 99_999)], 640, 480),
+            None
+        );
+    }
+
+    #[test]
+    fn camera_watchdog_bounds_first_frame_and_stall() {
+        use std::time::Duration;
+        // Healthy startup: no frame yet, well inside bound.
+        assert_eq!(camera_watchdog(Duration::from_secs(1), None), None);
+        // Session accepted but HAL never delivers.
+        assert_eq!(
+            camera_watchdog(CAMERA_FIRST_FRAME_TIMEOUT, None),
+            Some(CameraWatchdog::FirstFrameTimeout)
+        );
+        // Streaming normally.
+        assert_eq!(
+            camera_watchdog(Duration::from_secs(60), Some(Duration::from_millis(33))),
+            None
+        );
+        // Was streaming, then froze.
+        assert_eq!(
+            camera_watchdog(Duration::from_secs(60), Some(CAMERA_FRAME_STALL_TIMEOUT)),
+            Some(CameraWatchdog::FrameStall)
+        );
     }
 
     #[cfg(not(target_os = "android"))]

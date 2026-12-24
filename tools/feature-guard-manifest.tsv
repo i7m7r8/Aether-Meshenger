@@ -74,7 +74,7 @@ crates/aether-app/src/chat_export_app.rs	643
 crates/aether-app/src/chat_organization_app.rs	245
 crates/aether-app/src/clipboard_app.rs	233
 crates/aether-app/src/constellation_app.rs	172
-crates/aether-app/src/contact_presence.rs	2377
+crates/aether-app/src/contact_presence.rs	3040
 crates/aether-app/src/contact_simulation_gate.rs	425
 crates/aether-app/src/cover_traffic_app.rs	63
 crates/aether-app/src/delivery_planner_app.rs	155
@@ -114,7 +114,7 @@ crates/aether-app/src/messaging_security_app.rs	211
 crates/aether-app/src/navigation_app.rs	638
 crates/aether-app/src/notification_profiles_app.rs	478
 crates/aether-app/src/privacy_settings_app.rs	154
-crates/aether-app/src/push.rs	2308
+crates/aether-app/src/push.rs	2958
 crates/aether-app/src/qr_scan.rs	183
 crates/aether-app/src/queued_media_app.rs	97
 crates/aether-app/src/quic_diagnostics_app.rs	112
@@ -136,7 +136,7 @@ crates/aether-app/src/search_history_app.rs	350
 crates/aether-app/src/session_blocker_app.rs	919
 crates/aether-app/src/settings_profile_app.rs	861
 crates/aether-app/src/sos_app.rs	564
-crates/aether-app/src/startup_cache_app.rs	146
+crates/aether-app/src/startup_cache_app.rs	193
 crates/aether-app/src/storage_usage_app.rs	551
 crates/aether-app/src/stories_app.rs	1190
 crates/aether-app/src/story_dht_app.rs	364
@@ -152,7 +152,7 @@ crates/aether-app/src/unread_reminder_app.rs	198
 crates/aether-app/src/update.rs	159
 crates/aether-app/src/username_tofu.rs	159
 crates/aether-app/src/view_once_app.rs	172
-crates/aether-app/src/voice_chapters_app.rs	199
+crates/aether-app/src/voice_chapters_app.rs	286
 crates/aether-app/src/warm_pool_app.rs	549
 crates/aether-app/src/whiteboard_app.rs	1228
 crates/aether-app/src/whiteboard_export_app.rs	344
@@ -182,7 +182,7 @@ crates/aether-media/src/audio.rs	591
 crates/aether-media/src/audio_quality.rs	504
 crates/aether-media/src/auth_signaling.rs	810
 crates/aether-media/src/call.rs	781
-crates/aether-media/src/capture.rs	446
+crates/aether-media/src/capture.rs	563
 crates/aether-media/src/document_strip.rs	957
 crates/aether-media/src/document_strip_stream.rs	1313
 crates/aether-media/src/exit_forwarder.rs	1106
@@ -196,7 +196,7 @@ crates/aether-media/src/metadata_strip_stream.rs	769
 crates/aether-media/src/pipeline.rs	2781
 crates/aether-media/src/player.rs	171
 crates/aether-media/src/relay_tree.rs	523
-crates/aether-media/src/rotation.rs	181
+crates/aether-media/src/rotation.rs	229
 crates/aether-media/src/rtp_pacer.rs	162
 crates/aether-media/src/sframe.rs	627
 crates/aether-media/src/spatial.rs	147

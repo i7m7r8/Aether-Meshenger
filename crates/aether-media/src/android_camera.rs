@@ -34,9 +34,12 @@
 //! Camera choice: index 0 is the front-facing camera when the
 //! device has one (the self-view camera a call wants), otherwise
 //! the first camera; higher indexes select by sorted camera id.
-//! Frames are delivered at the size `start` requested, or the
-//! closest the reader was created with — the NDK reader takes
-//! the exact size, and the camera scales to it.
+//! Frames are delivered at a size the camera actually
+//! supports: Camera2 does not scale to an arbitrary reader
+//! size, so `start` negotiates the request against
+//! `ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS`
+//! ([`crate::capture::pick_supported_camera_size`]) and the
+//! delivered frame reports the negotiated size.
 //!
 //! This module is Android-only (`#[cfg(target_os = "android")]`
 //! in `lib.rs`); it cannot be exercised on a host build, and
@@ -66,7 +69,8 @@ const REAPER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 use ndk_sys as ffi;
 
 use crate::capture::{
-    CaptureError, CaptureSessionState, VideoCapture, normalize_sensor_orientation,
+    CameraWatchdog, CaptureError, CaptureSessionState, VideoCapture, camera_watchdog,
+    normalize_sensor_orientation, pick_supported_camera_size,
 };
 use crate::video::VideoFrame;
 
@@ -633,6 +637,65 @@ fn camera_sensor_orientation(manager: *mut ffi::ACameraManager, camera_id: &CStr
     }
 }
 
+/// Supported `YUV_420_888` output sizes of one camera id, from
+/// `ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS`: int32
+/// quadruples of (format, width, height, input/output) where
+/// the last is 0 for output. Empty when the characteristic
+/// cannot be read — the caller then falls back to the
+/// requested size, no worse than the old unchecked path.
+fn supported_yuv_sizes(manager: *mut ffi::ACameraManager, camera_id: &CStr) -> Vec<(u32, u32)> {
+    // Safety: `manager` is the live manager; the metadata is
+    // freed before this function returns, and the entry data
+    // is copied out before that.
+    unsafe {
+        let mut metadata: *mut ffi::ACameraMetadata = ptr::null_mut();
+        if !status_ok(ffi::ACameraManager_getCameraCharacteristics(
+            manager,
+            camera_id.as_ptr(),
+            &mut metadata,
+        )) || metadata.is_null()
+        {
+            return Vec::new();
+        }
+        let mut entry = std::mem::zeroed::<ffi::ACameraMetadata_const_entry>();
+        let mut sizes = Vec::new();
+        if status_ok(ffi::ACameraMetadata_getConstEntry(
+            metadata,
+            ffi::acamera_metadata_tag::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS.0,
+            &mut entry,
+        )) && !entry.data.i32_.is_null()
+        {
+            // Cap before forming the slice: the count comes
+            // from the HAL and sizes an FFI array read. Real
+            // devices report at most a few hundred entries.
+            let count = usize::try_from(entry.count).unwrap_or(0).min(4096);
+            // Safety: `getConstEntry` filled `entry`; its
+            // `i32_` pointer points at `count` int32 values
+            // for this int32-typed characteristic.
+            let raw = std::slice::from_raw_parts(entry.data.i32_, count);
+            for quad in raw.chunks_exact(4) {
+                let (format, w, h, direction) = (quad[0], quad[1], quad[2], quad[3]);
+                if format
+                    == i32::try_from(ffi::AIMAGE_FORMATS::AIMAGE_FORMAT_YUV_420_888.0)
+                        .unwrap_or(-1)
+                    && direction
+                        == i32::try_from(
+                            ffi::acamera_metadata_enum_acamera_scaler_available_stream_configurations::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT
+                                .0,
+                        )
+                        .unwrap_or(-1)
+                    && let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h))
+                    && !sizes.contains(&(w, h))
+                {
+                    sizes.push((w, h));
+                }
+            }
+        }
+        ffi::ACameraMetadata_free(metadata);
+        sizes
+    }
+}
+
 /// List camera ids in sorted order, with their lens facing.
 fn list_cameras_with_facing(manager: *mut ffi::ACameraManager) -> Vec<(String, Option<u8>)> {
     // Safety: `manager` is the live manager; the id list is
@@ -738,6 +801,12 @@ pub struct AndroidCamera {
     /// `Drop` must not delete the manager again.
     reaped: bool,
     started: bool,
+    /// When the repeating request was accepted (watchdog
+    /// epoch for the first frame); `None` when not started.
+    stream_started_at: Option<std::time::Instant>,
+    /// When the newest frame was delivered to the caller;
+    /// `None` until the first frame of this stream.
+    last_frame_at: Option<std::time::Instant>,
     width: u32,
     height: u32,
     /// Clockwise rotation that makes delivered frames upright
@@ -941,6 +1010,8 @@ impl AndroidCamera {
                     onImageAvailable: Some(on_image_available),
                 })),
                 frames_rx,
+                stream_started_at: None,
+                last_frame_at: None,
                 callbacks_registered: false,
                 poisoned: false,
                 reaped: false,
@@ -1013,6 +1084,11 @@ impl AndroidCamera {
     /// closed, which could leave the HAL holding a half-torn-down
     /// session and make the next open fail.
     fn teardown(&mut self) {
+        // Watchdog epochs belong to the stream being torn
+        // down; a restart must not inherit a stale
+        // first-frame/stall deadline.
+        self.stream_started_at = None;
+        self.last_frame_at = None;
         if self.reaped {
             // Objects already transferred to the reaper; a
             // second teardown (e.g. from `Drop`) must not
@@ -1208,17 +1284,29 @@ impl VideoCapture for AndroidCamera {
         if let Ok(mut state) = self.shared.session.lock() {
             state.reset();
         }
+        // The size actually negotiated with the HAL (see
+        // below); recorded on the struct after a successful
+        // start so it never claims the unnegotiated request.
+        let mut negotiated = (width, height);
         // Safety: the manager, callbacks and id are live for the
         // whole call; every out-pointer is checked before use.
         unsafe {
             let camera_id = CString::new(self.camera_id.clone()).map_err(|_| {
                 CaptureError::Unavailable("camera id contains a NUL byte".to_string())
             })?;
+            // Negotiate against the sizes the HAL actually
+            // supports for YUV output: an unsupported reader
+            // size can fail session configuration outright
+            // (Camera2 does not scale to arbitrary sizes).
+            // No reported sizes → requested size, as before.
+            let supported = supported_yuv_sizes(self.manager, &camera_id);
+            negotiated =
+                pick_supported_camera_size(&supported, width, height).unwrap_or((width, height));
             self.device = self.open_device(&camera_id)?;
             let mut reader: *mut ffi::AImageReader = ptr::null_mut();
             let status = ffi::AImageReader_new(
-                i32::try_from(width).unwrap_or(0),
-                i32::try_from(height).unwrap_or(0),
+                i32::try_from(negotiated.0).unwrap_or(0),
+                i32::try_from(negotiated.1).unwrap_or(0),
                 ffi::AIMAGE_FORMATS::AIMAGE_FORMAT_YUV_420_888.0 as i32,
                 4,
                 &mut reader,
@@ -1396,8 +1484,15 @@ impl VideoCapture for AndroidCamera {
                 return Err(CaptureError::Unavailable(reason));
             }
         }
-        self.width = width;
-        self.height = height;
+        self.width = negotiated.0;
+        self.height = negotiated.1;
+        // Arm the frame watchdog: the request was accepted,
+        // but only a delivered frame proves streaming (see
+        // `next_frame`). A HAL that never delivers — the
+        // unsupported-size failure mode — is declared dead
+        // in bounded time instead of polling `None` forever.
+        self.stream_started_at = Some(std::time::Instant::now());
+        self.last_frame_at = None;
         self.started = true;
         Ok(())
     }
@@ -1413,9 +1508,30 @@ impl VideoCapture for AndroidCamera {
         if let Some(reason) = self.failure_reason() {
             return Err(CaptureError::Device(reason));
         }
+        // A queued frame wins over the watchdog: a caller
+        // that paused polling while frames queued is not a
+        // stalled camera.
         match self.frames_rx.try_recv() {
-            Ok(frame) => Ok(Some(frame)),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Ok(frame) => {
+                self.last_frame_at = Some(std::time::Instant::now());
+                Ok(Some(frame))
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                let since_start = self
+                    .stream_started_at
+                    .map_or(std::time::Duration::ZERO, |at| at.elapsed());
+                let since_last_frame = self.last_frame_at.map(|at| at.elapsed());
+                match camera_watchdog(since_start, since_last_frame) {
+                    Some(CameraWatchdog::FirstFrameTimeout) => Err(CaptureError::Device(format!(
+                        "camera produced no frames within 5s at {}x{}; the device may not support this size",
+                        self.width, self.height
+                    ))),
+                    Some(CameraWatchdog::FrameStall) => Err(CaptureError::Device(
+                        "camera stopped producing frames".to_string(),
+                    )),
+                    None => Ok(None),
+                }
+            }
             Err(mpsc::TryRecvError::Disconnected) => Err(CaptureError::Device(
                 "camera frame channel closed".to_string(),
             )),

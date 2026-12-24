@@ -2309,21 +2309,9 @@ fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
             .cmp(&b.display_name.to_lowercase())
             .then_with(|| a.peer_id.cmp(&b.peer_id))
     });
-    let presence_badges = presence_badges_for(
-        state,
-        &contacts
-            .iter()
-            .map(|c| c.peer_id.clone())
-            .collect::<Vec<_>>(),
-    );
-    let contact_trust_labels = trust_gate_app::row_labels(
-        state,
-        &contacts
-            .iter()
-            .map(|c| c.peer_id.clone())
-            .collect::<Vec<_>>(),
-        is_bn(state),
-    );
+    let peer_ids: Vec<String> = contacts.iter().map(|c| c.peer_id.clone()).collect();
+    let presence_badges = presence_badges_for(state, &peer_ids);
+    let contact_trust_labels = trust_gate_app::row_labels(state, &peer_ids, is_bn(state));
     let items: Vec<ContactItem> = contacts
         .into_iter()
         .map(|contact| {
@@ -2352,7 +2340,9 @@ fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
             }
         })
         .collect();
-    app.set_search_sender_contacts(ModelRc::new(VecModel::from(items)));
+    install_model_change_only(app.get_search_sender_contacts(), items, |model| {
+        app.set_search_sender_contacts(model);
+    });
     // slice11 search-or-add: Conversations section
     // (existing chats only; no directory).
     let mut chats: Vec<ContactItem> = if needle.is_empty() {
@@ -2380,7 +2370,9 @@ fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
     };
     chats.sort_by_key(|a| a.name.to_lowercase());
     chats.truncate(20);
-    app.set_search_or_add_chats(ModelRc::new(VecModel::from(chats)));
+    install_model_change_only(app.get_search_or_add_chats(), chats, |model| {
+        app.set_search_or_add_chats(model);
+    });
 }
 
 /// Mark one conversation read from a notification action: clear
@@ -2591,6 +2583,9 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         } // slice7:
         "This message was deleted" => Some("এই বার্তাটি মুছে ফেলা হয়েছে"),
         "Starting…" => Some("শুরু হচ্ছে…"),
+        "Opening store…" => Some("স্টোর খোলা হচ্ছে…"),
+        "Binding P2P node…" => Some("P2P নোড বাঁধা হচ্ছে…"),
+        "Loading chats…" => Some("চ্যাট লোড হচ্ছে…"),
         "Picking sticker pack…" => Some("স্টিকার প্যাক বাছা হচ্ছে…"),
         "Picking file…" => Some("ফাইল বাছা হচ্ছে…"),
         "Opening camera…" => Some("ক্যামেরা খোলা হচ্ছে…"),
@@ -5026,6 +5021,53 @@ struct MessageWindow {
 /// (display name, action, arrival instant).
 type PeerTypingMap = HashMap<Uuid, HashMap<String, (String, TypingAction, std::time::Instant)>>;
 
+/// Poison-recovering mutex for app-state whose contents stay
+/// usable after a holder panics (contact book, establish
+/// claim). A plain `Mutex` stays poisoned for the process
+/// lifetime: every later `lock()` errors, so one panic while
+/// holding the contact book silently disabled accept,
+/// repaint and ingest until process death — the
+/// freeze-lookalike from the accept audit. `lock()` keeps
+/// the `std` signature (call sites unchanged) but recovers
+/// the guard via `into_inner`, warning once. Only for state
+/// where continuing with the possibly mid-update value beats
+/// permanent failure; fail-closed locks (call gate, app
+/// lock) deliberately do not use this.
+pub(crate) struct RecoveringMutex<T> {
+    inner: Mutex<T>,
+    reported: AtomicBool,
+}
+
+impl<T> RecoveringMutex<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self {
+            inner: Mutex::new(value),
+            reported: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, T>, std::sync::PoisonError<std::sync::MutexGuard<'_, T>>>
+    {
+        match self.inner.lock() {
+            Ok(guard) => Ok(guard),
+            Err(poisoned) => {
+                if !self.reported.swap(true, Ordering::Relaxed) {
+                    warn!("recovering poisoned app-state lock; continuing with current value");
+                }
+                Ok(poisoned.into_inner())
+            }
+        }
+    }
+}
+
+impl<T: Default> Default for RecoveringMutex<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 /// slice6-falsify-fix (P1-6/P1-10): a handler flag slot
 /// whose inner `Arc` is REPLACED per call session. Each
 /// peer connection's handler holds the `Arc` minted for
@@ -5212,7 +5254,7 @@ pub struct AppState {
     seen_book: Mutex<SeenBook>,
     /// Contact relationships (request/accept), persisted in
     /// the encrypted store (see `contact_presence`).
-    contact_book: Mutex<aether_messaging::contact::ContactBook>,
+    contact_book: RecoveringMutex<aether_messaging::contact::ContactBook>,
     // slice2: cached inbound trust snapshot fed to the
     // protocol accept gate (banned close at accept,
     // unknown tighter budgets, only-accepted mode).
@@ -9705,6 +9747,18 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
     // O(contacts × draft) on a large roster picker.
     let draft_set: HashSet<&str> = draft.iter().map(String::as_str).collect();
     let contacts = state.store.list_contacts().unwrap_or_default();
+    // Trust labels for the whole picker from one full
+    // snapshot (same labels as the contacts picker), not a
+    // per-member derivation: adding someone to a group is
+    // exactly where Changed/Blocked must be visible.
+    let member_trust_labels = trust_gate_app::row_labels(
+        state,
+        &contacts
+            .iter()
+            .map(|contact| contact.peer_id.clone())
+            .collect::<Vec<_>>(),
+        is_bn(state),
+    );
     let member_items: Vec<GroupMemberItem> = contacts
         .into_iter()
         .map(|contact| {
@@ -9713,13 +9767,21 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
                 initial: SharedString::from(avatar_initial(&contact.display_name)),
                 avatar_index: avatar_index(&contact.peer_id),
                 name: SharedString::from(contact.display_name.clone()),
+                trust_label: SharedString::from(
+                    member_trust_labels
+                        .get(&contact.peer_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
                 peer_id: SharedString::from(contact.peer_id.clone()),
                 selected,
             }
         })
         .collect();
     app.set_group_selected_count(i32::try_from(draft.len()).unwrap_or(i32::MAX));
-    app.set_group_members(ModelRc::new(VecModel::from(member_items)));
+    install_model_change_only(app.get_group_members(), member_items, |model| {
+        app.set_group_members(model);
+    });
     let conversations = state.store.list_conversations().unwrap_or_default();
     let group_items: Vec<GroupItem> = conversations
         .into_iter()
@@ -9795,7 +9857,9 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
-    app.set_groups(ModelRc::new(VecModel::from(group_items)));
+    install_model_change_only(app.get_groups(), group_items, |model| {
+        app.set_groups(model);
+    });
     // Leave-button state for the editing card: channel vs
     // group wording + owner-guard note (enforcement is in
     // leave_app/core, this only labels honestly).
@@ -9854,12 +9918,16 @@ fn refresh_channel_settings(app: &AppWindow, state: &AppState) {
         .filter(|record| record.is_channel)
     else {
         app.set_channel_settings_visible(false);
-        app.set_channel_pending(ModelRc::new(
-            VecModel::from(Vec::<ChannelPersonItem>::new()),
-        ));
-        app.set_channel_people(ModelRc::new(
-            VecModel::from(Vec::<ChannelPersonItem>::new()),
-        ));
+        install_model_change_only(
+            app.get_channel_pending(),
+            Vec::<ChannelPersonItem>::new(),
+            |model| app.set_channel_pending(model),
+        );
+        install_model_change_only(
+            app.get_channel_people(),
+            Vec::<ChannelPersonItem>::new(),
+            |model| app.set_channel_people(model),
+        );
         return;
     };
     let channel = channel_app::ensure_registered(
@@ -9911,12 +9979,16 @@ fn refresh_channel_settings(app: &AppWindow, state: &AppState) {
     } else {
         String::new()
     }));
-    app.set_channel_pending(ModelRc::new(VecModel::from(
+    install_model_change_only(
+        app.get_channel_pending(),
         channel.pending_join.iter().map(person).collect::<Vec<_>>(),
-    )));
-    app.set_channel_people(ModelRc::new(VecModel::from(
+        |model| app.set_channel_pending(model),
+    );
+    install_model_change_only(
+        app.get_channel_people(),
         people.into_iter().map(person).collect::<Vec<_>>(),
-    )));
+        |model| app.set_channel_people(model),
+    );
 }
 
 /// Send a join-decision frame to the requester over their 1:1
@@ -10335,35 +10407,83 @@ fn run_in_background_with_deliver<T: Send + 'static>(
     });
 }
 
-/// Crash log file (in the data dir): panic lines plus a
-/// short breadcrumb trail of the last user actions, so a
-/// device crash/freeze report carries evidence instead of
-/// a guess. Bounded: the file is truncated back when it
-/// passes the cap, keeping the newest lines.
+/// Crash log file (in the data dir): panic lines, UI-stall
+/// lines plus a short breadcrumb trail of the last user
+/// actions, so a device crash/freeze report carries
+/// evidence instead of a guess. Bounded by rotation: past
+/// the cap the file becomes `crash.log.1` (one generation
+/// kept) instead of being wiped — the wipe could delete
+/// exactly the freeze evidence being collected.
 static CRASH_LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 const CRASH_LOG_MAX_BYTES: u64 = 256 * 1024;
+/// Last breadcrumb (action, millis) for the stall watchdog:
+/// a stall line names what the user/app last did.
+static CRASH_LAST_ACTION: Mutex<Option<(String, u64)>> = Mutex::new(None);
+
+fn crash_log_rotated_path(path: &Path) -> PathBuf {
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
 
 fn crash_log_append(line: &str) {
+    crash_log_append_sync(line, false);
+}
+
+/// Append one timestamped, thread-tagged line. `sync`
+/// fsyncs before returning — used for panic/stall lines,
+/// which must survive the process being killed next.
+fn crash_log_append_sync(line: &str, sync: bool) {
     use std::io::Write as _;
+    // Serialise writers (panic hook, watchdog, breadcrumbs):
+    // interleaved partial lines or a rotation race would
+    // corrupt exactly the evidence this log exists to keep.
+    static APPEND_LOCK: Mutex<()> = Mutex::new(());
     let Some(path) = CRASH_LOG_PATH.get() else {
         return;
     };
+    let Ok(_guard) = APPEND_LOCK.lock() else {
+        return;
+    };
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() > CRASH_LOG_MAX_BYTES) {
-        let _ = std::fs::write(path, "");
+        let _ = std::fs::rename(path, crash_log_rotated_path(path));
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{} {line}", now_millis());
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        let _ = writeln!(file, "{} [{name} {:?}] {line}", now_millis(), thread.id());
+        if sync {
+            let _ = file.sync_data();
+        }
     }
 }
 
 /// Record one breadcrumb (action name only — never peer
 /// ids, message content or file names).
 pub(crate) fn crash_breadcrumb(action: &str) {
+    if let Ok(mut guard) = CRASH_LAST_ACTION.lock() {
+        *guard = Some((action.to_string(), now_millis()));
+    }
     crash_log_append(&format!("breadcrumb {action}"));
+}
+
+/// Last breadcrumb as `action age-ms=N`: a stall line must
+/// say not just what the UI was last asked to do, but how
+/// long before the freeze it was asked — a fresh action is
+/// the suspect, a minute-old one is not.
+fn crash_last_action() -> String {
+    CRASH_LAST_ACTION
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map_or_else(
+            || "none".to_string(),
+            |(action, at)| format!("{action} age-ms={}", now_millis().saturating_sub(at)),
+        )
 }
 
 /// Install the panic hook writing to `<data_dir>/crash.log`
@@ -10383,10 +10503,240 @@ fn install_crash_log(data_dir: &Path) {
             .map(|text| (*text).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-string panic".to_string());
-        crash_log_append(&format!("panic at {location}: {payload}"));
+        crash_log_append_sync(&format!("panic at {location}: {payload}"), true);
+        // Bounded backtrace (stripped release builds may
+        // only carry addresses — still more than location).
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        for frame in backtrace.lines().take(20) {
+            crash_log_append(&format!("backtrace {}", frame.trim()));
+        }
         previous(info);
     }));
+    crash_log_append(&format!("startup {}", diag_stamp()));
     crash_breadcrumb("startup");
+}
+
+/// Newest `max_bytes` of the crash log (rotated generation
+/// first when the live file alone is short), with the
+/// data-dir path stripped so the copied diagnostics do
+/// not carry the device's private path.
+fn crash_log_tail(max_bytes: usize) -> String {
+    let Some(path) = CRASH_LOG_PATH.get() else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for candidate in [crash_log_rotated_path(path), path.clone()] {
+        if let Ok(bytes) = std::fs::read(&candidate) {
+            let start = bytes.len().saturating_sub(max_bytes);
+            text.push_str(&String::from_utf8_lossy(&bytes[start..]));
+        }
+    }
+    if text.len() > max_bytes {
+        let mut cut = text.len() - max_bytes;
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text = text.split_off(cut);
+    }
+    if let Some(parent) = path.parent() {
+        let parent = parent.to_string_lossy();
+        if !parent.is_empty() {
+            text = text.replace(parent.as_ref(), "<data>");
+        }
+    }
+    text
+}
+
+/// User-copyable diagnostics: build stamp + crash-log
+/// tail. Breadcrumbs are action names only (no peer ids,
+/// content or file names by construction).
+fn crash_diagnostics_report() -> String {
+    format!("{}\n{}", diag_stamp(), crash_log_tail(16 * 1024))
+}
+
+/// Count panic / UI-stall lines in log text. Lines are
+/// `<millis> [thread ThreadId(n)] <kind> ...`; only the kind
+/// right after the thread tag counts, so a panic payload
+/// mentioning a stall (or vice versa) cannot inflate either
+/// count, and stall-recovery lines are not new stalls.
+fn crash_log_counts(text: &str) -> (usize, usize) {
+    let mut panics = 0;
+    let mut stalls = 0;
+    for line in text.lines() {
+        let Some((_, kind)) = line.split_once("] ") else {
+            continue;
+        };
+        if kind.starts_with("panic ") || kind == "panic" {
+            panics += 1;
+        } else if kind.starts_with("ui-stall ") || kind == "ui-stall" {
+            stalls += 1;
+        }
+    }
+    (panics, stalls)
+}
+
+/// Last `max_lines` lines of `text` (display tail; the copy
+/// report keeps its own larger byte cap).
+fn crash_log_last_lines(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(max_lines);
+    lines[skip..].join("\n")
+}
+
+/// Measured summary line for Settings -> About: on-disk size
+/// (live + rotated generation), panic count, stall count.
+fn crash_log_summary(state: &AppState) -> String {
+    let size_bytes = CRASH_LOG_PATH.get().map_or(0, |path| {
+        [path.clone(), crash_log_rotated_path(path)]
+            .iter()
+            .filter_map(|candidate| std::fs::metadata(candidate).ok())
+            .map(|meta| meta.len())
+            .sum::<u64>()
+    });
+    let (panics, stalls) = crash_log_counts(&crash_log_tail(512 * 1024));
+    let en = format!(
+        "crash.log {} · {panics} panics · {stalls} UI stalls",
+        format_file_size(size_bytes)
+    );
+    let bn = format!(
+        "crash.log {} · {panics}টি panic · {stalls}টি UI stall",
+        format_file_size(size_bytes)
+    );
+    tr(state, &en, &bn).to_string()
+}
+
+/// Refresh the Settings -> About crash surface: summary +
+/// bounded display tail (last 40 lines). Called when
+/// Settings opens, on Refresh, and after Copy/Clear — the
+/// surface must never show a stale or empty log while the
+/// file on disk has evidence.
+fn refresh_crash_diagnostics_ui(app: &AppWindow, state: &AppState) {
+    app.set_crash_diagnostics_summary(SharedString::from(crash_log_summary(state)));
+    app.set_crash_diagnostics_text(SharedString::from(crash_log_last_lines(
+        &crash_log_tail(8 * 1024),
+        40,
+    )));
+}
+
+/// Truncate both log generations, then leave one breadcrumb
+/// so the fresh log itself records that it was cleared (and
+/// when). Returns whether both files are now empty/absent.
+fn clear_crash_log() -> bool {
+    let Some(path) = CRASH_LOG_PATH.get() else {
+        return true;
+    };
+    let mut ok = true;
+    for candidate in [path.clone(), crash_log_rotated_path(path)] {
+        if std::fs::write(&candidate, "").is_err() && candidate.exists() {
+            ok = false;
+        }
+    }
+    if ok {
+        crash_breadcrumb("crash-log-cleared");
+    }
+    ok
+}
+
+/// UI-stall watchdog decision (pure, unit-tested): report
+/// a stall once the event-loop ack is older than the
+/// threshold, repeat at most every repeat window, and
+/// never report while backgrounded (the loop is paused
+/// by the OS there — that is not a freeze).
+fn ui_stall_should_report(
+    ack_age_millis: u64,
+    foreground: bool,
+    since_last_report_millis: Option<u64>,
+) -> bool {
+    const STALL_THRESHOLD_MILLIS: u64 = 3_000;
+    const STALL_REPEAT_MILLIS: u64 = 8_000;
+    foreground
+        && ack_age_millis > STALL_THRESHOLD_MILLIS
+        && since_last_report_millis.is_none_or(|since| since >= STALL_REPEAT_MILLIS)
+}
+
+static UI_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Spawn the Slint event-loop stall watchdog once: ping
+/// the loop every second (never queue a second ping
+/// behind an unacked one), and log `ui-stall` with the
+/// last breadcrumb when the ack ages past 3s in the
+/// foreground, plus `ui-stall-recovered` when it answers
+/// again. This is the evidence machine for accept-freeze
+/// class bugs — without it a wedged loop leaves no trace.
+/// Note: this watches the Slint loop, not the Java main
+/// thread; the two are labelled distinctly if a Java
+/// watchdog is ever added.
+fn spawn_ui_stall_watchdog() {
+    if UI_WATCHDOG_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let ack_millis = Arc::new(AtomicU64::new(now_millis()));
+    let ping_outstanding = Arc::new(AtomicBool::new(false));
+    let spawned = std::thread::Builder::new()
+        .name("anr-watchdog".to_string())
+        .spawn(move || {
+            let mut last_report: Option<u64> = None;
+            let mut stall_started: Option<u64> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = now_millis();
+                if !crate::android::app_in_foreground() {
+                    // Backgrounded: loop paused by OS. Reset so
+                    // resume is not misread as a stall.
+                    ack_millis.store(now, Ordering::SeqCst);
+                    ping_outstanding.store(false, Ordering::SeqCst);
+                    stall_started = None;
+                    last_report = None;
+                    continue;
+                }
+                if ping_outstanding.load(Ordering::SeqCst) {
+                    let age = now.saturating_sub(ack_millis.load(Ordering::SeqCst));
+                    if ui_stall_should_report(
+                        age,
+                        true,
+                        last_report.map(|at| now.saturating_sub(at)),
+                    ) {
+                        stall_started.get_or_insert(now.saturating_sub(age));
+                        crash_log_append_sync(
+                            &format!("ui-stall ms={age} last={}", crash_last_action()),
+                            true,
+                        );
+                        last_report = Some(now);
+                    }
+                    continue;
+                }
+                if let Some(started) = stall_started.take() {
+                    crash_log_append_sync(
+                        &format!(
+                            "ui-stall-recovered ms={} last={}",
+                            now.saturating_sub(started),
+                            crash_last_action()
+                        ),
+                        true,
+                    );
+                    last_report = None;
+                }
+                ping_outstanding.store(true, Ordering::SeqCst);
+                let ack = ack_millis.clone();
+                let outstanding = ping_outstanding.clone();
+                if slint::invoke_from_event_loop(move || {
+                    ack.store(now_millis(), Ordering::SeqCst);
+                    outstanding.store(false, Ordering::SeqCst);
+                })
+                .is_err()
+                {
+                    // Loop not running (yet / any more): do not
+                    // fabricate a stall from a dead loop.
+                    ping_outstanding.store(false, Ordering::SeqCst);
+                    ack_millis.store(now_millis(), Ordering::SeqCst);
+                }
+            }
+        });
+    if spawned.is_err() {
+        // No watchdog thread: allow a later call to retry
+        // instead of latching the started flag on failure.
+        UI_WATCHDOG_STARTED.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Bounded image decode: byte cap + decoder allocation/
@@ -10399,6 +10749,7 @@ pub(crate) fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> 
     if bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
+    let _permit = acquire_image_decode_permit(bytes);
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -11516,17 +11867,18 @@ fn store_thumbnail_buffer(key: String, buffer: SharedPixelBuffer<Rgba8Pixel>) {
 /// orientation applied. `None` on undecodable bytes. Returns
 /// the pixel buffer (Send) so worker threads can decode.
 fn decode_thumbnail_buffer(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    let _permit = acquire_image_decode_permit(bytes);
     let decoded = decode_image_bounded(bytes)?;
     let thumb = decoded
         .thumbnail(MESSAGE_THUMB_EDGE, MESSAGE_THUMB_EDGE)
-        .to_rgba8();
+        .into_rgba8();
     let (width, height) = thumb.dimensions();
     if width == 0 || height == 0 {
         return None;
     }
     let orientation = aether_media::exif_orientation(bytes).unwrap_or(1);
     let (pixels, width, height) =
-        aether_media::apply_orientation_rgba(thumb.as_raw(), width, height, orientation);
+        aether_media::apply_orientation_rgba_owned(thumb.into_raw(), width, height, orientation);
     Some(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         &pixels, width, height,
     ))
@@ -12109,6 +12461,45 @@ fn wire_connectivity(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// Change-only model install: refresh paths rebuild row
+/// vectors on every event (heartbeat, typing, timer), and
+/// wholesale `set_*(ModelRc::new(VecModel))` tore down and
+/// recreated every delegate even when nothing rendered
+/// changed. Identical rows install nothing; a same-length
+/// change patches only the differing rows in place on the
+/// existing `VecModel` (scroll/animation state survives);
+/// only a length change — or a current model that is not
+/// `VecModel`-backed, where `set_row_data` would silently
+/// no-op — installs a fresh model. Scalar-row models only:
+/// rows carrying nested models compare by model identity,
+/// not content, so they would always look changed.
+fn install_model_change_only<T>(
+    current: ModelRc<T>,
+    items: Vec<T>,
+    install: impl FnOnce(ModelRc<T>),
+) where
+    T: Clone + PartialEq + 'static,
+{
+    if current.row_count() == items.len() {
+        if items
+            .iter()
+            .enumerate()
+            .all(|(row, item)| current.row_data(row).as_ref() == Some(item))
+        {
+            return;
+        }
+        if current.as_any().downcast_ref::<VecModel<T>>().is_some() {
+            for (row, item) in items.into_iter().enumerate() {
+                if current.row_data(row).as_ref() != Some(&item) {
+                    current.set_row_data(row, item);
+                }
+            }
+            return;
+        }
+    }
+    install(ModelRc::new(VecModel::from(items)));
+}
+
 /// Refresh the chat list from the store. The folder filter
 /// (`folder-filter`: "" = All chats, a `__`-prefixed smart
 /// folder, a folder name, or "Archived") hides archived chats
@@ -12219,9 +12610,15 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
                 })
             })
             .collect();
-        app.set_search_results(ModelRc::new(VecModel::from(results)));
+        install_model_change_only(app.get_search_results(), results, |model| {
+            app.set_search_results(model);
+        });
     } else {
-        app.set_search_results(ModelRc::new(VecModel::from(Vec::<SearchResultItem>::new())));
+        install_model_change_only(
+            app.get_search_results(),
+            Vec::<SearchResultItem>::new(),
+            |model| app.set_search_results(model),
+        );
     }
     // Folder table: multi-folder membership + auto-include
     // rules resolve named-folder filters (legacy label is the
@@ -12506,10 +12903,12 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     }
     // Instant first paint next launch: snapshot the plain
     // (unsearched, unfiltered) list into the encrypted store.
+    // Off the UI thread: the seed read + redb write/fsync
+    // used to run inside this repaint.
     if !searching && folder_filter.is_empty() {
-        startup_cache_app::persist(&state.store, &items, total_unread);
+        startup_cache_app::persist_async(state.store.clone(), &items, total_unread);
     }
-    app.set_chats(ModelRc::new(VecModel::from(items)));
+    install_model_change_only(app.get_chats(), items, |model| app.set_chats(model));
     // First refresh landed: the empty state may now show.
     // Before this the model is empty only because startup
     // has not finished, and "No chats yet" was a lie.
@@ -12888,7 +13287,7 @@ fn refresh_folder_tabs(app: &AppWindow, state: &AppState) {
         });
     app.set_folder_pinned(pinned);
     app.set_folder_rule_code(SharedString::from(rule_code));
-    app.set_folders(ModelRc::new(VecModel::from(items)));
+    install_model_change_only(app.get_folders(), items, |model| app.set_folders(model));
     // Smart-tab badges: unread across non-archived, unmuted
     // chats; archived count gates the Archived tab's visibility.
     let conversations = state.store.list_conversations().unwrap_or_default();
@@ -12917,7 +13316,9 @@ fn refresh_pinned(app: &AppWindow, state: &AppState) {
         .ok()
         .and_then(|guard| *guard)
     else {
-        app.set_pinned_items(ModelRc::new(VecModel::from(Vec::<PinnedItem>::new())));
+        install_model_change_only(app.get_pinned_items(), Vec::<PinnedItem>::new(), |model| {
+            app.set_pinned_items(model);
+        });
         return;
     };
     let pinned =
@@ -12929,7 +13330,9 @@ fn refresh_pinned(app: &AppWindow, state: &AppState) {
             text: SharedString::from(display_text(&record)),
         })
         .collect();
-    app.set_pinned_items(ModelRc::new(VecModel::from(items)));
+    install_model_change_only(app.get_pinned_items(), items, |model| {
+        app.set_pinned_items(model);
+    });
 }
 
 /// Signal's archive rule: a new message un-archives its
@@ -12984,21 +13387,9 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
             .find(|contact| contact.peer_id == selected)
             .map(|contact| contact.blocked)
     };
-    let presence_badges = presence_badges_for(
-        state,
-        &contacts
-            .iter()
-            .map(|contact| contact.peer_id.clone())
-            .collect::<Vec<_>>(),
-    );
-    let contact_trust_labels = trust_gate_app::row_labels(
-        state,
-        &contacts
-            .iter()
-            .map(|c| c.peer_id.clone())
-            .collect::<Vec<_>>(),
-        is_bn(state),
-    );
+    let peer_ids: Vec<String> = contacts.iter().map(|c| c.peer_id.clone()).collect();
+    let presence_badges = presence_badges_for(state, &peer_ids);
+    let contact_trust_labels = trust_gate_app::row_labels(state, &peer_ids, is_bn(state));
     let contact_items: Vec<ContactItem> = contacts
         .into_iter()
         .map(|contact| {
@@ -13039,7 +13430,9 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
-    app.set_contacts(ModelRc::new(VecModel::from(contact_items)));
+    install_model_change_only(app.get_contacts(), contact_items, |model| {
+        app.set_contacts(model);
+    });
     contact_presence::refresh_pending_contacts(app, state);
     if let Some(blocked) = selected_blocked {
         app.set_selected_contact_blocked(blocked);
@@ -14456,7 +14849,11 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
         .ok()
         .and_then(|guard| *guard)
     else {
-        app.set_scheduled_items(ModelRc::new(VecModel::from(Vec::<ScheduledItem>::new())));
+        install_model_change_only(
+            app.get_scheduled_items(),
+            Vec::<ScheduledItem>::new(),
+            |model| app.set_scheduled_items(model),
+        );
         app.set_scheduled_count(0);
         return;
     };
@@ -14513,7 +14910,9 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
-    app.set_scheduled_items(ModelRc::new(VecModel::from(items)));
+    install_model_change_only(app.get_scheduled_items(), items, |model| {
+        app.set_scheduled_items(model);
+    });
 }
 
 /// Refresh the live-location rows for the open conversation from
@@ -16425,14 +16824,16 @@ fn fan_out_envelope_hops(
         let Ok(members) = state.session.group_members(conversation_id) else {
             return failed_no_peer();
         };
+        // slice4: group-member identity-change gating —
+        // no group fan-out to a changed/blocked member.
+        // One trust snapshot for the whole member list.
+        let allowed = trust_gate_app::group_members_allowed(state, &members);
         let mut hops = Vec::new();
         for member in members {
             if member == state.local_peer_id {
                 continue;
             }
-            // slice4: group-member identity-change gating —
-            // no group fan-out to a changed/blocked member.
-            if !trust_gate_app::group_member_allowed(state, &member) {
+            if !allowed.get(&member).copied().unwrap_or(false) {
                 continue;
             }
             hops.extend(send_envelope_to_peer_hops(state, &member, envelope, scope));
@@ -18626,6 +19027,7 @@ fn asset_names(subdir: &str, extension: &str) -> Vec<String> {
 /// animated in the UI. Returns `None` when the bytes are not a
 /// decodable image.
 fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
+    let _permit = acquire_image_decode_permit(bytes);
     let decoded = decode_image_bounded(bytes)?;
     // Bound the full-size RGBA copy (+ EXIF rotation copy)
     // the viewer holds: beyond this edge the extra pixels
@@ -18635,7 +19037,7 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
     } else {
         decoded
     };
-    let rgba = decoded.to_rgba8();
+    let rgba = decoded.into_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return None;
@@ -18644,7 +19046,7 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
     // apply it so bubbles/viewers are never rotated 90°.
     let orientation = aether_media::exif_orientation(bytes).unwrap_or(1);
     let (pixels, width, height) =
-        aether_media::apply_orientation_rgba(rgba.as_raw(), width, height, orientation);
+        aether_media::apply_orientation_rgba_owned(rgba.into_raw(), width, height, orientation);
     let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
     Some(Image::from_rgba8(buffer))
 }
@@ -18654,6 +19056,7 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
 /// fallback. GIFs skip Slint's loader outright — it only logs a
 /// decode error for them — and go straight to the fallback.
 fn load_image_bytes(bytes: &[u8], format: Option<&str>) -> Option<Image> {
+    let _permit = acquire_image_decode_permit(bytes);
     // Slint's loader ignores EXIF orientation; route rotated
     // photos through the Rust decoder that applies it.
     // Slint loader has no decode limits: only hand it
@@ -18680,6 +19083,7 @@ fn load_image_bytes(bytes: &[u8], format: Option<&str>) -> Option<Image> {
 /// Load an image from a file for the UI, with the same GIF
 /// fallback as [`load_image_bytes`].
 fn load_image_path(path: &Path) -> Option<Image> {
+    let _permit = acquire_image_decode_permit(&[]);
     if path.extension().is_some_and(|ext| ext == "gif") {
         return std::fs::read(path)
             .ok()
@@ -19460,6 +19864,29 @@ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 ///
 /// Returns an error when the data directory, store, identity or
 /// runtime cannot be set up.
+/// Name the startup stage on the busy shell (and in the
+/// crash-log breadcrumb trail the stall watchdog reads):
+/// a frozen reopen then reports WHICH stage it froze in —
+/// store open vs node bind vs init — from the screenshot /
+/// diagnostics alone, instead of a bare "Starting…".
+/// Posted from the startup worker; the busy line is only
+/// overwritten while it is still up (cached paint clears
+/// it, and a late stage post must never resurrect it over
+/// the live UI), the status line always takes the stage
+/// until `init_app` overwrites it with the real status.
+fn set_startup_stage(weak: &Weak<AppWindow>, stage: &'static str, crumb: &'static str) {
+    crash_breadcrumb(crumb);
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_status_text(SharedString::from(localise_ui(stage)));
+            if !app.get_busy_text().is_empty() {
+                app.set_busy_text(SharedString::from(localise_ui(stage)));
+            }
+        }
+    });
+}
+
 /// [`startup_with_key`] with instant first paint: open the
 /// store, paint the cached chat list on the already-running
 /// window, then continue the full startup (node bind etc.)
@@ -19486,9 +19913,13 @@ fn startup_painting_cached(
                     startup_cache_app::paint_cached(&app, &paint);
                 }
             });
+            set_startup_stage(weak, "Binding P2P node…", "startup-bind-node");
             startup_with_store(data_dir, store_key, store)
         }
-        Err(_) => startup_with_key(data_dir, store_key),
+        Err(_) => {
+            set_startup_stage(weak, "Binding P2P node…", "startup-bind-node");
+            startup_with_key(data_dir, store_key)
+        }
     }
 }
 
@@ -19643,10 +20074,7 @@ fn startup_with_store(
     let (node, status_text) = match bind_rx.recv_timeout(STARTUP_BIND_TIMEOUT) {
         Ok(bound) => bound,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            warn!(
-                "P2P node bind exceeded {:?}; starting offline",
-                STARTUP_BIND_TIMEOUT
-            );
+            warn!("P2P node bind exceeded {STARTUP_BIND_TIMEOUT:?}; starting offline");
             crash_breadcrumb("startup-bind-timeout");
             (
                 None,
@@ -19764,7 +20192,7 @@ fn startup_with_store(
         handshake_inflight: Mutex::new(HashMap::new()),
         peer_typing: Mutex::new(HashMap::new()),
         seen_book: Mutex::new(seen_book),
-        contact_book: Mutex::new(contact_book),
+        contact_book: RecoveringMutex::new(contact_book),
         inbound_trust_cache,                         // slice2
         socket_presence: Mutex::new(HashMap::new()), // slice2
         presence_tracker: Mutex::new(presence_tracker),
@@ -30158,7 +30586,9 @@ fn refresh_search_history(app: &AppWindow, state: &AppState) {
             }),
         })
         .collect();
-    app.set_saved_searches(ModelRc::new(VecModel::from(saved)));
+    install_model_change_only(app.get_saved_searches(), saved, |model| {
+        app.set_saved_searches(model);
+    });
     let recents: Vec<SearchHistoryItem> = book
         .recents
         .iter()
@@ -30168,7 +30598,9 @@ fn refresh_search_history(app: &AppWindow, state: &AppState) {
             detail: SharedString::from(entry.spec.detail(bn)),
         })
         .collect();
-    app.set_recent_searches(ModelRc::new(VecModel::from(recents)));
+    install_model_change_only(app.get_recent_searches(), recents, |model| {
+        app.set_recent_searches(model);
+    });
     app.set_current_search_saved(book.is_saved(&current_search_spec(app)));
 }
 
@@ -30577,26 +31009,29 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                     }
                     result
                 },
-                move |app, result| match result {
-                    Ok(()) => {
-                        clear_error(&weak_done);
-                        app.set_contacts_status(SharedString::from(localise_ui(tr(
-                            &state_done,
-                            "Connected — you can message now.",
-                            "সংযুক্ত — এখন বার্তা পাঠাতে পারবেন।",
-                        ))));
-                        // Coalesced with the contact-outcome
-                        // repaint the accept itself queued:
-                        // one drain, not two full rebuilds.
-                        // The chats cascade covers
-                        // contacts+pending.
-                        schedule_ui_refresh(
-                            &state_done,
-                            &weak_done,
-                            ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
-                        );
+                move |app, result| {
+                    crash_breadcrumb("accept-done");
+                    match result {
+                        Ok(()) => {
+                            clear_error(&weak_done);
+                            app.set_contacts_status(SharedString::from(localise_ui(tr(
+                                &state_done,
+                                "Connected — you can message now.",
+                                "সংযুক্ত — এখন বার্তা পাঠাতে পারবেন।",
+                            ))));
+                            // Coalesced with the contact-outcome
+                            // repaint the accept itself queued:
+                            // one drain, not two full rebuilds.
+                            // The chats cascade covers
+                            // contacts+pending.
+                            schedule_ui_refresh(
+                                &state_done,
+                                &weak_done,
+                                ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
+                            );
+                        }
+                        Err(e) => show_error(&weak_done, &e),
                     }
-                    Err(e) => show_error(&weak_done, &e),
                 },
             );
         });
@@ -30616,21 +31051,24 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                     contact_presence::decline_contact(&state_work, &peer_id)
                         .map_err(|e| e.to_string())
                 },
-                move |app, result| match result {
-                    Ok(()) => {
-                        clear_error(&weak_done);
-                        // Coalesced with the contact-outcome
-                        // repaint the accept itself queued:
-                        // one drain, not two full rebuilds.
-                        // The chats cascade covers
-                        // contacts+pending.
-                        schedule_ui_refresh(
-                            &state_done,
-                            &weak_done,
-                            ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
-                        );
+                move |_app, result| {
+                    crash_breadcrumb("decline-done");
+                    match result {
+                        Ok(()) => {
+                            clear_error(&weak_done);
+                            // Coalesced with the contact-outcome
+                            // repaint the accept itself queued:
+                            // one drain, not two full rebuilds.
+                            // The chats cascade covers
+                            // contacts+pending.
+                            schedule_ui_refresh(
+                                &state_done,
+                                &weak_done,
+                                ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
+                            );
+                        }
+                        Err(e) => show_error(&weak_done, &e),
                     }
-                    Err(e) => show_error(&weak_done, &e),
                 },
             );
         });
@@ -32175,7 +32613,13 @@ fn sticker_picker_items(state: &AppState) -> Vec<AssetItem> {
 /// an install / uninstall (and at startup, from the hydrated
 /// packs).
 fn refresh_sticker_packs(app: &AppWindow, state: &AppState) {
-    app.set_sticker_packs(ModelRc::new(VecModel::from(sticker_pack_items(state))));
+    install_model_change_only(
+        app.get_sticker_packs(),
+        sticker_pack_items(state),
+        |model| {
+            app.set_sticker_packs(model);
+        },
+    );
     let items = sticker_picker_items(state);
     // True cell total for TalkBack grid info (the grid's
     // last row may be short, so rows alone cannot state it).
@@ -32220,7 +32664,9 @@ fn emoji_set_items(state: &AppState) -> Vec<EmojiSetItem> {
 /// falls back to the built-in six when the store cannot be read,
 /// so a store error never leaves the picker empty.
 fn refresh_emoji_sets(app: &AppWindow, state: &AppState) {
-    app.set_emoji_sets(ModelRc::new(VecModel::from(emoji_set_items(state))));
+    install_model_change_only(app.get_emoji_sets(), emoji_set_items(state), |model| {
+        app.set_emoji_sets(model);
+    });
     let emoji: Vec<SharedString> = aether_store::emoji_sets::picker_emoji(&state.store)
         .map_or_else(
             |_| {
@@ -32231,7 +32677,9 @@ fn refresh_emoji_sets(app: &AppWindow, state: &AppState) {
             },
             |list| list.into_iter().map(SharedString::from).collect(),
         );
-    app.set_active_reaction_emoji(ModelRc::new(VecModel::from(emoji)));
+    install_model_change_only(app.get_active_reaction_emoji(), emoji, |model| {
+        app.set_active_reaction_emoji(model);
+    });
 }
 
 /// Open the native file picker to choose a sticker-pack file to
@@ -35325,7 +35773,7 @@ fn run_picker_blocking<T: Send + 'static>(
     // forever. 15 min is far beyond a real browsing
     // session; a late callback sends into a dropped
     // channel and is discarded harmlessly.
-    match rx.recv_timeout(std::time::Duration::from_secs(15 * 60)) {
+    match rx.recv_timeout(std::time::Duration::from_mins(15)) {
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow::anyhow!(
             "the file picker stopped responding; please try again"
@@ -37904,7 +38352,9 @@ fn slice12_push_snapshot(app: &AppWindow, state: &Arc<AppState>) {
         } else {
             Vec::new()
         };
-        app.set_call_audio_routes(ModelRc::new(VecModel::from(items)));
+        install_model_change_only(app.get_call_audio_routes(), items, |model| {
+            app.set_call_audio_routes(model);
+        });
         let bluetooth_needed = live
             && routes.iter().any(|route| route.kind == "bluetooth")
             && !crate::android::bluetooth_connect_granted();
@@ -40960,6 +41410,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         // path (apply_synced) so they cannot drift.
         contact_presence::apply_hidden_flip_side_effects(&state_clone, stored == "hidden");
         if let Some(app) = weak.upgrade() {
+            refresh_crash_diagnostics_ui(&app, &state_clone);
             let (en, bn) = relay_forward_app::status_text(&state_clone);
             app.set_relay_forward_status(SharedString::from(
                 tr(&state_clone, &en, &bn).to_string(),
@@ -41710,6 +42161,10 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             // Mesh VPN status re-read from the live loop, so
             // a system revoke since launch shows honestly.
             mesh_vpn_app::refresh(&app, &state_clone);
+            // Crash/stall evidence re-read on open: a freeze
+            // since launch must be visible here, not only
+            // after tapping Copy.
+            refresh_crash_diagnostics_ui(&app, &state_clone);
             let (en, bn) = relay_forward_app::status_text(&state_clone);
             app.set_relay_forward_status(SharedString::from(
                 tr(&state_clone, &en, &bn).to_string(),
@@ -41731,6 +42186,61 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             refresh_node_pill(&app, &state_clone);
         }
         constellation_app::refresh_routing(weak.clone(), &state_clone);
+    });
+    // Settings -> About crash diagnostics: user-initiated
+    // copy of build stamp + crash-log tail (breadcrumbs
+    // are action names only; data-dir path stripped).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_copy_crash_diagnostics(move || {
+        let report = crash_diagnostics_report();
+        if let Some(app) = weak.upgrade() {
+            refresh_crash_diagnostics_ui(&app, &state_clone);
+            if copy_text_to_clipboard(&report) {
+                app.set_toast_text(SharedString::from(tr(
+                    &state_clone,
+                    "Diagnostics copied",
+                    "ডায়াগনস্টিকস কপি হয়েছে",
+                )));
+            } else {
+                show_error(
+                    &weak,
+                    "Copy didn't work — the diagnostics are shown in Settings.",
+                );
+            }
+        }
+    });
+    // Settings -> About crash log: explicit re-read and a
+    // two-tap-confirmed clear (confirmation state lives in
+    // the Slint surface; this callback only runs on the
+    // confirming tap).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_refresh_crash_diagnostics(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_crash_diagnostics_ui(&app, &state_clone);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_clear_crash_diagnostics(move || {
+        let cleared = clear_crash_log();
+        if let Some(app) = weak.upgrade() {
+            refresh_crash_diagnostics_ui(&app, &state_clone);
+            if cleared {
+                app.set_toast_text(SharedString::from(tr(
+                    &state_clone,
+                    "Crash log cleared",
+                    "Crash log মুছে ফেলা হয়েছে",
+                )));
+            } else {
+                app.set_toast_text(SharedString::from(tr(
+                    &state_clone,
+                    "Crash log could not be cleared",
+                    "Crash log মোছা যায়নি",
+                )));
+            }
+        }
     });
     app.on_back_to_chats(|| {
         info!("back to chats");
@@ -43860,6 +44370,9 @@ pub fn run_app() -> anyhow::Result<()> {
     // callbacks are simply unwired until then, so taps during
     // the brief startup are no-ops behind the busy line.
     let app = AppWindow::new()?;
+    // Evidence machine for UI freezes: log ui-stall /
+    // ui-stall-recovered with the last breadcrumb.
+    spawn_ui_stall_watchdog();
     // TalkBack bridge (Android only; no-op elsewhere): installs
     // the virtual accessibility hierarchy before first paint so
     // the busy shell itself is already announceable.
@@ -43882,6 +44395,7 @@ pub fn run_app() -> anyhow::Result<()> {
         // Instant first paint: cached chats paint as soon as
         // the store opens, before the node bind finishes.
         let paint_weak = weak.clone();
+        set_startup_stage(&paint_weak, "Opening store…", "startup-open-store");
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let store_key = obtain_store_key(&data_dir)?;
             startup_painting_cached(data_dir.clone(), store_key, &paint_weak)
@@ -43894,6 +44408,7 @@ pub fn run_app() -> anyhow::Result<()> {
                 if let Some(app) = weak.upgrade() {
                     app.set_busy_text(SharedString::from(""));
                     init_app(&app, startup);
+                    crash_breadcrumb("init-done");
                 }
             }
             Err(e) if store_needs_passphrase(&data_dir) => {
@@ -43998,11 +44513,23 @@ fn init_app(app: &AppWindow, startup: Startup) {
             .map_or_else(|_| default_language(), |guard| guard.language.clone()),
     ));
     // Saved Messages always exists: the self-chat entry is pinned
-    // at the top of the chat list from the first launch.
-    if let Err(e) =
-        aether_messaging::saved::ensure_saved_conversation(&state.store, &state.local_peer_id)
+    // at the top of the chat list from the first launch. The
+    // ensure is a store write, so it runs on a worker — a slow
+    // encrypted write must not extend the init frame; the
+    // coalesced chats repaint it posts either merges into the
+    // deferred initial drain below or trails it with the row.
     {
-        warn!("could not ensure Saved Messages: {e}");
+        let state = state.clone();
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            if let Err(e) = aether_messaging::saved::ensure_saved_conversation(
+                &state.store,
+                &state.local_peer_id,
+            ) {
+                warn!("could not ensure Saved Messages: {e}");
+            }
+            schedule_ui_refresh(&state, &weak, ui_refresh::CHATS);
+        });
     }
     // Sticker-pack hydration is deferred with the other
     // non-first-frame work (ANR slice A, end of `init_app`).
@@ -44065,10 +44592,9 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_auto_delete_media_days(i32::try_from(extra.auto_delete_media_days).unwrap_or(0));
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
     app.set_use_peer_help(extra.use_peer_help);
-    {
-        let (en, bn) = relay_forward_app::status_text(&state);
-        app.set_relay_forward_status(SharedString::from(tr(&state, &en, &bn).to_string()));
-    }
+    // Relay-forward status text deferred to the
+    // startup-stage-text stage at the end of `init_app`:
+    // Settings-only text, not first frame.
     app.set_use_stun(extra.use_stun);
     app.set_use_dht(extra.use_dht);
     app.set_dht_notice_pending(extra.dht_notice_pending);
@@ -44078,11 +44604,11 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_custom_stun_servers(SharedString::from(extra.custom_stun_servers.clone()));
     app.set_custom_bootstrap_nodes(SharedString::from(extra.custom_bootstrap_nodes.clone()));
     app.set_network_restart_needed(false);
-    app.set_dht_status(SharedString::from(localise_ui(state.dht_status_text())));
-    {
-        let (en, bn) = rendezvous_app::status_text(&state);
-        app.set_prekey_status(SharedString::from(tr(&state, &en, &bn).to_string()));
-    }
+    // DHT + prekey status texts deferred to the
+    // startup-stage-text stage at the end of `init_app`:
+    // Settings-only, and the prekey text goes through
+    // `with_prekey_store`, which persists a snapshot
+    // (encrypted-store write) — never first-frame work.
     // Linked-devices refresh deferred (ANR slice A).
     app.set_relay_url(SharedString::from(extra.relay_url.clone()));
     app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
@@ -44111,8 +44637,21 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // `call-speakerphone` in app.slint): desktop has no
     // AudioManager to route.
     app.set_is_android(cfg!(target_os = "android"));
-    refresh_chats(app, &state);
-    refresh_messages(app, &state);
+    // The first full chats/messages rebuild decrypts the
+    // conversation list + open thread from the store; run
+    // synchronously here it was the reopen-freeze frame
+    // (persisted Accepted state made it real work on every
+    // launch). Cached paint already put chats on screen, so
+    // queue the real rebuild through the coalescer: this
+    // callback returns, input/paint run, then one drain
+    // repaints chats+messages+rooms (rooms included so the
+    // room Accept row surfaces on cold start too).
+    crash_breadcrumb("init-defer-refresh");
+    schedule_ui_refresh(
+        &state,
+        &app.as_weak(),
+        ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
+    );
     // Groups picker/list refresh deferred (ANR slice A).
     wire_chat(app, &state);
     wire_qr_scan(app, &state);
@@ -44186,21 +44725,75 @@ fn init_app(app: &AppWindow, startup: Startup) {
             }
         });
     }
+    // Each remaining surface is its OWN queued stage (the
+    // old single stage-2 closure ran QR encode + username +
+    // linked-devices + sticker hydrate + emoji + GIF asset
+    // decode back-to-back in one event-loop turn — a second
+    // frozen frame right after init). Separate posts let
+    // paint/input interleave; store/encode work that does
+    // not need the UI thread (QR PNG, sticker hydration)
+    // runs on workers and only the model install posts back.
+    {
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            let png = invite_qr_png(&invite_text);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let (Some(app), Some(png)) = (weak.upgrade(), png) {
+                    app.set_invite_qr_image(
+                        slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+                    );
+                }
+            });
+        });
+    }
     {
         let weak = app.as_weak();
         let state = state.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
-                if let Some(png) = invite_qr_png(&invite_text) {
-                    app.set_invite_qr_image(
-                        slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-                    );
-                }
+                crash_breadcrumb("startup-stage-username");
                 refresh_username_ui(&app, &state);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                crash_breadcrumb("startup-stage-linked");
                 linked_devices_app::refresh(&app, &state);
-                hydrate_sticker_packs(&state);
-                refresh_sticker_packs(&app, &state);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let state = state.clone();
+        std::thread::spawn(move || {
+            crash_breadcrumb("startup-stage-stickers");
+            hydrate_sticker_packs(&state);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    refresh_sticker_packs(&app, &state);
+                }
+            });
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                crash_breadcrumb("startup-stage-emoji");
                 refresh_emoji_sets(&app, &state);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                crash_breadcrumb("startup-stage-gifs");
                 let gif_items = asset_items("gifs", "gif");
                 app.set_gif_total(i32::try_from(gif_items.len()).unwrap_or(i32::MAX));
                 app.set_gif_rows(ModelRc::new(VecModel::from(asset_rows(
@@ -44211,7 +44804,6 @@ fn init_app(app: &AppWindow, startup: Startup) {
         });
     }
 }
-
 /// Show the unlock screen: the store is passphrase-protected and no
 /// passphrase was available at startup (Android has no terminal for
 /// the stdin prompt). The user enters the passphrase; on success the
@@ -44308,6 +44900,60 @@ fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
 mod tests {
     use super::*;
     use aether_store::records::{ConversationRecord, MessageRecord};
+
+    #[test]
+    fn model_install_is_change_only() {
+        let rows = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| SharedString::from(*value))
+                .collect::<Vec<_>>()
+        };
+        let current: ModelRc<SharedString> = ModelRc::new(VecModel::from(rows(&["a", "b"])));
+        let installed = std::cell::Cell::new(false);
+        // Identical rows: nothing installs.
+        install_model_change_only(current.clone(), rows(&["a", "b"]), |_| {
+            installed.set(true);
+        });
+        assert!(!installed.get());
+        // Same length, one row changed: patched in place.
+        install_model_change_only(current.clone(), rows(&["a", "c"]), |_| {
+            installed.set(true);
+        });
+        assert!(!installed.get());
+        assert_eq!(current.row_data(1).as_deref(), Some("c"));
+        // Length change: a fresh model installs.
+        let mut fresh = None;
+        install_model_change_only(current, rows(&["a"]), |model| fresh = Some(model));
+        assert_eq!(fresh.expect("fresh model").row_count(), 1);
+    }
+
+    #[test]
+    fn recovering_mutex_survives_holder_panic() {
+        let lock = std::sync::Arc::new(RecoveringMutex::new(41_u32));
+        let poisoner = lock.clone();
+        let joined = std::thread::spawn(move || {
+            let mut guard = poisoner.lock().expect("first lock");
+            *guard += 1;
+            panic!("poison the recovering mutex");
+        })
+        .join();
+        assert!(joined.is_err());
+        // Plain Mutex would error forever here; recovery
+        // returns the current value and stays usable.
+        assert_eq!(*lock.lock().expect("recovered lock"), 42);
+        *lock.lock().expect("still usable") += 1;
+        assert_eq!(*lock.lock().expect("final lock"), 43);
+    }
+
+    #[test]
+    fn image_decode_weight_is_byte_weighted_and_capped() {
+        assert_eq!(image_decode_weight_mib(1, 1), 4);
+        assert_eq!(image_decode_weight_mib(1024, 1024), 4);
+        assert_eq!(image_decode_weight_mib(4096, 4096), 64);
+        assert_eq!(image_decode_weight_mib(8192, 8192), 256);
+        assert_eq!(image_decode_weight_mib(32_768, 32_768), 256);
+    }
 
     #[test]
     fn anr_e_ui_refresh_mask_normalize_drops_covered_surfaces() {
@@ -47222,6 +47868,43 @@ mod tests {
     }
 
     #[test]
+    fn ui_stall_watchdog_reports_once_then_throttles() {
+        // Under threshold: no report.
+        assert!(!ui_stall_should_report(3_000, true, None));
+        // Past threshold, first report.
+        assert!(ui_stall_should_report(3_001, true, None));
+        // Repeat throttled inside the window, allowed after.
+        assert!(!ui_stall_should_report(9_000, true, Some(7_999)));
+        assert!(ui_stall_should_report(11_000, true, Some(8_000)));
+        // Backgrounded loop pause is not a freeze.
+        assert!(!ui_stall_should_report(60_000, false, None));
+    }
+
+    #[test]
+    fn crash_log_counts_kinds_not_payload_words() {
+        let text = "\
+100 [main ThreadId(1)] breadcrumb startup
+200 [main ThreadId(1)] panic at src/lib.rs:1: ui-stall happened
+300 [anr-watchdog ThreadId(2)] ui-stall ms=4500 last=startup age-ms=10
+400 [anr-watchdog ThreadId(2)] ui-stall-recovered ms=6000 last=startup age-ms=20
+500 [main ThreadId(1)] breadcrumb panic-button-tap
+";
+        assert_eq!(crash_log_counts(text), (1, 1));
+        assert_eq!(crash_log_counts(""), (0, 0));
+        assert_eq!(crash_log_last_lines(text, 2).lines().count(), 2);
+        assert_eq!(crash_log_last_lines("", 40), "");
+    }
+
+    #[test]
+    fn crash_log_rotation_keeps_one_generation() {
+        let path = Path::new("/data/crash.log");
+        assert_eq!(
+            crash_log_rotated_path(path),
+            PathBuf::from("/data/crash.log.1")
+        );
+    }
+
+    #[test]
     fn diag_stamp_heads_disabled_status_with_contact_r3() {
         let disabled = dht_status_disabled();
         assert!(disabled.starts_with(&diag_stamp()), "{disabled}");
@@ -47709,7 +48392,7 @@ mod tests {
             handshake_inflight: Mutex::new(HashMap::new()),
             peer_typing: Mutex::new(HashMap::new()),
             seen_book: Mutex::new(SeenBook::new()),
-            contact_book: Mutex::new(aether_messaging::contact::ContactBook::new()),
+            contact_book: RecoveringMutex::new(aether_messaging::contact::ContactBook::new()),
             inbound_trust_cache: std::sync::Arc::new(aether_p2p::InboundTrustCache::new()), // slice2
             socket_presence: Mutex::new(HashMap::new()), // slice2
             presence_tracker: Mutex::new(aether_messaging::presence::PresenceTracker::new()),

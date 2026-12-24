@@ -278,6 +278,16 @@ impl ContactBook {
         self.entries.get(peer_id).map(|e| e.state)
     }
 
+    /// Every (peer id, state) pair, sorted by peer id.
+    /// Full-snapshot readers (trust derivation for a whole
+    /// list) take the states in one pass under one lock
+    /// instead of re-locking the book per row.
+    pub fn states(&self) -> impl Iterator<Item = (&str, ContactState)> {
+        self.entries
+            .iter()
+            .map(|(peer_id, entry)| (peer_id.as_str(), entry.state))
+    }
+
     /// Every book key, sorted (the map is a `BTreeMap`).
     /// The app scans these for alias keys of one canonical
     /// identity when an entry was ingested under a device id

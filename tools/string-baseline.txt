@@ -310,6 +310,12 @@ cover-off
 cover-standard
 cover-traffic
 cover-traffic-note
+crash-log-clear
+crash-log-clear-confirm
+crash-log-empty
+crash-log-heading
+crash-log-note
+crash-log-refresh
 create-channel
 create-group
 create-group-heading

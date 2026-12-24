@@ -591,6 +591,14 @@ pub struct Store {
     /// Bumped after every successful contact write/delete
     /// and backup restore (see [`Store::contacts_generation`]).
     contacts_generation: AtomicU64,
+    /// Process-unique id of this open instance (see
+    /// [`Store::instance_id`]): cache keys pair it with a
+    /// generation so a reopened store at the same path can
+    /// never alias the previous instance's cached blobs.
+    instance_id: u64,
+    /// Bumped after every successful app-state write and
+    /// backup restore (see [`Store::app_state_generation`]).
+    app_state_generation: AtomicU64,
 }
 
 impl Drop for Store {
@@ -714,11 +722,14 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
+        static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
         let store = Self {
             db,
             key: std::sync::RwLock::new(**key),
             path,
             contacts_generation: AtomicU64::new(0),
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            app_state_generation: AtomicU64::new(0),
         };
         store.init_tables()?;
         Ok(store)
@@ -967,15 +978,56 @@ impl Store {
         value: &T,
         store_key: &[u8; 32],
     ) -> Result<()> {
-        let json = Zeroizing::new(serde_json::to_vec(value)?);
-        let mut aad = table.name().as_bytes().to_vec();
-        aad.push(b':');
-        aad.extend_from_slice(key.as_bytes());
-        let ciphertext = encrypt(store_key, &json, &aad)?;
+        let ciphertext = Self::encrypt_value(table, key, value, store_key)?;
         let txn = self.db.begin_write()?;
         {
             let mut t = txn.open_table(table)?;
             t.insert(key, ciphertext.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn encrypt_value<T: Serialize>(
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        value: &T,
+        store_key: &[u8; 32],
+    ) -> Result<Vec<u8>> {
+        let json = Zeroizing::new(serde_json::to_vec(value)?);
+        let mut aad = table.name().as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(key.as_bytes());
+        encrypt(store_key, &json, &aad)
+    }
+
+    /// Write many values to one table in ONE write
+    /// transaction (one fsync'd commit instead of one per
+    /// row — redb's default commit fsyncs, so the accept /
+    /// keeper chains' serial puts each paid a full commit).
+    /// All-or-nothing: a serialise/encrypt error writes
+    /// nothing, and the batch is atomic across a crash.
+    /// Encryption happens before the transaction opens, so
+    /// the single-writer lock is held only for the inserts.
+    fn put_many<T: Serialize>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        entries: &[(String, &T)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let guard = self.lock_key();
+        let mut rows = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            rows.push((key, Self::encrypt_value(table, key, value, &guard)?));
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(table)?;
+            for (key, ciphertext) in &rows {
+                t.insert(key.as_str(), ciphertext.as_slice())?;
+            }
         }
         txn.commit()?;
         Ok(())
@@ -1743,6 +1795,39 @@ impl Store {
 
     fn bump_contacts_generation(&self) {
         self.contacts_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Process-unique id of this open store instance.
+    /// In-memory caches of store blobs key on
+    /// `(instance_id, generation)`: generations restart at
+    /// zero on reopen, so the instance id is what stops a
+    /// reopened store at the same path (logout, restore,
+    /// tests) from serving the previous instance's cache.
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Monotonic counter of app-state mutations through
+    /// this store instance: every successful
+    /// [`Store::put_app_state`],
+    /// [`Store::put_app_state_batch`] (once per batch, not
+    /// per blob), [`Store::import_all_tables`] and
+    /// [`Store::import_backup_rows`] bumps it. A cache of
+    /// one app-state blob (the accept-resend schedule)
+    /// captures it before reading and only reuses its entry
+    /// while it is unchanged, so any other writer — a
+    /// direct put of the same key, a restore — invalidates
+    /// it instead of being overwritten by a stale copy.
+    /// Process-local by design, like
+    /// [`Store::contacts_generation`].
+    #[must_use]
+    pub fn app_state_generation(&self) -> u64 {
+        self.app_state_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_app_state_generation(&self) {
+        self.app_state_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Get a contact by peer id.
@@ -3228,7 +3313,39 @@ impl Store {
     /// Returns an error if the value cannot be serialised or
     /// written.
     pub fn put_app_state<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
-        self.put(APP_STATE, key, value)
+        self.put(APP_STATE, key, value)?;
+        self.bump_app_state_generation();
+        Ok(())
+    }
+
+    /// Store several app-state blobs in one write
+    /// transaction / one commit. Callers that persist a
+    /// set of books together (mailbox sender books, accept
+    /// chain) previously paid one fsync'd commit per blob
+    /// and could crash between blobs, leaving the set
+    /// inconsistent; the batch is atomic. Values are
+    /// `serde_json::Value` so heterogeneous book types can
+    /// share one call (`serde_json::to_value(&book)?`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a value cannot be serialised or
+    /// the batch cannot be written; nothing is written on
+    /// error.
+    pub fn put_app_state_batch(&self, entries: &[(&str, serde_json::Value)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let owned: Vec<(String, &serde_json::Value)> = entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value))
+            .collect();
+        self.put_many(APP_STATE, &owned)?;
+        // One bump for the whole batch: caches captured
+        // before it invalidate once, and a cache updated
+        // from the batch tags the post-batch generation.
+        self.bump_app_state_generation();
+        Ok(())
     }
 
     /// Load one app-layer state blob stored by
@@ -3268,16 +3385,22 @@ impl Store {
         self.put(DAG_COMMITS, &key, record)
     }
 
-    /// Store many DAG commits. Each row is its own encrypted
-    /// write; callers pass only commits not already persisted.
+    /// Store many DAG commits in one write transaction /
+    /// one commit; callers pass only commits not already
+    /// persisted.
     ///
     /// # Errors
-    /// Returns an error on a bad id or a write failure.
+    /// Returns an error on a bad id or a write failure;
+    /// nothing is written on error.
     pub fn put_dag_commits(&self, records: &[DagCommitRecord]) -> Result<()> {
+        let mut entries = Vec::with_capacity(records.len());
         for record in records {
-            self.put_dag_commit(record)?;
+            entries.push((
+                Self::dag_key(&record.conversation_id, &record.commit_id)?,
+                record,
+            ));
         }
-        Ok(())
+        self.put_many(DAG_COMMITS, &entries)
     }
 
     /// One DAG commit by id, if held.
@@ -3338,9 +3461,17 @@ impl Store {
     /// Returns an error on a bad id or a write failure.
     pub fn delete_dag_conversation(&self, conversation_id: &str) -> Result<usize> {
         let records = self.list_dag_commits(conversation_id)?;
-        for record in &records {
-            self.delete_dag_commit(conversation_id, &record.commit_id)?;
+        // One transaction for the whole conversation, not
+        // one fsync'd commit per commit row.
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(DAG_COMMITS)?;
+            for record in &records {
+                let key = Self::dag_key(conversation_id, &record.commit_id)?;
+                t.remove(key.as_str())?;
+            }
         }
+        txn.commit()?;
         Ok(records.len())
     }
 
@@ -3567,7 +3698,9 @@ impl Store {
         // A restore can replace every contact (verified
         // flags and names included) without going through
         // `put_contact`: bump so contact-keyed caches drop.
+        // App-state blobs are replaced the same way.
         self.bump_contacts_generation();
+        self.bump_app_state_generation();
         Ok(written)
     }
 
@@ -3694,9 +3827,11 @@ impl Store {
         let written = writer.written;
         txn.commit().map_err(crate::StoreError::from)?;
         // Streaming restore, same rule as
-        // `import_all_tables`: contacts may have been
-        // replaced wholesale, so contact-keyed caches drop.
+        // `import_all_tables`: contacts and app-state blobs
+        // may have been replaced wholesale, so both cache
+        // generations drop.
         self.bump_contacts_generation();
+        self.bump_app_state_generation();
         Ok(written)
     }
 }
@@ -4065,6 +4200,50 @@ mod tests {
             .import_backup_rows::<()>(true, |_writer| Ok(()))
             .unwrap();
         assert_eq!(store.contacts_generation(), start + 5);
+    }
+
+    #[test]
+    fn app_state_batch_round_trips_and_empty_is_noop() {
+        let (_dir, path) = temp_db("app-state-batch");
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
+        let start = store.app_state_generation();
+        store.put_app_state_batch(&[]).unwrap();
+        assert_eq!(
+            store.app_state_generation(),
+            start,
+            "empty batch writes nothing and must not invalidate caches"
+        );
+        store
+            .put_app_state_batch(&[
+                ("book_a", serde_json::json!({"n": 1})),
+                ("book_b", serde_json::json!(["x", "y"])),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.app_state_generation(),
+            start + 1,
+            "one bump per batch, not per blob"
+        );
+        let a: serde_json::Value = store.get_app_state("book_a").unwrap().unwrap();
+        assert_eq!(a, serde_json::json!({"n": 1}));
+        let b: Vec<String> = store.get_app_state("book_b").unwrap().unwrap();
+        assert_eq!(b, vec!["x".to_string(), "y".to_string()]);
+        // Batch overwrite replaces, single-put reads see it.
+        store
+            .put_app_state_batch(&[("book_a", serde_json::json!({"n": 2}))])
+            .unwrap();
+        let a: serde_json::Value = store.get_app_state("book_a").unwrap().unwrap();
+        assert_eq!(a, serde_json::json!({"n": 2}));
+        // Single puts bump too, and a reopened store is a
+        // new instance: cache keys must not alias.
+        store
+            .put_app_state("book_a", &serde_json::json!({"n": 3}))
+            .unwrap();
+        assert_eq!(store.app_state_generation(), start + 3);
+        let instance = store.instance_id();
+        drop(store);
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
+        assert_ne!(reopened.instance_id(), instance);
     }
 
     #[test]

@@ -230,6 +230,72 @@ pub fn apply_orientation_rgba(
     )
 }
 
+/// Owned-buffer variant of [`apply_orientation_rgba`]:
+/// identity/malformed input returns the same allocation
+/// (no copy — the common upright-photo path), same-size
+/// orientations (2/3/4: mirrors, 180) transform in place,
+/// and only the dimension-swapping orientations (5..=8)
+/// allocate the transposed output. Callers that already
+/// own the decoded pixels (thumbnail/viewer/gallery/
+/// export) use this instead of copying the frame just to
+/// discover it was upright.
+#[must_use]
+pub fn apply_orientation_rgba_owned(
+    mut rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    orientation: u8,
+) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (width as usize, height as usize);
+    if !(2..=8).contains(&orientation) || w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return (rgba, width, height);
+    }
+    // Match the borrowed variant: trailing bytes beyond
+    // the frame are dropped by a real transform.
+    rgba.truncate(w * h * 4);
+    match orientation {
+        2 => {
+            // Mirror horizontal: swap pixels across the
+            // vertical axis, row by row.
+            for y in 0..h {
+                let row = y * w * 4;
+                for x in 0..w / 2 {
+                    let (a, b) = (row + x * 4, row + (w - 1 - x) * 4);
+                    for i in 0..4 {
+                        rgba.swap(a + i, b + i);
+                    }
+                }
+            }
+            (rgba, width, height)
+        }
+        3 => {
+            // Rotate 180: reverse pixel order in place.
+            let pixels = w * h;
+            for i in 0..pixels / 2 {
+                let (a, b) = (i * 4, (pixels - 1 - i) * 4);
+                for j in 0..4 {
+                    rgba.swap(a + j, b + j);
+                }
+            }
+            (rgba, width, height)
+        }
+        4 => {
+            // Mirror vertical: swap whole rows.
+            let row_len = w * 4;
+            for y in 0..h / 2 {
+                let (a, b) = (y * row_len, (h - 1 - y) * row_len);
+                for i in 0..row_len {
+                    rgba.swap(a + i, b + i);
+                }
+            }
+            (rgba, width, height)
+        }
+        // 5..=8 swap width/height: one transposed output
+        // allocation, exactly like the borrowed variant.
+        _ => apply_orientation_rgba(&rgba, width, height, orientation),
+    }
+}
+
 /// Rotate an RGBA frame clockwise by 0/90/180/270 degrees
 /// (video `tkhd` / extractor rotation). Other values and
 /// malformed buffers pass through unchanged.
@@ -359,5 +425,34 @@ mod tests {
         // Identity / malformed pass through.
         assert_eq!(apply_orientation_rgba(&rgba, 2, 1, 1).0, rgba);
         assert_eq!(rotate_rgba_degrees(&rgba, 2, 1, 45).0, rgba);
+    }
+
+    #[test]
+    fn owned_orientation_matches_borrowed_without_identity_copy() {
+        // 3x2 frame, distinct pixels (odd width exercises
+        // the centre column/row of the in-place flips).
+        let rgba: Vec<u8> = (0..24).collect();
+        for orientation in 1..=8u8 {
+            let expected = apply_orientation_rgba(&rgba, 3, 2, orientation);
+            let owned = apply_orientation_rgba_owned(rgba.clone(), 3, 2, orientation);
+            assert_eq!(owned, expected, "orientation {orientation}");
+        }
+        // Identity and malformed input keep the allocation.
+        let buffer = rgba.clone();
+        let ptr = buffer.as_ptr();
+        let (out, w, h) = apply_orientation_rgba_owned(buffer, 3, 2, 1);
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(out.as_ptr(), ptr);
+        let short = vec![1u8, 2, 3];
+        let ptr = short.as_ptr();
+        let (out, _, _) = apply_orientation_rgba_owned(short, 3, 2, 6);
+        assert_eq!(out.as_ptr(), ptr);
+        // Same-size transforms also stay in the allocation.
+        for orientation in [2u8, 3, 4] {
+            let buffer = rgba.clone();
+            let ptr = buffer.as_ptr();
+            let (out, _, _) = apply_orientation_rgba_owned(buffer, 3, 2, orientation);
+            assert_eq!(out.as_ptr(), ptr, "orientation {orientation}");
+        }
     }
 }
