@@ -3445,7 +3445,8 @@ async fn drive_pending_deposits(
             && !is_blocked(state, &deposit.peer_id);
         let recreation_due = deposit.expires_millis <= now
             || active_since.is_none_or(|since| deposit_recreation_due(since, now));
-        if glare_eligible && recreation_due {
+        let accept_missing = book_state == Some(ContactState::Accepted) && !deposit.carries_accept;
+        if glare_eligible && (recreation_due || accept_missing) {
             glare_recreate.push(deposit.clone());
             // Release the aged claim so recreation can
             // claim fresh; the persisted marker stays.
@@ -3467,9 +3468,6 @@ async fn drive_pending_deposits(
             && !deposit.carries_room_redeem
             && crate::ephemeral_room_app::pending_redeem_frame_json(state, &deposit.peer_id)
                 .is_some();
-        let accept_missing = book_state == Some(ContactState::Accepted)
-            && !deposit.carries_accept
-            && deposit.source_deposit_id_hex.is_empty();
         let live = deposit.expires_millis > now
             && !redeem_missing
             && !accept_missing
