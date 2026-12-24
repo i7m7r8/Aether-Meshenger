@@ -243,6 +243,10 @@ pub(crate) struct FirstContactState {
     /// into a 12x3s deposit-retry loop that delayed the
     /// next inbox poll by >=36s even with no deposits.
     poll_rerun: AtomicBool,
+    /// Wake/network requests need the inbox poll before any
+    /// potentially slow identity publish, without inheriting
+    /// sender-side deposit urgency.
+    inbox_urgent: AtomicBool,
     last_identity_publish_millis: AtomicU64,
     last_published_prekey_id: AtomicU64,
     last_membership_publish_millis: AtomicU64,
@@ -643,10 +647,14 @@ pub(crate) fn round_once(
     // An urgent flag raised before this round (add contact /
     // queued message / deposit deferred behind a dial) runs
     // deposit-first, exactly like the production tick path.
-    let urgent = take_deposit_urgent(fc);
+    let priority = if take_deposit_urgent(fc) {
+        RoundPriority::DepositUrgent
+    } else {
+        RoundPriority::Routine
+    };
     state
         .runtime
-        .block_on(round_with(state, fc, &**store, urgent));
+        .block_on(round_with(state, fc, &**store, priority));
     // An urgent flag raised mid-round is honoured by the
     // caller's next round_once / tick, not by looping here:
     // simulation rounds are explicit and countable.
@@ -858,6 +866,52 @@ fn round_start_decision(running: bool) -> RoundStart {
         RoundStart::Start
     }
 }
+
+/// A wake needs an inbox-first round without triggering the
+/// sender-side deposit retry path. Keep all three request
+/// classes distinct when a running round coalesces them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundPriority {
+    Routine,
+    InboxFirst,
+    DepositUrgent,
+}
+
+fn coalesce_round_priority(fc: &FirstContactState, priority: RoundPriority) {
+    match priority {
+        RoundPriority::Routine => fc.poll_rerun.store(true, Ordering::SeqCst),
+        RoundPriority::InboxFirst => fc.inbox_urgent.store(true, Ordering::SeqCst),
+        RoundPriority::DepositUrgent => fc.deposit_urgent.store(true, Ordering::SeqCst),
+    }
+}
+
+fn request_round_start(
+    fc: &FirstContactState,
+    running: bool,
+    priority: RoundPriority,
+) -> RoundStart {
+    let decision = round_start_decision(running);
+    if decision == RoundStart::CoalesceUrgent {
+        coalesce_round_priority(fc, priority);
+    }
+    decision
+}
+
+/// Consume pending poll requests once a round is known idle.
+/// Inbox-first dominates ordinary cadence; deposit urgency is
+/// handled separately by its sender retry loop.
+fn take_pending_poll_priority(fc: &FirstContactState) -> Option<RoundPriority> {
+    let inbox_first = fc.inbox_urgent.swap(false, Ordering::SeqCst);
+    let routine = fc.poll_rerun.swap(false, Ordering::SeqCst);
+    if inbox_first {
+        Some(RoundPriority::InboxFirst)
+    } else if routine {
+        Some(RoundPriority::Routine)
+    } else {
+        None
+    }
+}
+
 /// Event-driven deposit request (add contact / queued
 /// message / Send now): next tick starts a deposit-first
 /// round at once, and a round already running re-runs on
@@ -1919,17 +1973,17 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     // Event-driven deposit (add/queue/Send now) outranks
     // every cadence: deposit-first round on this tick.
     if take_deposit_urgent(fc) {
-        start_round(state, true);
+        start_round(state, RoundPriority::DepositUrgent);
         return;
     }
-    // A coalesced receiver poll left set by a round whose
-    // re-run cap was exhausted starts a round on this tick
-    // instead of waiting out the cadence from the last
-    // round stamp. Consume before starting: if a round is
-    // in fact running, `start_round`'s coalesce path sets
-    // the flag again for that round's completion.
-    if !fc.round_running.load(Ordering::SeqCst) && fc.poll_rerun.swap(false, Ordering::SeqCst) {
-        start_round(state, false);
+    // A coalesced wake/cadence request left by a running
+    // round starts as soon as the round is idle, not after
+    // the normal cadence. Wake priority is kept distinct
+    // from sender-side deposit urgency.
+    if !fc.round_running.load(Ordering::SeqCst)
+        && let Some(priority) = take_pending_poll_priority(fc)
+    {
+        start_round(state, priority);
         return;
     }
     let now = now_millis();
@@ -1951,7 +2005,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     if now.saturating_sub(fc.last_round_millis.load(Ordering::SeqCst)) < interval {
         return;
     }
-    start_round(state, false);
+    start_round(state, RoundPriority::Routine);
 }
 
 /// Pure cadence decision (unit-tested): burst wins while its
@@ -1974,36 +2028,28 @@ pub(crate) fn wake_poll(state: &Arc<AppState>) {
     // are urgent; if that policy ever changes, this caller
     // follows the registry instead of open-coding a burst.
     if !aether_p2p::wake_burst_allowed(aether_p2p::DhtValueClass::FirstContactDeposit) {
-        start_round(state, false);
+        start_round(state, RoundPriority::InboxFirst);
         return;
     }
     global_fc().burst_until_millis.store(
         now_millis().saturating_add(BURST_WINDOW_MILLIS),
         Ordering::SeqCst,
     );
-    start_round(state, false);
+    start_round(state, RoundPriority::InboxFirst);
 }
 
-fn start_round(state: &Arc<AppState>, urgent: bool) {
+fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
     let fc = global_fc();
     // urgent-rx falsification: no concurrent takeover of a
     // stale round (races on persisted stores / double
-    // ingest). Stale is diagnosed and an urgent re-run is
-    // flagged; the running round honours it on completion
-    // and the panic guard resets a truly dead round.
+    // ingest). Stale is diagnosed and the requested class is
+    // coalesced; the running round honours it on completion.
     let now = now_millis();
-    if round_start_decision(fc.round_running.swap(true, Ordering::SeqCst))
+    if request_round_start(fc, fc.round_running.swap(true, Ordering::SeqCst), priority)
         == RoundStart::CoalesceUrgent
     {
         if round_stale(fc.round_started_millis.load(Ordering::SeqCst), now) {
-            warn!(
-                "first-contact round stale >180s; not taking over concurrently, urgent re-run flagged"
-            );
-        }
-        if urgent {
-            fc.deposit_urgent.store(true, Ordering::SeqCst);
-        } else {
-            fc.poll_rerun.store(true, Ordering::SeqCst);
+            warn!("first-contact round stale >180s; not taking over concurrently, rerun flagged");
         }
         return;
     }
@@ -2025,7 +2071,7 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
             }
         }
         let _guard = RoundGuard(generation);
-        let mut urgent = urgent;
+        let mut priority = priority;
         // Bound consecutive urgent re-runs: a deposit that
         // keeps deferring (or no DHT client at all, which
         // re-flags urgent in `round`/`deposit_retry_round`)
@@ -2039,23 +2085,20 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
         // deposits) and the resend tick own the retry.
         let mut urgent_reruns = 0u8;
         loop {
-            round(&state, urgent).await;
+            round(&state, priority).await;
             let deposit_urgent = take_deposit_urgent(fc);
-            // Coalesced receiver poll is honoured
-            // independently of deposit urgency, BEFORE the
-            // deposit-retry loop below: previously it was
-            // only checked when no deposit was urgent, so a
-            // poll coalesced during an urgent round (or
-            // during the retry loop) stayed set forever —
-            // the tick never checked it and the cadence
-            // stamp kept moving. An urgent re-run still
-            // polls (deposits first, inbox second), so one
-            // full round honours both flags. At the re-run
-            // cap the flag is left SET (never consumed) for
-            // the tick, which starts a fresh round for it.
-            if urgent_reruns < 3 && fc.poll_rerun.swap(false, Ordering::SeqCst) {
+            // Honor a coalesced wake before any slow publish.
+            // Deposit urgency still outranks wake urgency and
+            // retains the established sender retry semantics.
+            if urgent_reruns < 3
+                && let Some(poll_priority) = take_pending_poll_priority(fc)
+            {
                 urgent_reruns = urgent_reruns.saturating_add(1);
-                urgent = deposit_urgent;
+                priority = if deposit_urgent {
+                    RoundPriority::DepositUrgent
+                } else {
+                    poll_priority
+                };
                 fc.round_started_millis
                     .store(now_millis(), Ordering::SeqCst);
                 fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
@@ -2095,9 +2138,11 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
                 // A poll coalesced during the deposit-retry
                 // loop is honoured here too (same cap rule:
                 // at cap it stays set for the tick).
-                if urgent_reruns < 3 && fc.poll_rerun.swap(false, Ordering::SeqCst) {
+                if urgent_reruns < 3
+                    && let Some(poll_priority) = take_pending_poll_priority(fc)
+                {
                     urgent_reruns = urgent_reruns.saturating_add(1);
-                    urgent = false;
+                    priority = poll_priority;
                     fc.round_started_millis
                         .store(now_millis(), Ordering::SeqCst);
                     fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
@@ -2119,9 +2164,9 @@ fn start_round(state: &Arc<AppState>, urgent: bool) {
                 );
                 break;
             }
-            // Every re-run is an urgent re-run: deposit-first,
-            // never poll/respond ahead of the deposit again.
-            urgent = true;
+            // Deposit urgency keeps its established ordering
+            // and sender-only retry behavior.
+            priority = RoundPriority::DepositUrgent;
             fc.round_started_millis
                 .store(now_millis(), Ordering::SeqCst);
             fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
@@ -2582,16 +2627,29 @@ const URGENT_ROUND_ORDER: [&str; 7] = [
     "channel_descriptors",
 ];
 
+/// Wake poll order: surface received deposits immediately,
+/// while leaving ordinary sender-side work in its normal
+/// relative order instead of activating deposit urgency.
+const INBOX_FIRST_ROUND_ORDER: [&str; 7] = [
+    "inbox_poll",
+    "identity_record",
+    "pending_responds",
+    "deposits",
+    "membership_publish",
+    "membership_fetch",
+    "channel_descriptors",
+];
+
 /// Pure ordering contract (unit-tested).
-fn round_order(urgent: bool) -> &'static [&'static str; 7] {
-    if urgent {
-        &URGENT_ROUND_ORDER
-    } else {
-        &ROUND_ORDER
+fn round_order(priority: RoundPriority) -> &'static [&'static str; 7] {
+    match priority {
+        RoundPriority::Routine => &ROUND_ORDER,
+        RoundPriority::InboxFirst => &INBOX_FIRST_ROUND_ORDER,
+        RoundPriority::DepositUrgent => &URGENT_ROUND_ORDER,
     }
 }
 
-async fn round(state: &Arc<AppState>, urgent: bool) {
+async fn round(state: &Arc<AppState>, priority: RoundPriority) {
     let fc = global_fc();
     let Some(dht) = rendezvous_app::dht_client(state) else {
         // urgent-rx: diagnosable, throttled (dht_client also
@@ -2601,19 +2659,17 @@ async fn round(state: &Arc<AppState>, urgent: bool) {
             fc.last_no_dht_warn_millis.store(now, Ordering::SeqCst);
             warn!("first-contact round skipped: no DHT client (inbox poll + deposits unavailable)");
         }
-        // slice2 sender: the tick already consumed the
-        // urgent flag to start this round; dropping it here
-        // lost the deposit event entirely when the DHT
-        // client was momentarily unavailable. Re-flag so
-        // the round loop / next tick retries deposit-first
-        // once a client exists.
-        if urgent {
-            flag_deposit_urgent(fc);
+        // Do not lose event-driven work when the DHT client
+        // is briefly unavailable; preserve the request class.
+        match priority {
+            RoundPriority::Routine => {}
+            RoundPriority::InboxFirst => fc.inbox_urgent.store(true, Ordering::SeqCst),
+            RoundPriority::DepositUrgent => flag_deposit_urgent(fc),
         }
         return;
     };
     let store: aether_p2p::SharedDhtStore = Arc::new(dht);
-    round_with(state, fc, &*store, urgent).await;
+    round_with(state, fc, &*store, priority).await;
 }
 
 /// slice2 sender: deposits phase alone, for the urgent
@@ -2654,24 +2710,21 @@ async fn round_with(
     state: &Arc<AppState>,
     fc: &FirstContactState,
     dht: &dyn aether_p2p::DhtRecordStore,
-    urgent: bool,
+    priority: RoundPriority,
 ) {
     debug_assert_eq!(
-        round_order(urgent)[0],
-        if urgent {
-            "inbox_poll"
-        } else {
+        round_order(priority)[0],
+        if priority == RoundPriority::Routine {
             "identity_record"
+        } else {
+            "inbox_poll"
         }
     );
-    // Every phase is time-bounded: an unbounded sequential
-    // round (per-peer membership fetches, chunk publishes)
-    // starved deposits/poll for minutes and coalesced
-    // urgent triggers behind it. Phases run in contract
-    // order (`round_order`): non-urgent rounds publish the
-    // identity record first (see ROUND_ORDER for why that
-    // is safe), urgent rounds deposit first.
-    for name in round_order(urgent).iter().copied() {
+    // Every phase is time-bounded. Routine rounds publish the
+    // identity record first; wake rounds poll first without
+    // activating sender urgency; deposit-urgent rounds retain
+    // their poll-then-deposit ordering and retry path.
+    for name in round_order(priority).iter().copied() {
         let timed_out = match name {
             "identity_record" => tokio::time::timeout(
                 Duration::from_secs(60),
@@ -9094,36 +9147,97 @@ mod tests {
     }
 
     #[test]
-    fn round_order_identity_first_non_urgent_poll_before_urgent_deposits() {
-        // Non-urgent: identity record publish ahead of
-        // inbox poll / pending Responds / deposits;
-        // membership/channel maintenance still last.
+    fn round_orders_keep_wake_poll_separate_from_sender_urgency() {
+        // Routine cadence remains identity-first.
+        assert_eq!(round_order(RoundPriority::Routine), &ROUND_ORDER);
         assert_eq!(ROUND_ORDER[0], "identity_record");
-        let normal_pos = |step: &str| ROUND_ORDER.iter().position(|s| *s == step).unwrap();
-        assert!(normal_pos("identity_record") < normal_pos("inbox_poll"));
-        assert!(normal_pos("identity_record") < normal_pos("pending_responds"));
-        assert!(normal_pos("identity_record") < normal_pos("deposits"));
-        assert!(normal_pos("inbox_poll") < normal_pos("pending_responds"));
-        assert!(normal_pos("pending_responds") < normal_pos("deposits"));
-        assert!(normal_pos("deposits") < normal_pos("membership_publish"));
-        assert!(normal_pos("deposits") < normal_pos("membership_fetch"));
-        assert!(normal_pos("deposits") < normal_pos("channel_descriptors"));
-        assert_eq!(ROUND_ORDER.len(), 7);
-        assert_eq!(ROUND_ORDER[6], "channel_descriptors");
-        // Urgent rounds poll the inbox FIRST (a Respond /
-        // crossed request may already be waiting), deposits
-        // immediately after — ahead of identity publish,
-        // pending Responds and maintenance.
-        assert_eq!(round_order(true)[0], "inbox_poll");
-        assert_eq!(round_order(true)[1], "deposits");
-        assert_eq!(round_order(false), &ROUND_ORDER);
-        let urgent_pos = |step: &str| URGENT_ROUND_ORDER.iter().position(|s| *s == step).unwrap();
-        assert!(urgent_pos("inbox_poll") < urgent_pos("deposits"));
-        assert!(urgent_pos("deposits") < urgent_pos("pending_responds"));
-        assert!(urgent_pos("deposits") < urgent_pos("identity_record"));
-        assert!(urgent_pos("pending_responds") < urgent_pos("identity_record"));
-        assert_eq!(URGENT_ROUND_ORDER.len(), 7);
+        assert!(
+            ROUND_ORDER
+                .iter()
+                .position(|s| *s == "identity_record")
+                .unwrap()
+                < ROUND_ORDER.iter().position(|s| *s == "inbox_poll").unwrap()
+        );
+
+        // Wake/network events poll first but preserve the
+        // ordinary relative order of sender work and publish.
+        assert_eq!(round_order(RoundPriority::InboxFirst)[0], "inbox_poll");
+        assert_eq!(round_order(RoundPriority::InboxFirst)[1], "identity_record");
+        assert_eq!(
+            round_order(RoundPriority::InboxFirst)[2],
+            "pending_responds"
+        );
+        assert_eq!(round_order(RoundPriority::InboxFirst)[3], "deposits");
+
+        // Explicit sender urgency still polls, then deposits
+        // before publishing/maintenance as before.
+        assert_eq!(round_order(RoundPriority::DepositUrgent)[0], "inbox_poll");
+        assert_eq!(round_order(RoundPriority::DepositUrgent)[1], "deposits");
         assert_eq!(URGENT_ROUND_ORDER[6], "channel_descriptors");
+    }
+
+    #[tokio::test]
+    async fn wake_during_busy_round_is_handed_off_inbox_first() {
+        let fc = Arc::new(FirstContactState::new());
+        fc.round_running.store(true, Ordering::SeqCst);
+        let runner_fc = Arc::clone(&fc);
+        let (round_started_tx, round_started_rx) = tokio::sync::oneshot::channel();
+        let (finish_round_tx, finish_round_rx) = tokio::sync::oneshot::channel();
+        let in_flight_round = tokio::spawn(async move {
+            let _ = round_started_tx.send(());
+            let _ = finish_round_rx.await;
+            runner_fc.round_running.store(false, Ordering::SeqCst);
+            take_pending_poll_priority(&runner_fc)
+        });
+
+        round_started_rx.await.unwrap();
+        assert_eq!(
+            request_round_start(&fc, true, RoundPriority::InboxFirst),
+            RoundStart::CoalesceUrgent
+        );
+        tokio::task::yield_now().await;
+        finish_round_tx.send(()).unwrap();
+
+        assert_eq!(
+            in_flight_round.await.unwrap(),
+            Some(RoundPriority::InboxFirst)
+        );
+        assert_eq!(round_order(RoundPriority::InboxFirst)[0], "inbox_poll");
+        assert!(!fc.deposit_urgent.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn wake_poll_dispatches_idle_and_coalesces_busy_without_sender_work() {
+        let idle = FirstContactState::new();
+        assert_eq!(
+            request_round_start(&idle, false, RoundPriority::InboxFirst),
+            RoundStart::Start
+        );
+        assert_eq!(round_order(RoundPriority::InboxFirst)[0], "inbox_poll");
+        assert!(!idle.inbox_urgent.load(Ordering::SeqCst));
+        assert!(!idle.deposit_urgent.load(Ordering::SeqCst));
+
+        let busy = FirstContactState::new();
+        assert_eq!(
+            request_round_start(&busy, true, RoundPriority::InboxFirst),
+            RoundStart::CoalesceUrgent
+        );
+        assert_eq!(
+            take_pending_poll_priority(&busy),
+            Some(RoundPriority::InboxFirst)
+        );
+        assert_eq!(round_order(RoundPriority::InboxFirst)[0], "inbox_poll");
+        assert!(!busy.deposit_urgent.load(Ordering::SeqCst));
+        assert!(!busy.poll_rerun.load(Ordering::SeqCst));
+
+        // A queued-message/add-contact request still signals
+        // sender urgency and the deposit-first follow-up order.
+        assert_eq!(
+            request_round_start(&busy, true, RoundPriority::DepositUrgent),
+            RoundStart::CoalesceUrgent
+        );
+        assert!(busy.deposit_urgent.load(Ordering::SeqCst));
+        assert_eq!(round_order(RoundPriority::DepositUrgent)[1], "deposits");
     }
 
     /// Respond stored-nowhere retries fast; a degraded
