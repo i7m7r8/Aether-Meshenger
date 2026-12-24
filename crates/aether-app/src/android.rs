@@ -3174,6 +3174,7 @@ pub fn export_received_file(path: &Path, mime: &str) -> Result<String, String> {
 /// `content://media/external/downloads` string, used as a
 /// literal so no static field read is needed.
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)]
 fn export_file_via_vm(
     vm: &jni::JavaVM,
     activity_raw: jni::sys::jobject,
@@ -4203,6 +4204,7 @@ fn restore_audio_mode_via_vm(
 /// Turn the loudspeaker route on or off over JNI (see
 /// [`copy_text_to_clipboard_via_vm`] for why this is split out).
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)]
 fn set_speakerphone_via_vm(
     vm: &jni::JavaVM,
     activity_raw: jni::sys::jobject,
@@ -6216,7 +6218,6 @@ pub fn capture_photo_blocking() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "android")]
-#[expect(clippy::too_many_lines)]
 fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf>>, String> {
     let generation = match multi_pick_request_mode(gallery, camera) {
         MultiPickStart::Started(generation) => generation,

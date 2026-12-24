@@ -1296,6 +1296,7 @@ fn carried_request_stale(
         Some((ContactState::PendingOutgoing | ContactState::Accepted, request_id)) => {
             carried_request_id != request_id.to_string()
         }
+        Some((ContactState::Blocked | ContactState::Declined, _)) => true,
         _ => {
             carried_request_id != FRAMELESS_CARRIED_REQUEST
                 && !(carried_request_id.is_empty() && glare_back_deposit)

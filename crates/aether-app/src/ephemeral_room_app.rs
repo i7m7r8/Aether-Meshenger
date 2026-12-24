@@ -863,7 +863,6 @@ fn handle_frame_inner(
             match reason {
                 "room revoked"
                 | "room expired"
-                | "wrong token"
                 | "room already redeemed"
                 | "room consent expired" => RedeemConsumption::TerminalRejected,
                 // "unknown room" (book load/restore race) and
