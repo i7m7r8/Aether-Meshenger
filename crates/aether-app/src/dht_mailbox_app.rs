@@ -1927,12 +1927,16 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
         }
     }
     hits.sort_by_key(|hit| hit.order);
-    if !hits.is_empty() {
-        // Drain before rotating: the burst follow-up
-        // rescans this same window for sibling deposits
-        // (early exit above abandoned their slot reads)
-        // instead of waiting a full rotation cycle. An
-        // empty window keeps the advanced cursor.
+    // Drain before rotating, but rewind each window at
+    // most once consecutively: a persistent hit (gate-
+    // blocked / refused-backoff / busy peer) otherwise
+    // pins the cursor and peers outside the window are
+    // never scanned.
+    static MAILBOX_LAST_REWOUND: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+    if hits.is_empty() {
+        MAILBOX_LAST_REWOUND.store(usize::MAX, Ordering::SeqCst);
+    } else if MAILBOX_LAST_REWOUND.swap(scan_start, Ordering::SeqCst) != scan_start {
         MAILBOX_PEER_CURSOR.store(scan_start, Ordering::SeqCst);
     }
     // Phase 2a: classify in slot order (gates + dedupe,

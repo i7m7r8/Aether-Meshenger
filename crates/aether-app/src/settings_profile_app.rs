@@ -381,7 +381,18 @@ fn cached_avatar(state: &AppState, hash: &str) -> Option<Vec<u8>> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&encoded)
         .ok()?;
-    (aether_crypto::blake3_hex(&bytes) == hash).then_some(bytes)
+    if aether_crypto::blake3_hex(&bytes) != hash || bytes.len() > AVATAR_MAX_BYTES {
+        return None;
+    }
+    // Dimension gate: sender-side 256px cap is not proof —
+    // a peer PNG can declare 30000x30000 in 128 KiB and
+    // Slint would allocate GiB on the UI thread.
+    let (width, height) = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    (width <= AVATAR_MAX_EDGE && height <= AVATAR_MAX_EDGE).then_some(bytes)
 }
 
 /// Cache avatar bytes by hash. Failure is an error: a
@@ -1344,14 +1355,7 @@ fn refresh_profile_ui(app: &AppWindow, state: &AppState) {
     app.set_profile_avatar_image(
         avatar
             .as_deref()
-            .and_then(|bytes| {
-                let format = if bytes.starts_with(b"\x89PNG") {
-                    "png"
-                } else {
-                    "jpg"
-                };
-                slint::Image::load_from_data(bytes, Some(format)).ok()
-            })
+            .and_then(|bytes| crate::load_image_bytes(bytes, None))
             .unwrap_or_default(),
     );
     app.set_account_paused(call_settings(state).account_paused);
@@ -1376,14 +1380,7 @@ pub(crate) fn fill_overlay_profile(app: &AppWindow, state: &AppState, peer: Opti
     app.set_profile_overlay_avatar_image(
         avatar
             .as_deref()
-            .and_then(|bytes| {
-                let format = if bytes.starts_with(b"\x89PNG") {
-                    "png"
-                } else {
-                    "jpg"
-                };
-                slint::Image::load_from_data(bytes, Some(format)).ok()
-            })
+            .and_then(|bytes| crate::load_image_bytes(bytes, None))
             .unwrap_or_default(),
     );
 }

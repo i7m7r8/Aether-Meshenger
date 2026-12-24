@@ -316,7 +316,7 @@ pub(crate) struct FirstContactState {
     /// this boot.
     published_deposits: Mutex<HashSet<String>>,
     /// slice1: verified device lists for fan-out planning.
-    known_memberships: Mutex<HashMap<String, Vec<(String, String)>>>,
+    known_memberships: Mutex<HashMap<String, (u64, Vec<(String, String)>)>>,
     create_attempts: Mutex<HashMap<String, u64>>,
     /// Per-peer stamp of the last missing-fingerprint
     /// re-resolve attempt. Separate ledger from
@@ -962,16 +962,29 @@ fn note_known_membership(
     fc: &FirstContactState,
     peer_id: &str,
     membership: &aether_messaging::device_membership_dht::DeviceMembership,
-) {
-    if let Ok(mut known) = fc.known_memberships.lock() {
-        known.insert(
-            peer_id.to_string(),
-            membership
-                .devices
-                .iter()
-                .map(|d| (d.device_id.clone(), d.fingerprint.clone()))
-                .collect(),
-        );
+) -> bool {
+    let devices: Vec<(String, String)> = membership
+        .devices
+        .iter()
+        .map(|d| (d.device_id.clone(), d.fingerprint.clone()))
+        .collect();
+    let Ok(mut known) = fc.known_memberships.lock() else {
+        return false;
+    };
+    // Seq floor: a replayed older signed membership must
+    // never downgrade the held list (revoked device
+    // resurrection), and equal-seq different set is
+    // equivocation — reject both.
+    match known.get(peer_id) {
+        Some((seq, held))
+            if membership.seq < *seq || (membership.seq == *seq && *held != devices) =>
+        {
+            false
+        }
+        _ => {
+            known.insert(peer_id.to_string(), (membership.seq, devices));
+            true
+        }
     }
 }
 
@@ -3144,9 +3157,10 @@ async fn maybe_fetch_peer_memberships(
             Ok(aether_messaging::device_membership_dht::MembershipFetch::Found(membership)) => {
                 // slice1: cache the verified device list for
                 // first-contact fan-out planning.
-                note_known_membership(fc, &peer_id, &membership);
-                linked_devices_app::apply_dht_membership(state, &membership);
-                fetch_device_announcements(state, fc, dht, &peer_id, &membership, now).await;
+                if note_known_membership(fc, &peer_id, &membership) {
+                    linked_devices_app::apply_dht_membership(state, &membership);
+                    fetch_device_announcements(state, fc, dht, &peer_id, &membership, now).await;
+                }
             }
             Ok(_) => {}
             Err(e) => warn!("device membership fetch for {peer_id} failed: {e}"),
@@ -3211,7 +3225,9 @@ async fn fetch_own_membership(
     .await
     {
         Ok(aether_messaging::device_membership_dht::MembershipFetch::Found(membership)) => {
-            note_known_membership(fc, &primary_id, &membership);
+            if !note_known_membership(fc, &primary_id, &membership) {
+                return;
+            }
             info!(
                 "own membership seq {} discovered ({} devices); fetching sibling announcements",
                 membership.seq,
@@ -4271,10 +4287,9 @@ async fn prelim_membership_discovery(
             )
             .await
     {
-        note_known_membership(fc, peer_id, &membership);
-        // Seed sibling identities/addresses too (verified
-        // announcements), so sessions to them can dial.
-        fetch_device_announcements(state, fc, dht, peer_id, &membership, now).await;
+        if note_known_membership(fc, peer_id, &membership) {
+            fetch_device_announcements(state, fc, dht, peer_id, &membership, now).await;
+        }
     }
     identity_fetch
 }
@@ -4304,12 +4319,15 @@ async fn create_deposits_for_peer(
     // own records (different fingerprints) as before.
     let mut prelim_identity =
         prelim_membership_discovery(state, fc, dht, peer_id, fingerprint, now).await;
-    let mut known_devices: Vec<(String, String)> = fc
+    let (known_seq, mut known_devices): (u64, Vec<(String, String)>) = fc
         .known_memberships
         .lock()
         .ok()
         .and_then(|known| known.get(peer_id).cloned())
         .unwrap_or_default();
+    // Drop devices tombstoned at/after the cached seq.
+    let revoked = linked_devices_app::revoked_device_seqs(state);
+    known_devices.retain(|(id, _)| revoked.get(id).is_none_or(|seq| *seq < known_seq));
     // Session-carried device list (post-contact knowledge):
     // fingerprint from the exchanged identity per device.
     for device_id in linked_devices_app::peer_device_ids(state, peer_id) {

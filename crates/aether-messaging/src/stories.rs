@@ -211,13 +211,13 @@ impl StoryMedia {
             // multi-GB chunked photo story was read whole
             // into RAM on the UI thread before any decode
             // cap applied. 128 MiB matches the viewer cap.
+            use std::io::Read as _;
             const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
             if self.size_bytes > MAX_DECODED_BYTES {
                 return Err(MessagingError::Invalid(
                     "story media too large to decode inline".to_string(),
                 ));
             }
-            use std::io::Read as _;
             let file = std::fs::File::open(path)
                 .map_err(|e| MessagingError::Invalid(format!("story media file: {e}")))?;
             let mut bytes = Vec::new();

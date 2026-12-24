@@ -1784,7 +1784,17 @@ fn refresh_conversation_infos(state: &AppState) -> (bool, Vec<ConversationInfoSy
     let now = now_millis();
     let mut changed = false;
     let mut local_ids = std::collections::BTreeSet::new();
-    if let Ok(groups) = state.store.list_group_records() {
+    // Fail closed: a group-list load error must not read
+    // as "all groups gone" and mass-tombstone every held
+    // conversation info at a fresh stamp.
+    let groups = match state.store.list_group_records() {
+        Ok(groups) => groups,
+        Err(e) => {
+            warn!("group list load failed ({e}); not tombstoning conversation infos");
+            return (false, held.values().cloned().collect());
+        }
+    };
+    {
         for group in groups {
             local_ids.insert(group.id.clone());
             let kind = if group.is_channel { "channel" } else { "group" }.to_string();

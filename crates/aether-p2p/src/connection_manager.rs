@@ -24,6 +24,9 @@ pub const RECONNECT_BASE_MILLIS: u64 = 1_000;
 /// Redial delay ceiling: a dead peer is retried at most
 /// this often by background reconnect, never abandoned.
 pub const RECONNECT_MAX_MILLIS: u64 = 120_000;
+/// Ceiling on backoff armed by a coordinated punch failure
+/// (one punch epoch): punch probes must not max the ladder.
+pub const PUNCH_BACKOFF_CAP_MILLIS: u64 = 10_000;
 /// Peers tracked at once (memory-safety bound only).
 pub const MAX_TRACKED_PEERS: usize = 4_096;
 /// Named channels open per peer at once.
@@ -501,17 +504,53 @@ impl ConnectionManager {
     /// the redial deadline. Stale failures are ignored:
     /// they say nothing about the new network.
     pub fn dial_failed(&mut self, peer: [u8; 32], generation: u64, now_millis: u64) -> Option<u64> {
+        self.dial_failed_inner(peer, generation, now_millis, None)
+    }
+
+    /// Like [`Self::dial_failed`], but delay and ladder
+    /// escalation are capped (punch probes); a longer
+    /// pre-existing real deadline is never shortened.
+    pub fn dial_failed_capped(
+        &mut self,
+        peer: [u8; 32],
+        generation: u64,
+        now_millis: u64,
+        cap_millis: u64,
+    ) -> Option<u64> {
+        self.dial_failed_inner(peer, generation, now_millis, Some(cap_millis))
+    }
+
+    fn dial_failed_inner(
+        &mut self,
+        peer: [u8; 32],
+        generation: u64,
+        now_millis: u64,
+        cap_millis: Option<u64>,
+    ) -> Option<u64> {
         if !self.is_current(generation) {
             return None;
         }
         let link = self.link_mut(peer)?;
-        link.consecutive_failures = link.consecutive_failures.saturating_add(1);
+        let previous_deadline = link.redial_not_before_millis;
+        link.consecutive_failures = match cap_millis {
+            Some(cap) => {
+                let mut ceiling = 1u32;
+                while ceiling < 8 && (RECONNECT_BASE_MILLIS << ceiling) <= cap {
+                    ceiling += 1;
+                }
+                link.consecutive_failures
+                    .saturating_add(1)
+                    .min(ceiling.max(link.consecutive_failures))
+            }
+            None => link.consecutive_failures.saturating_add(1),
+        };
         let shift = link.consecutive_failures.saturating_sub(1).min(7);
-        let base = (RECONNECT_BASE_MILLIS << shift).min(RECONNECT_MAX_MILLIS);
-        // Jitter up to +25% from the peer id: stable per
-        // peer, spread across peers.
+        let base = (RECONNECT_BASE_MILLIS << shift)
+            .min(RECONNECT_MAX_MILLIS)
+            .min(cap_millis.unwrap_or(RECONNECT_MAX_MILLIS));
         let jitter = base / 4 * u64::from(peer[0]) / 255;
-        let deadline = now_millis.saturating_add(base + jitter);
+        let delay = (base + jitter).min(cap_millis.unwrap_or(u64::MAX));
+        let deadline = now_millis.saturating_add(delay).max(previous_deadline);
         link.state = PeerLinkState::Backoff;
         link.redial_not_before_millis = deadline;
         Some(deadline)

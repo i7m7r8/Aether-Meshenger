@@ -33,12 +33,18 @@ pub type ChannelBook = HashMap<String, ChannelState>;
 /// metadata must never block startup).
 #[must_use]
 pub fn load_book(store: &Store) -> ChannelBook {
+    load_book_checked(store).unwrap_or_default()
+}
+
+/// `None` = stored book unreadable/corrupt: mutators must
+/// not save a fresh one-entry book over every channel's
+/// join secret/roster. Readers use [`load_book`].
+fn load_book_checked(store: &Store) -> Option<ChannelBook> {
     match store.get_app_state(APP_STATE_CHANNELS) {
-        Ok(Some(book)) => book,
-        Ok(None) => ChannelBook::new(),
+        Ok(book) => Some(book.unwrap_or_default()),
         Err(e) => {
-            warn!("could not load channel states: {e}");
-            ChannelBook::new()
+            warn!("channel book corrupt ({e}); refusing to overwrite");
+            None
         }
     }
 }
@@ -63,7 +69,9 @@ pub fn register_created(
     join_secret: SecretString,
     created_millis: u64,
 ) {
-    let mut book = load_book(store);
+    let Some(mut book) = load_book_checked(store) else {
+        return;
+    };
     let mut state = ChannelState::new(ChannelMeta {
         channel_id: channel_id.to_string(),
         title: title.to_string(),
@@ -103,8 +111,8 @@ pub fn ensure_registered(
     join_secret: SecretString,
     created_millis: u64,
 ) -> ChannelState {
-    let mut book = load_book(store);
-    if let Some(existing) = book.get(channel_id) {
+    let mut book = load_book_checked(store);
+    if let Some(existing) = book.as_ref().and_then(|b| b.get(channel_id)) {
         return existing.clone();
     }
     let mut state = ChannelState::new(ChannelMeta {
@@ -125,8 +133,10 @@ pub fn ensure_registered(
         state.admins.insert(admin.clone());
         state.subscribers.insert(admin.clone());
     }
-    book.insert(channel_id.to_string(), state.clone());
-    save_book(store, &book);
+    if let Some(book) = &mut book {
+        book.insert(channel_id.to_string(), state.clone());
+        save_book(store, book);
+    }
     state
 }
 
@@ -138,7 +148,9 @@ pub fn update<F: FnOnce(&mut ChannelState) -> bool>(
     channel_id: &str,
     change: F,
 ) -> bool {
-    let mut book = load_book(store);
+    let Some(mut book) = load_book_checked(store) else {
+        return false;
+    };
     let Some(state) = book.get_mut(channel_id) else {
         return false;
     };
@@ -153,7 +165,9 @@ pub fn update<F: FnOnce(&mut ChannelState) -> bool>(
 /// it): join secret, subscriber list and view records go
 /// with it. Returns whether state was held.
 pub fn remove_state(store: &Store, channel_id: &str) -> bool {
-    let mut book = load_book(store);
+    let Some(mut book) = load_book_checked(store) else {
+        return false;
+    };
     let removed = book.remove(channel_id).is_some();
     if removed {
         save_book(store, &book);
@@ -168,8 +182,10 @@ pub fn remove_state(store: &Store, channel_id: &str) -> bool {
 /// channel) is never overwritten by a fetched descriptor.
 /// Returns the stored state.
 pub fn seed_from_descriptor(store: &Store, descriptor: &SignedChannelDescriptor) -> ChannelState {
-    let mut book = load_book(store);
-    if let Some(existing) = book.get(&descriptor.meta.channel_id)
+    let mut book = load_book_checked(store);
+    if let Some(existing) = book
+        .as_ref()
+        .and_then(|b| b.get(&descriptor.meta.channel_id))
         && existing
             .meta
             .as_ref()
@@ -181,7 +197,10 @@ pub fn seed_from_descriptor(store: &Store, descriptor: &SignedChannelDescriptor)
     // Keep any roster facts a previous seed/approval already
     // taught us (subscribers/admins/bans/views); only the
     // meta is refreshed from the verified descriptor.
-    if let Some(existing) = book.get(&descriptor.meta.channel_id) {
+    if let Some(existing) = book
+        .as_ref()
+        .and_then(|b| b.get(&descriptor.meta.channel_id))
+    {
         seeded.admins.extend(existing.admins.iter().cloned());
         seeded
             .subscribers
@@ -192,8 +211,10 @@ pub fn seed_from_descriptor(store: &Store, descriptor: &SignedChannelDescriptor)
             .reported_view_counts
             .clone_from(&existing.reported_view_counts);
     }
-    book.insert(descriptor.meta.channel_id.clone(), seeded.clone());
-    save_book(store, &book);
+    if let Some(book) = &mut book {
+        book.insert(descriptor.meta.channel_id.clone(), seeded.clone());
+        save_book(store, book);
+    }
     seeded
 }
 

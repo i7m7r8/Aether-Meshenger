@@ -17,7 +17,9 @@ use iroh::{
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::connection_manager::{ChannelPurpose, DialDecision, InboundAdmission};
+use crate::connection_manager::{
+    ChannelPurpose, DialDecision, InboundAdmission, PUNCH_BACKOFF_CAP_MILLIS,
+};
 use crate::{
     P2pError, Result,
     dht::{DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, endpoint_data_for},
@@ -67,6 +69,12 @@ fn punch_wait_millis(now_millis: u64, start_millis: u64, window_millis: u64) -> 
     } else {
         None
     }
+}
+
+/// Millis a punch may still wait for the per-peer dial
+/// lock, or `None` at/past window end.
+fn punch_lock_wait_millis(now_millis: u64, deadline_millis: u64) -> Option<u64> {
+    (now_millis < deadline_millis).then(|| deadline_millis - now_millis)
 }
 
 /// How long a user-intent mark keeps background plumbing
@@ -2246,6 +2254,7 @@ impl Node {
             addr,
             crate::endpoints::AddrSource::Invite,
             DialIntent::Speculative,
+            None,
         )
         .await
         .map(drop)
@@ -2290,6 +2299,7 @@ impl Node {
             addr,
             crate::endpoints::AddrSource::Invite,
             DialIntent::Punch,
+            Some(start_millis.saturating_add(window_millis)),
         )
         .await
         .map(drop)
@@ -2322,8 +2332,13 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn connect(&self, addr: EndpointAddr) -> Result<Connection> {
-        self.pooled_connection_inner(addr, crate::endpoints::AddrSource::Invite, DialIntent::User)
-            .await
+        self.pooled_connection_inner(
+            addr,
+            crate::endpoints::AddrSource::Invite,
+            DialIntent::User,
+            None,
+        )
+        .await
     }
 
     /// Background connect: respects reconnect backoff
@@ -2337,6 +2352,7 @@ impl Node {
             addr,
             crate::endpoints::AddrSource::Invite,
             DialIntent::Background,
+            None,
         )
         .await
     }
@@ -3013,7 +3029,8 @@ impl Node {
         source: crate::endpoints::AddrSource,
         intent: DialIntent,
     ) -> Result<Connection> {
-        self.pooled_connection_inner(addr, source, intent).await
+        self.pooled_connection_inner(addr, source, intent, None)
+            .await
     }
 
     async fn pooled_connection_inner(
@@ -3021,6 +3038,7 @@ impl Node {
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
         intent: DialIntent,
+        lock_deadline_millis: Option<u64>,
     ) -> Result<Connection> {
         let speculative = intent.speculative();
         let peer = addr.id;
@@ -3041,12 +3059,41 @@ impl Node {
         // warming never forces.
         let force =
             intent.force() || (intent == DialIntent::Background && self.user_intent_fresh(&peer));
+        // Punch lock-wait deadline: acquiring after window
+        // end would dial late; skip round, no backoff.
+        let locked = match lock_deadline_millis {
+            Some(deadline) => match punch_lock_wait_millis(now_millis(), deadline) {
+                Some(wait) => tokio::time::timeout(Duration::from_millis(wait), lock.lock())
+                    .await
+                    .map_err(|_| deadline),
+                None => Err(deadline),
+            },
+            None => Ok(lock.lock().await),
+        };
+        let mut slot = match locked {
+            Ok(slot) => slot,
+            Err(deadline) => {
+                let result = match self.pooled_live(&peer) {
+                    Some(conn) => Ok(conn),
+                    None => Err(P2pError::Transport(format!(
+                        "punch window missed for {peer}: dial lock held past window end {deadline}; next boundary round will fire"
+                    ))),
+                };
+                self.prune_dial_lock(peer, &lock);
+                return result;
+            }
+        };
         let result = {
-            let mut slot = lock.lock().await;
             // The dial we queued behind may have pooled a live
             // connection for us.
             if let Some(conn) = self.pooled_live(&peer) {
                 Ok(conn)
+            } else if let Some(deadline) =
+                lock_deadline_millis.filter(|deadline| now_millis() > *deadline)
+            {
+                Err(P2pError::Transport(format!(
+                    "punch window missed for {peer}: dial lock acquired after window end {deadline}; next boundary round will fire"
+                )))
             } else if peer == self.id() {
                 Err(P2pError::InvalidAddress(
                     "refusing to dial own endpoint id".to_string(),
@@ -3124,11 +3171,14 @@ impl Node {
                                         // nothing about the peer: no
                                         // backoff penalty, no wedge.
                                         mgr.dial_aborted(*peer.as_bytes(), dial_generation);
+                                    } else if intent == DialIntent::Punch {
+                                        mgr.dial_failed_capped(
+                                            *peer.as_bytes(),
+                                            dial_generation,
+                                            now_millis(),
+                                            PUNCH_BACKOFF_CAP_MILLIS,
+                                        );
                                     } else {
-                                        // Every intent arms backoff
-                                        // (warm included: the due-for-
-                                        // redial driver owns retries);
-                                        // user intent forces past it.
                                         mgr.dial_failed(
                                             *peer.as_bytes(),
                                             dial_generation,
