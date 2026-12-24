@@ -1159,6 +1159,10 @@ pub fn camera_permission_granted() -> bool {
 #[cfg(target_os = "android")]
 #[must_use]
 fn wait_for_permissions(wanted: &[&'static str], request: impl FnOnce()) -> bool {
+    // Serialize permission waits: concurrent requestPermissions
+    // with same code coalesce and false-deny each other.
+    static WAIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _wait_guard = WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(app) = android_app() else {
         return false;
     };
@@ -1219,7 +1223,8 @@ fn wait_for_permissions(wanted: &[&'static str], request: impl FnOnce()) -> bool
             // permanent denial shows none at all, so stop
             // waiting and let the caller offer the Settings
             // repair path instead of hanging 30 s.
-            if tick >= 20 {
+            if tick >= 50 {
+                // ~10s: slow OEM dialog must not orphan
                 return false;
             }
         } else {

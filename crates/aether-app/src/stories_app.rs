@@ -895,20 +895,30 @@ pub fn post_media_story_trim(
                 &raw_bytes,
             )?;
             let dims = if kind == StoryMediaKind::Photo {
-                let decoded = image::load_from_memory(&stripped).map_err(|_| {
-                    anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
-                })?;
-                (decoded.width(), decoded.height())
+                image::ImageReader::new(std::io::Cursor::new(&stripped))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(tr(
+                            state,
+                            "That photo could not be read.",
+                            "ছবিটি পড়া যায়নি।",
+                        ))
+                    })?
             } else {
                 (0, 0)
             };
             std::fs::write(&spool, &stripped)?;
             Ok(dims)
         } else if let Some(bytes) = &transcoded_image {
-            let decoded = image::load_from_memory(bytes).map_err(|_| {
-                anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
-            })?;
-            let dims = (decoded.width(), decoded.height());
+            let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
+                })?;
             std::fs::write(&spool, bytes)?;
             Ok(dims)
         } else {

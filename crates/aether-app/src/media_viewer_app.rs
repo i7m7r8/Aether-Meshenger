@@ -131,8 +131,10 @@ fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
         .and_then(|ext| ext.to_str())
         .unwrap_or("jpeg")
         .to_ascii_lowercase();
-    let image = std::fs::read(&path)
+    let image = std::fs::metadata(&path)
         .ok()
+        .filter(|m| m.len() <= 128 * 1024 * 1024)
+        .and_then(|_| std::fs::read(&path).ok())
         .and_then(|bytes| load_image_bytes(&bytes, Some(&ext)));
     if let Some(image) = image {
         app.set_media_viewer_image(image);

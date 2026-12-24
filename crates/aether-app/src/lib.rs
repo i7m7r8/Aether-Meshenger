@@ -10169,13 +10169,24 @@ fn run_in_background<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(&AppWindow, T) + Send + 'static,
 ) {
-    run_in_background_with_deliver(work, move |result| {
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                done(&app, result);
-            }
-        });
-    });
+    let weak_panic = weak.clone();
+    run_in_background_with_deliver(
+        work,
+        move |result| {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    done(&app, result);
+                }
+            });
+        },
+        move || {
+            // Panic: never leave busy text / a dead button.
+            let _ = slint::invoke_from_event_loop(move || {
+                clear_busy(&weak_panic);
+                show_error(&weak_panic, "Something went wrong — please try again.");
+            });
+        },
+    );
 }
 
 /// Testable core of [`run_in_background`]: the work runs on a fresh
@@ -10186,6 +10197,7 @@ fn run_in_background<T: Send + 'static>(
 fn run_in_background_with_deliver<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     deliver: impl FnOnce(T) + Send + 'static,
+    on_panic: impl FnOnce() + Send + 'static,
 ) {
     std::thread::spawn(move || {
         // A panicking worker (e.g. a media decode on a
@@ -10199,6 +10211,7 @@ fn run_in_background_with_deliver<T: Send + 'static>(
             Err(_) => {
                 error!("background work panicked; result not delivered");
                 crash_breadcrumb("background-work-panic");
+                on_panic();
             }
         }
     });
@@ -18467,7 +18480,17 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
 fn load_image_bytes(bytes: &[u8], format: Option<&str>) -> Option<Image> {
     // Slint's loader ignores EXIF orientation; route rotated
     // photos through the Rust decoder that applies it.
-    if format != Some("gif")
+    // Slint loader has no decode limits: only hand it
+    // bounded dimensions; larger/bomb images go through
+    // decode_image_bounded (thumbnail-bounded).
+    let slint_safe = bytes.len() <= 128 * 1024 * 1024
+        && image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+            .is_some_and(|(w, h)| w <= 4096 && h <= 4096);
+    if slint_safe
+        && format != Some("gif")
         && aether_media::exif_orientation(bytes).is_none_or(|o| o == 1)
         && let Ok(image) = Image::load_from_data(bytes, format)
         && image.size().width > 0
@@ -30324,9 +30347,10 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                             "Connected — you can message now.",
                             "সংযুক্ত — এখন বার্তা পাঠাতে পারবেন।",
                         ))));
+                        // refresh_chats cascade already rebuilds
+                        // contacts+pending; don't rebuild twice.
                         refresh_chats(app, &state_done);
                         refresh_messages(app, &state_done);
-                        contact_presence::refresh_pending_contacts(app, &state_done);
                         ephemeral_room_app::refresh_rooms(app, &state_done);
                     }
                     Err(e) => show_error(&weak_done, &e),
@@ -30352,9 +30376,10 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                 move |app, result| match result {
                     Ok(()) => {
                         clear_error(&weak_done);
+                        // refresh_chats cascade already rebuilds
+                        // contacts+pending; don't rebuild twice.
                         refresh_chats(app, &state_done);
                         refresh_messages(app, &state_done);
-                        contact_presence::refresh_pending_contacts(app, &state_done);
                         ephemeral_room_app::refresh_rooms(app, &state_done);
                     }
                     Err(e) => show_error(&weak_done, &e),
@@ -43542,10 +43567,13 @@ pub fn run_app() -> anyhow::Result<()> {
         // Instant first paint: cached chats paint as soon as
         // the store opens, before the node bind finishes.
         let paint_weak = weak.clone();
-        let result = (|| {
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let store_key = obtain_store_key(&data_dir)?;
             startup_painting_cached(data_dir.clone(), store_key, &paint_weak)
-        })();
+        })) {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("startup panicked — see crash log")),
+        };
         let _ = slint::invoke_from_event_loop(move || match result {
             Ok(startup) => {
                 if let Some(app) = weak.upgrade() {
@@ -44324,6 +44352,7 @@ mod tests {
             move |key| {
                 let _ = tx.send(key);
             },
+            || {},
         );
         let key = rx
             .recv_timeout(std::time::Duration::from_secs(10))

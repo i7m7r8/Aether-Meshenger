@@ -869,7 +869,7 @@ impl AndroidCamera {
     /// HAL may still deliver `onClosed` (or a frame/error
     /// callback) afterwards.
     fn wait_for_session_closed(&self) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
         loop {
             let closed = self
                 .shared
@@ -921,6 +921,15 @@ impl AndroidCamera {
             // leak them instead (bounded, once) and poison
             // this camera so it is never restarted.
             self.poisoned = true;
+            // Release cameraserver claim or camera is dead
+            // until process death (reopen freeze). Device
+            // close forces session teardown; late onClosed
+            // only touches leaked Shared.
+            unsafe {
+                if !self.device.is_null() {
+                    ffi::ACameraDevice_close(self.device);
+                }
+            }
             self.request = ptr::null_mut();
             self.output_target = ptr::null_mut();
             self.output = ptr::null_mut();

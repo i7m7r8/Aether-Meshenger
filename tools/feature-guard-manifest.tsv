@@ -175,7 +175,7 @@ crates/aether-crypto/src/secret_string.rs	108
 crates/aether-crypto/src/sig.rs	159
 crates/aether-media/src/adaptive.rs	653
 crates/aether-media/src/android_audio.rs	692
-crates/aether-media/src/android_camera.rs	511
+crates/aether-media/src/android_camera.rs	641
 crates/aether-media/src/android_player.rs	265
 crates/aether-media/src/android_vp8.rs	836
 crates/aether-media/src/audio.rs	591
