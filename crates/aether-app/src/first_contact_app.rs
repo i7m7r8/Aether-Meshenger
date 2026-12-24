@@ -2832,6 +2832,12 @@ async fn maybe_publish_identity_record(
     ) {
         return;
     }
+    // Node bind failed/timed out: local_peer_id is the
+    // fingerprint fallback, not an endpoint. Publishing it
+    // would poison the identity slot with a non-endpoint.
+    if state.local_peer_id == state.fingerprint {
+        return;
+    }
     let now = now_millis();
     let prekey_id = state
         .session

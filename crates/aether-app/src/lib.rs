@@ -2904,7 +2904,9 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
             Some("ব্যবহারকারীর নাম সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।")
         }
         "Username must be at least 3 characters." => Some("ব্যবহারকারীর নাম কমপক্ষে ৩ অক্ষরের হতে হবে।"),
-        "Username must be at most 32 characters." => Some("ব্যবহারকারীর নাম সর্বোচ্চ ৩২ অক্ষরের হতে পারে।"),
+        "Username must be at most 245 characters." => {
+            Some("ব্যবহারকারীর নাম সর্বোচ্চ ৩২ অক্ষরের হতে পারে।")
+        }
         "Username can only use lowercase letters, numbers and underscores." => {
             Some("ব্যবহারকারীর নামে শুধু ছোট হাতের অক্ষর, সংখ্যা আর আন্ডারস্কোর চলবে।")
         }
@@ -9559,19 +9561,35 @@ fn handle_group_key_frame(
     // Roles + channel flag from the key frame: the sender is the
     // owner (or an admin re-distributing), so its view of the
     // roles is authoritative for this group.
-    let group_record = GroupRecord {
-        id: group_id.to_string(),
-        name: frame.title.clone(),
-        members: members.clone(),
-        admins: frame.admins.clone(),
-        owner_id: frame.owner_id.clone(),
-        is_channel: frame.is_channel,
-        created_millis: state
-            .store
-            .get_group_record(&group_id.to_string())
-            .ok()
-            .flatten()
-            .map_or(now_millis(), |record| record.created_millis),
+    // Same-epoch re-distribution by a plain member installs
+    // the key only: roster/roles/channel flag stay as held,
+    // else any member could promote itself to owner.
+    let keep_held_roles = existing_record.as_ref().is_some_and(|record| {
+        !sender_is_own_device
+            && record.owner_id.as_deref() != Some(sender)
+            && record.owner_id.as_deref() != Some(sender_canonical.as_str())
+            && !record
+                .admins
+                .iter()
+                .any(|admin| admin == sender || admin == &sender_canonical)
+    });
+    let group_record = if keep_held_roles {
+        existing_record.clone().expect("checked above")
+    } else {
+        GroupRecord {
+            id: group_id.to_string(),
+            name: frame.title.clone(),
+            members: members.clone(),
+            admins: frame.admins.clone(),
+            owner_id: frame.owner_id.clone(),
+            is_channel: frame.is_channel,
+            created_millis: state
+                .store
+                .get_group_record(&group_id.to_string())
+                .ok()
+                .flatten()
+                .map_or(now_millis(), |record| record.created_millis),
+        }
     };
     if let Err(e) = state.store.put_group_record(&group_record) {
         warn!("could not store group record: {e}");

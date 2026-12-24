@@ -322,7 +322,7 @@ mod tests {
         assert!(Username::new("_imran_7", "07").is_ok());
         assert_eq!(Username::new("im", "42"), Err(UsernameError::TooShort));
         assert_eq!(
-            Username::new(&"a".repeat(33), "42"),
+            Username::new(&"a".repeat(246), "42"),
             Err(UsernameError::TooLong)
         );
         assert_eq!(
