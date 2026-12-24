@@ -6483,7 +6483,7 @@ async fn handle_leg_signal(
                 .ok()
                 .and_then(|guard| guard.clone())
             {
-                pipeline.request_local_keyframe(now_millis());
+                let _ = pipeline.request_local_keyframe(now_millis());
             }
             true
         }
@@ -7358,7 +7358,7 @@ pub fn set_group_presence(
         if let Ok(pipeline) = state.media_pipeline.lock()
             && let Some(pipeline) = pipeline.as_ref()
         {
-            pipeline.set_screen_sharing(false);
+            let _ = pipeline.set_screen_sharing(false);
         }
         #[cfg(target_os = "android")]
         crate::android::stop_android_screen_capture();

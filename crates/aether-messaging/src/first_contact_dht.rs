@@ -246,9 +246,11 @@ pub fn publish_stamp(caller_now_millis: u64, real_now_millis: u64) -> u64 {
 pub fn record_fetch_epochs(now_millis: u64, ttl_millis: u64) -> Vec<u64> {
     let epoch = first_contact_epoch(now_millis);
     let back = ttl_millis / FIRST_CONTACT_EPOCH_MILLIS;
-    (0..=back)
-        .filter_map(|offset| epoch.checked_sub(offset))
-        .collect()
+    // E+1 too: an owner clock ahead within skew publishes
+    // into the next epoch before our midnight.
+    let mut epochs = vec![epoch.saturating_add(1)];
+    epochs.extend((0..=back).filter_map(|offset| epoch.checked_sub(offset)));
+    epochs
 }
 
 /// Parse a 64-hex identity fingerprint into its 32 bytes.
@@ -2436,23 +2438,22 @@ mod tests {
         let fetch_now = (epoch + 2) * FIRST_CONTACT_EPOCH_MILLIS + FIRST_CONTACT_EPOCH_MILLIS - 1;
         assert_eq!(
             record_fetch_epochs(fetch_now, IDENTITY_RECORD_TTL_MILLIS),
-            vec![epoch + 2, epoch + 1, epoch]
+            vec![epoch + 3, epoch + 2, epoch + 1, epoch]
         );
         // Deposit TTL window matches the archive poll.
         // Archive poll = TTL window plus next epoch (skew).
         assert_eq!(
             inbox_poll_epochs(fetch_now, true),
-            [
-                vec![epoch + 3],
-                record_fetch_epochs(fetch_now, DEPOSIT_TTL_MILLIS)
-            ]
-            .concat()
+            record_fetch_epochs(fetch_now, DEPOSIT_TTL_MILLIS)
         );
         // Epoch 0/1 never underflow or repeat.
-        assert_eq!(record_fetch_epochs(0, IDENTITY_RECORD_TTL_MILLIS), vec![0]);
+        assert_eq!(
+            record_fetch_epochs(0, IDENTITY_RECORD_TTL_MILLIS),
+            vec![1, 0]
+        );
         assert_eq!(
             record_fetch_epochs(FIRST_CONTACT_EPOCH_MILLIS, IDENTITY_RECORD_TTL_MILLIS),
-            vec![1, 0]
+            vec![2, 1, 0]
         );
     }
 

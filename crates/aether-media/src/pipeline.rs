@@ -916,7 +916,7 @@ impl MediaPipeline {
         // retain an open gate / latched share for any
         // late loop iteration or reuse check.
         self.set_media_gate(false);
-        self.set_screen_sharing(false);
+        let _ = self.set_screen_sharing(false);
         self.stop.store(true, Ordering::Release);
         if let Ok(guard) = self.remote_task.lock()
             && let Some(handle) = guard.as_ref()
@@ -1257,7 +1257,7 @@ impl MediaPipeline {
                     })
                 {
                     pipeline.pli_received.fetch_add(1, Ordering::Release);
-                    pipeline.request_local_keyframe(wall_millis());
+                    let _ = pipeline.request_local_keyframe(wall_millis());
                 }
             }
             if let Ok(mut guard) = pipeline.pli_pump_tracks.lock() {
@@ -5799,7 +5799,7 @@ mod tests {
         // is none in this sandbox, so the loop records an error
         // and retries — it must not panic or wedge, and the old
         // share's (non-)error must not follow the camera.
-        pipeline.set_screen_sharing(false);
+        let _ = pipeline.set_screen_sharing(false);
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         assert!(!pipeline.is_stopped());
         assert_eq!(pipeline.screen_share_error(), None);
