@@ -182,6 +182,7 @@ impl GmsKeys {
         decrypt_webpush(
             &secret_from_b64url(&self.subscription_private, "subscription private key").ok()?,
             &URL_SAFE_NO_PAD.decode(&*self.auth_secret).ok()?,
+            body,
         )
     }
 }
@@ -414,7 +415,7 @@ impl GmsSender {
         if status.is_success() {
             return Ok(());
         }
-        let body_text: String = response
+        let _body_text: String = response
             .text()
             .await
             .unwrap_or_default()
