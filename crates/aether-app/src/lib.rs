@@ -2433,6 +2433,10 @@ pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>, conversatio
             app.set_current_page(SharedString::from("contacts"));
             refresh_contacts(&app, &state);
             contact_presence::refresh_pending_contacts(&app, &state);
+            // Crossed room row: settling/tapping the request
+            // notification must repaint the redeemed room's
+            // Accept row too, or it stays stale in background.
+            ephemeral_room_app::refresh_rooms(&app, &state);
         }
     });
 }
@@ -2450,6 +2454,10 @@ pub(crate) fn refresh_contacts_from_notification(state: &Arc<AppState>) {
             refresh_chats(&app, &state);
             refresh_contacts(&app, &state);
             contact_presence::refresh_pending_contacts(&app, &state);
+            // Crossed room row: settling/tapping the request
+            // notification must repaint the redeemed room's
+            // Accept row too, or it stays stale in background.
+            ephemeral_room_app::refresh_rooms(&app, &state);
         }
     });
 }

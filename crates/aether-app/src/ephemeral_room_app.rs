@@ -691,6 +691,25 @@ pub fn room_redeemed_by(state: &AppState, peer: &str) -> bool {
     })
 }
 
+/// Test seed: issue a room and burn it as redeemed by
+/// `redeemer`, through the real issue/redeem path, so
+/// crossed-accept tests exercise `room_redeemed_by`
+/// against a genuinely redeemed record. The book is a
+/// process-global, so tests must use unique redeemer ids.
+#[cfg(test)]
+pub(crate) fn seed_redeemed_room_for_test(state: &AppState, redeemer: &str) {
+    with_book(state, |book| {
+        let invite = book
+            .issue("test-invite", 600_000, now_millis())
+            .expect("issue test room");
+        let outcome = book.redeem(invite.room_id, &invite.token, redeemer, now_millis());
+        assert!(
+            matches!(outcome, EphemeralRoomOutcome::Redeemed { .. }),
+            "seed redeem must burn the room: {outcome:?}"
+        );
+    });
+}
+
 /// Whether a redeemed room row must self-repair its
 /// missing Accept surface: the book burned and names the
 /// redeemer, but the contact book holds no entry for them

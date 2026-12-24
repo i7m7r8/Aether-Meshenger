@@ -2141,20 +2141,85 @@ pub fn surface_room_redeem_request(
     }
 }
 
-/// First of `[canonical, raw]` holding a `PendingIncoming`
-/// entry; canonical when neither does (error path unchanged).
-fn resolve_pending_key(state: &AppState, raw: &str, canonical: &str) -> String {
-    let pending = |key: &str| {
-        state
-            .contact_book
-            .lock()
-            .is_ok_and(|book| book.state(key) == Some(ContactState::PendingIncoming))
+/// Resolve which book key an Accept/Decline tap acts on.
+///
+/// Actionable means `PendingIncoming`, or crossed
+/// `PendingOutgoing` whose room redeem already proved
+/// consent (`room_redeemed_by`). The crossed entry can sit
+/// under a device-id alias key `D` while the UI passes the
+/// canonical identity `C` (room row / contacts surface):
+/// checking only `[canonical, raw]` left that Accept button
+/// dead with "no pending request" even though the redeem
+/// was recorded. Precedence: canonical actionable, then raw
+/// actionable, then any alias key of the canonical identity
+/// (alias `PendingIncoming` before crossed
+/// `PendingOutgoing`), then canonical (error path
+/// unchanged). A settled canonical entry
+/// (`Blocked`/`Declined`/`Accepted`) never falls back to an
+/// alias: a block/decline decision must not be bypassed by
+/// a stale device-keyed entry, and an accepted contact
+/// stays on the canonical key.
+fn resolve_actionable_key(state: &AppState, raw: &str, canonical: &str) -> String {
+    // One snapshot under one lock: key -> state for every
+    // entry. `room_redeemed_by` takes the room-book lock,
+    // never the contact-book lock, so it runs after.
+    let snapshot: Vec<(String, Option<ContactState>)> = state.contact_book.lock().map_or_else(
+        |_| Vec::new(),
+        |book| {
+            book.keys()
+                .into_iter()
+                .map(|key| {
+                    let entry_state = book.state(&key);
+                    (key, entry_state)
+                })
+                .collect()
+        },
+    );
+    let state_of = |key: &str| {
+        snapshot
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .and_then(|(_, entry_state)| *entry_state)
     };
-    if pending(canonical) || !pending(raw) {
-        canonical.to_string()
-    } else {
-        raw.to_string()
+    if matches!(
+        state_of(canonical),
+        Some(ContactState::Blocked | ContactState::Declined | ContactState::Accepted)
+    ) {
+        return canonical.to_string();
     }
+    let actionable = |key: &str| match state_of(key) {
+        Some(ContactState::PendingIncoming) => true,
+        Some(ContactState::PendingOutgoing) => {
+            crate::ephemeral_room_app::room_redeemed_by(state, key)
+        }
+        _ => false,
+    };
+    if actionable(canonical) {
+        return canonical.to_string();
+    }
+    if raw != canonical && actionable(raw) {
+        return raw.to_string();
+    }
+    let mut crossed_alias: Option<String> = None;
+    for (key, entry_state) in &snapshot {
+        if key == canonical || key == raw {
+            continue;
+        }
+        if state.session.canonical_identity(key) != canonical {
+            continue;
+        }
+        match entry_state {
+            Some(ContactState::PendingIncoming) => return key.clone(),
+            Some(ContactState::PendingOutgoing)
+                if crossed_alias.is_none()
+                    && crate::ephemeral_room_app::room_redeemed_by(state, key) =>
+            {
+                crossed_alias = Some(key.clone());
+            }
+            _ => {}
+        }
+    }
+    crossed_alias.unwrap_or_else(|| canonical.to_string())
 }
 
 /// Accept a pending incoming request from the UI.
@@ -2176,7 +2241,7 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
     // learned — canonicalising unconditionally dead-ended
     // every tap with "no pending request".
     let canonical = state.session.canonical_identity(peer_id);
-    let peer_id = resolve_pending_key(state, peer_id, &canonical);
+    let peer_id = resolve_actionable_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
     let crossed_redeem = state
         .contact_book
@@ -2242,7 +2307,7 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     // Same dual-key resolution as `accept_contact`: Decline
     // sits beside Accept on every surface, room included.
     let canonical = state.session.canonical_identity(peer_id);
-    let peer_id = resolve_pending_key(state, peer_id, &canonical);
+    let peer_id = resolve_actionable_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
     let crossed_redeem = state
         .contact_book
@@ -5008,5 +5073,100 @@ mod tests {
         assert!(!foreground_returned(true, true));
         assert!(!foreground_returned(true, false));
         assert!(!foreground_returned(false, false));
+    }
+
+    /// Crossed dual-key fixture: our outgoing request sits
+    /// under device key `D`, the alias `D -> C` is learned,
+    /// and (optionally) `D` redeemed our room. The UI passes
+    /// canonical `C`, which has no book entry at all.
+    /// Unique endpoint ids per fixture: the room book is a
+    /// process-global shared across parallel tests.
+    type CrossedAliasFixture = (
+        tempfile::TempDir,
+        Arc<AppState>,
+        tokio::sync::mpsc::Receiver<NodeRequest>,
+        String,
+        String,
+    );
+
+    fn crossed_alias_fixture(redeemed: bool) -> CrossedAliasFixture {
+        let dir = crate::tests::temp_dir();
+        let endpoint = || iroh::SecretKey::generate().public().to_string();
+        let (state, rx) = crate::tests::test_state_with_id_and_node_rx(dir.path(), &endpoint());
+        let canonical = endpoint();
+        let device = endpoint();
+        state
+            .session
+            .set_device_identity_aliases([(device.clone(), canonical.clone())]);
+        state
+            .contact_book
+            .lock()
+            .expect("contact book")
+            .request(&state.local_peer_id, &device, None, None)
+            .expect("outgoing request under device key");
+        if redeemed {
+            crate::ephemeral_room_app::seed_redeemed_room_for_test(&state, &device);
+        }
+        (dir, state, rx, canonical, device)
+    }
+
+    fn book_state(state: &AppState, key: &str) -> Option<ContactState> {
+        state
+            .contact_book
+            .lock()
+            .ok()
+            .and_then(|book| book.state(key))
+    }
+
+    #[test]
+    fn crossed_alias_redeemed_room_accept_via_canonical_succeeds() {
+        let (_dir, state, _rx, canonical, device) = crossed_alias_fixture(true);
+        assert_eq!(
+            book_state(&state, &device),
+            Some(ContactState::PendingOutgoing)
+        );
+        assert_eq!(book_state(&state, &canonical), None);
+        accept_contact(&state, &canonical).expect("crossed alias accept must not be dead");
+        assert_eq!(book_state(&state, &device), Some(ContactState::Accepted));
+    }
+
+    #[test]
+    fn crossed_alias_redeemed_room_decline_via_canonical_succeeds() {
+        let (_dir, state, _rx, canonical, device) = crossed_alias_fixture(true);
+        decline_contact(&state, &canonical).expect("crossed alias decline must not be dead");
+        assert_eq!(book_state(&state, &device), Some(ContactState::Declined));
+    }
+
+    #[test]
+    fn crossed_alias_without_redeemed_room_still_errors() {
+        // No redeem proof: a bare PendingOutgoing alias is
+        // not actionable, so Accept/Decline keep erroring
+        // and the entry is untouched.
+        let (_dir, state, _rx, canonical, device) = crossed_alias_fixture(false);
+        assert!(accept_contact(&state, &canonical).is_err());
+        assert!(decline_contact(&state, &canonical).is_err());
+        assert_eq!(
+            book_state(&state, &device),
+            Some(ContactState::PendingOutgoing)
+        );
+    }
+
+    #[test]
+    fn blocked_canonical_never_falls_back_to_crossed_alias() {
+        // Canonical Blocked is the user's decision: even a
+        // redeemed crossed alias must not resurrect it.
+        let (_dir, state, _rx, canonical, device) = crossed_alias_fixture(true);
+        state
+            .contact_book
+            .lock()
+            .expect("contact book")
+            .block(&state.local_peer_id, &canonical);
+        assert!(accept_contact(&state, &canonical).is_err());
+        assert!(decline_contact(&state, &canonical).is_err());
+        assert_eq!(book_state(&state, &canonical), Some(ContactState::Blocked));
+        assert_eq!(
+            book_state(&state, &device),
+            Some(ContactState::PendingOutgoing)
+        );
     }
 }

@@ -1310,6 +1310,22 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
     }
 }
 
+/// Wake kinds a not-yet-accepted sender may bootstrap with,
+/// under the strict global bound in `handle_wake_ping`:
+/// `Message` (contact-request frames ride it) and
+/// `FirstContact` (the key-watch / deposit wake a requester
+/// sends before any session exists — dropping it left the
+/// receiver asleep through the very deposit that would
+/// surface the request). Call/Transfer still need an
+/// accepted contact. Pure for tests.
+#[cfg(any(target_os = "android", test))]
+fn bootstrap_wake_kind_allowed(kind: aether_push::WakeKind) -> bool {
+    matches!(
+        kind,
+        aether_push::WakeKind::Message | aether_push::WakeKind::FirstContact
+    )
+}
+
 /// Act on a decoded wake ping from any push path (UnifiedPush
 /// distributor, embedded subscription, GMS): the accepted-
 /// contact / bootstrap gate, then `WakeFetch`.
@@ -1317,9 +1333,10 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
 async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether_push::WakeKind) {
     // The ping is unauthenticated (anyone who learned the
     // endpoint can POST one naming any peer): a call ping still
-    // needs an accepted contact. A message ping from a
-    // not-yet-accepted sender is the contact-request bootstrap
-    // wake — the requester cannot become accepted while this
+    // needs an accepted contact. A message / first-contact
+    // ping from a not-yet-accepted sender is the
+    // contact-request bootstrap wake — the requester cannot
+    // become accepted while this
     // device sleeps through every identity/handshake/request
     // frame — so it is honoured under a strict global bound
     // (one non-accepted wake per minute, never for a blocked
@@ -1332,7 +1349,7 @@ async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether
         static LAST_BOOTSTRAP_WAKE_MILLIS: AtomicU64 = AtomicU64::new(0);
         let now = crate::now_millis();
         let last = LAST_BOOTSTRAP_WAKE_MILLIS.load(Ordering::Relaxed);
-        if kind != aether_push::WakeKind::Message
+        if !bootstrap_wake_kind_allowed(kind)
             || crate::is_blocked(state, &sender_id)
             || now.saturating_sub(last) < 60_000
             || LAST_BOOTSTRAP_WAKE_MILLIS
@@ -1359,7 +1376,8 @@ async fn handle_wake_ping(state: &Arc<AppState>, sender_id: String, kind: aether
             // slice10: transfer wake; WakeFetch dials the
             // waker so the sealed transfer session resumes.
             // Non-accepted senders are already blocked above
-            // (only Message gets the bootstrap allowance).
+            // (only Message/FirstContact get the bootstrap
+            // allowance).
             aether_push::WakeKind::Transfer => "transfer",
         }
     );
@@ -5113,6 +5131,23 @@ pub fn wire_slice10(app: &crate::AppWindow, state: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_wake_allows_message_and_first_contact_only() {
+        // A requester has no session yet: both the message
+        // bootstrap wake and the first-contact deposit wake
+        // must pass the non-accepted gate (still bounded to
+        // one per minute, never when blocked). Call and
+        // transfer pings from strangers stay dropped.
+        assert!(bootstrap_wake_kind_allowed(aether_push::WakeKind::Message));
+        assert!(bootstrap_wake_kind_allowed(
+            aether_push::WakeKind::FirstContact
+        ));
+        assert!(!bootstrap_wake_kind_allowed(aether_push::WakeKind::Call));
+        assert!(!bootstrap_wake_kind_allowed(
+            aether_push::WakeKind::Transfer
+        ));
+    }
 
     #[test]
     fn distributor_event_id_dedupe_is_bounded_and_id_optional() {

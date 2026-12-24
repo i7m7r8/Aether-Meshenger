@@ -3407,6 +3407,82 @@ async fn recreate_glare_deposit(
     }
 }
 
+/// Best-effort membership discovery for fan-out planning.
+/// Verification: membership signed by the primary
+/// identity, whose signing key comes from the verified
+/// identity record (or an already-exchanged identity).
+/// urgent-sender-finish2: stamped on attempt at the
+/// DeviceMembership poll cadence — unstamped, this
+/// preliminary fetch (identity + membership +
+/// announcements, seconds of DHT lookups ahead of the
+/// primary deposit) re-ran every round whenever no
+/// create took the throttle stamp. Cached
+/// `known_memberships` plans fan-out between fetches.
+///
+/// Returns the identity-record fetch outcome when this
+/// discovery actually fetched one, so the primary
+/// deposit seals from that same outcome instead of
+/// re-fetching the identical record seconds later
+/// (double DHT lookup ahead of every first deposit).
+/// `None` when discovery was not due or the signing key
+/// came from an already-exchanged identity — the deposit
+/// then fetches for itself, exactly as before.
+async fn prelim_membership_discovery(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    dht: &dyn aether_p2p::DhtRecordStore,
+    peer_id: &str,
+    fingerprint: &str,
+    now: u64,
+) -> Option<IdentityFetchOutcome> {
+    let prelim_due = fc
+        .prelim_membership_attempts
+        .lock()
+        .is_ok_and(|attempts| prelim_membership_fetch_due(attempts.get(peer_id).copied(), now));
+    if !prelim_due {
+        return None;
+    }
+    if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
+        attempts.insert(peer_id.to_string(), now);
+    }
+    let (signing_public, identity_fetch) = match state.peer_public_identity(peer_id) {
+        Some(public) => (Some(public.signing_public), None),
+        None => {
+            let fetched = fetch_identity_record_slots(dht, fingerprint, now, LOOKUP_TIMEOUT).await;
+            let signing = match &fetched {
+                Ok(IdentityRecordFetch::Found(record)) if record.endpoint_id == peer_id => {
+                    let signing = record.bundle.identity.signing_public.clone();
+                    if note_peer_identity(state, peer_id, &record.bundle.identity).is_ok() {
+                        Some(signing)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (signing, Some(fetched))
+        }
+    };
+    if let Some(signing_public) = signing_public
+        && let Ok(verifying) = aether_crypto::sig::HybridVerifyingKey::from_bytes(&signing_public)
+        && let Ok(aether_messaging::device_membership_dht::MembershipFetch::Found(membership)) =
+            aether_messaging::device_membership_dht::fetch_membership(
+                dht,
+                fingerprint,
+                &verifying,
+                now,
+                Duration::from_secs(4),
+            )
+            .await
+    {
+        note_known_membership(fc, peer_id, &membership);
+        // Seed sibling identities/addresses too (verified
+        // announcements), so sessions to them can dial.
+        fetch_device_announcements(state, fc, dht, peer_id, &membership, now).await;
+    }
+    identity_fetch
+}
+
 /// slice1: first-contact fan-out. Learn the peer's device
 /// list where possible (verified DHT membership, fetched
 /// with the primary identity from its identity record;
@@ -3419,7 +3495,6 @@ async fn recreate_glare_deposit(
 /// initiates a session to that device; the contact frame
 /// is the identical request, so whichever device accepts,
 /// receiver-side dedupe + linked-device sync converge.
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn create_deposits_for_peer(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -3428,60 +3503,11 @@ async fn create_deposits_for_peer(
     fingerprint: &str,
     now: u64,
 ) {
-    // Best-effort membership discovery for fan-out planning.
-    // Verification: membership signed by the primary
-    // identity, whose signing key comes from the verified
-    // identity record (or an already-exchanged identity).
-    // urgent-sender-finish2: stamped on attempt at the
-    // DeviceMembership poll cadence — unstamped, this
-    // preliminary fetch (identity + membership +
-    // announcements, seconds of DHT lookups ahead of the
-    // primary deposit) re-ran every round whenever no
-    // create took the throttle stamp. Cached
-    // `known_memberships` plans fan-out between fetches.
-    let prelim_due = fc
-        .prelim_membership_attempts
-        .lock()
-        .is_ok_and(|attempts| prelim_membership_fetch_due(attempts.get(peer_id).copied(), now));
-    if prelim_due {
-        if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
-            attempts.insert(peer_id.to_string(), now);
-        }
-        let signing_public = match state.peer_public_identity(peer_id) {
-            Some(public) => Some(public.signing_public),
-            None => {
-                match fetch_identity_record_slots(dht, fingerprint, now, LOOKUP_TIMEOUT).await {
-                    Ok(IdentityRecordFetch::Found(record)) if record.endpoint_id == peer_id => {
-                        let signing = record.bundle.identity.signing_public.clone();
-                        if note_peer_identity(state, peer_id, &record.bundle.identity).is_ok() {
-                            Some(signing)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            }
-        };
-        if let Some(signing_public) = signing_public
-            && let Ok(verifying) =
-                aether_crypto::sig::HybridVerifyingKey::from_bytes(&signing_public)
-            && let Ok(aether_messaging::device_membership_dht::MembershipFetch::Found(membership)) =
-                aether_messaging::device_membership_dht::fetch_membership(
-                    dht,
-                    fingerprint,
-                    &verifying,
-                    now,
-                    Duration::from_secs(4),
-                )
-                .await
-        {
-            note_known_membership(fc, peer_id, &membership);
-            // Seed sibling identities/addresses too (verified
-            // announcements), so sessions to them can dial.
-            fetch_device_announcements(state, fc, dht, peer_id, &membership, now).await;
-        }
-    }
+    // Single-use: handed to the primary target's
+    // `create_deposit` below; sibling devices fetch their
+    // own records (different fingerprints) as before.
+    let mut prelim_identity =
+        prelim_membership_discovery(state, fc, dht, peer_id, fingerprint, now).await;
     let mut known_devices: Vec<(String, String)> = fc
         .known_memberships
         .lock()
@@ -3548,7 +3574,25 @@ async fn create_deposits_for_peer(
         if session_skip || deposit_pending(fc, device_id) {
             continue;
         }
-        create_deposit(state, fc, dht, peer_id, device_id, device_fingerprint, now).await;
+        // The preliminary fetch was for the primary
+        // identity's fingerprint: only the primary target
+        // may reuse it, and only once.
+        let primary_prelim = if device_id == peer_id {
+            prelim_identity.take()
+        } else {
+            None
+        };
+        create_deposit(
+            state,
+            fc,
+            dht,
+            peer_id,
+            device_id,
+            device_fingerprint,
+            now,
+            primary_prelim,
+        )
+        .await;
     }
     if let Ok(mut peers) = fc.urgent_deposit_peers.lock() {
         peers.remove(peer_id);
@@ -3632,6 +3676,11 @@ async fn create_deposit(
     device_id: &str,
     fingerprint: &str,
     now: u64,
+    // Identity-record outcome already fetched by the
+    // preliminary membership discovery for this primary
+    // target; `None` fetches here (siblings, or discovery
+    // not due / identity already held).
+    prelim_identity: Option<IdentityFetchOutcome>,
 ) {
     // slice6 deposit-bypass-dial: a direct initiation in
     // flight owns the pending handshake, so creation must
@@ -3665,7 +3714,10 @@ async fn create_deposit(
         );
         DepositSealTarget::Bundle(bundle)
     } else {
-        let fetched = fetch_identity_record_slots(dht, fingerprint, now, LOOKUP_TIMEOUT).await;
+        let fetched = match prelim_identity {
+            Some(outcome) => outcome,
+            None => fetch_identity_record_slots(dht, fingerprint, now, LOOKUP_TIMEOUT).await,
+        };
         // Throttle timestamp AFTER the fetch: a transient
         // NotFound/Invalid/TimedOut retries in 30 s from the
         // outcome, not 2 min from attempt start.

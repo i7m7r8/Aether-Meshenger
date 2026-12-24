@@ -265,6 +265,15 @@ impl ContactBook {
         self.entries.get(peer_id).map(|e| e.state)
     }
 
+    /// Every book key, sorted (the map is a `BTreeMap`).
+    /// The app scans these for alias keys of one canonical
+    /// identity when an entry was ingested under a device id
+    /// before the alias was learned.
+    #[must_use]
+    pub fn keys(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
+    }
+
     /// Peers waiting for our accept/decline, oldest first.
     #[must_use]
     pub fn pending_incoming(&self) -> Vec<&ContactEntry> {
