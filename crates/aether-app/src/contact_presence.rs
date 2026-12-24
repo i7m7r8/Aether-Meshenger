@@ -1621,8 +1621,7 @@ fn accept_resend_burn_send_round(
 fn book_is_accepted(state: &AppState, peer_id: &str) -> bool {
     let canonical = state.session.canonical_identity(peer_id);
     state.contact_book.lock().is_ok_and(|book| {
-        book.state(peer_id) == Some(ContactState::Accepted)
-            || book.state(&canonical) == Some(ContactState::Accepted)
+        heal_book_state(book.state(&canonical), book.state(peer_id)) == Some(ContactState::Accepted)
     })
 }
 

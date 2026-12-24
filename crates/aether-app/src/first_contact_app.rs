@@ -316,7 +316,7 @@ pub(crate) struct FirstContactState {
     /// this boot.
     published_deposits: Mutex<HashSet<String>>,
     /// slice1: verified device lists for fan-out planning.
-    known_memberships: Mutex<HashMap<String, (u64, Vec<(String, String)>)>>,
+    known_memberships: Mutex<HashMap<String, (String, u64, Vec<(String, String)>)>>,
     create_attempts: Mutex<HashMap<String, u64>>,
     /// Per-peer stamp of the last missing-fingerprint
     /// re-resolve attempt. Separate ledger from
@@ -963,26 +963,32 @@ fn note_known_membership(
     peer_id: &str,
     membership: &aether_messaging::device_membership_dht::DeviceMembership,
 ) -> bool {
-    let devices: Vec<(String, String)> = membership
+    let mut devices: Vec<(String, String)> = membership
         .devices
         .iter()
         .map(|d| (d.device_id.clone(), d.fingerprint.clone()))
         .collect();
+    devices.sort();
     let Ok(mut known) = fc.known_memberships.lock() else {
         return false;
     };
-    // Seq floor: a replayed older signed membership must
-    // never downgrade the held list (revoked device
-    // resurrection), and equal-seq different set is
-    // equivocation — reject both.
+    // Seq floor per identity fingerprint: a replayed
+    // older signed membership must never downgrade the
+    // held list, but a rotated identity under the same
+    // endpoint restarts seq and must not inherit the
+    // old floor/device list.
     match known.get(peer_id) {
-        Some((seq, held))
-            if membership.seq < *seq || (membership.seq == *seq && *held != devices) =>
+        Some((held_fp, seq, held))
+            if *held_fp == membership.fingerprint
+                && (membership.seq < *seq || (membership.seq == *seq && *held != devices)) =>
         {
             false
         }
         _ => {
-            known.insert(peer_id.to_string(), (membership.seq, devices));
+            known.insert(
+                peer_id.to_string(),
+                (membership.fingerprint.clone(), membership.seq, devices),
+            );
             true
         }
     }
@@ -2114,6 +2120,23 @@ pub(crate) fn request_deposit_now_in(fc: &FirstContactState, state: &AppState, p
         return;
     }
     info!("first-contact deposit for {peer_id} event-triggered");
+}
+
+/// Soft deposit trigger for background establish/heal:
+/// flag urgent + urgent-peer only, WITHOUT clearing
+/// create/prelim/fingerprint stamps. Clearing stamps on
+/// every 15s heal re-ran prelim discovery before the
+/// defer check and phase-locked deposit creation behind
+/// the dial (contact regression 2026-12-24).
+pub(crate) fn flag_deposit_urgent_soft(state: &AppState, peer_id: &str) {
+    let fc = global_fc();
+    if let Ok(mut peers) = fc.urgent_deposit_peers.lock() {
+        peers.insert(peer_id.to_string());
+    }
+    flag_deposit_urgent(fc);
+    if !state.dht_enabled() {
+        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositDhtOff);
+    }
 }
 
 /// Flag an urgent deposit-first round (event trigger).
@@ -3324,7 +3347,7 @@ async fn fetch_device_announcements(
         // start-gate: clamp each later device to the
         // remaining slice (first device keeps the full
         // grant so a slow DHT still makes progress).
-        let remaining = Duration::from_secs(8).saturating_sub(announce_started.elapsed());
+        let remaining = Duration::from_secs(24).saturating_sub(announce_started.elapsed());
         if attempted > 0 && remaining < Duration::from_millis(500) {
             break;
         }
@@ -4317,13 +4340,27 @@ async fn create_deposits_for_peer(
     // Single-use: handed to the primary target's
     // `create_deposit` below; sibling devices fetch their
     // own records (different fingerprints) as before.
-    let mut prelim_identity =
-        prelim_membership_discovery(state, fc, dht, peer_id, fingerprint, now).await;
+    // Prelim discovery (identity+membership+announces,
+    // up to ~36s) must not run when the primary target
+    // will defer behind an in-flight dial / pending
+    // deposit: paying it first phase-locked creation
+    // behind each fresh dial marker.
+    let primary_will_defer = state.handshake_inflight(peer_id) || deposit_pending(fc, peer_id);
+    let mut prelim_identity = if primary_will_defer {
+        None
+    } else {
+        prelim_membership_discovery(state, fc, dht, peer_id, fingerprint, now).await
+    };
     let (known_seq, mut known_devices): (u64, Vec<(String, String)>) = fc
         .known_memberships
         .lock()
         .ok()
-        .and_then(|known| known.get(peer_id).cloned())
+        .and_then(|known| {
+            known
+                .get(peer_id)
+                .filter(|(fp, _, _)| fp == fingerprint)
+                .map(|(_, seq, devices)| (*seq, devices.clone()))
+        })
         .unwrap_or_default();
     // Drop devices tombstoned at/after the cached seq.
     let revoked = linked_devices_app::revoked_device_seqs(state);
@@ -4434,6 +4471,11 @@ async fn create_deposits_for_peer(
             && !deposit_pending(fc, device_id)
     });
     if deferred_behind_dial {
+        // Keep urgent-peer eligibility (accepted-zombie
+        // peers are eligible only via this set).
+        if let Ok(mut peers) = fc.urgent_deposit_peers.lock() {
+            peers.insert(peer_id.to_string());
+        }
         clear_create_throttle(fc, peer_id);
         // Deposit livelock fix: the urgent event that drove
         // this round was already consumed, and a dial failure
@@ -4526,7 +4568,17 @@ async fn create_deposit(
     // propagated, or its slots may be squatted).
     let is_primary = device_id == peer_id;
     let mut adopted_endpoint: Option<String> = None;
-    let invite_bundle =
+    let already_published = fc
+        .published_deposits
+        .lock()
+        .is_ok_and(|set| set.contains(device_id));
+    let invite_bundle = if already_published {
+        // Recreation after an unacked published deposit:
+        // fetch the fresh identity record instead of
+        // re-sealing to a possibly rotated-out cached
+        // signed prekey forever.
+        None
+    } else {
         held_verified_invite_bundle(fc, device_id, fingerprint, now).or_else(|| {
             // Lazy-seed from the persistent cache at point of
             // use: the boot pass is one-shot-latched and
@@ -4543,9 +4595,10 @@ async fn create_deposit(
                     fingerprint: fingerprint.to_string(),
                     bundle: bundle.clone(),
                 },
-            );
-            Some(bundle)
-        });
+            )
+            .then_some(bundle)
+        })
+    };
     let target = if let Some(bundle) = invite_bundle {
         if let Ok(mut attempts) = fc.create_attempts.lock() {
             attempts.insert(peer_id.to_string(), now_millis());

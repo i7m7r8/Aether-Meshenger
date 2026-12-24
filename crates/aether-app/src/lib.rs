@@ -7962,10 +7962,12 @@ fn establish_peer_session_inner(
         state.session.mark_pq_rekey_attempt(peer_endpoint_id);
         info!("post-quantum rekey due for {peer_endpoint_id}; re-handshaking");
     }
-    if !state.session.has_session(peer_endpoint_id) {
+    if force || !state.session.has_session(peer_endpoint_id) {
         // Deposit-first: urgent DHT deposit in parallel with
-        // direct dial, never only after dial failure.
-        first_contact_app::request_deposit_now(state, peer_endpoint_id);
+        // direct dial, never only after dial failure. Soft
+        // trigger: background establish must not clear
+        // create/prelim stamps (phase-lock regression).
+        first_contact_app::flag_deposit_urgent_soft(state, peer_endpoint_id);
     }
     if state.handshake_inflight(peer_endpoint_id) {
         return Ok(());
@@ -27307,7 +27309,7 @@ fn conversation_members(state: &AppState, conversation_id: Uuid) -> Vec<String> 
     let conversation = conversation_record(state, conversation_id);
     let group_kind = conversation
         .as_ref()
-        .is_none_or(|record| matches!(record.kind.as_str(), "group" | "channel"));
+        .is_some_and(|record| matches!(record.kind.as_str(), "group" | "channel"));
     let authoritative = if group_kind {
         state
             .store
