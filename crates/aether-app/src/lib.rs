@@ -11198,7 +11198,7 @@ pub(crate) enum DirectSendGate {
 
 /// Gate decision for a direct peer. Fails closed.
 pub(crate) fn direct_send_gate(state: &AppState, peer_id: &str) -> DirectSendGate {
-    if peer_id == state.local_peer_id || peer_is_accepted_contact(state, peer_id) {
+    if peer_id == state.local_peer_id {
         return DirectSendGate::Allow;
     }
     let canonical = state.session.canonical_identity(peer_id);
@@ -11225,8 +11225,14 @@ pub(crate) fn direct_send_gate(state: &AppState, peer_id: &str) -> DirectSendGat
                     }),
                 )
             });
+    // Dual-key precedence: a Declined/Blocked entry under
+    // either key wins over an Accepted entry under the
+    // other, so an alias can never resurrect a refused peer.
     if refused {
         return DirectSendGate::Refuse("contact declined or blocked");
+    }
+    if peer_is_accepted_contact(state, peer_id) {
+        return DirectSendGate::Allow;
     }
     if incoming || crossed {
         return DirectSendGate::Refuse("accept the contact request first");
