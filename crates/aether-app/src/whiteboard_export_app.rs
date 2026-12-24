@@ -356,6 +356,7 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
     let Some(bytes) = export_image_bytes(image) else {
         return;
     };
+    let _permit = crate::acquire_image_decode_permit(&bytes);
     let Ok(mut reader) =
         image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
     else {
@@ -367,14 +368,14 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
     let Ok(decoded) = reader.decode() else {
         return;
     };
-    let rgba = decoded.to_rgba8();
+    let rgba = decoded.into_rgba8();
     let (src_w, src_h) = rgba.dimensions();
     if src_w == 0 || src_h == 0 {
         return;
     }
     let orientation = aether_media::exif_orientation(&bytes).unwrap_or(1);
     let (pixels, src_w, src_h) =
-        aether_media::apply_orientation_rgba(rgba.as_raw(), src_w, src_h, orientation);
+        aether_media::apply_orientation_rgba_owned(rgba.into_raw(), src_w, src_h, orientation);
     let (box_left, box_right) = (
         f64::from(image.start[0].min(image.end[0])),
         f64::from(image.start[0].max(image.end[0])),

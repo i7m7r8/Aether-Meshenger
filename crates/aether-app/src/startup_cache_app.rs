@@ -21,7 +21,7 @@
 //! and a passphrase-locked store paints nothing until unlock
 //! (the cache is inside the encrypted store by design).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use slint::{ModelRc, SharedString, VecModel};
@@ -136,8 +136,15 @@ fn items_of(cache: &ChatListCache) -> Vec<ChatItem> {
 /// seeded from the stored value on first use so a no-change
 /// launch does not rewrite it either). Best-effort: a failed
 /// write only costs the next launch its instant paint.
+/// Synchronous form, tests only: production callers use
+/// [`persist_async`] — the seed read (decrypt/parse) and the
+/// redb write + fsync must never run inside a repaint.
+#[cfg(test)]
 pub(crate) fn persist(store: &aether_store::Store, items: &[ChatItem], total_unread: i32) {
-    let snapshot = snapshot_of(items, total_unread);
+    persist_snapshot(store, snapshot_of(items, total_unread));
+}
+
+fn persist_snapshot(store: &aether_store::Store, snapshot: ChatListCache) {
     let Ok(mut last) = LAST_SNAPSHOT.lock() else {
         return;
     };
@@ -152,6 +159,83 @@ pub(crate) fn persist(store: &aether_store::Store, items: &[ChatItem], total_unr
     }
     if store.put_app_state(CACHE_KEY, &snapshot).is_ok() {
         *last = Some(snapshot);
+    }
+}
+
+/// Latest snapshot waiting for the persist worker, plus
+/// whether that worker is already draining. A burst of
+/// refreshes coalesces to the newest rows only: intermediate
+/// snapshots are paint hints nobody will ever see.
+static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    snapshot: None,
+    worker_running: false,
+});
+
+struct Pending {
+    snapshot: Option<(Arc<aether_store::Store>, ChatListCache)>,
+    worker_running: bool,
+}
+
+/// Queue the painted rows for the persist worker. The UI
+/// thread only clones the row strings into a snapshot (no
+/// store I/O, no fsync); an unchanged snapshot queues
+/// nothing at all. A kill before the worker drains leaves
+/// the previous cache in place — one launch's paint hint
+/// being a refresh stale is the honest cost of never
+/// blocking a repaint on disk, and the live refresh
+/// replaces it regardless.
+pub(crate) fn persist_async(
+    store: Arc<aether_store::Store>,
+    items: &[ChatItem],
+    total_unread: i32,
+) {
+    let snapshot = snapshot_of(items, total_unread);
+    // Fast path: identical to what is already stored. Any
+    // queued intermediate is stale by definition (the list
+    // just repainted back to the stored rows), so drop it.
+    // Lock order LAST -> PENDING; the worker never holds
+    // PENDING while taking LAST (it takes, releases, writes).
+    if LAST_SNAPSHOT
+        .lock()
+        .is_ok_and(|last| last.as_ref() == Some(&snapshot))
+    {
+        if let Ok(mut pending) = PENDING.lock() {
+            pending.snapshot = None;
+        }
+        return;
+    }
+    let spawn = match PENDING.lock() {
+        Ok(mut pending) => {
+            pending.snapshot = Some((store, snapshot));
+            let spawn = !pending.worker_running;
+            pending.worker_running = true;
+            spawn
+        }
+        Err(_) => false,
+    };
+    if spawn {
+        std::thread::spawn(drain_pending);
+    }
+}
+
+/// Persist worker: write the newest queued snapshot, then
+/// re-check under the PENDING lock before standing down, so
+/// a snapshot queued while a write was in flight is never
+/// stranded (the queuer either sees `worker_running` and
+/// leaves it for this loop, or sees it cleared and spawns).
+fn drain_pending() {
+    loop {
+        let next = PENDING.lock().ok().and_then(|mut pending| {
+            let next = pending.snapshot.take();
+            if next.is_none() {
+                pending.worker_running = false;
+            }
+            next
+        });
+        let Some((store, snapshot)) = next else {
+            return;
+        };
+        persist_snapshot(&store, snapshot);
     }
 }
 
@@ -272,6 +356,10 @@ mod tests {
         assert!(!items[0].typing);
     }
 
+    /// `LAST_SNAPSHOT`/`PENDING` are process globals: store
+    /// tests must not interleave writes to different stores.
+    static STORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     // ANR slice A replay: the first frame's store reads
     // happen in `load_cached` (worker), so `paint_cached`
     // needs no store at all; a persisted snapshot loads
@@ -279,6 +367,9 @@ mod tests {
     // (the loading shell then honestly stays up).
     #[test]
     fn load_cached_reads_persisted_snapshot_off_the_ui_thread() {
+        let _serial = STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let store = aether_store::Store::open(
             dir.path().join("aether.redb"),
@@ -292,5 +383,42 @@ mod tests {
         assert_eq!(cache.total_unread, 3);
         assert_eq!(cache.chats.len(), 1);
         assert_eq!(cache.chats[0].name, "anr-slice-a");
+    }
+
+    // The repaint path queues instead of writing: queued
+    // snapshots land on the worker, newest last, without
+    // the caller touching the store.
+    #[test]
+    fn persist_async_lands_newest_snapshot_from_worker() {
+        let _serial = STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            aether_store::Store::open(
+                dir.path().join("aether.redb"),
+                zeroize::Zeroizing::new([7u8; 32]),
+            )
+            .unwrap(),
+        );
+        persist_async(store.clone(), &[row("async-first", 1)], 1);
+        persist_async(store.clone(), &[row("async-newest", 2)], 2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(cache) = load_cached(&store).cache
+                && cache
+                    .chats
+                    .first()
+                    .is_some_and(|chat| chat.name == "async-newest")
+            {
+                assert_eq!(cache.total_unread, 2);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "persist worker never landed the queued snapshot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

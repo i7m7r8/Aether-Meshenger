@@ -2373,6 +2373,7 @@ fn insert_image(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
             // bounded (anti-DoS safety, not a size cap: the
             // file itself may be any size).
             let (pixel_width, pixel_height) = {
+                let _permit = crate::acquire_image_decode_permit(&bytes);
                 let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
                     .with_guessed_format()
                     .map_err(|e| e.to_string())?;

@@ -587,6 +587,9 @@ struct ConstellationNodeItem {
 struct GroupMemberItem {
     name: string,
     peer-id: string,
+    // Trust level in the group member picker, same label
+    // the contacts picker rows carry.
+    trust-label: string,
     selected: bool,
     initial: string,
     avatar-index: int,
@@ -1346,6 +1349,12 @@ export component AppWindow inherits Window {
     in-out property <string> current-changelog-en: "";
     in-out property <string> current-changelog-bn: "";
     in-out property <string> contacts-status: "";
+    // Settings -> About crash diagnostics (build stamp +
+    // crash-log tail, refreshed on settings open).
+    in-out property <string> crash-diagnostics-text: "";
+    in-out property <string> crash-diagnostics-summary: "";
+    // Two-tap clear confirmation for the crash log.
+    in-out property <bool> crash-log-clear-armed: false;
     // True after S.show-safety-number displayed a number, until
     // the user confirms the out-of-band comparison.
     in-out property <bool> safety-verify-pending: false;
@@ -2301,6 +2310,9 @@ export component AppWindow inherits Window {
     callback refresh-sos();
     callback hide-my-qr();
     callback open-settings();
+    callback copy-crash-diagnostics();
+    callback refresh-crash-diagnostics();
+    callback clear-crash-diagnostics();
     callback refresh-constellation();
     // App updates (Settings → About).
     callback check-for-updates();
@@ -8469,7 +8481,7 @@ export component AppWindow inherits Window {
                                                     overflow: elide;
                                                 }
                                                 Text {
-                                                    text: member.peer-id;
+                                                    text: member.trust-label != "" ? member.peer-id + " · " + member.trust-label : member.peer-id;
                                                     font-size: 11px * Theme.font-scale;
                                                     color: col-text2;
                                                     vertical-alignment: center;
@@ -12747,6 +12759,37 @@ export component AppWindow inherits Window {
                         Text { text: S.about-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
                         Rectangle { height: 1px; background: col-hairline; }
                         Text { text: S.e2e + " · " + S.no-server; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                        Text { text: S.crash-log-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        Rectangle { height: 1px; background: col-hairline; }
+                        Text { text: S.crash-log-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if crash-diagnostics-summary != "": Text { text: crash-diagnostics-summary; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; accessible-role: text; accessible-label: crash-diagnostics-summary; }
+                        if crash-diagnostics-text != "": Text { text: crash-diagnostics-text; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; accessible-role: text; accessible-label: crash-diagnostics-text; }
+                        if crash-diagnostics-text == "": Text { text: S.crash-log-empty; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.copy-diagnostics; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.copy-diagnostics;
+                                accessible-action-default => { crash-log-clear-armed = false; root.copy-crash-diagnostics(); } clicked => { crash-log-clear-armed = false; root.copy-crash-diagnostics(); } }
+                        }
+                        Rectangle {
+                            height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.crash-log-refresh; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.crash-log-refresh;
+                                accessible-action-default => { crash-log-clear-armed = false; root.refresh-crash-diagnostics(); } clicked => { crash-log-clear-armed = false; root.refresh-crash-diagnostics(); } }
+                        }
+                        Rectangle {
+                            height: 48px; background: crash-log-clear-armed ? col-danger : col-btn; border-radius: 8px;
+                            Text { text: crash-log-clear-armed ? S.crash-log-clear-confirm : S.crash-log-clear; font-size: 14px * Theme.font-scale; font-weight: 600; color: crash-log-clear-armed ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: crash-log-clear-armed ? S.crash-log-clear-confirm : S.crash-log-clear;
+                                accessible-action-default => { if (crash-log-clear-armed) { crash-log-clear-armed = false; root.clear-crash-diagnostics(); } else { crash-log-clear-armed = true; } }
+                                clicked => { if (crash-log-clear-armed) { crash-log-clear-armed = false; root.clear-crash-diagnostics(); } else { crash-log-clear-armed = true; } } }
+                        }
                     }
                     // --- Updates (Signal style card) ---
                     if settings-section == "about": VerticalLayout {

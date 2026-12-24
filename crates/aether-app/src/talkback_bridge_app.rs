@@ -2082,25 +2082,33 @@ mod android_bridge {
         granularity: i32,
         extend_selection: jni::sys::jboolean,
     ) {
-        env.with_env(|env| -> jni::errors::Result<()> {
-            let text = if argument.as_raw().is_null() {
-                None
-            } else {
-                argument.try_to_string(env).ok()
-            };
-            #[allow(clippy::cast_sign_loss)]
-            queue_action(
-                node_id,
-                action as u32,
-                text,
-                selection_start,
-                selection_end,
-                granularity,
-                extend_selection,
-            );
-            Ok(())
-        })
-        .resolve::<jni::errors::LogErrorAndDefault>();
+        // Outer panic guard: `with_env` already catches panics
+        // inside its closure, but a panic in `resolve` (logging
+        // the error/panic) would still unwind across the JNI
+        // boundary into the JVM and abort the process. Catch
+        // everything; the event is dropped, Java sees a normal
+        // return.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env.with_env(|env| -> jni::errors::Result<()> {
+                let text = if argument.as_raw().is_null() {
+                    None
+                } else {
+                    argument.try_to_string(env).ok()
+                };
+                #[allow(clippy::cast_sign_loss)]
+                queue_action(
+                    node_id,
+                    action as u32,
+                    text,
+                    selection_start,
+                    selection_end,
+                    granularity,
+                    extend_selection,
+                );
+                Ok(())
+            })
+            .resolve::<jni::errors::LogErrorAndDefault>();
+        }));
     }
 }
 

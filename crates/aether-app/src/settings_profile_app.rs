@@ -432,6 +432,7 @@ pub(crate) fn process_avatar(bytes: &[u8]) -> anyhow::Result<ProcessedAvatar> {
     if bytes.len() > 32 * 1024 * 1024 {
         anyhow::bail!("image is too large");
     }
+    let _permit = crate::acquire_image_decode_permit(bytes);
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| anyhow::anyhow!("not a supported image"))?;

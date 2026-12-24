@@ -3497,20 +3497,29 @@ extern "system" fn push_new_endpoint_native(
     endpoint: jni::objects::JString<'_>,
     id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(token), Some(endpoint)) = (java_string(env, token), java_string(env, endpoint))
-        else {
-            return Ok(());
-        };
-        let id = nullable_java_string(env, id);
-        forward_push_event(PushEvent::NewEndpoint {
-            token: token.into(),
-            endpoint,
-            id,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(token), Some(endpoint)) =
+                (java_string(env, token), java_string(env, endpoint))
+            else {
+                return Ok(());
+            };
+            let id = nullable_java_string(env, id);
+            forward_push_event(PushEvent::NewEndpoint {
+                token: token.into(),
+                endpoint,
+                id,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for `PushReceiver.nativeOnMessage(String,
@@ -3525,20 +3534,28 @@ extern "system" fn push_message_native(
     bytes: jni::objects::JByteArray<'_>,
     id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(token) = java_string(env, token) else {
-            return Ok(());
-        };
-        let bytes = env.convert_byte_array(&bytes)?;
-        let id = nullable_java_string(env, id);
-        forward_push_event(PushEvent::Message {
-            token: token.into(),
-            bytes,
-            id,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(token) = java_string(env, token) else {
+                return Ok(());
+            };
+            let bytes = env.convert_byte_array(&bytes)?;
+            let id = nullable_java_string(env, id);
+            forward_push_event(PushEvent::Message {
+                token: token.into(),
+                bytes,
+                id,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for `GmsPushReceiver.nativeOnGmsToken(String)`.
@@ -3548,16 +3565,24 @@ extern "system" fn gms_token_native(
     _class: jni::objects::JClass<'_>,
     token: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(token) = java_string(env, token) else {
-            return Ok(());
-        };
-        forward_push_event(PushEvent::GmsToken {
-            token: token.into(),
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(token) = java_string(env, token) else {
+                return Ok(());
+            };
+            forward_push_event(PushEvent::GmsToken {
+                token: token.into(),
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for `GmsPushReceiver.nativeOnGmsError(String)`.
@@ -3567,14 +3592,22 @@ extern "system" fn gms_error_native(
     _class: jni::objects::JClass<'_>,
     error: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(error) = java_string(env, error) else {
-            return Ok(());
-        };
-        forward_push_event(PushEvent::GmsError { error });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(error) = java_string(env, error) else {
+                return Ok(());
+            };
+            forward_push_event(PushEvent::GmsError { error });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for `GmsPushReceiver.nativeOnGmsMessage(byte[])`:
@@ -3586,12 +3619,20 @@ extern "system" fn gms_message_native(
     _class: jni::objects::JClass<'_>,
     bytes: jni::objects::JByteArray<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let bytes = env.convert_byte_array(&bytes)?;
-        forward_push_event(PushEvent::GmsMessage { bytes });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let bytes = env.convert_byte_array(&bytes)?;
+            forward_push_event(PushEvent::GmsMessage { bytes });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -3603,18 +3644,26 @@ extern "system" fn push_registration_failed_native(
     token: jni::objects::JString<'_>,
     reason: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(token) = java_string(env, token) else {
-            return Ok(());
-        };
-        let reason = nullable_java_string(env, reason);
-        forward_push_event(PushEvent::RegistrationFailed {
-            token: token.into(),
-            reason,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(token) = java_string(env, token) else {
+                return Ok(());
+            };
+            let reason = nullable_java_string(env, reason);
+            forward_push_event(PushEvent::RegistrationFailed {
+                token: token.into(),
+                reason,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for `PushReceiver.nativeOnUnregistered(String)`.
@@ -3624,16 +3673,24 @@ extern "system" fn push_unregistered_native(
     _class: jni::objects::JClass<'_>,
     token: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(token) = java_string(env, token) else {
-            return Ok(());
-        };
-        forward_push_event(PushEvent::Unregistered {
-            token: token.into(),
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(token) = java_string(env, token) else {
+                return Ok(());
+            };
+            forward_push_event(PushEvent::Unregistered {
+                token: token.into(),
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -3645,18 +3702,26 @@ extern "system" fn push_temp_unavailable_native(
     token: jni::objects::JString<'_>,
     use_distributor: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(token) = java_string(env, token) else {
-            return Ok(());
-        };
-        let use_distributor = nullable_java_string(env, use_distributor);
-        forward_push_event(PushEvent::TempUnavailable {
-            token: token.into(),
-            use_distributor,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(token) = java_string(env, token) else {
+                return Ok(());
+            };
+            let use_distributor = nullable_java_string(env, use_distributor);
+            forward_push_event(PushEvent::TempUnavailable {
+                token: token.into(),
+                use_distributor,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -4052,16 +4117,21 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
                 crate::refresh_contacts_from_notification(state);
                 return;
             }
-            // Cancel the shade entry BEFORE the heavy accept
-            // tail (freeze audit 6): accept_contact does serial
-            // encrypted-store writes, deposit copies and
-            // presence fan-out, and the notification lingering
-            // through all of it read as a frozen shade. The
-            // request stays actionable in-app if accept errors.
+            // Cancel the shade entry BEFORE the accept
+            // transition (freeze audit 6): the notification
+            // lingering through store writes read as a frozen
+            // shade. The request stays actionable in-app if
+            // accept errors. Shade split: only the book
+            // transition + persist run on this serial action
+            // thread (tap order preserved); deposit copies,
+            // frame send/watcher and presence/push fan-out
+            // run on the accept tail thread, which repaints
+            // again (coalesced) when it lands — later shade
+            // actions no longer queue behind the tail.
             state
                 .push
                 .cancel_contact_request_notification(&conversation_id);
-            match crate::contact_presence::accept_contact(state, &peer_id) {
+            match crate::contact_presence::accept_contact_shade(state, &peer_id) {
                 Ok(()) => info!("push: contact request from {peer_id} accepted from shade"),
                 Err(e) => warn!("push: shade accept for {peer_id} failed: {e}"),
             }
@@ -4085,12 +4155,14 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
                 crate::refresh_contacts_from_notification(state);
                 return;
             }
-            // Same shade-first split as Accept above: cancel
-            // before the decline tail, repaint after it.
+            // Same shade split as Accept above: cancel
+            // before the transition, repaint right after it;
+            // own-device sync + trust-cache tail runs on its
+            // own thread and repaints again when done.
             state
                 .push
                 .cancel_contact_request_notification(&conversation_id);
-            match crate::contact_presence::decline_contact(state, &peer_id) {
+            match crate::contact_presence::decline_contact_shade(state, &peer_id) {
                 Ok(()) => info!("push: contact request from {peer_id} declined from shade"),
                 Err(e) => warn!("push: shade decline for {peer_id} failed: {e}"),
             }
@@ -4240,19 +4312,27 @@ extern "system" fn notification_reply_native(
     conversation_id: jni::objects::JString<'_>,
     text: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(conversation_id), Some(text)) =
-            (java_string(env, conversation_id), java_string(env, text))
-        else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::Reply {
-            conversation_id,
-            text,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(conversation_id), Some(text)) =
+                (java_string(env, conversation_id), java_string(env, text))
+            else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::Reply {
+                conversation_id,
+                text,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4263,14 +4343,22 @@ extern "system" fn notification_mark_read_native(
     _class: jni::objects::JClass<'_>,
     conversation_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(conversation_id) = java_string(env, conversation_id) else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::MarkRead { conversation_id });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(conversation_id) = java_string(env, conversation_id) else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::MarkRead { conversation_id });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4281,14 +4369,22 @@ extern "system" fn notification_open_native(
     _class: jni::objects::JClass<'_>,
     conversation_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let Some(conversation_id) = java_string(env, conversation_id) else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::Open { conversation_id });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(conversation_id) = java_string(env, conversation_id) else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::Open { conversation_id });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Whether a cold-start missed-call tap asked for the Calls
@@ -4361,20 +4457,28 @@ extern "system" fn notification_call_back_native(
     group_id: jni::objects::JString<'_>,
     video: jni::sys::jboolean,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(peer_id), Some(group_id)) =
-            (java_string(env, peer_id), java_string(env, group_id))
-        else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::CallBack {
-            peer_id,
-            group_id,
-            video,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(peer_id), Some(group_id)) =
+                (java_string(env, peer_id), java_string(env, group_id))
+            else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::CallBack {
+                peer_id,
+                group_id,
+                video,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4386,16 +4490,24 @@ extern "system" fn notification_message_native(
     peer_id: jni::objects::JString<'_>,
     group_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(peer_id), Some(group_id)) =
-            (java_string(env, peer_id), java_string(env, group_id))
-        else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::Message { peer_id, group_id });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(peer_id), Some(group_id)) =
+                (java_string(env, peer_id), java_string(env, group_id))
+            else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::Message { peer_id, group_id });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4407,16 +4519,24 @@ extern "system" fn notification_answer_call_native(
     peer_id: jni::objects::JString<'_>,
     group_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(peer_id), Some(group_id)) =
-            (java_string(env, peer_id), java_string(env, group_id))
-        else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::AnswerCall { peer_id, group_id });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(peer_id), Some(group_id)) =
+                (java_string(env, peer_id), java_string(env, group_id))
+            else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::AnswerCall { peer_id, group_id });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4428,16 +4548,24 @@ extern "system" fn notification_decline_call_native(
     peer_id: jni::objects::JString<'_>,
     group_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(peer_id), Some(group_id)) =
-            (java_string(env, peer_id), java_string(env, group_id))
-        else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::DeclineCall { peer_id, group_id });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(peer_id), Some(group_id)) =
+                (java_string(env, peer_id), java_string(env, group_id))
+            else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::DeclineCall { peer_id, group_id });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4449,19 +4577,27 @@ extern "system" fn notification_accept_contact_native(
     peer_id: jni::objects::JString<'_>,
     conversation_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(peer_id), Some(conversation_id)) =
-            (java_string(env, peer_id), java_string(env, conversation_id))
-        else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::AcceptContact {
-            peer_id,
-            conversation_id,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(peer_id), Some(conversation_id)) =
+                (java_string(env, peer_id), java_string(env, conversation_id))
+            else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::AcceptContact {
+                peer_id,
+                conversation_id,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4473,19 +4609,27 @@ extern "system" fn notification_decline_contact_native(
     peer_id: jni::objects::JString<'_>,
     conversation_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Some(peer_id), Some(conversation_id)) =
-            (java_string(env, peer_id), java_string(env, conversation_id))
-        else {
-            return Ok(());
-        };
-        forward_notification_action(NotificationAction::DeclineContact {
-            peer_id,
-            conversation_id,
-        });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(peer_id), Some(conversation_id)) =
+                (java_string(env, peer_id), java_string(env, conversation_id))
+            else {
+                return Ok(());
+            };
+            forward_notification_action(NotificationAction::DeclineContact {
+                peer_id,
+                conversation_id,
+            });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4495,11 +4639,19 @@ extern "system" fn notification_open_calls_native(
     mut env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
 ) {
-    env.with_env(|_env| -> jni::errors::Result<()> {
-        forward_notification_action(NotificationAction::OpenCalls);
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|_env| -> jni::errors::Result<()> {
+            forward_notification_action(NotificationAction::OpenCalls);
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 /// Native callback for
@@ -4510,12 +4662,20 @@ extern "system" fn notification_open_contacts_native(
     _class: jni::objects::JClass<'_>,
     conversation_id: jni::objects::JString<'_>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let conversation_id = java_string(env, conversation_id).unwrap_or_default();
-        forward_notification_action(NotificationAction::OpenContacts { conversation_id });
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    // Outer panic guard: `with_env` already catches panics
+    // inside its closure, but a panic in `resolve` (logging
+    // the error/panic) would still unwind across the JNI
+    // boundary into the JVM and abort the process. Catch
+    // everything; the event is dropped, Java sees a normal
+    // return.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let conversation_id = java_string(env, conversation_id).unwrap_or_default();
+            forward_notification_action(NotificationAction::OpenContacts { conversation_id });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
 }
 
 // ---------------------------------------------------------------------------

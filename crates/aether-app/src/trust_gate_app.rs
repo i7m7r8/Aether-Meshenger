@@ -92,6 +92,15 @@ fn canonical(state: &AppState, peer_id: &str) -> String {
     state.session.canonical_identity(peer_id)
 }
 
+/// One contact row as the snapshot keeps it: every field
+/// trust derivation or the overview can name, so neither
+/// re-reads (decrypts) the row per peer.
+struct SnapshotContact {
+    blocked: bool,
+    verified: bool,
+    display_name: String,
+}
+
 /// The store-derived inputs [`level`] merges, loaded once.
 /// ANR slice A: the chat-list refresh derived a trust label
 /// per row, and every derivation reloaded the trust book,
@@ -103,22 +112,46 @@ fn canonical(state: &AppState, peer_id: &str) -> String {
 struct LevelSnapshot {
     book: TrustBook,
     alerts: std::collections::HashMap<String, safety_change_app::SafetyChangeAlert>,
-    /// peer id -> (blocked, verified)
-    contacts: std::collections::HashMap<String, (bool, bool)>,
+    contacts: std::collections::HashMap<String, SnapshotContact>,
+    /// Contact peer ids in store order (overview rows keep
+    /// the order the contacts list showed).
+    contact_order: Vec<String>,
+    /// Contact-book states, taken under one lock: the
+    /// derivation previously re-locked the book per row.
+    contact_states: std::collections::HashMap<String, ContactState>,
 }
 
 impl LevelSnapshot {
+    /// Full snapshot: trust book, safety alerts, every
+    /// contact row and every contact-book state, each
+    /// loaded exactly once for however many peers derive
+    /// from it (chat/contacts/group-picker rows, overview
+    /// counts, group fan-out, inbound-cache refresh).
     fn load_all(state: &AppState) -> Self {
+        let mut contacts = std::collections::HashMap::new();
+        let mut contact_order = Vec::new();
+        for contact in state.store.list_contacts().unwrap_or_default() {
+            contact_order.push(contact.peer_id.clone());
+            contacts.insert(
+                contact.peer_id,
+                SnapshotContact {
+                    blocked: contact.blocked,
+                    verified: contact.verified,
+                    display_name: contact.display_name,
+                },
+            );
+        }
+        let contact_states = state.contact_book.lock().map_or_default(|book| {
+            book.states()
+                .map(|(peer_id, contact_state)| (peer_id.to_string(), contact_state))
+                .collect()
+        });
         Self {
             book: load_book(state),
             alerts: safety_change_app::load_book(&state.store),
-            contacts: state
-                .store
-                .list_contacts()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|contact| (contact.peer_id.clone(), (contact.blocked, contact.verified)))
-                .collect(),
+            contacts,
+            contact_order,
+            contact_states,
         }
     }
 
@@ -127,22 +160,76 @@ impl LevelSnapshot {
     /// identity's canonical form `is_blocked` would chase).
     fn load_for(state: &AppState, peer_id: &str, identity: &str) -> Self {
         let mut contacts = std::collections::HashMap::new();
+        let mut contact_order = Vec::new();
         for id in [peer_id, identity, &canonical(state, identity)] {
-            if let Ok(Some(contact)) = state.store.get_contact(id) {
-                contacts.insert(contact.peer_id.clone(), (contact.blocked, contact.verified));
+            if let Ok(Some(contact)) = state.store.get_contact(id)
+                && !contacts.contains_key(&contact.peer_id)
+            {
+                contact_order.push(contact.peer_id.clone());
+                contacts.insert(
+                    contact.peer_id,
+                    SnapshotContact {
+                        blocked: contact.blocked,
+                        verified: contact.verified,
+                        display_name: contact.display_name,
+                    },
+                );
             }
         }
+        let contact_states = state.contact_book.lock().map_or_default(|book| {
+            [identity, peer_id]
+                .into_iter()
+                .filter_map(|id| {
+                    book.state(id)
+                        .map(|contact_state| (id.to_string(), contact_state))
+                })
+                .collect()
+        });
         Self {
             book: load_book(state),
             alerts: safety_change_app::load_book(&state.store),
             contacts,
+            contact_order,
+            contact_states,
         }
     }
 
     fn blocked(&self, peer_id: &str) -> bool {
         self.contacts
             .get(peer_id)
-            .is_some_and(|(blocked, _)| *blocked)
+            .is_some_and(|contact| contact.blocked)
+    }
+
+    fn verified(&self, peer_id: &str, identity: &str) -> bool {
+        [identity, peer_id].into_iter().any(|id| {
+            self.contacts
+                .get(id)
+                .is_some_and(|contact| contact.verified)
+        })
+    }
+
+    /// Contact-book state, canonical identity first with
+    /// the presented device id as fallback (the lookup
+    /// [`level`] has always used), from the snapshot.
+    fn contact_state(&self, peer_id: &str, identity: &str) -> Option<ContactState> {
+        self.contact_states
+            .get(identity)
+            .or_else(|| self.contact_states.get(peer_id))
+            .copied()
+    }
+
+    /// Display name from the snapshot, matching
+    /// `display_name_for`: "Me" for the local peer, the
+    /// contact row's name, else the first 12 chars. No
+    /// per-row store read.
+    fn display_name(&self, state: &AppState, peer_id: &str) -> String {
+        if peer_id == state.local_peer_id {
+            return "Me".to_string();
+        }
+        self.contacts.get(peer_id).map_or_else(
+            || peer_id.chars().take(12).collect(),
+            |contact| contact.display_name.clone(),
+        )
     }
 }
 
@@ -208,17 +295,6 @@ pub fn row_labels(
         .collect()
 }
 
-/// Contact-book state for a peer, canonical identity first
-/// with the presented device id as fallback (the lookup
-/// [`level`] has always used).
-fn contact_state_for(state: &AppState, peer_id: &str, identity: &str) -> Option<ContactState> {
-    state
-        .contact_book
-        .lock()
-        .ok()
-        .and_then(|book| book.state(identity).or_else(|| book.state(peer_id)))
-}
-
 /// [`level`] derivation plus the contact-book state it was
 /// derived from. `TrustLevel::Pending` stays direction-blind
 /// (gate semantics unchanged); the state rides along only so
@@ -259,14 +335,10 @@ fn level_and_contact_state_from(
     if book.contact_tombstoned(identity) {
         return (TrustLevel::Unknown, None);
     }
-    let contact_state = contact_state_for(state, peer_id, identity);
+    let contact_state = snapshot.contact_state(peer_id, identity);
     let level = match contact_state {
         Some(ContactState::Accepted) => {
-            let verified = recorded == TrustLevel::Verified
-                || snapshot
-                    .contacts
-                    .get(identity)
-                    .is_some_and(|(_, verified)| *verified);
+            let verified = recorded == TrustLevel::Verified || snapshot.verified(peer_id, identity);
             if verified {
                 TrustLevel::Verified
             } else {
@@ -304,6 +376,24 @@ pub fn gate_open(state: &AppState, peer_id: &str) -> bool {
         level(state, peer_id),
         TrustLevel::Changed | TrustLevel::Blocked
     )
+}
+
+/// [`gate_open`] for many peers from one snapshot (presence
+/// badge rows previously reloaded both books per peer).
+#[must_use]
+pub fn gates_open(
+    state: &AppState,
+    peer_ids: &[String],
+) -> std::collections::HashMap<String, bool> {
+    levels(state, peer_ids)
+        .into_iter()
+        .map(|(peer_id, level)| {
+            (
+                peer_id,
+                !matches!(level, TrustLevel::Changed | TrustLevel::Blocked),
+            )
+        })
+        .collect()
 }
 
 /// Whether an incoming contact request may be shown.
@@ -362,7 +452,11 @@ pub fn admit_contact_request(
     // Crossed request: we already sent them a request
     // (PendingOutgoing, either key) — that is explicit
     // consent, so a decline cooldown/cutoff must not eat
-    // their crossing request forever.
+    // their crossing request forever. Likewise a peer
+    // already PendingIncoming (e.g. resurfaced by a fresh
+    // post-decline room redeem): their real request frame
+    // must be admitted so the book adopts its real ids,
+    // or the Accept echoes synthesised ids forever.
     if matches!(
         admission,
         RequestAdmission::Discard(
@@ -370,9 +464,19 @@ pub fn admit_contact_request(
                 | aether_messaging::trust::DiscardReason::DiscardedByCutoff
         )
     ) && state.contact_book.lock().is_ok_and(|book| {
-        book.state(peer_id) == Some(aether_messaging::contact::ContactState::PendingOutgoing)
-            || book.state(&identity)
-                == Some(aether_messaging::contact::ContactState::PendingOutgoing)
+        matches!(
+            book.state(peer_id),
+            Some(
+                aether_messaging::contact::ContactState::PendingOutgoing
+                    | aether_messaging::contact::ContactState::PendingIncoming
+            )
+        ) || matches!(
+            book.state(&identity),
+            Some(
+                aether_messaging::contact::ContactState::PendingOutgoing
+                    | aether_messaging::contact::ContactState::PendingIncoming
+            )
+        )
     }) {
         return RequestAdmission::Admit;
     }
@@ -388,6 +492,26 @@ pub fn note_accepted(state: &AppState, peer_id: &str) {
     with_book(state, |book| {
         book.on_contact_accepted(&identity, now_millis());
     });
+}
+
+/// [`note_accepted`] without the write: the mutated trust
+/// book as a batch-ready `(key, value)` for
+/// `Store::put_app_state_batch`, so the accept transition
+/// persists contact book + trust book + accept-resend
+/// schedule in one commit instead of three fsync'd puts.
+/// `None` when the book cannot be serialised — the caller
+/// falls back to [`note_accepted`]'s own write.
+#[must_use]
+pub fn prepare_accepted(
+    state: &AppState,
+    peer_id: &str,
+) -> Option<(&'static str, serde_json::Value)> {
+    let identity = canonical(state, peer_id);
+    let mut book = load_book(state);
+    book.on_contact_accepted(&identity, now_millis());
+    serde_json::to_value(&book)
+        .ok()
+        .map(|value| (APP_STATE_KEY, value))
 }
 
 /// Record an outstanding request.
@@ -1128,6 +1252,30 @@ pub fn group_member_allowed(state: &AppState, peer_id: &str) -> bool {
         return false;
     }
     load_book(state).group_member_gate(&identity, peer_id, now_millis()) == GroupMemberGate::Allow
+}
+
+/// [`group_member_allowed`] for many members from one
+/// snapshot: group fan-out previously reloaded the trust
+/// book, safety alerts and contact rows per member (twice:
+/// `level` + `load_book`). Same verdicts, one load.
+#[must_use]
+pub fn group_members_allowed(
+    state: &AppState,
+    peer_ids: &[String],
+) -> std::collections::HashMap<String, bool> {
+    let snapshot = LevelSnapshot::load_all(state);
+    let now = now_millis();
+    peer_ids
+        .iter()
+        .map(|peer_id| {
+            let identity = canonical(state, peer_id);
+            let level = level_and_contact_state_from(state, peer_id, &identity, &snapshot).0;
+            let allowed = !matches!(level, TrustLevel::Changed | TrustLevel::Blocked)
+                && snapshot.book.group_member_gate(&identity, peer_id, now)
+                    == GroupMemberGate::Allow;
+            (peer_id.clone(), allowed)
+        })
+        .collect()
 }
 
 /// Mandatory fetch-verify before peer device fan-out.
@@ -1930,7 +2078,18 @@ pub struct TrustOverviewRow {
 }
 
 /// Trust overview: counts per level, blocked list, revoked
-/// device list. Built from real records only.
+/// device list. Built from real records only, all derived
+/// from one full snapshot: previously every contact ran
+/// [`level`] (reloading both books and re-reading contact
+/// rows per contact) and every blocked/revoked row ran a
+/// per-row `display_name_for` store read. Counts cover the
+/// union of contact rows and trust-book identities (a
+/// blocked/changed identity known only to the book was
+/// listed below but missing from its own count), each
+/// canonical identity counted once (book-only `Unknown`
+/// records — identities merely observed, never contacts —
+/// stay out of the counts); the local peer is not a
+/// contact and never counts.
 #[must_use]
 pub fn overview(
     state: &AppState,
@@ -1940,30 +2099,40 @@ pub fn overview(
     Vec<TrustOverviewRow>,
     Vec<TrustOverviewRow>,
 ) {
-    let book = load_book(state);
-    let contacts = state.store.list_contacts().unwrap_or_default();
+    let snapshot = LevelSnapshot::load_all(state);
+    let book = &snapshot.book;
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut blocked_rows = Vec::new();
-    for contact in &contacts {
-        let lvl = level(state, &contact.peer_id);
-        *counts.entry(lvl.code()).or_insert(0) += 1;
-        if contact.blocked || lvl == TrustLevel::Blocked {
-            blocked_rows.push(TrustOverviewRow {
-                label: contact.display_name.clone(),
-                detail: contact.peer_id.clone(),
-            });
-        }
+    let mut counted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut count_identity =
+        |peer_id: &str,
+         count_unknown: bool,
+         counts: &mut BTreeMap<&'static str, usize>,
+         blocked_rows: &mut Vec<TrustOverviewRow>| {
+            let identity = canonical(state, peer_id);
+            if identity == state.local_peer_id || counted.contains(&identity) {
+                return;
+            }
+            let lvl = level_and_contact_state_from(state, peer_id, &identity, &snapshot).0;
+            if lvl == TrustLevel::Unknown && !count_unknown {
+                return;
+            }
+            counted.insert(identity);
+            *counts.entry(lvl.code()).or_insert(0) += 1;
+            if lvl == TrustLevel::Blocked {
+                blocked_rows.push(TrustOverviewRow {
+                    label: snapshot.display_name(state, peer_id),
+                    detail: peer_id.to_string(),
+                });
+            }
+        };
+    for peer_id in &snapshot.contact_order {
+        count_identity(peer_id, true, &mut counts, &mut blocked_rows);
     }
-    // Blocked identities known only to the trust book.
+    // Identities known only to the trust book (synced from
+    // an own device, or a contact row since removed).
     for record in book.records() {
-        if record.level == TrustLevel::Blocked
-            && !blocked_rows.iter().any(|r| r.detail == record.identity_id)
-        {
-            blocked_rows.push(TrustOverviewRow {
-                label: crate::display_name_for(state, &record.identity_id),
-                detail: record.identity_id.clone(),
-            });
-        }
+        count_identity(&record.identity_id, false, &mut counts, &mut blocked_rows);
     }
     let mut overview_rows = Vec::new();
     for lvl in [
@@ -1979,16 +2148,14 @@ pub fn overview(
             detail: counts.get(lvl.code()).copied().unwrap_or(0).to_string(),
         });
     }
+    let now = now_millis();
     let mut revoked_rows = Vec::new();
     for record in book.records() {
+        let owner = snapshot.display_name(state, &record.identity_id);
         for (device_id, revoked) in &record.revoked_devices {
             revoked_rows.push(TrustOverviewRow {
                 label: device_id.clone(),
-                detail: format!(
-                    "{} · seq {}",
-                    crate::display_name_for(state, &record.identity_id),
-                    revoked.seq
-                ),
+                detail: format!("{owner} · seq {}", revoked.seq),
             });
         }
         for (device_id, banned_at) in &record.banned_devices {
@@ -2003,8 +2170,7 @@ pub fn overview(
             revoked_rows.push(TrustOverviewRow {
                 label: device_id.clone(),
                 detail: format!(
-                    "{} · {}",
-                    crate::display_name_for(state, &record.identity_id),
+                    "{owner} · {}",
                     if bn {
                         "ব্যান করা ডিভাইস"
                     } else {
@@ -2013,18 +2179,15 @@ pub fn overview(
                 ),
             });
         }
-    }
-    // slice4: credential-expired secondary devices, EN/BN.
-    for record in book.records() {
+        // slice4: credential-expired secondary devices, EN/BN.
         for (device_id, window) in &record.device_credentials {
             if device_id != &record.identity_id
-                && book.credential_expired(&record.identity_id, device_id, now_millis())
+                && book.credential_expired(&record.identity_id, device_id, now)
             {
                 revoked_rows.push(TrustOverviewRow {
                     label: device_id.clone(),
                     detail: format!(
-                        "{} · {} · {}",
-                        crate::display_name_for(state, &record.identity_id),
+                        "{owner} · {} · {}",
                         if bn {
                             "ক্রেডেনশিয়াল মেয়াদ শেষ"
                         } else {
@@ -2643,7 +2806,9 @@ mod unban_device_peer_tests {
 
 #[cfg(test)]
 mod row_labels_snapshot_tests {
-    use super::{directional_label, level, note_pending, row_label, row_labels};
+    use super::{
+        directional_label, level, note_blocked, note_pending, overview, row_label, row_labels,
+    };
     use crate::tests::{temp_dir, test_state};
     use aether_messaging::contact::{ContactAction, ContactFrame, ContactState};
     use aether_messaging::trust::TrustLevel;
@@ -2776,6 +2941,32 @@ mod row_labels_snapshot_tests {
             "Pending"
         );
         assert_eq!(row_label(&state, "recorded-peer", true), "অপেক্ষমাণ");
+    }
+
+    #[test]
+    fn overview_counts_book_only_blocked_from_one_snapshot() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        seed_row_label_peers(&state);
+        // Blocked identity known only to the trust book (no
+        // contact row): listed and counted, not one or other.
+        note_blocked(&state, "book-only-blocked");
+        // Merely-observed Unknown record: not a contact, no count.
+        note_pending(&state, "book-only-pending");
+        let (rows, blocked, _revoked) = overview(&state, false);
+        let count = |label: &str| {
+            rows.iter()
+                .find(|row| row.label == label)
+                .map(|row| row.detail.as_str())
+        };
+        // blocked-peer row + book-only-blocked.
+        assert_eq!(count("Blocked"), Some("2"));
+        // outgoing + incoming + recorded + book-only pending.
+        assert_eq!(count("Pending"), Some("4"));
+        assert_eq!(count("Identity changed"), Some("1"));
+        assert!(blocked.iter().any(|row| row.detail == "blocked-peer"));
+        assert!(blocked.iter().any(|row| row.detail == "book-only-blocked"));
+        assert_eq!(blocked.len(), 2);
     }
 
     #[test]

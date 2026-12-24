@@ -835,6 +835,13 @@ export global S {
     out property <string> call-diagnostics-title: bn ? "কল ডায়াগনস্টিকস" : "Call diagnostics";
     out property <string> group-leg-diagnostics-title: bn ? "গ্রুপ কলের লেগ ডায়াগনস্টিকস" : "Group-call leg diagnostics";
     out property <string> copy-diagnostics: bn ? "ডায়াগনস্টিকস কপি করুন" : "Copy diagnostics";
+    // Settings -> About crash/stall log surface.
+    out property <string> crash-log-heading: bn ? "CRASH ও FREEZE LOG" : "CRASH & FREEZE LOG";
+    out property <string> crash-log-note: bn ? "অ্যাপ crash করলে বা UI আটকে গেলে (ANR) তার প্রমাণ এই ডিভাইসের crash.log-এ লেখা হয় — শুধু action-এর নাম, কোনো বার্তা বা পরিচয় নয়। সমস্যা হলে Copy করে পাঠান।" : "Crashes and UI freezes (ANR) are recorded in crash.log on this device — action names only, never message content or identities. Copy it and send it when something goes wrong.";
+    out property <string> crash-log-refresh: bn ? "আবার পড়ুন" : "Refresh";
+    out property <string> crash-log-clear: bn ? "Log মুছুন" : "Clear log";
+    out property <string> crash-log-clear-confirm: bn ? "নিশ্চিত? আবার চাপুন" : "Sure? Tap again";
+    out property <string> crash-log-empty: bn ? "এখনো কোনো crash বা freeze লেখা হয়নি।" : "No crash or freeze recorded yet.";
     out property <string> call-again: bn ? "আবার কল করুন" : "Call again";
     out property <string> typing-indicators: bn ? "টাইপিং নির্দেশক" : "Typing indicators";
     out property <string> typing-indicators-note: bn ? "চালু থাকলে অন্যরা দেখতে পারবে আপনি লিখছেন কিনা — এমনকি ভয়েস/ভিডিও নোট রেকর্ড করছেন বা ছবি, ভিডিও, ফাইল, স্টিকার, GIF পাঠাচ্ছেন কিনা তাও। গ্রুপে এটি সব সদস্যের কাছে যায়। বন্ধ করলে কেউ কিছুই দেখতে পারবে না। সঙ্গে সঙ্গে কার্যকর হয়।" : "When on, others can see when you are typing — and also when you are recording a voice/video note or sending a photo, video, file, sticker or GIF. In groups this goes to every member. Turn it off and nobody sees any of it either way. Takes effect immediately.";

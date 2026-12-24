@@ -71,6 +71,102 @@ fn inflight() -> &'static Mutex<HashSet<CacheKey>> {
     INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Legacy sidecars are only ever read, never written, by this
+/// build — a miss cannot turn into a hit later in the process,
+/// so remember misses instead of re-reading the filesystem on
+/// every row build / 1 s patch tick for uncached media.
+fn sidecar_misses() -> &'static Mutex<HashSet<CacheKey>> {
+    static MISSES: OnceLock<Mutex<HashSet<CacheKey>>> = OnceLock::new();
+    MISSES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Negative cache for voice rows whose chapters cannot settle
+/// yet (message/media record missing, media not downloaded).
+/// Without it the 1 s patch tick re-ran an encrypted-store
+/// `get_message` + sidecar read + `get_media` per unready row
+/// every second, forever, on the UI thread. Entries carry the
+/// media id once known so a due recheck skips `get_message`.
+struct Unready {
+    media_id: Option<String>,
+    attempts: u32,
+    retry_after_millis: u64,
+}
+
+fn unready() -> &'static Mutex<HashMap<String, Unready>> {
+    static UNREADY: OnceLock<Mutex<HashMap<String, Unready>>> = OnceLock::new();
+    UNREADY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const UNREADY_BASE_MILLIS: u64 = 5_000;
+const UNREADY_MAX_MILLIS: u64 = 60_000;
+/// Derivation is running; only recheck for the landed entry.
+const INFLIGHT_RECHECK_MILLIS: u64 = 2_000;
+const UNREADY_CAP: usize = 1024;
+
+fn unready_backoff_millis(attempts: u32) -> u64 {
+    UNREADY_BASE_MILLIS
+        .saturating_mul(1u64 << attempts.min(4))
+        .min(UNREADY_MAX_MILLIS)
+}
+
+/// `None` = still inside the negative-cache window, skip the
+/// row. `Some(media_id)` = due (or never noted); `media_id` is
+/// the id learned on an earlier attempt, if any.
+fn unready_gate(message_id: &str, now_millis: u64) -> Option<Option<String>> {
+    let guard = unready().lock().ok()?;
+    match guard.get(message_id) {
+        Some(entry) if now_millis < entry.retry_after_millis => None,
+        Some(entry) => Some(entry.media_id.clone()),
+        None => Some(None),
+    }
+}
+
+/// Record an unavailable row with exponential backoff
+/// (5 s → 60 s cap). A landed download is therefore picked up
+/// within a minute, while a never-arriving one costs one store
+/// probe per minute instead of one per second.
+fn note_unready(message_id: &str, media_id: Option<String>, now_millis: u64) {
+    if let Ok(mut guard) = unready().lock() {
+        if guard.len() >= UNREADY_CAP && !guard.contains_key(message_id) {
+            guard.retain(|_, entry| entry.retry_after_millis > now_millis);
+            if guard.len() >= UNREADY_CAP {
+                guard.clear();
+            }
+        }
+        let entry = guard.entry(message_id.to_string()).or_insert(Unready {
+            media_id: None,
+            attempts: 0,
+            retry_after_millis: 0,
+        });
+        if media_id.is_some() {
+            entry.media_id = media_id;
+        }
+        entry.retry_after_millis =
+            now_millis.saturating_add(unready_backoff_millis(entry.attempts));
+        entry.attempts = entry.attempts.saturating_add(1);
+    }
+}
+
+/// Derivation is in flight: recheck soon, without burning a
+/// backoff attempt (the media is present, just not analysed).
+fn note_inflight(message_id: &str, media_id: String, now_millis: u64) {
+    if let Ok(mut guard) = unready().lock() {
+        let entry = guard.entry(message_id.to_string()).or_insert(Unready {
+            media_id: None,
+            attempts: 0,
+            retry_after_millis: 0,
+        });
+        entry.media_id = Some(media_id);
+        entry.retry_after_millis = now_millis.saturating_add(INFLIGHT_RECHECK_MILLIS);
+    }
+}
+
+fn clear_unready(message_id: &str) {
+    if let Ok(mut guard) = unready().lock() {
+        guard.remove(message_id);
+    }
+}
+
 /// Load the persisted cache for this data dir once per process.
 fn ensure_loaded(state: &AppState) {
     let first = loaded_dirs()
@@ -133,14 +229,30 @@ fn cached(state: &AppState, media_id: &str) -> Option<Entry> {
     {
         return Some(entry.clone());
     }
+    let key = (state.data_dir.clone(), media_id.to_string());
+    if sidecar_misses()
+        .lock()
+        .is_ok_and(|guard| guard.contains(&key))
+    {
+        return None;
+    }
     let sidecar = state
         .data_dir
         .join("voice-notes")
         .join(format!("{media_id}.waveform.json"));
-    let peaks = std::fs::read(&sidecar)
+    let Some(peaks) = std::fs::read(&sidecar)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<u8>>(&bytes).ok())
-        .filter(|peaks| !peaks.is_empty())?;
+        .filter(|peaks| !peaks.is_empty())
+    else {
+        if let Ok(mut guard) = sidecar_misses().lock() {
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(key);
+        }
+        return None;
+    };
     let entry = entry_from_peaks(peaks);
     insert_entry(state, media_id, entry.clone());
     // The peaks now live in the encrypted store; the plaintext
@@ -231,31 +343,41 @@ fn derive_peaks(bytes: &[u8]) -> Vec<u8> {
     Vec::new()
 }
 
+enum ScheduleOutcome {
+    /// Cached, already deriving, or derivation just spawned:
+    /// the entry will land on its own.
+    Pending,
+    /// No media record or no downloaded file yet: nothing will
+    /// land until the media arrives, so the caller negative-
+    /// caches the row instead of re-probing every tick.
+    Unavailable,
+}
+
 /// Schedule local derivation for one media id if it is not
 /// cached or already running. Background thread: decoding a
 /// long note never stalls the UI.
-fn schedule(state: &Arc<AppState>, media_id: &str) {
+fn schedule(state: &Arc<AppState>, media_id: &str) -> ScheduleOutcome {
     if cached(state, media_id).is_some() {
-        return;
+        return ScheduleOutcome::Pending;
     }
     let key = (state.data_dir.clone(), media_id.to_string());
     let claimed = inflight()
         .lock()
         .is_ok_and(|mut guard| guard.insert(key.clone()));
     if !claimed {
-        return;
+        return ScheduleOutcome::Pending;
     }
     let Ok(Some(media)) = state.store.get_media(media_id) else {
         if let Ok(mut guard) = inflight().lock() {
             guard.remove(&key);
         }
-        return;
+        return ScheduleOutcome::Unavailable;
     };
     let Some(path) = media.local_path else {
         if let Ok(mut guard) = inflight().lock() {
             guard.remove(&key);
         }
-        return;
+        return ScheduleOutcome::Unavailable;
     };
     let state = state.clone();
     let media_id = media_id.to_string();
@@ -266,6 +388,7 @@ fn schedule(state: &Arc<AppState>, media_id: &str) {
             guard.remove(&key);
         }
     });
+    ScheduleOutcome::Pending
 }
 
 /// Bubble fields for one voice row: display bars, chapter
@@ -307,35 +430,91 @@ pub(crate) fn ui_for(
     (bars, chapters, note.to_string(), true)
 }
 
+/// Last full scan that found no unready voice row, keyed by
+/// (row count, first id, last id). Message kinds are immutable
+/// and new rows append/prepend, so an unchanged signature
+/// cannot have gained an unready voice row; skip re-cloning
+/// every row each second in chats with no pending voice notes.
+fn settled_scan() -> &'static Mutex<Option<(usize, String, String)>> {
+    static SETTLED: OnceLock<Mutex<Option<(usize, String, String)>>> = OnceLock::new();
+    SETTLED.get_or_init(|| Mutex::new(None))
+}
+
 /// One-second tick while a conversation is open: schedule
 /// derivation for voice rows that lack it and patch rows whose
-/// chapters have landed, in place. No-op scan otherwise.
+/// chapters have landed, in place. Unready rows are negative-
+/// cached with backoff (see `note_unready`), and a settled
+/// scan is not repeated while the row signature is unchanged.
 fn patch(app: &AppWindow, state: &Arc<AppState>) {
     let model = app.get_messages();
-    for row in 0..model.row_count() {
+    let row_count = model.row_count();
+    if row_count == 0 {
+        return;
+    }
+    let signature = (
+        row_count,
+        model.row_data(0).map_or_default(|item| item.id.to_string()),
+        model
+            .row_data(row_count - 1)
+            .map_or_default(|item| item.id.to_string()),
+    );
+    if settled_scan()
+        .lock()
+        .is_ok_and(|guard| guard.as_ref() == Some(&signature))
+    {
+        return;
+    }
+    let now_millis = crate::now_millis();
+    let mut had_unready = false;
+    for row in 0..row_count {
         let Some(item) = model.row_data(row) else {
             continue;
         };
         if item.kind != "voice" || item.voice_chapters_ready {
             continue;
         }
-        let Ok(Some(message)) = state.store.get_message(item.id.as_str()) else {
+        had_unready = true;
+        let Some(known_media_id) = unready_gate(item.id.as_str(), now_millis) else {
             continue;
         };
-        let Some(media_id) = message.media_id.as_deref() else {
-            continue;
+        let media_id = match known_media_id {
+            Some(media_id) => media_id,
+            None => {
+                let media_id = state
+                    .store
+                    .get_message(item.id.as_str())
+                    .ok()
+                    .flatten()
+                    .and_then(|message| message.media_id);
+                let Some(media_id) = media_id else {
+                    note_unready(item.id.as_str(), None, now_millis);
+                    continue;
+                };
+                media_id
+            }
         };
-        if cached(state, media_id).is_none() {
-            schedule(state, media_id);
+        if cached(state, &media_id).is_none() {
+            match schedule(state, &media_id) {
+                ScheduleOutcome::Pending => {
+                    note_inflight(item.id.as_str(), media_id, now_millis);
+                }
+                ScheduleOutcome::Unavailable => {
+                    note_unready(item.id.as_str(), Some(media_id), now_millis);
+                }
+            }
             continue;
         }
-        let (bars, chapters, note, ready) = ui_for(state, Some(media_id));
+        clear_unready(item.id.as_str());
+        let (bars, chapters, note, ready) = ui_for(state, Some(&media_id));
         let mut item: MessageItem = item;
         item.voice_waveform = ModelRc::new(VecModel::from(bars));
         item.voice_chapters = ModelRc::new(VecModel::from(chapters));
         item.voice_chapter_note = SharedString::from(note);
         item.voice_chapters_ready = ready;
         model.set_row_data(row, item);
+    }
+    if let Ok(mut guard) = settled_scan().lock() {
+        *guard = if had_unready { None } else { Some(signature) };
     }
 }
 
@@ -388,5 +567,36 @@ mod tests {
         assert_eq!(peaks.len(), 4, "{peaks:?}");
         assert!(peaks[0] > 100 && peaks[3] == 0);
         assert_eq!(derive_peaks(b"not audio at all").len(), 0);
+    }
+
+    #[test]
+    fn unready_backoff_doubles_to_cap() {
+        assert_eq!(unready_backoff_millis(0), 5_000);
+        assert_eq!(unready_backoff_millis(1), 10_000);
+        assert_eq!(unready_backoff_millis(2), 20_000);
+        assert_eq!(unready_backoff_millis(3), 40_000);
+        assert_eq!(unready_backoff_millis(4), UNREADY_MAX_MILLIS);
+        assert_eq!(unready_backoff_millis(99), UNREADY_MAX_MILLIS);
+    }
+
+    #[test]
+    fn unready_gate_skips_until_due_and_keeps_media_id() {
+        let id = "voice-negative-cache-test";
+        clear_unready(id);
+        // Never noted: due, no media id known yet.
+        assert_eq!(unready_gate(id, 1_000), Some(None));
+        note_unready(id, Some("media-1".to_string()), 1_000);
+        // Inside the 5 s window: skipped, no store probe.
+        assert_eq!(unready_gate(id, 5_999), None);
+        // Due again, and the learned media id rides along so
+        // the recheck skips `get_message`.
+        assert_eq!(unready_gate(id, 6_000), Some(Some("media-1".to_string())));
+        // In-flight recheck is short and does not consume the
+        // next backoff step's media id.
+        note_inflight(id, "media-1".to_string(), 6_000);
+        assert_eq!(unready_gate(id, 7_999), None);
+        assert_eq!(unready_gate(id, 8_000), Some(Some("media-1".to_string())));
+        clear_unready(id);
+        assert_eq!(unready_gate(id, 8_000), Some(None));
     }
 }
