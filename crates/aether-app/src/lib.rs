@@ -45102,19 +45102,19 @@ mod tests {
         let current: ModelRc<SharedString> = ModelRc::new(VecModel::from(rows(&["a", "b"])));
         let installed = std::cell::Cell::new(false);
         // Identical rows: nothing installs.
-        install_model_change_only(current.clone(), rows(&["a", "b"]), |_| {
+        install_model_change_only(&current, rows(&["a", "b"]), |_| {
             installed.set(true);
         });
         assert!(!installed.get());
         // Same length, one row changed: patched in place.
-        install_model_change_only(current.clone(), rows(&["a", "c"]), |_| {
+        install_model_change_only(&current, rows(&["a", "c"]), |_| {
             installed.set(true);
         });
         assert!(!installed.get());
         assert_eq!(current.row_data(1).as_deref(), Some("c"));
         // Length change: a fresh model installs.
         let mut fresh = None;
-        install_model_change_only(current, rows(&["a"]), |model| fresh = Some(model));
+        install_model_change_only(&current, rows(&["a"]), |model| fresh = Some(model));
         assert_eq!(fresh.expect("fresh model").row_count(), 1);
     }
 
@@ -50247,7 +50247,7 @@ mod tests {
 
     /// Deliver one caller signalling message through the
     /// real sealed-envelope path (seal on the caller, open
-    /// + accepted-contact gate here), then handle it.
+    /// and accepted-contact gate here), then handle it.
     fn deliver_caller_signal(
         state: &Arc<AppState>,
         caller_state: &Arc<AppState>,

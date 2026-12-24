@@ -109,6 +109,7 @@ fn unready_backoff_millis(attempts: u32) -> u64 {
         .min(UNREADY_MAX_MILLIS)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum UnreadyGate {
     Skip,
     Due(Option<String>),
@@ -590,19 +591,25 @@ mod tests {
         let id = "voice-negative-cache-test";
         clear_unready(id);
         // Never noted: due, no media id known yet.
-        assert_eq!(unready_gate(id, 1_000), Some(None));
+        assert_eq!(unready_gate(id, 1_000), UnreadyGate::Due(None));
         note_unready(id, Some("media-1".to_string()), 1_000);
         // Inside the 5 s window: skipped, no store probe.
-        assert_eq!(unready_gate(id, 5_999), None);
+        assert_eq!(unready_gate(id, 5_999), UnreadyGate::Skip);
         // Due again, and the learned media id rides along so
         // the recheck skips `get_message`.
-        assert_eq!(unready_gate(id, 6_000), Some(Some("media-1".to_string())));
+        assert_eq!(
+            unready_gate(id, 6_000),
+            UnreadyGate::Due(Some("media-1".to_string()))
+        );
         // In-flight recheck is short and does not consume the
         // next backoff step's media id.
         note_inflight(id, "media-1".to_string(), 6_000);
-        assert_eq!(unready_gate(id, 7_999), None);
-        assert_eq!(unready_gate(id, 8_000), Some(Some("media-1".to_string())));
+        assert_eq!(unready_gate(id, 7_999), UnreadyGate::Skip);
+        assert_eq!(
+            unready_gate(id, 8_000),
+            UnreadyGate::Due(Some("media-1".to_string()))
+        );
         clear_unready(id);
-        assert_eq!(unready_gate(id, 8_000), Some(None));
+        assert_eq!(unready_gate(id, 8_000), UnreadyGate::Due(None));
     }
 }

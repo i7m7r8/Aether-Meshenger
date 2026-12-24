@@ -66,11 +66,7 @@ const APP_STATE_PROCESSED: &str = "first_contact_processed";
 /// consumed so a processed-without-keeper wedge can heal
 /// (drop code 21) instead of skipping forever on state
 /// alone. Legacy `APP_STATE_PROCESSED` tuples merge in as
-/// permanent with no binding recorded, but owe one heal
-/// re-ingest (drop code 22): the pre-v2 consume may have
-/// run before the request ever surfaced. Every v2 save
-/// clears the legacy list in the same atomic batch, so a
-/// pruned legacy record can never resurrect on next load.
+/// permanent (no binding recorded, cannot prove heal).
 const APP_STATE_PROCESSED_V2: &str = "first_contact_processed_v2";
 /// Identity-record / deposit refresh cadences while online
 /// come from the unified DHT value-type policy registry
@@ -310,13 +306,6 @@ pub(crate) struct FirstContactState {
     /// slice1: verified device lists for fan-out planning.
     known_memberships: Mutex<HashMap<String, Vec<(String, String)>>>,
     create_attempts: Mutex<HashMap<String, u64>>,
-    /// Per-peer stamp of the last missing-fingerprint
-    /// re-resolve attempt. Separate ledger from
-    /// `create_attempts`: sharing it made a successful
-    /// resolve stamp the very throttle the same-round
-    /// create check then read, so creation always waited
-    /// out 30 s despite the fingerprint just being pinned.
-    fingerprint_resolve_attempts: Mutex<HashMap<String, u64>>,
     /// urgent-sender-finish2: per-peer stamp of the last
     /// preliminary fan-out membership fetch (identity +
     /// membership + announcements in
@@ -362,9 +351,7 @@ fn global_fc() -> &'static FirstContactState {
 /// 20 keeper shield lifted (stale book state names a
 /// different request than the keeper source),
 /// 21 processed-without-keeper heal (processed record
-/// names a request no longer surfaced exact; re-ingested),
-/// 22 legacy processed heal (pre-v2 permanent record with
-/// no exact binding re-ingested once to surface it).
+/// names a request no longer surfaced exact; re-ingested).
 fn note_inbox_drop(fc: &FirstContactState, code: u64) {
     fc.inbox_last_drop_code.store(code, Ordering::SeqCst);
     fc.inbox_last_drop_millis
@@ -632,9 +619,6 @@ pub(crate) fn clear_retry_backoffs(fc: &FirstContactState, state: &AppState) {
         attempts.clear();
     }
     if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
-        attempts.clear();
-    }
-    if let Ok(mut attempts) = fc.fingerprint_resolve_attempts.lock() {
         attempts.clear();
     }
     if let Ok(mut failures) = fc.ingest_failures.lock() {
@@ -1259,7 +1243,7 @@ const DEPOSIT_READBACK_TIMEOUT: Duration = Duration::from_secs(6);
 fn deposit_copy_should_continue(
     best_stored_at: u32,
     slots_tried: usize,
-    verified_stored_at: u32,
+    readback_verified: bool,
     readback_probes: usize,
 ) -> bool {
     slots_tried < usize::from(INBOX_SLOTS_PER_KIND)
@@ -1281,24 +1265,11 @@ fn deposit_readback_verified(fetch: &ChunkedFetch, payload: &[u8]) -> bool {
 /// direct-dial suppression are never earned on receipt
 /// alone; the 90 s degraded retry re-publishes (slot
 /// rotates) and re-probes.
-fn deposit_effective_stored_at(best_stored_at: u32, verified_stored_at: u32) -> u32 {
-    if verified_stored_at > 0 {
-        // Claim only what a fetchable copy proved: a healthy
-        // receipt on an unverified copy must not inflate a
-        // weak verified copy into WAITING/suppression.
-        verified_stored_at
+fn deposit_effective_stored_at(best_stored_at: u32, readback_verified: bool) -> u32 {
+    if readback_verified {
+        best_stored_at
     } else {
         best_stored_at.min(HEALTHY_STORED_AT - 1)
-    }
-}
-
-/// Pure per-copy fold: only a copy whose OWN probe verified
-/// contributes its receipt to the verified count.
-fn deposit_verified_stored_at(current: u32, receipt_stored_at: u32, copy_verified: bool) -> u32 {
-    if copy_verified {
-        current.max(receipt_stored_at)
-    } else {
-        current
     }
 }
 
@@ -1308,14 +1279,14 @@ fn deposit_verified_stored_at(current: u32, receipt_stored_at: u32, copy_verifie
 struct DepositPublishOutcome {
     best_stored_at: u32,
     slots_tried: usize,
-    verified_stored_at: u32,
+    readback_verified: bool,
     readback_probes: usize,
     last_error: Option<String>,
 }
 
 impl DepositPublishOutcome {
     fn effective_stored_at(&self) -> u32 {
-        deposit_effective_stored_at(self.best_stored_at, self.verified_stored_at)
+        deposit_effective_stored_at(self.best_stored_at, self.readback_verified)
     }
 
     fn healthy(&self) -> bool {
@@ -1330,7 +1301,7 @@ impl DepositPublishOutcome {
     /// the exact stage is `DEPOSIT_READBACK_FAILED`, not a
     /// generic publishing/weak-store stage.
     fn readback_failed(&self) -> bool {
-        self.best_stored_at > 0 && self.readback_probes > 0 && self.verified_stored_at == 0
+        self.best_stored_at > 0 && self.readback_probes > 0 && !self.readback_verified
     }
 
     fn degraded_stage(&self) -> SessionBlocker {
@@ -1363,7 +1334,7 @@ async fn publish_deposit_copies(
     let mut outcome = DepositPublishOutcome {
         best_stored_at: 0,
         slots_tried: 0,
-        verified_stored_at: 0,
+        readback_verified: false,
         readback_probes: 0,
         last_error: None,
     };
@@ -1371,7 +1342,7 @@ async fn publish_deposit_copies(
         if !deposit_copy_should_continue(
             outcome.best_stored_at,
             outcome.slots_tried,
-            outcome.verified_stored_at > 0,
+            outcome.readback_verified,
             outcome.readback_probes,
         ) {
             break;
@@ -1399,16 +1370,11 @@ async fn publish_deposit_copies(
                     ),
                 )
                 .await;
-                let copy_verified = matches!(
+                outcome.readback_verified = matches!(
                     &probe,
                     Ok(Ok(fetch)) if deposit_readback_verified(fetch, &sealed.payload)
                 );
-                outcome.verified_stored_at = deposit_verified_stored_at(
-                    outcome.verified_stored_at,
-                    receipt.stored_at,
-                    copy_verified,
-                );
-                if !copy_verified {
+                if !outcome.readback_verified {
                     warn!(
                         "DEPOSIT_READBACK_FAILED slot={slot} probe={} stored_at={} outcome={}",
                         outcome.readback_probes,
@@ -1487,28 +1453,15 @@ fn save_deposits(state: &AppState, deposits: &[PendingDeposit]) {
 }
 
 /// One consumed deposit. `permanent` = permanent-invalid
-/// or legacy tuple: skip forever (within prune window),
-/// except a legacy record whose one-shot heal is still
-/// owed (below). Non-permanent records name the exact
-/// request whose surface consumed the source; the poll
-/// skip then holds only while that exact request is
-/// still surfaced/terminal — if the book entry regressed
+/// or legacy tuple: skip forever (within prune window).
+/// Non-permanent records name the exact request whose
+/// surface consumed the source; the poll skip then holds
+/// only while that exact request is still
+/// surfaced/terminal — if the book entry regressed
 /// (deleted, crossed `PendingOutgoing`, replaced by a
 /// newer request) and no keeper shields the source, the
 /// deposit re-ingests (drop code 21) instead of the
 /// request being wedged behind a bare processed id.
-/// `legacy` marks a record that came from (or was
-/// cross-marked by) the pre-v2 tuple list: it was
-/// consumed with no exact peer+request binding, so it
-/// may be the old consume-before-surface wedge.
-/// `heal_consumed` closes that heal: the first terminal
-/// re-record after the heal re-ingest (exact surface or
-/// permanent verdict) sets it, so the heal never
-/// re-arms. Records written by this build are never
-/// `legacy`, and old v2 JSON defaults both flags false
-/// (a v2-only permanent record owes no heal; a migrated
-/// legacy record is cross-marked on load while the
-/// legacy list still exists, then persists the flag).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ProcessedDeposit {
     id: String,
@@ -1521,88 +1474,32 @@ struct ProcessedDeposit {
     request_id: String,
     #[serde(default)]
     permanent: bool,
-    #[serde(default)]
-    legacy: bool,
-    #[serde(default)]
-    heal_consumed: bool,
-}
-
-impl ProcessedDeposit {
-    /// Legacy one-shot heal still owed: a pre-v2 permanent
-    /// record no terminal re-record has closed yet.
-    fn legacy_heal_owed(&self) -> bool {
-        self.permanent && self.legacy && !self.heal_consumed
-    }
-}
-
-/// Merge the pre-v2 tuple list into the v2 records
-/// (pure). A legacy id already in v2 cross-marks that
-/// record `legacy` (its stamp/binding win: an earlier
-/// build may already have migrated the poison into v2
-/// while leaving the tuple list behind); a legacy-only
-/// id appends as a permanent, heal-owed record.
-fn merge_legacy_processed(
-    mut processed: Vec<ProcessedDeposit>,
-    legacy: Vec<(String, u64)>,
-) -> Vec<ProcessedDeposit> {
-    for (id, at) in legacy {
-        let mut known = false;
-        for entry in processed.iter_mut().filter(|entry| entry.id == id) {
-            entry.legacy = true;
-            known = true;
-        }
-        if !known {
-            processed.push(ProcessedDeposit {
-                id,
-                at,
-                peer_id: String::new(),
-                request_id: String::new(),
-                permanent: true,
-                legacy: true,
-                heal_consumed: false,
-            });
-        }
-    }
-    processed
 }
 
 fn load_processed(state: &AppState) -> Vec<ProcessedDeposit> {
-    let processed = state
+    let mut processed = state
         .store
         .get_app_state::<Vec<ProcessedDeposit>>(APP_STATE_PROCESSED_V2)
         .ok()
         .flatten()
         .unwrap_or_default();
-    let legacy = state
+    if let Ok(Some(legacy)) = state
         .store
         .get_app_state::<Vec<(String, u64)>>(APP_STATE_PROCESSED)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    merge_legacy_processed(processed, legacy)
-}
-
-/// Persist the v2 records and clear the legacy tuple
-/// list in ONE atomic batch. Writing v2 alone left the
-/// tuples behind: a legacy record pruned from the v2
-/// vec resurrected as a permanent veto on the next load.
-/// A failed batch writes nothing, so the legacy list
-/// survives for the next save to retry the migration.
-fn save_processed_and_clear_legacy(state: &AppState, processed: &[ProcessedDeposit]) {
-    let values = (
-        serde_json::to_value(processed),
-        serde_json::to_value(Vec::<(String, u64)>::new()),
-    );
-    let (Ok(processed_value), Ok(legacy_clear)) = values else {
-        warn!("first-contact processed serialise failed; legacy list left for retry");
-        return;
-    };
-    if let Err(e) = state.store.put_app_state_batch(&[
-        (APP_STATE_PROCESSED_V2, processed_value),
-        (APP_STATE_PROCESSED, legacy_clear),
-    ]) {
-        warn!("first-contact processed persist failed: {e}");
+    {
+        for (id, at) in legacy {
+            if !processed.iter().any(|entry| entry.id == id) {
+                processed.push(ProcessedDeposit {
+                    id,
+                    at,
+                    peer_id: String::new(),
+                    request_id: String::new(),
+                    permanent: true,
+                });
+            }
+        }
     }
+    processed
 }
 
 /// urgent-rx-p13-surface-fix pure: prune past deposit
@@ -1640,8 +1537,7 @@ fn prune_processed(processed: &mut Vec<ProcessedDeposit>, now: u64) -> usize {
 }
 
 /// Permanent consume: permanent-invalid deposits and
-/// Respond completion. Never heals at poll, and closes
-/// any legacy heal owed for the same id.
+/// Respond completion. Never heals at poll.
 fn record_processed(state: &AppState, fc: &FirstContactState, deposit_id_hex: &str) {
     record_processed_bound(state, fc, deposit_id_hex, "", "", true);
 }
@@ -1649,9 +1545,7 @@ fn record_processed(state: &AppState, fc: &FirstContactState, deposit_id_hex: &s
 /// Exact consume: the source was consumed because THIS
 /// request surfaced/settled. If that exact surface later
 /// regresses and no keeper shields the source, poll
-/// re-ingests it (drop code 21) instead of wedging. A
-/// bound exact re-record also clears a prior permanent
-/// (legacy-poisoned) record for the same id.
+/// re-ingests it (drop code 21) instead of wedging.
 fn record_processed_exact(
     state: &AppState,
     fc: &FirstContactState,
@@ -1679,49 +1573,13 @@ fn record_processed_bound(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = now_millis();
     let mut processed = load_processed(state);
-    upsert_processed(
-        &mut processed,
-        deposit_id_hex,
-        peer_id,
-        request_id,
-        permanent,
-        now,
-    );
-    let young_evicted = prune_processed(&mut processed, now);
-    if young_evicted > 0 {
-        warn!(
-            "first-contact processed hard cap evicted {young_evicted} ids younger than the deposit TTL (flood bound)"
-        );
-    }
-    save_processed_and_clear_legacy(state, &processed);
-}
-
-/// Insert or refresh one processed record (pure).
-/// Clear-on-exact: a bound exact re-record (non-empty
-/// peer AND request, `"frameless"` included) proves this
-/// exact request surfaced/settled, so it clears a prior
-/// permanent verdict for the same id — previously
-/// `entry.permanent || permanent` kept a legacy-poisoned record
-/// permanent forever, binding or not. A permanent
-/// re-record is the other terminal verdict and closes
-/// the legacy heal the same way. An exact-but-unbound
-/// re-record (empty request: legacy keeper, Accepted-only
-/// proof) leaves permanent/heal state untouched: the
-/// shielded verdict skips while the book stays settled,
-/// and the heal is still owed if it regresses. Fresh
-/// records are never legacy and owe no heal.
-fn upsert_processed(
-    processed: &mut Vec<ProcessedDeposit>,
-    deposit_id_hex: &str,
-    peer_id: &str,
-    request_id: &str,
-    permanent: bool,
-    now: u64,
-) {
     if let Some(entry) = processed
         .iter_mut()
         .find(|entry| entry.id == deposit_id_hex)
     {
+        // Refresh the binding/stamp: a heal re-ingest that
+        // surfaces again must re-arm the exact skip, and a
+        // permanent verdict outranks an exact one.
         entry.at = now;
         if !peer_id.is_empty() {
             entry.peer_id = peer_id.to_string();
@@ -1729,11 +1587,7 @@ fn upsert_processed(
         if !request_id.is_empty() {
             entry.request_id = request_id.to_string();
         }
-        if permanent || (!peer_id.is_empty() && !request_id.is_empty()) {
-            entry.permanent = permanent;
-            entry.legacy = false;
-            entry.heal_consumed = true;
-        }
+        entry.permanent = entry.permanent || permanent;
     } else {
         processed.push(ProcessedDeposit {
             id: deposit_id_hex.to_string(),
@@ -1741,9 +1595,19 @@ fn upsert_processed(
             peer_id: peer_id.to_string(),
             request_id: request_id.to_string(),
             permanent,
-            legacy: false,
-            heal_consumed: true,
         });
+    }
+    let young_evicted = prune_processed(&mut processed, now);
+    if young_evicted > 0 {
+        warn!(
+            "first-contact processed hard cap evicted {young_evicted} ids younger than the deposit TTL (flood bound)"
+        );
+    }
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PROCESSED_V2, &processed)
+    {
+        warn!("first-contact processed persist failed: {e}");
     }
 }
 
@@ -2088,11 +1952,6 @@ fn clear_create_attempt(fc: &FirstContactState, peer_id: &str) {
     // re-runs the preliminary membership fetch at once
     // (a sibling device may have appeared since the stamp).
     if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
-        attempts.remove(peer_id);
-    }
-    // Explicit user intent also re-resolves a missing
-    // fingerprint at once, not after a failed resolve.
-    if let Ok(mut attempts) = fc.fingerprint_resolve_attempts.lock() {
         attempts.remove(peer_id);
     }
 }
@@ -3264,20 +3123,6 @@ fn deposit_create_throttled(last_attempt_millis: Option<u64>, now_millis: u64) -
         .is_some_and(|at| now_millis.saturating_sub(at) < DEPOSIT_CREATE_THROTTLE_MILLIS)
 }
 
-/// Claim one throttled attempt slot: `true` (and stamped
-/// at `now`) when the last attempt is outside the window.
-/// Stamp-before-await is the phase-cancel guard.
-fn claim_attempt(attempts: &Mutex<HashMap<String, u64>>, peer_id: &str, now: u64) -> bool {
-    attempts.lock().map_or(true, |mut attempts| {
-        if deposit_create_throttled(attempts.get(peer_id).copied(), now) {
-            false
-        } else {
-            attempts.insert(peer_id.to_string(), now);
-            true
-        }
-    })
-}
-
 /// Pure eligibility: pending-outgoing always; accepted
 /// only while sessionless (an accepted contact whose
 /// session was lost must re-bootstrap via deposit, not
@@ -3592,12 +3437,17 @@ async fn drive_pending_deposits(
             // throttled by the create-attempt stamp) and
             // pin on endpoint match, then fall through to
             // create in this same round.
-            let resolved =
-                if claim_attempt(&fc.fingerprint_resolve_attempts, &peer_id, now_millis()) {
-                    resolve_fingerprint_from_dht(state, &peer_id).await
-                } else {
-                    None
-                };
+            let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
+                deposit_create_throttled(attempts.get(&peer_id).copied(), now)
+            });
+            let resolved = if throttled {
+                None
+            } else {
+                if let Ok(mut attempts) = fc.create_attempts.lock() {
+                    attempts.insert(peer_id.clone(), now_millis());
+                }
+                resolve_fingerprint_from_dht(state, &peer_id).await
+            };
             if let Some(fingerprint) = resolved {
                 fingerprint
             } else {
@@ -3608,17 +3458,16 @@ async fn drive_pending_deposits(
                 continue;
             }
         };
-        // Fresh clock: resolve/earlier peers may have
-        // awaited for minutes since the phase start, and a
-        // successful resolve must create in this same round.
-        let create_now = now_millis();
-        let throttled = fc.create_attempts.lock().is_ok_and(|attempts| {
-            deposit_create_throttled(attempts.get(&peer_id).copied(), create_now)
-        });
+        // Throttle CHECK only here; the timestamp is taken
+        // after the identity fetch in create_deposit.
+        let throttled = fc
+            .create_attempts
+            .lock()
+            .is_ok_and(|attempts| deposit_create_throttled(attempts.get(&peer_id).copied(), now));
         if throttled {
             continue;
         }
-        create_deposits_for_peer(state, fc, dht, &peer_id, &fingerprint, create_now).await;
+        create_deposits_for_peer(state, fc, dht, &peer_id, &fingerprint, now).await;
     }
     // Recreate glare back-deposits fresh (new handshake /
     // payload / id), throttled like ordinary creation.
@@ -4760,7 +4609,7 @@ async fn create_deposit(
 /// spawned on the app runtime handle so queue-event callers
 /// outside a Tokio context cannot panic on `tokio::spawn`.
 /// Pre-acceptance the endpoint held is the invite/identity
-/// one (UnifiedPush, or the GMS wake capability the owner
+/// one (`UnifiedPush`, or the GMS wake capability the owner
 /// chose to share in their invite — see
 /// `PushEndpoint::is_first_contact_shareable`).
 fn wake_peer(state: &Arc<AppState>, peer_id: &str) {
@@ -5083,7 +4932,7 @@ async fn drive_pending_responds(
                 current,
                 &entry.peer_id,
                 &entry.payload_hex,
-                outcome.effective_stored_at(),
+                outcome.best_stored_at,
                 now,
             );
         });
@@ -5316,17 +5165,13 @@ fn keeper_shield_verdicts(
 
 /// Processed-wedged heal (pure): whether the processed
 /// record skips this deposit at poll. Permanent records
-/// skip, except a legacy record whose one-shot heal is
-/// still owed: it re-ingests (drop code 22) unless its
-/// bound request is already surfaced/terminal exact
-/// (`Shielded` verdict — skip without consuming the
-/// heal, which stays owed if the book regresses), and
+/// always skip. Exact records skip only while that exact
+/// request is still surfaced/terminal (`Shielded`
+/// verdict) — a regressed surface with no keeper
+/// shielding the source re-ingests (drop code 21), and
 /// an unshielded keeper source re-ingests regardless
-/// (drop codes 19/20, keeper-exempt: the heal is not
-/// spent on a keeper-owned source). Exact records skip
-/// only while that exact request is still
-/// surfaced/terminal — a regressed surface with no
-/// keeper shielding the source re-ingests (drop 21).
+/// (drop codes 19/20). Legacy tuples merged as permanent
+/// cannot heal: no binding was recorded.
 fn processed_skip_applies(
     record: Option<&ProcessedDeposit>,
     unshielded_keeper_source: bool,
@@ -5334,10 +5179,7 @@ fn processed_skip_applies(
 ) -> bool {
     match record {
         None => false,
-        Some(record) if record.permanent => {
-            !(record.legacy_heal_owed()
-                && (unshielded_keeper_source || exact_verdict != KeeperShieldVerdict::Shielded))
-        }
+        Some(record) if record.permanent => true,
         Some(_) => !unshielded_keeper_source && exact_verdict == KeeperShieldVerdict::Shielded,
     }
 }
@@ -5659,19 +5501,6 @@ async fn ingest_poll_fetches(
         // re-ingest below (drop 21), after backoff gate.
         let processed_heal = processed_record.is_some_and(|record| !record.permanent)
             && !unshielded_sources.contains_key(&deposit_id_hex);
-        // Legacy one-shot heal (drop 22): pre-v2 permanent
-        // record, no exact binding. Keeper-exempt: a
-        // shielded keeper source skips below without
-        // spending the heal, an unshielded keeper source
-        // re-ingests as drop 19/20. The heal is consumed
-        // only by the terminal re-record inside ingest
-        // (exact clears it, permanent closes it); a
-        // transient failure retries after backoff, like
-        // any unprocessed deposit, and never re-arms once
-        // a terminal record lands.
-        let legacy_heal = processed_record.is_some_and(ProcessedDeposit::legacy_heal_owed)
-            && !unshielded_sources.contains_key(&deposit_id_hex)
-            && !pending_sources.contains(&deposit_id_hex);
         if pending_sources.contains(&deposit_id_hex) {
             fc.inbox_skip_shield_total.fetch_add(1, Ordering::SeqCst);
             continue;
@@ -5696,11 +5525,6 @@ async fn ingest_poll_fetches(
             note_inbox_drop(fc, code);
             warn!(
                 "first-contact keeper shield lifted for {peer_id} ({verdict:?}): source deposit re-ingesting to surface the exact request (drop_code={code})"
-            );
-        } else if legacy_heal {
-            note_inbox_drop(fc, 22);
-            warn!(
-                "first-contact legacy processed heal: pre-v2 permanent record re-ingesting once to surface the exact request (drop_code=22)"
             );
         } else if processed_heal {
             note_inbox_drop(fc, 21);
@@ -6646,7 +6470,7 @@ async fn deposit_respond(
             pending,
             &deposit.sender_endpoint_id,
             &payload_hex,
-            outcome.effective_stored_at(),
+            outcome.best_stored_at,
             now,
         );
     });
@@ -7503,8 +7327,6 @@ mod tests {
             peer_id: String::new(),
             request_id: String::new(),
             permanent: true,
-            legacy: false,
-            heal_consumed: true,
         };
         // Soft cap exceeded by young ids only: all kept.
         let mut processed: Vec<ProcessedDeposit> = (0..=MAX_PROCESSED_DEPOSITS)
@@ -7789,18 +7611,10 @@ mod tests {
         ));
         // Unverified healthy receipt caps to degraded;
         // verified keeps it; nowhere stays nowhere.
-        assert_eq!(deposit_effective_stored_at(20, 0), 4);
-        assert_eq!(deposit_effective_stored_at(20, 20), 20);
-        assert_eq!(deposit_effective_stored_at(3, 0), 3);
-        assert_eq!(deposit_effective_stored_at(0, 0), 0);
-        // Mixed copy: healthy receipt unverified, weak copy
-        // verified — claim only the verified copy's count.
-        let verified = deposit_verified_stored_at(0, 20, false);
-        let verified = deposit_verified_stored_at(verified, 1, true);
-        assert_eq!(verified, 1);
-        assert_eq!(deposit_effective_stored_at(20, verified), 1);
-        assert!(!store_healthy(deposit_effective_stored_at(20, 4)));
-        assert!(store_healthy(deposit_effective_stored_at(20, 5)));
+        assert_eq!(deposit_effective_stored_at(20, false), 4);
+        assert_eq!(deposit_effective_stored_at(20, true), 20);
+        assert_eq!(deposit_effective_stored_at(3, false), 3);
+        assert_eq!(deposit_effective_stored_at(0, false), 0);
     }
 
     #[test]
@@ -8140,43 +7954,6 @@ mod tests {
         assert!(deposit_create_throttled(Some(100_000), 129_999));
         assert!(!deposit_create_throttled(Some(100_000), 130_000));
         assert_eq!(DEPOSIT_CREATE_THROTTLE_MILLIS, 30_000);
-    }
-
-    #[test]
-    fn fingerprint_resolve_claim_does_not_throttle_same_round_create() {
-        let fc = FirstContactState::new();
-        let peer = "resolve-self-throttle-peer";
-        assert!(claim_attempt(
-            &fc.fingerprint_resolve_attempts,
-            peer,
-            100_000
-        ));
-        for now in [99_000, 100_000] {
-            assert!(!deposit_create_throttled(
-                fc.create_attempts
-                    .lock()
-                    .ok()
-                    .and_then(|attempts| attempts.get(peer).copied()),
-                now
-            ));
-        }
-        assert!(!claim_attempt(
-            &fc.fingerprint_resolve_attempts,
-            peer,
-            129_999
-        ));
-        clear_create_throttle(&fc, peer);
-        assert!(!claim_attempt(
-            &fc.fingerprint_resolve_attempts,
-            peer,
-            129_999
-        ));
-        clear_create_attempt(&fc, peer);
-        assert!(claim_attempt(
-            &fc.fingerprint_resolve_attempts,
-            peer,
-            129_999
-        ));
     }
 
     #[test]
@@ -8749,132 +8526,11 @@ mod tests {
         assert_eq!(unshielded.len(), 3);
     }
 
-    /// Legacy merge: a legacy id already migrated into v2
-    /// is cross-marked heal-owed (v2 stamp/binding win), a
-    /// legacy-only id appends heal-owed, and a v2-only
-    /// permanent record owes no heal.
-    #[test]
-    fn legacy_processed_merge_cross_marks_v2_and_owes_one_heal() {
-        let v2 = vec![
-            ProcessedDeposit {
-                id: "migrated".into(),
-                at: 10,
-                peer_id: "peer".into(),
-                request_id: "req".into(),
-                permanent: true,
-                legacy: false,
-                heal_consumed: false,
-            },
-            ProcessedDeposit {
-                id: "v2-permanent".into(),
-                at: 11,
-                peer_id: String::new(),
-                request_id: String::new(),
-                permanent: true,
-                legacy: false,
-                heal_consumed: true,
-            },
-        ];
-        let merged = merge_legacy_processed(
-            v2,
-            vec![("migrated".to_string(), 5), ("legacy-only".to_string(), 6)],
-        );
-        assert_eq!(merged.len(), 3);
-        assert!(merged[0].legacy_heal_owed());
-        assert_eq!(merged[0].at, 10, "v2 stamp wins over the tuple stamp");
-        assert_eq!(merged[0].request_id, "req", "v2 binding wins");
-        assert!(!merged[1].legacy && !merged[1].legacy_heal_owed());
-        assert!(merged[2].permanent && merged[2].legacy_heal_owed());
-        assert!(merged[2].peer_id.is_empty() && merged[2].request_id.is_empty());
-    }
-
-    /// Clear-on-exact: a bound exact re-record un-poisons
-    /// a legacy permanent record; an unbound exact
-    /// re-record leaves the heal owed; a permanent
-    /// re-record closes it; fresh records owe no heal.
-    #[test]
-    fn processed_rerecord_clears_legacy_poison_only_on_exact_or_permanent() {
-        let legacy = || {
-            vec![ProcessedDeposit {
-                id: "src".into(),
-                at: 1_000,
-                peer_id: String::new(),
-                request_id: String::new(),
-                permanent: true,
-                legacy: true,
-                heal_consumed: false,
-            }]
-        };
-        let mut processed = legacy();
-        upsert_processed(&mut processed, "src", "peer", "req", false, 2_000);
-        assert!(!processed[0].permanent && !processed[0].legacy);
-        assert!(processed[0].heal_consumed && !processed[0].legacy_heal_owed());
-        assert_eq!(processed[0].peer_id, "peer");
-        assert_eq!(processed[0].request_id, "req");
-        let mut processed = legacy();
-        upsert_processed(&mut processed, "src", "peer", "", false, 2_000);
-        assert!(processed[0].legacy_heal_owed(), "unbound exact keeps heal");
-        assert_eq!(processed[0].peer_id, "peer");
-        assert!(processed[0].request_id.is_empty());
-        let mut processed = legacy();
-        upsert_processed(&mut processed, "src", "", "", true, 2_000);
-        assert!(processed[0].permanent && !processed[0].legacy);
-        assert!(processed[0].heal_consumed && !processed[0].legacy_heal_owed());
-        let mut processed = Vec::new();
-        upsert_processed(&mut processed, "src", "peer", "req", false, 2_000);
-        assert!(!processed[0].legacy && processed[0].heal_consumed);
-    }
-
-    /// Legacy heal skip truth table: owed + unsurfaced or
-    /// stale re-ingests (drop 22), owed + shielded exact
-    /// skips without consuming, owed + unshielded keeper
-    /// re-ingests (19/20), consumed always skips.
-    #[test]
-    fn legacy_processed_heal_skip_truth_table() {
-        let owed = ProcessedDeposit {
-            id: "legacy-src".into(),
-            at: 1_000,
-            peer_id: String::new(),
-            request_id: String::new(),
-            permanent: true,
-            legacy: true,
-            heal_consumed: false,
-        };
-        for verdict in [
-            KeeperShieldVerdict::Unsurfaced,
-            KeeperShieldVerdict::StaleState,
-        ] {
-            assert!(!processed_skip_applies(Some(&owed), false, verdict));
-        }
-        assert!(processed_skip_applies(
-            Some(&owed),
-            false,
-            KeeperShieldVerdict::Shielded
-        ));
-        assert!(!processed_skip_applies(
-            Some(&owed),
-            true,
-            KeeperShieldVerdict::Shielded
-        ));
-        let consumed = ProcessedDeposit {
-            heal_consumed: true,
-            ..owed.clone()
-        };
-        for verdict in [
-            KeeperShieldVerdict::Shielded,
-            KeeperShieldVerdict::Unsurfaced,
-            KeeperShieldVerdict::StaleState,
-        ] {
-            assert!(processed_skip_applies(Some(&consumed), false, verdict));
-            assert!(processed_skip_applies(Some(&consumed), true, verdict));
-        }
-    }
-
     /// Processed heal: exact records skip only while the
     /// bound request is still surfaced exact; regressed
     /// surface without a keeper re-ingests (drop 21),
     /// unshielded keeper sources re-ingest (19/20), and
-    /// non-legacy permanent records always skip.
+    /// permanent/legacy records always skip.
     #[test]
     fn processed_skip_exempts_unshielded_keeper_source() {
         let exact = ProcessedDeposit {
@@ -8883,8 +8539,6 @@ mod tests {
             peer_id: "wedged-peer".into(),
             request_id: uuid::Uuid::from_u128(7).to_string(),
             permanent: false,
-            legacy: false,
-            heal_consumed: true,
         };
         let permanent = ProcessedDeposit {
             permanent: true,
@@ -8910,7 +8564,7 @@ mod tests {
             true,
             KeeperShieldVerdict::Shielded
         ));
-        // Non-legacy permanent always skips; absent never does.
+        // Permanent/legacy always skips; absent never does.
         assert!(processed_skip_applies(
             Some(&permanent),
             true,

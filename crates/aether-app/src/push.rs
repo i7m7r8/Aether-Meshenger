@@ -5229,7 +5229,7 @@ pub fn exchange_endpoint_to_peers(state: &AppState, peers: &[String]) {
 }
 
 /// slice10: one peer just became accepted: exchange endpoint
-/// + (when opted in) key-watch lease with them at once.
+/// and (when opted in) key-watch lease with them at once.
 pub fn on_contact_accepted(state: &AppState, peer_id: &str) {
     exchange_endpoint_to_peers(state, &[peer_id.to_string()]);
     let (owner_opt_in, _, _, _) = slice10_settings(state);
