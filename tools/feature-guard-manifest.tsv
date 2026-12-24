@@ -222,7 +222,7 @@ crates/aether-messaging/src/channels.rs	171
 crates/aether-messaging/src/channels_v2.rs	863
 crates/aether-messaging/src/chat_export.rs	455
 crates/aether-messaging/src/chat_organization.rs	226
-crates/aether-messaging/src/contact.rs	684
+crates/aether-messaging/src/contact.rs	857
 crates/aether-messaging/src/content_index.rs	981
 crates/aether-messaging/src/conversation_dag.rs	1777
 crates/aether-messaging/src/cover.rs	149

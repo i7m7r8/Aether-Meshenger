@@ -2367,7 +2367,7 @@ pub(crate) fn persist_live_glare_back_deposit(
         carries_accept: state
             .contact_book
             .lock()
-            .is_ok_and(|book| book.state(peer_id.as_str()) == Some(ContactState::Accepted)),
+            .is_ok_and(|book| book.state(peer_id) == Some(ContactState::Accepted)),
         degraded_retry_after_millis: 0,
     };
     let mut persisted = false;
@@ -3218,8 +3218,9 @@ async fn fetch_device_announcements(
     // Per-owner cursor: one global cursor parity-locked
     // interleaved identities (half the devices of each
     // were never fetched).
-    static ANNOUNCE_CURSORS: std::sync::Mutex<std::collections::HashMap<String, usize>> =
-        std::sync::Mutex::new(std::collections::HashMap::new());
+    static ANNOUNCE_CURSORS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let eligible: Vec<_> = membership
         .devices
         .iter()
@@ -4782,7 +4783,7 @@ async fn create_deposit(
             carries_accept: state
                 .contact_book
                 .lock()
-                .is_ok_and(|book| book.state(peer_id.as_str()) == Some(ContactState::Accepted)),
+                .is_ok_and(|book| book.state(peer_id) == Some(ContactState::Accepted)),
             degraded_retry_after_millis: 0,
         };
         update_deposits(state, fc, |deposits| {

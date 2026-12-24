@@ -4485,7 +4485,7 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].last_seq, 7);
         assert_eq!(entries[0].last_published_millis, 1_000);
-        assert_eq!(entries[0].records.len(), 0);
+        assert!(entries[0].records.is_empty());
         assert_eq!(entries[0].min_stored_at(), None);
         assert!(!backfill_seed_entries(&book, &mut entries));
         assert_eq!(entries.len(), 2);
@@ -4503,9 +4503,9 @@ mod tests {
         assert!(prune_seed_and_health(&book, &mut entries, &mut health));
         assert_eq!(health.records.len(), 1);
         retire_deposit(&mut book, &mut entries, &mut health, Uuid::from_u128(1));
-        assert_eq!(book.entries.len(), 0);
-        assert_eq!(entries.len(), 0);
-        assert_eq!(health.records.len(), 0);
+        assert!(book.entries.is_empty());
+        assert!(entries.is_empty());
+        assert!(health.records.is_empty());
         assert_eq!(summarise(&entries, &health).waiting, 0);
     }
 

@@ -397,6 +397,12 @@ impl ContactBook {
     /// so the agreed id equals the local row by
     /// construction (no X/Y split). Existing pending or
     /// accepted entries keep their agreed id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessagingError::Invalid`] when
+    /// `conversation_id` is nil, and the same errors as
+    /// [`Self::request`] otherwise.
     pub fn request_with_conversation(
         &mut self,
         local_peer_id: &str,

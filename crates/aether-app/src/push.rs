@@ -2592,11 +2592,9 @@ pub fn with_invite_push_segment(invite: &str, segment: Option<&str>) -> String {
         out.push(';');
         out.push_str(part);
     }
-    if !placed {
-        if let Some(segment) = segment {
-            out.push_str(";push=");
-            out.push_str(segment);
-        }
+    if !placed && let Some(segment) = segment {
+        out.push_str(";push=");
+        out.push_str(segment);
     }
     out
 }
