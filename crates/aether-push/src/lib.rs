@@ -96,8 +96,8 @@ pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
 pub use sender::{
     CALL_WAKE_PING_MIN_INTERVAL, CALL_WAKE_PING_RETRY_INTERVAL, NotificationContext,
     NotificationDecision, NotificationPostOutcome, PushManager, PushStatePersister,
-    WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL, WakeOutcome, decide_notification,
-    should_notify,
+    WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL, WakeBlocker, WakeOutcome,
+    decide_notification, should_notify,
 };
 pub use state::{PUSH_STATE_FILE_NAME, PushState, load_push_state, save_push_state};
 pub use unifiedpush::{

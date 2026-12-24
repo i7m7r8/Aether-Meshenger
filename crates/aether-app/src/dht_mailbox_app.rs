@@ -972,6 +972,13 @@ async fn publish_queued_inner(
         );
         return false;
     }
+    if crate::direct_send_gate(state, peer_id) != crate::DirectSendGate::Allow {
+        info!(
+            "dht mailbox deposit {} parked until contact accepted",
+            message.id
+        );
+        return false;
+    }
     if !state.dht_enabled() || is_blocked(state, peer_id) {
         // Named, never silent: a queued row whose deposit
         // cannot start must say why in diagnostics instead

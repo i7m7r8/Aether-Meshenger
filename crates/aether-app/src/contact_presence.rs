@@ -780,7 +780,11 @@ fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) -> 
         return false;
     };
     let devices: Vec<String> = crate::linked_devices_app::peer_device_ids(state, peer_id);
-    let devices = capped_device_fanout(devices);
+    // Filter session-capable first, then cap: capping first
+    // could drop the only deliverable device.
+    let devices = capped_device_fanout(contact_frame_targets(devices, |device| {
+        state.session.has_session(device)
+    }));
     if devices.is_empty() {
         warn!("contact frame for {peer_id}: no known devices");
         return false;
@@ -843,8 +847,10 @@ fn deposit_contact_frame_copies_dispatched(
         warn!("could not encode contact frame for mailbox deposit to {peer_id}");
         return false;
     };
-    let devices = capped_device_fanout(crate::linked_devices_app::peer_device_ids(state, peer_id));
-    let targets = contact_frame_targets(devices, |device| state.session.has_session(device));
+    let targets = capped_device_fanout(contact_frame_targets(
+        crate::linked_devices_app::peer_device_ids(state, peer_id),
+        |device| state.session.has_session(device),
+    ));
     if targets.is_empty() {
         return false;
     }

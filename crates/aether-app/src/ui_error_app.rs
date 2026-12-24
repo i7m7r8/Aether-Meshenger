@@ -448,6 +448,9 @@ pub enum UiError {
     PermissionDenied,
     StorageFailed,
     CallMediaDown,
+    WakeNoEndpoint,
+    WakeFcmNoCredentials,
+    WakeFailed,
     /// Unrecognised legacy error. The detail is the original
     /// text, kept verbatim after the honest generic; the code
     /// is always `E_UNKNOWN` so support can tell "we did not
@@ -501,6 +504,9 @@ impl UiError {
             Self::PermissionDenied => "PERMISSION_DENIED",
             Self::StorageFailed => "STORAGE_FAILED",
             Self::CallMediaDown => "CALL_MEDIA_DOWN",
+            Self::WakeNoEndpoint => "WAKE_NO_ENDPOINT",
+            Self::WakeFcmNoCredentials => "WAKE_FCM_NO_CREDENTIALS",
+            Self::WakeFailed => "WAKE_FAILED",
             Self::Unknown(_) => "E_UNKNOWN",
         })
     }
@@ -530,6 +536,7 @@ impl UiError {
             | Self::RecordTimeout
             | Self::DepositUnpublished
             | Self::CallMediaDown
+            | Self::WakeFailed
             | Self::Unknown(_) => true,
             Self::HandshakeWaiting
             | Self::IdentityWaiting
@@ -548,6 +555,8 @@ impl UiError {
             | Self::NoAttemptYet
             | Self::InvalidInput
             | Self::PermissionDenied
+            | Self::WakeNoEndpoint
+            | Self::WakeFcmNoCredentials
             | Self::StorageFailed => false,
         }
     }
@@ -562,7 +571,9 @@ impl UiError {
             | Self::ContactPending
             | Self::DepositPublishing
             | Self::DepositWaitingResponse
-            | Self::DepositSuppressed => UiAction::WaitForPeer,
+            | Self::DepositSuppressed
+            | Self::WakeNoEndpoint
+            | Self::WakeFcmNoCredentials => UiAction::WaitForPeer,
             Self::NoCandidate
             | Self::IdentityDialFailed
             | Self::HandshakeDialFailed
@@ -583,6 +594,7 @@ impl UiError {
             | Self::DepositUnpublished
             | Self::NoAttemptYet
             | Self::CallMediaDown
+            | Self::WakeFailed
             | Self::Unknown(_) => UiAction::Retry,
             Self::NodeDown | Self::PermissionDenied | Self::RelayConsentOff | Self::DhtOff => {
                 UiAction::OpenSettings
@@ -678,6 +690,14 @@ impl UiError {
             (Self::StorageFailed, true) => "এই ডিভাইসে সংরক্ষণ করা যায়নি",
             (Self::CallMediaDown, false) => "Call media is not running",
             (Self::CallMediaDown, true) => "কল মিডিয়া চলছে না",
+            (Self::WakeNoEndpoint, false) => "no push endpoint to wake their phone",
+            (Self::WakeNoEndpoint, true) => "তাঁদের ফোন জাগানোর push endpoint নেই",
+            (Self::WakeFcmNoCredentials, false) => {
+                "their FCM endpoint cannot be woken from this app"
+            }
+            (Self::WakeFcmNoCredentials, true) => "তাঁদের FCM endpoint এই অ্যাপ থেকে জাগানো যায় না",
+            (Self::WakeFailed, false) => "wake ping failed",
+            (Self::WakeFailed, true) => "wake ping ব্যর্থ হয়েছে",
             (Self::Unknown(_), false) => "Something went wrong",
             (Self::Unknown(_), true) => "কিছু একটা ভুল হয়েছে",
         })
@@ -1123,6 +1143,9 @@ mod tests {
             UiError::PermissionDenied,
             UiError::StorageFailed,
             UiError::CallMediaDown,
+            UiError::WakeNoEndpoint,
+            UiError::WakeFcmNoCredentials,
+            UiError::WakeFailed,
             UiError::Unknown("boom".to_string()),
         ];
         for error in &all {

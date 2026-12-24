@@ -54,6 +54,9 @@ pub const MIN_ROOM_TTL_MILLIS: u64 = 60_000;
 pub const MAX_ROOM_TTL_MILLIS: u64 = u64::MAX;
 /// Default room lifetime offered by the UI.
 pub const DEFAULT_ROOM_TTL_MILLIS: u64 = 10 * 60 * 1_000;
+/// Grace after burn during which redeemed-room consent
+/// (Accept surface) stays live. Matches mailbox TTL.
+pub const REDEEMED_CONSENT_GRACE_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// Room lifetimes offered by the expiry picker, shortest
 /// first. The UI may only issue these presets: a free-form
 /// lifetime invites accidental near-permanent QRs, while the
@@ -259,6 +262,29 @@ pub struct EphemeralRoomRecord {
     /// Peer that redeemed it, once burned.
     #[serde(default)]
     pub redeemed_by: Option<String>,
+    /// Burn time (consent epoch), once redeemed.
+    #[serde(default)]
+    pub redeemed_at_millis: Option<u64>,
+    /// When redeemed consent expires (stored, not derived).
+    #[serde(default)]
+    pub consent_expires_millis: Option<u64>,
+}
+
+impl EphemeralRoomRecord {
+    /// Consent expiry; legacy records fall back to
+    /// room expiry + grace.
+    #[must_use]
+    pub fn consent_expires(&self) -> u64 {
+        self.consent_expires_millis.unwrap_or_else(|| {
+            self.expires_millis
+                .saturating_add(REDEEMED_CONSENT_GRACE_MILLIS)
+        })
+    }
+    /// Whether redeemed consent is still live at `now`.
+    #[must_use]
+    pub fn consent_live(&self, now_millis: u64) -> bool {
+        self.state == EphemeralRoomState::Redeemed && now_millis < self.consent_expires()
+    }
 }
 
 /// What a redemption attempt did.
@@ -342,6 +368,8 @@ impl EphemeralRoomBook {
                 expires_millis,
                 state: EphemeralRoomState::Active,
                 redeemed_by: None,
+                redeemed_at_millis: None,
+                consent_expires_millis: None,
             },
         );
         Ok(EphemeralRoomInvite {
@@ -399,6 +427,11 @@ impl EphemeralRoomBook {
                 if record.redeemed_by.as_deref().is_some_and(same_peer)
                     && token_hash(token) == record.token_hash
                 {
+                    if !record.consent_live(now_millis) {
+                        return EphemeralRoomOutcome::Rejected {
+                            reason: "room consent expired",
+                        };
+                    }
                     // Normalise to the caller's current
                     // (canonical) key so rows/resolvers join
                     // on one id from here on.
@@ -432,6 +465,12 @@ impl EphemeralRoomBook {
         }
         record.state = EphemeralRoomState::Redeemed;
         record.redeemed_by = Some(peer_id.to_string());
+        record.redeemed_at_millis = Some(now_millis);
+        record.consent_expires_millis = Some(
+            record
+                .expires_millis
+                .max(now_millis.saturating_add(REDEEMED_CONSENT_GRACE_MILLIS)),
+        );
         EphemeralRoomOutcome::Redeemed {
             room_id,
             pseudonym: record.pseudonym.clone(),
@@ -500,7 +539,7 @@ impl EphemeralRoomBook {
         // the issuer's Accept/Decline until the contact
         // settles; pruning at TTL deleted the Accept button.
         self.rooms.retain(|_, record| {
-            now_millis < record.expires_millis || record.state == EphemeralRoomState::Redeemed
+            now_millis < record.expires_millis || record.consent_live(now_millis)
         });
     }
 }

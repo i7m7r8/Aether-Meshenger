@@ -402,7 +402,7 @@ pub fn start_push(state: &Arc<AppState>) {
         // locked, so a replayed reply is refused (and an
         // "unlock first" notice reposted) instead of sending
         // before the PIN pad is ever shown.
-        for (kind, conversation_id, text) in consume_pending_notification_actions() {
+        for (action_id, kind, conversation_id, text) in peek_pending_notification_actions() {
             match kind.as_str() {
                 "reply" => forward_notification_action(NotificationAction::Reply {
                     conversation_id,
@@ -483,6 +483,9 @@ pub fn start_push(state: &Arc<AppState>) {
                 }),
                 _ => {}
             }
+            // Ack only after forwarding: a crash before this
+            // replays the action instead of losing it.
+            ack_pending_notification_action(&action_id);
         }
         // Contacts before conversation: a cold contact-
         // request tap carries both extras (the conversation
@@ -4622,7 +4625,7 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
 /// `(kind, conversation_id, text)` triples, consumed (deleted)
 /// by the Java helper. Empty on any failure.
 #[cfg(target_os = "android")]
-fn consume_pending_notification_actions() -> Vec<(String, String, String)> {
+fn peek_pending_notification_actions() -> Vec<(String, String, String, String)> {
     let Some(outcome) = with_android_vm(|vm, activity_raw| {
         vm.attach_current_thread(|env| -> jni::errors::Result<Vec<String>> {
             // Safety: as in `discover_distributors`.
@@ -4632,7 +4635,7 @@ fn consume_pending_notification_actions() -> Vec<(String, String, String)> {
             let result = env
                 .call_static_method(
                     class,
-                    jni::jni_str!("consumePendingActions"),
+                    jni::jni_str!("peekPendingActions"),
                     jni::jni_sig!("(Landroid/content/Context;)[Ljava/lang/String;"),
                     &[jni::objects::JValue::Object(activity.as_ref())],
                 )?
@@ -4658,8 +4661,9 @@ fn consume_pending_notification_actions() -> Vec<(String, String, String)> {
         Ok(lines) => lines
             .into_iter()
             .filter_map(|line| {
-                let mut parts = line.splitn(3, '\t');
+                let mut parts = line.splitn(4, '\t');
                 Some((
+                    parts.next()?.to_string(),
                     parts.next()?.to_string(),
                     parts.next()?.to_string(),
                     parts.next().unwrap_or_default().to_string(),
@@ -4671,6 +4675,35 @@ fn consume_pending_notification_actions() -> Vec<(String, String, String)> {
             Vec::new()
         }
     }
+}
+
+/// Ack one peeked pending action by id (Java removes only
+/// its line). Legacy lines without id ack as no-op and age
+/// out via the Java max-age filter.
+#[cfg(target_os = "android")]
+fn ack_pending_notification_action(action_id: &str) {
+    if action_id.is_empty() {
+        return;
+    }
+    let _ = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.PushNotifications")?;
+            let id = env.new_string(action_id)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("ackPendingAction"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(id.as_ref()),
+                ],
+            )?;
+            Ok(())
+        })
+    });
 }
 
 /// The conversation id a cold-start notification tap carried in

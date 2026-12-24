@@ -59,6 +59,47 @@ fn pick<'a>(bn: bool, en: &'a str, bn_text: &'a str) -> &'a str {
     if bn { bn_text } else { en }
 }
 
+/// WAKE_* suffix for the queued chip: exact wake blocker
+/// code + EN/BN explanation + age. Pure for tests.
+fn wake_suffix_label(blocker: aether_push::WakeBlocker, age_ms: u64, bn: bool) -> String {
+    let error = match blocker {
+        aether_push::WakeBlocker::NoEndpoint => crate::ui_error_app::UiError::WakeNoEndpoint,
+        aether_push::WakeBlocker::FcmNeedsCredentials => {
+            crate::ui_error_app::UiError::WakeFcmNoCredentials
+        }
+        aether_push::WakeBlocker::Failed { .. } => crate::ui_error_app::UiError::WakeFailed,
+    };
+    let http = match blocker {
+        aether_push::WakeBlocker::Failed {
+            http_status: Some(status),
+        } => format!(
+            ", HTTP {}",
+            crate::ui_error_app::format_number(bn, u64::from(status))
+        ),
+        _ => String::new(),
+    };
+    format!(
+        " · {} — {}{http} ({})",
+        blocker.code(),
+        error.message(bn),
+        session_blocker_app::age_label(age_ms, bn)
+    )
+}
+
+fn wake_suffix(state: &AppState, others: &[&String]) -> String {
+    let bn = is_bn(state);
+    others
+        .iter()
+        .find_map(|peer_id| state.push.wake_blocker(peer_id))
+        .map_or_default(|(blocker, age)| {
+            wake_suffix_label(
+                blocker,
+                u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+                bn,
+            )
+        })
+}
+
 /// Short human duration for a gate remainder, rounded up so
 /// the chip never promises an attempt sooner than the gate
 /// allows.
@@ -248,15 +289,22 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
     // claim the whole queue deposited.
     let published = dht_mailbox_app::published_ids(state, &queued_ids);
     if !queued_ids.is_empty() && published.len() == queued_ids.len() {
-        return pick(
-            is_bn(state),
-            "On DHT mailbox · delivers when online",
-            "DHT mailbox-এ আছে · online হলেই পৌঁছবে",
-        )
-        .to_string();
+        return format!(
+            "{}{}",
+            pick(
+                is_bn(state),
+                "On DHT mailbox · delivers when online",
+                "DHT mailbox-এ আছে · online হলেই পৌঁছবে",
+            ),
+            wake_suffix(state, &others)
+        );
     }
     if !published.is_empty() {
-        return partial_mailbox_label(published.len(), queued_ids.len(), is_bn(state));
+        return format!(
+            "{}{}",
+            partial_mailbox_label(published.len(), queued_ids.len(), is_bn(state)),
+            wake_suffix(state, &others)
+        );
     }
     // No ratchet session yet: neither live send nor a
     // sealed mailbox deposit can succeed (the deposit
@@ -316,7 +364,10 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
             &suffix,
             bn,
         );
-        return format!("{prefix} · {suffix}{relay_suffix}");
+        return format!(
+            "{prefix} · {suffix}{relay_suffix}{}",
+            wake_suffix(state, &others)
+        );
     }
     // Group with members lacking a session: name the exact
     // count and the most informative member's blocker
@@ -393,7 +444,7 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
         }
         session_blocker_app::clear_establishment(others[0]);
         let label = chip_label(others.len(), &gates, bn);
-        return format!("{label}{relay_suffix}");
+        return format!("{label}{relay_suffix}{}", wake_suffix(state, &others));
     }
     // Group, all sessions present: gate label plus the
     // first member's exact relay refusal, if any.

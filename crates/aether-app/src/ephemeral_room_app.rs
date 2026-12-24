@@ -377,12 +377,15 @@ fn record_redeem_peer(state: &AppState, peer_id: &str, expires_millis: u64) {
 /// still-live pending redeem, so installs from before the
 /// redeem-peer record existed bind their first accept.
 pub fn is_redeem_peer(state: &AppState, peer: &str) -> bool {
-    load_redeem_peers(state)
+    load_redeem_peers(state).iter().any(|entry| {
+        redeem_peer_matches(state, &entry.peer_id, peer)
+            && now_millis()
+                < entry
+                    .expires_millis
+                    .saturating_add(aether_messaging::ephemeral_room::REDEEMED_CONSENT_GRACE_MILLIS)
+    }) || load_pending_redeems(state)
         .iter()
         .any(|entry| redeem_peer_matches(state, &entry.peer_id, peer))
-        || load_pending_redeems(state)
-            .iter()
-            .any(|entry| redeem_peer_matches(state, &entry.peer_id, peer))
 }
 
 /// Consume the redeem-peer record for `peer` once the
@@ -740,7 +743,7 @@ fn room_pending_accept(
 pub fn room_redeemed_by(state: &AppState, peer: &str) -> bool {
     with_book_read(state, |book| {
         book.rooms_newest_first().iter().any(|record| {
-            record.state == EphemeralRoomState::Redeemed
+            record.consent_live(now_millis())
                 && record
                     .redeemed_by
                     .as_deref()
@@ -881,9 +884,7 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
     let records: Vec<_> = with_book_read(state, |book| {
         book.rooms_newest_first()
             .into_iter()
-            .filter(|record| {
-                now < record.expires_millis || record.state == EphemeralRoomState::Redeemed
-            })
+            .filter(|record| now < record.expires_millis || record.consent_live(now))
             .cloned()
             .collect::<Vec<_>>()
     });

@@ -31,6 +31,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 /**
  * Local notifications and the incoming-call ringtone, called from
@@ -638,6 +639,8 @@ public class PushNotifications {
      * message content. Labels arrive localised from Rust (EN/BN).
      * Returns false when the notification could not be posted.
      */
+    // Pre-API-28 MessagingStyle fallback is deprecated but required at minSdk 26.
+    @SuppressWarnings("deprecation")
     public static boolean showConversationNotification(
             Context context, String title, String body, String conversationId,
             String senderName, boolean isGroup, boolean allowReply, boolean silentUpdate,
@@ -679,13 +682,22 @@ public class PushNotifications {
                 context, notificationId, open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
-        Person sender = new Person.Builder()
-                .setName(senderName == null || senderName.isEmpty() ? title : senderName)
-                .setKey(convId)
-                .build();
-        Notification.MessagingStyle style = new Notification.MessagingStyle(sender)
-                .addMessage(body, System.currentTimeMillis(), sender)
-                .setGroupConversation(isGroup);
+        // Person/MessagingStyle(Person) are API 28+; minSdk 26.
+        Notification.MessagingStyle style;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Person sender = new Person.Builder()
+                    .setName(senderName == null || senderName.isEmpty() ? title : senderName)
+                    .setKey(convId)
+                    .build();
+            style = new Notification.MessagingStyle(sender)
+                    .addMessage(body, System.currentTimeMillis(), sender)
+                    .setGroupConversation(isGroup);
+        } else {
+            style = new Notification.MessagingStyle(
+                    senderName == null || senderName.isEmpty() ? title : senderName)
+                    .addMessage(body, System.currentTimeMillis(),
+                            senderName == null || senderName.isEmpty() ? title : senderName);
+        }
         if (isGroup) {
             style.setConversationTitle(title);
         }
@@ -1373,7 +1385,8 @@ public class PushNotifications {
                 String encoded = text == null ? "" : Base64.encodeToString(
                         text.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                 String line = type + "\t" + conversationId + "\t" + encoded
-                        + "\t" + System.currentTimeMillis() + "\n";
+                        + "\t" + System.currentTimeMillis()
+                        + "\t" + UUID.randomUUID() + "\n";
                 try (FileOutputStream out = new FileOutputStream(file, true)) {
                     out.write(line.getBytes(StandardCharsets.UTF_8));
                     out.getFD().sync();
@@ -1390,11 +1403,58 @@ public class PushNotifications {
      */
     public static String[] consumePendingActions(Context context) {
         synchronized (PENDING_LOCK) {
-            return consumePendingActionsLocked(context);
+            return consumePendingActionsLocked(context, true);
         }
     }
 
-    private static String[] consumePendingActionsLocked(Context context) {
+    /** Peek queued actions without deleting: id, type, conv, text. */
+    public static String[] peekPendingActions(Context context) {
+        synchronized (PENDING_LOCK) {
+            return consumePendingActionsLocked(context, false);
+        }
+    }
+
+    /** Ack one peeked action by id: remove only its line. */
+    public static boolean ackPendingAction(Context context, String id) {
+        synchronized (PENDING_LOCK) {
+            File file = new File(context.getFilesDir(), PENDING_ACTIONS_FILE);
+            if (!file.exists() || id == null || id.isEmpty()) {
+                return false;
+            }
+            List<String> kept = new ArrayList<>();
+            boolean removed = false;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(file), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String[] parts = line.split("\t", 6);
+                    if (!removed && parts.length >= 5 && id.equals(parts[4])) {
+                        removed = true;
+                        continue;
+                    }
+                    kept.add(line);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "acking pending notification action failed", e);
+                return false;
+            }
+            if (!removed) {
+                return false;
+            }
+            try (FileOutputStream out = new FileOutputStream(file, false)) {
+                for (String line : kept) {
+                    out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+                out.getFD().sync();
+            } catch (Exception e) {
+                Log.w(TAG, "rewriting pending notification actions failed", e);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    private static String[] consumePendingActionsLocked(Context context, boolean delete) {
         File file = new File(context.getFilesDir(), PENDING_ACTIONS_FILE);
         if (!file.exists()) {
             return new String[0];
@@ -1405,7 +1465,7 @@ public class PushNotifications {
                 new FileInputStream(file), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                String[] parts = line.split("\t", 4);
+                String[] parts = line.split("\t", 6);
                 if (parts.length < 2) {
                     continue;
                 }
@@ -1432,7 +1492,8 @@ public class PushNotifications {
                         continue;
                     }
                 }
-                actions.add(parts[0] + "\t" + parts[1] + "\t" + text);
+                String id = parts.length >= 5 ? parts[4] : "";
+                actions.add(id + "\t" + parts[0] + "\t" + parts[1] + "\t" + text);
             }
             readOk = true;
         } catch (Exception e) {
@@ -1441,7 +1502,7 @@ public class PushNotifications {
         // Delete only after a fully successful read: a
         // failed read keeps the queue for the next start
         // instead of silently dropping shade actions.
-        if (readOk && !file.delete()) {
+        if (delete && readOk && !file.delete()) {
             Log.w(TAG, "deleting pending notification actions failed");
         }
         return actions.toArray(new String[0]);

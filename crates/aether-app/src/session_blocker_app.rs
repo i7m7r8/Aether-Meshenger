@@ -617,7 +617,7 @@ pub(crate) fn compact_code(peer_id: &str) -> Option<&'static str> {
 
 /// Compact age for a recorded blocker, rounded down so it
 /// never overstates freshness.
-fn age_label(age_ms: u64, bn: bool) -> String {
+pub(crate) fn age_label(age_ms: u64, bn: bool) -> String {
     let seconds = age_ms / 1_000;
     // slice15: BN digits via the single number formatter.
     if seconds < 60 {

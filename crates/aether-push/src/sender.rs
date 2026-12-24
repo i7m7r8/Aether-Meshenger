@@ -139,6 +139,33 @@ pub enum WakeOutcome {
     Failed(String),
 }
 
+/// Sanitised per-peer wake blocker for UI chips. Never
+/// carries the raw failure string (may embed endpoint URL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeBlocker {
+    /// No endpoint known for the peer.
+    NoEndpoint,
+    /// FCM endpoint cannot be woken from this app.
+    FcmNeedsCredentials,
+    /// Wake POST failed, HTTP status if known.
+    Failed {
+        /// HTTP status, if the failure carried one.
+        http_status: Option<u16>,
+    },
+}
+
+impl WakeBlocker {
+    /// Stable machine code shown in both languages.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NoEndpoint => "WAKE_NO_ENDPOINT",
+            Self::FcmNeedsCredentials => "WAKE_FCM_NO_CREDENTIALS",
+            Self::Failed { .. } => "WAKE_FAILED",
+        }
+    }
+}
+
 /// How a [`PushManager`] persists its [`PushState`] after every
 /// mutation. The app supplies a persister backed by the
 /// encrypted store (audit C5: the registration token and
@@ -217,6 +244,7 @@ pub struct PushManager {
     /// visible push diagnostics line. No peer id / token / URL
     /// is kept here, so the summary can never leak one.
     last_wake: Mutex<Option<(Instant, WakeKind, WakeOutcome)>>,
+    last_wake_by_peer: Mutex<HashMap<String, (Instant, WakeBlocker)>>,
 }
 
 impl PushManager {
@@ -335,6 +363,7 @@ impl PushManager {
             ringtone: RingtoneController::new(ringtone_player),
             wake_kind_mode: Mutex::new(WakeKindMode::Distinct),
             last_wake: Mutex::new(None),
+            last_wake_by_peer: Mutex::new(HashMap::new()),
         }
     }
 
@@ -837,6 +866,9 @@ impl PushManager {
         if let Ok(mut guard) = self.peers.lock() {
             guard.insert(peer_id.to_string(), endpoint);
         }
+        if let Ok(mut guard) = self.last_wake_by_peer.lock() {
+            guard.remove(peer_id);
+        }
     }
 
     /// Held peer endpoints by kind (GMS, UnifiedPush, FCM) for
@@ -1125,10 +1157,46 @@ impl PushManager {
     ) -> WakeOutcome {
         let Some(endpoint) = self.peer_endpoint(peer_id) else {
             self.record_wake(kind, &WakeOutcome::NoEndpoint);
+            self.record_wake_blocker(peer_id, WakeBlocker::NoEndpoint);
             return WakeOutcome::NoEndpoint;
         };
-        self.wake_endpoint_kind(peer_id, &endpoint, local_endpoint_id_hex, kind)
-            .await
+        let outcome = self
+            .wake_endpoint_kind(peer_id, &endpoint, local_endpoint_id_hex, kind)
+            .await;
+        match &outcome {
+            WakeOutcome::Pinged => {
+                if let Ok(mut guard) = self.last_wake_by_peer.lock() {
+                    guard.remove(peer_id);
+                }
+            }
+            WakeOutcome::FcmNeedsCredentials => {
+                self.record_wake_blocker(peer_id, WakeBlocker::FcmNeedsCredentials);
+            }
+            WakeOutcome::Failed(reason) => {
+                self.record_wake_blocker(
+                    peer_id,
+                    WakeBlocker::Failed {
+                        http_status: http_status_in(reason),
+                    },
+                );
+            }
+            WakeOutcome::NoEndpoint | WakeOutcome::Throttled => {}
+        }
+        outcome
+    }
+
+    fn record_wake_blocker(&self, peer_id: &str, blocker: WakeBlocker) {
+        if let Ok(mut guard) = self.last_wake_by_peer.lock() {
+            guard.insert(peer_id.to_string(), (Instant::now(), blocker));
+        }
+    }
+
+    /// Current wake blocker for a peer and its age.
+    #[must_use]
+    pub fn wake_blocker(&self, peer_id: &str) -> Option<(WakeBlocker, std::time::Duration)> {
+        let guard = self.last_wake_by_peer.lock().ok()?;
+        let (when, blocker) = guard.get(peer_id)?;
+        Some((*blocker, when.elapsed()))
     }
 
     async fn wake_endpoint_kind(
