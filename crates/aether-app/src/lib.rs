@@ -10724,7 +10724,12 @@ fn crash_log_tail(max_bytes: usize) -> String {
 /// tail. Breadcrumbs are action names only (no peer ids,
 /// content or file names by construction).
 fn crash_diagnostics_report() -> String {
-    format!("{}\n{}", diag_stamp(), crash_log_tail(16 * 1024))
+    let ledger = crate::first_contact_app::inbox_poll_ledger_line()
+        .split_whitespace()
+        .filter(|token| !token.starts_with("finished_ms="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{}\n{ledger}\n{}", diag_stamp(), crash_log_tail(16 * 1024))
 }
 
 /// Count panic / UI-stall lines in log text. Lines are
@@ -24320,7 +24325,7 @@ async fn handle_call_signaling(
                 .ok()
                 .and_then(|guard| guard.clone())
             {
-                pipeline.request_local_keyframe(now_millis());
+                let _ = pipeline.request_local_keyframe(now_millis());
             }
             true
         }
@@ -25204,7 +25209,7 @@ fn toggle_stepped_away_locally(state: &Arc<AppState>) {
             if let Ok(pipeline) = state.media_pipeline.lock()
                 && let Some(pipeline) = pipeline.as_ref()
             {
-                pipeline.set_screen_sharing(false);
+                let _ = pipeline.set_screen_sharing(false);
             }
             #[cfg(target_os = "android")]
             crate::android::stop_android_screen_capture();
@@ -36466,6 +36471,7 @@ fn run_picker_blocking<T: Send + 'static>(
 /// copy and deletes it on drop, so callers must keep it alive until
 /// they have read the bytes. On desktop the path is the real file
 /// and nothing is copied.
+#[cfg(not(target_os = "android"))]
 fn local_file_from_picked(
     result: robius_file_picker::Result<Option<robius_file_picker::PickedFile>>,
 ) -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
@@ -36500,8 +36506,8 @@ impl PickedLocalFile {
 #[cfg(target_os = "android")]
 impl Drop for PickedLocalFile {
     fn drop(&mut self) {
-        let Self::Temp(path) = self;
-        let _ = std::fs::remove_file(&*path);
+        let path = self.path().to_path_buf();
+        let _ = std::fs::remove_file(&path);
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir(dir);
         }
