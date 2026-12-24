@@ -865,6 +865,7 @@ fn redeemer_contact_entry(
 /// [`room_repair_needed`]). Redeemed rows also carry the
 /// diagnostic book state in their status.
 /// Never shows a token or token hash.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     // Snapshot first: the contact-book join below must not

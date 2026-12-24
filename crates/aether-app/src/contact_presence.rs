@@ -215,11 +215,11 @@ fn presence_save_due_at(
 /// bucketed to the minute, the finest grain its label
 /// renders.
 fn presence_repaint_due(previous: PresenceStatus, current: PresenceStatus) -> bool {
-    match (previous, current) {
-        (PresenceStatus::LastSeen(before), PresenceStatus::LastSeen(after)) => {
-            before / 60_000 != after / 60_000
-        }
-        _ => previous != current,
+    if let (PresenceStatus::LastSeen(before), PresenceStatus::LastSeen(after)) = (previous, current)
+    {
+        before / 60_000 != after / 60_000
+    } else {
+        previous != current
     }
 }
 
@@ -2584,6 +2584,7 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
 /// Same as [`accept_contact`]: the transition is the only
 /// fallible part, and it stays synchronous, so a stale or
 /// unavailable request still errors to the caller.
+#[cfg(target_os = "android")]
 pub fn accept_contact_shade(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
     let transition = accept_contact_transition(state, peer_id)?;
     let state = Arc::clone(state);
@@ -2860,6 +2861,7 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// Same as [`decline_contact`].
+#[cfg(target_os = "android")]
 pub fn decline_contact_shade(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()> {
     let peer_id = decline_contact_transition(state, peer_id)?;
     let state = Arc::clone(state);

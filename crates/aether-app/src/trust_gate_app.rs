@@ -2102,6 +2102,7 @@ pub struct TrustOverviewRow {
 /// stay out of the counts); the local peer is not a
 /// contact and never counts.
 #[must_use]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn overview(
     state: &AppState,
     bn: bool,

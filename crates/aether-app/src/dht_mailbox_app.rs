@@ -4356,6 +4356,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
     fn contact_deposit_id_stable_across_retransmit_rebuilds() {
         // slice2 sender: every retransmit rebuilds the frame
         // with fresh created_millis / display name; the
