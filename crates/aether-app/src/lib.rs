@@ -2220,6 +2220,7 @@ fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     step!(ui_refresh::NODE_PILL, {
         refresh_node_pill(&app, state);
     });
+    let _ = mask;
     // Trailing producer posts during this drain.
     if UI_REFRESH_PENDING.load(Ordering::Acquire) != 0 {
         let state = state.clone();
@@ -11144,6 +11145,21 @@ pub(crate) fn peer_may_call(state: &AppState, peer_id: &str) -> bool {
     {
         return false;
     }
+    let canonical0 = state.session.canonical_identity(peer_id);
+    let refused_either = state.contact_book.lock().is_ok_and(|book| {
+        [peer_id, canonical0.as_str()].iter().any(|id| {
+            matches!(
+                book.state(id),
+                Some(
+                    aether_messaging::contact::ContactState::Declined
+                        | aether_messaging::contact::ContactState::Blocked
+                )
+            )
+        })
+    });
+    if refused_either || is_blocked(state, peer_id) {
+        return false;
+    }
     if direct(state, peer_id) {
         return true;
     }
@@ -11198,10 +11214,13 @@ pub(crate) enum DirectSendGate {
 
 /// Gate decision for a direct peer. Fails closed.
 pub(crate) fn direct_send_gate(state: &AppState, peer_id: &str) -> DirectSendGate {
-    if peer_id == state.local_peer_id {
+    let canonical = state.session.canonical_identity(peer_id);
+    if peer_id == state.local_peer_id || canonical == state.local_peer_id {
         return DirectSendGate::Allow;
     }
-    let canonical = state.session.canonical_identity(peer_id);
+    if is_blocked(state, peer_id) {
+        return DirectSendGate::Refuse("contact declined or blocked");
+    }
     let (refused, incoming, crossed) =
         state
             .contact_book
@@ -11230,6 +11249,30 @@ pub(crate) fn direct_send_gate(state: &AppState, peer_id: &str) -> DirectSendGat
     // other, so an alias can never resurrect a refused peer.
     if refused {
         return DirectSendGate::Refuse("contact declined or blocked");
+    }
+    // Canonical-first: a canonical pending entry shadows an
+    // alias Accepted/legacy row; alias only when canonical absent.
+    let resolved = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(&canonical).or_else(|| book.state(peer_id)));
+    match resolved {
+        Some(aether_messaging::contact::ContactState::PendingIncoming) => {
+            return DirectSendGate::Refuse("accept the contact request first");
+        }
+        Some(aether_messaging::contact::ContactState::PendingOutgoing) => {
+            let crossed_resolved = state.contact_book.lock().is_ok_and(|book| {
+                book.get(&canonical)
+                    .or_else(|| book.get(peer_id))
+                    .is_some_and(|e| e.crossed_incoming)
+            });
+            if crossed_resolved {
+                return DirectSendGate::Refuse("accept the contact request first");
+            }
+            return DirectSendGate::ParkFirstContact;
+        }
+        _ => {}
     }
     if peer_is_accepted_contact(state, peer_id) {
         return DirectSendGate::Allow;
@@ -11620,7 +11663,9 @@ fn heal_duplicate_direct_chats(state: &AppState, peer_id: &str) -> anyhow::Resul
         .filter(|conversation| {
             conversation.kind == "direct"
                 && !conversation.is_saved_messages
-                && conversation.members.iter().any(|member| member == peer_id)
+                && conversation.members.iter().any(|member| {
+                    member == peer_id || member == &state.session.canonical_identity(peer_id)
+                })
         })
         .collect();
     if direct.len() <= 1 {
@@ -11643,8 +11688,15 @@ fn heal_duplicate_direct_chats(state: &AppState, peer_id: &str) -> anyhow::Resul
             });
         ranked.push((last.is_some(), activity, conversation));
     }
+    let agreed_id = state.contact_book.lock().ok().and_then(|book| {
+        book.get(&state.session.canonical_identity(peer_id))
+            .or_else(|| book.get(peer_id))
+            .map(|entry| entry.conversation_id.to_string())
+    });
     ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+        (agreed_id.as_deref() == Some(b.2.id.as_str()))
+            .cmp(&(agreed_id.as_deref() == Some(a.2.id.as_str())))
+            .then_with(|| b.0.cmp(&a.0))
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.id.cmp(&b.2.id))
     });
@@ -18235,6 +18287,26 @@ fn send_media_source_to(
     meta: &MediaSendMeta,
 ) -> anyhow::Result<()> {
     let is_group = is_group_conversation(state, conversation_id);
+    let mut parked_media = false;
+    if !is_group {
+        let peer_id = state
+            .session
+            .peer_of_conversation(conversation_id)
+            .unwrap_or_default();
+        if peer_id.is_empty() {
+            anyhow::bail!("no peer for this conversation");
+        }
+        match direct_send_gate(state, &peer_id) {
+            DirectSendGate::Allow => {}
+            DirectSendGate::ParkFirstContact => {
+                parked_media = true;
+                if let Some(state_arc) = state.arc_self() {
+                    contact_presence::request_contact(&state_arc, &peer_id, conversation_id);
+                }
+            }
+            DirectSendGate::Refuse(reason) => anyhow::bail!(reason),
+        }
+    }
     if is_group && let Ok(Some(record)) = state.store.get_group_record(&conversation_id.to_string())
     {
         // Same posting gate as group text: channels are
@@ -18580,6 +18652,9 @@ fn send_media_source_to(
         );
     }
     touch_conversation(state, conversation_id);
+    if parked_media {
+        return Ok(());
+    }
     // Group copies that miss live delivery retry from the
     // local file inside the online window, so group bytes
     // must exist on disk even when they arrived in RAM.
@@ -28355,10 +28430,12 @@ async fn send_scheduled_record(
                 .session
                 .peer_of_conversation(conversation_id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if is_blocked(state, &peer_id) {
-                // Blocked since scheduling: fail honestly,
-                // never queue or deposit past the block.
-                anyhow::bail!("peer is blocked");
+            match direct_send_gate(state, &peer_id) {
+                DirectSendGate::Allow => {}
+                DirectSendGate::ParkFirstContact => {
+                    anyhow::bail!("waiting for contact acceptance");
+                }
+                DirectSendGate::Refuse(reason) => anyhow::bail!(reason),
             }
             if !state.session.has_session(&peer_id) {
                 // No ratchet session yet: start the handshake /
