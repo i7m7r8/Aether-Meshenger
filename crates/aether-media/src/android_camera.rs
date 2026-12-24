@@ -55,6 +55,13 @@ use std::sync::{Arc, Mutex};
 const MAX_CAMERA_DIMENSION: i32 = 7680;
 const MAX_CAMERA_PIXELS: i64 = 7680 * 4320;
 const MAX_CAMERAS_LISTED: usize = 64;
+/// How long the detached teardown reaper waits for a late
+/// `onClosed` / in-flight callback before giving up and
+/// intentionally leaking the transferred NDK objects rather
+/// than freeing them under a possible HAL reference. The
+/// camera device itself is closed before the reaper starts,
+/// so this wait never holds the cameraserver claim.
+const REAPER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 use ndk_sys as ffi;
 
@@ -151,6 +158,104 @@ impl Shared {
             // camera leaked for exactly this purpose.
             Some(unsafe { &*(context.cast::<Shared>()) })
         }
+    }
+}
+
+/// Native objects transferred out of a poisoned camera whose
+/// bounded teardown wait timed out. A detached thread owns
+/// them until the session has reported `onClosed` (when there
+/// was a session) and every callback has left, then frees
+/// them in the same order as ordinary teardown. Pointers are
+/// stored as integers so the job is `Send` without pretending
+/// the NDK objects themselves are thread-safe to use: the
+/// reaper only waits, then calls the close/free functions
+/// exactly once. The callback boxes travel with the job so
+/// they cannot be dropped while the HAL may still hold their
+/// addresses. The device is deliberately absent: teardown
+/// closes it before spawning the reaper, releasing the
+/// cameraserver claim immediately instead of holding the
+/// camera hostage for the whole reaper wait.
+struct CameraReaper {
+    shared: Arc<Shared>,
+    had_session: bool,
+    manager: usize,
+    reader: usize,
+    request: usize,
+    output_container: usize,
+    output: usize,
+    output_target: usize,
+    device_callbacks: Option<Box<ffi::ACameraDevice_StateCallbacks>>,
+    session_callbacks: Option<Box<ffi::ACameraCaptureSession_stateCallbacks>>,
+    image_listener: Option<Box<ffi::AImageReader_ImageListener>>,
+}
+
+// Safety: the job is the sole owner of the transferred NDK
+// objects; no other thread touches them after teardown nulls
+// the camera's pointers. `Shared` is internally synchronized.
+unsafe impl Send for CameraReaper {}
+
+impl CameraReaper {
+    fn run(self) {
+        let deadline = std::time::Instant::now() + REAPER_WAIT;
+        let safe_to_free = loop {
+            let closed = !self.had_session
+                || self
+                    .shared
+                    .session
+                    .lock()
+                    .is_ok_and(|state| state.is_closed());
+            if closed && self.shared.in_flight.load(Ordering::SeqCst) == 0 {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        if !safe_to_free {
+            // The HAL never confirmed the close within the
+            // bound. Freeing now could race a late callback or
+            // an internal HAL reference, so leak the whole job
+            // (bounded: once per poisoned camera instance).
+            // The device was already closed by teardown, so
+            // the camera itself is usable by a new instance;
+            // only these inert objects and the manager remain.
+            let _ = Box::leak(Box::new(self));
+            return;
+        }
+        // Safety: each pointer is either null or a live NDK
+        // object transferred exactly once from the poisoned
+        // camera; `onClosed` has landed (or there was no
+        // session) and no callback is in flight, and
+        // `accepting` was cleared before transfer, so a late
+        // callback returns without touching these objects.
+        unsafe {
+            if self.request != 0 {
+                ffi::ACaptureRequest_free(self.request as *mut ffi::ACaptureRequest);
+            }
+            if self.output_target != 0 {
+                ffi::ACameraOutputTarget_free(self.output_target as *mut ffi::ACameraOutputTarget);
+            }
+            if self.output != 0 {
+                ffi::ACaptureSessionOutput_free(self.output as *mut ffi::ACaptureSessionOutput);
+            }
+            if self.output_container != 0 {
+                ffi::ACaptureSessionOutputContainer_free(
+                    self.output_container as *mut ffi::ACaptureSessionOutputContainer,
+                );
+            }
+            if self.reader != 0 {
+                ffi::AImageReader_delete(self.reader as *mut ffi::AImageReader);
+            }
+            if self.manager != 0 {
+                ffi::ACameraManager_delete(self.manager as *mut ffi::ACameraManager);
+            }
+        }
+        // Callback boxes drop here, after every NDK object
+        // that could reference them has been freed.
+        drop(self.device_callbacks);
+        drop(self.session_callbacks);
+        drop(self.image_listener);
     }
 }
 
@@ -611,18 +716,27 @@ pub struct AndroidCamera {
     /// the capture request (`ACaptureRequest_addTarget` takes a
     /// target, not the window directly).
     output_target: *mut ffi::ACameraOutputTarget,
-    device_callbacks: Box<ffi::ACameraDevice_StateCallbacks>,
-    session_callbacks: Box<ffi::ACameraCaptureSession_stateCallbacks>,
-    image_listener: Box<ffi::AImageReader_ImageListener>,
+    /// Callback structs handed to the HAL. `Option` so a
+    /// timed-out teardown can transfer them to the reaper
+    /// instead of dropping them under a possible late
+    /// callback; `None` only on a poisoned, reaped camera.
+    device_callbacks: Option<Box<ffi::ACameraDevice_StateCallbacks>>,
+    session_callbacks: Option<Box<ffi::ACameraCaptureSession_stateCallbacks>>,
+    image_listener: Option<Box<ffi::AImageReader_ImageListener>>,
     frames_rx: mpsc::Receiver<VideoFrame>,
     /// Callbacks have been handed to the HAL: the shared
     /// state must then be leaked, never freed, because a
     /// late callback can still arrive after teardown.
     callbacks_registered: bool,
-    /// A teardown timed out with a callback still in flight
-    /// and leaked the NDK objects instead of freeing them
-    /// under it; this camera must not be restarted.
+    /// A teardown timed out with a callback still in flight;
+    /// the NDK objects were transferred to the detached
+    /// reaper instead of being freed under it, and this
+    /// camera must not be restarted.
     poisoned: bool,
+    /// The native objects and callback boxes have been
+    /// transferred to the reaper; teardown is a no-op and
+    /// `Drop` must not delete the manager again.
+    reaped: bool,
     started: bool,
     width: u32,
     height: u32,
@@ -805,12 +919,12 @@ impl AndroidCamera {
                 output_container: ptr::null_mut(),
                 output: ptr::null_mut(),
                 output_target: ptr::null_mut(),
-                device_callbacks: Box::new(ffi::ACameraDevice_StateCallbacks {
+                device_callbacks: Some(Box::new(ffi::ACameraDevice_StateCallbacks {
                     context: shared_raw,
                     onDisconnected: Some(on_device_disconnected),
                     onError: Some(on_device_error),
-                }),
-                session_callbacks: Box::new(ffi::ACameraCaptureSession_stateCallbacks {
+                })),
+                session_callbacks: Some(Box::new(ffi::ACameraCaptureSession_stateCallbacks {
                     context: shared_raw,
                     // `onClosed` must be registered: teardown
                     // waits (bounded) for it, and a close
@@ -821,14 +935,15 @@ impl AndroidCamera {
                     onClosed: Some(on_session_closed),
                     onReady: Some(on_session_ready),
                     onActive: Some(on_session_active),
-                }),
-                image_listener: Box::new(ffi::AImageReader_ImageListener {
+                })),
+                image_listener: Some(Box::new(ffi::AImageReader_ImageListener {
                     context: shared_raw,
                     onImageAvailable: Some(on_image_available),
-                }),
+                })),
                 frames_rx,
                 callbacks_registered: false,
                 poisoned: false,
+                reaped: false,
                 started: false,
                 width: 0,
                 height: 0,
@@ -861,9 +976,11 @@ impl AndroidCamera {
     /// session's outputs must not be freed — nor a new session
     /// created on the same device — while it may still reference
     /// them; likewise the `Shared` state must not be reset while
-    /// a late `onClosed` could still arrive. The bound (300 ms)
+    /// a late `onClosed` could still arrive. The bound (2.5 s)
     /// keeps a device that never reports the close from stalling
-    /// teardown or a retry forever.
+    /// teardown or a retry forever; on timeout the objects go
+    /// to the detached reaper instead of being freed or leaked
+    /// in place.
     /// `true` only when `onClosed` actually landed and no
     /// callback is in flight. A timeout is NOT closed: the
     /// HAL may still deliver `onClosed` (or a frame/error
@@ -896,6 +1013,13 @@ impl AndroidCamera {
     /// closed, which could leave the HAL holding a half-torn-down
     /// session and make the next open fail.
     fn teardown(&mut self) {
+        if self.reaped {
+            // Objects already transferred to the reaper; a
+            // second teardown (e.g. from `Drop`) must not
+            // close or transfer anything again.
+            self.started = false;
+            return;
+        }
         // Stop new callbacks touching the objects and
         // invalidate any from this session generation.
         self.shared.accepting.store(false, Ordering::SeqCst);
@@ -916,26 +1040,51 @@ impl AndroidCamera {
             // Close timed out (onClosed never landed) or a
             // callback is still executing after the bounded
             // wait: a late callback may still reference the
-            // request/device/reader. Freeing them would be
-            // use-after-free (the camera crash on reopen);
-            // leak them instead (bounded, once) and poison
-            // this camera so it is never restarted.
+            // request/reader. Freeing them here would be
+            // use-after-free (the camera crash on reopen), and
+            // leaking them in place strands the manager and
+            // reader for the process lifetime. Instead: close
+            // the device now (releases the cameraserver claim
+            // so a new camera instance can open immediately;
+            // device close also forces session teardown, and
+            // a late onClosed only touches the leaked Shared),
+            // then transfer every remaining object plus the
+            // callback boxes to the detached reaper, which
+            // frees them once onClosed lands and no callback
+            // is in flight. This instance is poisoned and
+            // never restarted, so no new session can race the
+            // reaper on the same Shared state.
             self.poisoned = true;
-            // Release cameraserver claim or camera is dead
-            // until process death (reopen freeze). Device
-            // close forces session teardown; late onClosed
-            // only touches leaked Shared.
+            self.reaped = true;
+            // Safety: `device` is null or a live device owned
+            // by this struct, closed exactly once here.
             unsafe {
                 if !self.device.is_null() {
                     ffi::ACameraDevice_close(self.device);
+                    self.device = ptr::null_mut();
                 }
             }
-            self.request = ptr::null_mut();
-            self.output_target = ptr::null_mut();
-            self.output = ptr::null_mut();
-            self.output_container = ptr::null_mut();
-            self.device = ptr::null_mut();
-            self.reader = ptr::null_mut();
+            let reaper = CameraReaper {
+                shared: Arc::clone(&self.shared),
+                had_session,
+                manager: std::mem::replace(&mut self.manager, ptr::null_mut()) as usize,
+                reader: std::mem::replace(&mut self.reader, ptr::null_mut()) as usize,
+                request: std::mem::replace(&mut self.request, ptr::null_mut()) as usize,
+                output_container: std::mem::replace(&mut self.output_container, ptr::null_mut())
+                    as usize,
+                output: std::mem::replace(&mut self.output, ptr::null_mut()) as usize,
+                output_target: std::mem::replace(&mut self.output_target, ptr::null_mut()) as usize,
+                device_callbacks: self.device_callbacks.take(),
+                session_callbacks: self.session_callbacks.take(),
+                image_listener: self.image_listener.take(),
+            };
+            // If the thread cannot spawn, the closure (and
+            // with it the reaper job) is dropped: the raw
+            // objects leak inertly rather than being freed
+            // under a possible callback — the safe fallback.
+            let _ = std::thread::Builder::new()
+                .name("aether-camera-reaper".to_string())
+                .spawn(move || reaper.run());
             self.started = false;
             return;
         }
@@ -984,6 +1133,14 @@ impl AndroidCamera {
     /// busy status, fails at once with the NDK code instead of
     /// spinning on the UI thread.
     fn open_device(&mut self, camera_id: &CStr) -> Result<*mut ffi::ACameraDevice, CaptureError> {
+        let Some(device_callbacks) = self.device_callbacks.as_deref_mut() else {
+            // Callback boxes were transferred to the reaper;
+            // this instance is poisoned and cannot reopen.
+            return Err(CaptureError::Unavailable(
+                "camera teardown timed out with a callback in flight; reopen the camera"
+                    .to_string(),
+            ));
+        };
         // Safety: the manager, callbacks and id are live for the
         // whole call; the out-pointer is checked before use.
         unsafe {
@@ -993,7 +1150,7 @@ impl AndroidCamera {
                 let status = ffi::ACameraManager_openCamera(
                     self.manager,
                     camera_id.as_ptr(),
-                    &mut *self.device_callbacks,
+                    &mut *device_callbacks,
                     &mut device,
                 );
                 if status_ok(status) && !device.is_null() {
@@ -1074,7 +1231,17 @@ impl VideoCapture for AndroidCamera {
                 )));
             }
             self.reader = reader;
-            let status = ffi::AImageReader_setImageListener(self.reader, &mut *self.image_listener);
+            let Some(image_listener) = self.image_listener.as_deref_mut() else {
+                // Transferred to the reaper by an earlier
+                // timed-out teardown; never restartable.
+                self.poisoned = true;
+                self.teardown();
+                return Err(CaptureError::Unavailable(
+                    "camera teardown timed out with a callback in flight; reopen the camera"
+                        .to_string(),
+                ));
+            };
+            let status = ffi::AImageReader_setImageListener(self.reader, image_listener);
             let code = status.0;
             if !status_ok(status) {
                 self.teardown();
@@ -1120,11 +1287,19 @@ impl VideoCapture for AndroidCamera {
                     "ACaptureSessionOutputContainer_add failed: status {code}"
                 )));
             }
+            let Some(session_callbacks) = self.session_callbacks.as_deref() else {
+                self.poisoned = true;
+                self.teardown();
+                return Err(CaptureError::Unavailable(
+                    "camera teardown timed out with a callback in flight; reopen the camera"
+                        .to_string(),
+                ));
+            };
             let mut session: *mut ffi::ACameraCaptureSession = ptr::null_mut();
             let status = ffi::ACameraDevice_createCaptureSession(
                 self.device,
                 self.output_container,
-                &*self.session_callbacks,
+                session_callbacks,
                 &mut session,
             );
             let code = status.0;
@@ -1260,11 +1435,13 @@ impl Drop for AndroidCamera {
     fn drop(&mut self) {
         self.teardown();
         // Safety: the manager was created by `new` and is closed
-        // at most once (this `Drop` runs once); the shared pointer
-        // is the `Arc::into_raw` from `new` and is recovered
-        // exactly once here.
+        // at most once (this `Drop` runs once); after a timed-out
+        // teardown it is null here because ownership moved to
+        // the reaper, which deletes it once the close lands.
+        // The shared pointer is the `Arc::into_raw` from `new`
+        // and is recovered exactly once here.
         unsafe {
-            if !self.manager.is_null() && !self.poisoned {
+            if !self.manager.is_null() {
                 ffi::ACameraManager_delete(self.manager);
                 self.manager = ptr::null_mut();
             }

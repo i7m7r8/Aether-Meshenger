@@ -19,7 +19,7 @@
 # manifest-update 2026-12-23: remove crates/aether-plugin/src/runtime.rs (floor 491) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
 # manifest-update 2026-12-23: remove crates/aether-plugin/src/sdk.rs (floor 55) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
 crates/aether-app/android/java/org/aether/AetherConnectionService.java	206
-crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
+crates/aether-app/android/java/org/aether/AetherFileProvider.java	99
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
 crates/aether-app/android/java/org/aether/CallAudioFocus.java	336
 crates/aether-app/android/java/org/aether/CallPlatform.java	343
@@ -32,7 +32,7 @@ crates/aether-app/android/java/org/aether/ImeInsetsHelper.java	73
 crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
 crates/aether-app/android/java/org/aether/IncomingCallActivity.java	137
 crates/aether-app/android/java/org/aether/MeshVpnService.java	82
-crates/aether-app/android/java/org/aether/MultiPickActivity.java	308
+crates/aether-app/android/java/org/aether/MultiPickActivity.java	396
 crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	129
 crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	63
 crates/aether-app/android/java/org/aether/PushConnector.java	108

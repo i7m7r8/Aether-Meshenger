@@ -147,6 +147,7 @@ archived
 arrival-alert-clear
 arrival-alert-here
 arrival-alert-note
+attach-camera
 attach-contact
 attach-gallery
 attach-live

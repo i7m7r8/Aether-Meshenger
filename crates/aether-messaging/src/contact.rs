@@ -195,6 +195,19 @@ pub struct ContactEntry {
     /// Conversation id paired with `peer_request_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_conversation_id: Option<Uuid>,
+    /// Crossed-request marker: while `PendingOutgoing`, the
+    /// peer's own request has also arrived (`peer_request_id`
+    /// / `peer_conversation_id` hold their pair) and is
+    /// waiting for our explicit Accept/Decline. Crossed
+    /// requests used to auto-accept silently — no
+    /// `PendingIncoming`, no notification, no Accept button.
+    /// The marker surfaces the request (pending list, chat
+    /// Accept row, shade actions) without losing our
+    /// outgoing pair; convergence on the smaller pair
+    /// happens at the Accept tap, not on arrival. Cleared
+    /// on accept/decline/block and on a fresh request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crossed_incoming: bool,
 }
 
 /// What applying a remote contact frame did.
@@ -401,6 +414,7 @@ impl ContactBook {
             updated_millis: now_millis(),
             peer_request_id: None,
             peer_conversation_id: None,
+            crossed_incoming: false,
         };
         let frame = ContactFrame {
             action: ContactAction::Request,
@@ -415,6 +429,27 @@ impl ContactBook {
         };
         self.entries.insert(peer_id.to_string(), entry);
         Ok(frame)
+    }
+
+    /// Converge a crossed entry on the smaller request pair
+    /// at the explicit Accept tap: if the peer's pair sorts
+    /// first it becomes the agreed pair and ours becomes the
+    /// crossed binding the accept frame echoes, so the peer
+    /// unlocks even if our own request never reached them.
+    /// No-op unless the crossed marker is set with a peer
+    /// pair recorded. Clears the marker either way.
+    fn converge_crossed(entry: &mut ContactEntry) {
+        if entry.crossed_incoming
+            && let (Some(peer_request), Some(peer_conversation)) =
+                (entry.peer_request_id, entry.peer_conversation_id)
+            && peer_request < entry.request_id
+        {
+            entry.peer_request_id = Some(entry.request_id);
+            entry.peer_conversation_id = Some(entry.conversation_id);
+            entry.request_id = peer_request;
+            entry.conversation_id = peer_conversation;
+        }
+        entry.crossed_incoming = false;
     }
 
     /// Accept a pending incoming request. This single accept
@@ -433,11 +468,15 @@ impl ContactBook {
         };
         if entry.state == ContactState::Accepted {
             // Idempotent re-accept (frame may have been lost).
-        } else if entry.state != ContactState::PendingIncoming {
+        } else if entry.state != ContactState::PendingIncoming
+            && !(entry.state == ContactState::PendingOutgoing && entry.crossed_incoming)
+        {
             return Err(MessagingError::Invalid(format!(
                 "no pending contact request from {peer_id} to accept"
             )));
         }
+        // Crossed marker: explicit tap converges the pair.
+        Self::converge_crossed(entry);
         entry.state = ContactState::Accepted;
         entry.updated_millis = now_millis();
         Ok(ContactFrame {
@@ -476,6 +515,7 @@ impl ContactBook {
                 "no crossed room redeem from {peer_id} to accept"
             )));
         }
+        Self::converge_crossed(entry);
         entry.state = ContactState::Accepted;
         entry.updated_millis = now_millis();
         Ok(ContactFrame {
@@ -511,6 +551,7 @@ impl ContactBook {
                 "no crossed room redeem from {peer_id} to decline"
             )));
         }
+        entry.crossed_incoming = false;
         entry.state = ContactState::Declined;
         entry.updated_millis = now_millis();
         Ok(ContactFrame {
@@ -538,13 +579,43 @@ impl ContactBook {
                 "no contact request from {peer_id} to decline"
             )));
         };
-        if entry.state != ContactState::PendingIncoming {
+        let crossed = entry.state == ContactState::PendingOutgoing && entry.crossed_incoming;
+        if entry.state != ContactState::PendingIncoming && !crossed {
             return Err(MessagingError::Invalid(format!(
                 "no pending contact request from {peer_id} to decline"
             )));
         }
+        entry.crossed_incoming = false;
         entry.state = ContactState::Declined;
         entry.updated_millis = now_millis();
+        if crossed
+            && let (Some(peer_request), Some(peer_conversation)) =
+                (entry.peer_request_id, entry.peer_conversation_id)
+        {
+            // The decline must echo the pair the peer is
+            // waiting on or their book stale-ignores it.
+            // Adopting their pair as the entry pair also
+            // arms the declined-replay guard against a
+            // re-delivery of that exact request; our pair
+            // stays as the crossed binding.
+            let our_request = entry.request_id;
+            let our_conversation = entry.conversation_id;
+            entry.request_id = peer_request;
+            entry.conversation_id = peer_conversation;
+            entry.peer_request_id = Some(our_request);
+            entry.peer_conversation_id = Some(our_conversation);
+            return Ok(ContactFrame {
+                action: ContactAction::Decline,
+                request_id: peer_request,
+                peer_id: local_peer_id.to_string(),
+                conversation_id: peer_conversation,
+                display_name: None,
+                greeting: None,
+                created_millis: entry.updated_millis,
+                crossed_request_id: Some(our_request),
+                crossed_conversation_id: Some(our_conversation),
+            });
+        }
         Ok(ContactFrame {
             action: ContactAction::Decline,
             request_id: entry.request_id,
@@ -574,8 +645,10 @@ impl ContactBook {
                 updated_millis: now_millis(),
                 peer_request_id: None,
                 peer_conversation_id: None,
+                crossed_incoming: false,
             });
         entry.state = ContactState::Blocked;
+        entry.crossed_incoming = false;
         entry.updated_millis = now_millis();
         ContactFrame {
             action: ContactAction::Block,
@@ -623,8 +696,10 @@ impl ContactBook {
                 updated_millis: now_millis(),
                 peer_request_id: None,
                 peer_conversation_id: None,
+                crossed_incoming: false,
             });
         entry.state = ContactState::Accepted;
+        entry.crossed_incoming = false;
         entry.conversation_id = conversation_id;
         if entry.display_name.is_none() {
             entry.display_name = clean(display_name, MAX_CONTACT_NAME_CHARS);
@@ -650,6 +725,16 @@ impl ContactBook {
         entry.updated_millis = entry.updated_millis.min(now_millis());
         entry.display_name = clean(entry.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
         entry.greeting = clean(entry.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS);
+        // The crossed marker is only meaningful on a live
+        // outgoing entry with the peer pair recorded; a
+        // synced settled entry must not resurrect an Accept
+        // surface on this device.
+        if entry.state != ContactState::PendingOutgoing
+            || entry.peer_request_id.is_none()
+            || entry.peer_conversation_id.is_none()
+        {
+            entry.crossed_incoming = false;
+        }
         if let Some(existing) = self.entries.get(&entry.peer_id)
             && existing.updated_millis >= entry.updated_millis
         {
@@ -743,6 +828,7 @@ impl ContactBook {
                         // Accept is enough: unlock now. The
                         // conversation is the one we proposed.
                         entry.state = ContactState::Accepted;
+                        entry.crossed_incoming = false;
                         entry.updated_millis = now_millis();
                         ContactOutcome::Accepted {
                             peer_id,
@@ -771,6 +857,7 @@ impl ContactBook {
                         entry.request_id = frame.request_id;
                         entry.conversation_id = frame.conversation_id;
                         entry.state = ContactState::Accepted;
+                        entry.crossed_incoming = false;
                         entry.updated_millis = now_millis();
                         ContactOutcome::Accepted {
                             peer_id,
@@ -818,6 +905,7 @@ impl ContactBook {
                     }
                 } else if entry.state == ContactState::PendingOutgoing {
                     entry.state = ContactState::Declined;
+                    entry.crossed_incoming = false;
                     entry.updated_millis = now_millis();
                     ContactOutcome::Declined { peer_id }
                 } else {
@@ -854,6 +942,7 @@ impl ContactBook {
                     };
                 }
                 entry.state = ContactState::Declined;
+                entry.crossed_incoming = false;
                 entry.updated_millis = now_millis();
                 ContactOutcome::Blocked { peer_id }
             }
@@ -930,29 +1019,42 @@ impl ContactBook {
                 }
             }
             Some(ContactState::PendingOutgoing) => {
-                // Crossed requests: both sides asked, so both
-                // are accepted with no extra verify round. Keep
-                // the conversation id from the lexicographically
-                // smaller request id so both devices converge on
-                // the same conversation deterministically.
+                // Crossed requests: both sides asked. This
+                // used to auto-accept silently — no
+                // PendingIncoming, no notification, no Accept
+                // button (user report). Now the peer's pair
+                // is recorded under the crossed marker and
+                // the request surfaces for an explicit
+                // Accept/Decline exactly like a plain
+                // incoming request; convergence on the
+                // smaller pair happens at the Accept tap
+                // (`converge_crossed`), so both devices
+                // still land on one conversation.
                 let entry = self.entries.get_mut(&peer_id).expect("entry exists");
-                // Remember the peer's pair: if convergence
-                // keeps ours, our accept must bind to theirs
-                // or they stale-ignore it forever (their
-                // copy of our request may never arrive).
+                let display_name = clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
+                let greeting = clean(frame.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS);
+                if entry.crossed_incoming
+                    && entry.peer_request_id == Some(frame.request_id)
+                    && entry.peer_conversation_id == Some(frame.conversation_id)
+                    && entry.display_name == display_name
+                    && entry.greeting == greeting
+                {
+                    // Identical retransmit of the crossed
+                    // request already awaiting our decision:
+                    // no book change (the app re-notifies
+                    // behind its renotify gate).
+                    return ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "crossed request already pending",
+                    };
+                }
                 entry.peer_request_id = Some(frame.request_id);
                 entry.peer_conversation_id = Some(frame.conversation_id);
-                if frame.request_id < entry.request_id {
-                    entry.conversation_id = frame.conversation_id;
-                    entry.request_id = frame.request_id;
-                }
-                entry.state = ContactState::Accepted;
-                entry.display_name = clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
+                entry.crossed_incoming = true;
+                entry.display_name = display_name;
+                entry.greeting = greeting;
                 entry.updated_millis = now_millis();
-                ContactOutcome::Accepted {
-                    peer_id,
-                    conversation_id: entry.conversation_id,
-                }
+                ContactOutcome::RequestReceived { peer_id }
             }
             _ => {
                 self.entries.insert(
@@ -967,6 +1069,7 @@ impl ContactBook {
                         updated_millis: now_millis(),
                         peer_request_id: None,
                         peer_conversation_id: None,
+                        crossed_incoming: false,
                     },
                 );
                 ContactOutcome::RequestReceived { peer_id }
@@ -991,6 +1094,7 @@ mod tests {
             updated_millis,
             peer_request_id: None,
             peer_conversation_id: None,
+            crossed_incoming: false,
         };
         let mut book = ContactBook::new();
         assert!(book.apply_synced_entry(entry(ContactState::PendingIncoming, 10)));
@@ -1066,25 +1170,84 @@ mod tests {
     }
 
     #[test]
-    fn crossed_requests_accept_and_converge_conversation() {
+    fn crossed_requests_surface_marker_then_accept_converges_conversation() {
         let mut alice = ContactBook::new();
         let mut bob = ContactBook::new();
         let req_a = alice.request("alice", "bob", None, None).unwrap();
         let req_b = bob.request("bob", "alice", None, None).unwrap();
+        // No silent auto-accept: each crossed request
+        // surfaces as a request awaiting an explicit tap,
+        // marker set on the outgoing entry.
         assert!(matches!(
             alice.apply_remote_frame("bob", &req_b),
-            ContactOutcome::Accepted { .. }
+            ContactOutcome::RequestReceived { .. }
         ));
         assert!(matches!(
             bob.apply_remote_frame("alice", &req_a),
+            ContactOutcome::RequestReceived { .. }
+        ));
+        assert!(!alice.can_message("bob") && !bob.can_message("alice"));
+        assert!(alice.get("bob").unwrap().crossed_incoming);
+        assert!(bob.get("alice").unwrap().crossed_incoming);
+        assert_eq!(alice.state("bob"), Some(ContactState::PendingOutgoing));
+        // Identical retransmit: ignored, marker stands.
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &req_b),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert!(alice.get("bob").unwrap().crossed_incoming);
+        // Alice taps Accept: convergence on the smaller
+        // pair happens now, and Bob unlocks on the frame.
+        let accept = alice.accept("alice", "bob").unwrap();
+        assert!(alice.can_message("bob"));
+        assert!(!alice.get("bob").unwrap().crossed_incoming);
+        assert!(matches!(
+            bob.apply_remote_frame("alice", &accept),
             ContactOutcome::Accepted { .. }
         ));
-        assert!(alice.can_message("bob") && bob.can_message("alice"));
+        assert!(bob.can_message("alice"));
+        assert!(!bob.get("alice").unwrap().crossed_incoming);
         assert_eq!(
             alice.get("bob").unwrap().conversation_id,
             bob.get("alice").unwrap().conversation_id,
             "crossed requests converge on one conversation"
         );
+        // Conversation follows the smaller *request* id.
+        let expected = if req_a.request_id < req_b.request_id {
+            req_a.conversation_id
+        } else {
+            req_b.conversation_id
+        };
+        assert_eq!(alice.get("bob").unwrap().conversation_id, expected);
+    }
+
+    #[test]
+    fn crossed_decline_echoes_peer_pair_and_replay_stays_declined() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        alice.request("alice", "bob", None, None).unwrap();
+        let req_b = bob.request("bob", "alice", None, None).unwrap();
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &req_b),
+            ContactOutcome::RequestReceived { .. }
+        ));
+        let decline = alice.decline("alice", "bob").unwrap();
+        assert_eq!(decline.request_id, req_b.request_id);
+        assert_eq!(decline.conversation_id, req_b.conversation_id);
+        assert_eq!(alice.state("bob"), Some(ContactState::Declined));
+        assert!(!alice.get("bob").unwrap().crossed_incoming);
+        // Bob's book accepts the decline (echoes his pair).
+        assert!(matches!(
+            bob.apply_remote_frame("alice", &decline),
+            ContactOutcome::Declined { .. }
+        ));
+        // A re-delivery of Bob's declined request must not
+        // resurrect a pending surface on Alice.
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &req_b),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert_eq!(alice.state("bob"), Some(ContactState::Declined));
     }
 
     #[test]
@@ -1109,8 +1272,10 @@ mod tests {
         let req_b = bob.request("bob", "alice", None, None).unwrap();
         assert!(matches!(
             alice.apply_remote_frame("bob", &req_b),
-            ContactOutcome::Accepted { .. }
+            ContactOutcome::RequestReceived { .. }
         ));
+        // Alice taps Accept on the surfaced crossed request.
+        alice.accept("alice", "bob").unwrap();
         // The app's crossed-accept reply (and its re-send on
         // Bob's retransmitted request) is accept_frame_for.
         for _ in 0..2 {
@@ -1353,6 +1518,7 @@ mod tests {
                 updated_millis: 1,
                 peer_request_id: None,
                 peer_conversation_id: None,
+                crossed_incoming: false,
             }));
             book
         };
