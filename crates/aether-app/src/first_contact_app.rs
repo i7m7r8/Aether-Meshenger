@@ -4155,6 +4155,7 @@ fn apply_respond_publish_outcome(
 /// superseded / session gone. Confirm also records the
 /// source processed (legacy keepers persisted before
 /// urgent-rx-p13-surface keeper-owns recording).
+#[expect(clippy::too_many_lines)] // one cohesive keeper flow; splitting hurts locality
 async fn drive_pending_responds(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -6508,7 +6509,7 @@ mod tests {
         // One-time prekeys in an invite bundle: refused
         // (deposit seal requires signed-only).
         let with_one_time = store.bundle(&owner, now, 1).unwrap();
-        assert!(!with_one_time.one_time_prekeys.is_empty());
+        assert_ne!(with_one_time.one_time_prekeys.len(), 0);
         assert!(!verified_invite_bundle_accepted(
             &VerifiedInviteBundle {
                 endpoint_id: "peer-endpoint".into(),

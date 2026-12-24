@@ -3031,18 +3031,16 @@ async fn deposit_contact_frame_async(
         wake_recipient(state, peer_id);
         return false;
     };
-    let dht: aether_p2p::SharedDhtStore = match injected_store {
-        Some(store) => store,
-        None => match rendezvous_app::dht_client(state) {
-            Some(client) => Arc::new(client),
-            None => {
-                warn!(
-                    "dht mailbox contact deposit {message_id} for {peer_id} queued: rendezvous DHT client unavailable"
-                );
-                queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
-                return false;
-            }
-        },
+    let dht: aether_p2p::SharedDhtStore = if let Some(store) = injected_store {
+        store
+    } else if let Some(client) = rendezvous_app::dht_client(state) {
+        Arc::new(client)
+    } else {
+        warn!(
+            "dht mailbox contact deposit {message_id} for {peer_id} queued: rendezvous DHT client unavailable"
+        );
+        queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
+        return false;
     };
     let queued_payload = payload.clone();
     let registered = publish_and_register_deposit(
