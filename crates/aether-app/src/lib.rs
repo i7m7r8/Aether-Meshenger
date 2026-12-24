@@ -36462,9 +36462,8 @@ pub(crate) enum PickedFiles {
 #[cfg(target_os = "android")]
 impl Drop for PickedFiles {
     fn drop(&mut self) {
-        let Self::TempPaths(paths) = self else {
-            return;
-        };
+        #[allow(irrefutable_let_patterns)]
+        let Self::TempPaths(paths) = self;
         {
             for path in &*paths {
                 let _ = std::fs::remove_file(path);

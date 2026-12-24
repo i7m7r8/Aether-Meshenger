@@ -1820,7 +1820,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     // pending-outgoing peers so deposits keep sealing
     // without an identity-record fetch.
     if !fc.invite_bundles_restored.swap(true, Ordering::SeqCst) {
-        let mut pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
+        let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
             book.pending_outgoing()
                 .into_iter()
                 .map(|entry| entry.peer_id.clone())
@@ -3624,7 +3624,7 @@ async fn drive_pending_deposits(
     // the primary no longer suppresses deposits to the
     // peer's other known devices; each target is skipped
     // individually inside `create_deposits_for_peer`.
-    let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
+    let mut pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
         let mut peers: Vec<String> = book
             .pending_outgoing()
             .into_iter()
