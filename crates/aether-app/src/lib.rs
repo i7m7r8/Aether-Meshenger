@@ -2076,6 +2076,12 @@ mod ui_refresh {
     /// derives from book + canonical alias) and groups
     /// (roster) are outside it and need their own bits.
     pub(crate) const FULL_REFRESH: u32 = CHATS | MESSAGES | CALL | ROOMS | GROUPS;
+    /// Contact settle (accept/decline, local or remote):
+    /// conversation row + folder counts, contacts+pending
+    /// banner, redeemed-room Accept row, open room's Accept
+    /// panel — narrow steps the drain can yield between,
+    /// not the full chats cascade.
+    pub(crate) const CONTACT_SETTLE: u32 = CHAT_LIST | FOLDERS | CONTACTS | ROOMS | MESSAGES;
 
     /// Drop surfaces a wider surface in the same mask already
     /// repaints, so one drain never rebuilds the same list
@@ -2112,9 +2118,9 @@ mod ui_refresh {
             if mask & MESSAGES == 0 {
                 mask |= MESSAGES_TARGETED;
             }
-            if mask & CHATS == 0 {
+            if mask & CHATS == 0 && mask & FOLDERS == 0 {
                 mask = (mask & !CHAT_LIST) | CHATS;
-                mask &= !NODE_PILL;
+                mask &= !(NODE_PILL | CONTACTS | PENDING | FOLDERS);
             }
         }
         mask
@@ -2550,7 +2556,7 @@ pub(crate) fn refresh_contacts_from_notification(state: &Arc<AppState>) {
     // drain instead of queueing a full rebuild each. The
     // chats cascade covers contacts+pending; the crossed
     // room row needs its own bit or it stays stale.
-    schedule_ui_refresh(state, &weak, ui_refresh::CHATS | ui_refresh::ROOMS);
+    schedule_ui_refresh(state, &weak, ui_refresh::CONTACT_SETTLE);
 }
 
 /// "Call back" from a missed-call notification: settle that
@@ -7245,6 +7251,29 @@ fn peer_is_pending_outgoing(state: &AppState, peer_id: &str) -> bool {
     })
 }
 
+/// Park eligibility: PendingOutgoing (their accept lost/
+/// reordered) or PendingIncoming (sender believes accepted
+/// — restore/linked-device divergence — while our book
+/// still awaits our tap). Declined/Blocked under either
+/// key wins; replay re-enters the full gate, and decline/
+/// block triggers the discard branch.
+fn peer_may_park_gate_envelope(state: &AppState, peer_id: &str) -> bool {
+    use aether_messaging::contact::ContactState;
+    let canonical = state.session.canonical_identity(peer_id);
+    state.contact_book.lock().is_ok_and(|book| {
+        let states = [book.state(peer_id), book.state(&canonical)];
+        !states
+            .iter()
+            .any(|s| matches!(s, Some(ContactState::Declined | ContactState::Blocked)))
+            && states.iter().any(|s| {
+                matches!(
+                    s,
+                    Some(ContactState::PendingOutgoing | ContactState::PendingIncoming)
+                )
+            })
+    })
+}
+
 /// Park one decrypted message envelope the accepted-contact
 /// gate just refused, when the sender is `PendingOutgoing`:
 /// their accept frame reordered behind (or was lost ahead
@@ -7266,7 +7295,7 @@ fn park_gate_dropped_envelope(
         || frame_bytes == 0
         || frame_bytes > MAX_PENDING_GATE_FRAME_BYTES
         || is_blocked(state, peer_id)
-        || !peer_is_pending_outgoing(state, peer_id)
+        || !peer_may_park_gate_envelope(state, peer_id)
     {
         return false;
     }
@@ -11185,6 +11214,18 @@ pub(crate) fn peer_may_call(state: &AppState, peer_id: &str) -> bool {
     });
     if refused_either || is_blocked(state, peer_id) {
         return false;
+    }
+    // Canonical-first (mirrors direct_send_gate): a canonical
+    // book entry decides; the device alias is consulted only
+    // when canonical is absent. Alias Accepted/legacy must
+    // not shadow canonical Pending.
+    match state.contact_book.lock() {
+        Ok(book) => match book.state(&canonical0).or_else(|| book.state(peer_id)) {
+            Some(aether_messaging::contact::ContactState::Accepted) => return true,
+            Some(_) => return false,
+            None => {}
+        },
+        Err(_) => return false,
     }
     if direct(state, peer_id) {
         return true;
@@ -25889,8 +25930,10 @@ async fn handle_incoming_frame(
         // caller retransmits byte-identical bytes sealed
         // under a ratchet we may not hold yet). Strangers
         // get no park and no dial.
-        if frame.purpose == aether_p2p::ChannelPurpose::CallSignalling
-            && !state.session.has_session(&frame.peer.to_string())
+        if matches!(
+            frame.purpose,
+            aether_p2p::ChannelPurpose::CallSignalling | aether_p2p::ChannelPurpose::BulkTransfer
+        ) && !state.session.has_session(&frame.peer.to_string())
             && peer_is_accepted_contact(state, &frame.peer.to_string())
         {
             let peer_id = frame.peer.to_string();
@@ -31558,7 +31601,7 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                             schedule_ui_refresh(
                                 &state_done,
                                 &weak_done,
-                                ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
+                                ui_refresh::CONTACT_SETTLE,
                             );
                         }
                         Err(e) => show_error(&weak_done, &e),
@@ -31595,7 +31638,7 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                             schedule_ui_refresh(
                                 &state_done,
                                 &weak_done,
-                                ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
+                                ui_refresh::CONTACT_SETTLE,
                             );
                         }
                         Err(e) => show_error(&weak_done, &e),
@@ -45248,11 +45291,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // repaints chats+messages+rooms (rooms included so the
     // room Accept row surfaces on cold start too).
     crash_breadcrumb("init-defer-refresh");
-    schedule_ui_refresh(
-        &state,
-        &app.as_weak(),
-        ui_refresh::CHATS | ui_refresh::MESSAGES | ui_refresh::ROOMS,
-    );
+    schedule_ui_refresh(&state, &app.as_weak(), ui_refresh::CONTACT_SETTLE);
     // Groups picker/list refresh deferred (ANR slice A).
     wire_chat(app, &state);
     wire_qr_scan(app, &state);
@@ -48735,11 +48774,20 @@ mod tests {
             &vec![0u8; MAX_PENDING_RATCHET_FRAME_BYTES + 1]
         ));
         assert!(!park_pending_ratchet_frame(&state, "peer-a", b""));
-        // Per-peer cap.
-        for _ in 1..MAX_PENDING_RATCHET_FRAMES_PER_PEER {
-            assert!(park_pending_ratchet_frame(&state, "peer-a", b"frame"));
+        // Per-peer cap (distinct payloads; identical bytes
+        // dedupe without consuming a slot).
+        for index in 1..MAX_PENDING_RATCHET_FRAMES_PER_PEER {
+            assert!(park_pending_ratchet_frame(
+                &state,
+                "peer-a",
+                format!("frame-{index}").as_bytes()
+            ));
         }
-        assert!(!park_pending_ratchet_frame(&state, "peer-a", b"frame"));
+        assert!(!park_pending_ratchet_frame(
+            &state,
+            "peer-a",
+            b"frame-over-cap"
+        ));
         // A held handshake frame past its TTL is not replayed.
         state.pending_handshake_frames.lock().unwrap().insert(
             "peer-a".to_string(),

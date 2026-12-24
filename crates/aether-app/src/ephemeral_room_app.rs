@@ -148,8 +148,8 @@ pub fn redeem_settled(state: &AppState, room_id: Uuid, peer: &str) -> bool {
                 if !redeem_peer_matches(state, redeemer, peer) {
                     return true;
                 }
-                record.consent_live(now)
-                    && state.contact_book.lock().is_ok_and(|book| {
+                !record.consent_live(now)
+                    || state.contact_book.lock().is_ok_and(|book| {
                         [peer, state.session.canonical_identity(peer).as_str()]
                             .iter()
                             .any(|id| {
@@ -159,6 +159,7 @@ pub fn redeem_settled(state: &AppState, room_id: Uuid, peer: &str) -> bool {
                                     aether_messaging::contact::ContactState::PendingIncoming
                                         | aether_messaging::contact::ContactState::PendingOutgoing
                                         | aether_messaging::contact::ContactState::Accepted
+                                        | aether_messaging::contact::ContactState::Declined
                                         | aether_messaging::contact::ContactState::Blocked
                                 )
                             )

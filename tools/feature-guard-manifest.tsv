@@ -77,7 +77,7 @@ crates/aether-app/src/chat_organization_app.rs	245
 crates/aether-app/src/clipboard_app.rs	233
 crates/aether-app/src/constellation_app.rs	172
 crates/aether-app/src/contact_presence.rs	3040
-crates/aether-app/src/contact_simulation_gate.rs	425
+crates/aether-app/src/contact_simulation_gate.rs	541
 crates/aether-app/src/cover_traffic_app.rs	63
 crates/aether-app/src/delivery_planner_app.rs	155
 crates/aether-app/src/dht_mailbox_app.rs	2032

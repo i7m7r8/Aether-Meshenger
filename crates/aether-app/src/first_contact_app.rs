@@ -1820,7 +1820,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     // pending-outgoing peers so deposits keep sealing
     // without an identity-record fetch.
     if !fc.invite_bundles_restored.swap(true, Ordering::SeqCst) {
-        let pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
+        let mut pending: Vec<String> = state.contact_book.lock().map_or_default(|book| {
             book.pending_outgoing()
                 .into_iter()
                 .map(|entry| entry.peer_id.clone())
@@ -3648,6 +3648,29 @@ async fn drive_pending_deposits(
         }
         peers
     });
+    // Fairness: urgent first, then least-recently attempted
+    // (never attempted first). Fixed book order let >=6
+    // peers with 20 s identity-scan timeouts fill the 120 s
+    // deposits phase every round, so tail peers were never
+    // attempted; attempt stamps rotate the queue.
+    {
+        let create_attempts = fc
+            .create_attempts
+            .lock()
+            .map(|attempts| attempts.clone())
+            .unwrap_or_default();
+        let urgent_peers = fc
+            .urgent_deposit_peers
+            .lock()
+            .map(|peers| peers.clone())
+            .unwrap_or_default();
+        pending.sort_by_key(|peer_id| {
+            (
+                !urgent_peers.contains(peer_id),
+                create_attempts.get(peer_id).copied().unwrap_or(0),
+            )
+        });
+    }
     let glare_peers: HashSet<&str> = glare_recreate
         .iter()
         .map(|deposit| deposit.peer_id.as_str())
@@ -5417,7 +5440,24 @@ const FRAMELESS_SOURCE_REQUEST: &str = "frameless";
 /// re-ingest rather than shield/skip on state alone.
 fn source_request_id_of(deposit: &FirstContactDeposit) -> String {
     match deposit.contact_frame_json.as_deref() {
-        None => FRAMELESS_SOURCE_REQUEST.to_string(),
+        // Frameless + room redeem: bind the room so an
+        // unsettled redeem (burn/surface failed) is not
+        // keeper-shielded forever; re-ingest re-dispatches.
+        None => deposit
+            .room_redeem_json
+            .as_deref()
+            .and_then(room_redeem_custom_frame)
+            .and_then(|custom| {
+                aether_messaging::ephemeral_room::EphemeralRoomRedeemFrame::from_custom_frame(
+                    &custom,
+                )
+                .ok()
+                .flatten()
+            })
+            .map_or_else(
+                || FRAMELESS_SOURCE_REQUEST.to_string(),
+                |frame| format!("frameless-redeem:{}", frame.room_id),
+            ),
         Some(json) => match serde_json::from_str::<ContactFrame>(json) {
             Ok(frame) => frame.request_id.to_string(),
             Err(_) => String::new(),
@@ -5449,6 +5489,12 @@ type KeeperEntry = Option<(ContactState, uuid::Uuid, bool, Option<uuid::Uuid>)>;
 fn keeper_shield_verdict(entry: KeeperEntry, source_request_id: &str) -> KeeperShieldVerdict {
     if source_request_id == FRAMELESS_SOURCE_REQUEST {
         return KeeperShieldVerdict::Shielded;
+    }
+    if source_request_id.starts_with("frameless-redeem:") {
+        // Pure verdict cannot know redeem settlement;
+        // peer_keeper_shield_verdict decides. Never shield
+        // on entry state alone.
+        return KeeperShieldVerdict::Unsurfaced;
     }
     match entry {
         // Crossed: peer request already surfaced as
@@ -5526,6 +5572,16 @@ fn peer_keeper_shield_verdict(
 ) -> KeeperShieldVerdict {
     if source_request_id == FRAMELESS_SOURCE_REQUEST {
         return KeeperShieldVerdict::Shielded;
+    }
+    if let Some(room_id) = source_request_id
+        .strip_prefix("frameless-redeem:")
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+    {
+        return if crate::ephemeral_room_app::redeem_settled(state, room_id, peer_id) {
+            KeeperShieldVerdict::Shielded
+        } else {
+            KeeperShieldVerdict::Unsurfaced
+        };
     }
     let canonical = state.session.canonical_identity(peer_id);
     state
@@ -8318,7 +8374,11 @@ mod tests {
         // so the scan can never outlive the 20 s budget
         // (and therefore never the 120 s deposits phase).
         assert_eq!(
-            identity_fetch_budget(Duration::from_secs(17), LOOKUP_TIMEOUT),
+            identity_fetch_budget(
+                Duration::from_secs(17),
+                LOOKUP_TIMEOUT,
+                IDENTITY_FETCH_DEADLINE
+            ),
             Some((Duration::from_secs(3), Duration::from_secs(3)))
         );
         // Deadline spent: no further slot fetch starts.
@@ -8331,7 +8391,11 @@ mod tests {
             None
         );
         assert_eq!(
-            identity_fetch_budget(Duration::from_secs(144), LOOKUP_TIMEOUT),
+            identity_fetch_budget(
+                Duration::from_secs(144),
+                LOOKUP_TIMEOUT,
+                IDENTITY_FETCH_DEADLINE
+            ),
             None
         );
         assert!(IDENTITY_FETCH_DEADLINE < Duration::from_secs(120));

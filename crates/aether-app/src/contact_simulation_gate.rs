@@ -502,6 +502,109 @@ fn sim_gate_room_redeem_burns_surfaces_accept_deposit_message_both_ways() {
 }
 
 #[test]
+fn sim_gate_room_accept_sessionless_deposit_message_both_ways() {
+    let (fake, store) = shared_store();
+    let mut issuer = Instance::new();
+    let mut scanner = Instance::new();
+    let (issuer_id, scanner_id) = (issuer.peer_id(), scanner.peer_id());
+    let (qr_text, _pseudonym) =
+        crate::ephemeral_room_app::issue_room_qr(&issuer.state, &issuer.invite(), 60_000)
+            .expect("issue room QR");
+    add_contact(&scanner.state, &qr_text, "").expect("scanner adds issuer by room QR");
+    scanner.dial.drain();
+    assert_eq!(
+        scanner.contact_state(&issuer_id),
+        Some(ContactState::PendingOutgoing)
+    );
+    scanner.round(&store, &issuer_id);
+    issuer.round(&store, &scanner_id);
+    assert!(
+        !first_contact_app::deposit_active_in(&scanner.fc, &issuer_id),
+        "scanner must not deposit before the sessionless accept"
+    );
+    assert!(!issuer.has_session(&scanner_id) && !scanner.has_session(&issuer_id));
+    crate::ephemeral_room_app::seed_redeemed_room_for_test(&issuer.state, &scanner_id);
+    assert!(contact_presence::surface_room_redeem_request(
+        &issuer.state,
+        None,
+        &scanner_id,
+        "room",
+        now_millis(),
+    ));
+    crate::record_expected_fingerprint(&issuer.state, &scanner_id, &scanner.state.fingerprint);
+    assert_eq!(
+        issuer.contact_state(&scanner_id),
+        Some(ContactState::PendingIncoming)
+    );
+    assert!(crate::ephemeral_room_app::room_redeemed_by(
+        &issuer.state,
+        &scanner_id
+    ));
+    assert!(
+        !issuer.has_session(&scanner_id),
+        "accept must be tapped sessionless"
+    );
+    contact_presence::accept_contact(&issuer.state, &scanner_id).expect("accept contact");
+    issuer.dial.drain();
+    assert_eq!(
+        issuer.contact_state(&scanner_id),
+        Some(ContactState::Accepted)
+    );
+    assert_eq!(
+        scanner.contact_state(&issuer_id),
+        Some(ContactState::PendingOutgoing),
+        "scanner must not accept before the deposit lands"
+    );
+    assert!(!issuer.has_session(&scanner_id) && !scanner.has_session(&issuer_id));
+    issuer.round(&store, &scanner_id);
+    assert!(
+        first_contact_app::deposit_active_in(&issuer.fc, &scanner_id),
+        "sessionless accept must create a first-contact deposit (fake={:?})",
+        fake.stats()
+    );
+    assert!(
+        !first_contact_app::deposit_active_in(&scanner.fc, &issuer_id),
+        "scanner deposit would mask the accept path"
+    );
+    assert_eq!(
+        scanner.contact_state(&issuer_id),
+        Some(ContactState::PendingOutgoing)
+    );
+    let rounds = drive(&mut issuer, &mut scanner, &store, 16, |issuer, scanner| {
+        issuer.contact_state(&scanner_id) == Some(ContactState::Accepted)
+            && scanner.contact_state(&issuer_id) == Some(ContactState::Accepted)
+            && issuer.has_session(&scanner_id)
+            && scanner.has_session(&issuer_id)
+    });
+    assert_eq!(
+        scanner.contact_state(&issuer_id),
+        Some(ContactState::Accepted),
+        "deposit-carried room Accept must land on the scanner (rounds={rounds}, fake={:?})",
+        fake.stats()
+    );
+    assert!(
+        issuer.has_session(&scanner_id) && scanner.has_session(&issuer_id),
+        "Respond must complete both sessions (rounds={rounds})"
+    );
+    assert!(
+        !crate::ephemeral_room_app::is_redeem_peer(&scanner.state, &issuer_id),
+        "redeem-peer record must be consumed once the Accept lands"
+    );
+    send_text_via_mailbox(
+        &mut issuer,
+        &mut scanner,
+        &store,
+        "sessionless room hello scanner",
+    );
+    send_text_via_mailbox(
+        &mut scanner,
+        &mut issuer,
+        &store,
+        "sessionless room hello issuer",
+    );
+}
+
+#[test]
 fn sim_gate_deposit_stored_nowhere_retries_then_lands() {
     let (fake, store) = shared_store();
     let mut a = Instance::new();

@@ -260,11 +260,13 @@ fn load_book(state: &AppState) -> KeyRotationBook {
 }
 
 /// Find the accepted (or blocked) contact a statement's old
-/// identity anchors to. Exact endpoint+fingerprint agreement
-/// wins; a fingerprint match under a different endpoint (the
-/// contact already moved once) also anchors. An endpoint
-/// match whose pinned fingerprint disagrees is a conflict
-/// and anchors nothing.
+/// identity anchors to. Only a pinned-fingerprint match
+/// anchors: exact endpoint+fingerprint agreement wins; a
+/// fingerprint match under a different endpoint (the contact
+/// already moved once) also anchors. An endpoint match with
+/// no pinned fingerprint anchors nothing by itself (endpoint
+/// ids are public; anyone can mint an old key naming one),
+/// and one whose pinned fingerprint disagrees is a conflict.
 fn anchor_contact(state: &AppState, verified: &VerifiedKeyRotation) -> Option<ContactRecord> {
     let contacts = state.store.list_contacts().ok()?;
     let fingerprint_of = |peer_id: &str| {
@@ -277,10 +279,16 @@ fn anchor_contact(state: &AppState, verified: &VerifiedKeyRotation) -> Option<Co
     for contact in contacts {
         let known = fingerprint_of(&contact.peer_id);
         if contact.peer_id == verified.old_endpoint_id {
-            return match known {
-                Some(fingerprint) if fingerprint != verified.old_fingerprint => None,
-                _ => Some(contact),
-            };
+            match known.as_deref() {
+                Some(fingerprint) if fingerprint == verified.old_fingerprint => {
+                    return Some(contact);
+                }
+                Some(_) => return None,
+                // No pin: endpoint alone never anchors. Keep
+                // scanning — another row may pin this
+                // fingerprint (contact already moved once).
+                None => continue,
+            }
         }
         if known.as_deref() == Some(verified.old_fingerprint.as_str()) {
             fingerprint_match = Some(contact);

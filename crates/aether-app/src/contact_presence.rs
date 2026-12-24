@@ -3027,6 +3027,9 @@ fn decline_contact_tail(state: &AppState, peer_id: &str) {
     // never leaves a declined peer Accepted-gated behind
     // sync fan-out.
     crate::refresh_inbound_trust_cache(state);
+    // Discard any parked first message: pre-consent
+    // retention ends at decline (replay discard branch).
+    crate::queue_replay_parked_frames(state, peer_id);
     crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
 }
 
@@ -3440,13 +3443,6 @@ fn handle_frame_inner(
     }
 }
 
-/// Post the contact-request notification: heads-up with
-/// Accept / Decline shade actions (no Reply — replying before
-/// accepting would bypass the accept flow), tap opens
-/// Contacts where the same request sits in the banner/list.
-/// One helper for the first arrival and the duplicate-request
-/// re-notify, so the two can never drift apart.
-
 /// Peers (canonical identity) whose latest contact-request
 /// shade post was refused (`NotPosted`/`WorkerUnavailable`,
 /// or the ack channel closed under a panicking backend):
@@ -3534,7 +3530,12 @@ pub(crate) fn repaint_duplicate_pending(
     }
 }
 
-/// Post contact-request notification (see above).
+/// Post the contact-request notification: heads-up with
+/// Accept / Decline shade actions (no Reply — replying before
+/// accepting would bypass the accept flow), tap opens
+/// Contacts where the same request sits in the banner/list.
+/// One helper for the first arrival and the duplicate-request
+/// re-notify, so the two can never drift apart.
 pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: Uuid) {
     let canonical = state.session.canonical_identity(peer_id);
     if !state
