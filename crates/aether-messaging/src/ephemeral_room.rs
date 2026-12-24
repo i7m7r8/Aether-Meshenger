@@ -275,10 +275,17 @@ impl EphemeralRoomRecord {
     /// room expiry + grace.
     #[must_use]
     pub fn consent_expires(&self) -> u64 {
-        self.consent_expires_millis.unwrap_or_else(|| {
-            self.expires_millis
-                .saturating_add(REDEEMED_CONSENT_GRACE_MILLIS)
-        })
+        self.consent_expires_millis
+            .or_else(|| {
+                self.redeemed_at_millis.map(|epoch| {
+                    self.expires_millis
+                        .max(epoch.saturating_add(REDEEMED_CONSENT_GRACE_MILLIS))
+                })
+            })
+            .unwrap_or_else(|| {
+                self.expires_millis
+                    .saturating_add(REDEEMED_CONSENT_GRACE_MILLIS)
+            })
     }
     /// Whether redeemed consent is still live at `now`.
     #[must_use]

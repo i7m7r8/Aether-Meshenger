@@ -920,6 +920,14 @@ impl PrekeyStore {
     /// attaching the encapsulation to a garbage initiation, since
     /// hybrid decapsulation of a well-formed-length ciphertext
     /// succeeds (implicit rejection) for arbitrary bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`PrekeyError::Invalid`] for a one-time id/ciphertext
+    /// mismatch, [`PrekeyError::OneTimePrekeyRequired`] under
+    /// the policy above, [`PrekeyError::UnknownPrekey`] for a
+    /// consumed/pruned/foreign prekey id, and
+    /// [`PrekeyError::Crypto`] for decapsulation failure.
     pub(crate) fn decapsulate_trial(
         &self,
         encapsulation: &PrekeyEncapsulation,

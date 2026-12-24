@@ -851,7 +851,12 @@ impl PushManager {
                 .get(peer_id)
                 .is_some_and(|held| endpoint_rank(held) > endpoint_rank(&endpoint));
             if !downgrade {
+                let changed = guard.get(peer_id) != Some(&endpoint);
                 guard.insert(peer_id.to_string(), endpoint);
+                drop(guard);
+                if changed && let Ok(mut wake) = self.last_wake_by_peer.lock() {
+                    wake.remove(peer_id);
+                }
             }
         }
     }
@@ -933,6 +938,9 @@ impl PushManager {
             guard.remove(peer_id);
         }
         if let Ok(mut guard) = self.last_ping.lock() {
+            guard.remove(peer_id);
+        }
+        if let Ok(mut guard) = self.last_wake_by_peer.lock() {
             guard.remove(peer_id);
         }
     }

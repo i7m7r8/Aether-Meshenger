@@ -404,7 +404,7 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
             return group_no_session_label(
                 no_session.len(),
                 others.len(),
-                &format!("{suffix}{relay_suffix}"),
+                &format!("{suffix}{relay_suffix}{}", wake_suffix(state, &others)),
                 bn,
             );
         }
@@ -436,10 +436,11 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
         if pending {
             let blocker = session_blocker_app::SessionBlocker::ContactPending;
             return format!(
-                "{} · {} — {}{relay_suffix}",
+                "{} · {} — {}{relay_suffix}{}",
                 pick(bn, "Queued", "অপেক্ষমাণ"),
                 blocker.code(),
-                blocker.explain(bn)
+                blocker.explain(bn),
+                wake_suffix(state, &others)
             );
         }
         session_blocker_app::clear_establishment(others[0]);
@@ -447,14 +448,15 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
         return format!("{label}{relay_suffix}{}", wake_suffix(state, &others));
     }
     // Group, all sessions present: gate label plus the
-    // first member's exact relay refusal, if any.
+    // first member's exact relay refusal and WAKE_*
+    // blocker, if any.
     let bn = is_bn(state);
     let label = chip_label(others.len(), &gates, bn);
     let relay_suffix = others
         .iter()
         .find_map(|peer_id| session_blocker_app::relay_chip_suffix(peer_id, bn))
         .map_or_default(|suffix| format!(" · {suffix}"));
-    format!("{label}{relay_suffix}")
+    format!("{label}{relay_suffix}{}", wake_suffix(state, &others))
 }
 
 /// One-second tick from the open conversation: refresh the

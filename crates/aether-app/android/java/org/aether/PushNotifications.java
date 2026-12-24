@@ -1469,7 +1469,7 @@ public class PushNotifications {
                 if (parts.length < 2) {
                     continue;
                 }
-                if (parts.length == 4) {
+                if (parts.length >= 4) {
                     try {
                         long queuedAt = Long.parseLong(parts[3]);
                         long age = System.currentTimeMillis() - queuedAt;

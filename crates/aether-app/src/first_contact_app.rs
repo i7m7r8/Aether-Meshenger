@@ -1582,6 +1582,9 @@ fn merge_legacy_processed(
         let mut known = false;
         for entry in processed.iter_mut().filter(|entry| entry.id == id) {
             entry.legacy = true;
+            if entry.permanent {
+                entry.heal_consumed = false;
+            }
             known = true;
         }
         if !known {
@@ -2628,6 +2631,12 @@ async fn round_with(
         };
         if timed_out {
             warn!("first-contact round phase {name} timed out; continuing");
+            if name == "membership_publish" {
+                fc.membership_publish_failures
+                    .fetch_add(1, Ordering::SeqCst);
+                fc.membership_publish_last_attempt_millis
+                    .store(now_millis(), Ordering::SeqCst);
+            }
             if name == "identity_record" {
                 // A 60 s phase timeout cancels the publish
                 // await before its outcome arms can run:
