@@ -3911,7 +3911,9 @@ fn arm_relay_tree(state: &AppState) {
         // it arrives payloads are tagged-only inside
         // per-leg DTLS-SRTP (the honest pre-key window).
         if let Some((call_id, epoch, secret)) = media_key {
-            pipeline.arm_sframe(*call_id.as_bytes(), epoch, secret);
+            if !pipeline.arm_sframe(*call_id.as_bytes(), epoch, secret) {
+                warn!("SFrame arm refused by pipeline");
+            }
         }
         // Authorship: sign our media with the per-call
         // ephemeral key (distributed hybrid-signed before
