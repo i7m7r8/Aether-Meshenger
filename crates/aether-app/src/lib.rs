@@ -9085,7 +9085,7 @@ fn distribute_group_key_to_member(
         group_id: group_id.to_string(),
         sender: state.local_peer_id.clone(),
         title: record.title.clone(),
-        members: record.members.clone(),
+        members: conversation_members(state, group_id),
         is_channel: group_record.as_ref().is_some_and(|group| group.is_channel),
         owner_id: group_record
             .as_ref()
@@ -9170,7 +9170,6 @@ fn redistribute_group_keys_to_peer(state: &AppState, peer_id: &str) {
     // identity belongs to; an own linked device belongs to
     // every group we belong to. Either way the device that
     // just handshook gets the keys it needs to read.
-    let canonical = state.session.canonical_identity(peer_id);
     let own_device = linked_devices_app::own_other_device_ids(state)
         .iter()
         .any(|id| id == peer_id);
@@ -9178,16 +9177,12 @@ fn redistribute_group_keys_to_peer(state: &AppState, peer_id: &str) {
         if conversation.kind == "direct" {
             continue;
         }
-        let member = conversation
-            .members
-            .iter()
-            .any(|m| m == peer_id || m == &canonical)
-            || (own_device
-                && conversation
-                    .members
-                    .iter()
-                    .any(|m| m == &state.local_peer_id));
-        if member && let Ok(group_id) = conversation.id.parse::<Uuid>() {
+        let Ok(group_id) = conversation.id.parse::<Uuid>() else {
+            continue;
+        };
+        let member = peer_is_group_member(state, group_id, peer_id)
+            || (own_device && peer_is_group_member(state, group_id, &state.local_peer_id));
+        if member {
             distribute_group_key_best_effort(state, group_id, peer_id);
         }
     }
@@ -20459,6 +20454,7 @@ fn sweep_external_handoff_residue(data_dir: &Path) {
         "trail-exports",
         "chat-exports",
         "call-history-exports",
+        "share-exports",
     ] {
         let Ok(entries) = std::fs::read_dir(data_dir.join(dir)) else {
             continue;
@@ -27301,33 +27297,38 @@ fn typing_frame_repaints(
     }
 }
 
-/// Every member id we know for a conversation, unioned from
-/// the live group session, the stored conversation record and
-/// the stored group record. The three can disagree transiently
-/// (a group conversation created on first message lists only
-/// local + sender), and typing must not reject a real member
-/// because one list is stale — nor accept a non-member because
-/// one list is generous: all three are written only by group
-/// create / add / remove / key-distribution paths.
+/// Member ids from ONE authoritative roster, never a union:
+/// a group/channel with a stored GroupRecord answers from
+/// that record alone (removed members named by stale
+/// conversation/session rows must not be resurrected).
+/// Legacy groups and direct chats use the conversation
+/// record; live session is last resort only.
 fn conversation_members(state: &AppState, conversation_id: Uuid) -> Vec<String> {
-    let mut members: Vec<String> = Vec::new();
-    let mut push_all = |list: Vec<String>| {
-        for member in list {
-            if !members.contains(&member) {
-                members.push(member);
-            }
-        }
+    let conversation = conversation_record(state, conversation_id);
+    let group_kind = conversation
+        .as_ref()
+        .is_none_or(|record| matches!(record.kind.as_str(), "group" | "channel"));
+    let authoritative = if group_kind {
+        state
+            .store
+            .get_group_record(&conversation_id.to_string())
+            .ok()
+            .flatten()
+            .map(|record| record.members)
+    } else {
+        None
     };
-    if let Ok(list) = state.session.group_members(conversation_id) {
-        push_all(list);
+    let members = authoritative
+        .or_else(|| conversation.map(|record| record.members))
+        .or_else(|| state.session.group_members(conversation_id).ok())
+        .unwrap_or_default();
+    let mut deduped: Vec<String> = Vec::with_capacity(members.len());
+    for member in members {
+        if !deduped.contains(&member) {
+            deduped.push(member);
+        }
     }
-    if let Some(record) = conversation_record(state, conversation_id) {
-        push_all(record.members);
-    }
-    if let Ok(Some(record)) = state.store.get_group_record(&conversation_id.to_string()) {
-        push_all(record.members);
-    }
-    members
+    deduped
 }
 
 /// Whether anyone may be shown as typing in a conversation:
