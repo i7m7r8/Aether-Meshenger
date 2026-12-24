@@ -1259,7 +1259,7 @@ const DEPOSIT_READBACK_TIMEOUT: Duration = Duration::from_secs(6);
 fn deposit_copy_should_continue(
     best_stored_at: u32,
     slots_tried: usize,
-    verified_stored_at: u32,
+    readback_verified: bool,
     readback_probes: usize,
 ) -> bool {
     slots_tried < usize::from(INBOX_SLOTS_PER_KIND)
