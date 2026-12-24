@@ -7910,7 +7910,7 @@ mod tests {
         };
         assert!(deposit_readback_verified(
             &ChunkedFetch::Found {
-                manifest: manifest.clone(),
+                manifest,
                 payload: vec![1, 2, 3],
             },
             &[1, 2, 3]
@@ -8981,7 +8981,7 @@ mod tests {
         upsert_processed(&mut processed, "src", "peer", "", false, 2_000);
         assert!(processed[0].legacy_heal_owed(), "unbound exact keeps heal");
         assert_eq!(processed[0].peer_id, "peer");
-        assert!(processed[0].request_id.is_empty());
+        assert_eq!(processed[0].request_id, "");
         let mut processed = legacy();
         upsert_processed(&mut processed, "src", "", "", true, 2_000);
         assert!(processed[0].permanent && !processed[0].legacy);

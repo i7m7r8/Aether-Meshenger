@@ -741,8 +741,10 @@ mod tests {
                 reason: "room revoked"
             }
         );
-        // After expiry + prune the list is empty again.
-        book.prune(third.expires_millis);
+        // After expiry + consent grace + prune the list
+        // is empty again (redeemed tombstone is retained
+        // through its consent window).
+        book.prune(third.expires_millis + REDEEMED_CONSENT_GRACE_MILLIS + 1);
         assert_eq!(
             book.rooms_newest_first(),
             Vec::<&EphemeralRoomRecord>::new()
