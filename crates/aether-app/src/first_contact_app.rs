@@ -3413,6 +3413,7 @@ async fn recreate_glare_deposit(
 /// initiates a session to that device; the contact frame
 /// is the identical request, so whichever device accepts,
 /// receiver-side dedupe + linked-device sync converge.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn create_deposits_for_peer(
     state: &Arc<AppState>,
     fc: &FirstContactState,
