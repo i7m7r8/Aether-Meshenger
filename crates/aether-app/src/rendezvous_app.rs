@@ -191,6 +191,24 @@ fn note_cycle_outcome(consecutive_failed: u32, success: bool) -> (u32, bool) {
     }
 }
 
+/// Feed a first-contact inbox poll outcome into the same
+/// rebuild watchdog: an all-timed-out poll is DHT failure
+/// evidence the rendezvous cycle alone may never see.
+pub(crate) fn note_first_contact_poll(state: &Arc<AppState>, all_timed_out: bool) {
+    if let Ok(mut guard) = state.rendezvous.lock() {
+        let (failures, rebuild) =
+            note_cycle_outcome(guard.consecutive_failed_cycles, !all_timed_out);
+        guard.consecutive_failed_cycles = failures;
+        if rebuild {
+            warn!("first-contact polls all timed out repeatedly; dropping DHT client");
+            guard.dht = None;
+            guard.last_success_millis = 0;
+            guard.last_announce_millis = 0;
+            guard.status = "rendezvous DHT rebuilding after repeated failures".to_string();
+        }
+    }
+}
+
 /// Self-probe cadence. While the pkarr DHT status is not
 /// Ready (starting / unavailable), probe often so recovery
 /// is noticed within a minute instead of latching

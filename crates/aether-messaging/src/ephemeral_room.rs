@@ -57,6 +57,10 @@ pub const DEFAULT_ROOM_TTL_MILLIS: u64 = 10 * 60 * 1_000;
 /// Grace after burn during which redeemed-room consent
 /// (Accept surface) stays live. Matches mailbox TTL.
 pub const REDEEMED_CONSENT_GRACE_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
+/// Grace after expiry during which a timely-scanned redeem
+/// still burns: deposit poll latency must not terminally
+/// reject a scan made inside the TTL. Revoke still kills.
+pub const ROOM_REDEEM_GRACE_MILLIS: u64 = 300_000;
 /// Room lifetimes offered by the expiry picker, shortest
 /// first. The UI may only issue these presets: a free-form
 /// lifetime invites accidental near-permanent QRs, while the
@@ -460,7 +464,11 @@ impl EphemeralRoomBook {
             }
             EphemeralRoomState::Active => {}
         }
-        if now_millis >= record.expires_millis {
+        if now_millis
+            >= record
+                .expires_millis
+                .saturating_add(ROOM_REDEEM_GRACE_MILLIS)
+        {
             return EphemeralRoomOutcome::Rejected {
                 reason: "room expired",
             };
@@ -502,7 +510,12 @@ impl EphemeralRoomBook {
             return None;
         }
         let live = match record.state {
-            EphemeralRoomState::Active => now_millis < record.expires_millis,
+            EphemeralRoomState::Active => {
+                now_millis
+                    < record
+                        .expires_millis
+                        .saturating_add(ROOM_REDEEM_GRACE_MILLIS)
+            }
             EphemeralRoomState::Redeemed => {
                 record.redeemed_by.as_deref() == Some(peer_id) && record.consent_live(now_millis)
             }
@@ -572,7 +585,11 @@ impl EphemeralRoomBook {
         // the issuer's Accept/Decline until the contact
         // settles; pruning at TTL deleted the Accept button.
         self.rooms.retain(|_, record| {
-            now_millis < record.expires_millis || record.consent_live(now_millis)
+            now_millis
+                < record
+                    .expires_millis
+                    .saturating_add(ROOM_REDEEM_GRACE_MILLIS)
+                || record.consent_live(now_millis)
         });
     }
 }

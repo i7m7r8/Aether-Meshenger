@@ -246,6 +246,11 @@ pub fn issue_room_qr(
         .to_qr_text()
         .map_err(|e| format!("could not encode room invite: {e}"))?;
     info!("ephemeral room issued: {pseudonym}");
+    // Issuer burst: poll now instead of waiting out the
+    // background interval (a 1-minute room could expire
+    // before the first scheduled poll).
+    crate::first_contact_app::wake_poll(state);
+    crate::dht_mailbox_app::wake_poll(state);
     Ok((qr_text, pseudonym))
 }
 
@@ -1212,10 +1217,11 @@ fn restore_permanent_if_showing(app: &AppWindow, killed: Option<Uuid>) {
     let Some(permanent) = permanent_invite() else {
         return;
     };
-    if let Some(png) = invite_qr_png(&permanent) {
-        app.set_invite_qr_image(
+    match invite_qr_png(&permanent) {
+        Some(png) => app.set_invite_qr_image(
             slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-        );
+        ),
+        None => app.set_invite_qr_image(slint::Image::default()),
     }
     app.set_invite_text(SharedString::from(permanent));
 }
@@ -1237,10 +1243,14 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             .saturating_mul(1_000);
         match issue_room_qr(&state_clone, &app.get_invite_text(), ttl_millis) {
             Ok((qr_text, pseudonym)) => {
-                if let Some(png) = invite_qr_png(&qr_text) {
-                    app.set_invite_qr_image(
-                        slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-                    );
+                match invite_qr_png(&qr_text) {
+                    Some(png) => app.set_invite_qr_image(
+                        slint::Image::load_from_data(&png, Some("png"))
+                            .unwrap_or_default(),
+                    ),
+                    // Oversize room invite: clear, never show
+                    // the permanent QR under a one-time label.
+                    None => app.set_invite_qr_image(slint::Image::default()),
                 }
                 app.set_invite_text(SharedString::from(qr_text));
                 app.set_qr_scan_status(SharedString::from(format!(

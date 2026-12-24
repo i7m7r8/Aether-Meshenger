@@ -3073,7 +3073,6 @@ impl Node {
 
     /// Dial once and pool the winner (extracted from
     /// `pooled_connection_inner` for the clippy line cap).
-    #[expect(clippy::too_many_arguments)]
     async fn dial_and_pool(
         &self,
         slot: &mut DialSlot,

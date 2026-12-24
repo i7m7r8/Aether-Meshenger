@@ -1014,7 +1014,6 @@ pub fn request_contact_explicit_readd(state: &Arc<AppState>, peer_id: &str, conv
 
 /// The trigger is injected so a test can inspect the request at the exact
 /// instant the node tick is allowed to observe it.
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn request_contact_with_trigger(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -4301,6 +4300,7 @@ pub(crate) fn note_heartbeat_send_failed(state: &AppState, peer_id: &str) {
     }
 }
 
+#[expect(clippy::too_many_lines)] // one heartbeat pass; splitting hurts locality
 fn send_heartbeats(
     state: &AppState,
     only_peers: Option<&[String]>,

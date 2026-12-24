@@ -5179,7 +5179,7 @@ async fn create_deposit(
             is_primary,
             SessionBlocker::DepositWaitingResponse,
         );
-        wake_peer(state, device_id);
+        wake_peer(state, peer_id);
     } else if outcome.degraded() {
         // Weak store in every slot: not WAITING, no
         // confirmed-store suppression, 90 s degraded retry.
@@ -5197,7 +5197,7 @@ async fn create_deposit(
             outcome.slots_tried,
             DEGRADED_RETRY_MILLIS / 1000
         );
-        wake_peer(state, device_id);
+        wake_peer(state, peer_id);
     } else {
         session_blocker_app::record_deposit_for_device(
             peer_id,
@@ -5232,8 +5232,8 @@ fn wake_peer(state: &Arc<AppState>, peer_id: &str) {
         return;
     }
     let runtime = state.runtime.handle().clone();
+    let peer_id = state.session.canonical_identity(peer_id);
     let state = Arc::clone(state);
-    let peer_id = peer_id.to_string();
     runtime.spawn(async move {
         // Record the outcome: discarding it made a dead
         // wake path indistinguishable from a working one
@@ -6160,6 +6160,12 @@ async fn ingest_poll_fetches(
     // mostly not_found) must never overwrite the routine
     // counts that prove the fresh-request poll ran.
     stamp_poll_ledger(fc, archive, found, not_found, invalid, timed_out);
+    if !archive {
+        crate::rendezvous_app::note_first_contact_poll(
+            state,
+            timed_out > 0 && found + not_found + invalid == 0,
+        );
+    }
     let mut ingested = 0usize;
     // The same payload legitimately appears in several
     // slot/epoch copies (slot rotation, epoch rollover,
@@ -6772,6 +6778,7 @@ async fn ingest_initiate(
     // sender's retransmit round.
     if has_session {
         crate::queue_replay_parked_frames(state, peer_id);
+        crate::on_session_installed(state, peer_id);
     }
     info!("first-contact deposit from {peer_id} ingested; contact request surfaced");
     // Deposit-arrival punch (receiver side): the requester
@@ -7625,6 +7632,7 @@ fn ingest_respond(
             // this deposit just completed; replay them via
             // the node task like live-handshake ingest does.
             crate::queue_replay_parked_frames(state, peer_id);
+            crate::on_session_installed(state, peer_id);
             info!("first-contact session with {peer_id} established via DHT deposit");
             // slice1: Respond may come from a sibling device
             // (fan-out copy); the contact book names the

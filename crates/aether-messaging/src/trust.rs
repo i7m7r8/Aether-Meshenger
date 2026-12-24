@@ -1049,14 +1049,20 @@ impl TrustBook {
         let Some(record) = self.record_mut(identity_id, now_millis) else {
             return false;
         };
-        if record.level != TrustLevel::Blocked {
-            return false;
+        // Clear cutoffs at any level: delete-while-declined
+        // and sibling-key records may carry armed cutoffs
+        // without Blocked level, and explicit unblock /
+        // delete is the fresh-start signal for all of them.
+        let was_blocked = record.level == TrustLevel::Blocked;
+        if was_blocked {
+            record.level = TrustLevel::Unknown;
+            record.verified_at_millis = None;
         }
-        record.level = TrustLevel::Unknown;
-        record.verified_at_millis = None;
+        let cleared =
+            record.discard_requests_until_millis != 0 || record.request_cooldown_until_millis != 0;
         record.discard_requests_until_millis = 0;
         record.request_cooldown_until_millis = 0;
-        true
+        was_blocked || cleared
     }
 
     /// Mark verified after the user compared the safety
@@ -1177,7 +1183,17 @@ impl TrustBook {
             }
             TrustLevel::Unknown | TrustLevel::Pending => {}
         }
-        if now_millis < record.request_cooldown_until_millis {
+        // Clamp a persisted legacy 1h cooldown to the
+        // current 60s policy, anchored at the decline
+        // stamp (discard cutoff), never extended to now+60s.
+        let cooldown_until = if record.discard_requests_until_millis > 0 {
+            record
+                .request_cooldown_until_millis
+                .min(record.discard_requests_until_millis.saturating_add(60_000))
+        } else {
+            record.request_cooldown_until_millis
+        };
+        if now_millis < cooldown_until {
             return RequestAdmission::Discard(DiscardReason::Cooldown);
         }
         let effective_created = sender_created_millis

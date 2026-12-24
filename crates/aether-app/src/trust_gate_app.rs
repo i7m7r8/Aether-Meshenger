@@ -535,6 +535,15 @@ pub fn note_pending(state: &AppState, peer_id: &str) {
     });
 }
 
+/// Record a contact (re-)add: clears a removal tombstone
+/// newer-add wins, so delete -> re-add is not tombstoned.
+pub fn note_contact_added(state: &AppState, peer_id: &str) {
+    let identity = canonical(state, peer_id);
+    with_book(state, |book| {
+        book.note_contact_added(&identity, now_millis());
+    });
+}
+
 /// Record a decline: arms both request-discard cutoffs so
 /// replays of the declined request (any request id) and
 /// immediate re-requests are discarded.
