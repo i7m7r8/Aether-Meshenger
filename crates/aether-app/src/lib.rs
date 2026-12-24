@@ -20500,7 +20500,7 @@ fn startup_with_store(
         let relay_url = extra.relay_url.clone();
         let use_dht = extra.use_dht;
         // slice8: custom STUN live before bind probes.
-        aether_p2p::stun::set_custom_stun_servers(&parse_host_port_list(
+        let _ = aether_p2p::stun::set_custom_stun_servers(&parse_host_port_list(
             &extra.custom_stun_servers,
         ));
         let custom_bootstrap = parse_host_port_list(&extra.custom_bootstrap_nodes);
@@ -36462,7 +36462,9 @@ pub(crate) enum PickedFiles {
 #[cfg(target_os = "android")]
 impl Drop for PickedFiles {
     fn drop(&mut self) {
-        let Self::TempPaths(paths) = self;
+        let Self::TempPaths(paths) = self else {
+            return;
+        };
         {
             for path in &*paths {
                 let _ = std::fs::remove_file(path);
@@ -42478,7 +42480,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                     extra.custom_stun_servers = value.to_string();
                     let entries = parse_host_port_list(&value);
                     let invalid = aether_p2p::stun::invalid_stun_entries(&entries);
-                    aether_p2p::stun::set_custom_stun_servers(&entries);
+                    let _ = aether_p2p::stun::set_custom_stun_servers(&entries);
                     if !invalid.is_empty() {
                         invalid_shown = true;
                         // slice8 R2: invalid entries surfaced,

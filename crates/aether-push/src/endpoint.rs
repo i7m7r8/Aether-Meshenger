@@ -484,6 +484,7 @@ impl PushEndpoint {
     /// answers "invite-shareable"; DHT publication has its
     /// own stricter encoding gate.
     #[must_use]
+    #[allow(clippy::unused_self)]
     pub fn is_first_contact_shareable(&self) -> bool {
         true
     }

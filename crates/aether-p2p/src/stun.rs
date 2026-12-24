@@ -65,6 +65,7 @@ pub fn sanitize_stun_entries(entries: &[String]) -> Vec<String> {
 /// Returns the accepted list; invalid entries are dropped,
 /// never probed blindly. An all-blank list clears the custom
 /// configuration back to the defaults.
+#[must_use]
 pub fn set_custom_stun_servers(entries: &[String]) -> Vec<String> {
     let configured = entries.iter().any(|e| !e.trim().is_empty());
     let accepted = sanitize_stun_entries(entries);
