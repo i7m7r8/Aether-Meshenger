@@ -31440,6 +31440,7 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
 /// chat), rename, delete and block / unblock. Tapping a contact
 /// opens its existing 1:1 chat (no duplicate conversation is
 /// created).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
     wire_contact_selection(app, state);
     wire_contact_block_toggle(app, state);
@@ -36443,7 +36444,8 @@ pub(crate) enum PickedFiles {
 #[cfg(target_os = "android")]
 impl Drop for PickedFiles {
     fn drop(&mut self) {
-        if let Self::TempPaths(paths) = self {
+        let Self::TempPaths(paths) = self;
+        {
             for path in &*paths {
                 let _ = std::fs::remove_file(path);
             }

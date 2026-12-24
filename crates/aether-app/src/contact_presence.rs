@@ -3729,12 +3729,12 @@ fn on_contact_outcome(
                     .lock()
                     .ok()
                     .and_then(|book| book.accept_frame_for(&state.local_peer_id, &peer_id));
-                if let Some(accept) = accept {
-                    if duplicate_frame_gate(&format!("accept|{peer_id}"), now_millis()) {
-                        deposit_contact_frame_copies(state, &peer_id, &accept);
-                        let _ = send_contact_frame(state, &peer_id, &accept);
-                        spawn_contact_frame_watcher(state, &peer_id, &accept);
-                    }
+                if let Some(accept) = accept
+                    && duplicate_frame_gate(&format!("accept|{peer_id}"), now_millis())
+                {
+                    deposit_contact_frame_copies(state, &peer_id, &accept);
+                    let _ = send_contact_frame(state, &peer_id, &accept);
+                    spawn_contact_frame_watcher(state, &peer_id, &accept);
                 } else if state.contact_book.lock().is_ok_and(|book| {
                     book.get(&peer_id).is_some_and(|entry| {
                         entry.state == ContactState::PendingIncoming
@@ -4059,7 +4059,6 @@ pub(crate) fn note_heartbeat_send_failed(state: &AppState, peer_id: &str) {
     }
 }
 
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn send_heartbeats(
     state: &AppState,
     only_peers: Option<&[String]>,
@@ -4805,6 +4804,7 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
         let candidates: std::collections::HashSet<&String> = classes.iter().flatten().collect();
         book.last_polled_millis
             .retain(|peer, _| candidates.contains(peer));
+        let selected = cap_announcement_poll_peers(selected);
         for peer in &selected {
             book.last_polled_millis.insert(peer.clone(), now);
         }
