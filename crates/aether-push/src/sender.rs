@@ -147,10 +147,30 @@ pub enum WakeOutcome {
 /// file persister for tests and migration.
 pub type PushStatePersister = Arc<dyn Fn(&PushState) -> Result<(), PushError> + Send + Sync>;
 
+/// Typed result of one local-notification post on the ack
+/// channel. Observational only: processed bookkeeping
+/// must never wait on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationPostOutcome {
+    /// Platform backend accepted the post.
+    Posted,
+    /// Backend refused (permission/channel/no backend or
+    /// silent coalesce); backend bool cannot distinguish.
+    NotPosted,
+    /// Worker gone at enqueue or backend panicked.
+    WorkerUnavailable,
+}
+
 /// One local-notification operation for the serial worker.
 enum NotifyOp {
-    Request(NotificationRequest),
-    MissedCall(MissedCallRequest),
+    Request(
+        NotificationRequest,
+        Option<mpsc::Sender<NotificationPostOutcome>>,
+    ),
+    MissedCall(
+        MissedCallRequest,
+        Option<mpsc::Sender<NotificationPostOutcome>>,
+    ),
     /// Ringing-call post with a result ack: the caller must
     /// know whether the post actually landed, or a failed
     /// post is gated as shown for the whole ring window.
@@ -250,23 +270,38 @@ impl PushManager {
                 // the worker and silently drop every later
                 // notification.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
-                    NotifyOp::Request(request) => {
+                    NotifyOp::Request(request, ack) => {
                         // A refused post (POST_NOTIFICATIONS
                         // denied / channel off) must not read
                         // as shown: log it, so a PendingIncoming
                         // request with no shade surface is
                         // diagnosable and the duplicate-frame
                         // re-notify is the retry.
-                        if !notifier.notify_request(&request) {
+                        let posted = notifier.notify_request(&request);
+                        if !posted {
                             eprintln!(
                                 "aether-push: local notification not posted \
                                  kind={:?} (permission/channel/backend)",
                                 request.kind
                             );
                         }
+                        if let Some(ack) = ack {
+                            let _ = ack.send(if posted {
+                                NotificationPostOutcome::Posted
+                            } else {
+                                NotificationPostOutcome::NotPosted
+                            });
+                        }
                     }
-                    NotifyOp::MissedCall(request) => {
-                        let _ = notifier.notify_missed_call(&request);
+                    NotifyOp::MissedCall(request, ack) => {
+                        let posted = notifier.notify_missed_call(&request);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(if posted {
+                                NotificationPostOutcome::Posted
+                            } else {
+                                NotificationPostOutcome::NotPosted
+                            });
+                        }
                     }
                     NotifyOp::IncomingCall(request, ack) => {
                         let posted = notifier.notify_incoming_call(&request);
@@ -895,14 +930,48 @@ impl PushManager {
     /// grouped, Reply / Mark-as-read actions). Same threading
     /// rule as [`Self::notify_message`]: never block the caller.
     pub fn notify_request(&self, request: NotificationRequest) {
-        let _ = self.notify_tx.send(NotifyOp::Request(request));
+        let _ = self.notify_tx.send(NotifyOp::Request(request, None));
+    }
+
+    /// Like [`Self::notify_request`] with a typed ack
+    /// receiver. Never blocks; callers must not gate
+    /// processed bookkeeping on the outcome.
+    #[must_use]
+    pub fn notify_request_acked(
+        &self,
+        request: NotificationRequest,
+    ) -> mpsc::Receiver<NotificationPostOutcome> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if let Err(mpsc::SendError(NotifyOp::Request(_, Some(ack)))) = self
+            .notify_tx
+            .send(NotifyOp::Request(request, Some(ack_tx)))
+        {
+            let _ = ack.send(NotificationPostOutcome::WorkerUnavailable);
+        }
+        ack_rx
     }
 
     /// Show a missed-call notification (Call back / Message
     /// actions on Android). Same threading rule as
     /// [`Self::notify_message`]: never block the caller.
     pub fn notify_missed_call(&self, request: MissedCallRequest) {
-        let _ = self.notify_tx.send(NotifyOp::MissedCall(request));
+        let _ = self.notify_tx.send(NotifyOp::MissedCall(request, None));
+    }
+
+    /// Like [`Self::notify_missed_call`] with a typed ack.
+    #[must_use]
+    pub fn notify_missed_call_acked(
+        &self,
+        request: MissedCallRequest,
+    ) -> mpsc::Receiver<NotificationPostOutcome> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if let Err(mpsc::SendError(NotifyOp::MissedCall(_, Some(ack)))) = self
+            .notify_tx
+            .send(NotifyOp::MissedCall(request, Some(ack_tx)))
+        {
+            let _ = ack.send(NotificationPostOutcome::WorkerUnavailable);
+        }
+        ack_rx
     }
 
     /// Show the ringing incoming-call notification

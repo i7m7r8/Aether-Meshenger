@@ -471,6 +471,11 @@ impl ContactBook {
     /// Returns an error when there is no pending incoming
     /// request from this peer.
     pub fn accept(&mut self, local_peer_id: &str, peer_id: &str) -> Result<ContactFrame> {
+        if peer_id.is_empty() || peer_id == local_peer_id {
+            return Err(MessagingError::Invalid(
+                "cannot accept a contact request from ourselves".into(),
+            ));
+        }
         let Some(entry) = self.entries.get_mut(peer_id) else {
             return Err(MessagingError::Invalid(format!(
                 "no contact request from {peer_id} to accept"

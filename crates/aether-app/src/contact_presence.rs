@@ -9,7 +9,7 @@
 //! to the Signal-style contacts UI. Accept is enough: no
 //! second verification step.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1973,12 +1973,29 @@ pub fn on_foreground_resume(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>
     let pending: Vec<(String, Uuid)> = state.contact_book.lock().map_or_default(|book| {
         book.pending_incoming()
             .into_iter()
-            .map(|entry| (entry.peer_id.clone(), entry.conversation_id))
+            .chain(
+                book.pending_outgoing()
+                    .into_iter()
+                    .filter(|entry| entry.crossed_incoming),
+            )
+            .map(|entry| {
+                (
+                    entry.peer_id.clone(),
+                    if entry.crossed_incoming {
+                        entry.peer_conversation_id.unwrap_or(entry.conversation_id)
+                    } else {
+                        entry.conversation_id
+                    },
+                )
+            })
             .collect()
     });
     let mut reposted = 0;
     for (peer_id, conversation_id) in pending {
-        if duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis()) {
+        let owed = notify_owed()
+            .lock()
+            .is_ok_and(|owed| owed.contains(&peer_id));
+        if owed || duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis()) {
             notify_contact_request(state, &peer_id, conversation_id);
             reposted += 1;
         }
@@ -2402,6 +2419,13 @@ pub(crate) fn room_redeemer_entry(
 /// those directly. Also re-driven by
 /// `ephemeral_room_app::refresh_rooms` self-repair when a
 /// redeemed room's book entry is missing/outgoing.
+/// Whether `peer` is our own identity under any alias.
+pub(crate) fn is_self_identity(state: &AppState, peer: &str) -> bool {
+    !peer.is_empty()
+        && state.session.canonical_identity(peer)
+            == state.session.canonical_identity(&state.local_peer_id)
+}
+
 pub fn surface_room_redeem_request(
     state: &Arc<AppState>,
     weak: Option<&Weak<AppWindow>>,
@@ -2409,6 +2433,10 @@ pub fn surface_room_redeem_request(
     pseudonym: &str,
     room_created_millis: u64,
 ) {
+    if is_self_identity(state, peer) {
+        warn!("room redeem from own device {peer}; not surfacing self-accept");
+        return;
+    }
     let canonical = state.session.canonical_identity(peer);
     // Alias-aware: a decline/block under a sibling-device
     // key settles this identity exactly like a canonical
@@ -2448,6 +2476,18 @@ pub fn surface_room_redeem_request(
             // repair re-enters this and would loop).
             if duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis()) {
                 notify_contact_request(state, &canonical, conversation_id);
+            }
+            // Repaint pending surfaces (Accept row) without
+            // ROOMS: refresh_rooms repair re-enters here.
+            if let Some(weak) = weak {
+                crate::schedule_ui_refresh(
+                    state,
+                    weak,
+                    crate::ui_refresh::CHAT_LIST
+                        | crate::ui_refresh::FOLDERS
+                        | crate::ui_refresh::CONTACTS
+                        | crate::ui_refresh::MESSAGES,
+                );
             }
             return;
         }
@@ -2751,6 +2791,9 @@ fn accept_contact_transition(
     state: &Arc<AppState>,
     peer_id: &str,
 ) -> anyhow::Result<AcceptTransition> {
+    if is_self_identity(state, peer_id) {
+        anyhow::bail!("cannot accept a contact request from ourselves");
+    }
     // Slice5 in-app Accept (contact list, banner, pending
     // route and the conversation room): the book is keyed by
     // canonical identity, but a room's member row can name a
@@ -2819,6 +2862,10 @@ fn accept_contact_tail(state: &Arc<AppState>, transition: AcceptTransition) {
     // + trust levels, exactly the store work the split keeps
     // off the serial notification-action thread.
     crate::refresh_inbound_trust_cache(state);
+    // Parked first-message replay in shared tail: shade
+    // Accept runs this tail too; UI-only queueing stranded
+    // shade-accepted peers' parked messages.
+    crate::queue_replay_parked_frames(state, peer_id);
     crate::warm_pool_app::schedule_punch(
         state,
         peer_id,
@@ -3258,6 +3305,8 @@ fn handle_frame_inner(
         if let Some(canonical) = record_presence_note(state, peer, &frame)
             && let Some(weak) = weak
         {
+            // Contacts/profile rows render the note too.
+            crate::schedule_ui_refresh(state, weak, crate::ui_refresh::CONTACTS);
             let weak = weak.clone();
             let state = state.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -3374,6 +3423,18 @@ fn handle_frame_inner(
 /// Contacts where the same request sits in the banner/list.
 /// One helper for the first arrival and the duplicate-request
 /// re-notify, so the two can never drift apart.
+
+/// Peers whose contact-request shade post was refused
+/// (typed ack `NotPosted`): re-notify is owed on the
+/// next foreground/duplicate instead of waiting for a
+/// fresh frame. Cleared when a post lands.
+fn notify_owed() -> &'static std::sync::Mutex<HashSet<String>> {
+    static OWED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    OWED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+/// Post contact-request notification (see above).
 pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: Uuid) {
     if !state
         .extra_settings
@@ -3393,7 +3454,25 @@ pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: 
     request.labels.summary = tr(state, "New messages", "নতুন বার্তা").to_string();
     request.labels.accept = tr(state, "Accept", "গ্রহণ করুন").to_string();
     request.labels.decline = tr(state, "Decline", "প্রত্যাখ্যান").to_string();
-    state.push.notify_request(request);
+    // Typed ack, observational only: processed recording
+    // never waits on the shade. Refusal marks re-notify
+    // owed; a landed post clears it.
+    let ack = state.push.notify_request_acked(request);
+    let peer_owned = peer_id.to_string();
+    std::thread::spawn(move || match ack.recv() {
+        Ok(aether_push::NotificationPostOutcome::Posted) => {
+            if let Ok(mut owed) = notify_owed().lock() {
+                owed.remove(&peer_owned);
+            }
+        }
+        Ok(outcome) => {
+            warn!("contact-request shade post {outcome:?} for {peer_owned}; re-notify owed");
+            if let Ok(mut owed) = notify_owed().lock() {
+                owed.insert(peer_owned);
+            }
+        }
+        Err(_) => warn!("contact-request shade ack closed for {peer_owned}"),
+    });
 }
 
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality

@@ -1188,6 +1188,14 @@ struct PendingDeposit {
     /// after the 30-minute recreation window.
     #[serde(default)]
     carries_room_redeem: bool,
+    /// Sealed payload carries an Accept contact frame.
+    /// A deposit frozen as Request before the user
+    /// accepted retires immediately once the book is
+    /// Accepted, so recreation carries the Accept
+    /// instead of republishing a stale Request for up
+    /// to the 30-minute recreation window.
+    #[serde(default)]
+    carries_accept: bool,
     /// Degraded store (weakest chunk on 1..5 nodes after
     /// every slot copy): republish at this millis (90 s
     /// retry), never the keeper cadence a healthy store
@@ -2324,6 +2332,10 @@ pub(crate) fn persist_live_glare_back_deposit(
         // attempt 0 (base slot), due immediately.
         publish_attempts: 0,
         carries_room_redeem: room_redeem_json.is_some(),
+        carries_accept: state
+            .contact_book
+            .lock()
+            .is_ok_and(|book| book.state(peer_id.as_str()) == Some(ContactState::Accepted)),
         degraded_retry_after_millis: 0,
     };
     let mut persisted = false;
@@ -3169,13 +3181,29 @@ async fn fetch_device_announcements(
     membership: &aether_messaging::device_membership_dht::DeviceMembership,
     now: u64,
 ) {
-    for device in &membership.devices {
-        if device.device_id == peer_id
-            || device.device_id == state.local_peer_id
-            || device.fingerprint.is_empty()
-        {
-            continue;
-        }
+    // Cap + rotate: 64 devices x 20s scan starved the
+    // phase; 8 per round, cursor advances each round.
+    static ANNOUNCE_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let eligible: Vec<_> = membership
+        .devices
+        .iter()
+        .filter(|device| {
+            device.device_id != peer_id
+                && device.device_id != state.local_peer_id
+                && !device.fingerprint.is_empty()
+        })
+        .collect();
+    let start = if eligible.is_empty() {
+        0
+    } else {
+        ANNOUNCE_CURSOR.fetch_add(8, std::sync::atomic::Ordering::Relaxed) % eligible.len()
+    };
+    for device in eligible
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(8.min(eligible.len()))
+    {
         match fetch_identity_record_slots(
             dht,
             &device.fingerprint,
@@ -3439,8 +3467,12 @@ async fn drive_pending_deposits(
             && !deposit.carries_room_redeem
             && crate::ephemeral_room_app::pending_redeem_frame_json(state, &deposit.peer_id)
                 .is_some();
+        let accept_missing = book_state == Some(ContactState::Accepted)
+            && !deposit.carries_accept
+            && deposit.source_deposit_id_hex.is_empty();
         let live = deposit.expires_millis > now
             && !redeem_missing
+            && !accept_missing
             && (!state.session.has_session(&target)
                 || book_state == Some(ContactState::PendingOutgoing))
             && active_since.is_some_and(|since| !deposit_recreation_due(since, now));
@@ -3940,6 +3972,10 @@ async fn recreate_glare_deposit(
             source_request_id: marker.source_request_id.clone(),
             publish_attempts: 1,
             carries_room_redeem: room_redeem_json.is_some(),
+            carries_accept: state
+                .contact_book
+                .lock()
+                .is_ok_and(|book| book.state(peer_id.as_str()) == Some(ContactState::Accepted)),
             degraded_retry_after_millis: 0,
         };
         update_deposits(state, fc, |deposits| {
@@ -4675,6 +4711,10 @@ async fn create_deposit(
             // keeper republishes rotate from attempt 1.
             publish_attempts: 1,
             carries_room_redeem: room_redeem_json.is_some(),
+            carries_accept: state
+                .contact_book
+                .lock()
+                .is_ok_and(|book| book.state(peer_id.as_str()) == Some(ContactState::Accepted)),
             degraded_retry_after_millis: 0,
         };
         update_deposits(state, fc, |deposits| {
@@ -5276,16 +5316,25 @@ enum KeeperShieldVerdict {
     StaleState,
 }
 
-fn keeper_shield_verdict(
-    entry: Option<(ContactState, uuid::Uuid)>,
-    source_request_id: &str,
-) -> KeeperShieldVerdict {
+type KeeperEntry = Option<(ContactState, uuid::Uuid, bool, Option<uuid::Uuid>)>;
+
+fn keeper_shield_verdict(entry: KeeperEntry, source_request_id: &str) -> KeeperShieldVerdict {
     if source_request_id == FRAMELESS_SOURCE_REQUEST {
         return KeeperShieldVerdict::Shielded;
     }
     match entry {
-        Some((ContactState::Accepted | ContactState::Blocked, _)) => KeeperShieldVerdict::Shielded,
-        Some((ContactState::PendingIncoming | ContactState::Declined, request_id)) => {
+        // Crossed: peer request already surfaced as
+        // Accept row on our PendingOutgoing entry.
+        Some((ContactState::PendingOutgoing, _, true, Some(peer_request_id)))
+            if !source_request_id.is_empty()
+                && peer_request_id.to_string() == source_request_id =>
+        {
+            KeeperShieldVerdict::Shielded
+        }
+        Some((ContactState::Accepted | ContactState::Blocked, _, _, _)) => {
+            KeeperShieldVerdict::Shielded
+        }
+        Some((ContactState::PendingIncoming | ContactState::Declined, request_id, _, _)) => {
             if !source_request_id.is_empty() && request_id.to_string() == source_request_id {
                 KeeperShieldVerdict::Shielded
             } else {
@@ -5299,10 +5348,7 @@ fn keeper_shield_verdict(
 /// Combine raw-device + canonical-identity verdicts:
 /// shielded anywhere shields; stale anywhere (and
 /// shielded nowhere) is the stale-state heal.
-fn keeper_shield_verdicts(
-    entries: &[Option<(ContactState, uuid::Uuid)>],
-    source_request_id: &str,
-) -> KeeperShieldVerdict {
+fn keeper_shield_verdicts(entries: &[KeeperEntry], source_request_id: &str) -> KeeperShieldVerdict {
     let mut verdict = KeeperShieldVerdict::Unsurfaced;
     for entry in entries {
         match keeper_shield_verdict(*entry, source_request_id) {
@@ -5358,8 +5404,16 @@ fn peer_keeper_shield_verdict(
         .contact_book
         .lock()
         .map_or(KeeperShieldVerdict::Unsurfaced, |book| {
-            let entries = [peer_id, canonical.as_str()]
-                .map(|id| book.get(id).map(|entry| (entry.state, entry.request_id)));
+            let entries = [peer_id, canonical.as_str()].map(|id| {
+                book.get(id).map(|entry| {
+                    (
+                        entry.state,
+                        entry.request_id,
+                        entry.crossed_incoming,
+                        entry.peer_request_id,
+                    )
+                })
+            });
             keeper_shield_verdicts(&entries, source_request_id)
         })
 }
@@ -6352,6 +6406,21 @@ where
 /// id). Checked under both the sending device id and its
 /// canonical identity: a sibling-device deposit must see
 /// the identity's entry.
+/// Crossed request already surfaced: entry still
+/// `PendingOutgoing`, exact peer pair recorded under
+/// crossed marker awaiting Accept/Decline. Pair-bound:
+/// bare marker must not terminalize a newer request.
+fn crossed_request_surfaced(
+    entry: &aether_messaging::contact::ContactEntry,
+    frame: &ContactFrame,
+) -> bool {
+    frame.action == ContactAction::Request
+        && entry.state == ContactState::PendingOutgoing
+        && entry.crossed_incoming
+        && entry.peer_request_id == Some(frame.request_id)
+        && entry.peer_conversation_id == Some(frame.conversation_id)
+}
+
 fn contact_surfaced_or_terminal(
     state: &AppState,
     peer_id: &str,
@@ -6383,6 +6452,7 @@ fn contact_surfaced_or_terminal(
                                 && frame.crossed_conversation_id == Some(entry.conversation_id))));
                 }
                 matches!(entry.state, ContactState::Accepted | ContactState::Blocked)
+                    || crossed_request_surfaced(entry, frame)
                     || (entry.request_id == frame.request_id
                         && matches!(
                             entry.state,
@@ -6816,6 +6886,10 @@ async fn deposit_glare_initiate(
         source_request_id: source_request_id.clone(),
         publish_attempts: 1,
         carries_room_redeem: room_redeem_json.is_some(),
+        carries_accept: state
+            .contact_book
+            .lock()
+            .is_ok_and(|book| book.state(peer_id.as_str()) == Some(ContactState::Accepted)),
         degraded_retry_after_millis: 0,
     };
     // urgent-rx-p13-surface: replacing an older deposit
@@ -7821,6 +7895,7 @@ mod tests {
             source_request_id: String::new(),
             publish_attempts: 1,
             carries_room_redeem: false,
+            carries_accept: false,
             degraded_retry_after_millis: 0,
         };
         // Degraded: 90 s retry stamp, no published advance.
@@ -8126,6 +8201,7 @@ mod tests {
             source_request_id: String::new(),
             publish_attempts: 0,
             carries_room_redeem: false,
+            carries_accept: false,
             degraded_retry_after_millis: 0,
         };
         assert!(!is_glare_back_deposit(&deposit));
@@ -8639,30 +8715,42 @@ mod tests {
         // Exact truth table.
         for state in [ContactState::PendingIncoming, ContactState::Declined] {
             assert_eq!(
-                keeper_shield_verdict(Some((state, exact)), &exact_id),
+                keeper_shield_verdict(Some((state, exact, false, None)), &exact_id),
                 KeeperShieldVerdict::Shielded,
                 "{state:?} exact must shield"
             );
             assert_eq!(
-                keeper_shield_verdict(Some((state, stale)), &exact_id),
+                keeper_shield_verdict(Some((state, stale, false, None)), &exact_id),
                 KeeperShieldVerdict::StaleState,
                 "{state:?} stale must not shield a newer request"
             );
             // Legacy unbound keeper: unprovable, heal.
             assert_eq!(
-                keeper_shield_verdict(Some((state, exact)), ""),
+                keeper_shield_verdict(Some((state, exact, false, None)), ""),
                 KeeperShieldVerdict::StaleState
             );
         }
         for state in [ContactState::Accepted, ContactState::Blocked] {
             assert_eq!(
-                keeper_shield_verdict(Some((state, stale)), &exact_id),
+                keeper_shield_verdict(Some((state, stale, false, None)), &exact_id),
                 KeeperShieldVerdict::Shielded
             );
         }
         assert_eq!(
-            keeper_shield_verdict(Some((ContactState::PendingOutgoing, exact)), &exact_id),
+            keeper_shield_verdict(
+                Some((ContactState::PendingOutgoing, exact, false, None)),
+                &exact_id
+            ),
             KeeperShieldVerdict::Unsurfaced
+        );
+        // Crossed marker: peer request surfaced on our
+        // PendingOutgoing entry, so the keeper shields.
+        assert_eq!(
+            keeper_shield_verdict(
+                Some((ContactState::PendingOutgoing, stale, true, Some(exact))),
+                &exact_id,
+            ),
+            KeeperShieldVerdict::Shielded
         );
         assert_eq!(
             keeper_shield_verdict(None, &exact_id),
@@ -8704,6 +8792,7 @@ mod tests {
             source_request_id: exact_id.clone(),
             publish_attempts: 1,
             carries_room_redeem: false,
+            carries_accept: false,
             degraded_retry_after_millis: 0,
         };
         let responds = [

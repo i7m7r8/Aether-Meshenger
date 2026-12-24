@@ -1400,6 +1400,7 @@ public class PushNotifications {
             return new String[0];
         }
         List<String> actions = new ArrayList<>();
+        boolean readOk = false;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 new FileInputStream(file), StandardCharsets.UTF_8))) {
             String line;
@@ -1421,16 +1422,26 @@ public class PushNotifications {
                 }
                 String text = "";
                 if (parts.length >= 3 && !parts[2].isEmpty()) {
-                    text = new String(
-                            Base64.decode(parts[2], Base64.NO_WRAP),
-                            StandardCharsets.UTF_8);
+                    try {
+                        text = new String(
+                                Base64.decode(parts[2], Base64.NO_WRAP),
+                                StandardCharsets.UTF_8);
+                    } catch (IllegalArgumentException e) {
+                        // One malformed line must not lose
+                        // every other queued action.
+                        continue;
+                    }
                 }
                 actions.add(parts[0] + "\t" + parts[1] + "\t" + text);
             }
+            readOk = true;
         } catch (Exception e) {
             Log.w(TAG, "reading pending notification actions failed", e);
         }
-        if (!file.delete()) {
+        // Delete only after a fully successful read: a
+        // failed read keeps the queue for the next start
+        // instead of silently dropping shade actions.
+        if (readOk && !file.delete()) {
             Log.w(TAG, "deleting pending notification actions failed");
         }
         return actions.toArray(new String[0]);

@@ -619,6 +619,10 @@ fn handle_frame_inner(
     // the canonical identity (or vice versa); both are the
     // same authenticated peer and must re-surface Accept,
     // not reject as already redeemed.
+    if crate::contact_presence::is_self_identity(state, peer) {
+        warn!("room redeem from own device {peer}; QR not burned");
+        return true;
+    }
     let canonical = state.session.canonical_identity(peer);
     match with_book(state, |book| {
         book.redeem_alias_aware(
