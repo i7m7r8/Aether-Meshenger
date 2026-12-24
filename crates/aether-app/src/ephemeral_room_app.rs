@@ -604,6 +604,23 @@ pub fn handle_frame(
 /// state; only the repaint is skipped. A redeemed room
 /// must surface its Accept surface even when the deposit
 /// is fetched before any UI exists.
+/// Validate deposit-carried redeem proof without burning.
+#[must_use]
+pub fn redeem_proof_created_millis(
+    state: &AppState,
+    custom: &CustomFrame,
+    peer: &str,
+) -> Option<u64> {
+    let frame = EphemeralRoomRedeemFrame::from_custom_frame(custom).ok()??;
+    let canonical = state.session.canonical_identity(peer);
+    with_book_read(state, |book| {
+        book.redeem_proof_created_millis(frame.room_id, &frame.token, &canonical, now_millis())
+            .or_else(|| {
+                book.redeem_proof_created_millis(frame.room_id, &frame.token, peer, now_millis())
+            })
+    })
+}
+
 pub fn handle_frame_background(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
     handle_frame_inner(state, None, peer, custom)
 }

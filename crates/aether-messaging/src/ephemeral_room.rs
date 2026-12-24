@@ -485,6 +485,32 @@ impl EphemeralRoomBook {
         }
     }
 
+    /// Validate a redeem proof without burning: returns
+    /// room creation millis iff token matches and the room
+    /// is live (Active unexpired, or Redeemed by same peer
+    /// with consent live).
+    #[must_use]
+    pub fn redeem_proof_created_millis(
+        &self,
+        room_id: Uuid,
+        token: &str,
+        peer_id: &str,
+        now_millis: u64,
+    ) -> Option<u64> {
+        let record = self.rooms.get(&room_id)?;
+        if token_hash(token) != record.token_hash {
+            return None;
+        }
+        let live = match record.state {
+            EphemeralRoomState::Active => now_millis < record.expires_millis,
+            EphemeralRoomState::Redeemed => {
+                record.redeemed_by.as_deref() == Some(peer_id) && record.consent_live(now_millis)
+            }
+            EphemeralRoomState::Revoked => false,
+        };
+        live.then_some(record.created_millis)
+    }
+
     /// Kill a live room before use. Returns whether a live
     /// room was revoked.
     pub fn revoke(&mut self, room_id: Uuid) -> bool {

@@ -137,8 +137,12 @@ const IDENTITY_FETCH_DEADLINE: Duration = Duration::from_secs(20);
 /// slot whose manifest already arrived and aborts the scan
 /// before later slots are tried. The outer wrap uses
 /// `remaining`; only the inner lookups use `per_lookup`.
-fn identity_fetch_budget(elapsed: Duration, per_lookup: Duration) -> Option<(Duration, Duration)> {
-    let remaining = IDENTITY_FETCH_DEADLINE.checked_sub(elapsed)?;
+fn identity_fetch_budget(
+    elapsed: Duration,
+    per_lookup: Duration,
+    total: Duration,
+) -> Option<(Duration, Duration)> {
+    let remaining = total.checked_sub(elapsed)?;
     if remaining.is_zero() {
         None
     } else {
@@ -2729,14 +2733,20 @@ async fn fetch_identity_record_slots(
     expected_endpoint: &str,
     now: u64,
     timeout: Duration,
+    total_deadline: Duration,
 ) -> IdentityFetchOutcome {
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let mut saw_invalid = false;
     let mut saw_timeout = false;
     let mut mismatched: Option<Box<aether_messaging::first_contact_dht::IdentityRecord>> = None;
-    'scan: for epoch in record_fetch_epochs(now, IDENTITY_RECORD_TTL_MILLIS) {
-        for slot in IDENTITY_RECORD_SLOTS {
-            let Some((budget, remaining)) = identity_fetch_budget(started.elapsed(), timeout)
+    // Slot-major fair order: slot 0 exists every epoch the
+    // owner was online; epoch-major burns the budget on
+    // never-published current-epoch slots before reaching
+    // yesterday's valid copy.
+    'scan: for slot in IDENTITY_RECORD_SLOTS {
+        for epoch in record_fetch_epochs(now, IDENTITY_RECORD_TTL_MILLIS) {
+            let Some((budget, remaining)) =
+                identity_fetch_budget(started.elapsed(), timeout, total_deadline)
             else {
                 saw_timeout = true;
                 break 'scan;
@@ -3117,6 +3127,7 @@ async fn maybe_fetch_peer_memberships(
             &verifying,
             now,
             Duration::from_secs(4),
+            Duration::from_secs(8),
         )
         .await
         {
@@ -3278,6 +3289,7 @@ async fn fetch_device_announcements(
             &device.device_id,
             now,
             Duration::from_secs(4),
+            Duration::from_secs(8),
         )
         .await
         {
@@ -4174,8 +4186,15 @@ async fn prelim_membership_discovery(
     {
         (Some(public.signing_public), None)
     } else {
-        let fetched =
-            fetch_identity_record_slots(dht, fingerprint, peer_id, now, LOOKUP_TIMEOUT).await;
+        let fetched = fetch_identity_record_slots(
+            dht,
+            fingerprint,
+            peer_id,
+            now,
+            LOOKUP_TIMEOUT,
+            IDENTITY_FETCH_DEADLINE,
+        )
+        .await;
         let signing = match &fetched {
             Ok(IdentityRecordFetch::Found(record)) if record.endpoint_id == peer_id => {
                 let signing = record.bundle.identity.signing_public.clone();
@@ -4461,7 +4480,15 @@ async fn create_deposit(
         let fetched = match prelim_identity {
             Some(outcome) => outcome,
             None => {
-                fetch_identity_record_slots(dht, fingerprint, device_id, now, LOOKUP_TIMEOUT).await
+                fetch_identity_record_slots(
+                    dht,
+                    fingerprint,
+                    device_id,
+                    now,
+                    LOOKUP_TIMEOUT,
+                    IDENTITY_FETCH_DEADLINE,
+                )
+                .await
             }
         };
         // Held-identity fallback: an already-exchanged
@@ -6091,7 +6118,26 @@ async fn ingest_initiate(
             return;
         }
     }
-    let redeem_consent = (deposit.room_redeem_json.is_some()
+    let redeem_proof_fresh = deposit.room_redeem_json.as_deref().is_some_and(|json| {
+        room_redeem_custom_frame(json).is_some_and(|custom| {
+            crate::ephemeral_room_app::redeem_proof_created_millis(state, &custom, peer_id)
+                .is_some_and(|created| {
+                    let canonical = state.session.canonical_identity(peer_id);
+                    let declined = state.contact_book.lock().ok().and_then(|book| {
+                        [peer_id, canonical.as_str()]
+                            .iter()
+                            .filter_map(|id| book.get(id))
+                            .filter(|entry| {
+                                entry.state == aether_messaging::contact::ContactState::Declined
+                            })
+                            .map(|entry| entry.updated_millis)
+                            .max()
+                    });
+                    declined.is_none_or(|declined| created > declined)
+                })
+        })
+    });
+    let redeem_consent = (redeem_proof_fresh
         || contact_frame
             .as_ref()
             .is_some_and(|frame| frame.action == ContactAction::Accept))
@@ -8189,7 +8235,7 @@ mod tests {
         // without the outer wrap cancelling it and
         // discarding later slots.
         assert_eq!(
-            identity_fetch_budget(Duration::ZERO, LOOKUP_TIMEOUT),
+            identity_fetch_budget(Duration::ZERO, LOOKUP_TIMEOUT, IDENTITY_FETCH_DEADLINE),
             Some((LOOKUP_TIMEOUT, IDENTITY_FETCH_DEADLINE))
         );
         assert!(
@@ -8205,7 +8251,11 @@ mod tests {
         );
         // Deadline spent: no further slot fetch starts.
         assert_eq!(
-            identity_fetch_budget(IDENTITY_FETCH_DEADLINE, LOOKUP_TIMEOUT),
+            identity_fetch_budget(
+                IDENTITY_FETCH_DEADLINE,
+                LOOKUP_TIMEOUT,
+                IDENTITY_FETCH_DEADLINE
+            ),
             None
         );
         assert_eq!(

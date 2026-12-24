@@ -914,7 +914,7 @@ fn recover_request_frame(
         .contact_book
         .lock()
         .ok()
-        .and_then(|book| book.state(peer_id).or_else(|| book.state(canonical)));
+        .and_then(|book| book.state(canonical).or_else(|| book.state(peer_id)));
     match book_state {
         Some(ContactState::PendingOutgoing) => {
             let frame = state.contact_book.lock().ok().and_then(|mut book| {
@@ -1915,8 +1915,8 @@ pub fn on_peer_identity_restart_signal(state: &Arc<AppState>, peer_id: &str) -> 
     );
     spawn_session_establish(state, peer_id, action == ZombieSessionAction::Reestablish);
     if let Some(accept) = state.contact_book.lock().ok().and_then(|book| {
-        book.accept_frame_for(&state.local_peer_id, peer_id)
-            .or_else(|| book.accept_frame_for(&state.local_peer_id, &canonical))
+        book.accept_frame_for(&state.local_peer_id, &canonical)
+            .or_else(|| book.accept_frame_for(&state.local_peer_id, peer_id))
     }) {
         spawn_contact_frame_watcher(state, peer_id, &accept);
     }
@@ -2075,8 +2075,8 @@ fn send_due_accept(state: &Arc<AppState>, peer_id: &str) {
     // vice versa): try both, like the watcher.
     let canonical = state.session.canonical_identity(peer_id);
     let frame = state.contact_book.lock().ok().and_then(|book| {
-        book.accept_frame_for(&state.local_peer_id, peer_id)
-            .or_else(|| book.accept_frame_for(&state.local_peer_id, &canonical))
+        book.accept_frame_for(&state.local_peer_id, &canonical)
+            .or_else(|| book.accept_frame_for(&state.local_peer_id, peer_id))
     });
     if let Some(frame) = frame {
         // slice2 sender: mailbox copy alongside
@@ -2187,8 +2187,8 @@ fn rearm_contact_watchers(state: &Arc<AppState>, pending: &[(String, Uuid)]) {
         }
         let canonical = state.session.canonical_identity(&peer_id);
         let frame = state.contact_book.lock().ok().and_then(|book| {
-            book.accept_frame_for(&state.local_peer_id, &peer_id)
-                .or_else(|| book.accept_frame_for(&state.local_peer_id, &canonical))
+            book.accept_frame_for(&state.local_peer_id, &canonical)
+                .or_else(|| book.accept_frame_for(&state.local_peer_id, &peer_id))
         });
         if let Some(frame) = frame {
             spawn_contact_frame_watcher(state, &peer_id, &frame);
@@ -4322,6 +4322,7 @@ struct AnnouncementBook {
     /// them present. Cleared when the owner is seen again
     /// or the refcount's own expiry lands.
     aged_out: std::collections::HashSet<String>,
+    last_polled_millis: HashMap<String, u64>,
 }
 
 impl Default for AnnouncementBook {
@@ -4332,6 +4333,7 @@ impl Default for AnnouncementBook {
             refcount: aether_p2p::PresenceRefcount::new(announcement_grace_millis()),
             reported: std::collections::HashSet::new(),
             aged_out: std::collections::HashSet::new(),
+            last_polled_millis: HashMap::new(),
         }
     }
 }
@@ -4612,23 +4614,16 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
         return;
     }
     let now = now_millis();
-    let mut peers: Vec<String> = announcement_book()
+    let demanded: Vec<String> = announcement_book()
         .lock()
         .map_or_default(|mut book| book.demand.demanded(now));
-    // Recently-active contacts join the poll set even without
-    // a visible surface (heartbeat fresh or last-seen < 1 h):
-    // their announcement state is what the chat list will ask
-    // for next. Capped; demanded peers come first.
+    let mut recent: Vec<String> = Vec::new();
     if let Ok(contacts) = state.store.list_contacts() {
         for contact in contacts {
-            if peers.len() >= ANNOUNCEMENT_POLL_PEER_CAP {
-                // slice1
-                break;
-            }
-            if contact.blocked || peers.contains(&contact.peer_id) {
+            if contact.blocked {
                 continue;
             }
-            let recent = state.presence_tracker.lock().is_ok_and(|tracker| {
+            let is_recent = state.presence_tracker.lock().is_ok_and(|tracker| {
                 match tracker.status(&contact.peer_id, now) {
                     PresenceStatus::Online | PresenceStatus::Away => true,
                     PresenceStatus::LastSeen(millis) => {
@@ -4637,43 +4632,69 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
                     PresenceStatus::Unknown => false,
                 }
             });
-            if recent {
-                peers.push(contact.peer_id.clone());
+            if is_recent {
+                recent.push(contact.peer_id.clone());
             }
         }
     }
-    // Fresh pending-incoming requesters join the poll set:
-    // their announcement proving them awake is a punch
-    // trigger on the receiver side, which the eligibility
-    // gate otherwise made unreachable.
+    let mut pending: Vec<String> = Vec::new();
     if let Ok(book) = state.contact_book.lock() {
         for entry in book.pending_incoming() {
-            if peers.len() >= ANNOUNCEMENT_POLL_PEER_CAP {
-                // slice1
-                break;
-            }
-            if now.saturating_sub(entry.updated_millis) < 24 * 60 * 60 * 1_000
-                && !peers.contains(&entry.peer_id)
-            {
-                peers.push(entry.peer_id.clone());
+            if now.saturating_sub(entry.updated_millis) < 24 * 60 * 60 * 1_000 {
+                pending.push(entry.peer_id.clone());
             }
         }
     }
-    // Privacy gate per peer: Everyone polls anyone demanded
-    // (that is the real Everyone path); ContactsOnly only
-    // eligible contacts — plus pending-incoming, whose
-    // request already reached us and whose announcement
-    // only drives a rate-limited punch, never a presence
-    // paint (display stays eligibility-gated).
-    peers.retain(|peer_id| {
+    let eligible = |peer_id: &String| {
         (privacy.may_see(peer_presence_eligible(state, peer_id))
             || state
                 .contact_book
                 .lock()
                 .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingIncoming)))
             && peer_fingerprint(state, peer_id).is_some()
+    };
+    let mut classes: [Vec<String>; 3] = [pending, demanded, recent];
+    for class in &mut classes {
+        class.retain(&eligible);
+    }
+    // Quota rotation: pending 4 / demanded 8 / recent 4,
+    // work-conserving borrow, least-recently-polled first.
+    let quotas = [4usize, 8, 4];
+    let peers: Vec<String> = announcement_book().lock().map_or_default(|mut book| {
+        let mut selected: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (class, quota) in classes.iter_mut().zip(quotas) {
+            class.retain(|peer| seen.insert(peer.clone()));
+            class.sort_by(|a, b| {
+                book.last_polled_millis
+                    .get(a)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&book.last_polled_millis.get(b).copied().unwrap_or(0))
+                    .then_with(|| a.cmp(b))
+            });
+            for peer in class.iter().take(quota) {
+                selected.push(peer.clone());
+            }
+        }
+        for class in &classes {
+            for peer in class {
+                if selected.len() >= ANNOUNCEMENT_POLL_PEER_CAP {
+                    break;
+                }
+                if !selected.contains(peer) {
+                    selected.push(peer.clone());
+                }
+            }
+        }
+        let candidates: std::collections::HashSet<&String> = classes.iter().flatten().collect();
+        book.last_polled_millis
+            .retain(|peer, _| candidates.contains(peer));
+        for peer in &selected {
+            book.last_polled_millis.insert(peer.clone(), now);
+        }
+        selected
     });
-    let peers = cap_announcement_poll_peers(peers); // slice1
     let Some(dht) = crate::rendezvous_app::dht_client(state) else {
         return;
     };
