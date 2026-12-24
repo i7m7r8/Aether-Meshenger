@@ -135,6 +135,7 @@ pub const PERMISSION_REQUEST_CODE: i32 = 0x797a;
 #[cfg(test)]
 pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.ACCESS_WIFI_STATE",
     "android.permission.FOREGROUND_SERVICE",
@@ -207,6 +208,8 @@ pub const RECORD_AUDIO_PERMISSION: &str = "android.permission.RECORD_AUDIO";
 #[cfg(test)]
 pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
+    // BootReceiver re-hold after reboot (Route A).
+    "android.permission.RECEIVE_BOOT_COMPLETED",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.ACCESS_WIFI_STATE",
     "android.permission.FOREGROUND_SERVICE",

@@ -1683,6 +1683,7 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore
 /// each deposit. Runs inside the mailbox poll (once a
 /// minute); `assess` decides what is due, so a healthy
 /// deposit costs no DHT traffic most ticks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn keeper_tick(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore) {
     let now = now_millis();
     let mut book = load_outbox(state);

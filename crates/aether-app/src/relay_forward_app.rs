@@ -789,7 +789,12 @@ fn record_refusal(state: &AppState, peer_id: &str, refusal: RelayRefusal) {
     };
     let (known, ranked) = refusal.counts().unwrap_or_else(|| {
         state.relay_forward.lock().map_or((0, 0), |guard| {
-            (guard.candidates.len(), guard.candidates.len())
+            let known = guard
+                .candidates
+                .values()
+                .filter(|c| c.capability.relay.to_string() != peer_id)
+                .count();
+            (known, known)
         })
     });
     let retry_at =
@@ -1241,7 +1246,11 @@ fn dial_relay_for_message_excluding(
         let Ok(guard) = state.relay_forward.lock() else {
             return false;
         };
-        let known = guard.candidates.len();
+        let known = guard
+            .candidates
+            .values()
+            .filter(|c| c.capability.relay != target)
+            .count();
         let ranked = rank_relay_candidates(
             guard
                 .candidates
@@ -1650,7 +1659,11 @@ fn send_payload_via_relay_excluding(
         let Ok(guard) = state.relay_forward.lock() else {
             return RelayPayloadOutcome::Refused;
         };
-        let known = guard.candidates.len();
+        let known = guard
+            .candidates
+            .values()
+            .filter(|c| c.capability.relay != target)
+            .count();
         let ranked = rank_relay_candidates(
             guard
                 .candidates
@@ -1898,7 +1911,11 @@ fn dial_relay_for_call_excluding(
         let Ok(guard) = state.relay_forward.lock() else {
             return false;
         };
-        let known = guard.candidates.len();
+        let known = guard
+            .candidates
+            .values()
+            .filter(|c| c.capability.relay != target)
+            .count();
         let ranked = rank_relay_candidates(
             guard
                 .candidates

@@ -2140,6 +2140,13 @@ pub fn overview(
     for peer_id in &snapshot.contact_order {
         count_identity(peer_id, true, &mut counts, &mut blocked_rows);
     }
+    // Pending outgoing/incoming rows may exist only in the
+    // contact book (no store contact row yet): count them.
+    let mut book_only: Vec<&String> = snapshot.contact_states.keys().collect();
+    book_only.sort();
+    for peer_id in book_only {
+        count_identity(peer_id, true, &mut counts, &mut blocked_rows);
+    }
     // Identities known only to the trust book (synced from
     // an own device, or a contact row since removed).
     for record in book.records() {

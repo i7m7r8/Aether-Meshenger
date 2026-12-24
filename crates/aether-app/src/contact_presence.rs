@@ -2896,8 +2896,10 @@ fn accept_contact_tail(state: &Arc<AppState>, transition: AcceptTransition) {
         peer_id,
         crate::warm_pool_app::PunchTrigger::Accept,
     );
+    // Urgent deposit either way: sessionless bootstrap, or
+    // zombie-session re-bootstrap.
+    crate::first_contact_app::request_deposit_now(state, peer_id);
     if !state.session.has_session(peer_id) {
-        crate::first_contact_app::request_deposit_now(state, peer_id);
         let state = Arc::clone(state);
         let peer_id = peer_id.to_string();
         std::thread::spawn(move || {
@@ -2905,9 +2907,6 @@ fn accept_contact_tail(state: &Arc<AppState>, transition: AcceptTransition) {
                 warn!("accept session setup for {peer_id} deferred: {e}");
             }
         });
-    } else {
-        // Zombie session: urgent deposit re-bootstraps.
-        crate::first_contact_app::request_deposit_now(state, peer_id);
     }
     crate::queue_flush_after_accept(state, peer_id, frame.conversation_id);
     deposit_contact_frame_copies(state, peer_id, &frame);
@@ -3431,11 +3430,25 @@ fn handle_frame_inner(
                 // the redeem-peer record so a replayed
                 // synthesised-id reply can never bind a
                 // later re-request.
-                if matches!(
+                let settled = matches!(
                     outcome,
                     ContactOutcome::Accepted { .. } | ContactOutcome::Declined { .. }
-                ) {
+                ) || (matches!(
+                    frame.action,
+                    aether_messaging::contact::ContactAction::Accept
+                        | aether_messaging::contact::ContactAction::Decline
+                ) && state.contact_book.lock().is_ok_and(|book| {
+                    matches!(
+                        book.state(&canonical),
+                        Some(ContactState::Accepted | ContactState::Declined)
+                    ) || matches!(
+                        book.state(peer),
+                        Some(ContactState::Accepted | ContactState::Declined)
+                    )
+                }));
+                if settled {
                     crate::ephemeral_room_app::forget_redeem_peer(state, peer);
+                    crate::ephemeral_room_app::forget_redeem_peer(state, &canonical);
                 }
                 on_contact_outcome(state, weak, &frame, outcome, changed);
             }

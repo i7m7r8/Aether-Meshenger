@@ -7935,6 +7935,11 @@ fn establish_peer_session_inner(
         state.session.mark_pq_rekey_attempt(peer_endpoint_id);
         info!("post-quantum rekey due for {peer_endpoint_id}; re-handshaking");
     }
+    if !state.session.has_session(peer_endpoint_id) {
+        // Deposit-first: urgent DHT deposit in parallel with
+        // direct dial, never only after dial failure.
+        first_contact_app::request_deposit_now(state, peer_endpoint_id);
+    }
     if state.handshake_inflight(peer_endpoint_id) {
         return Ok(());
     }

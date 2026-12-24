@@ -1023,8 +1023,8 @@ fn redeemer_contact_entry(
 /// Never shows a token or token hash.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
-    static ROOM_REPAIR_CLAIMED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    static ROOM_REPAIR_CLAIMS: std::sync::Mutex<std::collections::HashMap<String, u64>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
     let now = now_millis();
     // Snapshot first: the contact-book join below must not
     // run under the room-book lock.
@@ -1039,13 +1039,28 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
             .cloned()
             .collect::<Vec<_>>()
     });
-    // Self-repair pass off the UI thread, once per boot:
+    // Self-repair pass off the UI thread, per-room 60s claim:
     // surfacing locks the contact book, persists and
     // notifies — none of that may run inside a repaint
     // (accept-freeze). The surface queues its own
     // repaint, so the Accept button lands next drain.
-    if !ROOM_REPAIR_CLAIMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        let repair_records = records.clone();
+    let repair_records: Vec<_> = records
+        .iter()
+        .filter(|record| record.redeemed_by.is_some())
+        .filter(|record| {
+            ROOM_REPAIR_CLAIMS.lock().is_ok_and(|mut claims| {
+                let due = claims
+                    .get(&record.pseudonym)
+                    .is_none_or(|at| now.saturating_sub(*at) >= 60_000);
+                if due {
+                    claims.insert(record.pseudonym.clone(), now);
+                }
+                due
+            })
+        })
+        .cloned()
+        .collect();
+    if !repair_records.is_empty() {
         if let Some(state_arc) = state.arc_self() {
             let weak = app.as_weak();
             std::thread::spawn(move || {
