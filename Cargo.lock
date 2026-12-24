@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "aether-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aether-crypto",
  "aether-media",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "aether-crypto"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "argon2",
  "blake3",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "aether-desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aether-app",
  "anyhow",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "aether-media"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aether-crypto",
  "aether-store",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "aether-messaging"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aether-crypto",
  "aether-p2p",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "aether-p2p"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aether-crypto",
  "aether-push",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "aether-push"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aes-gcm",
  "aether-crypto",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "aether-store"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aether-crypto",
  "argon2",

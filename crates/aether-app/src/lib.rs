@@ -2476,8 +2476,11 @@ pub(crate) fn open_contacts_from_notification(state: &Arc<AppState>, conversatio
 
 /// A contact request was settled from the notification shade:
 /// repaint the banner, contacts and chat list in place (no
-/// page switch — the user may be mid-conversation).
-#[cfg(target_os = "android")]
+/// page switch — the user may be mid-conversation). Not
+/// Android-gated: the shade accept/decline tails in
+/// `contact_presence` call this on every platform, and the
+/// body only touches the ungated `APP_WEAK` /
+/// `schedule_ui_refresh` machinery.
 pub(crate) fn refresh_contacts_from_notification(state: &Arc<AppState>) {
     let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
     let Some(weak) = weak else { return };
@@ -10736,6 +10739,127 @@ fn spawn_ui_stall_watchdog() {
         // No watchdog thread: allow a later call to retry
         // instead of latching the started flag on failure.
         UI_WATCHDOG_STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Concurrent image-decode budget, in MiB of decoded RGBA
+/// pixels. One decode may allocate up to the 256 MiB
+/// `max_alloc` bound in [`decode_image_bounded`]; without a
+/// shared budget, N workers decoding large photos at once
+/// multiply that bound by N and OOM the process even though
+/// every single decode is "bounded". Permits are
+/// byte-weighted by header dimensions (see
+/// [`image_decode_weight_mib`]), so small thumbnails still
+/// decode in parallel while large images serialise against
+/// each other instead of stacking allocations.
+const IMAGE_DECODE_BUDGET_MIB: u32 = 256;
+/// Floor permit weight: tiny images and header-less/corrupt
+/// inputs still take a permit, capping decode concurrency
+/// even when the decoded size cannot be known up front (for
+/// example `load_image_path`, which has no bytes to sniff).
+const IMAGE_DECODE_MIN_WEIGHT_MIB: u32 = 4;
+/// Cap permit weight: matches the 256 MiB decoded-allocation
+/// bound and the whole budget, so one maximal image can
+/// always acquire once other decodes drain and never waits
+/// on budget it can never fit into.
+const IMAGE_DECODE_MAX_WEIGHT_MIB: u32 = 256;
+
+static IMAGE_DECODE_IN_USE_MIB: Mutex<u32> = Mutex::new(0);
+static IMAGE_DECODE_AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+
+thread_local! {
+    /// Permit weight this thread already holds. Decode call
+    /// chains nest permits for the same image
+    /// (`load_image_bytes` -> `decode_image_bytes` ->
+    /// `decode_image_bounded`), so a nested acquire charges
+    /// only the excess over what the thread already holds:
+    /// the peak allocation is one decode, and a maximal
+    /// image must not deadlock waiting for budget its own
+    /// outer permit holds.
+    static IMAGE_DECODE_HELD_MIB: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Decoded-RGBA weight of a `width` x `height` image, in
+/// MiB, floored/capped to the permit weight range.
+#[must_use]
+fn image_decode_weight_mib(width: u32, height: u32) -> u32 {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    let mib = bytes.div_ceil(1024 * 1024);
+    u32::try_from(mib.clamp(
+        u64::from(IMAGE_DECODE_MIN_WEIGHT_MIB),
+        u64::from(IMAGE_DECODE_MAX_WEIGHT_MIB),
+    ))
+    .unwrap_or(IMAGE_DECODE_MAX_WEIGHT_MIB)
+}
+
+/// RAII image-decode permit: releases its charged weight on
+/// drop. Not `Send`: the charge is accounted against the
+/// acquiring thread's held weight, so the permit must be
+/// dropped on that thread (every caller holds it across one
+/// synchronous decode).
+pub(crate) struct ImageDecodePermit {
+    charged_mib: u32,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ImageDecodePermit {
+    fn drop(&mut self) {
+        if self.charged_mib == 0 {
+            return;
+        }
+        // try_with: a permit dropped during thread-local
+        // teardown must not panic in Drop.
+        let _ = IMAGE_DECODE_HELD_MIB.try_with(|held| {
+            held.set(held.get().saturating_sub(self.charged_mib));
+        });
+        {
+            let mut in_use = IMAGE_DECODE_IN_USE_MIB
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *in_use = in_use.saturating_sub(self.charged_mib);
+        }
+        IMAGE_DECODE_AVAILABLE.notify_all();
+    }
+}
+
+/// Acquire a byte-weighted permit for decoding `bytes`,
+/// blocking until the shared budget has room. Dimensions
+/// come from the image header only (no pixel decode), so
+/// this is cheap enough to take before every decode entry
+/// point; unknown/corrupt headers take the floor weight and
+/// the decoder itself reports the failure as before.
+#[must_use = "the decode permit releases its budget when dropped; bind it for the decode's scope"]
+pub(crate) fn acquire_image_decode_permit(bytes: &[u8]) -> ImageDecodePermit {
+    let weight_mib = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .map_or(IMAGE_DECODE_MIN_WEIGHT_MIB, |(width, height)| {
+            image_decode_weight_mib(width, height)
+        });
+    let held_mib = IMAGE_DECODE_HELD_MIB.with(|held| held.get());
+    let charged_mib = weight_mib.saturating_sub(held_mib);
+    if charged_mib > 0 {
+        let mut in_use = IMAGE_DECODE_IN_USE_MIB
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while in_use.saturating_add(charged_mib) > IMAGE_DECODE_BUDGET_MIB {
+            in_use = IMAGE_DECODE_AVAILABLE
+                .wait(in_use)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *in_use = in_use.saturating_add(charged_mib);
+        drop(in_use);
+        IMAGE_DECODE_HELD_MIB.with(|held| {
+            held.set(held_mib.saturating_add(charged_mib));
+        });
+    }
+    ImageDecodePermit {
+        charged_mib,
+        _not_send: std::marker::PhantomData,
     }
 }
 
@@ -19907,9 +20031,9 @@ fn startup_painting_cached(
             // writes properties (no store I/O on the UI
             // thread, however slow the decrypt/parse is).
             let paint = startup_cache_app::load_cached(&store);
-            let weak = weak.clone();
+            let paint_weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
+                if let Some(app) = paint_weak.upgrade() {
                     startup_cache_app::paint_cached(&app, &paint);
                 }
             });
@@ -47830,7 +47954,12 @@ mod tests {
         ));
         // Re-sealed retransmit of the same message id does
         // not park a second copy.
-        assert!(park_gate_dropped_envelope(&state, &peer, 128, first));
+        assert!(park_gate_dropped_envelope(
+            &state,
+            &peer,
+            128,
+            first.clone()
+        ));
         assert_eq!(
             state
                 .pending_gate_envelopes

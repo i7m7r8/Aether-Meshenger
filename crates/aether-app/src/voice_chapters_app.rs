@@ -485,7 +485,7 @@ fn patch(app: &AppWindow, state: &Arc<AppState>) {
                     .get_message(item.id.as_str())
                     .ok()
                     .flatten()
-                    .and_then(|message| message.media_id);
+                    .and_then(|message| message.media_id.clone());
                 let Some(media_id) = media_id else {
                     note_unready(item.id.as_str(), None, now_millis);
                     continue;

@@ -440,7 +440,7 @@ fn note_refused_in(
         while entries.len() >= MAX_REFUSED_DEPOSITS {
             let Some(victim) = entries
                 .iter()
-                .min_by_key(|(_, &(_, retry_after, _))| retry_after)
+                .min_by_key(|(_, entry)| entry.1)
                 .map(|(id, _)| *id)
             else {
                 break;

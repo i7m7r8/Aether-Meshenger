@@ -5904,10 +5904,29 @@ async fn ingest_initiate(
             // like a Respond: direct queue alone never lands
             // cross-network, which is the whole point.
             if own_initiate {
-                deposit_glare_initiate(state, fc, dht, deposit, &reply_bytes, now, deposit_id_hex)
-                    .await
+                deposit_glare_initiate(
+                    state,
+                    fc,
+                    dht,
+                    deposit,
+                    &reply_bytes,
+                    now,
+                    deposit_id_hex,
+                    source_request_id_of(deposit),
+                )
+                .await
             } else {
-                deposit_respond(state, fc, dht, deposit, &reply_bytes, now, deposit_id_hex).await
+                deposit_respond(
+                    state,
+                    fc,
+                    dht,
+                    deposit,
+                    &reply_bytes,
+                    now,
+                    deposit_id_hex,
+                    source_request_id_of(deposit),
+                )
+                .await
             }
         },
     )
@@ -6271,7 +6290,7 @@ async fn deposit_respond(
     respond_frame: &[u8],
     now: u64,
     source_deposit_id_hex: &str,
-    source_request_id: String::new(),
+    source_request_id: String,
 ) -> BackDepositOutcome {
     let identity = match state.identity.identity() {
         Ok(identity) => identity,
@@ -6310,7 +6329,7 @@ async fn deposit_respond(
         slot,
         payload_hex: payload_hex.clone(),
         source_deposit_id_hex: source_deposit_id_hex.to_string(),
-        source_request_id: source_request_id_of(deposit),
+        source_request_id: source_request_id.clone(),
         created_millis: sealed.created_millis,
         expires_millis: sealed.expires_millis,
         last_attempt_millis: 0,
@@ -6373,7 +6392,7 @@ async fn deposit_respond(
             fc,
             source_deposit_id_hex,
             &deposit.sender_endpoint_id,
-            &source_request_id_of(deposit),
+            &source_request_id,
         );
         clear_ingest_failure(fc, source_deposit_id_hex);
     } else if keeper_persisted {
@@ -6496,7 +6515,7 @@ async fn deposit_glare_initiate(
     initiate_frame: &[u8],
     now: u64,
     source_deposit_id_hex: &str,
-    source_request_id: String::new(),
+    source_request_id: String,
 ) -> BackDepositOutcome {
     let peer_id = &deposit.sender_endpoint_id;
     let identity = match state.identity.identity() {
@@ -6570,7 +6589,7 @@ async fn deposit_glare_initiate(
         // keeper persist is verified (below, before the
         // publish await), not only on a confirmed store.
         source_deposit_id_hex: source_deposit_id_hex.to_string(),
-        source_request_id: source_request_id_of(deposit),
+        source_request_id: source_request_id.clone(),
         publish_attempts: 1,
         carries_room_redeem: room_redeem_json.is_some(),
         degraded_retry_after_millis: 0,
@@ -6627,7 +6646,7 @@ async fn deposit_glare_initiate(
             fc,
             source_deposit_id_hex,
             peer_id,
-            &source_request_id_of(deposit),
+            &source_request_id,
         );
         clear_ingest_failure(fc, source_deposit_id_hex);
     } else if keeper_persisted {
@@ -8134,6 +8153,7 @@ mod tests {
             updated_millis: 1,
             peer_request_id: Some(uuid::Uuid::now_v7()),
             peer_conversation_id: Some(uuid::Uuid::now_v7()),
+            crossed_incoming: false,
         };
         let frame = deposit_contact_frame(&entry, "me", "Me", 42);
         assert_eq!(frame.action, ContactAction::Accept);

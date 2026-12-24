@@ -1287,7 +1287,7 @@ impl VideoCapture for AndroidCamera {
         // The size actually negotiated with the HAL (see
         // below); recorded on the struct after a successful
         // start so it never claims the unnegotiated request.
-        let mut negotiated = (width, height);
+        let negotiated;
         // Safety: the manager, callbacks and id are live for the
         // whole call; every out-pointer is checked before use.
         unsafe {

@@ -247,7 +247,8 @@ pub use relay_tree::{
     RelayEdgeDiff, RelayTree, tag_payload, untag_payload,
 };
 pub use rotation::{
-    apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
+    apply_orientation_rgba, apply_orientation_rgba_owned, exif_orientation, mp4_rotation_degrees,
+    rotate_rgba_degrees,
 };
 pub use rtp_pacer::{
     DEFAULT_MAX_QUEUE_DELAY, PACING_HEADROOM_PERMILLE, PacedPacket, PacerStats, RtpPacer,

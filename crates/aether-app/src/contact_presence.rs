@@ -885,7 +885,7 @@ fn recover_request_frame(
         .ok()
         .and_then(|book| book.state(peer_id).or_else(|| book.state(canonical)));
     match book_state {
-        Some((ContactState::PendingOutgoing, _)) => {
+        Some(ContactState::PendingOutgoing) => {
             let frame = state.contact_book.lock().ok().and_then(|mut book| {
                 book.request(&state.local_peer_id, peer_id, Some(display_name), None)
                     .ok()

@@ -676,6 +676,7 @@ impl Store {
     /// verification. Callers must verify/seal the header before
     /// returning the store to anyone.
     fn open_unverified(path: impl AsRef<Path>, key: &Zeroizing<[u8; 32]>) -> Result<Self> {
+        static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -722,7 +723,6 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
-        static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
         let store = Self {
             db,
             key: std::sync::RwLock::new(**key),

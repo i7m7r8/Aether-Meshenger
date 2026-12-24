@@ -24,27 +24,44 @@ pub struct ReleaseNotes {
 }
 
 /// All bundled release notes, newest first.
-pub const RELEASE_NOTES: &[ReleaseNotes] = &[ReleaseNotes {
-    version: "2.0.0",
-    en: &[
-        "AetherMesh rewritten in pure Rust with a Signal-style interface.",
-        "Truly serverless: public DHT rendezvous, no central server, no account.",
-        "Messages, media, stories and SOS reach you through the DHT mailbox even when the sender has gone offline.",
-        "Audio and video calls, group calls and screen share, end-to-end encrypted.",
-        "Groups, channels, stories, polls and a collaborative whiteboard.",
-        "Linked devices stay in sync: chats, drafts, folders, call history and privacy settings.",
-        "Full English and Bengali interface.",
-    ],
-    bn: &[
-        "AetherMesh বিশুদ্ধ Rust-এ নতুন করে লেখা, Signal-ধাঁচের ইন্টারফেসসহ।",
-        "সত্যিই সার্ভারবিহীন: পাবলিক DHT দিয়ে যোগাযোগ, কোনো কেন্দ্রীয় সার্ভার বা অ্যাকাউন্ট নেই।",
-        "প্রেরক অফলাইন হয়ে গেলেও বার্তা, মিডিয়া, স্টোরি ও SOS DHT মেইলবক্স দিয়ে পৌঁছে যায়।",
-        "অডিও ও ভিডিও কল, গ্রুপ কল এবং স্ক্রিন শেয়ার — সব এন্ড-টু-এন্ড এনক্রিপ্টেড।",
-        "গ্রুপ, চ্যানেল, স্টোরি, পোল এবং একসঙ্গে আঁকার হোয়াইটবোর্ড।",
-        "লিংক করা ডিভাইসগুলো সিঙ্ক থাকে: চ্যাট, খসড়া, ফোল্ডার, কলের ইতিহাস ও গোপনীয়তা সেটিংস।",
-        "সম্পূর্ণ ইংরেজি ও বাংলা ইন্টারফেস।",
-    ],
-}];
+pub const RELEASE_NOTES: &[ReleaseNotes] = &[
+    ReleaseNotes {
+        version: "2.0.1",
+        en: &[
+            "Fixed the freeze after accepting a contact request and on reopen.",
+            "Photo, media, file and camera picking no longer crash or hang; system camera capture added.",
+            "Contact requests, room invites and first messages arrive more reliably, with a real Accept button and notification.",
+            "In-app delta updates: smaller verified downloads with full-APK fallback.",
+        ],
+        bn: &[
+            "কন্টাক্ট রিকোয়েস্ট accept করার পর ও অ্যাপ আবার খুললে freeze হওয়া ঠিক হয়েছে।",
+            "Photo, media, file ও camera আর crash/hang করে না; system camera দিয়ে ছবি তোলা যোগ হয়েছে।",
+            "Contact request, room invite ও প্রথম message আরও নির্ভরযোগ্যভাবে আসে, আসল Accept button ও notificationসহ।",
+            "In-app delta update: ছোট verified download, ব্যর্থ হলে full APK fallback।",
+        ],
+    },
+    ReleaseNotes {
+        version: "2.0.0",
+        en: &[
+            "AetherMesh rewritten in pure Rust with a Signal-style interface.",
+            "Truly serverless: public DHT rendezvous, no central server, no account.",
+            "Messages, media, stories and SOS reach you through the DHT mailbox even when the sender has gone offline.",
+            "Audio and video calls, group calls and screen share, end-to-end encrypted.",
+            "Groups, channels, stories, polls and a collaborative whiteboard.",
+            "Linked devices stay in sync: chats, drafts, folders, call history and privacy settings.",
+            "Full English and Bengali interface.",
+        ],
+        bn: &[
+            "AetherMesh বিশুদ্ধ Rust-এ নতুন করে লেখা, Signal-ধাঁচের ইন্টারফেসসহ।",
+            "সত্যিই সার্ভারবিহীন: পাবলিক DHT দিয়ে যোগাযোগ, কোনো কেন্দ্রীয় সার্ভার বা অ্যাকাউন্ট নেই।",
+            "প্রেরক অফলাইন হয়ে গেলেও বার্তা, মিডিয়া, স্টোরি ও SOS DHT মেইলবক্স দিয়ে পৌঁছে যায়।",
+            "অডিও ও ভিডিও কল, গ্রুপ কল এবং স্ক্রিন শেয়ার — সব এন্ড-টু-এন্ড এনক্রিপ্টেড।",
+            "গ্রুপ, চ্যানেল, স্টোরি, পোল এবং একসঙ্গে আঁকার হোয়াইটবোর্ড।",
+            "লিংক করা ডিভাইসগুলো সিঙ্ক থাকে: চ্যাট, খসড়া, ফোল্ডার, কলের ইতিহাস ও গোপনীয়তা সেটিংস।",
+            "সম্পূর্ণ ইংরেজি ও বাংলা ইন্টারফেস।",
+        ],
+    },
+];
 
 /// Render one entry's bullets for `bn` (Bengali) or English,
 /// one `• line` per bullet. An entry whose Bengali side is

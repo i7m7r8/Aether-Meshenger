@@ -158,7 +158,7 @@ be opened. Your invite text is in Settings.
 
 ### Android
 
-Package `com.aethermesh.p2p.qzkxvm`, version 2.0.0, min SDK 26,
+Package `com.aethermesh.p2p.qzkxvm`, version 2.0.1, min SDK 26,
 target SDK 37, NDK 30.0.16248370, build-tools 37.0.0, platform
 android-37.2. CI (`android-apk` job, after feature-guard / fmt /
 clippy / test / android-check) builds the aarch64 release-profile

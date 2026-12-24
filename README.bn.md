@@ -153,7 +153,7 @@ Invite text Settings-এ আছে।
 
 ### Android
 
-Package `com.aethermesh.p2p.qzkxvm`, version 2.0.0, min SDK 26,
+Package `com.aethermesh.p2p.qzkxvm`, version 2.0.1, min SDK 26,
 target SDK 37, NDK 30.0.16248370, build-tools 37.0.0, platform
 android-37.2। CI (`android-apk` job, feature-guard / fmt /
 clippy / test / android-check-এর পরে) aarch64 release-profile

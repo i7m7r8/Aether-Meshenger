@@ -133,11 +133,11 @@ impl LevelSnapshot {
         for contact in state.store.list_contacts().unwrap_or_default() {
             contact_order.push(contact.peer_id.clone());
             contacts.insert(
-                contact.peer_id,
+                contact.peer_id.clone(),
                 SnapshotContact {
                     blocked: contact.blocked,
                     verified: contact.verified,
-                    display_name: contact.display_name,
+                    display_name: contact.display_name.clone(),
                 },
             );
         }
@@ -167,11 +167,11 @@ impl LevelSnapshot {
             {
                 contact_order.push(contact.peer_id.clone());
                 contacts.insert(
-                    contact.peer_id,
+                    contact.peer_id.clone(),
                     SnapshotContact {
                         blocked: contact.blocked,
                         verified: contact.verified,
-                        display_name: contact.display_name,
+                        display_name: contact.display_name.clone(),
                     },
                 );
             }
@@ -231,6 +231,17 @@ impl LevelSnapshot {
             |contact| contact.display_name.clone(),
         )
     }
+}
+
+/// Contact-book state for a peer, canonical identity first
+/// with the presented device id as fallback (the lookup
+/// [`level`] has always used).
+fn contact_state_for(state: &AppState, peer_id: &str, identity: &str) -> Option<ContactState> {
+    state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.state(identity).or_else(|| book.state(peer_id)))
 }
 
 /// The one trust level every gate reads. See module docs for
