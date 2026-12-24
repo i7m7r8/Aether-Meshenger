@@ -54,7 +54,8 @@ use aether_messaging::dht_storage_check::{
     SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, assess,
 };
 use aether_messaging::first_contact_dht::{
-    INBOX_SLOTS, build_identity_record, inbox_slot, parse_identity_record,
+    DepositKind, INBOX_SLOTS, INBOX_SLOTS_PER_KIND, build_identity_record, inbox_slot,
+    parse_identity_record,
 };
 use aether_messaging::prekeys::{PrekeyStore, encapsulate_to_bundle};
 use aether_messaging::queue::OnlineRetryQueue;
@@ -367,10 +368,27 @@ fn no_fingerprint_is_a_hard_deposit_blocker() {
     // deterministic across retries/republishes (a republish
     // overwrites its own slot) and inside the slot space.
     let sender = Identity::generate();
-    let slot = inbox_slot(&sender.fingerprint(), &recipient.fingerprint());
+    let slot = inbox_slot(
+        &sender.fingerprint(),
+        &recipient.fingerprint(),
+        DepositKind::Initiate,
+    );
     assert_eq!(
         slot,
-        inbox_slot(&sender.fingerprint(), &recipient.fingerprint())
+        inbox_slot(
+            &sender.fingerprint(),
+            &recipient.fingerprint(),
+            DepositKind::Initiate
+        )
     );
-    assert!(slot < INBOX_SLOTS);
+    // Keeper slot partition 4+4: Initiate in 0..4, Respond
+    // the same index +4 in 4..8, halves disjoint.
+    assert!(slot < INBOX_SLOTS_PER_KIND);
+    let respond_slot = inbox_slot(
+        &sender.fingerprint(),
+        &recipient.fingerprint(),
+        DepositKind::Respond,
+    );
+    assert_eq!(respond_slot, slot + INBOX_SLOTS_PER_KIND);
+    assert!((INBOX_SLOTS_PER_KIND..INBOX_SLOTS).contains(&respond_slot));
 }

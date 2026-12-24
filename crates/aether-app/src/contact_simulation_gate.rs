@@ -484,7 +484,7 @@ fn publish_frameless_initiate(
     use std::fmt::Write as _;
 
     use aether_messaging::first_contact_dht::{
-        inbox_slot, publish_deposit, seal_initiate_deposit_to_identity,
+        DepositKind, inbox_slot, publish_deposit, seal_initiate_deposit_to_identity,
     };
     let sender_identity = sender.state.identity.identity().expect("sender identity");
     let recipient_identity = recipient
@@ -511,7 +511,11 @@ fn publish_frameless_initiate(
         now,
     )
     .expect("seal frameless initiate");
-    let slot = inbox_slot(&sender.state.fingerprint, &recipient.state.fingerprint);
+    let slot = inbox_slot(
+        &sender.state.fingerprint,
+        &recipient.state.fingerprint,
+        DepositKind::Initiate,
+    );
     let receipt = sender.state.runtime.block_on(publish_deposit(
         &**store,
         &recipient.state.fingerprint,

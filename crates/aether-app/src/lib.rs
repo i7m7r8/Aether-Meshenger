@@ -8032,8 +8032,11 @@ fn persist_live_respond_keeper(state: &Arc<AppState>, peer_id: &str, respond_fra
         }
     };
     let recipient_fingerprint = public.fingerprint();
-    let slot =
-        aether_messaging::first_contact_dht::inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    let slot = aether_messaging::first_contact_dht::inbox_slot(
+        &state.fingerprint,
+        &recipient_fingerprint,
+        aether_messaging::first_contact_dht::DepositKind::Respond,
+    );
     let payload_hex = hex_encode(&sealed.payload);
     let mut material = Vec::with_capacity(peer_id.len() + respond_frame.len() + 16);
     material.extend_from_slice(b"live-respond:");

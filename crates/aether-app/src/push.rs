@@ -3778,25 +3778,126 @@ fn repost_locked_contact_notice(state: &Arc<AppState>, peer_id: &str, conversati
 /// process decision replayed after a fresh request from the
 /// same peer) would accept / decline whatever request is
 /// pending NOW, which the user never saw on that surface.
-/// Current means: still `PendingIncoming` and the
-/// notification conversation is the entry's conversation (or
-/// the crossed peer conversation paired with it). Pure, tested.
+/// Current means: still actionable — `PendingIncoming`, or
+/// crossed `PendingOutgoing` whose room redeem already
+/// proved consent (`room_redeemed`, the same gate
+/// `accept_contact` / `decline_contact` apply) — and the
+/// notification conversation is the entry's conversation
+/// (or the crossed peer conversation paired with it).
+/// Settled `Blocked` / `Declined` / `Accepted` (and plain
+/// `PendingOutgoing` with no redeem) are stale. Pure, tested.
 #[cfg(any(target_os = "android", test))]
 #[must_use]
 fn contact_notification_action_current(
     entry: Option<&aether_messaging::contact::ContactEntry>,
     notification_conversation_id: &str,
+    room_redeemed: bool,
 ) -> bool {
+    use aether_messaging::contact::ContactState;
     let Some(entry) = entry else {
         return false;
     };
-    if entry.state != aether_messaging::contact::ContactState::PendingIncoming {
+    let actionable = entry.state == ContactState::PendingIncoming
+        || (entry.state == ContactState::PendingOutgoing && room_redeemed);
+    if !actionable {
         return false;
     }
     let Ok(conversation_id) = Uuid::parse_str(notification_conversation_id) else {
         return false;
     };
     entry.conversation_id == conversation_id || entry.peer_conversation_id == Some(conversation_id)
+}
+
+/// Shade Accept / Decline currency across book keys,
+/// resolved actionable-style exactly like
+/// `accept_contact` / `decline_contact` resolve the key
+/// they act on: exact key, then canonical identity, then
+/// any alias key of the canonical identity. Checking only
+/// the exact notification peer id left the shade button
+/// dead (stale-ignore + cancel) whenever the live entry
+/// sat under the canonical or a device-alias key, or was
+/// a crossed redeem `PendingOutgoing`. A settled canonical
+/// entry (`Blocked` / `Declined` / `Accepted`) is stale
+/// and never falls back to an alias, mirroring the
+/// resolver: a block/decline decision must not be bypassed
+/// by a stale device-keyed entry. Pure, tested.
+#[cfg(any(target_os = "android", test))]
+#[must_use]
+fn contact_notification_action_current_resolved<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a aether_messaging::contact::ContactEntry)>,
+    raw_peer_id: &str,
+    canonical_peer_id: &str,
+    canonical_of: impl Fn(&str) -> String,
+    room_redeemed: impl Fn(&str) -> bool,
+    notification_conversation_id: &str,
+) -> bool {
+    use aether_messaging::contact::ContactState;
+    let entries: Vec<(&str, &aether_messaging::contact::ContactEntry)> =
+        entries.into_iter().collect();
+    let entry_of = |key: &str| {
+        entries
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, entry)| *entry)
+    };
+    if matches!(
+        entry_of(canonical_peer_id).map(|entry| entry.state),
+        Some(ContactState::Blocked | ContactState::Declined | ContactState::Accepted)
+    ) {
+        return false;
+    }
+    let current = |key: &str| {
+        contact_notification_action_current(
+            entry_of(key),
+            notification_conversation_id,
+            room_redeemed(key),
+        )
+    };
+    if current(raw_peer_id) {
+        return true;
+    }
+    if canonical_peer_id != raw_peer_id && current(canonical_peer_id) {
+        return true;
+    }
+    entries.iter().any(|(key, entry)| {
+        *key != raw_peer_id
+            && *key != canonical_peer_id
+            && canonical_of(key) == canonical_peer_id
+            && contact_notification_action_current(
+                Some(entry),
+                notification_conversation_id,
+                room_redeemed(key),
+            )
+    })
+}
+
+/// Live shade-action currency for `peer_id`: snapshot the
+/// book under one lock, then resolve exact / canonical /
+/// alias (see `contact_notification_action_current_resolved`)
+/// so the tap reaches the `accept_contact` /
+/// `decline_contact` resolver instead of stale-ignoring.
+#[cfg(target_os = "android")]
+fn contact_notification_action_current_for(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    conversation_id: &str,
+) -> bool {
+    let canonical = state.session.canonical_identity(peer_id);
+    let snapshot: Vec<(String, aether_messaging::contact::ContactEntry)> =
+        state.contact_book.lock().map_or_else(Vec::new, |book| {
+            book.keys()
+                .into_iter()
+                .filter_map(|key| book.get(&key).map(|entry| (key, entry.clone())))
+                .collect()
+        });
+    contact_notification_action_current_resolved(
+        snapshot.iter().map(|(key, entry)| (key.as_str(), entry)),
+        peer_id,
+        &canonical,
+        |key| state.session.canonical_identity(key),
+        |key| crate::ephemeral_room_app::room_redeemed_by(state, key),
+        conversation_id,
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -3916,9 +4017,8 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // `contact_notification_action_current`): settle
             // only the exact pending request this notification
             // was posted for, never a later one from the peer.
-            let current = state.contact_book.lock().is_ok_and(|book| {
-                contact_notification_action_current(book.get(&peer_id), &conversation_id)
-            });
+            let current =
+                contact_notification_action_current_for(state, &peer_id, &conversation_id);
             if !current {
                 warn!("push: stale shade accept tap for {peer_id} ignored");
                 state
@@ -3946,9 +4046,8 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // `contact_notification_action_current`): settle
             // only the exact pending request this notification
             // was posted for, never a later one from the peer.
-            let current = state.contact_book.lock().is_ok_and(|book| {
-                contact_notification_action_current(book.get(&peer_id), &conversation_id)
-            });
+            let current =
+                contact_notification_action_current_for(state, &peer_id, &conversation_id);
             if !current {
                 warn!("push: stale shade decline tap for {peer_id} ignored");
                 state
@@ -5194,42 +5293,177 @@ mod tests {
         // The exact request the notification was posted for.
         assert!(contact_notification_action_current(
             Some(&pending),
-            &conversation_id.to_string()
+            &conversation_id.to_string(),
+            false
         ));
         // Crossed pair: the peer conversation paired with the
         // entry is the same live request.
         let crossed = entry(ContactState::PendingIncoming, Some(crossed_id));
         assert!(contact_notification_action_current(
             Some(&crossed),
-            &crossed_id.to_string()
+            &crossed_id.to_string(),
+            false
+        ));
+        // Crossed room redeem: PendingOutgoing + redeemed is
+        // actionable (the accept_contact gate), with the
+        // conversation matching either side of the pair.
+        let crossed_redeem = entry(ContactState::PendingOutgoing, Some(crossed_id));
+        assert!(contact_notification_action_current(
+            Some(&crossed_redeem),
+            &conversation_id.to_string(),
+            true
+        ));
+        assert!(contact_notification_action_current(
+            Some(&crossed_redeem),
+            &crossed_id.to_string(),
+            true
+        ));
+        // Redeemed but a different conversation: stale.
+        assert!(!contact_notification_action_current(
+            Some(&crossed_redeem),
+            &Uuid::now_v7().to_string(),
+            true
+        ));
+        // Plain PendingOutgoing with no redeem: stale.
+        assert!(!contact_notification_action_current(
+            Some(&crossed_redeem),
+            &conversation_id.to_string(),
+            false
         ));
         // Stale: a later request from the same peer (different
         // conversation) must not be settled by the old shade tap.
         assert!(!contact_notification_action_current(
             Some(&pending),
-            &Uuid::now_v7().to_string()
+            &Uuid::now_v7().to_string(),
+            false
         ));
-        // Already settled in-app / no entry / malformed id.
+        // Already settled in-app stays stale even if a room
+        // redeem is recorded / no entry / malformed id.
         for state in [
             ContactState::Accepted,
             ContactState::Declined,
             ContactState::Blocked,
-            ContactState::PendingOutgoing,
         ] {
-            assert!(!contact_notification_action_current(
-                Some(&entry(state, None)),
-                &conversation_id.to_string()
-            ));
+            for room_redeemed in [false, true] {
+                assert!(!contact_notification_action_current(
+                    Some(&entry(state, None)),
+                    &conversation_id.to_string(),
+                    room_redeemed
+                ));
+            }
         }
         assert!(!contact_notification_action_current(
             None,
-            &conversation_id.to_string()
+            &conversation_id.to_string(),
+            true
         ));
         assert!(!contact_notification_action_current(
             Some(&pending),
-            "not-a-uuid"
+            "not-a-uuid",
+            false
         ));
-        assert!(!contact_notification_action_current(Some(&pending), ""));
+        assert!(!contact_notification_action_current(
+            Some(&pending),
+            "",
+            false
+        ));
+    }
+
+    #[test]
+    fn contact_shade_action_resolves_exact_canonical_and_alias_keys() {
+        use aether_messaging::contact::{ContactEntry, ContactState};
+        let conversation_id = Uuid::now_v7();
+        let entry = |peer_id: &str, state| ContactEntry {
+            peer_id: peer_id.to_string(),
+            state,
+            request_id: Uuid::now_v7(),
+            conversation_id,
+            display_name: None,
+            greeting: None,
+            updated_millis: 0,
+            peer_request_id: None,
+            peer_conversation_id: None,
+        };
+        // raw device id + alias device id both canonicalise
+        // to "canon"; "other" is a different identity.
+        let canonical_of = |key: &str| match key {
+            "device-raw" | "device-alias" | "canon" => "canon".to_string(),
+            other => other.to_string(),
+        };
+        let resolved = |entries: &[(&str, ContactEntry)], redeemed: &[&str]| {
+            contact_notification_action_current_resolved(
+                entries.iter().map(|(key, entry)| (*key, entry)),
+                "device-raw",
+                "canon",
+                canonical_of,
+                |key| redeemed.contains(&key),
+                &conversation_id.to_string(),
+            )
+        };
+        // Exact key pending incoming.
+        assert!(resolved(
+            &[(
+                "device-raw",
+                entry("device-raw", ContactState::PendingIncoming)
+            )],
+            &[]
+        ));
+        // Entry only under the canonical key: shade tap
+        // naming the device id must not stale-ignore.
+        assert!(resolved(
+            &[("canon", entry("canon", ContactState::PendingIncoming))],
+            &[]
+        ));
+        // Entry only under a device-alias key.
+        assert!(resolved(
+            &[(
+                "device-alias",
+                entry("device-alias", ContactState::PendingIncoming)
+            )],
+            &[]
+        ));
+        // Crossed redeem under canonical / alias keys.
+        assert!(resolved(
+            &[("canon", entry("canon", ContactState::PendingOutgoing))],
+            &["canon"]
+        ));
+        assert!(resolved(
+            &[(
+                "device-alias",
+                entry("device-alias", ContactState::PendingOutgoing)
+            )],
+            &["device-alias"]
+        ));
+        // Crossed but no redeem recorded: stale.
+        assert!(!resolved(
+            &[("canon", entry("canon", ContactState::PendingOutgoing))],
+            &[]
+        ));
+        // Settled canonical never falls back to a pending
+        // alias (block/decline must not be bypassed).
+        for state in [
+            ContactState::Accepted,
+            ContactState::Declined,
+            ContactState::Blocked,
+        ] {
+            assert!(!resolved(
+                &[
+                    ("canon", entry("canon", state)),
+                    (
+                        "device-alias",
+                        entry("device-alias", ContactState::PendingIncoming)
+                    ),
+                ],
+                &["device-alias"]
+            ));
+        }
+        // Pending entry of a different identity: stale.
+        assert!(!resolved(
+            &[("other", entry("other", ContactState::PendingIncoming))],
+            &[]
+        ));
+        // No entry at all: stale.
+        assert!(!resolved(&[], &[]));
     }
 
     #[test]

@@ -39,7 +39,7 @@ use aether_messaging::contact::{ContactAction, ContactFrame, ContactState};
 use aether_messaging::envelope::CustomFrame;
 use aether_messaging::first_contact_dht::{
     ChunkedFetch, DEPOSIT_TTL_MILLIS, DepositKind, DepositSeal, FirstContactDeposit,
-    FirstContactRecordKind, IDENTITY_RECORD_TTL_MILLIS, INBOX_SLOTS, IdentityRecordFetch,
+    FirstContactRecordKind, IDENTITY_RECORD_TTL_MILLIS, INBOX_SLOTS_PER_KIND, IdentityRecordFetch,
     InboxSlotFetch, SealedDeposit, build_identity_record, fetch_chunked, first_contact_epoch,
     inbox_slot, parse_deposit_header, parse_identity_record, poll_inbox, poll_inbox_archive,
     publish_chunked, publish_deposit, publish_stamp, record_fetch_epochs,
@@ -1021,27 +1021,40 @@ struct PendingDeposit {
     degraded_retry_after_millis: u64,
 }
 
-/// Slot for publish attempt `attempt` of a deposit whose
-/// deterministic base slot is `base_slot`: attempt 0 is the
-/// base slot, each republish rotates one slot on. Two
-/// senders colliding on one slot (or a squatter re-putting
-/// garbage there) phase-lock at keeper cadence and the
-/// recipient only ever sees whoever published last;
-/// rotation breaks the lock within one republish.
-fn deposit_slot_for_attempt(base_slot: u8, attempt: u64) -> u8 {
-    let offset = u8::try_from(attempt % u64::from(INBOX_SLOTS)).unwrap_or(0);
-    (base_slot % INBOX_SLOTS).wrapping_add(offset) % INBOX_SLOTS
+/// Slot for publish attempt `attempt` of a `kind` deposit
+/// whose deterministic base slot is `base_slot`: attempt 0
+/// is the base slot within the kind's half, each republish
+/// rotates one slot on inside that half only. Keeper slot
+/// partition 4+4: Initiate rotates through `0..4`, Respond
+/// through `4..8`, so the two keepers can never overwrite
+/// each other. A legacy persisted base slot (pre-partition
+/// `0..8`) normalises by `% INBOX_SLOTS_PER_KIND` — the
+/// legacy slot modulo 4 is exactly the within-half index
+/// `inbox_slot` now derives. Two senders of one kind
+/// colliding on one slot (or a squatter re-putting garbage
+/// there) phase-lock at keeper cadence and the recipient
+/// only ever sees whoever published last; rotation breaks
+/// the lock within one republish.
+fn deposit_slot_for_attempt(base_slot: u8, kind: DepositKind, attempt: u64) -> u8 {
+    let offset = u8::try_from(attempt % u64::from(INBOX_SLOTS_PER_KIND)).unwrap_or(0);
+    let within_half =
+        (base_slot % INBOX_SLOTS_PER_KIND).wrapping_add(offset) % INBOX_SLOTS_PER_KIND;
+    match kind {
+        DepositKind::Initiate => within_half,
+        DepositKind::Respond => within_half + INBOX_SLOTS_PER_KIND,
+    }
 }
 
 /// Slot copies for one deposit publish, starting at
-/// `base_slot` and rotating through every inbox slot
-/// exactly once (pure, unit-tested). The recipient polls
-/// all [`INBOX_SLOTS`] slots and dedupes by deposit id,
-/// so extra copies are wire-compatible with old peers.
-fn deposit_copy_slots(base_slot: u8) -> [u8; INBOX_SLOTS as usize] {
-    let mut slots = [0u8; INBOX_SLOTS as usize];
+/// `base_slot` and rotating through every slot of the
+/// kind's half exactly once (pure, unit-tested). The
+/// recipient polls all inbox slots and dedupes by deposit
+/// id, so extra copies are wire-compatible with old peers;
+/// copies never spray into the other kind's half.
+fn deposit_copy_slots(base_slot: u8, kind: DepositKind) -> [u8; INBOX_SLOTS_PER_KIND as usize] {
+    let mut slots = [0u8; INBOX_SLOTS_PER_KIND as usize];
     for (offset, slot) in slots.iter_mut().enumerate() {
-        *slot = deposit_slot_for_attempt(base_slot, u64::try_from(offset).unwrap_or(0));
+        *slot = deposit_slot_for_attempt(base_slot, kind, u64::try_from(offset).unwrap_or(0));
     }
     slots
 }
@@ -1054,7 +1067,7 @@ fn deposit_copy_slots(base_slot: u8) -> [u8; INBOX_SLOTS as usize] {
 /// slots and the crossed request would never surface.
 /// Degraded stores earn the 90 s retry instead.
 fn deposit_copy_should_continue(best_stored_at: u32, slots_tried: usize) -> bool {
-    best_stored_at == 0 && slots_tried < usize::from(INBOX_SLOTS)
+    best_stored_at == 0 && slots_tried < usize::from(INBOX_SLOTS_PER_KIND)
 }
 
 /// Outcome of one multi-slot deposit publish: the best
@@ -1076,16 +1089,18 @@ impl DepositPublishOutcome {
 }
 
 /// Publish a sealed deposit into successive inbox slots
-/// until a copy stores healthy (`stored_at >=
-/// HEALTHY_STORED_AT`) or all slots were tried. A weakly
-/// stored or stored-nowhere copy in one slot (squatter,
-/// bad neighbourhood, churn) must not be the deposit's
-/// only existence proof when the recipient polls every
-/// slot and dedupes identical payloads.
+/// of its kind's half until a copy stores healthy
+/// (`stored_at >= HEALTHY_STORED_AT`) or all slots of the
+/// half were tried. A weakly stored or stored-nowhere copy
+/// in one slot (squatter, bad neighbourhood, churn) must
+/// not be the deposit's only existence proof when the
+/// recipient polls every slot and dedupes identical
+/// payloads.
 async fn publish_deposit_copies(
     dht: &dyn aether_p2p::DhtRecordStore,
     recipient_fingerprint: &str,
     base_slot: u8,
+    kind: DepositKind,
     sealed: &SealedDeposit,
     now: u64,
 ) -> DepositPublishOutcome {
@@ -1094,7 +1109,7 @@ async fn publish_deposit_copies(
         slots_tried: 0,
         last_error: None,
     };
-    for slot in deposit_copy_slots(base_slot) {
+    for slot in deposit_copy_slots(base_slot, kind) {
         if !deposit_copy_should_continue(outcome.best_stored_at, outcome.slots_tried) {
             break;
         }
@@ -1781,7 +1796,11 @@ pub(crate) fn persist_live_glare_back_deposit(
         }
     };
     let recipient_fingerprint = public.fingerprint();
-    let slot = inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    let slot = inbox_slot(
+        &state.fingerprint,
+        &recipient_fingerprint,
+        DepositKind::Initiate,
+    );
     let marker = PendingDeposit {
         peer_id: peer_id.to_string(),
         device_id: peer_id.to_string(),
@@ -3090,7 +3109,11 @@ async fn drive_pending_deposits(
             created_millis: deposit.created_millis,
             expires_millis: deposit.expires_millis,
         };
-        let slot = deposit_slot_for_attempt(deposit.slot, deposit.publish_attempts);
+        let slot = deposit_slot_for_attempt(
+            deposit.slot,
+            DepositKind::Initiate,
+            deposit.publish_attempts,
+        );
         // urgent-sender-finish2: DEPOSIT_PUBLISHING pre-put
         // (zero recorders before; the variant was dead).
         // Primary-first guard: a sibling republish in
@@ -3114,8 +3137,15 @@ async fn drive_pending_deposits(
                 entry.last_attempt_millis = now;
             }
         });
-        let outcome =
-            publish_deposit_copies(dht, &deposit.recipient_fingerprint, slot, &sealed, now).await;
+        let outcome = publish_deposit_copies(
+            dht,
+            &deposit.recipient_fingerprint,
+            slot,
+            DepositKind::Initiate,
+            &sealed,
+            now,
+        )
+        .await;
         // Merge by deposit id into fresh state; if the entry
         // was replaced/cleared while the puts were in flight,
         // the outcome belongs to a dead deposit — drop it.
@@ -3275,7 +3305,11 @@ async fn recreate_glare_deposit(
         }
         None => None,
     };
-    let slot = inbox_slot(&state.fingerprint, &marker.recipient_fingerprint);
+    let slot = inbox_slot(
+        &state.fingerprint,
+        &marker.recipient_fingerprint,
+        DepositKind::Initiate,
+    );
     // Claim + establish + seal + persist as one synchronous
     // segment, exactly like ordinary deposit creation.
     let sealed = {
@@ -3356,8 +3390,15 @@ async fn recreate_glare_deposit(
     // exactly like ordinary create; UNPUBLISHED now means
     // only no-put-attempted/derived, never in-flight.
     session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPublishing);
-    let outcome =
-        publish_deposit_copies(dht, &marker.recipient_fingerprint, slot, &sealed, now).await;
+    let outcome = publish_deposit_copies(
+        dht,
+        &marker.recipient_fingerprint,
+        slot,
+        DepositKind::Initiate,
+        &sealed,
+        now,
+    )
+    .await;
     update_deposits(state, fc, |deposits| {
         for pending in deposits
             .iter_mut()
@@ -3412,7 +3453,7 @@ async fn recreate_glare_deposit(
 /// identity, whose signing key comes from the verified
 /// identity record (or an already-exchanged identity).
 /// urgent-sender-finish2: stamped on attempt at the
-/// DeviceMembership poll cadence — unstamped, this
+/// `DeviceMembership` poll cadence — unstamped, this
 /// preliminary fetch (identity + membership +
 /// announcements, seconds of DHT lookups ahead of the
 /// primary deposit) re-ran every round whenever no
@@ -3932,7 +3973,7 @@ async fn create_deposit(
         );
         return;
     }
-    let slot = inbox_slot(&state.fingerprint, fingerprint);
+    let slot = inbox_slot(&state.fingerprint, fingerprint, DepositKind::Initiate);
     // Claim + establish + seal + persist as one synchronous
     // segment under the establish-claim lock (the direct
     // path takes the same lock around its recheck +
@@ -4043,7 +4084,8 @@ async fn create_deposit(
         SessionBlocker::DepositPublishing,
     );
     let deposit_id_hex = hex_encode(&sealed.deposit_id);
-    let outcome = publish_deposit_copies(dht, fingerprint, slot, &sealed, now).await;
+    let outcome =
+        publish_deposit_copies(dht, fingerprint, slot, DepositKind::Initiate, &sealed, now).await;
     update_deposits(state, fc, |deposits| {
         for deposit in deposits
             .iter_mut()
@@ -4351,9 +4393,17 @@ async fn drive_pending_responds(
             created_millis: entry.created_millis,
             expires_millis: entry.expires_millis,
         };
-        let slot = deposit_slot_for_attempt(entry.slot, entry.publish_attempts);
-        let outcome =
-            publish_deposit_copies(dht, &entry.recipient_fingerprint, slot, &sealed, now).await;
+        let slot =
+            deposit_slot_for_attempt(entry.slot, DepositKind::Respond, entry.publish_attempts);
+        let outcome = publish_deposit_copies(
+            dht,
+            &entry.recipient_fingerprint,
+            slot,
+            DepositKind::Respond,
+            &sealed,
+            now,
+        )
+        .await;
         let was_confirmed = entry.confirmed_stored;
         let mut confirmed = false;
         update_pending_responds(state, fc, |current| {
@@ -4510,20 +4560,41 @@ fn archive_retry_stamp(now: u64) -> u64 {
 }
 
 /// Keeper-shield surface gate (pure): a keeper may shield
-/// its source deposit from re-ingest only once the peer
-/// actually surfaced — `PendingIncoming` (Accept surface
-/// exists) or `Accepted`. Anything else (no entry,
-/// `PendingOutgoing`, `Declined`, `Blocked`) means the
-/// request never surfaced or is not terminally settled
-/// for this source, so shielding it wedges the request
-/// forever: the keeper republishes the reply while the
-/// only copy that could surface the request is skipped
-/// on every poll.
+/// its source deposit from re-ingest once the peer
+/// surfaced or the request is terminally settled —
+/// `PendingIncoming` (Accept surface exists), `Accepted`,
+/// `Declined`, or `Blocked` (the user's decision must not
+/// be resurrected by re-ingesting the same source). Only
+/// no entry (`None`) or `PendingOutgoing` means the
+/// request never surfaced as incoming, so shielding it
+/// wedges the request forever: the keeper republishes the
+/// reply while the only copy that could surface the
+/// request is skipped on every poll.
 fn keeper_shield_surfaced(book_state: Option<ContactState>) -> bool {
     matches!(
         book_state,
-        Some(ContactState::PendingIncoming | ContactState::Accepted)
+        Some(
+            ContactState::PendingIncoming
+                | ContactState::Accepted
+                | ContactState::Declined
+                | ContactState::Blocked
+        )
     )
+}
+
+/// Processed-wedged heal (pure): whether the processed set
+/// skips this deposit at poll. A processed record must not
+/// wedge an unshielded keeper source: the source was
+/// recorded processed (e.g. by an older build's keeper
+/// confirm) yet the peer never surfaced (`None` /
+/// `PendingOutgoing`, see `keeper_shield_surfaced`), so
+/// the only copy that could surface the request was
+/// skipped by BOTH the keeper shield logic's heal path
+/// and the processed set forever. Unshielded keeper
+/// sources re-ingest despite the processed record;
+/// every other processed deposit still skips.
+fn processed_skip_applies(processed_contains: bool, unshielded_keeper_source: bool) -> bool {
+    processed_contains && !unshielded_keeper_source
 }
 
 /// Whether `peer_id` (raw sender endpoint or its canonical
@@ -4576,8 +4647,8 @@ fn keeper_sources<'a>(
 /// Keeper-shield wedge heal: a keeper whose peer never
 /// surfaced does NOT shield — its source re-ingests (see
 /// `unshielded_keeper_sources`) so the surface can run;
-/// once it lands `PendingIncoming`/`Accepted` the shield
-/// applies again.
+/// once it lands `PendingIncoming`/`Accepted` (or settles
+/// `Declined`/`Blocked`) the shield applies again.
 fn pending_source_ids(
     responds: &[PendingRespond],
     deposits: &[PendingDeposit],
@@ -4703,11 +4774,14 @@ async fn ingest_poll_fetches(
     // own their source the same way, and confirmed keepers
     // stay shielded too (see `pending_source_ids`).
     // Keeper-shield wedge heal: the shield holds only for
-    // a surfaced peer (`PendingIncoming`/`Accepted`, raw
-    // or canonical). An unsurfaced peer's source is left
-    // unshielded so this poll re-ingests it and the
-    // surface finally runs, instead of the keeper
-    // shielding it forever.
+    // a surfaced/settled peer (`PendingIncoming`/
+    // `Accepted`/`Declined`/`Blocked`, raw or canonical).
+    // An unsurfaced peer's source (`None`/
+    // `PendingOutgoing`) is left unshielded so this poll
+    // re-ingests it and the surface finally runs, instead
+    // of the keeper shielding it forever — including when
+    // a stale processed record names the source
+    // (`processed_skip_applies`).
     let keeper_responds = load_pending_responds(state);
     let keeper_deposits = load_deposits(state);
     let pending_sources = pending_source_ids(&keeper_responds, &keeper_deposits, |peer_id| {
@@ -4782,7 +4856,10 @@ async fn ingest_poll_fetches(
         };
         let deposit_id_hex = aether_crypto::blake3_hex(&payload);
         if !seen_this_poll.insert(deposit_id_hex.clone())
-            || processed.contains(&deposit_id_hex)
+            || processed_skip_applies(
+                processed.contains(&deposit_id_hex),
+                unshielded_sources.contains_key(&deposit_id_hex),
+            )
             || pending_sources.contains(&deposit_id_hex)
             || !ingest_retry_due(fc, &deposit_id_hex, now)
         {
@@ -5559,7 +5636,11 @@ async fn deposit_respond(
         }
     };
     let recipient_fingerprint = deposit.sender_fingerprint();
-    let slot = inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    let slot = inbox_slot(
+        &state.fingerprint,
+        &recipient_fingerprint,
+        DepositKind::Respond,
+    );
     // Persist first (replace any older pending Respond for
     // this peer — it answers a superseded Initiate), then
     // publish. The entry stays as keeper after a confirmed
@@ -5626,7 +5707,15 @@ async fn deposit_respond(
             deposit.sender_endpoint_id
         );
     }
-    let outcome = publish_deposit_copies(dht, &recipient_fingerprint, slot, &sealed, now).await;
+    let outcome = publish_deposit_copies(
+        dht,
+        &recipient_fingerprint,
+        slot,
+        DepositKind::Respond,
+        &sealed,
+        now,
+    )
+    .await;
     let mut confirmed = false;
     update_pending_responds(state, fc, |pending| {
         confirmed = apply_respond_publish_outcome(
@@ -5781,7 +5870,11 @@ async fn deposit_glare_initiate(
         }
     };
     let recipient_fingerprint = deposit.sender_fingerprint();
-    let slot = inbox_slot(&state.fingerprint, &recipient_fingerprint);
+    let slot = inbox_slot(
+        &state.fingerprint,
+        &recipient_fingerprint,
+        DepositKind::Initiate,
+    );
     let deposit_id_hex = hex_encode(&sealed.deposit_id);
     let entry = PendingDeposit {
         peer_id: peer_id.clone(),
@@ -5860,7 +5953,15 @@ async fn deposit_glare_initiate(
     // urgent-sender-finish2: DEPOSIT_PUBLISHING pre-put,
     // as in ordinary create / glare recreation above.
     session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPublishing);
-    let outcome = publish_deposit_copies(dht, &recipient_fingerprint, slot, &sealed, now).await;
+    let outcome = publish_deposit_copies(
+        dht,
+        &recipient_fingerprint,
+        slot,
+        DepositKind::Initiate,
+        &sealed,
+        now,
+    )
+    .await;
     update_deposits(state, fc, |deposits| {
         for pending in deposits
             .iter_mut()
@@ -6573,13 +6674,47 @@ mod tests {
     }
 
     #[test]
-    fn deposit_slot_rotates_each_attempt_through_all_slots() {
-        let slots: Vec<u8> = (0..8)
-            .map(|attempt| deposit_slot_for_attempt(3, attempt))
+    fn deposit_slot_rotates_each_attempt_within_its_kind_half() {
+        // Keeper slot partition 4+4: rotation stays inside
+        // the kind's half, wrapping after 4 attempts.
+        let initiate: Vec<u8> = (0..4)
+            .map(|attempt| deposit_slot_for_attempt(3, DepositKind::Initiate, attempt))
             .collect();
-        assert_eq!(slots, vec![3, 4, 5, 6, 7, 0, 1, 2]);
-        assert_eq!(deposit_slot_for_attempt(3, 8), 3);
-        assert_eq!(deposit_slot_for_attempt(0, 1), 1);
+        assert_eq!(initiate, vec![3, 0, 1, 2]);
+        let respond: Vec<u8> = (0..4)
+            .map(|attempt| deposit_slot_for_attempt(3, DepositKind::Respond, attempt))
+            .collect();
+        assert_eq!(respond, vec![7, 4, 5, 6]);
+        assert_eq!(deposit_slot_for_attempt(3, DepositKind::Initiate, 4), 3);
+        assert_eq!(deposit_slot_for_attempt(3, DepositKind::Respond, 4), 7);
+        assert_eq!(deposit_slot_for_attempt(0, DepositKind::Initiate, 1), 1);
+        assert_eq!(deposit_slot_for_attempt(0, DepositKind::Respond, 1), 5);
+        // Legacy base slot 6 (pre-partition persisted):
+        // normalises by %4 into each half — Initiate 2..,
+        // Respond 6.. — and the two rotations are disjoint.
+        let legacy_initiate: Vec<u8> = (0..4)
+            .map(|attempt| deposit_slot_for_attempt(6, DepositKind::Initiate, attempt))
+            .collect();
+        assert_eq!(legacy_initiate, vec![2, 3, 0, 1]);
+        let legacy_respond: Vec<u8> = (0..4)
+            .map(|attempt| deposit_slot_for_attempt(6, DepositKind::Respond, attempt))
+            .collect();
+        assert_eq!(legacy_respond, vec![6, 7, 4, 5]);
+        assert!(
+            legacy_initiate
+                .iter()
+                .all(|slot| !legacy_respond.contains(slot)),
+            "legacy rotations must stay disjoint"
+        );
+        // Legacy equivalence: attempt 0 is the legacy slot
+        // modulo 4 (Initiate) / that index +4 (Respond).
+        assert_eq!(deposit_slot_for_attempt(6, DepositKind::Initiate, 0), 6 % 4);
+        assert_eq!(
+            deposit_slot_for_attempt(6, DepositKind::Respond, 0),
+            6 % 4 + INBOX_SLOTS_PER_KIND
+        );
+        assert_eq!(deposit_slot_for_attempt(7, DepositKind::Initiate, 0), 3);
+        assert_eq!(deposit_slot_for_attempt(7, DepositKind::Respond, 0), 7);
     }
 
     #[test]
@@ -6627,21 +6762,41 @@ mod tests {
     }
 
     #[test]
-    fn deposit_copies_cover_all_slots_until_healthy() {
-        // Every slot exactly once, starting at the base.
-        assert_eq!(deposit_copy_slots(3), [3, 4, 5, 6, 7, 0, 1, 2]);
-        assert_eq!(deposit_copy_slots(0), [0, 1, 2, 3, 4, 5, 6, 7]);
-        let mut sorted = deposit_copy_slots(6);
+    fn deposit_copies_cover_kind_half_until_healthy() {
+        // Every slot of the kind's half exactly once,
+        // starting at the base; never the other half.
+        assert_eq!(deposit_copy_slots(3, DepositKind::Initiate), [3, 0, 1, 2]);
+        assert_eq!(deposit_copy_slots(0, DepositKind::Initiate), [0, 1, 2, 3]);
+        assert_eq!(deposit_copy_slots(3, DepositKind::Respond), [7, 4, 5, 6]);
+        assert_eq!(deposit_copy_slots(0, DepositKind::Respond), [4, 5, 6, 7]);
+        // Legacy base 6: copies normalise into each half
+        // and stay disjoint across kinds.
+        let legacy_initiate = deposit_copy_slots(6, DepositKind::Initiate);
+        assert_eq!(legacy_initiate, [2, 3, 0, 1]);
+        let legacy_respond = deposit_copy_slots(6, DepositKind::Respond);
+        assert_eq!(legacy_respond, [6, 7, 4, 5]);
+        assert!(
+            legacy_initiate
+                .iter()
+                .all(|slot| !legacy_respond.contains(slot)),
+            "legacy copy slots must stay disjoint"
+        );
+        let mut sorted = legacy_initiate;
         sorted.sort_unstable();
-        assert_eq!(sorted, [0, 1, 2, 3, 4, 5, 6, 7]);
-        // Continue while degraded / stored nowhere, stop at
-        // healthy or after all 8 slots.
+        assert_eq!(sorted, [0, 1, 2, 3]);
+        // Continue while stored nowhere, stop at healthy /
+        // degraded or after all 4 slots of the half.
         assert!(deposit_copy_should_continue(0, 0));
+        assert!(deposit_copy_should_continue(0, 3));
+        assert!(
+            !deposit_copy_should_continue(0, 4),
+            "copy spray capped at the kind's half"
+        );
         assert!(
             !deposit_copy_should_continue(4, 1),
             "degraded copy must not spray slots"
         );
-        assert!(!deposit_copy_should_continue(4, 8));
+        assert!(!deposit_copy_should_continue(4, 4));
         assert!(!deposit_copy_should_continue(5, 1));
         assert!(!deposit_copy_should_continue(20, 1));
     }
@@ -7324,17 +7479,22 @@ mod tests {
     /// freshly sealed payload replaces the persisted keeper
     /// instead of the keeper republishing it.
     /// Keeper-shield wedge heal: that ownership holds only
-    /// for a surfaced peer (`PendingIncoming`/`Accepted`);
-    /// an unsurfaced peer's source is unshielded so the
-    /// poll re-ingests it and the request can surface.
+    /// for a surfaced/settled peer (`PendingIncoming`/
+    /// `Accepted`/`Declined`/`Blocked`); an unsurfaced
+    /// peer's source (`None`/`PendingOutgoing`) is
+    /// unshielded so the poll re-ingests it and the
+    /// request can surface.
     #[test]
     fn pending_sources_own_glare_and_respond_sources_including_confirmed() {
         // Shield surface gate truth table.
         assert!(keeper_shield_surfaced(Some(ContactState::PendingIncoming)));
         assert!(keeper_shield_surfaced(Some(ContactState::Accepted)));
+        // Settled decisions shield: re-ingesting the same
+        // source must not resurrect a declined/blocked peer.
+        assert!(keeper_shield_surfaced(Some(ContactState::Declined)));
+        assert!(keeper_shield_surfaced(Some(ContactState::Blocked)));
+        // Only never-surfaced states stay unshielded.
         assert!(!keeper_shield_surfaced(Some(ContactState::PendingOutgoing)));
-        assert!(!keeper_shield_surfaced(Some(ContactState::Declined)));
-        assert!(!keeper_shield_surfaced(Some(ContactState::Blocked)));
         assert!(!keeper_shield_surfaced(None));
         let respond = |peer: &str, source: &str, confirmed: bool| PendingRespond {
             peer_id: peer.into(),
@@ -7402,6 +7562,70 @@ mod tests {
             Some("unsurfaced-peer")
         );
         assert_eq!(unshielded.len(), 2);
+    }
+
+    /// Processed-wedged heal: a keeper source recorded
+    /// processed while the peer never surfaced (no book
+    /// entry) must re-ingest at poll — the processed skip
+    /// is exempt for unshielded keeper sources. A shielded
+    /// (surfaced/settled) processed source still skips,
+    /// and an unprocessed deposit never skips on this gate.
+    #[test]
+    fn processed_skip_exempts_unshielded_keeper_source() {
+        let respond = PendingRespond {
+            peer_id: "wedged-peer".into(),
+            recipient_fingerprint: "fp".into(),
+            slot: 5,
+            payload_hex: "00".into(),
+            source_deposit_id_hex: "wedged-src".into(),
+            created_millis: 1_000,
+            expires_millis: 1_000 + DEPOSIT_TTL_MILLIS,
+            last_attempt_millis: 0,
+            publish_failures: 0,
+            confirmed_stored: true,
+            last_published_millis: 5_000,
+            publish_attempts: 1,
+            degraded_retry_after_millis: 0,
+        };
+        // No book entry: keeper does not shield.
+        let unshielded = unshielded_keeper_sources(std::slice::from_ref(&respond), &[], |_| {
+            keeper_shield_surfaced(None)
+        });
+        assert_eq!(
+            unshielded.get("wedged-src").map(String::as_str),
+            Some("wedged-peer")
+        );
+        let processed: HashSet<String> = ["wedged-src".to_string()].into_iter().collect();
+        // Processed + unshielded keeper + no entry: the
+        // poll decision is re-ingest, not skip.
+        assert!(!processed_skip_applies(
+            processed.contains("wedged-src"),
+            unshielded.contains_key("wedged-src")
+        ));
+        // Processed + shielded (surfaced/settled): skip.
+        for state in [
+            ContactState::PendingIncoming,
+            ContactState::Accepted,
+            ContactState::Declined,
+            ContactState::Blocked,
+        ] {
+            let shielded_unshielded =
+                unshielded_keeper_sources(std::slice::from_ref(&respond), &[], |_| {
+                    keeper_shield_surfaced(Some(state))
+                });
+            assert!(shielded_unshielded.is_empty(), "{state:?} must shield");
+            assert!(processed_skip_applies(
+                processed.contains("wedged-src"),
+                shielded_unshielded.contains_key("wedged-src")
+            ));
+        }
+        // PendingOutgoing is unsurfaced too: exempt.
+        assert!(!processed_skip_applies(true, true));
+        // Unprocessed never skips on this gate.
+        assert!(!processed_skip_applies(false, false));
+        assert!(!processed_skip_applies(false, true));
+        // Processed non-keeper deposit still skips.
+        assert!(processed_skip_applies(true, false));
     }
 
     /// urgent-rx-falsify-fix P1-4: a prekey rotation / seq

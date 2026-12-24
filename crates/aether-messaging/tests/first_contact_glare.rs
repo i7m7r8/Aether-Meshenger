@@ -69,9 +69,9 @@ use aether_messaging::HandshakeFrame;
 use aether_messaging::contact::{ContactAction, ContactFrame};
 use aether_messaging::first_contact_dht::{
     DEPOSIT_TTL_MILLIS, DepositKind, DepositSeal, FIRST_CONTACT_MAX_SKEW_MILLIS,
-    FirstContactDeposit, FirstContactError, INBOX_SLOTS, SealedDeposit, build_identity_record,
-    inbox_slot, parse_deposit_header, parse_identity_record, seal_initiate_deposit,
-    seal_initiate_deposit_to_identity, seal_respond_deposit, unseal_deposit,
+    FirstContactDeposit, FirstContactError, INBOX_SLOTS, INBOX_SLOTS_PER_KIND, SealedDeposit,
+    build_identity_record, inbox_slot, parse_deposit_header, parse_identity_record,
+    seal_initiate_deposit, seal_initiate_deposit_to_identity, seal_respond_deposit, unseal_deposit,
 };
 use aether_messaging::prekeys::{PrekeyBundle, PrekeyStore, encapsulate_to_bundle};
 use aether_messaging::session::MessagingSession;
@@ -352,12 +352,30 @@ fn glare_both_initiate_winner_back_deposits_initiate_loser_installs_dial_off() {
     // Retry/republish of the back-deposit overwrites the
     // winner's own deterministic inbox slot in the loser's
     // inbox instead of flooding slots.
-    let slot = inbox_slot(&alice.identity.fingerprint(), &bob.identity.fingerprint());
-    assert!(slot < INBOX_SLOTS);
+    let slot = inbox_slot(
+        &alice.identity.fingerprint(),
+        &bob.identity.fingerprint(),
+        DepositKind::Initiate,
+    );
+    // Keeper slot partition 4+4: the Initiate back-deposit
+    // keeper owns the 0..4 half; a Respond keeper to the
+    // same recipient owns 4..8 and can never overwrite it.
+    assert!(slot < INBOX_SLOTS_PER_KIND);
     assert_eq!(
         slot,
-        inbox_slot(&alice.identity.fingerprint(), &bob.identity.fingerprint())
+        inbox_slot(
+            &alice.identity.fingerprint(),
+            &bob.identity.fingerprint(),
+            DepositKind::Initiate
+        )
     );
+    let respond_slot = inbox_slot(
+        &alice.identity.fingerprint(),
+        &bob.identity.fingerprint(),
+        DepositKind::Respond,
+    );
+    assert_eq!(respond_slot, slot + INBOX_SLOTS_PER_KIND);
+    assert!((INBOX_SLOTS_PER_KIND..INBOX_SLOTS).contains(&respond_slot));
 
     // Loser ingests the back-deposit: abandons his pending
     // initiation, installs the responder session dial-off,

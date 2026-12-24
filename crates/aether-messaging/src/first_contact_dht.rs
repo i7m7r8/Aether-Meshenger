@@ -115,6 +115,18 @@ pub const FIRST_CONTACT_EPOCH_MILLIS: u64 = 24 * 60 * 60 * 1000;
 /// so distinct senders spread and one sender's retries overwrite
 /// its own deposit instead of flooding slots.
 pub const INBOX_SLOTS: u8 = 8;
+/// Slots in each kind's half of the inbox: Initiate deposits
+/// own `0..INBOX_SLOTS_PER_KIND`, Respond deposits own
+/// `INBOX_SLOTS_PER_KIND..INBOX_SLOTS`. The partition stops
+/// an Initiate keeper and a Respond keeper addressed to the
+/// same recipient from phase-locking / overwriting each
+/// other in one shared slot (one record per slot): in glare
+/// both keepers republish at keeper cadence and whoever
+/// published last owned the only slot the recipient polled
+/// for that pair. Polling still covers all [`INBOX_SLOTS`]
+/// slots, so deposits from older builds in either half are
+/// still ingested.
+pub const INBOX_SLOTS_PER_KIND: u8 = INBOX_SLOTS / 2;
 /// Deposit lifetime. The sender republishes into the current
 /// epoch while pending; past this the deposit is refused.
 pub const DEPOSIT_TTL_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -1092,24 +1104,35 @@ pub struct SealedDeposit {
     pub expires_millis: u64,
 }
 
-/// Inbox slot for a sender→recipient pair: deterministic, so a
-/// sender's retries/republishes overwrite its own slot and
-/// distinct senders spread across slots. Fingerprints are
-/// canonicalised (trim + lowercase, exactly as
-/// `fingerprint_bytes` parses them for the slot keys)
+/// Inbox slot for a sender→recipient pair and deposit kind:
+/// deterministic, so a sender's retries/republishes overwrite
+/// its own slot and distinct senders spread across slots.
+/// Kinds partition the inbox 4+4 (see
+/// [`INBOX_SLOTS_PER_KIND`]): Initiate lands in `0..4`,
+/// Respond in `4..8`, exactly `INBOX_SLOTS_PER_KIND` above
+/// the same pair's Initiate slot, so the two keepers can
+/// never overwrite each other. The within-half index is the
+/// legacy slot modulo the half size (`hash % 4` equals the
+/// old `hash % 8 % 4`), so a legacy persisted base slot
+/// normalises into its kind's half by `% INBOX_SLOTS_PER_KIND`.
+/// Fingerprints are canonicalised (trim + lowercase, exactly
+/// as `fingerprint_bytes` parses them for the slot keys)
 /// before hashing: a non-canonical spelling from an invite
 /// pin, username claim or membership list must land in the
 /// same slot as the canonical fingerprint, or one sender
 /// phase-locks two slots and its retries stop overwriting
-/// its own deposit. Canonical inputs hash identically to
-/// before, so existing deposits keep their slot.
+/// its own deposit.
 #[must_use]
-pub fn inbox_slot(sender_fingerprint: &str, recipient_fingerprint: &str) -> u8 {
+pub fn inbox_slot(sender_fingerprint: &str, recipient_fingerprint: &str, kind: DepositKind) -> u8 {
     let mut material = Vec::with_capacity(64);
     material.extend_from_slice(sender_fingerprint.trim().to_ascii_lowercase().as_bytes());
     material.extend_from_slice(recipient_fingerprint.trim().to_ascii_lowercase().as_bytes());
     let hash = blake3::derive_key("aether first contact inbox slot v1", &material);
-    hash[0] % INBOX_SLOTS
+    let within_half = hash[0] % INBOX_SLOTS_PER_KIND;
+    match kind {
+        DepositKind::Initiate => within_half,
+        DepositKind::Respond => within_half + INBOX_SLOTS_PER_KIND,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2087,12 +2110,48 @@ mod tests {
     fn inbox_slot_is_deterministic_and_spreads() {
         let a = Identity::generate().fingerprint();
         let b = Identity::generate().fingerprint();
-        assert_eq!(inbox_slot(&a, &b), inbox_slot(&a, &b));
-        assert!(inbox_slot(&a, &b) < INBOX_SLOTS);
+        assert_eq!(
+            inbox_slot(&a, &b, DepositKind::Initiate),
+            inbox_slot(&a, &b, DepositKind::Initiate)
+        );
+        assert!(inbox_slot(&a, &b, DepositKind::Initiate) < INBOX_SLOTS_PER_KIND);
         let slots: std::collections::HashSet<u8> = (0..64)
-            .map(|_| inbox_slot(&Identity::generate().fingerprint(), &b))
+            .map(|_| {
+                inbox_slot(
+                    &Identity::generate().fingerprint(),
+                    &b,
+                    DepositKind::Initiate,
+                )
+            })
             .collect();
         assert!(slots.len() > 1, "senders must spread across slots");
+    }
+
+    #[test]
+    fn inbox_slot_partitions_kinds_disjointly() {
+        // Keeper slot partition 4+4: for every pair the
+        // Initiate slot is in 0..4, the Respond slot is the
+        // same within-half index +4 in 4..8, and the two
+        // halves never overlap — an Initiate keeper and a
+        // Respond keeper to one recipient cannot overwrite
+        // each other. The within-half index is the legacy
+        // `hash % 8` slot modulo 4, so a legacy base slot
+        // normalises by `% INBOX_SLOTS_PER_KIND`.
+        let recipient = Identity::generate().fingerprint();
+        for _ in 0..64 {
+            let sender = Identity::generate().fingerprint();
+            let initiate = inbox_slot(&sender, &recipient, DepositKind::Initiate);
+            let respond = inbox_slot(&sender, &recipient, DepositKind::Respond);
+            assert!(initiate < INBOX_SLOTS_PER_KIND, "initiate {initiate}");
+            assert!(
+                (INBOX_SLOTS_PER_KIND..INBOX_SLOTS).contains(&respond),
+                "respond {respond}"
+            );
+            assert_eq!(respond, initiate + INBOX_SLOTS_PER_KIND);
+            assert_eq!(initiate, respond % INBOX_SLOTS_PER_KIND);
+        }
+        assert_eq!(INBOX_SLOTS_PER_KIND, 4);
+        assert_eq!(INBOX_SLOTS, 8);
     }
 
     /// End-to-end CGNAT first contact with no dial: identity
@@ -2437,11 +2496,13 @@ mod tests {
     fn slice7_inbox_slot_canonicalises_fingerprints() {
         let a = Identity::generate().fingerprint();
         let b = Identity::generate().fingerprint();
-        assert_eq!(
-            inbox_slot(&a, &b),
-            inbox_slot(&a.to_ascii_uppercase(), &format!(" {b} "))
-        );
-        assert_eq!(inbox_slot(&a, &b), inbox_slot(&a, &b));
+        for kind in [DepositKind::Initiate, DepositKind::Respond] {
+            assert_eq!(
+                inbox_slot(&a, &b, kind),
+                inbox_slot(&a.to_ascii_uppercase(), &format!(" {b} "), kind)
+            );
+            assert_eq!(inbox_slot(&a, &b, kind), inbox_slot(&a, &b, kind));
+        }
     }
 
     #[test]
