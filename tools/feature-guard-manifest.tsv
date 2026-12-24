@@ -88,7 +88,7 @@ crates/aether-app/src/emoji_sheet_app.rs	259
 crates/aether-app/src/ephemeral_room_app.rs	590
 crates/aether-app/src/equivocation_import_app.rs	231
 crates/aether-app/src/file_transfer_app.rs	445
-crates/aether-app/src/first_contact_app.rs	3582
+crates/aether-app/src/first_contact_app.rs	4482
 crates/aether-app/src/group_call_app.rs	3881
 crates/aether-app/src/group_dag_app.rs	799
 crates/aether-app/src/group_fork_app.rs	259
