@@ -7295,19 +7295,10 @@ fn peer_is_pending_outgoing(state: &AppState, peer_id: &str) -> bool {
 /// block triggers the discard branch.
 fn peer_may_park_gate_envelope(state: &AppState, peer_id: &str) -> bool {
     use aether_messaging::contact::ContactState;
-    let canonical = state.session.canonical_identity(peer_id);
-    state.contact_book.lock().is_ok_and(|book| {
-        let states = [book.state(peer_id), book.state(&canonical)];
-        !states
-            .iter()
-            .any(|s| matches!(s, Some(ContactState::Declined | ContactState::Blocked)))
-            && states.iter().any(|s| {
-                matches!(
-                    s,
-                    Some(ContactState::PendingOutgoing | ContactState::PendingIncoming)
-                )
-            })
-    })
+    matches!(
+        crate::contact_presence::effective_book_state(state, peer_id),
+        Some(ContactState::PendingOutgoing | ContactState::PendingIncoming)
+    )
 }
 
 /// Park one decrypted message envelope the accepted-contact
@@ -26473,21 +26464,13 @@ async fn replay_parked_gate_envelopes(
     }
     let canonical = state.session.canonical_identity(peer_id);
     let refused = is_blocked(state, peer_id)
-        || state.contact_book.lock().is_ok_and(|book| {
-            matches!(
-                book.state(peer_id),
-                Some(
-                    aether_messaging::contact::ContactState::Declined
-                        | aether_messaging::contact::ContactState::Blocked
-                )
-            ) || matches!(
-                book.state(&canonical),
-                Some(
-                    aether_messaging::contact::ContactState::Declined
-                        | aether_messaging::contact::ContactState::Blocked
-                )
+        || matches!(
+            crate::contact_presence::effective_book_state(state, peer_id),
+            Some(
+                aether_messaging::contact::ContactState::Declined
+                    | aether_messaging::contact::ContactState::Blocked
             )
-        });
+        );
     if !refused && !peer_is_accepted_contact(state, peer_id) {
         return FrameOutcome::Ignored;
     }
