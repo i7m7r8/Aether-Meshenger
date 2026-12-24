@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -89,8 +90,23 @@ public class MultiPickActivity extends Activity {
     private static volatile String pathsJoined = "";
     private static volatile String error = "";
     private static volatile boolean galleryMode;
+    // Camera mode: ACTION_IMAGE_CAPTURE delegated to the
+    // system camera app (no CAMERA permission needed for
+    // the delegate), writing full-size JPEG into
+    // filesDir/camera-capture/<uuid>/ via AetherFileProvider
+    // write grant. Result path is published like a pick.
+    private static volatile boolean cameraMode;
+    private static volatile String capturePath = "";
     private static volatile long requestStartedMillis;
     private static volatile long terminalMillis;
+    // Phase start + last copy progress: lets Rust bound
+    // no-progress phases (create never lands, provider copy
+    // stalls in read()) without bounding how long the user
+    // legitimately browses the picker.
+    private static volatile long phaseStartedMillis;
+    private static volatile long lastProgressMillis;
+    private static final long COPY_STALL_MILLIS = 120_000;
+    private static final long PICKER_OPEN_MAX_MILLIS = 30 * 60_000L;
     // Rust polls every 100 ms, so a terminal result nobody
     // took for this long has no poller left: reclaim it.
     private static final long TERMINAL_STALE_MILLIS = 3_000;
@@ -131,7 +147,18 @@ public class MultiPickActivity extends Activity {
      * reclaimed and replaced instead of refusing every
      * later tap for the life of the process.
      */
-    public static synchronized int request(Activity activity, boolean gallery) {
+    public static int request(Activity activity, boolean gallery) {
+        return requestMode(activity, gallery, false);
+    }
+
+    /** Open the system camera to take one photo. Same
+     *  start codes / poll states as {@link #request}. */
+    public static int requestCamera(Activity activity) {
+        return requestMode(activity, false, true);
+    }
+
+    private static synchronized int requestMode(
+            Activity activity, boolean gallery, boolean camera) {
         long now = System.currentTimeMillis();
         if (ACTIVE.get() && !isStale(now)) {
             return START_ALREADY_OPEN;
@@ -142,7 +169,11 @@ public class MultiPickActivity extends Activity {
         pathsJoined = "";
         error = "";
         galleryMode = gallery;
+        cameraMode = camera;
+        capturePath = "";
         requestStartedMillis = now;
+        phaseStartedMillis = now;
+        lastProgressMillis = now;
         terminalMillis = 0;
         long generation = GENERATION.incrementAndGet();
         // Rust calls this from a worker thread; starting an
@@ -204,12 +235,54 @@ public class MultiPickActivity extends Activity {
         if (phase == PHASE_WAITING_CREATE) {
             return now - requestStartedMillis > CREATE_TIMEOUT_MILLIS;
         }
+        if (phase == PHASE_COPYING) {
+            // Provider read() stalled: no chunk copied for
+            // COPY_STALL_MILLIS. Reclaiming bumps the
+            // generation in request(), so the wedged copy
+            // thread can never publish into the next pick.
+            return now - lastProgressMillis > COPY_STALL_MILLIS;
+        }
+        if (phase == PHASE_PICKER_OPEN) {
+            // Lost-result guard only: far beyond any real
+            // browsing session, so a result the system
+            // never delivers cannot wedge picks forever.
+            return now - phaseStartedMillis > PICKER_OPEN_MAX_MILLIS;
+        }
         return false;
     }
 
     /** Current pick state; terminal states stay until taken. */
     public static int pollState() {
         return state;
+    }
+
+    /** Current lifecycle phase (see PHASE_* constants). */
+    public static int pollPhase() {
+        return phase;
+    }
+
+    /**
+     * Milliseconds since the current phase last made
+     * progress: copy heartbeat while copying, phase age
+     * otherwise. Rust bounds each phase on this.
+     */
+    public static long pollStallMillis() {
+        long since = phase == PHASE_COPYING ? lastProgressMillis : phaseStartedMillis;
+        return Math.max(0, System.currentTimeMillis() - since);
+    }
+
+    /**
+     * Abort the in-flight pick from Rust (stall timeout):
+     * bump the generation so a late launch/copy result is
+     * discarded, and clear ACTIVE so the next pick opens.
+     */
+    public static synchronized void cancelPick() {
+        GENERATION.incrementAndGet();
+        state = STATE_PENDING;
+        phase = PHASE_IDLE;
+        pathsJoined = "";
+        error = "";
+        ACTIVE.set(false);
     }
 
     /**
@@ -271,6 +344,8 @@ public class MultiPickActivity extends Activity {
         if (savedInstanceState != null) {
             launched = savedInstanceState.getBoolean("launched", false);
             galleryMode = savedInstanceState.getBoolean("gallery", galleryMode);
+            cameraMode = savedInstanceState.getBoolean("camera", cameraMode);
+            capturePath = savedInstanceState.getString("capturePath", capturePath);
             pickGeneration = savedInstanceState.getLong("generation", pickGeneration);
         }
         if (!ACTIVE.get() || pickGeneration != GENERATION.get()) {
@@ -312,8 +387,92 @@ public class MultiPickActivity extends Activity {
      * to exactly the URIs the user picked.
      */
     private void launchPicker() {
+        if (cameraMode) {
+            launchCamera();
+            return;
+        }
         candidates = buildCandidates();
         launchCandidate(0);
+    }
+
+    /**
+     * Delegate one full-size photo to the system camera
+     * app. EXTRA_OUTPUT points at our provider so the
+     * JPEG lands in app-private storage (never the shared
+     * gallery); write+read grants ride the intent flags,
+     * the ClipData, and explicit per-package grants (some
+     * OEM camera apps ignore flags alone).
+     */
+    private void launchCamera() {
+        try {
+            String dirName = UUID.randomUUID().toString();
+            File dir = new File(getFilesDir(), "camera-capture/" + dirName);
+            if (!dir.mkdirs() && !dir.isDirectory()) {
+                throw new IOException("could not create the capture directory");
+            }
+            String name = "photo-" + System.currentTimeMillis() + ".jpg";
+            File dest = new File(dir, name);
+            capturePath = dest.getAbsolutePath();
+            Uri uri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(AetherFileProvider.AUTHORITY)
+                    .appendPath("camera-capture")
+                    .appendPath(dirName)
+                    .appendPath(name)
+                    .build();
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            intent.setClipData(ClipData.newRawUri("photo", uri));
+            for (ResolveInfo info : getPackageManager().queryIntentActivities(
+                    intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)) {
+                grantUriPermission(info.activityInfo.packageName, uri,
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            }
+            candidateLaunchedMillis = System.currentTimeMillis();
+            phase = PHASE_PICKER_OPEN;
+            phaseStartedMillis = candidateLaunchedMillis;
+            startActivityForResult(intent, REQUEST_PICK);
+        } catch (ActivityNotFoundException e) {
+            fail("no camera app is available on this device", pickGeneration);
+            finish();
+        } catch (IOException | RuntimeException e) {
+            fail("could not open the camera: " + e.getMessage(), pickGeneration);
+            finish();
+        }
+    }
+
+    /** Camera result: data is usually null with EXTRA_OUTPUT. */
+    private void handleCameraResult(int resultCode) {
+        File file = capturePath.isEmpty() ? null : new File(capturePath);
+        if (resultCode == RESULT_OK && file != null
+                && file.isFile() && file.length() > 0) {
+            synchronized (MultiPickActivity.class) {
+                if (pickGeneration == GENERATION.get()) {
+                    pathsJoined = capturePath;
+                    state = STATE_DONE;
+                    phase = PHASE_TERMINAL;
+                    terminalMillis = System.currentTimeMillis();
+                }
+            }
+        } else if (resultCode == RESULT_OK) {
+            if (file != null) {
+                file.delete();
+            }
+            fail("the camera returned no photo; please try again", pickGeneration);
+        } else {
+            if (file != null) {
+                file.delete();
+                File parent = file.getParentFile();
+                if (parent != null) {
+                    parent.delete();
+                }
+            }
+            publishTerminal(STATE_CANCELLED, pickGeneration);
+        }
+        finish();
     }
 
     /** The fallback chain, best first (see launchPicker). */
@@ -380,6 +539,7 @@ public class MultiPickActivity extends Activity {
                 candidateIndex = i;
                 candidateLaunchedMillis = System.currentTimeMillis();
                 phase = PHASE_PICKER_OPEN;
+                phaseStartedMillis = candidateLaunchedMillis;
                 startActivityForResult(candidates.get(i), REQUEST_PICK);
                 return;
             } catch (ActivityNotFoundException | SecurityException e) {
@@ -430,6 +590,8 @@ public class MultiPickActivity extends Activity {
         super.onSaveInstanceState(outState);
         outState.putBoolean("launched", launched);
         outState.putBoolean("gallery", galleryMode);
+        outState.putBoolean("camera", cameraMode);
+        outState.putString("capturePath", capturePath);
         outState.putLong("generation", pickGeneration);
     }
 
@@ -437,6 +599,10 @@ public class MultiPickActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_PICK) {
+            return;
+        }
+        if (cameraMode) {
+            handleCameraResult(resultCode);
             return;
         }
         if (resultCode != RESULT_OK || data == null) {
@@ -493,6 +659,8 @@ public class MultiPickActivity extends Activity {
         }
         // Copying can be gigabytes; never on the UI thread.
         phase = PHASE_COPYING;
+        phaseStartedMillis = System.currentTimeMillis();
+        lastProgressMillis = phaseStartedMillis;
         long generation = pickGeneration;
         new Thread(() -> copyPicks(pickedUris, generation), "aether-multi-pick-copy").start();
     }
@@ -520,6 +688,7 @@ public class MultiPickActivity extends Activity {
                         int read;
                         while ((read = input.read(buffer)) != -1) {
                             output.write(buffer, 0, read);
+                            lastProgressMillis = System.currentTimeMillis();
                         }
                     }
                 }

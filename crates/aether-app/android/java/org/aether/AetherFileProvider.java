@@ -39,6 +39,7 @@ public class AetherFileProvider extends ContentProvider {
         "media-shared", "media-sent", "downloads", "incoming",
         "outgoing-media", "voice-notes", "video-notes",
         "story-media", "story-cache", "updates", "proof-exports",
+        "camera-capture",
         "whiteboard-exports", "trail-exports", "chat-exports",
         "call-history-exports"
     };
@@ -51,8 +52,19 @@ public class AetherFileProvider extends ContentProvider {
         return true;
     }
 
-    /** Resolve a provider URI to a file, or throw when it is not a readable file under the app files dir. */
     private File fileForUri(Uri uri) throws FileNotFoundException {
+        return fileForUri(uri, false);
+    }
+
+    /**
+     * Resolve a provider URI to a file, or throw when it is
+     * not under the app files dir. {@code forWrite} is the
+     * camera-capture exception: the system camera app
+     * writes one new JPEG under camera-capture/<dir>/, so
+     * the file may not exist yet and parent dirs are
+     * created. Writes anywhere else stay impossible.
+     */
+    private File fileForUri(Uri uri, boolean forWrite) throws FileNotFoundException {
         File base;
         try {
             base = getContext().getFilesDir().getCanonicalFile();
@@ -90,6 +102,18 @@ public class AetherFileProvider extends ContentProvider {
         if (!allowed) {
             throw new FileNotFoundException("file is not in a shareable directory");
         }
+        if (forWrite) {
+            String name = file.getName().toLowerCase(java.util.Locale.ROOT);
+            if (!"camera-capture".equals(top)
+                    || !(name.endsWith(".jpg") || name.endsWith(".jpeg"))) {
+                throw new FileNotFoundException("writes are camera-capture JPEGs only");
+            }
+            File parent = file.getParentFile();
+            if (parent != null && !parent.isDirectory()) {
+                parent.mkdirs();
+            }
+            return file;
+        }
         if (!file.isFile()) {
             throw new FileNotFoundException("file not found: " + uri.getPath());
         }
@@ -98,10 +122,24 @@ public class AetherFileProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (!"r".equals(mode)) {
-            throw new FileNotFoundException("only read access is supported");
+        if ("r".equals(mode)) {
+            return ParcelFileDescriptor.open(
+                    fileForUri(uri), ParcelFileDescriptor.MODE_READ_ONLY);
         }
-        return ParcelFileDescriptor.open(fileForUri(uri), ParcelFileDescriptor.MODE_READ_ONLY);
+        // Camera capture only (enforced in fileForUri):
+        // the delegated camera app writes the JPEG here.
+        if ("w".equals(mode) || "wt".equals(mode) || "rwt".equals(mode)) {
+            return ParcelFileDescriptor.open(fileForUri(uri, true),
+                    ParcelFileDescriptor.MODE_CREATE
+                            | ParcelFileDescriptor.MODE_WRITE_ONLY
+                            | ParcelFileDescriptor.MODE_TRUNCATE);
+        }
+        if ("wa".equals(mode) || "rw".equals(mode)) {
+            return ParcelFileDescriptor.open(fileForUri(uri, true),
+                    ParcelFileDescriptor.MODE_CREATE
+                            | ParcelFileDescriptor.MODE_READ_WRITE);
+        }
+        throw new FileNotFoundException("unsupported mode: " + mode);
     }
 
     @Override
@@ -126,7 +164,14 @@ public class AetherFileProvider extends ContentProvider {
         try {
             file = fileForUri(uri);
         } catch (FileNotFoundException e) {
-            return null;
+            // Camera apps may query the EXTRA_OUTPUT URI
+            // before writing it: answer name/size 0 for a
+            // valid capture path instead of null.
+            try {
+                file = fileForUri(uri, true);
+            } catch (FileNotFoundException notCapture) {
+                return null;
+            }
         }
         MatrixCursor cursor = new MatrixCursor(
                 new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});

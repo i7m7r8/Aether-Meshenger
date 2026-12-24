@@ -5924,6 +5924,13 @@ enum MultiPickStart {
 /// or copying.
 #[cfg(target_os = "android")]
 fn multi_pick_request(gallery: bool) -> MultiPickStart {
+    multi_pick_request_mode(gallery, false)
+}
+
+/// Camera variant: `requestCamera` opens the system
+/// camera app (`ACTION_IMAGE_CAPTURE`) instead of a picker.
+#[cfg(target_os = "android")]
+fn multi_pick_request_mode(gallery: bool, camera: bool) -> MultiPickStart {
     let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
         return MultiPickStart::Unavailable("no Android activity or Java VM".to_string());
     };
@@ -5933,16 +5940,26 @@ fn multi_pick_request(gallery: bool) -> MultiPickStart {
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
         // Safety: same live activity reference as above.
         let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
-        env.call_static_method(
-            class,
-            jni::jni_str!("request"),
-            jni::jni_sig!("(Landroid/app/Activity;Z)I"),
-            &[
-                jni::objects::JValue::Object(activity.as_ref()),
-                jni::objects::JValue::Bool(gallery),
-            ],
-        )?
-        .i()
+        if camera {
+            env.call_static_method(
+                class,
+                jni::jni_str!("requestCamera"),
+                jni::jni_sig!("(Landroid/app/Activity;)I"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .i()
+        } else {
+            env.call_static_method(
+                class,
+                jni::jni_str!("request"),
+                jni::jni_sig!("(Landroid/app/Activity;Z)I"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Bool(gallery),
+                ],
+            )?
+            .i()
+        }
     });
     match outcome {
         // MultiPickActivity.START_STARTED / START_ALREADY_OPEN.
@@ -5992,9 +6009,53 @@ fn multi_pick_take_string(method: &'static jni::strings::JNIStr) -> Option<Strin
     outcome.ok()
 }
 
+/// Phase + stall age of the in-flight multi-pick, for
+/// bounding no-progress phases. `None` when unreachable.
+#[cfg(target_os = "android")]
+fn multi_pick_phase_stall() -> Option<(i32, i64)> {
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| -> jni::errors::Result<(i32, i64)> {
+        // Safety: live activity reference.
+        let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
+        let phase = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("pollPhase"),
+                jni::jni_sig!("()I"),
+                &[],
+            )?
+            .i()?;
+        let stall = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("pollStallMillis"),
+                jni::jni_sig!("()J"),
+                &[],
+            )?
+            .j()?;
+        Ok((phase, stall))
+    })
+    .ok()
+}
+
 /// Acknowledge a cancelled multi-pick, clearing it Java-side.
 #[cfg(target_os = "android")]
 fn multi_pick_take_cancelled() {
+    multi_pick_void(jni::jni_str!("takeCancelled"));
+}
+
+/// Abort a stalled multi-pick: Java bumps its generation
+/// so a late launch/copy result is discarded, and clears
+/// ACTIVE so the next pick can open.
+#[cfg(target_os = "android")]
+fn multi_pick_cancel() {
+    multi_pick_void(jni::jni_str!("cancelPick"));
+}
+
+#[cfg(target_os = "android")]
+fn multi_pick_void(method: &'static jni::strings::JNIStr) {
     let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
         return;
     };
@@ -6002,13 +6063,8 @@ fn multi_pick_take_cancelled() {
     let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         // Safety: live activity reference.
         let class = unsafe { load_app_class(env, activity_raw, "org.aether.MultiPickActivity")? };
-        env.call_static_method(
-            class,
-            jni::jni_str!("takeCancelled"),
-            jni::jni_sig!("()V"),
-            &[],
-        )?
-        .v()?;
+        env.call_static_method(class, method, jni::jni_sig!("()V"), &[])?
+            .v()?;
         Ok(())
     });
 }
@@ -6031,13 +6087,41 @@ fn multi_pick_take_cancelled() {
 /// user cancel, not an error.
 #[cfg(target_os = "android")]
 pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>>, String> {
-    match multi_pick_request(gallery) {
+    multi_pick_blocking(gallery, false)
+}
+
+/// Take one photo with the system camera app
+/// (`ACTION_IMAGE_CAPTURE` via `MultiPickActivity` camera
+/// mode) and block until it returns. The JPEG lands in
+/// app-private `camera-capture/` storage through the
+/// provider write grant — never the shared gallery.
+/// `Ok(None)` = user cancelled in the camera app.
+///
+/// # Errors
+/// Camera already open, no camera app, capture failed, or
+/// the camera closed without answering.
+#[cfg(target_os = "android")]
+pub fn capture_photo_blocking() -> Result<Option<PathBuf>, String> {
+    Ok(multi_pick_blocking(false, true)?.and_then(|paths| paths.into_iter().next()))
+}
+
+#[cfg(target_os = "android")]
+fn multi_pick_blocking(gallery: bool, camera: bool) -> Result<Option<Vec<PathBuf>>, String> {
+    match multi_pick_request_mode(gallery, camera) {
         MultiPickStart::Started => {}
         MultiPickStart::AlreadyOpen => {
-            return Err("the file picker is already open".to_string());
+            return Err(if camera {
+                "the camera is already open".to_string()
+            } else {
+                "the file picker is already open".to_string()
+            });
         }
         MultiPickStart::Unavailable(detail) => {
-            return Err(format!("could not open the file picker: {detail}"));
+            return Err(if camera {
+                format!("could not open the camera: {detail}")
+            } else {
+                format!("could not open the file picker: {detail}")
+            });
         }
     }
     // Consecutive unreachable polls. One transient JNI
@@ -6053,6 +6137,27 @@ pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>
         match multi_pick_state() {
             0 => {
                 unreachable_polls = 0;
+                // Bound no-progress phases, never the
+                // user's browsing: activity create that
+                // never lands (main thread wedged, so the
+                // Java create-timeout posted to its looper
+                // never runs either) 15 s; provider copy
+                // with no chunk copied 120 s; picker-open
+                // only as a 30 min lost-result guard.
+                if let Some((phase, stall_ms)) = multi_pick_phase_stall() {
+                    let limit_ms = match phase {
+                        1 => 15_000,
+                        3 => 120_000,
+                        2 => 30 * 60_000,
+                        _ => i64::MAX,
+                    };
+                    if stall_ms > limit_ms {
+                        multi_pick_cancel();
+                        return Err(
+                            "the file picker stopped responding; please try again".to_string()
+                        );
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             1 => {
@@ -6103,7 +6208,7 @@ pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>
             _ => {
                 unreachable_polls += 1;
                 if unreachable_polls >= 50 {
-                    multi_pick_take_cancelled();
+                    multi_pick_cancel();
                     return Err("the file picker closed without answering".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -6121,6 +6226,16 @@ pub fn pick_multiple_files_blocking(gallery: bool) -> Result<Option<Vec<PathBuf>
 #[cfg(not(target_os = "android"))]
 pub fn pick_multiple_files_blocking(_gallery: bool) -> Result<Option<Vec<PathBuf>>, String> {
     Err("multi-select picker is Android-only".to_string())
+}
+
+/// Desktop: no delegated system camera; Gallery/File
+/// picks are the path there.
+///
+/// # Errors
+/// Always returns an error: photo capture is Android-only.
+#[cfg(not(target_os = "android"))]
+pub fn capture_photo_blocking() -> Result<Option<PathBuf>, String> {
+    Err("photo capture is Android-only".to_string())
 }
 
 /// Android activity entry point.
