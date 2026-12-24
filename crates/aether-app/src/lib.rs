@@ -31152,10 +31152,7 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
                     let result = contact_presence::accept_contact(&state_work, &peer_id)
                         .map_err(|e| e.to_string());
                     if result.is_ok() {
-                        // A first message gate-parked while
-                        // this peer was pending-outgoing
-                        // replays now acceptance landed.
-                        queue_replay_parked_frames(&state_work, &peer_id);
+                        // Parked replay queues in shared accept tail.
                         // slice13: profile to the newly
                         // accepted contact.
                         settings_profile_app::send_profile_to(&state_work, &peer_id);
