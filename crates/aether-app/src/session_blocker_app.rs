@@ -1101,7 +1101,7 @@ pub(crate) fn deposit_stage_shown(
 mod tests {
     use super::*;
 
-    const ALL: [SessionBlocker; 28] = [
+    const ALL: [SessionBlocker; 29] = [
         SessionBlocker::NoCandidate,
         SessionBlocker::IdentityDialFailed,
         SessionBlocker::HandshakeDialFailed,
@@ -1131,6 +1131,7 @@ mod tests {
         SessionBlocker::DepositSuppressed,
         SessionBlocker::DepositUnpublished,
         SessionBlocker::DepositDhtOff,
+        SessionBlocker::DepositReadbackFailed,
     ];
 
     #[test]

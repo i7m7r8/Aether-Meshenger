@@ -79,10 +79,16 @@ pub enum PushEndpoint {
     },
     /// GMS `WebPush` subscription (see `gms`): Play services
     /// registration token plus the keys that authorise a wake
-    /// POST to it. Unlike the other kinds this carries secrets,
-    /// so it is **never** published in the DHT record or an
-    /// invite — [`Self::to_user_data_string`] and
-    /// [`Self::to_invite_segment`] return `None` for it. It only
+    /// POST to it. This carries wake keys, so it is **never**
+    /// published in the public DHT record
+    /// ([`Self::to_user_data_string`] returns `None`). Route A
+    /// (owner-approved 2026-12-24): it MAY ride the owner's
+    /// own invite segment ([`Self::to_invite_segment`]) so a
+    /// first-contact sender can wake a killed phone before
+    /// acceptance — the invite holder gains a wake capability
+    /// (forge/spam wake pings naming any sender), which is
+    /// why the username link strips the push segment and a
+    /// cold username add stays honestly unwakeable. It also
     /// travels inside the encrypted P2P session to accepted
     /// contacts and into the local encrypted contact record
     /// ([`Self::to_contact_string`]).
@@ -454,7 +460,32 @@ impl PushEndpoint {
     /// `to_user_data_string`).
     #[must_use]
     pub fn to_invite_segment(&self) -> Option<String> {
-        self.to_user_data_string()
+        match self {
+            // Route A invite-only GMS wake segment: no
+            // 245-byte DHT cap (an invite is not a TXT
+            // record), same encoding as the contact record.
+            Self::Gms { .. } => self.to_contact_string(),
+            _ => self.to_user_data_string(),
+        }
+    }
+
+    /// Route A first-contact gate: may this endpoint be
+    /// shared with someone who has not accepted us yet?
+    /// UnifiedPush/FCM: yes, any carrier. GMS: **invite
+    /// only** (owner-approved 2026-12-24) — the invite holder
+    /// gains a wake capability for a killed phone, which is
+    /// the point, and can also forge/spam wake pings, which
+    /// is the accepted cost. GMS must still never enter the
+    /// public DHT record or the identity record
+    /// ([`Self::to_user_data_string`] stays `None`), and the
+    /// username link strips the push segment, so a cold
+    /// username add remains honestly unwakeable until the
+    /// peer comes online / shares an invite. This predicate
+    /// answers "invite-shareable"; DHT publication has its
+    /// own stricter encoding gate.
+    #[must_use]
+    pub fn is_first_contact_shareable(&self) -> bool {
+        true
     }
 
     /// Parse an invite push segment (base64url of the compact
@@ -462,7 +493,9 @@ impl PushEndpoint {
     /// segments.
     #[must_use]
     pub fn from_invite_segment(segment: &str) -> Option<Self> {
-        if segment.is_empty() || segment.len() > 400 {
+        // GMS invite segments run ~430 chars (token + keys);
+        // the old 400 cap would reject every real one.
+        if segment.is_empty() || segment.len() > 1024 {
             return None;
         }
         let bytes = URL_SAFE_NO_PAD.decode(segment).ok()?;
@@ -627,9 +660,24 @@ mod tests {
             subscription_public: keys.subscription_public_b64url().unwrap(),
             auth_secret: keys.auth_secret.clone(),
         };
-        // Secrets must never reach the DHT record or an invite.
+        // Wake keys must never reach the public DHT record.
         assert_eq!(endpoint.to_user_data_string(), None);
-        assert_eq!(endpoint.to_invite_segment(), None);
+        // Route A: the owner's invite MAY carry the GMS wake
+        // segment (approved), and it round-trips.
+        let segment = endpoint.to_invite_segment().unwrap();
+        assert_eq!(
+            PushEndpoint::from_invite_segment(&segment).unwrap(),
+            endpoint
+        );
+        assert!(endpoint.is_first_contact_shareable());
+        assert!(PushEndpoint::UnifiedPush { url: UP_URL.into() }.is_first_contact_shareable());
+        assert!(
+            PushEndpoint::Fcm {
+                project_id: FCM_PROJECT.to_string(),
+                token: FCM_TOKEN.into(),
+            }
+            .is_first_contact_shareable()
+        );
         // Contact/session encoding round-trips.
         let encoded = endpoint.to_contact_string().unwrap();
         assert_eq!(PushEndpoint::from_contact_str(&encoded).unwrap(), endpoint);
@@ -664,9 +712,13 @@ mod tests {
             subscription_public: keys.subscription_public_b64url().unwrap(),
             auth_secret: keys.auth_secret.clone(),
         };
-        // Still contact-only, never a public carrier.
+        // Never a public DHT carrier; invite segment is the
+        // owner-approved first-contact wake path.
         assert_eq!(gms.to_user_data_string(), None);
-        assert_eq!(gms.to_invite_segment(), None);
+        assert_eq!(
+            PushEndpoint::from_invite_segment(&gms.to_invite_segment().unwrap()).unwrap(),
+            gms
+        );
         let encoded = gms.to_contact_string().unwrap();
         assert_eq!(PushEndpoint::from_contact_str(&encoded).unwrap(), gms);
         // Path breakers in a GMS token stay refused.

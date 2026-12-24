@@ -388,6 +388,46 @@ public class PushNotifications {
     }
 
     /**
+     * Route A Settings test notification: prove the local
+     * permission/channel/shade path without a second phone.
+     * Posts on the messages channel (the one real messages
+     * use) and returns whether it could actually surface.
+     * This does not prove a push wake arrived.
+     */
+    public static boolean showTestNotification(Context context) {
+        if (context == null) {
+            return false;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(
+                        Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        String channelId = messageChannelId(context);
+        if (!canPost(manager, channelId)) {
+            return false;
+        }
+        boolean bengali = "bn".equals(
+                java.util.Locale.getDefault().getLanguage());
+        Notification notification = new Notification.Builder(context, channelId)
+                .setContentTitle("AetherMesh")
+                .setContentText(bengali
+                        ? "টেস্ট নোটিফিকেশন — স্থানীয় নোটিফিকেশন কাজ করছে। এটি push wake-এর প্রমাণ নয়।"
+                        : "Test notification — local notifications work. This does not prove a push wake.")
+                .setSmallIcon(smallIcon(context))
+                .setAutoCancel(true)
+                .build();
+        try {
+            manager.notify("aether-test-notification", 0xAEE8, notification);
+            return true;
+        } catch (RuntimeException e) {
+            android.util.Log.w("aether-push", "test notification refused", e);
+            return false;
+        }
+    }
+
+    /**
      * Whether the incoming-call channel can still alert as a
      * heads-up / full-screen call. Below IMPORTANCE_HIGH
      * Android will not peek or take over the screen, so a

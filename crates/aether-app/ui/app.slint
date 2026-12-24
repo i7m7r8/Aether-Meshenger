@@ -2252,6 +2252,7 @@ export component AppWindow inherits Window {
     callback mic-meter-toggle(bool);
     callback reg-lock-alphanumeric-changed(bool);
     callback register-push();
+    callback test-notification();
     callback unregister-push();
     callback copy-push-endpoint();
     callback open-notification-settings();
@@ -11479,6 +11480,15 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.copy-push-endpoint(); } clicked => { root.copy-push-endpoint(); } }
                             }
                         }
+                        Rectangle {
+                            height: 44px; background: col-btn; border-radius: 8px;
+                            Text { text: S.test-notification; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
+                                accessible-role: button;
+                                accessible-label: S.test-notification;
+                                accessible-action-default => { root.test-notification(); } clicked => { root.test-notification(); } }
+                        }
+                        Text { text: S.test-notification-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         // --- Notification profiles (Signal) ---
                         Text { text: S.notif-profiles; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; }
                         HorizontalLayout {

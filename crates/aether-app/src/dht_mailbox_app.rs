@@ -985,6 +985,13 @@ async fn publish_queued_inner(
                 "DHT discovery off"
             }
         );
+        // Route A: DHT off must not mean no wake. The queued
+        // message still exists; pinging the recipient's
+        // GMS/UP endpoint lets their app re-dial and pull it
+        // live. Blocked peers are never woken.
+        if !is_blocked(state, peer_id) {
+            wake_recipient(state, peer_id);
+        }
         return false;
     }
     let direct = state
@@ -1008,6 +1015,11 @@ async fn publish_queued_inner(
             "dht mailbox deposit {} for {peer_id} waiting: no secure session yet",
             message.id
         );
+        // Route A: no session = no deposit, but a held
+        // endpoint (invite/DHT UnifiedPush, or GMS from an
+        // earlier acceptance) can still wake the peer so the
+        // handshake/heal runs now instead of on cadence.
+        wake_recipient(state, peer_id);
         return false;
     };
     let now = now_millis();
@@ -1059,7 +1071,13 @@ async fn publish_queued_inner(
             (MailboxPayloadKind::Envelope, payload, None)
         }
         MediaDeposit::Source(source) => (MailboxPayloadKind::MediaBytes, Vec::new(), Some(*source)),
-        MediaDeposit::Unavailable => return false,
+        MediaDeposit::Unavailable => {
+            // Route A: media bytes unavailable locally must
+            // not silence the wake; the recipient coming
+            // online is what lets the live media path run.
+            wake_recipient(state, peer_id);
+            return false;
+        }
     };
     let epoch = mailbox_epoch(now);
     // Republish never extends the promised expiry.
@@ -1083,6 +1101,8 @@ async fn publish_queued_inner(
                     "dht mailbox deposit {} for {peer_id} not started: rendezvous DHT client unavailable",
                     message.id
                 );
+                // Route A: wake independent of the deposit.
+                wake_recipient(state, peer_id);
                 return false;
             }
         }
@@ -1174,10 +1194,14 @@ async fn publish_queued_inner(
                 "dht mailbox publish for {} stored nowhere (min stored_at {})",
                 message.id, receipt.min_stored_at
             );
+            // Route A: deposit failed, wake anyway — the
+            // recipient online is the other delivery path.
+            wake_recipient(state, peer_id);
             false
         }
         Err(e) => {
             warn!("dht mailbox publish failed for {}: {e}", message.id);
+            wake_recipient(state, peer_id);
             false
         }
     }
@@ -3505,6 +3529,12 @@ async fn deposit_contact_frame_async(
             );
             queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
         }
+        // Route A: contact frame queued with DHT off still
+        // wakes the peer (invite/DHT endpoint) so the live
+        // request path can run.
+        if heal {
+            wake_recipient(state, peer_id);
+        }
         return false;
     }
     if !state.session.has_session(peer_id) {
@@ -3518,6 +3548,9 @@ async fn deposit_contact_frame_async(
         queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
         if heal {
             trigger_first_contact_heal(state, peer_id, now, true);
+            // Route A: wake at queue time, not only after a
+            // deposit lands.
+            wake_recipient(state, peer_id);
         }
         return false;
     }
@@ -3648,6 +3681,7 @@ async fn deposit_contact_frame_async(
             "dht mailbox contact deposit {message_id} for {peer_id} queued: rendezvous DHT client unavailable"
         );
         queue_pending_contact_deposit(state, message_id, peer_id, payload, now);
+        wake_recipient(state, peer_id);
         return false;
     };
     let queued_payload = payload.clone();
@@ -3685,6 +3719,8 @@ async fn deposit_contact_frame_async(
         if heal {
             trigger_first_contact_heal(state, peer_id, now, true);
         }
+        // Route A: undeposited contact frame still wakes.
+        wake_recipient(state, peer_id);
     }
     registered
 }

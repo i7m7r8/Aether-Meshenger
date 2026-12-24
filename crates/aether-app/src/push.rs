@@ -94,6 +94,22 @@ pub enum PushEvent {
         /// choice, not a silent switch.
         use_distributor: Option<String>,
     },
+    /// Firebase SDK minted an FCM token (only when
+    /// `assets/firebase.properties` is present AND the SDK
+    /// was dex-injected at CI time; the stub never
+    /// fabricates one).
+    FcmToken {
+        /// Firebase project id from the config.
+        project_id: String,
+        /// FCM registration token.
+        token: String,
+    },
+    /// Firebase stub reported why no token exists
+    /// (not-configured / SDK absent / init failed).
+    FcmError {
+        /// Short machine-readable reason code.
+        error: String,
+    },
     /// Play services issued our GMS `WebPush` token
     /// (`GmsPushReceiver` REGISTRATION answer).
     GmsToken {
@@ -666,6 +682,12 @@ async fn push_registration_supervisor(state: &Arc<AppState>) {
             // periodically after, so a rotated token heals).
             if notifications_enabled(state) {
                 ensure_gms_registered(state);
+                // Route A Firebase stub: inert without config
+                // + SDK; with both, retries until a token is
+                // stored, then stops asking.
+                if !state.push.fcm_registered() {
+                    ensure_firebase_registered(state);
+                }
             }
             let delay = supervisor_sleep_secs(
                 notifications_enabled(state),
@@ -760,7 +782,61 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
 pub fn register_push_now(state: &Arc<AppState>) {
     ensure_push_registered(state);
     #[cfg(target_os = "android")]
-    ensure_gms_registered(state);
+    {
+        ensure_gms_registered(state);
+        // Route A: config-conditional Firebase stub. Absent
+        // assets/firebase.properties (the shipped state) this
+        // is inert and logs why; present config + dex-injected
+        // SDK manual-inits and the token arrives as
+        // PushEvent::FcmToken. Never a fabricated token.
+        ensure_firebase_registered(state);
+    }
+}
+
+/// Ask the Java Firebase stub to manual-init if configured.
+/// Returns its status code for diagnostics
+/// (`not-configured` / `configured-no-sdk` / `init-started`
+/// / `unavailable`).
+#[cfg(target_os = "android")]
+fn ensure_firebase_registered(state: &Arc<AppState>) {
+    if !notifications_enabled(state) {
+        return;
+    }
+    let status = call_firebase_stub_status();
+    info!("push: Firebase FCM stub status: {status}");
+}
+
+/// JNI: `FirebasePushService.tryManualInit(Context) -> String`.
+#[cfg(target_os = "android")]
+fn call_firebase_stub_status() -> String {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<String> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class =
+                crate::android::load_app_class_current(env, "org.aether.FirebasePushService")?;
+            let result = env
+                .call_static_method(
+                    class,
+                    jni::jni_str!("tryManualInit"),
+                    jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
+                    &[jni::objects::JValue::Object(activity.as_ref())],
+                )?
+                .l()?;
+            let text = jni::objects::JString::from(result);
+            Ok(text.try_to_string(env).unwrap_or_default())
+        })
+    }) else {
+        return "unavailable".to_string();
+    };
+    match outcome {
+        Ok(status) if !status.is_empty() => status,
+        Ok(_) => "unavailable".to_string(),
+        Err(error) => {
+            warn!("push: FirebasePushService.tryManualInit failed: {error}");
+            "unavailable".to_string()
+        }
+    }
 }
 
 /// Auto-register with Google Play services (GMS `WebPush`, see
@@ -1071,6 +1147,9 @@ pub fn apply_notifications_setting(state: &Arc<AppState>) {
         if let Err(e) = state_clone.push.clear_gms_registration() {
             warn!("push: could not clear the GMS registration: {e}");
         }
+        if let Err(e) = state_clone.push.clear_fcm_registration() {
+            warn!("push: could not clear the FCM registration: {e}");
+        }
         if let Err(e) = state_clone.push.clear_unifiedpush_registration() {
             warn!("push: could not clear the push registration: {e}");
         }
@@ -1090,6 +1169,42 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
     // permission on the receiver, and the payload still has to
     // decrypt under our subscription keys).
     match event {
+        PushEvent::FcmToken { project_id, token } => {
+            if !notifications_enabled(state) {
+                info!("push: ignoring FCM token while notifications are off");
+                return;
+            }
+            match state.push.set_fcm_token(&project_id, &token) {
+                Ok(endpoint) => {
+                    info!(
+                        "push: registered with Firebase FCM ({})",
+                        endpoint.describe()
+                    );
+                    // Publish like any public endpoint; UP
+                    // still wins our_endpoint() when present.
+                    if let Some(published) = our_push_endpoint(state) {
+                        let state_clone = state.clone();
+                        state.runtime.spawn(async move {
+                            let _ = state_clone
+                                .node_tx
+                                .send(NodeRequest::PublishPush {
+                                    endpoint: Some(published),
+                                })
+                                .await;
+                        });
+                    }
+                }
+                Err(e) => warn!("push: FCM token unusable, not storing it: {e}"),
+            }
+            return;
+        }
+        PushEvent::FcmError { error } => {
+            // Expected steady state in shipped builds
+            // (not-configured / configured-no-sdk): log once
+            // per Register tap, never alarm, never fake.
+            info!("push: Firebase FCM unavailable: {error}");
+            return;
+        }
         PushEvent::GmsToken { token } => {
             // slice6: a REGISTRATION answer racing the
             // notifications-off unregister must not resurrect
@@ -1203,7 +1318,11 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
         | PushEvent::Unregistered { token }
         | PushEvent::TempUnavailable { token, .. } => token.clone(),
         // Handled in `handle_push_event` before this point.
-        PushEvent::GmsToken { .. } | PushEvent::GmsError { .. } | PushEvent::GmsMessage { .. } => {
+        PushEvent::GmsToken { .. }
+        | PushEvent::GmsError { .. }
+        | PushEvent::GmsMessage { .. }
+        | PushEvent::FcmToken { .. }
+        | PushEvent::FcmError { .. } => {
             return;
         }
     };
@@ -2376,6 +2495,123 @@ pub fn our_gms_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
     state.push.our_gms_endpoint()
 }
 
+/// Route A: wake-ping peers NOW because a message / group
+/// copy / media copy just queued for them — independent of
+/// whether any DHT deposit succeeds, is possible (DHT off,
+/// no session, slots full), or even exists. The woken app
+/// burst-polls and re-dials, so a queued copy can still be
+/// pulled live; when the deposit does land, the recipient is
+/// already awake to fetch it. Fire-and-forget, deduped,
+/// never ourselves, never a blocked peer; the push manager
+/// throttles per peer and a missing/FCM-only endpoint is an
+/// honest no-op. Safe from any thread (spawns on the app
+/// runtime via the weak self-reference).
+pub fn wake_peers_now(state: &AppState, peer_ids: &[String]) {
+    let mut targets: Vec<String> = Vec::new();
+    for peer_id in peer_ids {
+        if peer_id != &state.local_peer_id
+            && !targets.contains(peer_id)
+            && !crate::is_blocked(state, peer_id)
+        {
+            targets.push(peer_id.clone());
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let Some(state) = state.arc_self() else {
+        warn!("push: wake-now skipped, app state has no owning Arc");
+        return;
+    };
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        for peer_id in &targets {
+            match state.push.wake_peer(peer_id, &state.local_peer_id).await {
+                aether_push::WakeOutcome::Pinged => {
+                    info!("push: queue-event wake ping sent to {peer_id}");
+                }
+                aether_push::WakeOutcome::Failed(e) => {
+                    warn!("push: queue-event wake ping to {peer_id} failed: {e}");
+                }
+                // NoEndpoint / Throttled / FcmNeedsCredentials:
+                // expected steady states, not errors.
+                _ => {}
+            }
+        }
+    });
+}
+
+/// Our endpoint for our own invite (Route A): GMS wake
+/// capability first (killed-phone first-contact wake,
+/// owner-approved), else the public UnifiedPush/FCM
+/// endpoint. Invite carrier only — DHT publication must
+/// use [`our_push_endpoint`], which cannot encode GMS.
+#[must_use]
+pub fn our_invite_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
+    state.push.first_contact_shareable_endpoint()
+}
+
+/// Pure: replace (or add) the `;push=` segment of an invite
+/// with `segment`, preserving every other segment (`;pk1=`
+/// etc.) and their order. `None` removes the segment. The
+/// startup invite goes stale when the GMS token arrives or
+/// rotates after it was built; copy/show refresh through
+/// this so a shared invite never carries a dead wake
+/// capability. Invites without a fingerprint section are
+/// returned unchanged (push hangs off that section).
+#[must_use]
+pub fn with_invite_push_segment(invite: &str, segment: Option<&str>) -> String {
+    if !invite.contains("?fp=") && !invite.contains('#') {
+        return invite.to_string();
+    }
+    let mut parts = invite.split(';');
+    let Some(head) = parts.next() else {
+        return invite.to_string();
+    };
+    let mut out = head.to_string();
+    let mut placed = false;
+    for part in parts {
+        if part.starts_with("push=") {
+            if !placed {
+                if let Some(segment) = segment {
+                    out.push_str(";push=");
+                    out.push_str(segment);
+                }
+                placed = true;
+            }
+            // Drop duplicate push segments: first wins in the
+            // parser, so keeping later ones only misleads.
+            continue;
+        }
+        out.push(';');
+        out.push_str(part);
+    }
+    if !placed {
+        if let Some(segment) = segment {
+            out.push_str(";push=");
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
+/// Pure: strip the `;push=` segment (username link: the
+/// link is publicly shareable, the GMS wake capability in
+/// the invite must not leak through it; a cold username
+/// add stays honestly unwakeable).
+#[must_use]
+pub fn strip_invite_push_segment(invite: &str) -> String {
+    with_invite_push_segment(invite, None)
+}
+
+/// Refresh an own-invite string's push segment from the
+/// current registration (copy/show time).
+#[must_use]
+pub fn refresh_own_invite(state: &AppState, invite: &str) -> String {
+    let segment = our_invite_push_endpoint(state).and_then(|endpoint| endpoint.to_invite_segment());
+    with_invite_push_segment(invite, segment.as_deref())
+}
+
 /// slice6: last GMS registration error for the visible
 /// diagnostics line (cleared on a stored token). Process-local:
 /// a restart re-registers and re-learns it if it persists.
@@ -2405,69 +2641,86 @@ fn fcm_token_status_line(
     bn: bool,
     notifications_on: bool,
     android: bool,
-    endpoint_description: Option<&str>,
+    gms_description: Option<&str>,
+    fcm_description: Option<&str>,
     last_error: Option<&str>,
 ) -> String {
-    if let Some(description) = endpoint_description {
-        // A stored token can briefly outlive the toggle (the
-        // unregister clear is async): say so instead of
-        // claiming none is held.
+    // Route A honesty: Firebase FCM and Google GMS WebPush
+    // are different paths. The old row labelled the GMS
+    // token "FCM token: registered", implying a Firebase
+    // registration that never existed. Both are named, in
+    // every state, EN/BN.
+    let fcm = match (bn, fcm_description) {
+        (true, Some(description)) => {
+            format!("Firebase FCM: টোকেন নিবন্ধিত ({description})।")
+        }
+        (false, Some(description)) => {
+            format!("Firebase FCM: token registered ({description}).")
+        }
+        (true, None) => "Firebase FCM: কনফিগ আছে (aethermesh-938a2) কিন্তু Firebase SDK APK-তে নেই (cargo-apk2 AAR প্যাকেজ করতে পারে না; CI dex injection বাকি) — তাই এখনো FCM টোকেন নেই।"
+            .to_string(),
+        (false, None) => "Firebase FCM: config packaged (aethermesh-938a2) but Firebase SDK not in APK (cargo-apk2 cannot package the AAR; CI dex injection pending) — no FCM token yet."
+            .to_string(),
+    };
+    let gms = if let Some(description) = gms_description {
         if !notifications_on {
-            return if bn {
+            if bn {
                 format!(
-                    "FCM token: নিবন্ধিত ({description}) কিন্তু নোটিফিকেশন বন্ধ — ব্যবহার হবে না, মুছে ফেলা হচ্ছে।"
+                    "Google GMS WebPush: নিবন্ধিত ({description}) কিন্তু নোটিফিকেশন বন্ধ — ব্যবহার হবে না, মুছে ফেলা হচ্ছে।"
                 )
             } else {
                 format!(
-                    "FCM token: registered ({description}) but notifications are off — not used, being cleared."
+                    "Google GMS WebPush: registered ({description}) but notifications are off — not used, being cleared."
                 )
-            };
+            }
+        } else if bn {
+            format!("Google GMS WebPush: নিবন্ধিত — {description}; শুধু গৃহীত যোগাযোগদের সঙ্গে শেয়ার হয়।")
+        } else {
+            format!(
+                "Google GMS WebPush: registered — {description}; shared only with accepted contacts."
+            )
         }
-        return if bn {
-            format!("FCM token: নিবন্ধিত — {description}; শুধু গৃহীত যোগাযোগদের সঙ্গে শেয়ার হয়।")
+    } else if !notifications_on {
+        if bn {
+            "Google GMS WebPush: নেই — নোটিফিকেশন বন্ধ, তাই Google-এ নিবন্ধন হয়নি।".to_string()
         } else {
-            format!("FCM token: registered — {description}; shared only with accepted contacts.")
-        };
-    }
-    if !notifications_on {
-        return if bn {
-            "FCM token: নেই — নোটিফিকেশন বন্ধ, তাই Google-এ নিবন্ধন হয়নি।".to_string()
-        } else {
-            "FCM token: none — notifications are off, so no Google registration is held."
-                .to_string()
-        };
-    }
-    if !android {
-        return if bn {
-            "FCM token: এই ডেস্কটপ বিল্ডে নেই — শুধু স্থানীয় নোটিফিকেশন দেখায়।".to_string()
-        } else {
-            "FCM token: unavailable on desktop — local notifications only.".to_string()
-        };
-    }
-    let error = last_error
-        .map(|error| {
-            error
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(120)
-                .collect::<String>()
-        })
-        .filter(|error| !error.trim().is_empty());
-    match (bn, error) {
-        (true, Some(error)) => format!(
-            "FCM token: এখনো পাওয়া যায়নি — শেষ Google ত্রুটি: {error} (নিজে নিজেই আবার চেষ্টা হচ্ছে; এখনই চেষ্টা করতে Register push ট্যাপ করুন)।"
-        ),
-        (false, Some(error)) => format!(
-            "FCM token: not received yet — last Google error: {error} (retrying automatically; tap Register push to retry now)."
-        ),
-        (true, None) => {
-            "FCM token: এখনো পাওয়া যায়নি — Google Play services-এ নিজে নিজেই নিবন্ধন হচ্ছে।".to_string()
-        }
-        (false, None) => {
-            "FCM token: not received yet — registering automatically with Google Play services."
+            "Google GMS WebPush: none — notifications are off, so no Google registration is held."
                 .to_string()
         }
-    }
+    } else if !android {
+        if bn {
+            "Google GMS WebPush: এই ডেস্কটপ বিল্ডে নেই — শুধু স্থানীয় নোটিফিকেশন দেখায়।".to_string()
+        } else {
+            "Google GMS WebPush: unavailable on desktop — local notifications only.".to_string()
+        }
+    } else {
+        let error = last_error
+            .map(|error| {
+                error
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|error| !error.trim().is_empty());
+        match (bn, error) {
+            (true, Some(error)) => format!(
+                "Google GMS WebPush: এখনো পাওয়া যায়নি — শেষ Google ত্রুটি: {error} (নিজে নিজেই আবার চেষ্টা হচ্ছে; এখনই চেষ্টা করতে Register push ট্যাপ করুন)।"
+            ),
+            (false, Some(error)) => format!(
+                "Google GMS WebPush: not received yet — last Google error: {error} (retrying automatically; tap Register push to retry now)."
+            ),
+            (true, None) => {
+                "Google GMS WebPush: এখনো পাওয়া যায়নি — Google Play services-এ নিজে নিজেই নিবন্ধন হচ্ছে।"
+                    .to_string()
+            }
+            (false, None) => {
+                "Google GMS WebPush: not received yet — registering automatically with Google Play services."
+                    .to_string()
+            }
+        }
+    };
+    format!("{fcm} {gms}")
 }
 
 /// extra4: the FCM-token status line for the Settings row
@@ -2477,13 +2730,18 @@ fn fcm_token_status_line(
 /// only the 8-character prefix from `describe()`.
 #[must_use]
 pub fn fcm_token_status_text(state: &AppState) -> String {
-    let description = our_gms_push_endpoint(state).map(|endpoint| endpoint.describe());
+    let gms_description = our_gms_push_endpoint(state).map(|endpoint| endpoint.describe());
+    let fcm_description = state
+        .push
+        .our_fcm_endpoint()
+        .map(|endpoint| endpoint.describe());
     let last_error = LAST_GMS_ERROR.lock().ok().and_then(|guard| guard.clone());
     fcm_token_status_line(
         crate::is_bn(state),
         notifications_enabled(state),
         cfg!(target_os = "android"),
-        description.as_deref(),
+        gms_description.as_deref(),
+        fcm_description.as_deref(),
         last_error.as_deref(),
     )
 }
@@ -2501,12 +2759,43 @@ pub fn push_status_text(state: &AppState) -> String {
     // user (and a screenshot) distinguish "registered" from
     // "actually wakeable / actually pinged".
     let base = if notifications_enabled(state) {
+        // Route A diagnostics, EN/BN: own UnifiedPush
+        // endpoint, Android notification permission, peer
+        // endpoints held by kind, and the last wake attempt
+        // (or its absence) — counts/codes/host only, never a
+        // token, full URL, or peer id.
+        let bn = crate::is_bn(state);
         let (gms, unified, fcm) = state.push.peer_endpoint_counts();
-        let mut diag = format!(
-            "Diagnostics: contact wake endpoints held — Google {gms}, UnifiedPush {unified}, FCM-project {fcm}."
-        );
-        if let Some(wake) = state.push.last_wake_summary() {
-            let _ = write!(&mut diag, " {wake}.");
+        let own_up = our_push_endpoint(state).map(|endpoint| endpoint.describe());
+        let permission = android_notifications_allowed();
+        let mut diag = if bn {
+            format!(
+                "ডায়াগনস্টিক: নিজের UnifiedPush এন্ডপয়েন্ট — {}; Android নোটিফিকেশন অনুমতি — {}; যোগাযোগের wake এন্ডপয়েন্ট — Google GMS {gms}, UnifiedPush {unified}, Firebase FCM {fcm}।",
+                own_up.as_deref().unwrap_or("এখনো নেই"),
+                if permission {
+                    "দেওয়া আছে"
+                } else {
+                    "বন্ধ"
+                },
+            )
+        } else {
+            format!(
+                "Diagnostics: own UnifiedPush endpoint — {}; Android notification permission — {}; contact wake endpoints held — Google GMS {gms}, UnifiedPush {unified}, Firebase FCM {fcm}.",
+                own_up.as_deref().unwrap_or("none yet"),
+                if permission { "granted" } else { "off" },
+            )
+        };
+        match state.push.last_wake_summary() {
+            Some(wake) => {
+                let _ = write!(&mut diag, " {wake}.");
+            }
+            None => {
+                diag.push_str(if bn {
+                    " এখনো কোনো wake চেষ্টা হয়নি।"
+                } else {
+                    " No wake attempted yet."
+                });
+            }
         }
         if let Ok(guard) = LAST_GMS_ERROR.lock()
             && let Some(error) = guard.as_deref()
@@ -2583,6 +2872,44 @@ pub fn push_status_text(state: &AppState) -> String {
         );
     }
     base
+}
+
+/// Route A: post a local test notification now (Settings
+/// button), so the user can prove the permission/channel/
+/// shade path works without a second phone. This tests the
+/// local notification surface only — it does not prove a
+/// push wake arrived, and the status text says so. Returns
+/// whether Android/the desktop backend accepted the post.
+#[must_use]
+pub fn send_test_notification(state: &AppState) -> bool {
+    if !notifications_enabled(state) {
+        return false;
+    }
+    #[cfg(target_os = "android")]
+    {
+        android_push_bool("showTestNotification")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        platform_notifier().notify_request(&NotificationRequest {
+            kind: NotificationKind::Message,
+            title: "AetherMesh".to_string(),
+            body: crate::tr(
+                state,
+                "Test notification — local notifications work. This does not prove a push wake.",
+                "টেস্ট নোটিফিকেশন — স্থানীয় নোটিফিকেশন কাজ করছে। এটি push wake-এর প্রমাণ নয়।",
+            )
+            .to_string(),
+            conversation_id: "aether-test-notification".to_string(),
+            peer_id: String::new(),
+            sender_name: "AetherMesh".to_string(),
+            is_group: false,
+            unread_count: 1,
+            allow_reply: false,
+            silent_update: false,
+            labels: NotificationLabels::default(),
+        })
+    }
 }
 
 /// Whether Settings should offer the system notification
@@ -2686,6 +3013,7 @@ fn android_push_bool_or(method: &str, fallback: bool) -> bool {
         "contactRequestChannelCanAlert" => call_bool!("contactRequestChannelCanAlert"),
         "openNotificationSettings" => call_bool!("openNotificationSettings"),
         "openFullScreenIntentSettings" => call_bool!("openFullScreenIntentSettings"),
+        "showTestNotification" => call_bool!("showTestNotification"),
         _ => return fallback,
     };
     outcome.and_then(Result::ok).unwrap_or(fallback)
@@ -3432,6 +3760,31 @@ pub fn register_push_natives() {
         unsafe {
             env.register_native_methods(gms_class, &gms_methods)?;
         }
+        // Firebase stub natives (token / error). Registered
+        // unconditionally: the stub class always exists, it
+        // just stays inert without config + SDK.
+        let fcm_class =
+            crate::android::load_app_class_current(env, "org.aether.FirebasePushService")?;
+        // Safety: signatures match the Java declarations exactly.
+        let fcm_methods = [
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnFcmToken"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    fcm_token_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnFcmError"),
+                    jni::jni_str!("(Ljava/lang/String;)V"),
+                    fcm_error_native as *mut std::ffi::c_void,
+                )
+            },
+        ];
+        unsafe {
+            env.register_native_methods(fcm_class, &fcm_methods)?;
+        }
         Ok(())
     });
     if let Err(error) = outcome {
@@ -3629,6 +3982,49 @@ extern "system" fn gms_message_native(
         env.with_env(|env| -> jni::errors::Result<()> {
             let bytes = env.convert_byte_array(&bytes)?;
             forward_push_event(PushEvent::GmsMessage { bytes });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
+}
+
+/// Native callback for
+/// `FirebasePushService.nativeOnFcmToken(String, String)`.
+#[cfg(target_os = "android")]
+extern "system" fn fcm_token_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    project_id: jni::objects::JString<'_>,
+    token: jni::objects::JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let (Some(project_id), Some(token)) =
+                (java_string(env, project_id), java_string(env, token))
+            else {
+                return Ok(());
+            };
+            forward_push_event(PushEvent::FcmToken { project_id, token });
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }));
+}
+
+/// Native callback for
+/// `FirebasePushService.nativeOnFcmError(String)`.
+#[cfg(target_os = "android")]
+extern "system" fn fcm_error_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    error: jni::objects::JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let Some(error) = java_string(env, error) else {
+                return Ok(());
+            };
+            forward_push_event(PushEvent::FcmError { error });
             Ok(())
         })
         .resolve::<jni::errors::LogErrorAndDefault>();
@@ -5862,56 +6258,104 @@ mod tests {
     }
 
     #[test]
+    fn invite_push_segment_refresh_and_strip() {
+        let invite = "aether2:abcd?fp=ff;push=old;pk1=bundle";
+        assert_eq!(
+            with_invite_push_segment(invite, Some("new")),
+            "aether2:abcd?fp=ff;push=new;pk1=bundle"
+        );
+        assert_eq!(
+            strip_invite_push_segment(invite),
+            "aether2:abcd?fp=ff;pk1=bundle"
+        );
+        assert_eq!(
+            with_invite_push_segment("aether2:abcd?fp=ff", Some("seg")),
+            "aether2:abcd?fp=ff;push=seg"
+        );
+        // Duplicate push segments collapse to the fresh one.
+        assert_eq!(
+            with_invite_push_segment("aether2:abcd?fp=ff;push=a;push=b", Some("c")),
+            "aether2:abcd?fp=ff;push=c"
+        );
+        // No fingerprint section: unchanged.
+        assert_eq!(with_invite_push_segment("abcd", Some("seg")), "abcd");
+    }
+
+    #[test]
     fn fcm_token_status_line_covers_every_state_visibly() {
-        // extra4: every state is a non-empty, labelled line —
-        // absence of a token is shown, never implied by a
-        // missing row.
+        // Route A: Firebase FCM and GMS WebPush are named
+        // separately in every state; "not configured" is
+        // explicit, never implied by a missing row, and a
+        // GMS token is never labelled an FCM token.
         let registered = fcm_token_status_line(
             false,
             true,
             true,
             Some("GMS (Play services) token abcd1234…"),
             None,
+            None,
         );
         assert!(
-            registered.starts_with("FCM token: registered"),
+            registered.contains("Firebase SDK not in APK"),
+            "{registered}"
+        );
+        assert!(
+            registered.contains("Google GMS WebPush: registered"),
             "{registered}"
         );
         assert!(registered.contains("abcd1234…"), "{registered}");
-        // Stored token + notifications off: honest, not "none".
+        assert!(
+            !registered.contains("FCM token: registered"),
+            "{registered}"
+        );
+        // A real Firebase token (config + SDK build) shows as such.
+        let fcm = fcm_token_status_line(
+            false,
+            true,
+            true,
+            None,
+            Some("FCM project aether-demo token abcd1234…"),
+            None,
+        );
+        assert!(fcm.contains("Firebase FCM: token registered"), "{fcm}");
+        // Stored GMS token + notifications off: honest, not "none".
         let off_with_token = fcm_token_status_line(
             false,
             false,
             true,
             Some("GMS (Play services) token abcd1234…"),
             None,
+            None,
         );
         assert!(
             off_with_token.contains("notifications are off"),
             "{off_with_token}"
         );
-        let off = fcm_token_status_line(false, false, true, None, None);
-        assert!(off.starts_with("FCM token: none"), "{off}");
-        let waiting = fcm_token_status_line(false, true, true, None, None);
+        let off = fcm_token_status_line(false, false, true, None, None, None);
+        assert!(off.contains("GMS WebPush: none"), "{off}");
+        let waiting = fcm_token_status_line(false, true, true, None, None, None);
         assert!(waiting.contains("not received yet"), "{waiting}");
-        let failed = fcm_token_status_line(false, true, true, None, Some("SERVICE_NOT_AVAILABLE"));
+        let failed =
+            fcm_token_status_line(false, true, true, None, None, Some("SERVICE_NOT_AVAILABLE"));
         assert!(failed.contains("SERVICE_NOT_AVAILABLE"), "{failed}");
         assert!(failed.contains("Register push"), "{failed}");
-        // Desktop never registers with Play services: the row
-        // must not promise automatic registration there.
-        let desktop = fcm_token_status_line(false, true, false, None, None);
+        // Desktop never registers with Play services.
+        let desktop = fcm_token_status_line(false, true, false, None, None, None);
         assert!(desktop.contains("unavailable on desktop"), "{desktop}");
         // Bengali forms exist for the same states.
-        assert!(fcm_token_status_line(true, true, true, None, None).contains("এখনো"));
+        assert!(fcm_token_status_line(true, true, true, None, None, None).contains("এখনো"));
         assert!(
-            fcm_token_status_line(true, true, true, Some("GMS token abcd1234…"), None)
+            fcm_token_status_line(true, true, true, None, None, None).contains("SDK APK-তে নেই")
+        );
+        assert!(
+            fcm_token_status_line(true, true, true, Some("GMS token abcd1234…"), None, None)
                 .contains("নিবন্ধিত")
         );
         // A hostile/oversized broadcast error cannot break
         // the row: controls stripped, length bounded.
         let hostile = format!("bad\u{7}error{}", "x".repeat(500));
-        let line = fcm_token_status_line(false, true, true, None, Some(&hostile));
+        let line = fcm_token_status_line(false, true, true, None, None, Some(&hostile));
         assert!(!line.contains('\u{7}'), "{line}");
-        assert!(line.chars().count() < 300, "{}", line.chars().count());
+        assert!(line.chars().count() < 460, "{}", line.chars().count());
     }
 }

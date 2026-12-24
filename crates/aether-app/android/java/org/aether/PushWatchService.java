@@ -55,6 +55,32 @@ public class PushWatchService extends Service {
     private static final String CHANNEL_ID = "aether-push-watch-v3";
     private static final int NOTIFICATION_ID = 0xAEE7;
 
+    /** Extra: started by BootReceiver after reboot. */
+    public static final String EXTRA_FROM_BOOT = "org.aether.FROM_BOOT";
+
+    /**
+     * Route A: re-hold after reboot (BootReceiver). Same
+     * foreground start; the boot extra makes onStartCommand
+     * treat it like a sticky restart (Rust is not running,
+     * so the subscription must be re-held, not claimed).
+     */
+    public static void startFromBoot(Context context) {
+        Intent intent = new Intent(context, PushWatchService.class);
+        intent.putExtra(EXTRA_FROM_BOOT, true);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent);
+            } else {
+                context.startService(intent);
+            }
+        } catch (Exception e) {
+            // FGS start from boot refused on this OEM/Android
+            // version: GMS/distributor wakes still work; the
+            // embedded subscription resumes on next launch.
+            Log.w(TAG, "push watch boot start refused", e);
+        }
+    }
+
     /** Start the hold. Safe to call when already running. */
     public static void start(Context context) {
         Intent intent = new Intent(context, PushWatchService.class);
@@ -88,7 +114,8 @@ public class PushWatchService extends Service {
         // was killed: this service came back but Rust (and its
         // subscription) did not. A non-null intent is Rust
         // itself asking for the hold, i.e. it is alive.
-        boolean stickyRestart = intent == null;
+        boolean stickyRestart = intent == null
+                || intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
         NotificationManager manager =
                 (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         boolean bengali = "bn".equals(Locale.getDefault().getLanguage());

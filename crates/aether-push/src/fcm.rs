@@ -76,13 +76,19 @@ pub const FCM_OAUTH2_SCOPE: &str = "https://www.googleapis.com/auth/firebase.mes
 /// status text. Deliberately a constant, not a log line: the
 /// user must be able to read exactly what is missing and what
 /// it would take.
-pub const FCM_GAP: &str = "Firebase-project FCM is unavailable in this build: \
-there is no aether Firebase project (no google-services.json) and the \
-Firebase Messaging SDK AAR cannot be packaged by the pure-Rust cargo-apk2 \
-build. That no longer blocks Google push: GMS WebPush (see gms) registers \
-automatically with Play services using an on-device VAPID key — no project, \
-no SDK, no user setup — and peers wake this device with an RFC 8030 POST. \
-The FCM v1 sender below remains for project-token endpoints only.";
+pub const FCM_GAP: &str = "Firebase FCM config is packaged \
+(project aethermesh-938a2, assets/google-services.json + \
+assets/firebase.properties) but the Firebase Messaging SDK AAR \
+cannot be packaged by cargo-apk2 (no classpath), so \
+org.aether.FirebasePushService stays inert (configured-no-sdk) \
+and never fabricates a token. A CI dex-injected SDK would let it \
+manual-init Firebase via reflection and store the real token \
+through set_fcm_token. That does not block Google push: GMS \
+WebPush (see gms) registers automatically with Play services \
+using an on-device VAPID key — no project, no SDK, no user \
+setup — and peers wake this device with an RFC 8030 POST. The \
+FCM v1 sender below remains for project-token endpoints only. \
+See docs/push-route-a.md.";
 
 fn fcm_v1_send_url(base_url: &str, project_id: &str) -> String {
     format!("{base_url}/projects/{project_id}/messages:send")

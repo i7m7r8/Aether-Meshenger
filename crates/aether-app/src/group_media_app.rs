@@ -247,6 +247,13 @@ pub(crate) fn enqueue_deposits(
         });
     }
     save_deposits(state, &deposits);
+    // Route A: wake the queued members at the media queue
+    // event itself, independent of the DHT deposit outcome
+    // (DHT off / no session / slots full / publish failure
+    // all used to mean no wake at all). Held-until-accept
+    // file recipients were filtered out above, so this never
+    // pings a member about a file they have not accepted.
+    crate::push::wake_peers_now(state, members);
 }
 
 /// Whether any deposit for this transfer is still outstanding

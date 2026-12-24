@@ -199,6 +199,35 @@ impl PushState {
         self.gms_token = None;
     }
 
+    /// Our Firebase FCM endpoint, if a token was minted (only
+    /// possible when `assets/firebase.properties` is present
+    /// AND the Firebase SDK is dex-injected at CI time; see
+    /// `fcm::FCM_GAP`). First-contact shareable as data, but a
+    /// peer still cannot wake it without the project
+    /// credential, so it never replaces the GMS/UP paths.
+    #[must_use]
+    pub fn our_fcm_endpoint(&self) -> Option<PushEndpoint> {
+        let endpoint = PushEndpoint::Fcm {
+            project_id: self.fcm_project_id.clone()?,
+            token: self.fcm_token.clone()?,
+        };
+        endpoint.to_user_data_string()?;
+        Some(endpoint)
+    }
+
+    /// Record a Firebase FCM registration token + project.
+    pub fn set_fcm(&mut self, project_id: &str, token: &str) {
+        self.fcm_project_id = Some(project_id.to_string());
+        self.fcm_token = Some(SecretString::from(token));
+    }
+
+    /// Clear the Firebase FCM registration (notifications off,
+    /// or the SDK reported the token dead).
+    pub fn clear_fcm(&mut self) {
+        self.fcm_project_id = None;
+        self.fcm_token = None;
+    }
+
     /// Clear the `UnifiedPush` registration (unregistered, or the
     /// distributor dropped us). The FCM fields are untouched.
     pub fn clear_unifiedpush(&mut self) {

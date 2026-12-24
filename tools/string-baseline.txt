@@ -1040,6 +1040,8 @@ strip-media-metadata-note
 stun-google
 stun-note
 tap-to-add
+test-notification
+test-notification-note
 theme-language-note
 tile-connection-lost
 tile-detached

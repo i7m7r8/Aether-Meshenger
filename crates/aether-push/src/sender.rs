@@ -351,10 +351,19 @@ impl PushManager {
         // and the embedded line hid a GMS token that never
         // arrived (the killed-app wake path) — diagnostics
         // looked healthy while wake was broken.
+        // Route A honesty: GMS WebPush is NOT Firebase FCM.
+        // Conflating them ("FCM/GMS registered") hid that no
+        // Firebase project/SDK exists in this build. Name both
+        // paths separately, always.
         let gms = if self.gms_registered() {
-            "Google push (FCM/GMS): registered, endpoint shared with accepted contacts"
+            "Google push (GMS WebPush, no Firebase project): registered, endpoint shared only with accepted contacts"
         } else {
-            "Google push (FCM/GMS): registering automatically (no token yet)"
+            "Google push (GMS WebPush, no Firebase project): registering automatically (no token yet)"
+        };
+        let fcm = if self.fcm_registered() {
+            "Firebase FCM: token registered (peers still need the project credential to wake it)"
+        } else {
+            "Firebase FCM: config packaged (aethermesh-938a2) but Firebase SDK not in APK (cargo-apk2 cannot package the AAR; CI dex injection pending), so no FCM token yet; GMS WebPush above is the Google wake path"
         };
         let unified = match self.unifiedpush_registration() {
             Some((distributor, _)) if distributor == crate::EMBEDDED_DISTRIBUTOR => {
@@ -367,7 +376,7 @@ impl PushManager {
             None => "UnifiedPush/built-in push: registering automatically".to_string(),
         };
         format!(
-            "Push: {gms}; {unified}. Wake pings carry only your endpoint id, never message content."
+            "Push: {gms}; {fcm}; {unified}. Wake pings carry only your endpoint id, never message content."
         )
     }
 
@@ -460,6 +469,106 @@ impl PushManager {
             return Err(e);
         }
         Ok(endpoint)
+    }
+
+    /// Whether a Firebase FCM token is stored. False in every
+    /// build without `assets/firebase.properties` + a
+    /// CI-dex-injected Firebase SDK (see `fcm::FCM_GAP`); the
+    /// Settings line must say "not configured", never imply a
+    /// registration is merely pending.
+    #[must_use]
+    pub fn fcm_registered(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|guard| guard.our_fcm_endpoint().is_some())
+    }
+
+    /// Our Firebase FCM endpoint, if a token was minted.
+    #[must_use]
+    pub fn our_fcm_endpoint(&self) -> Option<PushEndpoint> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.our_fcm_endpoint())
+    }
+
+    /// Record the Firebase FCM token the SDK minted; returns
+    /// our FCM endpoint. Mirrors [`Self::set_gms_token`]:
+    /// validate under the lock, roll back on any failure, so
+    /// one malformed answer never poisons or clobbers a good
+    /// registration. Only reachable when the config-conditional
+    /// Firebase stub actually obtained a token — it never
+    /// fabricates one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the project id / token pair is
+    /// malformed or persistence fails.
+    pub fn set_fcm_token(&self, project_id: &str, token: &str) -> Result<PushEndpoint, PushError> {
+        PushEndpoint::validate_fcm(project_id, token)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        let previous_project = guard.fcm_project_id.clone();
+        let previous_token = guard.fcm_token.clone();
+        guard.set_fcm(project_id, token);
+        let Some(endpoint) = guard.our_fcm_endpoint() else {
+            guard.fcm_project_id = previous_project;
+            guard.fcm_token = previous_token;
+            return Err(PushError::InvalidEndpoint(
+                "FCM project/token do not form a publishable endpoint".to_string(),
+            ));
+        };
+        let state = guard.clone();
+        drop(guard);
+        if let Err(e) = (self.persist)(&state) {
+            if let Ok(mut guard) = self.state.lock()
+                && guard
+                    .fcm_token
+                    .as_ref()
+                    .is_some_and(|stored| stored.expose_secret() == token)
+            {
+                guard.fcm_project_id = previous_project;
+                guard.fcm_token = previous_token;
+            }
+            return Err(e);
+        }
+        Ok(endpoint)
+    }
+
+    /// Clear the Firebase FCM registration and persist
+    /// (notifications off).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when persistence fails.
+    pub fn clear_fcm_registration(&self) -> Result<(), PushError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PushError::InvalidEndpoint("push state lock poisoned".to_string()))?;
+        guard.clear_fcm();
+        let state = guard.clone();
+        drop(guard);
+        (self.persist)(&state)
+    }
+
+    /// Our endpoint that may be shared before acceptance
+    /// (invite / DHT / identity record), gated by
+    /// [`PushEndpoint::is_first_contact_shareable`]: the
+    /// UnifiedPush/embedded endpoint, or an FCM endpoint when
+    /// no UnifiedPush one exists. Never the GMS endpoint —
+    /// its wake keys are accepted-contacts-only.
+    #[must_use]
+    pub fn first_contact_shareable_endpoint(&self) -> Option<PushEndpoint> {
+        // Invite carrier: GMS first (only it wakes a killed
+        // phone pre-acceptance), then the public endpoint.
+        // Never use this for DHT publication — that path
+        // stays `our_endpoint()` and cannot encode GMS.
+        self.our_gms_endpoint()
+            .or_else(|| self.our_endpoint())
+            .filter(PushEndpoint::is_first_contact_shareable)
     }
 
     /// Our GMS endpoint for accepted contacts, if registered.
@@ -867,6 +976,29 @@ impl PushManager {
     /// ping carries so the recipient knows who to fetch from.
     pub async fn wake_peer(&self, peer_id: &str, local_endpoint_id_hex: &str) -> WakeOutcome {
         self.wake_peer_kind(peer_id, local_endpoint_id_hex, WakeKind::Message)
+            .await
+    }
+
+    /// Route A: wake a peer for a first-contact deposit
+    /// (contact request / accept bootstrap) with the
+    /// first-contact ping kind and its own throttle, so a
+    /// message ping moments earlier cannot swallow the wake
+    /// that makes a killed phone poll its first-contact
+    /// inbox. Uses whatever endpoint is legitimately held for
+    /// the peer: pre-acceptance that can only be the
+    /// UnifiedPush/embedded endpoint learned from their
+    /// invite/DHT record (the GMS endpoint is never shared
+    /// pre-acceptance — see
+    /// [`PushEndpoint::is_first_contact_shareable`]); after
+    /// acceptance the exchanged GMS endpoint wakes the killed
+    /// app. No endpoint / FCM-only endpoint is an honest
+    /// no-op outcome, poll cadence still covers delivery.
+    pub async fn wake_peer_first_contact(
+        &self,
+        peer_id: &str,
+        local_endpoint_id_hex: &str,
+    ) -> WakeOutcome {
+        self.wake_peer_kind(peer_id, local_endpoint_id_hex, WakeKind::FirstContact)
             .await
     }
 
@@ -1494,8 +1626,67 @@ mod tests {
         assert!(!summary.contains("peer-without-endpoint"), "{summary}");
         // Status reports both paths even with neither registered.
         let status = manager.status_text(true);
-        assert!(status.contains("FCM/GMS"), "{status}");
+        assert!(status.contains("GMS WebPush"), "{status}");
+        assert!(status.contains("Firebase SDK not in APK"), "{status}");
         assert!(status.contains("UnifiedPush"), "{status}");
+    }
+
+    #[test]
+    fn fcm_token_writer_mirrors_gms_rollback_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        assert!(!manager.fcm_registered());
+        assert_eq!(manager.our_fcm_endpoint(), None);
+        assert!(manager.status_text(true).contains("SDK not in APK"));
+        // Malformed pairs store nothing.
+        assert!(manager.set_fcm_token("bad:project", "tok").is_err());
+        assert!(manager.set_fcm_token("aether-demo", "bad token").is_err());
+        assert!(!manager.fcm_registered());
+        // A real (colon-bearing) token registers + persists.
+        let endpoint = manager
+            .set_fcm_token("aether-demo", "instance123:APA91bFakeToken")
+            .unwrap();
+        assert!(manager.fcm_registered());
+        assert_eq!(manager.our_fcm_endpoint(), Some(endpoint.clone()));
+        assert_eq!(manager_in(&dir).our_fcm_endpoint(), Some(endpoint));
+        // A later malformed answer must not clobber it.
+        assert!(manager.set_fcm_token("aether-demo", "bad/token").is_err());
+        assert!(manager.fcm_registered());
+        // Clear (notifications off) removes it everywhere.
+        manager.clear_fcm_registration().unwrap();
+        assert!(!manager.fcm_registered());
+        assert_eq!(manager_in(&dir).our_fcm_endpoint(), None);
+    }
+
+    #[tokio::test]
+    async fn first_contact_wake_has_its_own_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            manager.wake_peer_first_contact("peer-none", local).await,
+            WakeOutcome::NoEndpoint
+        );
+        manager.set_peer_endpoint(
+            "peer-up",
+            PushEndpoint::UnifiedPush {
+                url: "https://ntfy.example.com/topic".into(),
+            },
+        );
+        // A message ping just succeeded: the first-contact
+        // wake must still be attempted (proved via the
+        // malformed-id failure path, no network needed).
+        manager
+            .last_ping
+            .lock()
+            .unwrap()
+            .insert("peer-up".to_string(), (Instant::now(), true));
+        assert!(matches!(
+            manager.wake_peer_first_contact("peer-up", "not-hex").await,
+            WakeOutcome::Failed(_)
+        ));
+        let summary = manager.last_wake_summary().unwrap();
+        assert!(summary.contains("first-contact"), "{summary}");
     }
 
     #[test]

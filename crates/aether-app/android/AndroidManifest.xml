@@ -49,6 +49,11 @@
          [package.metadata.android]. -->
     <uses-permission android:name="com.google.android.c2dm.permission.RECEIVE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Route A BootReceiver: re-hold the embedded push
+         subscription after reboot (GMS/distributor wakes
+         survive on their own). Normal permission. Mirrored
+         in Cargo.toml [package.metadata.android]. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- Call audio routing needs this: AudioManager.setMode /
          setSpeakerphoneOn / setCommunicationDevice are called
@@ -427,6 +432,19 @@
             android:name="org.aether.WakeService"
             android:foregroundServiceType="dataSync|shortService"
             android:exported="false" />
+
+        <!-- Route A boot re-hold (see BootReceiver.java):
+             BOOT_COMPLETED only; starts PushWatchService in
+             reconnecting mode. Exported as Android requires
+             for the protected boot broadcast. -->
+        <receiver
+            android:name="org.aether.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
 
         <!-- Built-in push subscription hold (see
              PushWatchService.java): specialUse because the

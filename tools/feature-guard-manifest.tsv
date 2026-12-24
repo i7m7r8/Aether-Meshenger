@@ -326,3 +326,5 @@ crates/aether-store/src/lib.rs	42
 crates/aether-store/src/records.rs	405
 crates/aether-store/src/smart_search.rs	823
 crates/aether-store/src/store.rs	2852
+crates/aether-app/android/java/org/aether/BootReceiver.java	24
+crates/aether-app/android/java/org/aether/FirebasePushService.java	101

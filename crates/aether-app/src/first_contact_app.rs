@@ -2038,6 +2038,15 @@ pub(crate) fn request_deposit_now_for_queued_group_members(
     for member in &targets {
         request_deposit_now(state, member);
     }
+    // Route A: wake EVERY queued recipient directly at the
+    // group queue event, not only deposit-eligible members
+    // and not only after a deposit lands. An accepted member
+    // with a session but no dialable address holds a GMS/UP
+    // endpoint we can ping now; the woken app re-dials and
+    // burst-polls, so the queued group copy is pulled live
+    // or fetched the moment a deposit lands. Throttled and
+    // deduped inside the push helper.
+    crate::push::wake_peers_now(state, recipients);
 }
 
 /// urgent-sender-finish2 pure: deterministic source id
@@ -4595,16 +4604,28 @@ async fn create_deposit(
 
 /// Wake-ping a peer after a deposit (throttled in the push
 /// manager; no endpoint is a silent no-op, poll still covers).
+/// Route A: first-contact ping kind + its own throttle (a
+/// message ping must not swallow the contact-request wake),
+/// spawned on the app runtime handle so queue-event callers
+/// outside a Tokio context cannot panic on `tokio::spawn`.
+/// Pre-acceptance the endpoint held is the invite/identity
+/// one (UnifiedPush, or the GMS wake capability the owner
+/// chose to share in their invite — see
+/// `PushEndpoint::is_first_contact_shareable`).
 fn wake_peer(state: &Arc<AppState>, peer_id: &str) {
     // slice1: a deposit may wake the peer (urgent class);
     // presence/membership refreshes never reach this path.
     if !aether_p2p::wake_burst_allowed(aether_p2p::DhtValueClass::FirstContactDeposit) {
         return;
     }
+    let runtime = state.runtime.handle().clone();
     let state = Arc::clone(state);
     let peer_id = peer_id.to_string();
-    tokio::spawn(async move {
-        let _ = state.push.wake_peer(&peer_id, &state.local_peer_id).await;
+    runtime.spawn(async move {
+        let _ = state
+            .push
+            .wake_peer_first_contact(&peer_id, &state.local_peer_id)
+            .await;
     });
 }
 
