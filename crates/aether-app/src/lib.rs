@@ -20254,10 +20254,14 @@ fn startup_with_store(
     // and our push endpoint, so they can wake us when we are
     // asleep.
     let invite_text = node.as_ref().map_or_else(String::new, |node| {
+        // Route A: invite carries the GMS wake capability
+        // when registered (killed-phone first-contact wake);
+        // refreshed again at copy/show time. DHT publication
+        // still uses our_endpoint() and never encodes GMS.
         KnownPeerCache::format_invite_with_push(
             &node.addr(),
             Some(&fingerprint),
-            push.our_endpoint().as_ref(),
+            push.first_contact_shareable_endpoint().as_ref(),
         )
     });
     // The session's local peer id is the node endpoint id. When the
@@ -31303,6 +31307,14 @@ fn wire_qr_scan(app: &AppWindow, state: &Arc<AppState>) {
         {
             app.set_invite_text(SharedString::from(permanent));
         }
+        // Route A: fresh GMS wake segment in the QR invite.
+        let refreshed = crate::push::refresh_own_invite(
+            &state_clone,
+            app.get_invite_text().as_ref(),
+        );
+        if app.get_invite_text().as_str() != refreshed {
+            app.set_invite_text(SharedString::from(refreshed));
+        }
         if app.get_invite_text().is_empty() {
             app.set_contacts_error(SharedString::from(localise_ui(
                 "Your invite isn't ready yet — the P2P node hasn't bound. Try again in a moment.",
@@ -35796,11 +35808,11 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
         // it on the contact record (and in the push manager)
         // so a queued message to them can wake their
         // distributor without a fresh DHT lookup first.
-        // slice6: an invite carries only the public
-        // UnifiedPush endpoint; re-adding a contact must not
-        // overwrite a stored GMS endpoint (exchanged inside
-        // the encrypted session, the killed-app wake path)
-        // with it, or the downgrade persists across restarts.
+        // Route A: an invite may carry the GMS wake
+        // capability; persist it via the contact encoding
+        // (to_user_data_string cannot encode GMS and dropped
+        // it). Re-adding must still not overwrite a stored
+        // GMS endpoint with a public UnifiedPush one.
         push_endpoint: existing
             .as_ref()
             .and_then(|contact| contact.push_endpoint.clone())
@@ -35814,7 +35826,7 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
                 parsed
                     .push_endpoint
                     .as_ref()
-                    .and_then(PushEndpoint::to_user_data_string)
+                    .and_then(PushEndpoint::to_contact_string)
             })
             .or_else(|| {
                 existing
@@ -41078,6 +41090,22 @@ fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Route A: local test notification (proves the
+    // permission/channel/shade path; not a push wake).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_test_notification(move || {
+        let posted = crate::push::send_test_notification(&state_clone);
+        if let Some(app) = weak.upgrade() {
+            app.set_settings_status(SharedString::from(localise_ui(if posted {
+                "Test notification posted — local notifications work. This does not prove a push wake; check the push status above."
+            } else {
+                "Test notification could not post — check notifications are on and allowed in system Settings."
+            })));
+            refresh_push_ui(&app, &state_clone);
+        }
+    });
+
     // Android permission repair: a permanently denied
     // POST_NOTIFICATIONS and the Android 14+ full-screen
     // grant can only be fixed on their system Settings
@@ -43497,7 +43525,13 @@ pub(crate) fn refresh_username_ui(app: &AppWindow, state: &Arc<AppState>) {
         .ok()
         .filter(|_| privacy.may_show(true))
         .map_or_default(|username| {
-            aether_messaging::username_link(&username, app.get_invite_text().as_ref())
+            // Route A: the username link is publicly
+            // shareable; strip the invite push segment so
+            // the GMS wake capability never leaks through
+            // it. Cold username add stays unwakeable until
+            // the peer is online / shares an invite.
+            let invite = crate::push::strip_invite_push_segment(app.get_invite_text().as_ref());
+            aether_messaging::username_link(&username, &invite)
         });
     if let Some(png) = invite_qr_png(&link) {
         app.set_username_qr_image(
@@ -43714,7 +43748,13 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        let text = app.get_invite_text().to_string();
+        // Route A: refresh the push segment at copy time —
+        // the startup invite predates the GMS token and any
+        // rotation since.
+        let text = crate::push::refresh_own_invite(
+            &state_clone,
+            app.get_invite_text().as_ref(),
+        );
         if text.is_empty() {
             show_error(&weak, "no invite text to copy yet");
             return;
