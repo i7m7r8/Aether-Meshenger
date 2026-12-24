@@ -8134,7 +8134,10 @@ fn establish_peer_session_inner(
             // cannot overwrite one. (When the identity is
             // current the handshake proceeds and its own
             // dial-failure branch triggers this.)
-            first_contact_app::request_deposit_now(state, peer_endpoint_id);
+            // Soft: identity-waiting repeats on every
+            // background establish; hard-clearing stamps
+            // phase-locked deposit creation behind dials.
+            first_contact_app::flag_deposit_urgent_soft(state, peer_endpoint_id);
         }
         return Ok(());
     }
@@ -8176,7 +8179,9 @@ fn establish_peer_session_inner(
                 session_blocker_app::SessionBlocker::HandshakeDialFailed,
             );
             if !state.session.has_session(peer_endpoint_id) {
-                first_contact_app::request_deposit_now(state, peer_endpoint_id);
+                // Soft: queue-full can repeat every establish;
+                // hard stamp clearing phase-locks creation.
+                first_contact_app::flag_deposit_urgent_soft(state, peer_endpoint_id);
             }
             anyhow::bail!("P2P node task queue is full; first-contact deposit triggered");
         }
@@ -29868,7 +29873,10 @@ async fn node_task(
                             // for it to overwrite, instead of
                             // waiting for the deposit cadence.
                             if !state.session.has_session(&peer_id) {
-                                first_contact_app::request_deposit_now(&state, &peer_id);
+                                // Soft: dial failure repeats on
+                                // the heal cadence; do not clear
+                                // create/prelim stamps each time.
+                                first_contact_app::flag_deposit_urgent_soft(&state, &peer_id);
                             }
                         }
                     }
