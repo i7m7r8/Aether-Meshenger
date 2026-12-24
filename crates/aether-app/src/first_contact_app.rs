@@ -8248,7 +8248,11 @@ mod tests {
         // so the scan can never outlive the 20 s budget
         // (and therefore never the 120 s deposits phase).
         assert_eq!(
-            identity_fetch_budget(Duration::from_secs(17), LOOKUP_TIMEOUT),
+            identity_fetch_budget(
+                Duration::from_secs(17),
+                LOOKUP_TIMEOUT,
+                IDENTITY_FETCH_DEADLINE
+            ),
             Some((Duration::from_secs(3), Duration::from_secs(3)))
         );
         // Deadline spent: no further slot fetch starts.
@@ -8261,7 +8265,11 @@ mod tests {
             None
         );
         assert_eq!(
-            identity_fetch_budget(Duration::from_secs(144), LOOKUP_TIMEOUT),
+            identity_fetch_budget(
+                Duration::from_secs(144),
+                LOOKUP_TIMEOUT,
+                IDENTITY_FETCH_DEADLINE
+            ),
             None
         );
         assert!(IDENTITY_FETCH_DEADLINE < Duration::from_secs(120));

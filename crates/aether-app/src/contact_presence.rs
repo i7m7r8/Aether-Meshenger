@@ -3426,13 +3426,6 @@ fn handle_frame_inner(
     }
 }
 
-/// Post the contact-request notification: heads-up with
-/// Accept / Decline shade actions (no Reply — replying before
-/// accepting would bypass the accept flow), tap opens
-/// Contacts where the same request sits in the banner/list.
-/// One helper for the first arrival and the duplicate-request
-/// re-notify, so the two can never drift apart.
-
 /// Peers whose contact-request shade post was refused
 /// (typed ack `NotPosted`): re-notify is owed on the
 /// next foreground/duplicate instead of waiting for a
@@ -3443,7 +3436,12 @@ fn notify_owed() -> &'static std::sync::Mutex<HashSet<String>> {
     OWED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
-/// Post contact-request notification (see above).
+/// Post the contact-request notification: heads-up with
+/// Accept / Decline shade actions (no Reply — replying before
+/// accepting would bypass the accept flow), tap opens
+/// Contacts where the same request sits in the banner/list.
+/// One helper for the first arrival and the duplicate-request
+/// re-notify, so the two can never drift apart.
 pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: Uuid) {
     if !state
         .extra_settings
