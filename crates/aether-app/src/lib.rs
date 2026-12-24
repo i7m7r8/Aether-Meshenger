@@ -19615,24 +19615,14 @@ fn load_image_bytes(bytes: &[u8], format: Option<&str>) -> Option<Image> {
 /// Load an image from a file for the UI, with the same GIF
 /// fallback as [`load_image_bytes`].
 fn load_image_path(path: &Path) -> Option<Image> {
-    let _permit = acquire_image_decode_permit(&[]);
-    if path.extension().is_some_and(|ext| ext == "gif") {
-        return std::fs::read(path)
-            .ok()
-            .and_then(|bytes| decode_image_bytes(&bytes));
+    // Peer-received sticker file: bounded thumbnail path
+    // only. Slint load_from_path had no dimension gate and
+    // the permit was charged on empty bytes (whole budget).
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 8 * 1024 * 1024) {
+        return None;
     }
-    let rotated = std::fs::read(path)
-        .is_ok_and(|bytes| aether_media::exif_orientation(&bytes).is_some_and(|o| o != 1));
-    if !rotated
-        && let Ok(image) = Image::load_from_path(path)
-        && image.size().width > 0
-        && image.size().height > 0
-    {
-        return Some(image);
-    }
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| decode_image_bytes(&bytes))
+    let bytes = std::fs::read(path).ok()?;
+    decode_thumbnail_bytes(&bytes)
 }
 
 /// Sticker picker grid columns; must match the `aether-grid:4`
