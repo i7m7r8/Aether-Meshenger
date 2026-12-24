@@ -2496,6 +2496,27 @@ fn ingest(
                             );
                             return IngestOutcome::Refused;
                         }
+                        // Room redeem ack honesty: a retryable
+                        // redeem (unknown room, burn without
+                        // surface) must not ack/dedupe.
+                        if custom.kind == "ephemeral_room_redeem" {
+                            let consumption = match app_weak() {
+                                Some(weak) => crate::ephemeral_room_app::handle_frame_typed(
+                                    state, &weak, peer, &custom,
+                                ),
+                                None => crate::ephemeral_room_app::handle_frame_background_typed(
+                                    state, peer, &custom,
+                                ),
+                            };
+                            if !consumption.settled() {
+                                warn!(
+                                    "dht mailbox room redeem from {peer} unsettled ({consumption:?}); left unacked/undeduped for retry"
+                                );
+                                return IngestOutcome::Refused;
+                            }
+                            info!("dht mailbox room redeem from {peer} ingested");
+                            return IngestOutcome::Landed;
+                        }
                         match app_weak() {
                             Some(weak) => {
                                 let _ = handle_custom_frame(state, &weak, peer, &custom);
@@ -2685,7 +2706,27 @@ fn ingest(
                 return IngestOutcome::Refused;
             };
             let Ok(plain) = state.session.decrypt_bytes_for_peer(peer, sealed) else {
-                info!("dht mailbox call-signal from {peer} did not decrypt (duplicate or stale)");
+                // No session yet + accepted contact: park
+                // for replay on handshake and trigger
+                // establishment, instead of retrying a
+                // deposit that can never decrypt.
+                if !state.session.has_session(peer) && crate::peer_is_accepted_contact(state, peer)
+                {
+                    let parked = crate::park_pending_ratchet_frame(state, peer, payload);
+                    crate::contact_presence::on_parked_ratchet_frame(state, peer);
+                    info!(
+                        "dht mailbox call-signal from {peer} {} (no session yet)",
+                        if parked {
+                            "parked for replay"
+                        } else {
+                            "dropped"
+                        }
+                    );
+                } else {
+                    info!(
+                        "dht mailbox call-signal from {peer} did not decrypt (duplicate or stale)"
+                    );
+                }
                 return IngestOutcome::Refused;
             };
             let Some(signal) = crate::open_signaling_envelope(state, peer, &plain) else {

@@ -77,6 +77,98 @@ fn with_book<R>(state: &AppState, f: impl FnOnce(&mut EphemeralRoomBook) -> R) -
     result
 }
 
+/// [`with_book`] reporting whether the snapshot persisted:
+/// an in-memory-only burn dies with the process, so redeem
+/// consumption must not claim settled on persist failure.
+fn with_book_persisted<R>(
+    state: &AppState,
+    f: impl FnOnce(&mut EphemeralRoomBook) -> R,
+) -> (R, bool) {
+    let _persist_guard = BOOK_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (result, snapshot) = {
+        let mut guard = BOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        load_book_locked(state, &mut guard);
+        let book = guard.as_mut().expect("book just loaded");
+        let result = f(book);
+        (result, book.clone())
+    };
+    let persisted = match state.store.put_app_state(APP_STATE_ROOM_BOOK, &snapshot) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("ephemeral room book could not be persisted: {e}");
+            false
+        }
+    };
+    (result, persisted)
+}
+
+/// Typed redeem consumption for processed/ack decisions:
+/// only `Consumed`/`TerminalRejected` may consume the
+/// carrying deposit; `RetryableRejected` must re-drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedeemConsumption {
+    NotRedeem,
+    Consumed,
+    TerminalRejected,
+    RetryableRejected,
+}
+
+impl RedeemConsumption {
+    #[must_use]
+    pub fn settled(self) -> bool {
+        matches!(self, Self::Consumed | Self::TerminalRejected)
+    }
+}
+
+/// Pure state check: is this room's redeem settled for
+/// `peer` (no re-burn)? Unknown room / Active-unexpired /
+/// redeemed-by-peer without an Accept surface = unsettled.
+#[must_use]
+pub fn redeem_settled(state: &AppState, room_id: Uuid, peer: &str) -> bool {
+    let now = now_millis();
+    with_book_read(state, |book| {
+        let Some(record) = book
+            .rooms_newest_first()
+            .into_iter()
+            .find(|record| record.room_id == room_id)
+        else {
+            return false;
+        };
+        match record.state {
+            EphemeralRoomState::Revoked => true,
+            EphemeralRoomState::Active => now >= record.expires_millis,
+            EphemeralRoomState::Redeemed => {
+                let Some(redeemer) = record.redeemed_by.as_deref() else {
+                    return true;
+                };
+                if !redeem_peer_matches(state, redeemer, peer) {
+                    return true;
+                }
+                record.consent_live(now)
+                    && state.contact_book.lock().is_ok_and(|book| {
+                        [peer, state.session.canonical_identity(peer).as_str()]
+                            .iter()
+                            .any(|id| {
+                                matches!(
+                                book.state(id),
+                                Some(
+                                    aether_messaging::contact::ContactState::PendingIncoming
+                                        | aether_messaging::contact::ContactState::PendingOutgoing
+                                        | aether_messaging::contact::ContactState::Accepted
+                                        | aether_messaging::contact::ContactState::Blocked
+                                )
+                            )
+                            })
+                    })
+            }
+        }
+    })
+}
+
 /// Read-only room-book access: no store write. Repaints
 /// (`refresh_rooms`, `room_redeemed_by` per pending row)
 /// used to persist the whole book on every read — an
@@ -596,6 +688,16 @@ pub fn handle_frame(
     peer: &str,
     custom: &CustomFrame,
 ) -> bool {
+    handle_frame_inner(state, Some(weak), peer, custom) != RedeemConsumption::NotRedeem
+}
+
+/// Typed form for deposit/mailbox processed decisions.
+pub fn handle_frame_typed(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    peer: &str,
+    custom: &CustomFrame,
+) -> RedeemConsumption {
     handle_frame_inner(state, Some(weak), peer, custom)
 }
 
@@ -622,6 +724,15 @@ pub fn redeem_proof_created_millis(
 }
 
 pub fn handle_frame_background(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
+    handle_frame_inner(state, None, peer, custom) != RedeemConsumption::NotRedeem
+}
+
+/// Typed background form for deposit/mailbox decisions.
+pub fn handle_frame_background_typed(
+    state: &Arc<AppState>,
+    peer: &str,
+    custom: &CustomFrame,
+) -> RedeemConsumption {
     handle_frame_inner(state, None, peer, custom)
 }
 
@@ -630,9 +741,9 @@ fn handle_frame_inner(
     weak: Option<&Weak<AppWindow>>,
     peer: &str,
     custom: &CustomFrame,
-) -> bool {
+) -> RedeemConsumption {
     let Ok(Some(frame)) = EphemeralRoomRedeemFrame::from_custom_frame(custom) else {
-        return false;
+        return RedeemConsumption::NotRedeem;
     };
     // Alias-aware idempotent re-redeem: the first burn may
     // have recorded a device id, this retransmit may name
@@ -641,10 +752,10 @@ fn handle_frame_inner(
     // not reject as already redeemed.
     if crate::contact_presence::is_self_identity(state, peer) {
         warn!("room redeem from own device {peer}; QR not burned");
-        return true;
+        return RedeemConsumption::TerminalRejected;
     }
     let canonical = state.session.canonical_identity(peer);
-    match with_book(state, |book| {
+    let (outcome, persisted) = with_book_persisted(state, |book| {
         book.redeem_alias_aware(
             frame.room_id,
             &frame.token,
@@ -652,7 +763,8 @@ fn handle_frame_inner(
             now_millis(),
             |recorded| redeem_peer_matches(state, recorded, peer),
         )
-    }) {
+    });
+    let consumption = match outcome {
         EphemeralRoomOutcome::Redeemed {
             pseudonym,
             created_millis,
@@ -665,18 +777,37 @@ fn handle_frame_inner(
             // `created_millis` lets the surface tell a fresh
             // post-decline QR (new consent) from a replay of
             // the declined room.
-            crate::contact_presence::surface_room_redeem_request(
+            let surfaced = crate::contact_presence::surface_room_redeem_request(
                 state,
                 weak,
                 peer,
                 &pseudonym,
                 created_millis,
             );
+            if surfaced && persisted {
+                RedeemConsumption::Consumed
+            } else {
+                // Burn without surface/persist must re-drive:
+                // consuming the deposit here stranded the
+                // room Live+Revoke with no Accept forever.
+                RedeemConsumption::RetryableRejected
+            }
         }
         EphemeralRoomOutcome::Rejected { reason } => {
             warn!("ephemeral room redeem from {peer} rejected: {reason}");
+            match reason {
+                "room revoked"
+                | "room expired"
+                | "wrong token"
+                | "room already redeemed"
+                | "room consent expired" => RedeemConsumption::TerminalRejected,
+                // "unknown room" (book load/restore race) and
+                // any unknown reason: retryable, bounded by
+                // ingest backoff + deposit TTL.
+                _ => RedeemConsumption::RetryableRejected,
+            }
         }
-    }
+    };
     // The list must show the burn (and the Accept row) at
     // once if it is open. This handler runs on the node /
     // mailbox-poll thread, never the UI thread: repainting
@@ -693,7 +824,7 @@ fn handle_frame_inner(
             }
         });
     }
-    true
+    consumption
 }
 
 /// Remaining-life detail for one room row, localised.
@@ -938,7 +1069,7 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
                         record.pseudonym,
                         book_state_label(contact_state)
                     );
-                    crate::contact_presence::surface_room_redeem_request(
+                    let _ = crate::contact_presence::surface_room_redeem_request(
                         &state_arc,
                         Some(&weak),
                         peer,

@@ -5846,7 +5846,8 @@ pub fn poll_biometric_result() -> i32 {
     0
 }
 
-/// Load an app class through the activity's class loader.
+/// Load an app class through the activity's *context* class
+/// loader.
 ///
 /// `FindClass` from a Rust worker thread uses the system
 /// class loader, which cannot see `org.aether.*` in the
@@ -5876,6 +5877,11 @@ unsafe fn load_app_class<'local>(
             &[],
         )?
         .l()?;
+    if loader.is_null() {
+        return Err(jni::errors::Error::ClassNotFound {
+            name: name.to_string(),
+        });
+    }
     let name_arg = env.new_string(name)?;
     let loaded = env
         .call_method(

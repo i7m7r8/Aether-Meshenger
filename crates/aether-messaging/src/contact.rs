@@ -1619,8 +1619,9 @@ mod tests {
         assert_eq!(book.state("alice"), Some(ContactState::PendingIncoming));
         assert_eq!(book.pending_incoming().len(), 1);
 
-        // Canonical PendingOutgoing: crossed accept lands
-        // on the identity, not lost to a device entry.
+        // Canonical PendingOutgoing: crossed request marks
+        // crossed_incoming on the identity (no silent
+        // auto-accept; Accept surfaces for the user).
         let mut book = seed(ContactState::PendingOutgoing, req, conv);
         let outcome = book.apply_remote_frame_canonical(
             "alice-tablet",
@@ -1628,11 +1629,12 @@ mod tests {
             &sibling_request(req2, conv2),
         );
         assert!(
-            matches!(&outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"),
-            "crossed accept must land, got {outcome:?}"
+            matches!(&outcome, ContactOutcome::RequestReceived { peer_id } if peer_id == "alice"),
+            "crossed request must surface, got {outcome:?}"
         );
         assert!(book.get("alice-tablet").is_none());
-        assert_eq!(book.state("alice"), Some(ContactState::Accepted));
+        assert_eq!(book.state("alice"), Some(ContactState::PendingOutgoing));
+        assert!(book.get("alice").is_some_and(|e| e.crossed_incoming));
 
         // Canonical Declined, same request: no resurrection.
         // A fresh request id is a genuine re-request and
@@ -1678,7 +1680,7 @@ mod tests {
 
         // Legacy book keyed by the sibling device only:
         // the entry migrates to the identity so the crossed
-        // accept still lands instead of splitting in two.
+        // request surfaces there instead of splitting.
         let mut book = ContactBook::new();
         book.request("me", "alice-tablet", Some("Alice"), None)
             .unwrap();
@@ -1687,9 +1689,12 @@ mod tests {
             "alice",
             &sibling_request(req2, conv2),
         );
-        assert!(matches!(&outcome, ContactOutcome::Accepted { peer_id, .. } if peer_id == "alice"));
+        assert!(
+            matches!(&outcome, ContactOutcome::RequestReceived { peer_id } if peer_id == "alice")
+        );
         assert!(book.get("alice-tablet").is_none(), "device entry migrated");
-        assert_eq!(book.state("alice"), Some(ContactState::Accepted));
+        assert_eq!(book.state("alice"), Some(ContactState::PendingOutgoing));
+        assert!(book.get("alice").is_some_and(|e| e.crossed_incoming));
     }
 
     #[test]

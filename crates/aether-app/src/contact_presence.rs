@@ -2001,10 +2001,7 @@ pub fn on_foreground_resume(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>
     });
     let mut reposted = 0;
     for (peer_id, conversation_id) in pending {
-        let owed = notify_owed()
-            .lock()
-            .is_ok_and(|owed| owed.contains(&peer_id));
-        if owed || duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis()) {
+        if renotify_due(state, &peer_id, now_millis()) {
             notify_contact_request(state, &peer_id, conversation_id);
             reposted += 1;
         }
@@ -2441,10 +2438,10 @@ pub fn surface_room_redeem_request(
     peer: &str,
     pseudonym: &str,
     room_created_millis: u64,
-) {
+) -> bool {
     if is_self_identity(state, peer) {
         warn!("room redeem from own device {peer}; not surfacing self-accept");
-        return;
+        return true;
     }
     let canonical = state.session.canonical_identity(peer);
     // Alias-aware: a decline/block under a sibling-device
@@ -2455,11 +2452,11 @@ pub fn surface_room_redeem_request(
         room_created_millis,
     );
     match existing {
-        Some((ContactState::Accepted | ContactState::Blocked, _, _)) => return,
+        Some((ContactState::Accepted | ContactState::Blocked, _, _)) => return true,
         Some((ContactState::Declined, declined_millis, _))
             if !room_issued_after_decline(room_created_millis, declined_millis) =>
         {
-            return;
+            return true;
         }
         Some((ContactState::PendingIncoming, _, conversation_id)) => {
             // Already surfaced: a redeem retransmit / mailbox
@@ -2467,11 +2464,11 @@ pub fn surface_room_redeem_request(
             // Share the duplicate-request renotify gate
             // (15 s -> 60 s backoff) with every other
             // re-notify path for this peer.
-            if duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis()) {
+            if renotify_due(state, &canonical, now_millis()) {
                 notify_contact_request(state, &canonical, conversation_id);
             }
             refresh_ui(state, weak);
-            return;
+            return true;
         }
         Some((ContactState::PendingOutgoing, _, conversation_id)) => {
             // Crossed: we already requested the scanner and
@@ -2483,7 +2480,7 @@ pub fn surface_room_redeem_request(
             // `accept_redeemed_crossed`. Notify once per
             // renotify gate; no refresh here (refresh_rooms
             // repair re-enters this and would loop).
-            if duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis()) {
+            if renotify_due(state, &canonical, now_millis()) {
                 notify_contact_request(state, &canonical, conversation_id);
             }
             // Repaint pending surfaces (Accept row) without
@@ -2498,7 +2495,7 @@ pub fn surface_room_redeem_request(
                         | crate::ui_refresh::MESSAGES,
                 );
             }
-            return;
+            return true;
         }
         // Declined with a room issued after the decline
         // falls through: creating that fresh QR was the
@@ -2524,12 +2521,29 @@ pub fn surface_room_redeem_request(
         let changed = *book != before;
         (outcome, changed)
     });
-    if let Ok((outcome, changed)) = outcome {
-        if changed {
-            save_contact_book(state);
-        }
-        on_contact_outcome(state, weak, &frame, outcome, changed);
+    let Ok((outcome, changed)) = outcome else {
+        return false;
+    };
+    if changed {
+        save_contact_book(state);
     }
+    on_contact_outcome(state, weak, &frame, outcome, changed);
+    // Confirmed only when the post-apply effective entry
+    // is an Accept/terminal surface state.
+    matches!(
+        room_redeem_effective_entry(
+            &room_redeemer_entries(state, peer, &canonical),
+            room_created_millis,
+        ),
+        Some((
+            ContactState::Accepted
+                | ContactState::Blocked
+                | ContactState::PendingIncoming
+                | ContactState::PendingOutgoing,
+            _,
+            _
+        ))
+    )
 }
 
 /// Resolve which book key an Accept/Decline tap acts on.
@@ -3426,28 +3440,111 @@ fn handle_frame_inner(
     }
 }
 
-/// Peers whose contact-request shade post was refused
-/// (typed ack `NotPosted`): re-notify is owed on the
-/// next foreground/duplicate instead of waiting for a
-/// fresh frame. Cleared when a post lands.
-fn notify_owed() -> &'static std::sync::Mutex<HashSet<String>> {
-    static OWED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
-        std::sync::OnceLock::new();
-    OWED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
-}
-
 /// Post the contact-request notification: heads-up with
 /// Accept / Decline shade actions (no Reply — replying before
 /// accepting would bypass the accept flow), tap opens
 /// Contacts where the same request sits in the banner/list.
 /// One helper for the first arrival and the duplicate-request
 /// re-notify, so the two can never drift apart.
+
+/// Peers (canonical identity) whose latest contact-request
+/// shade post was refused (`NotPosted`/`WorkerUnavailable`,
+/// or the ack channel closed under a panicking backend):
+/// re-notify is owed on the next foreground/duplicate,
+/// bypassing the renotify gate — the deposit/frame that
+/// carried the request is already recorded processed, so
+/// this bypass is the only heal. Attempt ids stop a stale
+/// ack thread clearing/setting owed for a newer post.
+#[derive(Default)]
+struct NotifyOwed {
+    owed: HashSet<String>,
+    latest_attempt: HashMap<String, u64>,
+    next_attempt: u64,
+}
+
+impl NotifyOwed {
+    fn claim(&mut self, peer: &str) -> u64 {
+        self.next_attempt = self.next_attempt.wrapping_add(1);
+        let attempt = self.next_attempt;
+        self.latest_attempt.insert(peer.to_string(), attempt);
+        self.owed.remove(peer);
+        attempt
+    }
+
+    fn settle(&mut self, peer: &str, attempt: u64, posted: bool) {
+        if self.latest_attempt.get(peer) != Some(&attempt) {
+            return;
+        }
+        self.latest_attempt.remove(peer);
+        if posted {
+            self.owed.remove(peer);
+        } else {
+            self.owed.insert(peer.to_string());
+        }
+    }
+
+    fn forget(&mut self, peer: &str) {
+        self.owed.remove(peer);
+        self.latest_attempt.remove(peer);
+    }
+}
+
+fn notify_owed() -> &'static std::sync::Mutex<NotifyOwed> {
+    static OWED: std::sync::OnceLock<std::sync::Mutex<NotifyOwed>> = std::sync::OnceLock::new();
+    OWED.get_or_init(|| std::sync::Mutex::new(NotifyOwed::default()))
+}
+
+fn lock_notify_owed() -> std::sync::MutexGuard<'static, NotifyOwed> {
+    notify_owed()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Shared renotify decision (foreground, duplicate live/
+/// mailbox frame, first-contact dedupe, room redeem):
+/// gate due OR owed bypass. The gate is evaluated first
+/// so a due gate still stamps on an owed bypass, and
+/// owed is taken atomically so concurrent duplicates
+/// cannot all bypass. Call only when the caller will
+/// actually notify a still-pending request.
+pub(crate) fn renotify_due(state: &AppState, peer_id: &str, now_millis: u64) -> bool {
+    let canonical = state.session.canonical_identity(peer_id);
+    let gate_due = duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis);
+    let owed = lock_notify_owed().owed.remove(&canonical);
+    gate_due || owed
+}
+
+/// Repaint pending surfaces for a duplicate that changed
+/// nothing in the book (first arrival landed backgrounded
+/// with no window, so its Accept row never painted). Own
+/// gate, consumed only when a window exists, so a
+/// background duplicate cannot burn the foreground
+/// repaint and duplicates cannot storm the UI thread.
+pub(crate) fn repaint_duplicate_pending(
+    state: &Arc<AppState>,
+    weak: Option<&Weak<AppWindow>>,
+    peer_id: &str,
+) {
+    if weak.is_none() {
+        return;
+    }
+    let canonical = state.session.canonical_identity(peer_id);
+    if duplicate_frame_gate(&format!("repaint|{canonical}"), now_millis()) {
+        refresh_ui(state, weak);
+    }
+}
+
+/// Post contact-request notification (see above).
 pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: Uuid) {
+    let canonical = state.session.canonical_identity(peer_id);
     if !state
         .extra_settings
         .lock()
         .map_or(true, |guard| guard.notifications)
     {
+        // Opted out: drop any owed bypass instead of
+        // re-firing it on every duplicate/foreground.
+        lock_notify_owed().forget(&canonical);
         return;
     }
     let name = display_name_for(state, peer_id);
@@ -3462,23 +3559,24 @@ pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: 
     request.labels.accept = tr(state, "Accept", "গ্রহণ করুন").to_string();
     request.labels.decline = tr(state, "Decline", "প্রত্যাখ্যান").to_string();
     // Typed ack, observational only: processed recording
-    // never waits on the shade. Refusal marks re-notify
-    // owed; a landed post clears it.
+    // never waits on the shade. Claim owed at enqueue;
+    // refusal (incl. closed ack) re-marks it owed, a
+    // landed post clears it, stale acks are ignored.
+    let attempt = lock_notify_owed().claim(&canonical);
     let ack = state.push.notify_request_acked(request);
-    let peer_owned = peer_id.to_string();
-    std::thread::spawn(move || match ack.recv() {
-        Ok(aether_push::NotificationPostOutcome::Posted) => {
-            if let Ok(mut owed) = notify_owed().lock() {
-                owed.remove(&peer_owned);
+    std::thread::spawn(move || {
+        let posted = match ack.recv() {
+            Ok(aether_push::NotificationPostOutcome::Posted) => true,
+            Ok(outcome) => {
+                warn!("contact-request shade post {outcome:?} for {canonical}; re-notify owed");
+                false
             }
-        }
-        Ok(outcome) => {
-            warn!("contact-request shade post {outcome:?} for {peer_owned}; re-notify owed");
-            if let Ok(mut owed) = notify_owed().lock() {
-                owed.insert(peer_owned);
+            Err(_) => {
+                warn!("contact-request shade ack closed for {canonical}; re-notify owed");
+                false
             }
-        }
-        Err(_) => warn!("contact-request shade ack closed for {peer_owned}"),
+        };
+        lock_notify_owed().settle(&canonical, attempt, posted);
     });
 }
 
@@ -3642,14 +3740,15 @@ fn on_contact_outcome(
                             || (entry.state == ContactState::PendingOutgoing
                                 && entry.crossed_incoming)
                     })
-                }) && duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis())
-                {
-                    notify_contact_request(state, &peer_id, frame.conversation_id);
-                    crate::warm_pool_app::schedule_punch(
-                        state,
-                        &peer_id,
-                        crate::warm_pool_app::PunchTrigger::ContactRequest,
-                    );
+                }) {
+                    if renotify_due(state, &peer_id, now_millis()) {
+                        notify_contact_request(state, &peer_id, frame.conversation_id);
+                        crate::warm_pool_app::schedule_punch(
+                            state,
+                            &peer_id,
+                            crate::warm_pool_app::PunchTrigger::ContactRequest,
+                        );
+                    }
                 }
             }
         }
@@ -3663,6 +3762,23 @@ fn on_contact_outcome(
     if book_changed {
         crate::linked_devices_app::sync_contact_to_own_devices(state, &outcome_peer);
         refresh_ui(state, weak);
+    } else if frame.action == aether_messaging::contact::ContactAction::Request
+        && state.contact_book.lock().is_ok_and(|book| {
+            [outcome_peer.as_str(), frame.peer_id.as_str()]
+                .iter()
+                .any(|id| {
+                    book.get(*id).is_some_and(|entry| {
+                        entry.state == ContactState::PendingIncoming
+                            || (entry.state == ContactState::PendingOutgoing
+                                && entry.crossed_incoming)
+                    })
+                })
+        })
+    {
+        // Duplicate of a still-pending request: book
+        // unchanged, but the Accept surface may never
+        // have painted (background first arrival).
+        repaint_duplicate_pending(state, weak, &outcome_peer);
     }
 }
 
@@ -5388,6 +5504,26 @@ mod tests {
         assert!(duplicate_frame_gate("accept|gate-test-peer", 1_000_000));
         assert!(!duplicate_frame_gate("accept|gate-test-peer", 1_001_000));
         assert!(duplicate_frame_gate("renotify|gate-test-peer", 1_001_000));
+    }
+
+    #[test]
+    fn notify_owed_bypass_taken_once_and_stale_ack_ignored() {
+        let mut owed = NotifyOwed::default();
+        let first = owed.claim("peer");
+        owed.settle("peer", first, false);
+        assert!(owed.owed.contains("peer"));
+        assert!(owed.owed.remove("peer"));
+        assert!(!owed.owed.remove("peer"));
+        let stale = owed.claim("peer");
+        let latest = owed.claim("peer");
+        owed.settle("peer", stale, false);
+        assert!(!owed.owed.contains("peer"));
+        owed.settle("peer", latest, false);
+        assert!(owed.owed.contains("peer"));
+        let retry = owed.claim("peer");
+        assert!(!owed.owed.contains("peer"));
+        owed.settle("peer", retry, true);
+        assert!(!owed.owed.contains("peer"));
     }
 
     #[test]

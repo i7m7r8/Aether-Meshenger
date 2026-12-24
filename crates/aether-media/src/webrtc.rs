@@ -1179,7 +1179,12 @@ impl PeerConnectionEventHandler for CallEventHandler {
         // slice6: transport axis from real ICE state.
         match state {
             RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
-                self.mark_connected();
+                // ICE proves a pair, not DTLS/media:
+                // transport axis only. Connected is claimed
+                // solely by on_connection_state_change (PC
+                // Connected = ICE + DTLS), so a DTLS-dead
+                // call stays Connecting and fails honestly.
+                self.mark_transport(0);
             }
             RTCIceConnectionState::Disconnected => self.mark_transport(1),
             RTCIceConnectionState::Failed | RTCIceConnectionState::Closed => {

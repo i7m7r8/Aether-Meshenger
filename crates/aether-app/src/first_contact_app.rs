@@ -372,7 +372,8 @@ fn global_fc() -> &'static FirstContactState {
 /// 21 processed-without-keeper heal (processed record
 /// names a request no longer surfaced exact; re-ingested),
 /// 22 legacy processed heal (pre-v2 permanent record with
-/// no exact binding re-ingested once to surface it).
+/// no exact binding re-ingested once to surface it),
+/// 23 room redeem unsettled (source not consumed).
 fn note_inbox_drop(fc: &FirstContactState, code: u64) {
     if let Some(count) = fc.inbox_drop_counts.get(code as usize) {
         count.fetch_add(1, Ordering::SeqCst);
@@ -6171,6 +6172,9 @@ async fn ingest_initiate(
     if contact_frame.is_none()
         && crate::trust_gate_app::frameless_initiate_gate(state, peer_id)
             == crate::trust_gate_app::FramelessInitiateGate::Hold
+        && !(redeem_proof_fresh
+            && !crate::trust_gate_app::inbound_device_banned(state, peer_id)
+            && crate::trust_gate_app::gate_open(state, peer_id))
     {
         note_inbox_drop(fc, 13);
         warn!(
@@ -6264,7 +6268,7 @@ async fn ingest_initiate(
     // cannot strand it; the keeper persist + processed
     // record inside deposit_respond/deposit_glare_initiate
     // are likewise synchronous before their publish await.
-    let (surfaced_or_terminal, back_outcome) = surface_before_back_deposit(
+    let ((surfaced_or_terminal, redeem_settled), back_outcome) = surface_before_back_deposit(
         || {
             let surfaced =
                 surface_contact_request(state, weak.as_ref(), peer_id, contact_frame.as_ref());
@@ -6293,32 +6297,43 @@ async fn ingest_initiate(
             // is the same handler with the weak threaded
             // (surface + event-loop repaint); the background
             // form stays for push-woken ingest with no UI.
-            if let Some(json) = deposit.room_redeem_json.as_deref() {
-                if let Some(custom) = room_redeem_custom_frame(json) {
-                    let consumed = match weak.as_ref() {
-                        Some(weak) => crate::ephemeral_room_app::handle_frame(
-                            state, weak, peer_id, &custom,
-                        ),
-                        None => crate::ephemeral_room_app::handle_frame_background(
-                            state, peer_id, &custom,
-                        ),
-                    };
-                    if consumed {
-                        info!(
-                            "first-contact deposit from {peer_id} carried a room redeem; burned/surfaced pre-session"
-                        );
-                    } else {
-                        warn!(
-                            "first-contact deposit from {peer_id} room redeem not consumed"
-                        );
+            // Redeem consumption gates processed recording:
+            // a retryable redeem (unknown room, burn
+            // without surface/persist) must re-drive, never
+            // be consumed behind the keeper shield.
+            let redeem_settled = match deposit.room_redeem_json.as_deref() {
+                None => true,
+                Some(json) => match room_redeem_custom_frame(json) {
+                    Some(custom) => {
+                        let consumption = match weak.as_ref() {
+                            Some(weak) => crate::ephemeral_room_app::handle_frame_typed(
+                                state, weak, peer_id, &custom,
+                            ),
+                            None => crate::ephemeral_room_app::handle_frame_background_typed(
+                                state, peer_id, &custom,
+                            ),
+                        };
+                        if consumption.settled() {
+                            info!(
+                                "first-contact deposit from {peer_id} carried a room redeem; settled pre-session"
+                            );
+                        } else {
+                            warn!(
+                                "first-contact deposit from {peer_id} room redeem unsettled ({consumption:?}); source not consumed"
+                            );
+                            note_inbox_drop(fc, 23);
+                        }
+                        consumption.settled()
                     }
-                } else {
-                    warn!(
-                        "first-contact deposit from {peer_id} carries a malformed room redeem; ignored"
-                    );
-                }
-            }
-            surfaced
+                    None => {
+                        warn!(
+                            "first-contact deposit from {peer_id} carries a malformed room redeem; ignored"
+                        );
+                        true
+                    }
+                },
+            };
+            (surfaced, redeem_settled)
         },
         move || async move {
             let Some((own_initiate, reply_bytes)) = back_deposit else {
@@ -6372,6 +6387,7 @@ async fn ingest_initiate(
         handshake_class,
         has_session,
         surfaced_or_terminal,
+        redeem_settled,
     ) {
         record_processed_exact(
             state,
@@ -6487,8 +6503,9 @@ fn deposit_processed_decision(
     handshake: DepositHandshakeClass,
     has_session: bool,
     surfaced_or_terminal: bool,
+    redeem_settled: bool,
 ) -> bool {
-    if handshake == DepositHandshakeClass::Transient || !surfaced_or_terminal {
+    if handshake == DepositHandshakeClass::Transient || !surfaced_or_terminal || !redeem_settled {
         return false;
     }
     back_stored
@@ -6505,6 +6522,21 @@ fn deposit_processed_decision(
 /// post-surface state, and an unsurfaced request must not
 /// be consumed by keeper ownership alone.
 fn deposit_surface_confirmed(state: &AppState, deposit: &FirstContactDeposit) -> bool {
+    // Keeper-persist processed gate: contact surface AND
+    // carried room redeem settled (pure state check, no
+    // re-burn — the surface closure already attempted it).
+    if let Some(json) = deposit.room_redeem_json.as_deref()
+        && let Some(custom) = room_redeem_custom_frame(json)
+        && let Ok(Some(redeem)) =
+            aether_messaging::ephemeral_room::EphemeralRoomRedeemFrame::from_custom_frame(&custom)
+        && !crate::ephemeral_room_app::redeem_settled(
+            state,
+            redeem.room_id,
+            &deposit.sender_endpoint_id,
+        )
+    {
+        return false;
+    }
     let Some(json) = deposit.contact_frame_json.as_deref() else {
         return true;
     };
@@ -6534,9 +6566,9 @@ fn peer_surface_terminal_exact(state: &AppState, peer_id: &str, source_request_i
 async fn surface_before_back_deposit<S, F, Fut>(
     surface: S,
     back_deposit: F,
-) -> (bool, BackDepositOutcome)
+) -> ((bool, bool), BackDepositOutcome)
 where
-    S: FnOnce() -> bool,
+    S: FnOnce() -> (bool, bool),
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = BackDepositOutcome>,
 {
@@ -6674,28 +6706,42 @@ fn surface_contact_request(
         return true;
     };
     let canonical = state.session.canonical_identity(peer_id);
-    let deduped = state.contact_book.lock().is_ok_and(|book| {
+    let (deduped, still_pending) = state.contact_book.lock().map_or((false, false), |book| {
         let entries = [peer_id, canonical.as_str()]
             .map(|id| book.get(id).map(|entry| (entry.state, entry.request_id)));
         // An Accept for an already-Accepted peer is a
         // duplicate: no re-apply, no request notification.
-        (frame.action == ContactAction::Accept
+        let deduped = (frame.action == ContactAction::Accept
             && entries
                 .iter()
                 .flatten()
                 .any(|(state, _)| matches!(state, ContactState::Accepted | ContactState::Blocked)))
-            || surface_deduped(&entries, frame.request_id)
+            || surface_deduped(&entries, frame.request_id);
+        // Deduped also covers exact Declined/Blocked:
+        // renotify/repaint only a still-pending request.
+        let still_pending = frame.action == ContactAction::Request
+            && [peer_id, canonical.as_str()].iter().any(|id| {
+                book.get(*id).is_some_and(|entry| {
+                    (entry.state == ContactState::PendingIncoming
+                        && entry.request_id == frame.request_id)
+                        || crossed_request_surfaced(entry, frame)
+                })
+            });
+        (deduped, still_pending)
     });
-    // Re-notify (rate-limited): first post may have been
-    // dropped by permission/channel; retransmit heals it.
-    if deduped
-        && frame.action == ContactAction::Request
-        && crate::contact_presence::duplicate_frame_gate(
-            &format!("renotify|{canonical}"),
-            crate::now_millis(),
-        )
-    {
-        crate::contact_presence::notify_contact_request(state, &canonical, frame.conversation_id);
+    // Re-notify (gate, or owed bypass when the first post
+    // was refused — this deposit is recorded processed
+    // either way) and repaint the pending surface: the
+    // first arrival may have landed with no window.
+    if deduped && still_pending {
+        if crate::contact_presence::renotify_due(state, &canonical, crate::now_millis()) {
+            crate::contact_presence::notify_contact_request(
+                state,
+                &canonical,
+                frame.conversation_id,
+            );
+        }
+        crate::contact_presence::repaint_duplicate_pending(state, weak, &canonical);
     }
     if !deduped && let Ok(custom) = frame.to_custom_frame() {
         match weak {
@@ -7470,7 +7516,7 @@ mod tests {
                 surface_before_back_deposit(
                     || {
                         surfaced.set(true);
-                        true
+                        (true, true)
                     },
                     // Publish that never lands: the timeout
                     // cancels here, mid-back-deposit.
@@ -7498,6 +7544,7 @@ mod tests {
             false,
             Class::ReplayConverged,
             true,
+            true,
             true
         ));
         // No session or unsurfaced: not consumed.
@@ -7506,6 +7553,7 @@ mod tests {
             false,
             Class::ReplayConverged,
             false,
+            true,
             true
         ));
         assert!(!deposit_processed_decision(
@@ -7513,7 +7561,8 @@ mod tests {
             false,
             Class::ReplayConverged,
             true,
-            false
+            false,
+            true
         ));
         // Confirmed store / keeper ownership prove
         // consumption only with the surface confirmed;
@@ -7524,6 +7573,7 @@ mod tests {
             false,
             Class::Reply,
             false,
+            true,
             true
         ));
         assert!(deposit_processed_decision(
@@ -7531,6 +7581,7 @@ mod tests {
             true,
             Class::Reply,
             false,
+            true,
             true
         ));
         assert!(!deposit_processed_decision(
@@ -7538,7 +7589,8 @@ mod tests {
             true,
             Class::Reply,
             true,
-            false
+            false,
+            true
         ));
         // Neither proof: a fresh reply whose back-deposit
         // neither stored nor persisted a keeper retries.
@@ -7547,6 +7599,7 @@ mod tests {
             false,
             Class::Reply,
             true,
+            true,
             true
         ));
         // Permanent-invalid alone never consumes.
@@ -7554,6 +7607,7 @@ mod tests {
             false,
             false,
             Class::PermanentInvalid,
+            true,
             true,
             true
         ));
@@ -7578,7 +7632,8 @@ mod tests {
                     keeper_owns,
                     Class::Transient,
                     has_session,
-                    surfaced
+                    surfaced,
+                    true
                 ),
                 "transient must never consume ({back_stored}, {keeper_owns}, {has_session}, {surfaced})"
             );
@@ -7674,11 +7729,26 @@ mod tests {
                         Class::Reply | Class::PermanentInvalid => back || keeper,
                     };
                 assert_eq!(
-                    deposit_processed_decision(back, keeper, class, session, surfaced),
+                    deposit_processed_decision(back, keeper, class, session, surfaced, true),
                     expected,
                     "{class:?} back={back} keeper={keeper} session={session} surfaced={surfaced}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn processed_never_when_room_redeem_unsettled() {
+        use DepositHandshakeClass as Class;
+        for class in [
+            Class::Reply,
+            Class::RespondCompleted,
+            Class::ReplayConverged,
+            Class::PermanentInvalid,
+        ] {
+            assert!(!deposit_processed_decision(
+                true, true, class, true, true, false
+            ));
         }
     }
 
@@ -8248,11 +8318,7 @@ mod tests {
         // so the scan can never outlive the 20 s budget
         // (and therefore never the 120 s deposits phase).
         assert_eq!(
-            identity_fetch_budget(
-                Duration::from_secs(17),
-                LOOKUP_TIMEOUT,
-                IDENTITY_FETCH_DEADLINE
-            ),
+            identity_fetch_budget(Duration::from_secs(17), LOOKUP_TIMEOUT),
             Some((Duration::from_secs(3), Duration::from_secs(3)))
         );
         // Deadline spent: no further slot fetch starts.
@@ -8265,11 +8331,7 @@ mod tests {
             None
         );
         assert_eq!(
-            identity_fetch_budget(
-                Duration::from_secs(144),
-                LOOKUP_TIMEOUT,
-                IDENTITY_FETCH_DEADLINE
-            ),
+            identity_fetch_budget(Duration::from_secs(144), LOOKUP_TIMEOUT),
             None
         );
         assert!(IDENTITY_FETCH_DEADLINE < Duration::from_secs(120));

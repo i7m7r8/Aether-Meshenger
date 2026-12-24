@@ -85,7 +85,7 @@ crates/aether-app/src/dht_storage_health_app.rs	62
 crates/aether-app/src/early_ice_app.rs	107
 crates/aether-app/src/emoji_catalog.rs	985
 crates/aether-app/src/emoji_sheet_app.rs	259
-crates/aether-app/src/ephemeral_room_app.rs	590
+crates/aether-app/src/ephemeral_room_app.rs	744
 crates/aether-app/src/equivocation_import_app.rs	231
 crates/aether-app/src/file_transfer_app.rs	445
 crates/aether-app/src/first_contact_app.rs	4482
