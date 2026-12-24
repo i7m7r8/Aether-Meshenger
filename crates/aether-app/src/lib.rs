@@ -7117,7 +7117,7 @@ const MAX_PENDING_RATCHET_FRAME_BYTES: usize = 64 * 1_024;
 /// session existed, for replay when the handshake lands.
 /// Returns `true` when parked. Duplicates are parked too:
 /// the ratchet itself rejects a consumed frame on replay.
-fn park_pending_ratchet_frame(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
+pub(crate) fn park_pending_ratchet_frame(state: &AppState, peer_id: &str, payload: &[u8]) -> bool {
     if payload.is_empty() || payload.len() > MAX_PENDING_RATCHET_FRAME_BYTES {
         return false;
     }
@@ -7128,6 +7128,11 @@ fn park_pending_ratchet_frame(state: &AppState, peer_id: &str, payload: &[u8]) -
         return false;
     }
     let frames = pending.entry(peer_id.to_string()).or_default();
+    // Byte-identical retransmits (call offer every 4s) must
+    // not fill every slot with copies of one frame.
+    if frames.iter().any(|held| held == payload) {
+        return true;
+    }
     if frames.len() >= MAX_PENDING_RATCHET_FRAMES_PER_PEER {
         return false;
     }
@@ -7341,17 +7346,33 @@ async fn replay_pending_ratchet_frames(
         frames.len()
     );
     for payload in frames {
-        let _ = handle_ratchet_frame(
-            state,
-            node,
-            weak,
-            IncomingFrame {
-                peer,
-                payload,
-                purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
-            },
-        )
-        .await;
+        if payload.starts_with(SEALED_MEDIA_MAGIC.as_slice()) {
+            // Parked sealed call signalling re-enters the
+            // exact live dispatch under CallSignalling.
+            let _ = Box::pin(handle_incoming_frame(
+                state,
+                node,
+                IncomingFrame {
+                    peer,
+                    payload,
+                    purpose: aether_p2p::ChannelPurpose::CallSignalling,
+                },
+                weak,
+            ))
+            .await;
+        } else {
+            let _ = handle_ratchet_frame(
+                state,
+                node,
+                weak,
+                IncomingFrame {
+                    peer,
+                    payload,
+                    purpose: aether_p2p::ChannelPurpose::Messaging, // slice2
+                },
+            )
+            .await;
+        }
     }
 }
 
@@ -22918,7 +22939,7 @@ async fn answer_call_offer(
         warn!("call answer to {peer_id} not delivered yet; retransmitting while connecting");
         signaling_fallback_delivery(state, peer_id, &answer_bytes, true);
     }
-    spawn_signaling_retransmit(state, addr.clone(), answer_bytes, false);
+    spawn_signaling_retransmit(state, addr.clone(), answer_bytes, false, None);
     diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
     spawn_ice_forwarder(state, signalling_rx, vec![addr.clone()]);
     relay_forward_app::arm_call_relay(state, peer_id);
@@ -25859,6 +25880,33 @@ async fn handle_incoming_frame(
                 frame.peer,
                 frame.purpose,
                 sealed.len()
+            );
+            return FrameOutcome::Ignored;
+        }
+        // No-session call signalling from an accepted
+        // contact: park + heal like the ratchet path
+        // instead of silently dropping the offer (the
+        // caller retransmits byte-identical bytes sealed
+        // under a ratchet we may not hold yet). Strangers
+        // get no park and no dial.
+        if frame.purpose == aether_p2p::ChannelPurpose::CallSignalling
+            && !state.session.has_session(&frame.peer.to_string())
+            && peer_is_accepted_contact(state, &frame.peer.to_string())
+        {
+            let peer_id = frame.peer.to_string();
+            let parked = park_pending_ratchet_frame(state, &peer_id, &frame.payload);
+            contact_presence::on_parked_ratchet_frame(state, &peer_id);
+            if identity_reply_due(state, &peer_id, false) {
+                let addr = reply_addr(state, &frame.peer);
+                send_public_identity_async(state, node, &addr).await;
+            }
+            warn!(
+                "no session for {peer_id} yet; call frame {}",
+                if parked {
+                    "parked for replay"
+                } else {
+                    "dropped"
+                }
             );
             return FrameOutcome::Ignored;
         }
@@ -36328,10 +36376,16 @@ pub(crate) enum PickedFiles {
     /// Desktop multi-select: real paths, nothing to clean.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     Paths(Vec<PathBuf>),
-    /// Single-file picker platforms (and the Android
-    /// single-file fallback): temp-copy handles that must
-    /// outlive staging.
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    /// Single-file picker platforms (never Android: its
+    /// picker is the packaged MultiPickActivity, and the
+    /// robius fallback is unpackaged and crashes there):
+    /// temp-copy handles that must outlive staging.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     Local(Vec<robius_file_picker::LocalFile>),
     /// Android multi-select (`MultiPickActivity`): temp
     /// copies in the app cache dir, deleted on drop once
@@ -36365,7 +36419,12 @@ impl PickedFiles {
             Self::Paths(paths) => paths.clone(),
             #[cfg(target_os = "android")]
             Self::TempPaths(paths) => paths.clone(),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "android"
+            )))]
             Self::Local(files) => files.iter().map(|file| file.path().to_path_buf()).collect(),
         }
     }
@@ -36376,7 +36435,12 @@ impl PickedFiles {
             Self::Paths(paths) => paths.is_empty(),
             #[cfg(target_os = "android")]
             Self::TempPaths(paths) => paths.is_empty(),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "android"
+            )))]
             Self::Local(files) => files.is_empty(),
         }
     }
@@ -36413,39 +36477,14 @@ pub(crate) fn pick_files_to_send(gallery: bool) -> anyhow::Result<PickedFiles> {
         match crate::android::pick_multiple_files_blocking(gallery) {
             Ok(Some(paths)) => Ok(PickedFiles::TempPaths(paths)),
             Ok(None) => Ok(PickedFiles::TempPaths(Vec::new())),
-            // A picker is genuinely on screen: never stack
-            // the fallback over it.
-            Err(e) if e == "the file picker is already open" => {
-                Err(anyhow::anyhow!("file picker failed: {e}"))
-            }
-            // The multi-select route failed to open (or
-            // died mid-pick): fall back to the single-file
-            // system picker instead of dead-ending the tap
-            // with an error. One file now beats no picker;
-            // Add more appends further picks as usual.
-            Err(e) => {
-                warn!("multi-select picker failed ({e}); single-file fallback");
-                let dialog = if gallery {
-                    robius_file_picker::FileDialog::new().add_filter(
-                        "Photo or video",
-                        &["jpg", "jpeg", "png", "webp", "gif", "mp4", "webm", "mov"],
-                    )
-                } else {
-                    robius_file_picker::FileDialog::new()
-                };
-                let local = run_picker_blocking(|tx| {
-                    dialog.pick_file(move |result| {
-                        let _ = tx.send(local_file_from_picked(result));
-                    })
-                })
-                .map_err(|fallback| {
-                    anyhow::anyhow!("file picker failed: {e}; fallback: {fallback}")
-                })?;
-                match local {
-                    Some(local) => Ok(PickedFiles::Local(vec![local])),
-                    None => Ok(PickedFiles::Local(Vec::new())),
-                }
-            }
+            // No robius fallback on Android: its
+            // FilePickerFragment is not packaged in the APK
+            // dex/manifest (in-memory dex, boot parent) and
+            // invoking it crashes the process instead of
+            // erroring. The packaged MultiPickActivity is
+            // the only Android picker; surface its error
+            // honestly (already-open included).
+            Err(e) => Err(anyhow::anyhow!("file picker failed: {e}")),
         }
     }
     #[cfg(not(any(
@@ -40663,7 +40702,13 @@ fn send_call_offer(
         // gone (stale LAN address, NAT rebind, app waking):
         // keep retransmitting with address refresh until
         // the call is answered, ends, or ring-times-out.
-        spawn_signaling_retransmit(state, addr.clone(), bytes, true);
+        spawn_signaling_retransmit(
+            state,
+            addr.clone(),
+            bytes,
+            true,
+            Some(CallSignaling::Offer(offer.clone())),
+        );
         any_reachable = true;
     }
     if !any_reachable {
@@ -41204,12 +41249,25 @@ fn spawn_signaling_retransmit(
     addr: iroh::EndpointAddr,
     bytes: Vec<u8>,
     offer: bool,
+    signal: Option<CallSignaling>,
 ) {
     let state = state.clone();
     let runtime = state.runtime.handle().clone();
     runtime.spawn(async move {
         let peer_id = addr.id.to_string();
         let mut addr = addr;
+        let mut bytes = bytes;
+        // Session the current bytes were sealed under. If
+        // the session is replaced mid-ring (callee lost /
+        // zombie session, fresh handshake), byte-identical
+        // retransmits can never decrypt there: re-seal the
+        // offer under the new session (fresh call id, old
+        // retired by the book) and re-deposit.
+        let mut sealed_under = state
+            .session
+            .session_handshake_hash(&peer_id)
+            .ok()
+            .map(|hash| *hash);
         for attempt in 1..=10u32 {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             if !signaling_retransmit_wanted(&state, &peer_id, offer) {
@@ -41235,6 +41293,25 @@ fn spawn_signaling_retransmit(
                 if !signaling_retransmit_wanted(&state, &peer_id, offer) {
                     return;
                 }
+            }
+            if offer
+                && let Some(signal) = &signal
+                && state
+                    .session
+                    .session_handshake_hash(&peer_id)
+                    .ok()
+                    .map(|hash| *hash)
+                    != sealed_under
+                && let Some(fresh) = seal_signaling_bytes(&state, &addr, signal)
+            {
+                info!("call offer to {peer_id} re-sealed under replaced session");
+                bytes = fresh;
+                sealed_under = state
+                    .session
+                    .session_handshake_hash(&peer_id)
+                    .ok()
+                    .map(|hash| *hash);
+                signaling_fallback_delivery(&state, &peer_id, &bytes, true);
             }
             let outcome = state
                 .send_envelope_async_outcome_with(
