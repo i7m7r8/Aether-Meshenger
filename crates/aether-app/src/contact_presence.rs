@@ -3741,15 +3741,14 @@ fn on_contact_outcome(
                             || (entry.state == ContactState::PendingOutgoing
                                 && entry.crossed_incoming)
                     })
-                }) {
-                    if renotify_due(state, &peer_id, now_millis()) {
-                        notify_contact_request(state, &peer_id, frame.conversation_id);
-                        crate::warm_pool_app::schedule_punch(
-                            state,
-                            &peer_id,
-                            crate::warm_pool_app::PunchTrigger::ContactRequest,
-                        );
-                    }
+                }) && renotify_due(state, &peer_id, now_millis())
+                {
+                    notify_contact_request(state, &peer_id, frame.conversation_id);
+                    crate::warm_pool_app::schedule_punch(
+                        state,
+                        &peer_id,
+                        crate::warm_pool_app::PunchTrigger::ContactRequest,
+                    );
                 }
             }
         }
@@ -3768,7 +3767,7 @@ fn on_contact_outcome(
             [outcome_peer.as_str(), frame.peer_id.as_str()]
                 .iter()
                 .any(|id| {
-                    book.get(*id).is_some_and(|entry| {
+                    book.get(id).is_some_and(|entry| {
                         entry.state == ContactState::PendingIncoming
                             || (entry.state == ContactState::PendingOutgoing
                                 && entry.crossed_incoming)

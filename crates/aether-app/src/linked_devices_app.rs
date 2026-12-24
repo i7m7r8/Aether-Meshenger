@@ -1055,9 +1055,13 @@ pub fn peer_device_ids(state: &AppState, peer_id: &str) -> Vec<String> {
     let addressed = if best_peer_list(&lists, peer_id).is_none() {
         lists
             .values()
-            .filter(|l| l.devices.iter().any(|d| d.device_id == peer_id))
-            .filter_map(peer_list_primary)
-            .next()
+            .find_map(|l| {
+                l.devices
+                    .iter()
+                    .any(|d| d.device_id == peer_id)
+                    .then(|| peer_list_primary(l))
+                    .flatten()
+            })
             .unwrap_or(peer_id)
     } else {
         peer_id

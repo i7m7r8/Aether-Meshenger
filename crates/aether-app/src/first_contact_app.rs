@@ -375,7 +375,10 @@ fn global_fc() -> &'static FirstContactState {
 /// no exact binding re-ingested once to surface it),
 /// 23 room redeem unsettled (source not consumed).
 fn note_inbox_drop(fc: &FirstContactState, code: u64) {
-    if let Some(count) = fc.inbox_drop_counts.get(code as usize) {
+    if let Some(count) = usize::try_from(code)
+        .ok()
+        .and_then(|i| fc.inbox_drop_counts.get(i))
+    {
         count.fetch_add(1, Ordering::SeqCst);
     }
     fc.inbox_last_drop_code.store(code, Ordering::SeqCst);
@@ -3663,13 +3666,11 @@ async fn drive_pending_deposits(
         let create_attempts = fc
             .create_attempts
             .lock()
-            .map(|attempts| attempts.clone())
-            .unwrap_or_default();
+            .map_or_default(|attempts| attempts.clone());
         let urgent_peers = fc
             .urgent_deposit_peers
             .lock()
-            .map(|peers| peers.clone())
-            .unwrap_or_default();
+            .map_or_default(|peers| peers.clone());
         pending.sort_by_key(|peer_id| {
             (
                 !urgent_peers.contains(peer_id),
@@ -6365,8 +6366,8 @@ async fn ingest_initiate(
             // be consumed behind the keeper shield.
             let redeem_settled = match deposit.room_redeem_json.as_deref() {
                 None => true,
-                Some(json) => match room_redeem_custom_frame(json) {
-                    Some(custom) => {
+                Some(json) => {
+                    if let Some(custom) = room_redeem_custom_frame(json) {
                         let consumption = match weak.as_ref() {
                             Some(weak) => crate::ephemeral_room_app::handle_frame_typed(
                                 state, weak, peer_id, &custom,
@@ -6386,14 +6387,13 @@ async fn ingest_initiate(
                             note_inbox_drop(fc, 23);
                         }
                         consumption.settled()
-                    }
-                    None => {
+                    } else {
                         warn!(
                             "first-contact deposit from {peer_id} carries a malformed room redeem; ignored"
                         );
                         true
                     }
-                },
+                }
             };
             (surfaced, redeem_settled)
         },
@@ -6783,7 +6783,7 @@ fn surface_contact_request(
         // renotify/repaint only a still-pending request.
         let still_pending = frame.action == ContactAction::Request
             && [peer_id, canonical.as_str()].iter().any(|id| {
-                book.get(*id).is_some_and(|entry| {
+                book.get(id).is_some_and(|entry| {
                     (entry.state == ContactState::PendingIncoming
                         && entry.request_id == frame.request_id)
                         || crossed_request_surfaced(entry, frame)

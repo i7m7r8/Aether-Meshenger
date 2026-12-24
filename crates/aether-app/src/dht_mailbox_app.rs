@@ -4526,7 +4526,7 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].last_seq, 7);
         assert_eq!(entries[0].last_published_millis, 1_000);
-        assert!(entries[0].records.is_empty());
+        assert_eq!(entries[0].records.len(), 0);
         assert_eq!(entries[0].min_stored_at(), None);
         assert!(!backfill_seed_entries(&book, &mut entries));
         assert_eq!(entries.len(), 2);
@@ -4544,9 +4544,9 @@ mod tests {
         assert!(prune_seed_and_health(&book, &mut entries, &mut health));
         assert_eq!(health.records.len(), 1);
         retire_deposit(&mut book, &mut entries, &mut health, Uuid::from_u128(1));
-        assert!(book.entries.is_empty());
-        assert!(entries.is_empty());
-        assert!(health.records.is_empty());
+        assert_eq!(book.entries.len(), 0);
+        assert_eq!(entries.len(), 0);
+        assert_eq!(health.records.len(), 0);
         assert_eq!(summarise(&entries, &health).waiting, 0);
     }
 
@@ -4773,7 +4773,7 @@ mod tests {
             (false, false)
         );
         assert_eq!(refused_due_in(&mut entries, id, true, 2_000), (true, true));
-        assert!(entries.is_empty());
+        assert_eq!(entries.len(), 0);
         // Refused with the gate open: only time opens it.
         note_refused_in(&mut entries, id, true, 1_000);
         assert!(!refused_due_in(&mut entries, id, true, 15_999).0);
@@ -4853,10 +4853,10 @@ mod tests {
         assert_eq!((start, next), (0, 0));
         // Empty / zero cap scan nothing.
         let (window, _, next) = peer_scan_window(Vec::<u32>::new(), 5, 8);
-        assert!(window.is_empty());
+        assert_eq!(window.len(), 0);
         assert_eq!(next, 5);
         let (window, _, _) = peer_scan_window(vec![1, 2, 3], 0, 0);
-        assert!(window.is_empty());
+        assert_eq!(window.len(), 0);
     }
 
     #[test]

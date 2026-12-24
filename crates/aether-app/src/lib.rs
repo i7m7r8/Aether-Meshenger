@@ -7253,8 +7253,8 @@ fn peer_is_pending_outgoing(state: &AppState, peer_id: &str) -> bool {
     })
 }
 
-/// Park eligibility: PendingOutgoing (their accept lost/
-/// reordered) or PendingIncoming (sender believes accepted
+/// Park eligibility: `PendingOutgoing` (their accept lost/
+/// reordered) or `PendingIncoming` (sender believes accepted
 /// — restore/linked-device divergence — while our book
 /// still awaits our tap). Declined/Blocked under either
 /// key wins; replay re-enters the full gate, and decline/
@@ -30504,7 +30504,7 @@ async fn node_task(
 }
 
 /// Periodic housekeeping, decoupled from the node event
-/// loop: poll_call/relay ticks can park for dial-scale
+/// loop: `poll_call`/relay ticks can park for dial-scale
 /// seconds and must never stall incoming frames/requests.
 #[expect(clippy::too_many_lines)] // moved verbatim from node_task
 async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<AppWindow>) {
@@ -30843,7 +30843,7 @@ fn node_respawn_delay(fast_failures: u32) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_secs(secs))
 }
 
-/// Supervisor: respawn node_task on panic (same Node/rx,
+/// Supervisor: respawn `node_task` on panic (same `Node`/`rx`,
 /// queued requests survive); normal close does not
 /// respawn the dead node.
 async fn node_supervisor(
@@ -30873,12 +30873,11 @@ async fn node_supervisor(
                     fast_failures = 0;
                 }
                 fast_failures += 1;
-                match node_respawn_delay(fast_failures) {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => {
-                        error!("node task panic loop; giving up respawn");
-                        break;
-                    }
+                if let Some(delay) = node_respawn_delay(fast_failures) {
+                    tokio::time::sleep(delay).await;
+                } else {
+                    error!("node task panic loop; giving up respawn");
+                    break;
                 }
             }
         }
@@ -31458,7 +31457,6 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
 /// chat), rename, delete and block / unblock. Tapping a contact
 /// opens its existing 1:1 chat (no duplicate conversation is
 /// created).
-#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
     wire_contact_selection(app, state);
     wire_contact_block_toggle(app, state);
@@ -31573,6 +31571,7 @@ fn wire_contact_selection(app: &AppWindow, state: &Arc<AppState>) {
 /// One Block toggle: it flips the stored flag either way and says
 /// what changed, instead of two buttons that are both always
 /// visible.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();

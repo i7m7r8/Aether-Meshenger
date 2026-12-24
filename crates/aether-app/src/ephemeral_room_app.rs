@@ -1023,6 +1023,8 @@ fn redeemer_contact_entry(
 /// Never shows a token or token hash.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
+    static ROOM_REPAIR_CLAIMED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     let now = now_millis();
     // Snapshot first: the contact-book join below must not
     // run under the room-book lock.
@@ -1042,8 +1044,6 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
     // notifies — none of that may run inside a repaint
     // (accept-freeze). The surface queues its own
     // repaint, so the Accept button lands next drain.
-    static ROOM_REPAIR_CLAIMED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
     if !ROOM_REPAIR_CLAIMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let repair_records = records.clone();
         if let Some(state_arc) = state.arc_self() {
