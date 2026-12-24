@@ -176,6 +176,18 @@ pub(crate) struct FirstContactState {
     /// via the first-contact inbox instead of being skipped
     /// by the session check. Consumed by the create loop.
     urgent_deposit_peers: Mutex<HashSet<String>>,
+    /// Peers whose Respond completed a session recently
+    /// (peer id -> completion millis). A session that just
+    /// completed from a Respond proves the receiver holds
+    /// the matching responder ratchet, so it is not a
+    /// zombie and the request is not unacked at the
+    /// transport layer: recreating an Initiate deposit
+    /// would make the receiver replace that ratchet and
+    /// churn the handshake hash every resend tick, racing
+    /// mailbox frames sealed under the previous hash.
+    /// Deposit recreation is suppressed for the same
+    /// window a fresh Respond keeper is protected.
+    respond_completed_millis: Mutex<HashMap<String, u64>>,
     /// Cached invite bundles re-noted once per boot.
     invite_bundles_restored: AtomicBool,
     /// A non-urgent (cadence/wake/foreground) round was
@@ -3473,13 +3485,37 @@ async fn create_deposits_for_peer(
         // even with a sender-side session (asymmetric
         // receiver); sibling/accepted targets keep the
         // session skip.
+        // A fresh Respond keeper owed to this peer proves
+        // the session just installed from their Initiate
+        // is live, not a zombie: the urgent override must
+        // not create a new Initiate deposit in the same
+        // deterministic pair slot, which would overwrite
+        // the Respond's only copy before the peer polls
+        // it (glare livelock: both Accepted, initiator
+        // session never installs). Likewise a Respond
+        // that just completed our session proves the peer
+        // holds the matching ratchet; recreating an
+        // Initiate would churn the handshake hash and
+        // strand mailbox frames sealed under it.
+        let respond_owed = load_pending_responds(state).iter().any(|keeper| {
+            keeper.peer_id == peer_id
+                && keeper.expires_millis > now
+                && now.saturating_sub(keeper.created_millis) < DEPOSIT_PRE_STORE_SUPPRESS_MILLIS
+        });
+        let respond_recent = fc.respond_completed_millis.lock().is_ok_and(|map| {
+            map.get(peer_id).is_some_and(|completed| {
+                now.saturating_sub(*completed) < DEPOSIT_PRE_STORE_SUPPRESS_MILLIS
+            })
+        });
         let urgent_primary = device_id == peer_id
+            && !respond_owed
+            && !respond_recent
             && fc
                 .urgent_deposit_peers
                 .lock()
                 .is_ok_and(|set| set.contains(peer_id));
         let session_skip = state.session.has_session(device_id)
-            && !((pending_outgoing || urgent_primary) && device_id == peer_id);
+            && !(((pending_outgoing && !respond_recent) || urgent_primary) && device_id == peer_id);
         if session_skip || deposit_pending(fc, device_id) {
             continue;
         }
@@ -5699,6 +5735,14 @@ fn ingest_respond(
         InitiateOutcome::Reply(_) | InitiateOutcome::RespondCompleted => {
             state.clear_handshake_inflight(peer_id);
             clear_deposit(state, fc, peer_id, false);
+            // The peer demonstrably holds the matching
+            // responder ratchet: suppress Initiate-deposit
+            // recreation for the keeper window so resend
+            // ticks cannot churn the handshake hash under
+            // mailbox frames sealed with it.
+            if let Ok(mut map) = fc.respond_completed_millis.lock() {
+                map.insert(peer_id.clone(), now_millis());
+            }
             record_processed(state, fc, deposit_id_hex);
             // Parked pre-session ratchet frames (a contact
             // accept above all) decrypt under the session
