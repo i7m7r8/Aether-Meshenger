@@ -2340,7 +2340,7 @@ fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
             }
         })
         .collect();
-    install_model_change_only(app.get_search_sender_contacts(), items, |model| {
+    install_model_change_only(&app.get_search_sender_contacts(), items, |model| {
         app.set_search_sender_contacts(model);
     });
     // slice11 search-or-add: Conversations section
@@ -2370,7 +2370,7 @@ fn refresh_search_sender_picker(app: &AppWindow, state: &Arc<AppState>) {
     };
     chats.sort_by_key(|a| a.name.to_lowercase());
     chats.truncate(20);
-    install_model_change_only(app.get_search_or_add_chats(), chats, |model| {
+    install_model_change_only(&app.get_search_or_add_chats(), chats, |model| {
         app.set_search_or_add_chats(model);
     });
 }
@@ -5046,6 +5046,9 @@ impl<T> RecoveringMutex<T> {
         }
     }
 
+    // Mirrors std Mutex::lock so call sites keep one
+    // fallible-lock idiom; poison is recovered inside.
+    #[expect(clippy::unnecessary_wraps)]
     pub(crate) fn lock(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, T>, std::sync::PoisonError<std::sync::MutexGuard<'_, T>>>
@@ -9779,7 +9782,7 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
         })
         .collect();
     app.set_group_selected_count(i32::try_from(draft.len()).unwrap_or(i32::MAX));
-    install_model_change_only(app.get_group_members(), member_items, |model| {
+    install_model_change_only(&app.get_group_members(), member_items, |model| {
         app.set_group_members(model);
     });
     let conversations = state.store.list_conversations().unwrap_or_default();
@@ -9857,7 +9860,7 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
-    install_model_change_only(app.get_groups(), group_items, |model| {
+    install_model_change_only(&app.get_groups(), group_items, |model| {
         app.set_groups(model);
     });
     // Leave-button state for the editing card: channel vs
@@ -9919,12 +9922,12 @@ fn refresh_channel_settings(app: &AppWindow, state: &AppState) {
     else {
         app.set_channel_settings_visible(false);
         install_model_change_only(
-            app.get_channel_pending(),
+            &app.get_channel_pending(),
             Vec::<ChannelPersonItem>::new(),
             |model| app.set_channel_pending(model),
         );
         install_model_change_only(
-            app.get_channel_people(),
+            &app.get_channel_people(),
             Vec::<ChannelPersonItem>::new(),
             |model| app.set_channel_people(model),
         );
@@ -9980,12 +9983,12 @@ fn refresh_channel_settings(app: &AppWindow, state: &AppState) {
         String::new()
     }));
     install_model_change_only(
-        app.get_channel_pending(),
+        &app.get_channel_pending(),
         channel.pending_join.iter().map(person).collect::<Vec<_>>(),
         |model| app.set_channel_pending(model),
     );
     install_model_change_only(
-        app.get_channel_people(),
+        &app.get_channel_people(),
         people.into_iter().map(person).collect::<Vec<_>>(),
         |model| app.set_channel_people(model),
     );
@@ -12622,7 +12625,7 @@ fn wire_connectivity(app: &AppWindow, state: &Arc<AppState>) {
 /// rows carrying nested models compare by model identity,
 /// not content, so they would always look changed.
 fn install_model_change_only<T>(
-    current: ModelRc<T>,
+    current: &ModelRc<T>,
     items: Vec<T>,
     install: impl FnOnce(ModelRc<T>),
 ) where
@@ -12758,12 +12761,12 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
                 })
             })
             .collect();
-        install_model_change_only(app.get_search_results(), results, |model| {
+        install_model_change_only(&app.get_search_results(), results, |model| {
             app.set_search_results(model);
         });
     } else {
         install_model_change_only(
-            app.get_search_results(),
+            &app.get_search_results(),
             Vec::<SearchResultItem>::new(),
             |model| app.set_search_results(model),
         );
@@ -13056,7 +13059,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     if !searching && folder_filter.is_empty() {
         startup_cache_app::persist_async(state.store.clone(), &items, total_unread);
     }
-    install_model_change_only(app.get_chats(), items, |model| app.set_chats(model));
+    install_model_change_only(&app.get_chats(), items, |model| app.set_chats(model));
     // First refresh landed: the empty state may now show.
     // Before this the model is empty only because startup
     // has not finished, and "No chats yet" was a lie.
@@ -13435,7 +13438,7 @@ fn refresh_folder_tabs(app: &AppWindow, state: &AppState) {
         });
     app.set_folder_pinned(pinned);
     app.set_folder_rule_code(SharedString::from(rule_code));
-    install_model_change_only(app.get_folders(), items, |model| app.set_folders(model));
+    install_model_change_only(&app.get_folders(), items, |model| app.set_folders(model));
     // Smart-tab badges: unread across non-archived, unmuted
     // chats; archived count gates the Archived tab's visibility.
     let conversations = state.store.list_conversations().unwrap_or_default();
@@ -13464,7 +13467,7 @@ fn refresh_pinned(app: &AppWindow, state: &AppState) {
         .ok()
         .and_then(|guard| *guard)
     else {
-        install_model_change_only(app.get_pinned_items(), Vec::<PinnedItem>::new(), |model| {
+        install_model_change_only(&app.get_pinned_items(), Vec::<PinnedItem>::new(), |model| {
             app.set_pinned_items(model);
         });
         return;
@@ -13478,7 +13481,7 @@ fn refresh_pinned(app: &AppWindow, state: &AppState) {
             text: SharedString::from(display_text(&record)),
         })
         .collect();
-    install_model_change_only(app.get_pinned_items(), items, |model| {
+    install_model_change_only(&app.get_pinned_items(), items, |model| {
         app.set_pinned_items(model);
     });
 }
@@ -13578,7 +13581,7 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
-    install_model_change_only(app.get_contacts(), contact_items, |model| {
+    install_model_change_only(&app.get_contacts(), contact_items, |model| {
         app.set_contacts(model);
     });
     contact_presence::refresh_pending_contacts(app, state);
@@ -14998,7 +15001,7 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
         .and_then(|guard| *guard)
     else {
         install_model_change_only(
-            app.get_scheduled_items(),
+            &app.get_scheduled_items(),
             Vec::<ScheduledItem>::new(),
             |model| app.set_scheduled_items(model),
         );
@@ -15058,7 +15061,7 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
-    install_model_change_only(app.get_scheduled_items(), items, |model| {
+    install_model_change_only(&app.get_scheduled_items(), items, |model| {
         app.set_scheduled_items(model);
     });
 }
@@ -20047,27 +20050,24 @@ fn startup_painting_cached(
     weak: &Weak<AppWindow>,
 ) -> anyhow::Result<Startup> {
     let db_path = data_dir.join("aether.redb");
-    match Store::open(&db_path, store_key.clone()) {
-        Ok(store) => {
-            let store = Arc::new(store);
-            // ANR slice A: read the cached frame here, on the
-            // startup worker; the event-loop closure only
-            // writes properties (no store I/O on the UI
-            // thread, however slow the decrypt/parse is).
-            let paint = startup_cache_app::load_cached(&store);
-            let paint_weak = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = paint_weak.upgrade() {
-                    startup_cache_app::paint_cached(&app, &paint);
-                }
-            });
-            set_startup_stage(weak, "Binding P2P node…", "startup-bind-node");
-            startup_with_store(data_dir, store_key, store)
-        }
-        Err(_) => {
-            set_startup_stage(weak, "Binding P2P node…", "startup-bind-node");
-            startup_with_key(data_dir, store_key)
-        }
+    if let Ok(store) = Store::open(&db_path, store_key.clone()) {
+        let store = Arc::new(store);
+        // ANR slice A: read the cached frame here, on the
+        // startup worker; the event-loop closure only
+        // writes properties (no store I/O on the UI
+        // thread, however slow the decrypt/parse is).
+        let paint = startup_cache_app::load_cached(&store);
+        let paint_weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = paint_weak.upgrade() {
+                startup_cache_app::paint_cached(&app, &paint);
+            }
+        });
+        set_startup_stage(weak, "Binding P2P node…", "startup-bind-node");
+        startup_with_store(data_dir, store_key, store)
+    } else {
+        set_startup_stage(weak, "Binding P2P node…", "startup-bind-node");
+        startup_with_key(data_dir, store_key)
     }
 }
 
@@ -30738,7 +30738,7 @@ fn refresh_search_history(app: &AppWindow, state: &AppState) {
             }),
         })
         .collect();
-    install_model_change_only(app.get_saved_searches(), saved, |model| {
+    install_model_change_only(&app.get_saved_searches(), saved, |model| {
         app.set_saved_searches(model);
     });
     let recents: Vec<SearchHistoryItem> = book
@@ -30750,7 +30750,7 @@ fn refresh_search_history(app: &AppWindow, state: &AppState) {
             detail: SharedString::from(entry.spec.detail(bn)),
         })
         .collect();
-    install_model_change_only(app.get_recent_searches(), recents, |model| {
+    install_model_change_only(&app.get_recent_searches(), recents, |model| {
         app.set_recent_searches(model);
     });
     app.set_current_search_saved(book.is_saved(&current_search_spec(app)));
@@ -32775,7 +32775,7 @@ fn sticker_picker_items(state: &AppState) -> Vec<AssetItem> {
 /// packs).
 fn refresh_sticker_packs(app: &AppWindow, state: &AppState) {
     install_model_change_only(
-        app.get_sticker_packs(),
+        &app.get_sticker_packs(),
         sticker_pack_items(state),
         |model| {
             app.set_sticker_packs(model);
@@ -32825,7 +32825,7 @@ fn emoji_set_items(state: &AppState) -> Vec<EmojiSetItem> {
 /// falls back to the built-in six when the store cannot be read,
 /// so a store error never leaves the picker empty.
 fn refresh_emoji_sets(app: &AppWindow, state: &AppState) {
-    install_model_change_only(app.get_emoji_sets(), emoji_set_items(state), |model| {
+    install_model_change_only(&app.get_emoji_sets(), emoji_set_items(state), |model| {
         app.set_emoji_sets(model);
     });
     let emoji: Vec<SharedString> = aether_store::emoji_sets::picker_emoji(&state.store)
@@ -32838,7 +32838,7 @@ fn refresh_emoji_sets(app: &AppWindow, state: &AppState) {
             },
             |list| list.into_iter().map(SharedString::from).collect(),
         );
-    install_model_change_only(app.get_active_reaction_emoji(), emoji, |model| {
+    install_model_change_only(&app.get_active_reaction_emoji(), emoji, |model| {
         app.set_active_reaction_emoji(model);
     });
 }
@@ -38513,7 +38513,7 @@ fn slice12_push_snapshot(app: &AppWindow, state: &Arc<AppState>) {
         } else {
             Vec::new()
         };
-        install_model_change_only(app.get_call_audio_routes(), items, |model| {
+        install_model_change_only(&app.get_call_audio_routes(), items, |model| {
             app.set_call_audio_routes(model);
         });
         let bluetooth_needed = live

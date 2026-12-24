@@ -1131,7 +1131,6 @@ mod tests {
         SessionBlocker::DepositSuppressed,
         SessionBlocker::DepositUnpublished,
         SessionBlocker::DepositDhtOff,
-        SessionBlocker::DepositReadbackFailed,
     ];
 
     #[test]

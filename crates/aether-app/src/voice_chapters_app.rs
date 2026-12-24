@@ -109,15 +109,22 @@ fn unready_backoff_millis(attempts: u32) -> u64 {
         .min(UNREADY_MAX_MILLIS)
 }
 
-/// `None` = still inside the negative-cache window, skip the
-/// row. `Some(media_id)` = due (or never noted); `media_id` is
+enum UnreadyGate {
+    Skip,
+    Due(Option<String>),
+}
+
+/// `Skip` = still inside the negative-cache window, skip the
+/// row. `Due(media_id)` = due (or never noted); `media_id` is
 /// the id learned on an earlier attempt, if any.
-fn unready_gate(message_id: &str, now_millis: u64) -> Option<Option<String>> {
-    let guard = unready().lock().ok()?;
+fn unready_gate(message_id: &str, now_millis: u64) -> UnreadyGate {
+    let Ok(guard) = unready().lock() else {
+        return UnreadyGate::Skip;
+    };
     match guard.get(message_id) {
-        Some(entry) if now_millis < entry.retry_after_millis => None,
-        Some(entry) => Some(entry.media_id.clone()),
-        None => Some(None),
+        Some(entry) if now_millis < entry.retry_after_millis => UnreadyGate::Skip,
+        Some(entry) => UnreadyGate::Due(entry.media_id.clone()),
+        None => UnreadyGate::Due(None),
     }
 }
 
@@ -474,24 +481,23 @@ fn patch(app: &AppWindow, state: &Arc<AppState>) {
             continue;
         }
         had_unready = true;
-        let Some(known_media_id) = unready_gate(item.id.as_str(), now_millis) else {
+        let UnreadyGate::Due(known_media_id) = unready_gate(item.id.as_str(), now_millis) else {
             continue;
         };
-        let media_id = match known_media_id {
-            Some(media_id) => media_id,
-            None => {
-                let media_id = state
-                    .store
-                    .get_message(item.id.as_str())
-                    .ok()
-                    .flatten()
-                    .and_then(|message| message.media_id.clone());
-                let Some(media_id) = media_id else {
-                    note_unready(item.id.as_str(), None, now_millis);
-                    continue;
-                };
-                media_id
-            }
+        let media_id = if let Some(media_id) = known_media_id {
+            media_id
+        } else {
+            let media_id = state
+                .store
+                .get_message(item.id.as_str())
+                .ok()
+                .flatten()
+                .and_then(|message| message.media_id.clone());
+            let Some(media_id) = media_id else {
+                note_unready(item.id.as_str(), None, now_millis);
+                continue;
+            };
+            media_id
         };
         if cached(state, &media_id).is_none() {
             match schedule(state, &media_id) {

@@ -823,7 +823,8 @@ fn call_firebase_stub_status() -> String {
                     &[jni::objects::JValue::Object(activity.as_ref())],
                 )?
                 .l()?;
-            let text = jni::objects::JString::from(result);
+            let text: jni::objects::JString<'_> =
+                env.cast_local::<jni::objects::JString<'_>>(result)?;
             Ok(text.try_to_string(env).unwrap_or_default())
         })
     }) else {
@@ -1446,7 +1447,11 @@ async fn handle_distributor_event(state: &Arc<AppState>, event: PushEvent) {
             );
         }
         // Handled in `handle_push_event` before this point.
-        PushEvent::GmsToken { .. } | PushEvent::GmsError { .. } | PushEvent::GmsMessage { .. } => {}
+        PushEvent::GmsToken { .. }
+        | PushEvent::GmsError { .. }
+        | PushEvent::GmsMessage { .. }
+        | PushEvent::FcmToken { .. }
+        | PushEvent::FcmError { .. } => {}
     }
 }
 
@@ -2572,13 +2577,11 @@ pub fn with_invite_push_segment(invite: &str, segment: Option<&str>) -> String {
     let mut placed = false;
     for part in parts {
         if part.starts_with("push=") {
-            if !placed {
-                if let Some(segment) = segment {
-                    out.push_str(";push=");
-                    out.push_str(segment);
-                }
-                placed = true;
+            if let Some(segment) = segment.filter(|_| !placed) {
+                out.push_str(";push=");
+                out.push_str(segment);
             }
+            placed = true;
             // Drop duplicate push segments: first wins in the
             // parser, so keeping later ones only misleads.
             continue;

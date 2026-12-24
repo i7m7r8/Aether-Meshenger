@@ -732,7 +732,7 @@ fn glare_contact_frame_allowed(state: Option<ContactState>) -> bool {
 /// carry the bound Accept frame, never a fresh Request.
 /// Sealing Request (the old behaviour, incl. room-redeem
 /// accepts tapped with no session) surfaced a new
-/// PendingIncoming on the scanner under the issuer's
+/// `PendingIncoming` on the scanner under the issuer's
 /// conversation pair — conversation split, accept lost.
 /// The Accept echoes our pair and binds the peer's crossed
 /// pair, so ingest converges on one conversation.
@@ -761,7 +761,7 @@ fn deposit_contact_frame(
 }
 
 /// Pure consent gate for a deposit-carried Accept: only a
-/// peer we requested (PendingOutgoing — incl. room scanner)
+/// peer we requested (`PendingOutgoing` — incl. room scanner)
 /// or already Accepted may unlock us. Anything else holds
 /// for retry, never installs consent from a stranger.
 fn deposit_accept_consented(states: &[Option<ContactState>]) -> bool {
@@ -1298,7 +1298,7 @@ impl DepositPublishOutcome {
     }
 
     /// Stored (receipt) but no copy read back verbatim:
-    /// the exact stage is DEPOSIT_READBACK_FAILED, not a
+    /// the exact stage is `DEPOSIT_READBACK_FAILED`, not a
     /// generic publishing/weak-store stage.
     fn readback_failed(&self) -> bool {
         self.best_stored_at > 0 && self.readback_probes > 0 && !self.readback_verified
@@ -1458,7 +1458,7 @@ fn save_deposits(state: &AppState, deposits: &[PendingDeposit]) {
 /// surface consumed the source; the poll skip then holds
 /// only while that exact request is still
 /// surfaced/terminal — if the book entry regressed
-/// (deleted, crossed PendingOutgoing, replaced by a
+/// (deleted, crossed `PendingOutgoing`, replaced by a
 /// newer request) and no keeper shields the source, the
 /// deposit re-ingests (drop code 21) instead of the
 /// request being wedged behind a bare processed id.
@@ -5099,9 +5099,10 @@ const FRAMELESS_SOURCE_REQUEST: &str = "frameless";
 fn source_request_id_of(deposit: &FirstContactDeposit) -> String {
     match deposit.contact_frame_json.as_deref() {
         None => FRAMELESS_SOURCE_REQUEST.to_string(),
-        Some(json) => serde_json::from_str::<ContactFrame>(json)
-            .map(|frame| frame.request_id.to_string())
-            .unwrap_or_default(),
+        Some(json) => match serde_json::from_str::<ContactFrame>(json) {
+            Ok(frame) => frame.request_id.to_string(),
+            Err(_) => String::new(),
+        },
     }
 }
 
@@ -5115,11 +5116,11 @@ fn source_request_id_of(deposit: &FirstContactDeposit) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeeperShieldVerdict {
     /// This exact request surfaced/settled, or the peer
-    /// is Accepted/Blocked, or the source was frame-less.
+    /// is `Accepted`/`Blocked`, or the source was frame-less.
     Shielded,
-    /// No entry / PendingOutgoing: never surfaced.
+    /// No entry / `PendingOutgoing`: never surfaced.
     Unsurfaced,
-    /// PendingIncoming/Declined exists but names a
+    /// `PendingIncoming`/`Declined` exists but names a
     /// different (or, legacy, unprovable) request.
     StaleState,
 }
@@ -5267,7 +5268,7 @@ fn pending_source_ids(
 
 /// Keeper sources deliberately left unshielded, as
 /// `source_id -> (peer_id, verdict)` so the poll can log
-/// + ledger the heal (drop 19 unsurfaced / drop 20
+/// and ledger the heal (drop 19 unsurfaced / drop 20
 /// stale-state) at the moment such a source is actually
 /// re-ingested — not on every poll that merely holds
 /// the keeper.
@@ -5362,6 +5363,40 @@ async fn poll_and_ingest(
 /// the inbox was actually checked, and suppressing that
 /// line made a wedged inbox indistinguishable from an
 /// empty one in diagnostics.
+fn stamp_poll_ledger(
+    fc: &FirstContactState,
+    archive: bool,
+    found: usize,
+    not_found: usize,
+    invalid: usize,
+    timed_out: usize,
+) {
+    let outcome = poll_outcome_code(found as u64, invalid as u64, timed_out as u64);
+    if archive {
+        fc.archive_last_poll_finished_millis
+            .store(now_millis(), Ordering::SeqCst);
+        fc.archive_last_found.store(found as u64, Ordering::SeqCst);
+        fc.archive_last_not_found
+            .store(not_found as u64, Ordering::SeqCst);
+        fc.archive_last_invalid
+            .store(invalid as u64, Ordering::SeqCst);
+        fc.archive_last_timed_out
+            .store(timed_out as u64, Ordering::SeqCst);
+        fc.archive_last_outcome.store(outcome, Ordering::SeqCst);
+    } else {
+        fc.inbox_last_poll_finished_millis
+            .store(now_millis(), Ordering::SeqCst);
+        fc.inbox_last_found.store(found as u64, Ordering::SeqCst);
+        fc.inbox_last_not_found
+            .store(not_found as u64, Ordering::SeqCst);
+        fc.inbox_last_invalid
+            .store(invalid as u64, Ordering::SeqCst);
+        fc.inbox_last_timed_out
+            .store(timed_out as u64, Ordering::SeqCst);
+        fc.inbox_last_outcome.store(outcome, Ordering::SeqCst);
+    }
+}
+
 async fn ingest_poll_fetches(
     state: &Arc<AppState>,
     fc: &FirstContactState,
@@ -5424,30 +5459,7 @@ async fn ingest_poll_fetches(
     // archive ledger only — an archive sweep (64 slots,
     // mostly not_found) must never overwrite the routine
     // counts that prove the fresh-request poll ran.
-    let outcome = poll_outcome_code(found as u64, invalid as u64, timed_out as u64);
-    if archive {
-        fc.archive_last_poll_finished_millis
-            .store(now_millis(), Ordering::SeqCst);
-        fc.archive_last_found.store(found as u64, Ordering::SeqCst);
-        fc.archive_last_not_found
-            .store(not_found as u64, Ordering::SeqCst);
-        fc.archive_last_invalid
-            .store(invalid as u64, Ordering::SeqCst);
-        fc.archive_last_timed_out
-            .store(timed_out as u64, Ordering::SeqCst);
-        fc.archive_last_outcome.store(outcome, Ordering::SeqCst);
-    } else {
-        fc.inbox_last_poll_finished_millis
-            .store(now_millis(), Ordering::SeqCst);
-        fc.inbox_last_found.store(found as u64, Ordering::SeqCst);
-        fc.inbox_last_not_found
-            .store(not_found as u64, Ordering::SeqCst);
-        fc.inbox_last_invalid
-            .store(invalid as u64, Ordering::SeqCst);
-        fc.inbox_last_timed_out
-            .store(timed_out as u64, Ordering::SeqCst);
-        fc.inbox_last_outcome.store(outcome, Ordering::SeqCst);
-    }
+    stamp_poll_ledger(fc, archive, found, not_found, invalid, timed_out);
     let mut ingested = 0usize;
     // The same payload legitimately appears in several
     // slot/epoch copies (slot rotation, epoch rollover,

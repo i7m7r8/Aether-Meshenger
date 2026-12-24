@@ -1620,7 +1620,7 @@ fn book_is_accepted(state: &AppState, peer_id: &str) -> bool {
 /// generation)`. Every schedule path used to decrypt the
 /// blob from the encrypted store on every call — the
 /// retransmit tick alone loaded it twice (due-round step
-/// + watcher re-arm), and the accept tail re-loaded it
+/// and watcher re-arm), and the accept tail re-loaded it
 /// just to find the entry the transition had armed. The
 /// persisted blob stays the source of truth across
 /// restarts; this only skips re-decrypting it while
@@ -1633,11 +1633,12 @@ fn book_is_accepted(state: &AppState, peer_id: &str) -> bool {
 /// All schedule load/modify/save paths already serialise
 /// on [`accept_resend_lock`]; the cache lock only guards
 /// the slot itself and is never held across a store read.
-static ACCEPT_RESEND_CACHE: std::sync::Mutex<Option<(u64, u64, HashMap<String, AcceptResend>)>> =
+type AcceptResendCacheEntry = (u64, u64, HashMap<String, AcceptResend>);
+
+static ACCEPT_RESEND_CACHE: std::sync::Mutex<Option<AcceptResendCacheEntry>> =
     std::sync::Mutex::new(None);
 
-fn accept_resend_cache()
--> std::sync::MutexGuard<'static, Option<(u64, u64, HashMap<String, AcceptResend>)>> {
+fn accept_resend_cache() -> std::sync::MutexGuard<'static, Option<AcceptResendCacheEntry>> {
     ACCEPT_RESEND_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2290,11 +2291,13 @@ pub(crate) fn room_issued_after_decline(room_created_millis: u64, declined_milli
 /// (canonical first, incoming before outgoing), then any
 /// Accepted, then the freshest Declined (a room issued
 /// after it is fresh consent and surfaces). Pure for tests.
+type RoomRedeemEntry = (bool, ContactState, u64, Uuid);
+
 pub(crate) fn room_redeem_effective_entry(
-    entries: &[(bool, ContactState, u64, Uuid)],
+    entries: &[RoomRedeemEntry],
     room_created_millis: u64,
 ) -> Option<(ContactState, u64, Uuid)> {
-    let pick = |want: &dyn Fn(&(bool, ContactState, u64, Uuid)) -> bool| {
+    let pick = |want: &dyn Fn(&RoomRedeemEntry) -> bool| {
         entries
             .iter()
             .filter(|entry| want(entry))
@@ -2325,11 +2328,7 @@ pub(crate) fn room_redeem_effective_entry(
 /// [`room_redeem_effective_entry`] input. The alias scan
 /// runs after the book lock drops: `canonical_identity`
 /// takes the session lock, never the book lock.
-fn room_redeemer_entries(
-    state: &AppState,
-    peer: &str,
-    canonical: &str,
-) -> Vec<(bool, ContactState, u64, Uuid)> {
+fn room_redeemer_entries(state: &AppState, peer: &str, canonical: &str) -> Vec<RoomRedeemEntry> {
     let snapshot: Vec<(String, ContactState, u64, Uuid)> = state.contact_book.lock().map_or_else(
         |_| Vec::new(),
         |book| {

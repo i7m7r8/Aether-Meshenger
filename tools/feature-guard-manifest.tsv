@@ -21,10 +21,12 @@
 crates/aether-app/android/java/org/aether/AetherConnectionService.java	206
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	99
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
+crates/aether-app/android/java/org/aether/BootReceiver.java	24
 crates/aether-app/android/java/org/aether/CallAudioFocus.java	336
 crates/aether-app/android/java/org/aether/CallPlatform.java	343
 crates/aether-app/android/java/org/aether/CallService.java	296
 crates/aether-app/android/java/org/aether/DeepLinkActivity.java	39
+crates/aether-app/android/java/org/aether/FirebasePushService.java	101
 crates/aether-app/android/java/org/aether/GmsPushConnector.java	54
 crates/aether-app/android/java/org/aether/GmsPushReceiver.java	185
 crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
@@ -36,7 +38,7 @@ crates/aether-app/android/java/org/aether/MultiPickActivity.java	396
 crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	129
 crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	63
 crates/aether-app/android/java/org/aether/PushConnector.java	108
-crates/aether-app/android/java/org/aether/PushNotifications.java	630
+crates/aether-app/android/java/org/aether/PushNotifications.java	790
 crates/aether-app/android/java/org/aether/PushReceiver.java	155
 crates/aether-app/android/java/org/aether/PushWatchService.java	89
 crates/aether-app/android/java/org/aether/RaiseToForegroundService.java	19
@@ -308,7 +310,7 @@ crates/aether-p2p/src/swarm_maintainer.rs	229
 crates/aether-p2p/src/swarm_topology.rs	186
 crates/aether-p2p/src/transport.rs	130
 crates/aether-push/src/embedded.rs	232
-crates/aether-push/src/endpoint.rs	302
+crates/aether-push/src/endpoint.rs	380
 crates/aether-push/src/fcm.rs	353
 crates/aether-push/src/gms.rs	242
 crates/aether-push/src/lib.rs	67
@@ -326,5 +328,3 @@ crates/aether-store/src/lib.rs	42
 crates/aether-store/src/records.rs	405
 crates/aether-store/src/smart_search.rs	823
 crates/aether-store/src/store.rs	2852
-crates/aether-app/android/java/org/aether/BootReceiver.java	24
-crates/aether-app/android/java/org/aether/FirebasePushService.java	101
