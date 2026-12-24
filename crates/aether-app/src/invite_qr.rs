@@ -421,6 +421,22 @@ pub fn cached_invite_prekey_bundle(
     None
 }
 
+/// Forget the cached bundle for exactly this fingerprint +
+/// endpoint (deposit recreation after an unacked deposit:
+/// the cached signed prekey may have rotated out, and
+/// re-sealing to it repeats undecryptable forever; the
+/// fresh identity-record fetch re-caches the current one).
+pub fn forget_cached_invite_prekey_bundle(state: &AppState, fingerprint: &str, endpoint_id: &str) {
+    let mut entries = load_invite_bundle_cache(state);
+    let before = entries.len();
+    entries.retain(|entry| {
+        !(entry.fingerprint.eq_ignore_ascii_case(fingerprint) && entry.endpoint_id == endpoint_id)
+    });
+    if entries.len() != before {
+        save_invite_bundle_cache(state, &entries);
+    }
+}
+
 /// Import path for `add_contact`: extract the `pk1` bundle
 /// from a pasted/scanned invite and cache it when verified.
 /// `Absent`/`Rejected` change nothing — the caller proceeds

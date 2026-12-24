@@ -315,6 +315,15 @@ pub(crate) struct FirstContactState {
     /// Peers whose deposit stored somewhere at least once
     /// this boot.
     published_deposits: Mutex<HashSet<String>>,
+    /// Targets whose previous deposit was retired (dead /
+    /// recreation-due) and whose next creation must fetch
+    /// the fresh identity record instead of re-sealing to
+    /// a cached invite bundle. Survives the dead-path
+    /// clearing `published_deposits` — checking that set
+    /// in `create_deposit` was dead on the normal path,
+    /// because retirement removed the target first, so a
+    /// rotated signed prekey repeated undecryptable.
+    recreation_refetch_targets: Mutex<HashSet<String>>,
     /// slice1: verified device lists for fan-out planning.
     known_memberships: Mutex<HashMap<String, (String, u64, Vec<(String, String)>)>>,
     create_attempts: Mutex<HashMap<String, u64>>,
@@ -2129,14 +2138,41 @@ pub(crate) fn request_deposit_now_in(fc: &FirstContactState, state: &AppState, p
 /// defer check and phase-locked deposit creation behind
 /// the dial (contact regression 2026-12-24).
 pub(crate) fn flag_deposit_urgent_soft(state: &AppState, peer_id: &str) {
-    let fc = global_fc();
+    flag_deposit_urgent_soft_in(global_fc(), state, peer_id);
+}
+
+/// Per-instance [`flag_deposit_urgent_soft`] (simulation
+/// gate / tests): urgent flag + urgent-peer only, create /
+/// prelim / fingerprint stamps untouched.
+pub(crate) fn flag_deposit_urgent_soft_in(fc: &FirstContactState, state: &AppState, peer_id: &str) {
+    flag_deposit_urgent_soft_core(fc, peer_id);
+    if !state.dht_enabled() {
+        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositDhtOff);
+    }
+}
+
+/// Stamp-preserving core of the soft trigger (unit-tested):
+/// urgent-peer + urgent flag only.
+fn flag_deposit_urgent_soft_core(fc: &FirstContactState, peer_id: &str) {
     if let Ok(mut peers) = fc.urgent_deposit_peers.lock() {
         peers.insert(peer_id.to_string());
     }
     flag_deposit_urgent(fc);
-    if !state.dht_enabled() {
-        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositDhtOff);
+}
+
+/// Mark `target` for fresh-identity fetch on its next
+/// deposit creation (previous deposit retired).
+fn mark_recreation_refetch(fc: &FirstContactState, target: &str) {
+    if let Ok(mut targets) = fc.recreation_refetch_targets.lock() {
+        targets.insert(target.to_string());
     }
+}
+
+/// Consume the recreation-refetch mark for `target`.
+fn take_recreation_refetch(fc: &FirstContactState, target: &str) -> bool {
+    fc.recreation_refetch_targets
+        .lock()
+        .is_ok_and(|mut targets| targets.remove(target))
 }
 
 /// Flag an urgent deposit-first round (event trigger).
@@ -3655,6 +3691,13 @@ async fn drive_pending_deposits(
             if let Ok(mut published) = fc.published_deposits.lock() {
                 published.remove(target);
             }
+            // Recreation after a retired deposit must fetch
+            // the fresh identity record: mark it here, where
+            // retirement happens, because clearing
+            // `published_deposits` above made the
+            // already-published check in `create_deposit`
+            // unreachable on this normal path.
+            mark_recreation_refetch(fc, target);
             if let Ok(mut attempts) = fc.create_attempts.lock() {
                 attempts.remove(target);
                 attempts.remove(peer_id);
@@ -4451,6 +4494,18 @@ async fn create_deposits_for_peer(
         )
         .await;
     }
+    finish_create_deposits_for_peer(state, fc, peer_id, &targets);
+}
+
+/// Tail of [`create_deposits_for_peer`]: drop the urgent
+/// mark, then re-arm it when a target deferred behind a
+/// direct handshake.
+fn finish_create_deposits_for_peer(
+    state: &Arc<AppState>,
+    fc: &FirstContactState,
+    peer_id: &str,
+    targets: &[(String, String)],
+) {
     if let Ok(mut peers) = fc.urgent_deposit_peers.lock() {
         peers.remove(peer_id);
     }
@@ -4572,7 +4627,19 @@ async fn create_deposit(
         .published_deposits
         .lock()
         .is_ok_and(|set| set.contains(device_id));
-    let invite_bundle = if already_published {
+    // Recreation mark set at retirement (dead path clears
+    // `published_deposits` first, so that check alone was
+    // dead); consume it and drop held + persistent cached
+    // bundles so neither lazy-seed nor a later round can
+    // re-seal to a rotated-out signed prekey.
+    let recreation_refetch = take_recreation_refetch(fc, device_id);
+    if recreation_refetch {
+        if let Ok(mut bundles) = fc.verified_invite_bundles.lock() {
+            bundles.remove(device_id);
+        }
+        crate::invite_qr::forget_cached_invite_prekey_bundle(state, fingerprint, device_id);
+    }
+    let invite_bundle = if already_published || recreation_refetch {
         // Recreation after an unacked published deposit:
         // fetch the fresh identity record instead of
         // re-sealing to a possibly rotated-out cached
@@ -8489,6 +8556,46 @@ mod tests {
         ));
         assert!(take_deposit_urgent(&fc));
         assert!(!take_deposit_urgent(&fc));
+    }
+
+    #[test]
+    fn soft_trigger_preserves_stamps_and_recreation_mark_survives() {
+        // Soft background trigger: urgent flag + urgent-peer
+        // set, create/prelim/fingerprint stamps untouched
+        // (hard clearing every heal phase-locked creation).
+        let fc = FirstContactState::new();
+        let peer = "soft-trigger-test-peer";
+        let stamp = now_millis();
+        for ledger in [
+            &fc.create_attempts,
+            &fc.prelim_membership_attempts,
+            &fc.fingerprint_resolve_attempts,
+        ] {
+            ledger.lock().unwrap().insert(peer.to_string(), stamp);
+        }
+        flag_deposit_urgent_soft_core(&fc, peer);
+        assert!(fc.urgent_deposit_peers.lock().unwrap().contains(peer));
+        for ledger in [
+            &fc.create_attempts,
+            &fc.prelim_membership_attempts,
+            &fc.fingerprint_resolve_attempts,
+        ] {
+            assert_eq!(ledger.lock().unwrap().get(peer).copied(), Some(stamp));
+        }
+        assert!(take_deposit_urgent(&fc));
+        // Recreation mark: set at retirement, consumed once
+        // by the next creation, independent of
+        // published_deposits clearing.
+        assert!(!take_recreation_refetch(&fc, peer));
+        if let Ok(mut published) = fc.published_deposits.lock() {
+            published.insert(peer.to_string());
+        }
+        mark_recreation_refetch(&fc, peer);
+        if let Ok(mut published) = fc.published_deposits.lock() {
+            published.remove(peer);
+        }
+        assert!(take_recreation_refetch(&fc, peer));
+        assert!(!take_recreation_refetch(&fc, peer));
     }
 
     #[test]

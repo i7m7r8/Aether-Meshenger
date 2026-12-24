@@ -2152,6 +2152,16 @@ pub fn overview(
     for record in book.records() {
         count_identity(&record.identity_id, false, &mut counts, &mut blocked_rows);
     }
+    // Identities known only by a safety-change alert (no
+    // contact row, no book entry, no trust record): level
+    // derives Changed from the alert, but no loop above
+    // ever visited them, so the overview under-counted
+    // Identity changed (0 for an alert-only peer).
+    let mut alert_only: Vec<&String> = snapshot.alerts.keys().collect();
+    alert_only.sort();
+    for peer_id in alert_only {
+        count_identity(peer_id, false, &mut counts, &mut blocked_rows);
+    }
     let mut overview_rows = Vec::new();
     for lvl in [
         TrustLevel::Verified,

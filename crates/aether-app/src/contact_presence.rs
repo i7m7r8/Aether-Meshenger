@@ -1402,7 +1402,11 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
             // and its failure is caught by the next round.
             if state.peer_public_identity(&peer_id).is_none() || !state.handshake_inflight(&peer_id)
             {
-                crate::first_contact_app::request_deposit_now(state, &peer_id);
+                // Soft: this retransmit round repeats every
+                // 15 s; hard-clearing create/prelim stamps
+                // each round phase-locked deposit creation
+                // behind the dial it spawns below.
+                crate::first_contact_app::flag_deposit_urgent_soft(state, &peer_id);
             }
             // No ratchet yet: (re)start identity exchange +
             // handshake off the tick thread (DHT lookup can
@@ -1425,7 +1429,9 @@ pub fn resend_pending_requests(state: &Arc<AppState>) {
                 // deposit instead of queueing a frame the
                 // node task must drop at encrypt time.
                 if !state.session.has_session(&peer_id) {
-                    crate::first_contact_app::request_deposit_now(&state, &peer_id);
+                    // Soft: watcher repeats on the retransmit
+                    // cadence; do not clear create stamps.
+                    crate::first_contact_app::flag_deposit_urgent_soft(&state, &peer_id);
                     return;
                 }
                 // Session landed: refresh candidates and send
@@ -1621,7 +1627,12 @@ fn accept_resend_burn_send_round(
 fn book_is_accepted(state: &AppState, peer_id: &str) -> bool {
     let canonical = state.session.canonical_identity(peer_id);
     state.contact_book.lock().is_ok_and(|book| {
-        heal_book_state(book.state(&canonical), book.state(peer_id)) == Some(ContactState::Accepted)
+        heal_book_state(
+            book.get(&canonical)
+                .map(|entry| (entry.state, entry.updated_millis)),
+            book.get(peer_id)
+                .map(|entry| (entry.state, entry.updated_millis)),
+        ) == Some(ContactState::Accepted)
     })
 }
 
@@ -1854,32 +1865,53 @@ fn parked_frame_action(
 }
 
 /// Effective book state across canonical and raw keys for
-/// session heals: refused under either key wins, otherwise
-/// canonical decides, alias only when canonical absent.
+/// session heals, timestamp-aware: `Blocked` under either
+/// key always wins (safety, never dial a blocked peer on a
+/// newer alias row). Otherwise the newer transition wins,
+/// so a stale split-key `Declined` no longer suppresses a
+/// later `Accepted`/`PendingOutgoing` under the other key
+/// (and a newer decline still suppresses an older accept);
+/// equal timestamps keep canonical-first, then refused.
 fn heal_book_state(
-    canonical: Option<ContactState>,
-    alias: Option<ContactState>,
+    canonical: Option<(ContactState, u64)>,
+    alias: Option<(ContactState, u64)>,
 ) -> Option<ContactState> {
-    [canonical, alias]
+    let entries = [canonical, alias];
+    if entries
         .into_iter()
         .flatten()
-        .find(|state| matches!(state, ContactState::Blocked))
-        .or_else(|| {
-            [canonical, alias]
-                .into_iter()
-                .flatten()
-                .find(|state| matches!(state, ContactState::Declined))
-        })
-        .or(canonical)
-        .or(alias)
+        .any(|(state, _)| state == ContactState::Blocked)
+    {
+        return Some(ContactState::Blocked);
+    }
+    match (canonical, alias) {
+        (Some((canonical_state, canonical_at)), Some((alias_state, alias_at))) => {
+            if alias_at > canonical_at {
+                Some(alias_state)
+            } else if canonical_at > alias_at {
+                Some(canonical_state)
+            } else if canonical_state == ContactState::Declined
+                || alias_state == ContactState::Declined
+            {
+                Some(ContactState::Declined)
+            } else {
+                Some(canonical_state)
+            }
+        }
+        (Some((state, _)), None) | (None, Some((state, _))) => Some(state),
+        (None, None) => None,
+    }
 }
 
 fn book_state_either_key(state: &AppState, peer_id: &str, canonical: &str) -> Option<ContactState> {
-    state
-        .contact_book
-        .lock()
-        .ok()
-        .and_then(|book| heal_book_state(book.state(canonical), book.state(peer_id)))
+    state.contact_book.lock().ok().and_then(|book| {
+        heal_book_state(
+            book.get(canonical)
+                .map(|entry| (entry.state, entry.updated_millis)),
+            book.get(peer_id)
+                .map(|entry| (entry.state, entry.updated_millis)),
+        )
+    })
 }
 
 /// Spawn session establishment on a worker thread (it
@@ -2068,7 +2100,9 @@ fn resend_due_accepts(state: &Arc<AppState>) {
                 // does not need the dial to land. Trigger it
                 // alongside the session setup (accepted-but-
                 // sessionless is deposit-eligible).
-                crate::first_contact_app::request_deposit_now(state, &peer_id);
+                // Soft: heal rounds repeat; hard stamp
+                // clearing phase-locked deposit creation.
+                crate::first_contact_app::flag_deposit_urgent_soft(state, &peer_id);
                 let state = Arc::clone(state);
                 let peer_id = peer_id.clone();
                 std::thread::spawn(move || {
@@ -6124,32 +6158,71 @@ mod tests {
     #[test]
     fn heal_book_state_canonical_first_refused_either_key() {
         use ContactState::*;
+        // Equal timestamps: canonical first, refused wins.
         assert_eq!(
-            heal_book_state(Some(PendingOutgoing), Some(PendingIncoming)),
+            heal_book_state(Some((PendingOutgoing, 1)), Some((PendingIncoming, 1))),
             Some(PendingOutgoing)
         );
         assert_eq!(
-            heal_book_state(Some(PendingIncoming), Some(PendingOutgoing)),
+            heal_book_state(Some((PendingIncoming, 1)), Some((PendingOutgoing, 1))),
             Some(PendingIncoming)
         );
         assert_eq!(
-            heal_book_state(Some(Blocked), Some(PendingOutgoing)),
+            heal_book_state(Some((Blocked, 1)), Some((PendingOutgoing, 1))),
             Some(Blocked)
         );
         assert_eq!(
-            heal_book_state(Some(Accepted), Some(Blocked)),
+            heal_book_state(Some((Accepted, 1)), Some((Blocked, 1))),
             Some(Blocked)
         );
         assert_eq!(
-            heal_book_state(Some(PendingOutgoing), Some(Declined)),
+            heal_book_state(Some((PendingOutgoing, 1)), Some((Declined, 1))),
             Some(Declined)
         );
         assert_eq!(
-            heal_book_state(None, Some(PendingOutgoing)),
+            heal_book_state(None, Some((PendingOutgoing, 1))),
             Some(PendingOutgoing)
         );
         assert_eq!(heal_book_state(None, None), None);
-        let refused = heal_book_state(Some(Blocked), Some(PendingOutgoing));
+        // Timestamp-aware: a stale split-key Declined must
+        // not suppress a later Accepted / PendingOutgoing
+        // under the other key (accept-resend/watcher heal).
+        assert_eq!(
+            heal_book_state(Some((Declined, 1)), Some((Accepted, 2))),
+            Some(Accepted)
+        );
+        assert_eq!(
+            heal_book_state(Some((Accepted, 2)), Some((Declined, 1))),
+            Some(Accepted)
+        );
+        assert_eq!(
+            heal_book_state(Some((Declined, 1)), Some((PendingOutgoing, 2))),
+            Some(PendingOutgoing)
+        );
+        // A newer Declined still suppresses an older accept.
+        assert_eq!(
+            heal_book_state(Some((Accepted, 1)), Some((Declined, 2))),
+            Some(Declined)
+        );
+        assert_eq!(
+            heal_book_state(Some((Declined, 2)), Some((Accepted, 1))),
+            Some(Declined)
+        );
+        // Blocked wins regardless of timestamp (safety).
+        assert_eq!(
+            heal_book_state(Some((Accepted, 9)), Some((Blocked, 1))),
+            Some(Blocked)
+        );
+        assert_eq!(
+            heal_book_state(Some((Blocked, 1)), Some((Accepted, 9))),
+            Some(Blocked)
+        );
+        // Newer alias Accepted beats older canonical pending.
+        assert_eq!(
+            heal_book_state(Some((PendingOutgoing, 1)), Some((Accepted, 2))),
+            Some(Accepted)
+        );
+        let refused = heal_book_state(Some((Blocked, 1)), Some((PendingOutgoing, 1)));
         assert_eq!(
             identity_restart_action(refused, false, true),
             ZombieSessionAction::None

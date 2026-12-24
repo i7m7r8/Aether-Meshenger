@@ -494,6 +494,22 @@ pub fn forget_redeem_peer(state: &AppState, peer: &str) {
     if kept.len() != peers.len() {
         save_redeem_peers(state, &kept);
     }
+    // `is_redeem_peer` also honours a still-live pending
+    // redeem (pre-record installs), so consuming only the
+    // redeem-peer record left the peer reading as a redeem
+    // peer until room expiry — a replayed synthesised-id
+    // reply could still bind a later re-request, and the
+    // pending token kept re-driving after settlement.
+    // Consume the pending redeem for this peer too.
+    let pending = load_pending_redeems(state);
+    let kept_pending: Vec<PendingRedeem> = pending
+        .iter()
+        .filter(|entry| !redeem_peer_matches(state, &entry.peer_id, peer))
+        .cloned()
+        .collect();
+    if kept_pending.len() != pending.len() {
+        save_pending_redeems(state, &kept_pending);
+    }
 }
 
 /// Rooms with a live watcher thread in this process, so the
