@@ -121,6 +121,14 @@ const WORD_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("word_inde
 /// open rebuilds both indexes once and sets it (see
 /// `Store::migrate_word_index_v3`).
 const WORD_INDEX_V3_KEY: &str = "word_index_v3";
+/// Marker key in [`STORE_HEADER`] recording that legacy
+/// pending-reaction rows have been re-keyed to the
+/// per-member key (see
+/// `Store::migrate_pending_reaction_keys`). Absent on
+/// stores written before per-member keys: open re-keys
+/// once and sets it, instead of decrypting and scanning
+/// the whole pending-reactions table on every open.
+const PENDING_REACTION_KEYS_V1_KEY: &str = "pending_reaction_keys_v1";
 /// Superseded v2 marker, removed by the v3 rebuild.
 const WORD_INDEX_V2_KEY: &str = "word_index_v2";
 /// Index: `keyed_blake3(trigram):message_id` ->
@@ -2483,8 +2491,21 @@ impl Store {
     /// whose per-member row already exists is dropped — the
     /// newer row supersedes it, exactly as a re-toggle would.
     /// Idempotent: rows already under the per-member key are
-    /// left untouched.
+    /// left untouched. Runs once: the
+    /// [`PENDING_REACTION_KEYS_V1_KEY`] marker is set in the
+    /// same transaction as the re-keying, so later opens are
+    /// one header-table read instead of a full decrypting
+    /// scan of the table under a write transaction. A legacy
+    /// row merged in afterwards (older backup) is still
+    /// honoured by the accessors until it is superseded.
     fn migrate_pending_reaction_keys(&self) -> Result<()> {
+        {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(STORE_HEADER)?;
+            if t.get(PENDING_REACTION_KEYS_V1_KEY)?.is_some() {
+                return Ok(());
+            }
+        }
         let guard = self.lock_key();
         // Stream the table in key batches inside the write
         // transaction, moving one row at a time: a large
@@ -2493,10 +2514,10 @@ impl Store {
         // full. A moved row inserted ahead of the cursor is
         // visited once more and recognised as already
         // per-member; behind the cursor it is simply done.
-        // With nothing to move the transaction is dropped
-        // uncommitted, so the common open writes nothing.
+        // The marker is set in this same transaction, so a
+        // crash mid-migration leaves no marker and the next
+        // open simply migrates again.
         let txn = self.db.begin_write()?;
-        let mut moved = false;
         {
             let mut t = txn.open_table(PENDING_REACTIONS)?;
             let mut cursor: Option<String> = None;
@@ -2535,13 +2556,14 @@ impl Store {
                         t.insert(new_key.as_str(), ciphertext.as_slice())?;
                     }
                     t.remove(key.as_str())?;
-                    moved = true;
                 }
             }
         }
-        if moved {
-            txn.commit()?;
+        {
+            let mut header = txn.open_table(STORE_HEADER)?;
+            header.insert(PENDING_REACTION_KEYS_V1_KEY, b"1".as_slice())?;
         }
+        txn.commit()?;
         Ok(())
     }
 
@@ -5309,7 +5331,17 @@ mod tests {
         assert_eq!(store.list_pending_reactions().unwrap().len(), 1);
         // Reopening migrates it to the per-member key; the record
         // survives unchanged and a second member's row now
-        // coexists with it.
+        // coexists with it. Drop the marker first: a store an
+        // older build wrote never had one, and with it present
+        // the migration is (by design) a no-op header read.
+        {
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut header = txn.open_table(STORE_HEADER).unwrap();
+                header.remove(PENDING_REACTION_KEYS_V1_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+        }
         drop(store);
         let reopened = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         let migrated = reopened
