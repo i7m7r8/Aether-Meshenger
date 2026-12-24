@@ -3486,23 +3486,23 @@ async fn prelim_membership_discovery(
     if let Ok(mut attempts) = fc.prelim_membership_attempts.lock() {
         attempts.insert(peer_id.to_string(), now);
     }
-    let (signing_public, identity_fetch) = match state.peer_public_identity(peer_id) {
-        Some(public) => (Some(public.signing_public), None),
-        None => {
-            let fetched = fetch_identity_record_slots(dht, fingerprint, now, LOOKUP_TIMEOUT).await;
-            let signing = match &fetched {
-                Ok(IdentityRecordFetch::Found(record)) if record.endpoint_id == peer_id => {
-                    let signing = record.bundle.identity.signing_public.clone();
-                    if note_peer_identity(state, peer_id, &record.bundle.identity).is_ok() {
-                        Some(signing)
-                    } else {
-                        None
-                    }
+    let (signing_public, identity_fetch) = if let Some(public) = state.peer_public_identity(peer_id)
+    {
+        (Some(public.signing_public), None)
+    } else {
+        let fetched = fetch_identity_record_slots(dht, fingerprint, now, LOOKUP_TIMEOUT).await;
+        let signing = match &fetched {
+            Ok(IdentityRecordFetch::Found(record)) if record.endpoint_id == peer_id => {
+                let signing = record.bundle.identity.signing_public.clone();
+                if note_peer_identity(state, peer_id, &record.bundle.identity).is_ok() {
+                    Some(signing)
+                } else {
+                    None
                 }
-                _ => None,
-            };
-            (signing, Some(fetched))
-        }
+            }
+            _ => None,
+        };
+        (signing, Some(fetched))
     };
     if let Some(signing_public) = signing_public
         && let Ok(verifying) = aether_crypto::sig::HybridVerifyingKey::from_bytes(&signing_public)
@@ -7595,7 +7595,7 @@ mod tests {
             unshielded.get("wedged-src").map(String::as_str),
             Some("wedged-peer")
         );
-        let processed: HashSet<String> = ["wedged-src".to_string()].into_iter().collect();
+        let processed: HashSet<String> = HashSet::from(["wedged-src".to_string()]);
         // Processed + unshielded keeper + no entry: the
         // poll decision is re-ingest, not skip.
         assert!(!processed_skip_applies(
