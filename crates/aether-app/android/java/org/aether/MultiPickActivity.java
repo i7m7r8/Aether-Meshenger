@@ -855,11 +855,13 @@ public class MultiPickActivity extends Activity {
         // process restart during the copy keeps read access.
         // Photo-picker grants are not persistable and throw;
         // the immediate copy below does not need it.
+        final List<Uri> persistedUris = new ArrayList<>();
         if ((data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
             for (Uri uri : pickedUris) {
                 try {
                     getContentResolver().takePersistableUriPermission(
                             uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    persistedUris.add(uri);
                 } catch (RuntimeException ignored) {
                     // Temporary grant still covers the copy.
                 }
@@ -868,13 +870,34 @@ public class MultiPickActivity extends Activity {
         // Copying can be gigabytes; never on the UI thread.
         long generation = pickGeneration;
         if (!beginPhase(PHASE_COPYING, generation)) {
+            releasePersistable(persistedUris);
             finish();
             return;
         }
-        new Thread(() -> copyPicks(pickedUris, generation), "aether-multi-pick-copy").start();
+        new Thread(() -> copyPicks(pickedUris, persistedUris, generation),
+                "aether-multi-pick-copy").start();
     }
 
-    private void copyPicks(List<Uri> uris, long generation) {
+    private void copyPicks(List<Uri> uris, List<Uri> persistedUris, long generation) {
+        try {
+            copyPicksInner(uris, generation);
+        } finally {
+            releasePersistable(persistedUris);
+        }
+    }
+
+    private void releasePersistable(List<Uri> uris) {
+        for (Uri uri : uris) {
+            try {
+                getContentResolver().releasePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (RuntimeException ignored) {
+                // Not held.
+            }
+        }
+    }
+
+    private void copyPicksInner(List<Uri> uris, long generation) {
         File dir = new File(getCacheDir(), "multi-pick/" + UUID.randomUUID());
         List<File> copied = new ArrayList<>();
         File currentDest = null;

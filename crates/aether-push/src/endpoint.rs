@@ -349,7 +349,7 @@ impl PushEndpoint {
                     )
                 }
             }
-            _ => return self.to_user_data_string(),
+            _ => self.compact_string()?,
         };
         let encoded = URL_SAFE_NO_PAD.encode(compact.as_bytes());
         if encoded.len() > 2048 {

@@ -2816,6 +2816,28 @@ pub fn install_ime_insets() -> bool {
 /// handed to another app can never escape app-private storage.
 pub const FILE_PROVIDER_AUTHORITY: &str = "com.aethermesh.p2p.qzkxvm.files";
 
+/// Mirror of `SERVABLE_DIRS` in `AetherFileProvider.java`.
+pub(crate) const FILE_PROVIDER_SERVABLE_DIRS: &[&str] = &[
+    "media-shared",
+    "media-sent",
+    "downloads",
+    "documents",
+    "incoming",
+    "outgoing-media",
+    "voice-notes",
+    "video-notes",
+    "story-media",
+    "story-cache",
+    "updates",
+    "proof-exports",
+    "camera-capture",
+    "whiteboard-exports",
+    "trail-exports",
+    "chat-exports",
+    "call-history-exports",
+    "share-exports",
+];
+
 /// Percent-encode one URI path segment (RFC 3986 unreserved
 /// characters pass through; everything else, including spaces,
 /// is `%XX`). The provider decodes segments with
@@ -2883,16 +2905,18 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
 #[must_use]
 pub fn content_uri_for_file(data_dir: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(data_dir).ok()?;
-    let mut uri = format!("content://{FILE_PROVIDER_AUTHORITY}");
+    let mut parts = Vec::new();
     for component in relative.components() {
-        // Only plain path segments: `..` (or `.`, or an
-        // absolute re-root) never becomes a URI the provider
-        // would serve — the provider canonicalises and rejects
-        // escapes too, but the URI must not be built at all.
         let std::path::Component::Normal(part) = component else {
             return None;
         };
-        let part = part.to_str()?;
+        parts.push(part.to_str()?);
+    }
+    if parts.len() < 2 || !FILE_PROVIDER_SERVABLE_DIRS.contains(&parts[0]) {
+        return None;
+    }
+    let mut uri = format!("content://{FILE_PROVIDER_AUTHORITY}");
+    for part in parts {
         uri.push('/');
         uri.push_str(&percent_encode_segment(part));
     }
@@ -3048,6 +3072,30 @@ fn open_file_intent_via_vm(
                 )],
             )?
             .l()?;
+        // Grant flag covers data + ClipData URIs, not
+        // EXTRA_STREAM: share recipients need ClipData.
+        let clip_label = env.new_string("file")?;
+        let clip_data_class = env.find_class(jni::jni_str!("android/content/ClipData"))?;
+        let clip = env
+            .call_static_method(
+                clip_data_class,
+                jni::jni_str!("newRawUri"),
+                jni::jni_sig!(
+                    "(Ljava/lang/CharSequence;Landroid/net/Uri;)Landroid/content/ClipData;"
+                ),
+                &[
+                    jni::objects::JValue::Object(clip_label.as_ref()),
+                    jni::objects::JValue::Object(content_uri.as_ref()),
+                ],
+            )?
+            .l()?;
+        env.call_method(
+            &intent,
+            jni::jni_str!("setClipData"),
+            jni::jni_sig!("(Landroid/content/ClipData;)V"),
+            &[jni::objects::JValue::Object(clip.as_ref())],
+        )?
+        .v()?;
         let to_start = if share {
             let title = env.new_string("Share file")?;
             env.call_static_method(
@@ -6744,6 +6792,21 @@ mod tests {
             content_uri_for_file(
                 data_dir,
                 Path::new("/data/user/0/com.aethermesh.p2p.qzkxvm/files/../shared/x")
+            ),
+            None
+        );
+        // Root files (store/keys) and non-servable dirs: no URI.
+        assert_eq!(
+            content_uri_for_file(
+                data_dir,
+                Path::new("/data/user/0/com.aethermesh.p2p.qzkxvm/files/store.db")
+            ),
+            None
+        );
+        assert_eq!(
+            content_uri_for_file(
+                data_dir,
+                Path::new("/data/user/0/com.aethermesh.p2p.qzkxvm/files/identity-exports/key.json")
             ),
             None
         );

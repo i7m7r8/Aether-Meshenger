@@ -864,7 +864,11 @@ fn apply_delta_raw(old: &[u8], raw: &[u8]) -> Result<Vec<u8>, UpdateError> {
                     .checked_add(length)
                     .filter(|end| *end <= old.len())
                     .ok_or_else(|| verification("delta COPY range is outside the old APK"))?;
-                if output.len() + length > new_size {
+                if output
+                    .len()
+                    .checked_add(length)
+                    .is_none_or(|n| n > new_size)
+                {
                     return Err(verification("delta output exceeds the declared new size"));
                 }
                 output.extend_from_slice(&old[offset..end]);
@@ -880,7 +884,11 @@ fn apply_delta_raw(old: &[u8], raw: &[u8]) -> Result<Vec<u8>, UpdateError> {
                     .checked_add(length)
                     .filter(|end| *end <= raw.len())
                     .ok_or_else(|| verification("delta DATA overruns the patch"))?;
-                if output.len() + length > new_size {
+                if output
+                    .len()
+                    .checked_add(length)
+                    .is_none_or(|n| n > new_size)
+                {
                     return Err(verification("delta output exceeds the declared new size"));
                 }
                 output.extend_from_slice(&raw[cursor..end]);
@@ -964,15 +972,19 @@ pub fn apk_cert_sha256_fingerprints(apk: &[u8]) -> Result<Vec<String>, UpdateErr
         let pair_len = usize::try_from(read_le_u64(block, cursor)?)
             .map_err(|_| verification("APK signing block pair is out of bounds"))?;
         cursor += 8;
-        if pair_len < 4 || cursor + pair_len > pairs_end {
+        let pair_end = cursor
+            .checked_add(pair_len)
+            .filter(|end| *end <= pairs_end)
+            .ok_or_else(|| verification("APK signing block pair is out of bounds"))?;
+        if pair_len < 4 {
             return Err(verification("APK signing block pair is out of bounds"));
         }
         let id = read_le_u32(block, cursor)?;
-        let value = &block[cursor + 4..cursor + pair_len];
+        let value = &block[cursor + 4..pair_end];
         if matches!(id, 0x7109_871a | 0xf053_68c0 | 0x1b93_ad61) {
             collect_signer_certs(value, &mut fingerprints)?;
         }
-        cursor += pair_len;
+        cursor = pair_end;
     }
     if fingerprints.is_empty() {
         return Err(verification(
@@ -1026,8 +1038,9 @@ fn signing_block(apk: &[u8]) -> Result<&[u8], UpdateError> {
     ))
     .map_err(|_| verification("APK signing block size is out of bounds"))?;
     // Total block size = block_size + 8 (the leading size field).
-    let block_start = cd_offset
-        .checked_sub(block_size + 8)
+    let block_start = block_size
+        .checked_add(8)
+        .and_then(|total| cd_offset.checked_sub(total))
         .ok_or_else(|| verification("APK signing block size is out of bounds"))?;
     let block = &apk[block_start..cd_offset];
     if usize::try_from(read_le_u64(block, 0)?).ok() != Some(block_size) {
@@ -1060,6 +1073,9 @@ fn collect_signer_certs(value: &[u8], fingerprints: &mut Vec<String>) -> Result<
             return Err(verification("APK signer certificate list is empty"));
         }
         for cert in certs {
+            if cert.is_empty() || fingerprints.len() >= 32 {
+                return Err(verification("APK signer certificate list is implausible"));
+            }
             fingerprints.push(sha256_hex(cert));
         }
     }
@@ -1085,8 +1101,11 @@ fn length_prefixed_items(bytes: &[u8]) -> Result<Vec<&[u8]>, UpdateError> {
 }
 
 fn read_le_u32(bytes: &[u8], offset: usize) -> Result<u32, UpdateError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| verification("APK is truncated"))?;
     let slice = bytes
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or_else(|| verification("APK is truncated"))?;
     Ok(u32::from_le_bytes(
         slice
@@ -1096,8 +1115,11 @@ fn read_le_u32(bytes: &[u8], offset: usize) -> Result<u32, UpdateError> {
 }
 
 fn read_le_u64(bytes: &[u8], offset: usize) -> Result<u64, UpdateError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| verification("APK is truncated"))?;
     let slice = bytes
-        .get(offset..offset + 8)
+        .get(offset..end)
         .ok_or_else(|| verification("APK is truncated"))?;
     Ok(u64::from_le_bytes(
         slice

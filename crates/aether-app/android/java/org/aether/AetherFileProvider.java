@@ -36,12 +36,12 @@ import java.util.List;
 public class AetherFileProvider extends ContentProvider {
     /** Media/export subdirectories that may be handed to other apps. */
     private static final String[] SERVABLE_DIRS = {
-        "media-shared", "media-sent", "downloads", "incoming",
+        "media-shared", "media-sent", "downloads", "documents", "incoming",
         "outgoing-media", "voice-notes", "video-notes",
         "story-media", "story-cache", "updates", "proof-exports",
         "camera-capture",
         "whiteboard-exports", "trail-exports", "chat-exports",
-        "call-history-exports"
+        "call-history-exports", "share-exports"
     };
 
     /** Must stay in sync with the manifest and `FILE_PROVIDER_AUTHORITY` in `src/android.rs`. */

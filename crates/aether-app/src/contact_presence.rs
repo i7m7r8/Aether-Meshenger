@@ -1854,14 +1854,33 @@ fn parked_frame_action(
     }
 }
 
-/// Book state under the device or canonical key, whichever
-/// holds an entry.
+/// Effective book state across canonical and raw keys for
+/// session heals: refused under either key wins, otherwise
+/// canonical decides, alias only when canonical absent.
+fn heal_book_state(
+    canonical: Option<ContactState>,
+    alias: Option<ContactState>,
+) -> Option<ContactState> {
+    [canonical, alias]
+        .into_iter()
+        .flatten()
+        .find(|state| matches!(state, ContactState::Blocked))
+        .or_else(|| {
+            [canonical, alias]
+                .into_iter()
+                .flatten()
+                .find(|state| matches!(state, ContactState::Declined))
+        })
+        .or(canonical)
+        .or(alias)
+}
+
 fn book_state_either_key(state: &AppState, peer_id: &str, canonical: &str) -> Option<ContactState> {
     state
         .contact_book
         .lock()
         .ok()
-        .and_then(|book| book.state(peer_id).or_else(|| book.state(canonical)))
+        .and_then(|book| heal_book_state(book.state(canonical), book.state(peer_id)))
 }
 
 /// Spawn session establishment on a worker thread (it
@@ -6101,6 +6120,45 @@ mod tests {
                 "a stranger's parked frame must not make us dial"
             );
         }
+    }
+
+    #[test]
+    fn heal_book_state_canonical_first_refused_either_key() {
+        use ContactState::*;
+        assert_eq!(
+            heal_book_state(Some(PendingOutgoing), Some(PendingIncoming)),
+            Some(PendingOutgoing)
+        );
+        assert_eq!(
+            heal_book_state(Some(PendingIncoming), Some(PendingOutgoing)),
+            Some(PendingIncoming)
+        );
+        assert_eq!(
+            heal_book_state(Some(Blocked), Some(PendingOutgoing)),
+            Some(Blocked)
+        );
+        assert_eq!(
+            heal_book_state(Some(Accepted), Some(Blocked)),
+            Some(Blocked)
+        );
+        assert_eq!(
+            heal_book_state(Some(PendingOutgoing), Some(Declined)),
+            Some(Declined)
+        );
+        assert_eq!(
+            heal_book_state(None, Some(PendingOutgoing)),
+            Some(PendingOutgoing)
+        );
+        assert_eq!(heal_book_state(None, None), None);
+        let refused = heal_book_state(Some(Blocked), Some(PendingOutgoing));
+        assert_eq!(
+            identity_restart_action(refused, false, true),
+            ZombieSessionAction::None
+        );
+        assert_eq!(
+            parked_frame_action(refused, false),
+            ZombieSessionAction::None
+        );
     }
 
     #[test]

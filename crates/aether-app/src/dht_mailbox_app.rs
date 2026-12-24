@@ -336,7 +336,7 @@ fn acks_in_flight() -> &'static Mutex<HashSet<AckClaim>> {
 
 /// Negative cache for deposits whose ingest was
 /// Refused/Retry (or whose payload fetch failed):
-/// message id -> (attempts, retry-after millis,
+/// (peer, message id) -> (attempts, retry-after millis,
 /// mailbox gate was open when noted). Without it a
 /// gate-refused/malformed/held deposit was re-fetched
 /// and re-ingested on every 4 s burst poll until
@@ -354,6 +354,7 @@ fn acks_in_flight() -> &'static Mutex<HashSet<AckClaim>> {
 /// the accepted-contact gate was closed becomes due
 /// the moment the gate opens (accept), so acceptance
 /// never waits out a backoff.
+type RefusedKey = (String, Uuid);
 type RefusedEntry = (u32, u64, bool);
 
 /// Anti-DoS bound on the refused cache, in memory and
@@ -363,6 +364,9 @@ const MAX_REFUSED_DEPOSITS: usize = 1024;
 /// One persisted refused-deposit backoff row.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedRefusedDeposit {
+    /// None only for pre-peer-keying rows; dropped on load.
+    #[serde(default)]
+    peer: Option<String>,
     message_id: Uuid,
     attempts: u32,
     retry_after_millis: u64,
@@ -375,7 +379,7 @@ struct RefusedCache {
     loaded: bool,
     /// Mutated since the last successful persist.
     dirty: bool,
-    entries: HashMap<Uuid, RefusedEntry>,
+    entries: HashMap<RefusedKey, RefusedEntry>,
 }
 
 fn refused_deposits() -> &'static Mutex<RefusedCache> {
@@ -407,16 +411,18 @@ fn refused_backoff_millis(attempts: u32) -> u64 {
 /// entry is then dropped). Returns (due, changed).
 /// Pure for tests.
 fn refused_due_in(
-    entries: &mut HashMap<Uuid, RefusedEntry>,
+    entries: &mut HashMap<RefusedKey, RefusedEntry>,
+    peer: &str,
     message_id: Uuid,
     gate_open: bool,
     now: u64,
 ) -> (bool, bool) {
-    match entries.get(&message_id) {
+    let key = (peer.to_owned(), message_id);
+    match entries.get(&key) {
         None => (true, false),
         Some(&(_, retry_after, gate_open_at_note)) => {
             if gate_open && !gate_open_at_note {
-                entries.remove(&message_id);
+                entries.remove(&key);
                 (true, true)
             } else {
                 (now >= retry_after, false)
@@ -430,25 +436,27 @@ fn refused_due_in(
 /// a flood of refused deposits cannot grow it without
 /// limit. Pure for tests.
 fn note_refused_in(
-    entries: &mut HashMap<Uuid, RefusedEntry>,
+    entries: &mut HashMap<RefusedKey, RefusedEntry>,
+    peer: &str,
     message_id: Uuid,
     gate_open: bool,
     now: u64,
 ) {
-    if entries.len() >= MAX_REFUSED_DEPOSITS && !entries.contains_key(&message_id) {
+    let key = (peer.to_owned(), message_id);
+    if entries.len() >= MAX_REFUSED_DEPOSITS && !entries.contains_key(&key) {
         entries.retain(|_, &mut (_, retry_after, _)| retry_after > now);
         while entries.len() >= MAX_REFUSED_DEPOSITS {
             let Some(victim) = entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.1)
-                .map(|(id, _)| *id)
+                .map(|(id, _)| id.clone())
             else {
                 break;
             };
             entries.remove(&victim);
         }
     }
-    let entry = entries.entry(message_id).or_insert((0, 0, gate_open));
+    let entry = entries.entry(key).or_insert((0, 0, gate_open));
     entry.0 = entry.0.saturating_add(1);
     entry.1 = now.saturating_add(refused_backoff_millis(entry.0));
     entry.2 = gate_open;
@@ -456,19 +464,26 @@ fn note_refused_in(
 
 /// Persisted rows for an entries map, in a stable
 /// order. Pure for tests.
-fn refused_snapshot(entries: &HashMap<Uuid, RefusedEntry>) -> Vec<PersistedRefusedDeposit> {
+fn refused_snapshot(entries: &HashMap<RefusedKey, RefusedEntry>) -> Vec<PersistedRefusedDeposit> {
     let mut rows: Vec<PersistedRefusedDeposit> = entries
         .iter()
         .map(
-            |(&message_id, &(attempts, retry_after_millis, gate_open))| PersistedRefusedDeposit {
-                message_id,
-                attempts,
-                retry_after_millis,
-                gate_open,
+            |((peer, message_id), &(attempts, retry_after_millis, gate_open))| {
+                PersistedRefusedDeposit {
+                    peer: Some(peer.clone()),
+                    message_id: *message_id,
+                    attempts,
+                    retry_after_millis,
+                    gate_open,
+                }
             },
         )
         .collect();
-    rows.sort_by_key(|row| row.message_id);
+    rows.sort_by(|a, b| {
+        a.peer
+            .cmp(&b.peer)
+            .then_with(|| a.message_id.cmp(&b.message_id))
+    });
     rows
 }
 
@@ -481,13 +496,15 @@ fn refused_snapshot(entries: &HashMap<Uuid, RefusedEntry>) -> Vec<PersistedRefus
 fn refused_from_persisted(
     mut rows: Vec<PersistedRefusedDeposit>,
     now: u64,
-) -> HashMap<Uuid, RefusedEntry> {
+) -> HashMap<RefusedKey, RefusedEntry> {
+    rows.retain(|row| row.peer.is_some());
     let latest = now.saturating_add(refused_backoff_millis(u32::MAX));
     rows.sort_by_key(|row| std::cmp::Reverse(row.retry_after_millis));
     rows.truncate(MAX_REFUSED_DEPOSITS);
     let mut entries = HashMap::new();
     for row in rows {
-        entries.entry(row.message_id).or_insert((
+        let Some(peer) = row.peer else { continue };
+        entries.entry((peer, row.message_id)).or_insert((
             row.attempts,
             row.retry_after_millis.min(latest),
             row.gate_open,
@@ -513,8 +530,8 @@ fn ensure_refused_loaded(state: &AppState, cache: &mut RefusedCache, now: u64) {
         .get_app_state::<Vec<PersistedRefusedDeposit>>(APP_STATE_REFUSED_DEPOSITS)
     {
         Ok(Some(rows)) => {
-            for (message_id, entry) in refused_from_persisted(rows, now) {
-                cache.entries.entry(message_id).or_insert(entry);
+            for (key, entry) in refused_from_persisted(rows, now) {
+                cache.entries.entry(key).or_insert(entry);
             }
         }
         Ok(None) => {}
@@ -558,25 +575,35 @@ fn sync_refused_deposits(state: &AppState, now: u64) {
     flush_refused_deposits(state);
 }
 
-fn refused_retry_due(state: &AppState, message_id: Uuid, gate_open: bool, now: u64) -> bool {
+fn refused_retry_due(
+    state: &AppState,
+    peer: &str,
+    message_id: Uuid,
+    gate_open: bool,
+    now: u64,
+) -> bool {
     let mut cache = lock_refused();
     ensure_refused_loaded(state, &mut cache, now);
-    let (due, changed) = refused_due_in(&mut cache.entries, message_id, gate_open, now);
+    let (due, changed) = refused_due_in(&mut cache.entries, peer, message_id, gate_open, now);
     cache.dirty |= changed;
     due
 }
 
-fn note_refused_deposit(state: &AppState, message_id: Uuid, gate_open: bool, now: u64) {
+fn note_refused_deposit(state: &AppState, peer: &str, message_id: Uuid, gate_open: bool, now: u64) {
     let mut cache = lock_refused();
     ensure_refused_loaded(state, &mut cache, now);
-    note_refused_in(&mut cache.entries, message_id, gate_open, now);
+    note_refused_in(&mut cache.entries, peer, message_id, gate_open, now);
     cache.dirty = true;
 }
 
-fn clear_refused_deposit(state: &AppState, message_id: Uuid, now: u64) {
+fn clear_refused_deposit(state: &AppState, peer: &str, message_id: Uuid, now: u64) {
     let mut cache = lock_refused();
     ensure_refused_loaded(state, &mut cache, now);
-    if cache.entries.remove(&message_id).is_some() {
+    if cache
+        .entries
+        .remove(&(peer.to_owned(), message_id))
+        .is_some()
+    {
         cache.dirty = true;
     }
 }
@@ -2019,7 +2046,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
         // No ack, no dedupe: the deposit stays live and
         // lands on the first due poll — immediately if
         // the mailbox gate has opened since the refusal.
-        if !refused_retry_due(state, hit.manifest.message_id, gate_open, now) {
+        if !refused_retry_due(state, &hit.peer, hit.manifest.message_id, gate_open, now) {
             continue;
         }
         if hit.manifest.kind == MailboxPayloadKind::MediaBytes
@@ -2231,7 +2258,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                         }
                     };
                     if outcome == IngestOutcome::Landed {
-                        clear_refused_deposit(state, hit.manifest.message_id, now);
+                        clear_refused_deposit(state, &hit.peer, hit.manifest.message_id, now);
                         landed += 1;
                         messages_changed = true;
                         inbox.record(hit.manifest.message_id, now);
@@ -2256,6 +2283,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                         // every burst poll.
                         note_refused_deposit(
                             state,
+                            &hit.peer,
                             hit.manifest.message_id,
                             peer_may_use_mailbox(state, &hit.peer),
                             now_millis(),
@@ -2295,7 +2323,12 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             .await
                             .unwrap_or(IngestOutcome::Retry);
                             if outcome == IngestOutcome::Landed {
-                                clear_refused_deposit(state, hit.manifest.message_id, now);
+                                clear_refused_deposit(
+                                    state,
+                                    &hit.peer,
+                                    hit.manifest.message_id,
+                                    now,
+                                );
                                 landed += 1;
                                 messages_changed = true;
                                 // Dedupe + ack only after a
@@ -2320,6 +2353,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             } else {
                                 note_refused_deposit(
                                     state,
+                                    &hit.peer,
                                     hit.manifest.message_id,
                                     peer_may_use_mailbox(state, &hit.peer),
                                     now_millis(),
@@ -2333,6 +2367,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             );
                             note_refused_deposit(
                                 state,
+                                &hit.peer,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
                                 now_millis(),
@@ -2342,6 +2377,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             warn!("dht mailbox fetch from {} failed: {e}", hit.peer);
                             note_refused_deposit(
                                 state,
+                                &hit.peer,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
                                 now_millis(),
@@ -2354,6 +2390,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             );
                             note_refused_deposit(
                                 state,
+                                &hit.peer,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
                                 now_millis(),
@@ -4771,33 +4808,51 @@ mod tests {
         assert_eq!(refused_backoff_millis(6), 480_000);
         assert_eq!(refused_backoff_millis(99), 480_000);
         let id = Uuid::from_u128(0xBEEF);
-        let mut entries: HashMap<Uuid, RefusedEntry> = HashMap::new();
-        assert_eq!(refused_due_in(&mut entries, id, true, 1_000), (true, false));
+        let mut entries: HashMap<RefusedKey, RefusedEntry> = HashMap::new();
+        assert_eq!(
+            refused_due_in(&mut entries, "alice", id, true, 1_000),
+            (true, false)
+        );
         // Refused behind a closed gate: not due inside
         // the backoff while the gate stays closed, due
         // immediately once it opens (accept), and the
         // entry drops so the removal persists.
-        note_refused_in(&mut entries, id, false, 1_000);
+        note_refused_in(&mut entries, "alice", id, false, 1_000);
         assert_eq!(
-            refused_due_in(&mut entries, id, false, 2_000),
+            refused_due_in(&mut entries, "alice", id, false, 2_000),
             (false, false)
         );
-        assert_eq!(refused_due_in(&mut entries, id, true, 2_000), (true, true));
+        assert_eq!(
+            refused_due_in(&mut entries, "alice", id, true, 2_000),
+            (true, true)
+        );
         assert_eq!(entries.len(), 0);
         // Refused with the gate open: only time opens it.
-        note_refused_in(&mut entries, id, true, 1_000);
-        assert!(!refused_due_in(&mut entries, id, true, 15_999).0);
-        assert!(refused_due_in(&mut entries, id, true, 16_000).0);
-        entries.remove(&id);
-        assert!(refused_due_in(&mut entries, id, true, 2_000).0);
+        note_refused_in(&mut entries, "alice", id, true, 1_000);
+        assert!(!refused_due_in(&mut entries, "alice", id, true, 15_999).0);
+        assert!(refused_due_in(&mut entries, "alice", id, true, 16_000).0);
+        entries.remove(&("alice".to_owned(), id));
+        assert!(refused_due_in(&mut entries, "alice", id, true, 2_000).0);
+        // Same id, different peer: fully independent.
+        note_refused_in(&mut entries, "alice", id, false, 1_000);
+        assert_eq!(
+            refused_due_in(&mut entries, "bob", id, false, 2_000),
+            (true, false)
+        );
+        note_refused_in(&mut entries, "bob", id, true, 1_000);
+        assert_eq!(
+            refused_due_in(&mut entries, "alice", id, true, 2_000),
+            (true, true)
+        );
+        assert!(!refused_due_in(&mut entries, "bob", id, true, 2_000).0);
     }
 
     #[test]
     fn refused_deposits_persist_round_trip_clamped_and_capped() {
         let id = Uuid::from_u128(0xBEEF);
-        let mut entries: HashMap<Uuid, RefusedEntry> = HashMap::new();
-        note_refused_in(&mut entries, id, false, 1_000);
-        note_refused_in(&mut entries, id, false, 2_000);
+        let mut entries: HashMap<RefusedKey, RefusedEntry> = HashMap::new();
+        note_refused_in(&mut entries, "alice", id, false, 1_000);
+        note_refused_in(&mut entries, "alice", id, false, 2_000);
         // Snapshot -> JSON (the encrypted-store shape)
         // -> entries: attempts and retry-after survive
         // a restart, so the backoff does not reset.
@@ -4805,22 +4860,30 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&refused_snapshot(&entries)).unwrap())
                 .unwrap();
         let back = refused_from_persisted(rows, 3_000);
-        assert_eq!(back.get(&id), Some(&(2, 32_000, false)));
+        assert_eq!(
+            back.get(&("alice".to_owned(), id)),
+            Some(&(2, 32_000, false))
+        );
         // A retry-after far in the future (clock step /
         // stale row) clamps to one max backoff from
         // load, never stranding the deposit past it.
         let stale = vec![PersistedRefusedDeposit {
+            peer: Some("alice".into()),
             message_id: id,
             attempts: 99,
             retry_after_millis: u64::MAX,
             gate_open: true,
         }];
         let back = refused_from_persisted(stale, 3_000);
-        assert_eq!(back.get(&id), Some(&(99, 3_000 + 480_000, true)));
+        assert_eq!(
+            back.get(&("alice".to_owned(), id)),
+            Some(&(99, 3_000 + 480_000, true))
+        );
         // Over-cap persisted rows keep the
         // longest-backed-off entries only.
         let rows: Vec<PersistedRefusedDeposit> = (0..MAX_REFUSED_DEPOSITS as u128 + 10)
             .map(|i| PersistedRefusedDeposit {
+                peer: Some("alice".into()),
                 message_id: Uuid::from_u128(i),
                 attempts: 1,
                 retry_after_millis: 10_000 + u64::try_from(i).unwrap(),
@@ -4829,8 +4892,11 @@ mod tests {
             .collect();
         let back = refused_from_persisted(rows, 3_000);
         assert_eq!(back.len(), MAX_REFUSED_DEPOSITS);
-        assert!(!back.contains_key(&Uuid::from_u128(0)));
-        assert!(back.contains_key(&Uuid::from_u128(MAX_REFUSED_DEPOSITS as u128 + 9)));
+        assert!(!back.contains_key(&("alice".to_owned(), Uuid::from_u128(0))));
+        assert!(back.contains_key(&(
+            "alice".to_owned(),
+            Uuid::from_u128(MAX_REFUSED_DEPOSITS as u128 + 9)
+        )));
     }
 
     #[test]
