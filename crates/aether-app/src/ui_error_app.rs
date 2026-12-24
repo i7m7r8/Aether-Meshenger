@@ -431,6 +431,7 @@ pub enum UiError {
     DepositNoFingerprint,
     DepositPublishing,
     DepositPutFailed,
+    DepositReadbackFailed,
     DepositWaitingResponse,
     DepositFetchFailed,
     RecordNotFound,
@@ -485,6 +486,7 @@ impl UiError {
             Self::DepositNoFingerprint => "DEPOSIT_NO_FINGERPRINT",
             Self::DepositPublishing => "DEPOSIT_PUBLISHING",
             Self::DepositPutFailed => "DEPOSIT_PUT_FAILED",
+            Self::DepositReadbackFailed => "DEPOSIT_READBACK_FAILED",
             Self::DepositWaitingResponse => "DEPOSIT_WAITING_RESPONSE",
             Self::DepositFetchFailed => "DEPOSIT_FETCH_FAILED",
             Self::RecordNotFound => "RECORD_NOT_FOUND",
@@ -520,6 +522,7 @@ impl UiError {
             | Self::HandshakeTimeout
             | Self::BundleFailed
             | Self::DepositPutFailed
+            | Self::DepositReadbackFailed
             | Self::DepositFetchFailed
             | Self::RecordNotFound
             | Self::RecordInvalid
@@ -571,6 +574,7 @@ impl UiError {
             | Self::HandshakeTimeout
             | Self::BundleFailed
             | Self::DepositPutFailed
+            | Self::DepositReadbackFailed
             | Self::DepositFetchFailed
             | Self::RecordNotFound
             | Self::RecordInvalid
@@ -640,7 +644,9 @@ impl UiError {
             (Self::DepositPublishing, false) => "publishing deposit to DHT",
             (Self::DepositPublishing, true) => "DHT-তে deposit প্রকাশ হচ্ছে",
             (Self::DepositPutFailed, false) => "deposit not stored on DHT",
+            (Self::DepositReadbackFailed, false) => "deposit read-back failed on DHT",
             (Self::DepositPutFailed, true) => "deposit DHT-তে জমা হয়নি",
+            (Self::DepositReadbackFailed, true) => "DHT-তে deposit read-back যাচাই হয়নি",
             (Self::DepositWaitingResponse, false) => "deposit on DHT, awaiting reply",
             (Self::DepositWaitingResponse, true) => "deposit DHT-তে আছে, উত্তরের অপেক্ষায়",
             (Self::DepositFetchFailed, false) => "identity record fetch failed",
@@ -1102,6 +1108,7 @@ mod tests {
             UiError::DepositNoFingerprint,
             UiError::DepositPublishing,
             UiError::DepositPutFailed,
+            UiError::DepositReadbackFailed,
             UiError::DepositWaitingResponse,
             UiError::DepositFetchFailed,
             UiError::RecordNotFound,

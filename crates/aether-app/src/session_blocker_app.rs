@@ -46,6 +46,7 @@
 //! `RECORD_INVALID`, `RECORD_TIMEOUT`,
 //! `DEPOSIT_FETCH_FAILED`, `DEPOSIT_SEAL_FAILED`,
 //! `DEPOSIT_PUBLISHING`, `DEPOSIT_PUT_FAILED`,
+//! `DEPOSIT_READBACK_FAILED`,
 //! `DEPOSIT_WAITING_RESPONSE`, `DEPOSIT_SUPPRESSED`
 //! (with the suppression-end retry time),
 //! `DEPOSIT_UNPUBLISHED`, and `DHT_OFF`
@@ -162,6 +163,10 @@ pub(crate) enum SessionBlocker {
     /// Deposit publish finished but stored nowhere, or
     /// errored: no copy exists on the DHT yet.
     DepositPutFailed,
+    /// Deposit put acked but no stored copy read back
+    /// verbatim within the probe budget: receipt alone
+    /// never earns WAITING; degraded retry re-probes.
+    DepositReadbackFailed,
     /// Deposit stored on the DHT; awaiting the peer's
     /// Respond deposit (peer may be offline meanwhile).
     DepositWaitingResponse,
@@ -229,6 +234,7 @@ impl SessionBlocker {
             Self::DepositNoFingerprint => "DEPOSIT_NO_FINGERPRINT",
             Self::DepositPublishing => "DEPOSIT_PUBLISHING",
             Self::DepositPutFailed => "DEPOSIT_PUT_FAILED",
+            Self::DepositReadbackFailed => "DEPOSIT_READBACK_FAILED",
             Self::DepositWaitingResponse => "DEPOSIT_WAITING_RESPONSE",
             Self::DepositFetchFailed => "DEPOSIT_FETCH_FAILED",
             Self::RecordNotFound => "RECORD_NOT_FOUND",
@@ -250,6 +256,7 @@ impl SessionBlocker {
             Self::DepositNoFingerprint
                 | Self::DepositPublishing
                 | Self::DepositPutFailed
+                | Self::DepositReadbackFailed
                 | Self::DepositWaitingResponse
                 | Self::DepositFetchFailed
                 | Self::RecordNotFound
@@ -313,6 +320,7 @@ impl SessionBlocker {
             Self::DepositNoFingerprint => UiError::DepositNoFingerprint,
             Self::DepositPublishing => UiError::DepositPublishing,
             Self::DepositPutFailed => UiError::DepositPutFailed,
+            Self::DepositReadbackFailed => UiError::DepositReadbackFailed,
             Self::DepositWaitingResponse => UiError::DepositWaitingResponse,
             Self::DepositFetchFailed => UiError::DepositFetchFailed,
             Self::RecordNotFound => UiError::RecordNotFound,
@@ -1113,6 +1121,7 @@ mod tests {
         SessionBlocker::DepositNoFingerprint,
         SessionBlocker::DepositPublishing,
         SessionBlocker::DepositPutFailed,
+        SessionBlocker::DepositReadbackFailed,
         SessionBlocker::DepositWaitingResponse,
         SessionBlocker::DepositFetchFailed,
         SessionBlocker::RecordNotFound,

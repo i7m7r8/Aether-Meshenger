@@ -1296,6 +1296,21 @@ impl DepositPublishOutcome {
     fn degraded(&self) -> bool {
         store_degraded(self.effective_stored_at())
     }
+
+    /// Stored (receipt) but no copy read back verbatim:
+    /// the exact stage is DEPOSIT_READBACK_FAILED, not a
+    /// generic publishing/weak-store stage.
+    fn readback_failed(&self) -> bool {
+        self.best_stored_at > 0 && self.readback_probes > 0 && !self.readback_verified
+    }
+
+    fn degraded_stage(&self) -> SessionBlocker {
+        if self.readback_failed() {
+            SessionBlocker::DepositReadbackFailed
+        } else {
+            SessionBlocker::DepositPublishing
+        }
+    }
 }
 
 /// Publish a sealed deposit into successive inbox slots
@@ -3585,7 +3600,7 @@ async fn drive_pending_deposits(
             session_blocker_app::record_deposit_for_device(
                 &deposit.peer_id,
                 target == deposit.peer_id,
-                SessionBlocker::DepositPublishing,
+                outcome.degraded_stage(),
             );
             if let Ok(mut published) = fc.published_deposits.lock() {
                 published.remove(&target);
@@ -3823,7 +3838,7 @@ async fn recreate_glare_deposit(
         if let Ok(mut published) = fc.published_deposits.lock() {
             published.remove(peer_id);
         }
-        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPublishing);
+        session_blocker_app::record_deposit(peer_id, outcome.degraded_stage());
         warn!(
             "first-contact glare recreation deposit for {peer_id} stored weakly (best weakest stored_at {} across {} slots); degraded retry in {}s",
             outcome.best_stored_at,
@@ -4552,7 +4567,7 @@ async fn create_deposit(
         session_blocker_app::record_deposit_for_device(
             peer_id,
             device_id == peer_id,
-            SessionBlocker::DepositPublishing,
+            outcome.degraded_stage(),
         );
         warn!(
             "first-contact deposit for {peer_id} stored weakly (best weakest stored_at {} across {} slots); degraded retry in {}s",
@@ -6700,7 +6715,7 @@ async fn deposit_glare_initiate(
         if let Ok(mut published) = fc.published_deposits.lock() {
             published.remove(peer_id);
         }
-        session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPublishing);
+        session_blocker_app::record_deposit(peer_id, outcome.degraded_stage());
         warn!(
             "first-contact glare Initiate deposit for {peer_id} stored weakly (best weakest stored_at {} across {} slots); degraded retry in {}s",
             outcome.best_stored_at,
