@@ -2465,7 +2465,8 @@ mod tests {
             ),
         );
         let stats = forwarder.stats();
-        assert_eq!(stats.blocked_destinations, 19);
+        assert_eq!(stats.blocked_destinations, 15);
+        assert_eq!(stats.dropped, 4);
         assert_eq!(stats.active_udp, 0);
         assert_eq!(stats.active_tcp, 0);
         assert_eq!(sink.take(), Vec::<(String, Vec<u8>)>::new());

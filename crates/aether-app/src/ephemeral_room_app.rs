@@ -45,65 +45,71 @@ static BOOK: Mutex<Option<EphemeralRoomBook>> = Mutex::new(None);
 /// an older clone overwriting a newer save.
 static BOOK_PERSIST_LOCK: Mutex<()> = Mutex::new(());
 
-fn load_book_locked(state: &AppState, guard: &mut Option<EphemeralRoomBook>) {
-    if guard.is_none() {
-        *guard = Some(
-            state
-                .store
-                .get_app_state(APP_STATE_ROOM_BOOK)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-        );
+fn load_book_locked(state: &AppState, guard: &mut Option<EphemeralRoomBook>) -> bool {
+    if guard.is_some() {
+        return true;
+    }
+    match state.store.get_app_state(APP_STATE_ROOM_BOOK) {
+        Ok(book) => {
+            *guard = Some(book.unwrap_or_default());
+            true
+        }
+        Err(e) => {
+            warn!("ephemeral room book unreadable ({e}); refusing to use/overwrite");
+            false
+        }
     }
 }
 
-fn with_book<R>(state: &AppState, f: impl FnOnce(&mut EphemeralRoomBook) -> R) -> R {
+fn transact_book<R>(
+    state: &AppState,
+    f: impl FnOnce(&mut EphemeralRoomBook) -> R,
+) -> Result<R, String> {
     let _persist_guard = BOOK_PERSIST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (result, snapshot) = {
+    let base = {
         let mut guard = BOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        load_book_locked(state, &mut guard);
-        let book = guard.as_mut().expect("book just loaded");
-        let result = f(book);
-        (result, book.clone())
+        if !load_book_locked(state, &mut guard) {
+            return Err("room book unavailable".to_string());
+        }
+        guard.as_ref().expect("loaded").clone()
     };
-    if let Err(e) = state.store.put_app_state(APP_STATE_ROOM_BOOK, &snapshot) {
-        warn!("ephemeral room book could not be persisted: {e}");
+    let mut next = base.clone();
+    let result = f(&mut next);
+    if next == base {
+        return Ok(result);
     }
-    result
+    state
+        .store
+        .put_app_state(APP_STATE_ROOM_BOOK, &next)
+        .map_err(|e| {
+            warn!("ephemeral room book could not be persisted: {e}");
+            e.to_string()
+        })?;
+    *BOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+    Ok(result)
 }
 
-/// [`with_book`] reporting whether the snapshot persisted:
-/// an in-memory-only burn dies with the process, so redeem
-/// consumption must not claim settled on persist failure.
+fn with_book<R>(
+    state: &AppState,
+    f: impl FnOnce(&mut EphemeralRoomBook) -> R,
+) -> Result<R, String> {
+    transact_book(state, f)
+}
+
 fn with_book_persisted<R>(
     state: &AppState,
     f: impl FnOnce(&mut EphemeralRoomBook) -> R,
-) -> (R, bool) {
-    let _persist_guard = BOOK_PERSIST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (result, snapshot) = {
-        let mut guard = BOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        load_book_locked(state, &mut guard);
-        let book = guard.as_mut().expect("book just loaded");
-        let result = f(book);
-        (result, book.clone())
-    };
-    let persisted = match state.store.put_app_state(APP_STATE_ROOM_BOOK, &snapshot) {
-        Ok(()) => true,
-        Err(e) => {
-            warn!("ephemeral room book could not be persisted: {e}");
-            false
-        }
-    };
-    (result, persisted)
+) -> (Option<R>, bool) {
+    match transact_book(state, f) {
+        Ok(result) => (Some(result), true),
+        Err(_) => (None, false),
+    }
 }
 
 /// Typed redeem consumption for processed/ack decisions:
@@ -168,6 +174,7 @@ pub fn redeem_settled(state: &AppState, room_id: Uuid, peer: &str) -> bool {
             }
         }
     })
+    .unwrap_or(false)
 }
 
 /// Read-only room-book access: no store write. Repaints
@@ -175,12 +182,11 @@ pub fn redeem_settled(state: &AppState, room_id: Uuid, peer: &str) -> bool {
 /// used to persist the whole book on every read — an
 /// encrypted-store write on the UI thread per repaint,
 /// part of the accept/reopen freeze.
-fn with_book_read<R>(state: &AppState, f: impl FnOnce(&EphemeralRoomBook) -> R) -> R {
+fn with_book_read<R>(state: &AppState, f: impl FnOnce(&EphemeralRoomBook) -> R) -> Option<R> {
     let mut guard = BOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    load_book_locked(state, &mut guard);
-    f(guard.as_ref().expect("book just loaded"))
+    load_book_locked(state, &mut guard).then(|| f(guard.as_ref().expect("loaded")))
 }
 
 /// The permanent invite, remembered when the first room QR
@@ -213,7 +219,7 @@ fn ttl_label(state: &AppState, ttl_millis: u64) -> &'static str {
 /// room pseudonym. A non-preset lifetime is refused rather
 /// than clamped: the picker is the whole contract.
 pub fn issue_room_qr(
-    state: &AppState,
+    state: &Arc<AppState>,
     inner_invite: &str,
     ttl_millis: u64,
 ) -> Result<(String, String), String> {
@@ -239,7 +245,7 @@ pub fn issue_room_qr(
     }
     let invite = with_book(state, |book| {
         book.issue(inner_invite, ttl_millis, now_millis())
-    })
+    })?
     .map_err(|e| e.message().to_string())?;
     let pseudonym = invite.pseudonym.clone();
     let qr_text = invite
@@ -743,6 +749,7 @@ pub fn redeem_proof_created_millis(
                 book.redeem_proof_created_millis(frame.room_id, &frame.token, peer, now_millis())
             })
     })
+    .flatten()
 }
 
 pub fn handle_frame_background(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
@@ -786,6 +793,9 @@ fn handle_frame_inner(
             |recorded| redeem_peer_matches(state, recorded, peer),
         )
     });
+    let Some(outcome) = outcome else {
+        return RedeemConsumption::RetryableRejected;
+    };
     let consumption = match outcome {
         EphemeralRoomOutcome::Redeemed {
             pseudonym,
@@ -920,6 +930,7 @@ pub fn room_redeemed_by(state: &AppState, peer: &str) -> bool {
                     .is_some_and(|redeemer| redeem_peer_matches(state, redeemer, peer))
         })
     })
+    .unwrap_or(false)
 }
 
 /// Test seed: issue a room and burn it as redeemed by
@@ -938,7 +949,8 @@ pub(crate) fn seed_redeemed_room_for_test(state: &AppState, redeemer: &str) {
             matches!(outcome, EphemeralRoomOutcome::Redeemed { .. }),
             "seed redeem must burn the room: {outcome:?}"
         );
-    });
+    })
+    .expect("seed room txn");
 }
 
 /// Whether a redeemed room row must self-repair its
@@ -1060,7 +1072,8 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
             .filter(|record| now < record.expires_millis || record.consent_live(now))
             .cloned()
             .collect::<Vec<_>>()
-    });
+    })
+    .unwrap_or_default();
     // Self-repair pass off the UI thread, per-room 60s claim:
     // surfacing locks the contact book, persists and
     // notifies — none of that may run inside a repaint
@@ -1288,7 +1301,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         let Ok(room_id) = room_id.parse::<Uuid>() else {
             return;
         };
-        let revoked = with_book(&state_clone, |book| book.revoke(room_id));
+        let revoked = with_book(&state_clone, |book| book.revoke(room_id)).unwrap_or(false);
         if revoked {
             restore_permanent_if_showing(&app, Some(room_id));
             app.set_qr_scan_status(SharedString::from(tr(
@@ -1306,7 +1319,8 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        let revoked = with_book(&state_clone, |book| book.revoke_all_live(now_millis()));
+        let revoked =
+            with_book(&state_clone, |book| book.revoke_all_live(now_millis())).unwrap_or(0);
         if revoked > 0 {
             restore_permanent_if_showing(&app, None);
             app.set_qr_scan_status(SharedString::from(format!(

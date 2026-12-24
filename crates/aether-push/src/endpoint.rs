@@ -382,6 +382,9 @@ impl PushEndpoint {
     /// could use.
     #[must_use]
     pub fn to_user_data_string(&self) -> Option<String> {
+        if matches!(self, Self::Fcm { .. }) {
+            return None; // peer cannot wake FCM; never publish
+        }
         let compact = self.compact_string()?;
         let encoded = URL_SAFE_NO_PAD.encode(compact.as_bytes());
         if encoded.len() > MAX_PUSH_USER_DATA_BYTES {
@@ -465,7 +468,8 @@ impl PushEndpoint {
             // 245-byte DHT cap (an invite is not a TXT
             // record), same encoding as the contact record.
             Self::Gms { .. } => self.to_contact_string(),
-            _ => self.to_user_data_string(),
+            Self::UnifiedPush { .. } => self.to_user_data_string(),
+            Self::Fcm { .. } => None,
         }
     }
 
@@ -484,9 +488,8 @@ impl PushEndpoint {
     /// answers "invite-shareable"; DHT publication has its
     /// own stricter encoding gate.
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub fn is_first_contact_shareable(&self) -> bool {
-        true
+        !matches!(self, Self::Fcm { .. })
     }
 
     /// Parse an invite push segment (base64url of the compact
@@ -547,28 +550,23 @@ mod tests {
     }
 
     #[test]
-    fn fcm_user_data_round_trip() {
+    fn fcm_is_never_a_public_carrier() {
         let endpoint = PushEndpoint::Fcm {
             project_id: FCM_PROJECT.to_string(),
             token: FCM_TOKEN.into(),
         };
-        let encoded = endpoint.to_user_data_string().unwrap();
-        assert!(!encoded.contains('='));
+        assert_eq!(endpoint.to_user_data_string(), None);
+        assert_eq!(endpoint.to_invite_segment(), None);
+        assert!(!endpoint.is_first_contact_shareable());
         assert_eq!(
-            PushEndpoint::from_user_data_str(&encoded).unwrap(),
+            PushEndpoint::from_contact_str(&endpoint.to_contact_string().unwrap()).unwrap(),
             endpoint
         );
     }
 
     #[test]
     fn invite_segment_round_trip() {
-        for endpoint in [
-            PushEndpoint::UnifiedPush { url: UP_URL.into() },
-            PushEndpoint::Fcm {
-                project_id: FCM_PROJECT.to_string(),
-                token: FCM_TOKEN.into(),
-            },
-        ] {
+        for endpoint in [PushEndpoint::UnifiedPush { url: UP_URL.into() }] {
             let segment = endpoint.to_invite_segment().unwrap();
             assert!(!segment.contains(';') && !segment.contains(':') && !segment.contains('/'));
             assert_eq!(
@@ -673,7 +671,7 @@ mod tests {
         assert!(endpoint.is_first_contact_shareable());
         assert!(PushEndpoint::UnifiedPush { url: UP_URL.into() }.is_first_contact_shareable());
         assert!(
-            PushEndpoint::Fcm {
+            !PushEndpoint::Fcm {
                 project_id: FCM_PROJECT.to_string(),
                 token: FCM_TOKEN.into(),
             }
@@ -696,8 +694,7 @@ mod tests {
             project_id: FCM_PROJECT.to_string(),
             token: colon_token.into(),
         };
-        let encoded = fcm.to_user_data_string().unwrap();
-        assert_eq!(PushEndpoint::from_user_data_str(&encoded).unwrap(), fcm);
+        assert_eq!(fcm.to_user_data_string(), None);
         assert_eq!(
             PushEndpoint::from_contact_str(&fcm.to_contact_string().unwrap()).unwrap(),
             fcm

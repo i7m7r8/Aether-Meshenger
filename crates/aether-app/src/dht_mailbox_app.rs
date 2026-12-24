@@ -983,12 +983,18 @@ async fn publish_queued_inner(
     // slice9 R3: single choke point — held/paused outgoing
     // files never deposit to the DHT before Accept, on any
     // caller path.
-    let record_kind = state
+    let record = state
         .store
         .get_message(&message.id.to_string())
         .ok()
-        .flatten()
-        .map_or_default(|record| record.kind.clone());
+        .flatten();
+    if !matches!(
+        record.as_ref().map(|r| r.status.as_str()),
+        Some("queued" | "sent")
+    ) {
+        return false;
+    }
+    let record_kind = record.map_or_default(|record| record.kind.clone());
     if transfer_offer_app::any_held(state, message.id)
         || transfer_offer_app::outgoing_paused(state, message.id)
         || !transfer_offer_app::outgoing_bytes_allowed(state, peer_id, message.id, &record_kind)

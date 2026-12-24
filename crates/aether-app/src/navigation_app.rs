@@ -845,10 +845,23 @@ fn home_with_error(app: &AppWindow, weak: &Weak<AppWindow>, state: &AppState, en
     show_error(weak, tr(state, en, bn));
 }
 
+pub(crate) fn clear_staged_previews(app: &AppWindow) {
+    if let Ok(mut guard) = staged().lock() {
+        guard.invite_payload = None;
+        guard.share_text = None;
+    }
+    app.set_deep_link_preview_visible(false);
+    app.set_share_preview_visible(false);
+    app.set_share_preview_text(SharedString::default());
+}
+
 /// Route one deep link: existing chat opens, invite
 /// previews (explicit Add only), malformed goes Home
 /// with an error. Never sends a contact request.
 fn route_deep_link(app: &AppWindow, weak: &Weak<AppWindow>, state: &Arc<AppState>, text: &str) {
+    if crate::app_lock_app::is_locked() {
+        return; // drop, never defer past the PIN pad
+    }
     match parse_deep_link(text) {
         Ok(DeepLink::OpenChat(conversation_id)) => {
             match conversation_record(state, conversation_id) {
@@ -888,6 +901,9 @@ fn route_deep_link(app: &AppWindow, weak: &Weak<AppWindow>, state: &Arc<AppState
 /// from the preview's explicit Send button, into the
 /// currently open chat.
 fn stage_share_text(app: &AppWindow, weak: &Weak<AppWindow>, state: &AppState, raw: &str) {
+    if crate::app_lock_app::is_locked() {
+        return;
+    }
     let preview = sanitise_share_text(raw);
     if preview.text.is_empty() {
         home_with_error(
@@ -960,6 +976,9 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             .and_then(|mut guard| guard.invite_payload.take());
         let Some(app) = weak.upgrade() else { return };
         app.set_deep_link_preview_visible(false);
+        if crate::app_lock_app::is_locked() {
+            return;
+        }
         let Some(payload) = payload else { return };
         // Explicit user confirmation is the only path from
         // a link to a contact request (worker thread: the
@@ -1008,6 +1027,9 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             .and_then(|mut guard| guard.share_text.take());
         let Some(app) = weak.upgrade() else { return };
         app.set_share_preview_visible(false);
+        if crate::app_lock_app::is_locked() {
+            return;
+        }
         let Some(text) = text else { return };
         // Pin the target conversation NOW, from Rust state
         // (never the Slint title string): the worker below

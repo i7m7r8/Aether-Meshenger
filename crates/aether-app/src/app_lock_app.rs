@@ -44,7 +44,7 @@ static LOCK: Mutex<LockState> = Mutex::new(LockState {
 /// would float over the lock screen).
 #[must_use]
 pub fn is_locked() -> bool {
-    LOCK.lock().is_ok_and(|guard| guard.locked)
+    LOCK.lock().map_or(true, |guard| guard.locked)
 }
 /// Biometric prompt already shown for this lock episode, so
 /// cancelling it falls back to the PIN pad instead of
@@ -199,6 +199,9 @@ fn refresh_ui(app: &AppWindow, state: &AppState) {
     app.set_app_lock_biometric(settings.app_lock_biometric);
     app.set_app_lock_biometric_available(crate::android::biometric_available());
     app.set_app_lock_locked(locked);
+    if locked {
+        crate::navigation_app::clear_staged_previews(app);
+    }
     apply_lock_screen_security(locked, settings.screenshot_block);
     if !locked {
         app.set_app_lock_pin_input(SharedString::default());

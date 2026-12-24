@@ -5221,16 +5221,21 @@ mod tests {
         let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
         let mut opus = OpusAudio::new().unwrap();
         let audio_packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        let mut audio_seq = 0_u16;
+        let mut next_audio = || {
+            let seq = audio_seq;
+            audio_seq += 1;
+            crate::webrtc::RemoteTrackPayload::with_rtp(
+                "audio",
+                audio_packet.clone(),
+                seq,
+                u32::from(seq) * 960,
+            )
+        };
         let mut encoder = Vp8Encoder::new(320, 240, 30, 500_000).unwrap();
         let mut payloader = rtc::rtp::codec::vp8::Vp8Payloader::default();
         let mut source = TestPatternSource::new(320, 240);
-        sender
-            .send(crate::webrtc::RemoteTrackPayload::new(
-                "audio",
-                audio_packet.clone(),
-            ))
-            .await
-            .unwrap();
+        sender.send(next_audio()).await.unwrap();
         for _ in 0..2 {
             let frame = source.next_frame();
             let vp8_frame = encoder.encode(&frame).unwrap().unwrap();
@@ -5246,22 +5251,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sender
-                .send(crate::webrtc::RemoteTrackPayload::new(
-                    "audio",
-                    audio_packet.clone(),
-                ))
-                .await
-                .unwrap();
+            sender.send(next_audio()).await.unwrap();
         }
         for _ in 0..3 {
-            sender
-                .send(crate::webrtc::RemoteTrackPayload::new(
-                    "audio",
-                    audio_packet.clone(),
-                ))
-                .await
-                .unwrap();
+            sender.send(next_audio()).await.unwrap();
         }
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(5) {
@@ -5299,7 +5292,8 @@ mod tests {
         pipeline.set_muted(false);
         pipeline.set_camera_off(true);
         assert!(pipeline.is_camera_off());
-        pipeline.set_screen_sharing(true);
+        pipeline.set_media_gate(true);
+        assert!(pipeline.set_screen_sharing(true));
         assert!(pipeline.is_screen_sharing());
         assert!(pipeline.local_preview_png().is_none());
         pipeline.stop();

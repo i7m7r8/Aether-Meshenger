@@ -251,16 +251,25 @@ pub(crate) struct CachedPaint {
     theme_dark: Option<bool>,
     display_name: Option<String>,
     cache: Option<ChatListCache>,
+    lock_gated: bool,
+    screenshot_block: bool,
 }
 
 /// Read the cached first frame from the store. Call on the
 /// startup worker, never the UI thread.
-pub(crate) fn load_cached(store: &aether_store::Store) -> CachedPaint {
+pub(crate) fn load_cached(store: &aether_store::Store, data_dir: &std::path::Path) -> CachedPaint {
     let settings = store.settings().ok();
-    let cache = store
-        .get_app_state::<ChatListCache>(CACHE_KEY)
-        .ok()
-        .flatten();
+    let extra = crate::load_extra_settings(store, data_dir).ok();
+    let lock_gated = extra.as_ref().is_none_or(|e| e.app_lock_enabled);
+    let screenshot_block = extra.as_ref().is_none_or(|e| e.screenshot_block);
+    let cache = if lock_gated {
+        None
+    } else {
+        store
+            .get_app_state::<ChatListCache>(CACHE_KEY)
+            .ok()
+            .flatten()
+    };
     if let Some(cache) = &cache
         && let Ok(mut last) = LAST_SNAPSHOT.lock()
     {
@@ -271,8 +280,14 @@ pub(crate) fn load_cached(store: &aether_store::Store) -> CachedPaint {
         theme_dark: settings
             .as_ref()
             .map(aether_store::SettingsRecord::theme_dark),
-        display_name: settings.map(|s| s.display_name),
+        display_name: if lock_gated {
+            None
+        } else {
+            settings.map(|s| s.display_name)
+        },
         cache,
+        lock_gated,
+        screenshot_block,
     }
 }
 
@@ -283,6 +298,11 @@ pub(crate) fn load_cached(store: &aether_store::Store) -> CachedPaint {
 /// wholesale, so a stale row can never outlive startup.
 /// UI thread only, and no store I/O here (see [`load_cached`]).
 pub(crate) fn paint_cached(app: &AppWindow, paint: &CachedPaint) -> bool {
+    crate::apply_screenshot_block(paint.lock_gated || paint.screenshot_block);
+    if paint.lock_gated {
+        app.set_app_lock_locked(true);
+        return false;
+    }
     if let Some(theme_dark) = paint.theme_dark {
         app.set_theme_dark(theme_dark);
         crate::apply_theme_system_bars(theme_dark);
@@ -376,9 +396,9 @@ mod tests {
             zeroize::Zeroizing::new([9u8; 32]),
         )
         .unwrap();
-        assert!(load_cached(&store).cache.is_none());
+        assert!(load_cached(&store, dir.path()).cache.is_none());
         persist(&store, &[row("anr-slice-a", 3)], 3);
-        let paint = load_cached(&store);
+        let paint = load_cached(&store, dir.path());
         let cache = paint.cache.expect("persisted cache must load");
         assert_eq!(cache.total_unread, 3);
         assert_eq!(cache.chats.len(), 1);
@@ -405,7 +425,7 @@ mod tests {
         persist_async(store.clone(), &[row("async-newest", 2)], 2);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if let Some(cache) = load_cached(&store).cache
+            if let Some(cache) = load_cached(&store, dir.path()).cache
                 && cache
                     .chats
                     .first()

@@ -2669,14 +2669,14 @@ impl MessagingSession {
             text.to_string(),
         );
         message.expires_at_millis = expires_at_millis;
+        self.persist_message(&message, DeliveryStatus::Queued)?;
+        self.queue_message(message.clone());
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
-        self.persist_message(&message, DeliveryStatus::Queued)?;
         // Already persisted Queued: a poisoned in-memory queue
         // lock must not error the send (the caller would mint a
         // duplicate copy) — the store-driven flush still finds
         // the row. `queue_message` is that best-effort enqueue.
-        self.queue_message(message);
         Ok(bytes)
     }
 
@@ -2769,9 +2769,10 @@ impl MessagingSession {
             text.to_string(),
         );
         message.expires_at_millis = expires_at_millis;
+        self.persist_message(&message, DeliveryStatus::Queued)?;
+        self.queue_message(message.clone());
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
-        self.persist_message(&message, DeliveryStatus::Queued)?;
         // Enqueue BEFORE the transport attempt, drop only after
         // it (and the Sent mark) succeeds: a dial failure — or
         // the caller timing this future out mid-dial, cancelling
@@ -2781,7 +2782,6 @@ impl MessagingSession {
         // under-reported and only the periodic store flush
         // could ever retry it. Same id on retry; the receiver
         // dedupes if the cancelled attempt did land.
-        self.queue_message(message.clone());
         if user_initiated {
             node.send_to_user(addr, &bytes).await?;
         } else {
@@ -4005,7 +4005,7 @@ mod tests {
             err.to_string().contains("remote-peer"),
             "error must name the peer: {err}"
         );
-        assert_eq!(session.queued_count(), 0);
+        assert_eq!(session.queued_count(), 1);
         cleanup(&path);
     }
 

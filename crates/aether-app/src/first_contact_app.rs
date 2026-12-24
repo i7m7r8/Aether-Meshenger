@@ -2823,12 +2823,24 @@ async fn fetch_identity_record_slots(
     let mut saw_invalid = false;
     let mut saw_timeout = false;
     let mut mismatched: Option<Box<aether_messaging::first_contact_dht::IdentityRecord>> = None;
+    let epochs = record_fetch_epochs(now, IDENTITY_RECORD_TTL_MILLIS);
+    let current_epoch = epochs.first().copied();
+    let mut best_match: Option<(
+        u64,
+        Box<aether_messaging::first_contact_dht::IdentityRecord>,
+    )> = None;
     // Slot-major fair order: slot 0 exists every epoch the
     // owner was online; epoch-major burns the budget on
     // never-published current-epoch slots before reaching
     // yesterday's valid copy.
     'scan: for slot in IDENTITY_RECORD_SLOTS {
-        for epoch in record_fetch_epochs(now, IDENTITY_RECORD_TTL_MILLIS) {
+        for &epoch in &epochs {
+            if best_match
+                .as_ref()
+                .is_some_and(|(best_epoch, _)| epoch <= *best_epoch)
+            {
+                continue;
+            }
             let Some((budget, remaining)) =
                 identity_fetch_budget(started.elapsed(), timeout, total_deadline)
             else {
@@ -2864,13 +2876,19 @@ async fn fetch_identity_record_slots(
                 ChunkedFetch::Found { payload, .. } => {
                     match parse_identity_record(&payload, fingerprint, now) {
                         Ok(record) if record.endpoint_id == expected_endpoint => {
-                            return Ok(IdentityRecordFetch::Found(Box::new(record)));
+                            if Some(epoch) == current_epoch {
+                                return Ok(IdentityRecordFetch::Found(Box::new(record)));
+                            }
+                            best_match = Some((epoch, Box::new(record)));
                         }
                         Ok(record) => {
                             // Verified but for another endpoint
                             // (rotation/reinstall): keep scanning
                             // for this endpoint's copy.
-                            if mismatched.is_none() {
+                            if mismatched
+                                .as_ref()
+                                .is_none_or(|m| record.created_millis > m.created_millis)
+                            {
                                 mismatched = Some(Box::new(record));
                             }
                         }
@@ -2883,7 +2901,9 @@ async fn fetch_identity_record_slots(
             }
         }
     }
-    Ok(if let Some(record) = mismatched {
+    Ok(if let Some((_, record)) = best_match {
+        IdentityRecordFetch::Found(record)
+    } else if let Some(record) = mismatched {
         IdentityRecordFetch::Found(record)
     } else if saw_invalid {
         IdentityRecordFetch::Invalid
@@ -5763,7 +5783,21 @@ fn source_request_id_of(deposit: &FirstContactDeposit) -> String {
                 |frame| format!("frameless-redeem:{}", frame.room_id),
             ),
         Some(json) => match serde_json::from_str::<ContactFrame>(json) {
-            Ok(frame) => frame.request_id.to_string(),
+            Ok(frame) => deposit
+                .room_redeem_json
+                .as_deref()
+                .and_then(room_redeem_custom_frame)
+                .and_then(|custom| {
+                    aether_messaging::ephemeral_room::EphemeralRoomRedeemFrame::from_custom_frame(
+                        &custom,
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .map_or_else(
+                    || frame.request_id.to_string(),
+                    |redeem| format!("framed-redeem:{}:{}", frame.request_id, redeem.room_id),
+                ),
             Err(_) => String::new(),
         },
     }
@@ -5794,7 +5828,9 @@ fn keeper_shield_verdict(entry: KeeperEntry, source_request_id: &str) -> KeeperS
     if source_request_id == FRAMELESS_SOURCE_REQUEST {
         return KeeperShieldVerdict::Shielded;
     }
-    if source_request_id.starts_with("frameless-redeem:") {
+    if source_request_id.starts_with("frameless-redeem:")
+        || source_request_id.starts_with("framed-redeem:")
+    {
         // Pure verdict cannot know redeem settlement;
         // peer_keeper_shield_verdict decides. Never shield
         // on entry state alone.
@@ -5886,6 +5922,24 @@ fn peer_keeper_shield_verdict(
         } else {
             KeeperShieldVerdict::Unsurfaced
         };
+    }
+    let framed = source_request_id
+        .strip_prefix("framed-redeem:")
+        .and_then(|rest| rest.split_once(':'))
+        .and_then(|(request, room)| {
+            Some((
+                uuid::Uuid::parse_str(request).ok()?,
+                uuid::Uuid::parse_str(room).ok()?,
+            ))
+        });
+    if source_request_id.starts_with("framed-redeem:") {
+        let Some((request_id, room_id)) = framed else {
+            return KeeperShieldVerdict::Unsurfaced;
+        };
+        if !crate::ephemeral_room_app::redeem_settled(state, room_id, peer_id) {
+            return KeeperShieldVerdict::Unsurfaced;
+        }
+        return peer_keeper_shield_verdict(state, peer_id, &request_id.to_string());
     }
     let canonical = state.session.canonical_identity(peer_id);
     state
@@ -6097,6 +6151,7 @@ fn stamp_poll_ledger(
     }
 }
 
+#[expect(clippy::too_many_lines)]
 async fn ingest_poll_fetches(
     state: &Arc<AppState>,
     fc: &FirstContactState,

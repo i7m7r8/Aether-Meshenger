@@ -16482,7 +16482,7 @@ export component AppWindow inherits Window {
     // slice11: deep-link invite preview. Nothing was sent;
     // Add is the explicit confirmation, Cancel/scrim/Back
     // discard the staged payload in Rust.
-    if deep-link-preview-visible && !locked: Rectangle {
+    if deep-link-preview-visible && !locked && !app-lock-locked: Rectangle {
         width: root.width; height: root.height; background: col-scrim;
         TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); clicked => { root.cancel-deep-link-preview(); } }
         Rectangle {
@@ -16513,7 +16513,7 @@ export component AppWindow inherits Window {
     // slice11: share-intent preview. Sanitised text is
     // shown verbatim; Send is explicit and targets the
     // open chat only.
-    if share-preview-visible && !locked: Rectangle {
+    if share-preview-visible && !locked && !app-lock-locked: Rectangle {
         width: root.width; height: root.height; background: col-scrim;
         TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); clicked => { root.cancel-share-preview(); } }
         Rectangle {

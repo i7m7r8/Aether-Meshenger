@@ -976,6 +976,7 @@ pub struct CallEventHandler {
     /// Always-relay-calls: drop non-relay candidates instead
     /// of signalling them (see `IceConfig::candidate_may_be_signalled`).
     relay_only: bool,
+    allow_loopback_candidates: bool,
     /// Live remote-track pump tasks. A leg carries one audio
     /// and one video track; a peer offering many m-lines
     /// must not be able to spawn unbounded pump tasks (each
@@ -1009,6 +1010,7 @@ impl CallEventHandler {
             transport: None, // slice6
             spawn_handle: None,
             relay_only: false,
+            allow_loopback_candidates: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
             signalled_candidates: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
@@ -1028,6 +1030,7 @@ impl CallEventHandler {
             transport: None, // slice6
             spawn_handle: None,
             relay_only: false,
+            allow_loopback_candidates: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
             signalled_candidates: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
@@ -1048,6 +1051,7 @@ impl CallEventHandler {
             transport: None, // slice6
             spawn_handle: None,
             relay_only: false,
+            allow_loopback_candidates: false,
             active_track_pumps: Arc::new(AtomicUsize::new(0)),
             signalled_candidates: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
@@ -1067,6 +1071,12 @@ impl CallEventHandler {
     #[must_use]
     pub fn with_relay_only(mut self, relay_only: bool) -> Self {
         self.relay_only = relay_only;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_loopback_candidates_for_tests(mut self) -> Self {
+        self.allow_loopback_candidates = true;
         self
     }
 
@@ -1135,7 +1145,10 @@ impl PeerConnectionEventHandler for CallEventHandler {
         // local-only metadata; the peer never needs it.
         init.url = None;
         init.candidate = strip_related_address(&init.candidate);
-        if !init.candidate.is_empty() && !remote_ice_candidate_allowed(&init.candidate) {
+        if !self.allow_loopback_candidates
+            && !init.candidate.is_empty()
+            && !remote_ice_candidate_allowed(&init.candidate)
+        {
             return;
         }
         if !self.claim_candidate(&init.candidate) {
@@ -2726,7 +2739,8 @@ mod tests {
         // handle so `on_track` spawns the remote-track pump
         // there, exactly as `create_peer_connection_configured`
         // does for the production path.
-        .with_spawn_handle(tokio::runtime::Handle::current());
+        .with_spawn_handle(tokio::runtime::Handle::current())
+        .with_loopback_candidates_for_tests();
         let pc = PeerConnectionBuilder::new()
             .with_configuration(config)
             .with_media_engine(media_engine)
@@ -2751,16 +2765,22 @@ mod tests {
     /// each side's gathered candidates to the other, then advance
     /// both virtual clocks 50 ms and let the driver threads run.
     /// Returns `true` when both sides connected.
+    async fn add_mock_candidate(pc: &Arc<dyn PeerConnection>, json: &str) {
+        if let Ok(init) = serde_json::from_str::<RTCIceCandidateInit>(json) {
+            let _ = pc.add_ice_candidate(init).await;
+        }
+    }
+
     async fn drive_mock_pair(a: &mut MockPeer, b: &mut MockPeer) -> bool {
         for _ in 0..200 {
             while let Ok(signal) = a.rx.try_recv() {
                 if let CallSignaling::IceCandidate(json) = signal {
-                    let _ = handle_ice_candidate(&b.pc, &json).await;
+                    add_mock_candidate(&b.pc, &json).await;
                 }
             }
             while let Ok(signal) = b.rx.try_recv() {
                 if let CallSignaling::IceCandidate(json) = signal {
-                    let _ = handle_ice_candidate(&a.pc, &json).await;
+                    add_mock_candidate(&a.pc, &json).await;
                 }
             }
             if a.connected.load(Ordering::Acquire) && b.connected.load(Ordering::Acquire) {
@@ -2798,12 +2818,12 @@ mod tests {
             }
             while let Ok(signal) = a.rx.try_recv() {
                 if let CallSignaling::IceCandidate(json) = signal {
-                    let _ = handle_ice_candidate(&b.pc, &json).await;
+                    add_mock_candidate(&b.pc, &json).await;
                 }
             }
             while let Ok(signal) = b.rx.try_recv() {
                 if let CallSignaling::IceCandidate(json) = signal {
-                    let _ = handle_ice_candidate(&a.pc, &json).await;
+                    add_mock_candidate(&a.pc, &json).await;
                 }
             }
             a.rt.clock().advance(Duration::from_millis(25));
@@ -3148,6 +3168,7 @@ mod tests {
 
     impl crate::audio::MicSource for FakeToneMic {
         fn capture_frame(&mut self) -> crate::Result<Vec<i16>> {
+            std::thread::sleep(Duration::from_millis(20));
             let per_channel = usize::try_from(self.sample_rate / 1000 * 20).unwrap_or(0);
             let channels = usize::from(self.channels);
             let pcm: Vec<i16> = (0..per_channel)

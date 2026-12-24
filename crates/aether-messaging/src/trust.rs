@@ -243,6 +243,12 @@ pub struct TrustRecord {
     /// timestamp it claims.
     #[serde(default)]
     pub request_cooldown_until_millis: u64,
+    /// Clear tombstone for the request cutoffs: a cutoff
+    /// armed before this stamp is dead, so a stale
+    /// own-device sync cannot resurrect it after an
+    /// explicit unblock/delete fresh start.
+    #[serde(default)]
+    pub request_cutoffs_cleared_millis: u64,
     /// Highest signed device-list sequence applied.
     #[serde(default)]
     pub device_list_seq: u64,
@@ -755,6 +761,10 @@ fn repair_record(record: &mut TrustRecord) {
     for id in unbanned {
         record.banned_devices.remove(&id);
     }
+    if record.request_cutoffs_cleared_millis > record.discard_requests_until_millis {
+        record.discard_requests_until_millis = 0;
+        record.request_cooldown_until_millis = 0;
+    }
     record
         .authorized_devices
         .retain(|id| !record.revoked_devices.contains_key(id));
@@ -1060,6 +1070,8 @@ impl TrustBook {
         }
         let cleared =
             record.discard_requests_until_millis != 0 || record.request_cooldown_until_millis != 0;
+        record.request_cutoffs_cleared_millis =
+            record.request_cutoffs_cleared_millis.max(now_millis);
         record.discard_requests_until_millis = 0;
         record.request_cooldown_until_millis = 0;
         was_blocked || cleared
@@ -1678,6 +1690,7 @@ impl TrustBook {
         repair_record(&mut other);
         other.contact_added_millis = other.contact_added_millis.min(now_millis);
         other.contact_removed_millis = other.contact_removed_millis.min(now_millis);
+        other.request_cutoffs_cleared_millis = other.request_cutoffs_cleared_millis.min(now_millis);
         other.discard_requests_until_millis = other.discard_requests_until_millis.min(now_millis);
         other.request_cooldown_until_millis = other
             .request_cooldown_until_millis
@@ -1721,6 +1734,9 @@ impl TrustBook {
         local.request_cooldown_until_millis = local
             .request_cooldown_until_millis
             .max(other.request_cooldown_until_millis);
+        local.request_cutoffs_cleared_millis = local
+            .request_cutoffs_cleared_millis
+            .max(other.request_cutoffs_cleared_millis);
         // slice4: CRDT stamps and device facts max/union.
         local.contact_added_millis = local.contact_added_millis.max(other.contact_added_millis);
         local.contact_removed_millis = local

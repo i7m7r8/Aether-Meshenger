@@ -532,6 +532,10 @@ mod tests {
         );
         mixer.push("quiet", &frame(30_000));
         let boosted = mixer.mix_frame().unwrap();
+        assert!(boosted[0] < 30_000);
+        assert!(*boosted.last().unwrap() > 30_000);
+        mixer.push("quiet", &frame(30_000));
+        let boosted = mixer.mix_frame().unwrap();
         assert!(boosted.iter().all(|s| *s >= 30_000));
         assert!(*boosted.last().unwrap() > 30_000);
     }

@@ -324,7 +324,42 @@ fn save_invite_bundle_cache(state: &AppState, entries: &[CachedInviteBundle]) {
 /// Insert/replace one entry (keyed by fingerprint), evicting
 /// oldest-first past [`MAX_CACHED_INVITE_BUNDLES`]. Pure so
 /// the bound is unit-testable without an `AppState`.
-fn upsert_cached_invite_bundle(entries: &mut Vec<CachedInviteBundle>, entry: CachedInviteBundle) {
+fn cached_bundle_generation(entry: &CachedInviteBundle) -> Option<(u64, u64)> {
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&entry.bundle_b64)
+        .ok()?;
+    if raw.len() != SIGNED_ONLY_BUNDLE_BYTES {
+        return None;
+    }
+    let bundle = PrekeyBundle::from_bytes(&raw).ok()?;
+    if !bundle
+        .fingerprint()
+        .eq_ignore_ascii_case(&entry.fingerprint)
+    {
+        return None;
+    }
+    Some((
+        bundle.signed_prekey.created_at_millis,
+        bundle.signed_prekey.expires_at_millis,
+    ))
+}
+
+fn upsert_cached_invite_bundle(
+    entries: &mut Vec<CachedInviteBundle>,
+    entry: CachedInviteBundle,
+) -> bool {
+    // Monotonic: a stale fetched/imported bundle must never
+    // downgrade the freshest cached generation.
+    let freshest = entries
+        .iter()
+        .filter(|e| e.fingerprint.eq_ignore_ascii_case(&entry.fingerprint))
+        .filter_map(cached_bundle_generation)
+        .max();
+    if let Some(old) = freshest
+        && cached_bundle_generation(&entry).is_none_or(|new| new < old)
+    {
+        return false;
+    }
     entries.retain(|existing| {
         !existing
             .fingerprint
@@ -342,6 +377,7 @@ fn upsert_cached_invite_bundle(entries: &mut Vec<CachedInviteBundle>, entry: Cac
         };
         entries.remove(oldest);
     }
+    true
 }
 
 /// Re-verify a cached entry for exactly this fingerprint +

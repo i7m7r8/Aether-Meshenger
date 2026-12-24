@@ -92,20 +92,7 @@ impl PushState {
                 return Some(endpoint);
             }
         }
-        match (&self.fcm_project_id, &self.fcm_token) {
-            (Some(project_id), Some(token)) => {
-                let endpoint = PushEndpoint::Fcm {
-                    project_id: project_id.clone(),
-                    token: token.expose_secret().into(),
-                };
-                if endpoint.to_user_data_string().is_some() {
-                    Some(endpoint)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        None
     }
 
     /// Whether we hold a `UnifiedPush` registration.
@@ -211,7 +198,7 @@ impl PushState {
             project_id: self.fcm_project_id.clone()?,
             token: self.fcm_token.clone()?,
         };
-        endpoint.to_user_data_string()?;
+        endpoint.to_contact_string()?;
         Some(endpoint)
     }
 

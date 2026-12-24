@@ -1522,6 +1522,7 @@ struct ZipEntryMeta {
 
 /// Parse the central directory by seeking, entry by entry —
 /// the `read_zip` rules without loading entry data.
+#[expect(clippy::too_many_lines)]
 fn read_zip_central<R: Read + Seek>(reader: &mut R, len: u64) -> StreamResult<Vec<ZipEntryMeta>> {
     let malformed = |what: &str| DocumentStreamError::Refuse(format!("malformed zip: {what}"));
     let search_from = len.saturating_sub(65_557);
