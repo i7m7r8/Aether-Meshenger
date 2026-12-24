@@ -2120,6 +2120,12 @@ async fn publish_identity_record_slots(
     (best_stored_at, last_error)
 }
 
+/// Outcome of one identity-record fetch, threaded from the
+/// preliminary membership discovery into the primary deposit
+/// so the same record is never fetched twice in one round.
+type IdentityFetchOutcome =
+    Result<IdentityRecordFetch, aether_messaging::first_contact_dht::FirstContactError>;
+
 /// Fetch + verify a peer identity record from slots 0-2
 /// (newest epoch first, slot order within an epoch): a
 /// squatted or weakly-propagated slot 0 falls through to
@@ -2134,7 +2140,7 @@ async fn fetch_identity_record_slots(
     fingerprint: &str,
     now: u64,
     timeout: Duration,
-) -> Result<IdentityRecordFetch, aether_messaging::first_contact_dht::FirstContactError> {
+) -> IdentityFetchOutcome {
     let mut saw_invalid = false;
     let mut saw_timeout = false;
     for epoch in record_fetch_epochs(now, IDENTITY_RECORD_TTL_MILLIS) {
@@ -3691,7 +3697,9 @@ async fn create_deposit(
         };
         let resolved = match fetched {
             Ok(IdentityRecordFetch::Found(record)) => {
-                if record.endpoint_id != device_id {
+                if record.endpoint_id == device_id {
+                    Some(DepositSealTarget::Bundle(record.bundle))
+                } else {
                     // The record verifies against the invite
                     // fingerprint but names a different endpoint
                     // (reinstall/rotation without a fresh
@@ -3713,8 +3721,6 @@ async fn create_deposit(
                         record.endpoint_id
                     );
                     held_fallback(SessionBlocker::RecordInvalid, &why)
-                } else {
-                    Some(DepositSealTarget::Bundle(record.bundle))
                 }
             }
             Ok(IdentityRecordFetch::NotFound) => {

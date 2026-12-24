@@ -25052,29 +25052,29 @@ async fn replay_parked_gate_envelopes(
     }
     // Drain every alias key for this identity, keeping each
     // envelope's own sender device id for dispatch.
-    let drained: Vec<(String, aether_messaging::envelope::Envelope)> = state
-        .pending_gate_envelopes
-        .lock()
-        .map(|mut pending| {
-            let keys: Vec<String> = pending
-                .keys()
-                .filter(|key| {
-                    *key == peer_id
-                        || *key == &canonical
-                        || state.session.canonical_identity(key) == canonical
-                })
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| pending.remove(&key).map(|envelopes| (key, envelopes)))
-                .flat_map(|(key, envelopes)| {
-                    envelopes
-                        .into_iter()
-                        .map(move |envelope| (key.clone(), envelope))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let drained: Vec<(String, aether_messaging::envelope::Envelope)> =
+        state.pending_gate_envelopes.lock().map_or_else(
+            |_| Vec::new(),
+            |mut pending| {
+                let keys: Vec<String> = pending
+                    .keys()
+                    .filter(|key| {
+                        *key == peer_id
+                            || *key == &canonical
+                            || state.session.canonical_identity(key) == canonical
+                    })
+                    .cloned()
+                    .collect();
+                keys.into_iter()
+                    .filter_map(|key| pending.remove(&key).map(|envelopes| (key, envelopes)))
+                    .flat_map(|(key, envelopes)| {
+                        envelopes
+                            .into_iter()
+                            .map(move |envelope| (key.clone(), envelope))
+                    })
+                    .collect()
+            },
+        );
     if refused {
         if !drained.is_empty() {
             info!(
