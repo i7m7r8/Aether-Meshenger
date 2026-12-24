@@ -1959,6 +1959,30 @@ fn ingest(
                                 return IngestOutcome::Retry;
                             }
                         }
+                        // Ack honesty for accepts, mirroring
+                        // the discarded-request check above:
+                        // an accept the book ignored as stale
+                        // (still PendingOutgoing after
+                        // dispatch) must not be acked/deduped
+                        // as landed, or the tombstone retires
+                        // the sender's only store-forward copy
+                        // while the requester never transitions.
+                        // Refused retries next poll; once the
+                        // book leaves PendingOutgoing (accepted
+                        // via any route) the copy lands/acks.
+                        if custom.kind == "contact_accept"
+                            && state.contact_book.lock().is_ok_and(|book| {
+                                book.state(peer)
+                                    == Some(
+                                        aether_messaging::contact::ContactState::PendingOutgoing,
+                                    )
+                            })
+                        {
+                            warn!(
+                                "dht mailbox contact accept from {peer} did not transition book from PendingOutgoing; left unacked/undeduped for retry"
+                            );
+                            return IngestOutcome::Refused;
+                        }
                         info!("dht mailbox custom frame from {peer} ingested");
                         return IngestOutcome::Landed;
                     }
@@ -2976,15 +3000,59 @@ async fn deposit_contact_frame_async(
         && !entry.republish_due(now)
         && entry_live_published(entry, load_health(state).get(message_id), now)
     {
-        // Live under our session hash is not proof the
-        // receiver polls that hash (zombie/asymmetric
-        // session): keep the first-contact heal route armed
-        // (throttled) for as long as the copy stays unacked
-        // and retransmit rounds keep arriving.
-        if heal {
-            trigger_first_contact_heal(state, peer_id, now, false);
+        // Registration is not storage in the store this
+        // call targets: a parallel production copy may
+        // have registered the deterministic id against a
+        // different store, or under a session hash since
+        // superseded by handshake churn, while the slot
+        // the receiver polls holds nothing. Probe the
+        // manifest slot in the target store before
+        // deduping; only a verified/acked copy (or a
+        // probe timeout, which proves nothing) may park
+        // this retransmit. Empty/invalid/foreign falls
+        // through and republishes reusing slot/seq.
+        let probe_store: Option<aether_p2p::SharedDhtStore> = if let Some(store) = &injected_store {
+            Some(store.clone())
+        } else {
+            rendezvous_app::dht_client(state).map(|client| {
+                let shared: aether_p2p::SharedDhtStore = Arc::new(client);
+                shared
+            })
+        };
+        let probe = match (probe_store, state.session.session_handshake_hash(peer_id)) {
+            (Some(store), Ok(secret)) => {
+                let slot_state = read_manifest_slot(
+                    &*store,
+                    &secret,
+                    &state.local_peer_id,
+                    peer_id,
+                    entry.epoch,
+                    entry.slot,
+                    now,
+                    LOOKUP_TIMEOUT,
+                )
+                .await;
+                classify_deposit_probe(&slot_state, message_id)
+            }
+            // No store to probe or no session hash: cannot
+            // prove the copy fetchable here, so do not
+            // dedupe on registration alone.
+            _ => DepositProbe::Unverified,
+        };
+        if probe != DepositProbe::Unverified {
+            // Live under our session hash is not proof the
+            // receiver polls that hash (zombie/asymmetric
+            // session): keep the first-contact heal route
+            // armed (throttled) for as long as the copy
+            // stays unacked and retransmit rounds arrive.
+            if heal {
+                trigger_first_contact_heal(state, peer_id, now, false);
+            }
+            return true;
         }
-        return true;
+        warn!(
+            "dht mailbox contact deposit {message_id} for {peer_id} registered live but manifest unverified in target store; republishing"
+        );
     }
     // A republish reuses the existing slot and sequence and
     // never extends the promised expiry (mirror
