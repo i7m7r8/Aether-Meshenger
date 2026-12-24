@@ -157,6 +157,17 @@ const APP_STATE_PENDING_ROTATION_DEPOSITS: &str = "dht_mailbox_pending_rotation_
 const APP_STATE_PENDING_LEAVE_DEPOSITS: &str = "dht_mailbox_pending_leave_deposits";
 const APP_STATE_PENDING_CONTACT_DEPOSITS: &str = "dht_mailbox_pending_contact_deposits";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
+/// Whole fetch-round bound: per-lookup 8 s bounds do not
+/// bound the round (slot scan is peers x epochs x slots,
+/// payload/media fetches chain chunk lookups after it).
+/// Without a round bound one hung phase holds
+/// `POLL_RUNNING` and every wake coalesces behind it.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(180);
+/// Whole housekeeping bound (drains + maintain + keeper,
+/// serial per entry/deposit). A timed-out round retries
+/// on the next due cadence, it does not spin
+/// (`LAST_HOUSEKEEPING_MILLIS` is stamped before running).
+const HOUSEKEEPING_TIMEOUT: Duration = Duration::from_secs(120);
 
 static LAST_POLL_MILLIS: AtomicU64 = AtomicU64::new(0);
 static LAST_HOUSEKEEPING_MILLIS: AtomicU64 = AtomicU64::new(0);
@@ -164,6 +175,24 @@ static LAST_HOUSEKEEPING_MILLIS: AtomicU64 = AtomicU64::new(0);
 /// round must not stack overlapping polls (the old fixed
 /// 60 s cadence had no guard at all).
 static POLL_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Claim generation of the current poll owner, bumped on
+/// every successful claim (mirrors first-contact
+/// `round_generation`).
+static POLL_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// RAII release of the poll claim: `Drop` resets
+/// `POLL_RUNNING` even if the poll task panics or is
+/// dropped, generation-checked so a stale owner can
+/// never clear a newer owner's claim.
+struct PollGuard(u64);
+
+impl Drop for PollGuard {
+    fn drop(&mut self) {
+        if POLL_GENERATION.load(Ordering::SeqCst) == self.0 {
+            POLL_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+}
 /// A wake arrived mid-poll: rerun once immediately after,
 /// so the wake is never swallowed by the overlap guard.
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1067,6 +1096,8 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
         }
         return;
     }
+    let generation = POLL_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let poll_guard = PollGuard(generation);
     // Extra7: a wake that lands just after an instant
     // round finished must not start the next round in the
     // same breath (see WAKE_RERUN_MIN_INTERVAL_MILLIS).
@@ -1085,6 +1116,9 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
     LAST_POLL_MILLIS.store(now, Ordering::SeqCst);
     let state = state.clone();
     tokio::spawn(async move {
+        // Held for the task's whole life; `Drop` is the
+        // only `POLL_RUNNING` release (normal/panic/abort).
+        let _poll_guard = poll_guard;
         if initial_delay_millis > 0 {
             tokio::time::sleep(Duration::from_millis(initial_delay_millis)).await;
         }
@@ -1100,7 +1134,7 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
                 // keeper round below, whose ack guard then
                 // sees the tombstone; maintain-before-keeper
                 // ordering is preserved inside housekeeping.
-                let landed = fetch_incoming(&state, &dht).await;
+                let landed = fetch_incoming_bounded(&state, &dht).await;
                 // Housekeeping stays on the slow cadence
                 // even when fetching is fast; a wake may
                 // pull it forward to 15 s so a waiting
@@ -1115,11 +1149,7 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
                     };
                 if housekeeping_due {
                     LAST_HOUSEKEEPING_MILLIS.store(now, Ordering::SeqCst);
-                    drain_pending_rotation_deposits(&state, &*dht).await;
-                    drain_pending_leave_deposits(&state, &*dht).await;
-                    drain_pending_contact_deposits(&state, &*dht).await;
-                    maintain_outbox(&state, &dht).await;
-                    keeper_tick(&state, &*dht).await;
+                    housekeeping_bounded(&state, &dht).await;
                 }
                 if landed > 0 {
                     // A conversation is active: stay fast
@@ -1148,8 +1178,46 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
             }
             LAST_POLL_MILLIS.store(now_millis(), Ordering::SeqCst);
         }
-        POLL_RUNNING.store(false, Ordering::SeqCst);
     });
+}
+
+/// One housekeeping round: pending-deposit drains, ack
+/// retire, keeper re-seed, in that order
+/// (maintain-before-keeper preserved). Bounded as a
+/// whole by the caller; every phase is crash-safe under
+/// cancellation, so a timeout mid-round only defers work
+/// to the next due round.
+async fn fetch_incoming_bounded(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore) -> usize {
+    match tokio::time::timeout(FETCH_TIMEOUT, fetch_incoming(state, dht)).await {
+        Ok(landed) => landed,
+        Err(_) => {
+            warn!(
+                "dht mailbox fetch timed out after {}s; continuing",
+                FETCH_TIMEOUT.as_secs()
+            );
+            0
+        }
+    }
+}
+
+async fn housekeeping_bounded(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore) {
+    if tokio::time::timeout(HOUSEKEEPING_TIMEOUT, housekeeping(state, dht))
+        .await
+        .is_err()
+    {
+        warn!(
+            "dht mailbox housekeeping timed out after {}s; continuing",
+            HOUSEKEEPING_TIMEOUT.as_secs()
+        );
+    }
+}
+
+async fn housekeeping(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore) {
+    drain_pending_rotation_deposits(state, &**dht).await;
+    drain_pending_leave_deposits(state, &**dht).await;
+    drain_pending_contact_deposits(state, &**dht).await;
+    maintain_outbox(state, dht).await;
+    keeper_tick(state, &**dht).await;
 }
 
 /// Synchronous single mailbox round against an explicit
@@ -4134,5 +4202,25 @@ mod tests {
         // Clock step backwards: full floor, never a
         // negative/zero wait from trusting the skew.
         assert_eq!(wake_rerun_delay_millis(50_000, 49_000), 1_000);
+    }
+
+    #[test]
+    fn poll_guard_releases_only_its_generation() {
+        POLL_RUNNING.store(true, Ordering::SeqCst);
+        let first = POLL_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(PollGuard(first));
+        assert!(!POLL_RUNNING.load(Ordering::SeqCst));
+        // A stale guard must not clear a newer owner.
+        POLL_RUNNING.store(true, Ordering::SeqCst);
+        let second = POLL_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(PollGuard(first));
+        assert!(POLL_RUNNING.load(Ordering::SeqCst));
+        // Panic path: Drop during unwind releases.
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = PollGuard(second);
+            panic!("poll round died");
+        });
+        assert!(panicked.is_err());
+        assert!(!POLL_RUNNING.load(Ordering::SeqCst));
     }
 }

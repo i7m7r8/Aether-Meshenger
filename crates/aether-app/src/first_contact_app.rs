@@ -240,6 +240,21 @@ pub(crate) struct FirstContactState {
     archive_last_invalid: AtomicU64,
     archive_last_timed_out: AtomicU64,
     archive_last_outcome: AtomicU64,
+    /// Diag totals since boot (routine + archive) for
+    /// ingest outcomes that used to skip silently:
+    /// deposits handed to `ingest_deposit`, framed
+    /// deposits confirmed surfaced-or-terminal, and
+    /// first-match skips (processed / keeper shield /
+    /// retry backoff / ingest cap). Numbers only.
+    inbox_ingested_total: AtomicU64,
+    inbox_surfaced_total: AtomicU64,
+    inbox_skip_processed_total: AtomicU64,
+    inbox_skip_shield_total: AtomicU64,
+    inbox_skip_backoff_total: AtomicU64,
+    inbox_skip_cap_total: AtomicU64,
+    /// Last trust-gate discard reason at drop code 12
+    /// (see `admit_discard_code`); 0 = none this boot.
+    inbox_last_admit_discard_code: AtomicU64,
     /// Verified invite bundles handed in by invite parsing
     /// (see [`note_verified_invite_bundle`]): deposit
     /// creation seals to one directly, skipping the DHT
@@ -292,7 +307,7 @@ fn global_fc() -> &'static FirstContactState {
 /// 4 identity-KEM decap, 5 unseal/verify, 6 self deposit,
 /// 7 blocked, 8 fingerprint mismatch, 9 identity rejected,
 /// 10 bad endpoint id, 11 bad contact frame, 12 trust-gate
-/// discard, 13 frame-less hold, 14 handshake transient,
+/// discard (reason: `admit_discard_code`), 13 frame-less hold, 14 handshake transient,
 /// 15 not recorded processed (surface owed), 16 Respond
 /// transient, 17 Respond rejected, 18 inbox poll fetch error,
 /// 19 keeper shield lifted (unsurfaced source re-ingested).
@@ -300,6 +315,26 @@ fn note_inbox_drop(fc: &FirstContactState, code: u64) {
     fc.inbox_last_drop_code.store(code, Ordering::SeqCst);
     fc.inbox_last_drop_millis
         .store(now_millis(), Ordering::SeqCst);
+}
+
+/// Stable codes for the trust-gate discard reason behind
+/// drop code 12: 0 admit/none, 1 blocked, 2 revoked
+/// device, 3 already accepted, 4 identity changed,
+/// 5 discarded by cutoff, 6 cooldown, 7 credential
+/// expired. Exhaustive: a new `DiscardReason` variant is
+/// a compile error forcing a code assignment.
+fn admit_discard_code(admission: aether_messaging::trust::RequestAdmission) -> u64 {
+    use aether_messaging::trust::{DiscardReason, RequestAdmission};
+    match admission {
+        RequestAdmission::Admit => 0,
+        RequestAdmission::Discard(DiscardReason::Blocked) => 1,
+        RequestAdmission::Discard(DiscardReason::RevokedDevice) => 2,
+        RequestAdmission::Discard(DiscardReason::AlreadyAccepted) => 3,
+        RequestAdmission::Discard(DiscardReason::IdentityChanged) => 4,
+        RequestAdmission::Discard(DiscardReason::DiscardedByCutoff) => 5,
+        RequestAdmission::Discard(DiscardReason::Cooldown) => 6,
+        RequestAdmission::Discard(DiscardReason::CredentialExpired) => 7,
+    }
 }
 
 /// Poll outcome codes for the receiver ledger: 0 never,
@@ -355,7 +390,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} finished_ms={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={}",
+        "inbox_poll age_ms={} outcome={} finished_ms={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         finished,
@@ -371,6 +406,13 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         fc.archive_last_timed_out.load(Ordering::SeqCst),
         fc.inbox_last_drop_code.load(Ordering::SeqCst),
         ledger_age_millis(drop, now),
+        fc.inbox_ingested_total.load(Ordering::SeqCst),
+        fc.inbox_surfaced_total.load(Ordering::SeqCst),
+        fc.inbox_skip_processed_total.load(Ordering::SeqCst),
+        fc.inbox_skip_shield_total.load(Ordering::SeqCst),
+        fc.inbox_skip_backoff_total.load(Ordering::SeqCst),
+        fc.inbox_skip_cap_total.load(Ordering::SeqCst),
+        fc.inbox_last_admit_discard_code.load(Ordering::SeqCst),
     )
 }
 
@@ -796,6 +838,26 @@ fn note_known_membership(
                 .collect(),
         );
     }
+}
+
+/// Pure deposit session-skip: a held session skips the
+/// deposit except the primary target of an unacked
+/// outgoing request (asymmetric receiver) or an urgent
+/// primary. A fresh Respond keeper owed (`respond_owed`)
+/// or a just-completed Respond (`respond_recent`) proves
+/// the session is live, so neither bypass may create a
+/// redundant Initiate that overwrites the Respond's slot.
+fn deposit_session_skip(
+    has_session: bool,
+    pending_outgoing: bool,
+    respond_recent: bool,
+    respond_owed: bool,
+    urgent_primary: bool,
+    is_primary: bool,
+) -> bool {
+    has_session
+        && !(((pending_outgoing && !respond_recent && !respond_owed) || urgent_primary)
+            && is_primary)
 }
 
 /// slice1: plan first-contact fan-out targets: the primary
@@ -3610,8 +3672,14 @@ async fn create_deposits_for_peer(
                 .urgent_deposit_peers
                 .lock()
                 .is_ok_and(|set| set.contains(peer_id));
-        let session_skip = state.session.has_session(device_id)
-            && !(((pending_outgoing && !respond_recent) || urgent_primary) && device_id == peer_id);
+        let session_skip = deposit_session_skip(
+            state.session.has_session(device_id),
+            pending_outgoing,
+            respond_recent,
+            respond_owed,
+            urgent_primary,
+            device_id == peer_id,
+        );
         if session_skip || deposit_pending(fc, device_id) {
             continue;
         }
@@ -4290,6 +4358,26 @@ fn respond_keeper_retired(
 /// success: it stamps the 90 s retry and does not confirm.
 /// Stored-nowhere keeps it with failure accounting for
 /// fast retry. Returns healthy-confirmed.
+/// Stamp a Respond publish attempt BEFORE the put,
+/// mirroring the Initiate keeper: a phase-timeout cancel
+/// mid-publish previously left no counter/stamp, so the
+/// same head keeper was immediately due again next round
+/// and later peers starved behind it.
+fn stamp_respond_attempt(
+    pending: &mut [PendingRespond],
+    peer_id: &str,
+    payload_hex: &str,
+    now: u64,
+) {
+    for entry in pending
+        .iter_mut()
+        .filter(|entry| entry.peer_id == peer_id && entry.payload_hex == payload_hex)
+    {
+        entry.publish_attempts = entry.publish_attempts.saturating_add(1);
+        entry.last_attempt_millis = now;
+    }
+}
+
 fn apply_respond_publish_outcome(
     pending: &mut [PendingRespond],
     peer_id: &str,
@@ -4302,7 +4390,9 @@ fn apply_respond_publish_outcome(
         .iter_mut()
         .filter(|entry| entry.peer_id == peer_id && entry.payload_hex == payload_hex)
     {
-        entry.publish_attempts = entry.publish_attempts.saturating_add(1);
+        // Counter/stamp are pre-put (`stamp_respond_attempt`
+        // / initial entry), exactly like Initiate; only the
+        // outcome fields land here.
         entry.last_attempt_millis = now;
         if store_healthy(stored_at) {
             entry.confirmed_stored = true;
@@ -4367,10 +4457,19 @@ async fn drive_pending_responds(
             });
         });
         for (peer_id, source_deposit_id_hex) in &superseded_sources {
-            warn!(
-                "first-contact pending respond keeper for {peer_id} superseded by newer deposit; recording orphaned source {source_deposit_id_hex} processed"
-            );
-            record_processed(state, fc, source_deposit_id_hex);
+            // Processed wedge: an unsurfaced peer's source
+            // must stay re-ingestable or the request can
+            // never surface (keeper shield is gone).
+            if peer_surface_terminal(state, peer_id) {
+                warn!(
+                    "first-contact pending respond keeper for {peer_id} superseded by newer deposit; recording orphaned source {source_deposit_id_hex} processed"
+                );
+                record_processed(state, fc, source_deposit_id_hex);
+            } else {
+                warn!(
+                    "first-contact pending respond keeper for {peer_id} superseded by newer deposit; source {source_deposit_id_hex} NOT recorded processed: request not surfaced"
+                );
+            }
             clear_ingest_failure(fc, source_deposit_id_hex);
         }
     }
@@ -4395,6 +4494,12 @@ async fn drive_pending_responds(
         };
         let slot =
             deposit_slot_for_attempt(entry.slot, DepositKind::Respond, entry.publish_attempts);
+        // Stamp the attempt BEFORE the put (mirror
+        // Initiate): a cancel mid-publish must not leave
+        // this keeper immediately due again.
+        update_pending_responds(state, fc, |current| {
+            stamp_respond_attempt(current, &entry.peer_id, &entry.payload_hex, now);
+        });
         let outcome = publish_deposit_copies(
             dht,
             &entry.recipient_fingerprint,
@@ -4848,21 +4953,32 @@ async fn ingest_poll_fetches(
     // by the reloaded processed/pending-source sets above.
     let mut seen_this_poll: HashSet<String> = HashSet::new();
     for fetch in fetches {
-        if ingested >= MAX_INGEST_PER_ROUND {
-            break;
-        }
         let ChunkedFetch::Found { payload, .. } = fetch.fetch else {
             continue;
         };
+        // Diag: past the cap, count remaining Found
+        // copies instead of breaking silently.
+        if ingested >= MAX_INGEST_PER_ROUND {
+            fc.inbox_skip_cap_total.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
         let deposit_id_hex = aether_crypto::blake3_hex(&payload);
-        if !seen_this_poll.insert(deposit_id_hex.clone())
-            || processed_skip_applies(
-                processed.contains(&deposit_id_hex),
-                unshielded_sources.contains_key(&deposit_id_hex),
-            )
-            || pending_sources.contains(&deposit_id_hex)
-            || !ingest_retry_due(fc, &deposit_id_hex, now)
-        {
+        if !seen_this_poll.insert(deposit_id_hex.clone()) {
+            continue;
+        }
+        if processed_skip_applies(
+            processed.contains(&deposit_id_hex),
+            unshielded_sources.contains_key(&deposit_id_hex),
+        ) {
+            fc.inbox_skip_processed_total.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        if pending_sources.contains(&deposit_id_hex) {
+            fc.inbox_skip_shield_total.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        if !ingest_retry_due(fc, &deposit_id_hex, now) {
+            fc.inbox_skip_backoff_total.fetch_add(1, Ordering::SeqCst);
             continue;
         }
         // Keeper-shield wedge heal, at the moment it
@@ -4879,6 +4995,7 @@ async fn ingest_poll_fetches(
             );
         }
         ingested += 1;
+        fc.inbox_ingested_total.fetch_add(1, Ordering::SeqCst);
         ingest_deposit(state, fc, dht, &payload, &deposit_id_hex, now).await;
     }
 }
@@ -5099,6 +5216,8 @@ async fn ingest_initiate(
                 )
         )
     {
+        fc.inbox_last_admit_discard_code
+            .store(admit_discard_code(admission), Ordering::SeqCst);
         note_inbox_drop(fc, 12);
         warn!(
             "first-contact initiate from {peer_id} discarded by trust gate: {admission:?}; held for retry, not surfaced"
@@ -5206,6 +5325,9 @@ async fn ingest_initiate(
         || {
             let surfaced =
                 surface_contact_request(state, weak.as_ref(), peer_id, contact_frame.as_ref());
+            if surfaced && contact_frame.is_some() {
+                fc.inbox_surfaced_total.fetch_add(1, Ordering::SeqCst);
+            }
             // Ephemeral-room redeem carried inside the seal:
             // burn + surface Accept now, pre-session — the
             // whole point is not waiting for a ratchet that
@@ -5658,7 +5780,10 @@ async fn deposit_respond(
         publish_failures: 0,
         confirmed_stored: false,
         last_published_millis: 0,
-        publish_attempts: 0,
+        // The initial put below is attempt 0 (base slot);
+        // keeper republishes rotate from attempt 1, exactly
+        // like the Initiate entry.
+        publish_attempts: 1,
         degraded_retry_after_millis: 0,
     };
     let mut superseded_sources: Vec<String> = Vec::new();
@@ -5670,11 +5795,18 @@ async fn deposit_respond(
     // by this one); consume it explicitly instead of
     // letting the identical republish re-ingest it.
     for superseded in &superseded_sources {
-        warn!(
-            "first-contact respond deposit for {} replaced a pending Respond; recording superseded source {superseded} processed",
-            deposit.sender_endpoint_id
-        );
-        record_processed(state, fc, superseded);
+        if peer_surface_terminal(state, &deposit.sender_endpoint_id) {
+            warn!(
+                "first-contact respond deposit for {} replaced a pending Respond; recording superseded source {superseded} processed",
+                deposit.sender_endpoint_id
+            );
+            record_processed(state, fc, superseded);
+        } else {
+            warn!(
+                "first-contact respond deposit for {} replaced a pending Respond; superseded source {superseded} NOT recorded processed: request not surfaced",
+                deposit.sender_endpoint_id
+            );
+        }
         clear_ingest_failure(fc, superseded);
     }
     // urgent-rx-p13-surface: keeper ownership plus a
@@ -5916,10 +6048,16 @@ async fn deposit_glare_initiate(
         deposits.push(entry);
     });
     for superseded in &superseded_sources {
-        warn!(
-            "first-contact glare deposit for {peer_id} replaced an older deposit; recording superseded source {superseded} processed"
-        );
-        record_processed(state, fc, superseded);
+        if peer_surface_terminal(state, peer_id) {
+            warn!(
+                "first-contact glare deposit for {peer_id} replaced an older deposit; recording superseded source {superseded} processed"
+            );
+            record_processed(state, fc, superseded);
+        } else {
+            warn!(
+                "first-contact glare deposit for {peer_id} replaced an older deposit; superseded source {superseded} NOT recorded processed: request not surfaced"
+            );
+        }
         clear_ingest_failure(fc, superseded);
     }
     // urgent-rx-p13-surface: keeper ownership + confirmed
@@ -6864,6 +7002,43 @@ mod tests {
     }
 
     #[test]
+    fn admit_discard_code_numbering_is_stable() {
+        use aether_messaging::trust::{DiscardReason, RequestAdmission};
+        assert_eq!(admit_discard_code(RequestAdmission::Admit), 0);
+        for (reason, code) in [
+            (DiscardReason::Blocked, 1),
+            (DiscardReason::RevokedDevice, 2),
+            (DiscardReason::AlreadyAccepted, 3),
+            (DiscardReason::IdentityChanged, 4),
+            (DiscardReason::DiscardedByCutoff, 5),
+            (DiscardReason::Cooldown, 6),
+            (DiscardReason::CredentialExpired, 7),
+        ] {
+            assert_eq!(admit_discard_code(RequestAdmission::Discard(reason)), code);
+        }
+        let fc = FirstContactState::new();
+        fc.inbox_skip_shield_total.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(fc.inbox_skip_shield_total.load(Ordering::SeqCst), 1);
+        assert_eq!(fc.inbox_skip_processed_total.load(Ordering::SeqCst), 0);
+        assert_eq!(fc.inbox_last_admit_discard_code.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn deposit_session_skip_respond_owed_blocks_redundant_initiate() {
+        // Unacked outgoing + session, nothing owed: bypass.
+        assert!(!deposit_session_skip(true, true, false, false, false, true));
+        // Respond owed: no redundant Initiate over its slot.
+        assert!(deposit_session_skip(true, true, false, true, false, true));
+        // Respond just completed: same protection.
+        assert!(deposit_session_skip(true, true, true, false, false, true));
+        // Urgent primary bypasses; sibling never does.
+        assert!(!deposit_session_skip(true, false, false, false, true, true));
+        assert!(deposit_session_skip(true, true, false, false, true, false));
+        // No session: never skip.
+        assert!(!deposit_session_skip(false, true, false, true, false, true));
+    }
+
+    #[test]
     fn held_identity_fallback_requires_fingerprint_match() {
         let identity = aether_crypto::identity::Identity::generate();
         let public = identity.to_public_identity();
@@ -7183,6 +7358,7 @@ mod tests {
             degraded_retry_after_millis: 0,
         }];
         assert!(pending_respond_due(&pending[0], 1_000));
+        stamp_respond_attempt(&mut pending, "peer", "00", 1_000);
         assert!(!apply_respond_publish_outcome(
             &mut pending,
             "peer",
@@ -7198,6 +7374,7 @@ mod tests {
         assert!(pending_respond_due(&pending[0], 1_000 + 30_000));
         // Weakest chunk stored at exactly 1 node: degraded,
         // NOT confirmed — 90 s retry, keeper retained.
+        stamp_respond_attempt(&mut pending, "peer", "00", 31_000);
         assert!(!apply_respond_publish_outcome(
             &mut pending,
             "peer",
@@ -7215,6 +7392,7 @@ mod tests {
         assert!(pending_respond_due(&pending[0], 121_000));
         // Healthy store (5 nodes): confirmed, retained as
         // keeper, degraded stamp cleared.
+        stamp_respond_attempt(&mut pending, "peer", "00", 121_000);
         assert!(apply_respond_publish_outcome(
             &mut pending,
             "peer",

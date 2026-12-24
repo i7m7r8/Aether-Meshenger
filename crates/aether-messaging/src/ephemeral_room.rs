@@ -358,6 +358,28 @@ impl EphemeralRoomBook {
         peer_id: &str,
         now_millis: u64,
     ) -> EphemeralRoomOutcome {
+        self.redeem_alias_aware(room_id, token, peer_id, now_millis, |recorded| {
+            recorded == peer_id
+        })
+    }
+
+    /// [`Self::redeem`] with caller-resolved identity
+    /// aliases: an idempotent re-redeem is recognised when
+    /// `same_peer` proves the recorded redeemer and this
+    /// authenticated sender are one identity under
+    /// different keys (device id vs canonical identity).
+    /// Without it the retransmit that should re-surface
+    /// Accept was rejected "already redeemed" and the
+    /// Accept button never came back. A different peer, or
+    /// a wrong token, still rejects exactly as before.
+    pub fn redeem_alias_aware(
+        &mut self,
+        room_id: Uuid,
+        token: &str,
+        peer_id: &str,
+        now_millis: u64,
+        same_peer: impl Fn(&str) -> bool,
+    ) -> EphemeralRoomOutcome {
         let Some(record) = self.rooms.get_mut(&room_id) else {
             return EphemeralRoomOutcome::Rejected {
                 reason: "unknown room",
@@ -368,9 +390,16 @@ impl EphemeralRoomBook {
                 // Idempotent for the same authenticated peer
                 // with the same token: retransmits re-surface
                 // Accept instead of being silently rejected.
-                if record.redeemed_by.as_deref() == Some(peer_id)
+                if record
+                    .redeemed_by
+                    .as_deref()
+                    .is_some_and(|recorded| same_peer(recorded))
                     && token_hash(token) == record.token_hash
                 {
+                    // Normalise to the caller's current
+                    // (canonical) key so rows/resolvers join
+                    // on one id from here on.
+                    record.redeemed_by = Some(peer_id.to_string());
                     return EphemeralRoomOutcome::Redeemed {
                         room_id,
                         pseudonym: record.pseudonym.clone(),
@@ -736,6 +765,43 @@ mod tests {
         assert_eq!(
             EphemeralRoomRedeemFrame::from_custom_frame(&other).expect("other"),
             None
+        );
+    }
+
+    #[test]
+    fn alias_re_redeem_is_idempotent_but_stranger_rejects() {
+        let (mut book, invite) = issued();
+        assert!(matches!(
+            book.redeem(invite.room_id, &invite.token, "device-1", NOW + 1),
+            EphemeralRoomOutcome::Redeemed { .. }
+        ));
+        // Same identity, canonical key: re-surfaces.
+        assert!(matches!(
+            book.redeem_alias_aware(
+                invite.room_id,
+                &invite.token,
+                "canonical",
+                NOW + 2,
+                |recorded| recorded == "device-1" || recorded == "canonical",
+            ),
+            EphemeralRoomOutcome::Redeemed { .. }
+        ));
+        assert_eq!(
+            book.rooms_newest_first()[0].redeemed_by.as_deref(),
+            Some("canonical")
+        );
+        // A stranger with the token still rejects.
+        assert_eq!(
+            book.redeem_alias_aware(
+                invite.room_id,
+                &invite.token,
+                "stranger",
+                NOW + 3,
+                |recorded| recorded == "stranger",
+            ),
+            EphemeralRoomOutcome::Rejected {
+                reason: "room already redeemed"
+            }
         );
     }
 }

@@ -153,19 +153,53 @@ fn mode_for_record(
     } else {
         state.session.canonical_identity(&raw_peer_id)
     };
-    let book_state = if peer_id.is_empty() {
-        None
-    } else {
-        state
-            .contact_book
-            .lock()
-            .map_or(None, |book| book.state(&peer_id))
-    };
+    // Snapshot every key: the actionable entry can sit
+    // under a device alias, and a crossed redeemed
+    // `PendingOutgoing` owes a TrustRequest decision, not
+    // Syncing. A settled canonical entry suppresses alias
+    // resurrection exactly as in the pending list.
+    let snapshot: Vec<(String, Option<aether_messaging::contact::ContactState>)> =
+        if peer_id.is_empty() {
+            Vec::new()
+        } else {
+            state.contact_book.lock().map_or_else(
+                |_| Vec::new(),
+                |book| {
+                    book.keys()
+                        .into_iter()
+                        .map(|key| {
+                            let entry_state = book.state(&key);
+                            (key, entry_state)
+                        })
+                        .collect()
+                },
+            )
+        };
+    let book_state = snapshot
+        .iter()
+        .find(|(key, _)| key == &peer_id)
+        .and_then(|(_, entry_state)| *entry_state);
     let (pending_incoming, pending_outgoing, accepted) = {
         use aether_messaging::contact::ContactState;
+        let settled = matches!(
+            book_state,
+            Some(ContactState::Accepted | ContactState::Declined | ContactState::Blocked)
+        );
+        let alias_incoming = !settled
+            && snapshot.iter().any(|(key, entry_state)| {
+                *entry_state == Some(ContactState::PendingIncoming)
+                    && state.session.canonical_identity(key) == peer_id
+            });
+        let crossed_redeemed = !settled
+            && snapshot.iter().any(|(key, entry_state)| {
+                *entry_state == Some(ContactState::PendingOutgoing)
+                    && state.session.canonical_identity(key) == peer_id
+                    && (crate::ephemeral_room_app::room_redeemed_by(state, key)
+                        || crate::ephemeral_room_app::room_redeemed_by(state, &peer_id))
+            });
         (
-            book_state == Some(ContactState::PendingIncoming),
-            book_state == Some(ContactState::PendingOutgoing),
+            book_state == Some(ContactState::PendingIncoming) || alias_incoming || crossed_redeemed,
+            book_state == Some(ContactState::PendingOutgoing) && !crossed_redeemed,
             book_state == Some(ContactState::Accepted),
         )
     };

@@ -585,8 +585,20 @@ fn handle_frame_inner(
     let Ok(Some(frame)) = EphemeralRoomRedeemFrame::from_custom_frame(custom) else {
         return false;
     };
+    // Alias-aware idempotent re-redeem: the first burn may
+    // have recorded a device id, this retransmit may name
+    // the canonical identity (or vice versa); both are the
+    // same authenticated peer and must re-surface Accept,
+    // not reject as already redeemed.
+    let canonical = state.session.canonical_identity(peer);
     match with_book(state, |book| {
-        book.redeem(frame.room_id, &frame.token, peer, now_millis())
+        book.redeem_alias_aware(
+            frame.room_id,
+            &frame.token,
+            &canonical,
+            now_millis(),
+            |recorded| redeem_peer_matches(state, recorded, peer),
+        )
     }) {
         EphemeralRoomOutcome::Redeemed { pseudonym, .. } => {
             info!("ephemeral room {pseudonym} redeemed by {peer}; QR burned");

@@ -2410,12 +2410,46 @@ fn bind_redeem_reply(
     if frame.peer_id != peer {
         return false;
     }
-    let entry = state.contact_book.lock().ok().and_then(|book| {
-        book.get(canonical)
-            .or_else(|| book.get(peer))
-            .filter(|entry| entry.state == ContactState::PendingOutgoing)
-            .map(|entry| (entry.request_id, entry.conversation_id))
-    });
+    // Alias scan: our PendingOutgoing entry can sit under
+    // a device-id alias key while the reply names the
+    // canonical identity (or vice versa); checking only
+    // [canonical, peer] left the synthesised-id reply
+    // unbound and stale-ignored forever. A settled
+    // canonical entry never falls back to an alias.
+    let snapshot: Vec<(String, aether_messaging::contact::ContactEntry)> =
+        state.contact_book.lock().map_or_else(
+            |_| Vec::new(),
+            |book| {
+                book.keys()
+                    .into_iter()
+                    .filter_map(|key| book.get(&key).map(|entry| (key, entry.clone())))
+                    .collect()
+            },
+        );
+    if snapshot.iter().any(|(key, entry)| {
+        key == canonical
+            && matches!(
+                entry.state,
+                ContactState::Blocked | ContactState::Declined | ContactState::Accepted
+            )
+    }) {
+        return false;
+    }
+    let entry = snapshot
+        .iter()
+        .find(|(key, entry)| key == canonical && entry.state == ContactState::PendingOutgoing)
+        .or_else(|| {
+            snapshot
+                .iter()
+                .find(|(key, entry)| key == peer && entry.state == ContactState::PendingOutgoing)
+        })
+        .or_else(|| {
+            snapshot.iter().find(|(key, entry)| {
+                entry.state == ContactState::PendingOutgoing
+                    && state.session.canonical_identity(key) == canonical
+            })
+        })
+        .map(|(_, entry)| (entry.request_id, entry.conversation_id));
     let Some((entry_request_id, entry_conversation_id)) = entry else {
         return false;
     };
@@ -2431,7 +2465,8 @@ fn bind_redeem_reply(
         frame,
         entry_request_id,
         entry_conversation_id,
-        crate::ephemeral_room_app::is_redeem_peer(state, peer),
+        crate::ephemeral_room_app::is_redeem_peer(state, peer)
+            || crate::ephemeral_room_app::is_redeem_peer(state, canonical),
     );
     if bound {
         warn!(
@@ -2940,39 +2975,108 @@ fn refresh_ui(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>>) {
     });
 }
 
-/// Pending incoming requests for the contacts UI (Signal
+/// Actionable pending surfaces from a book snapshot,
+/// deduped by canonical identity, oldest first. Pure for
+/// tests. Actionable: `PendingIncoming` under any key
+/// (canonical or device alias), or crossed
+/// `PendingOutgoing` whose room redeem proved consent
+/// (`redeemed`). A settled canonical entry
+/// (`Accepted`/`Declined`/`Blocked`) suppresses the whole
+/// identity: a stale alias must never resurrect an Accept
+/// row after the decision. Preference within an identity:
+/// canonical incoming, alias incoming, canonical crossed,
+/// alias crossed.
+fn pending_surface_entries(
+    snapshot: &[(String, aether_messaging::contact::ContactEntry)],
+    canonical_of: impl Fn(&str) -> String,
+    redeemed: impl Fn(&str) -> bool,
+) -> Vec<(String, aether_messaging::contact::ContactEntry)> {
+    let mut chosen: Vec<(u8, String, aether_messaging::contact::ContactEntry)> = Vec::new();
+    for (key, entry) in snapshot {
+        let canonical = canonical_of(key);
+        let settled_canonical = snapshot.iter().any(|(other_key, other)| {
+            other_key == &canonical
+                && matches!(
+                    other.state,
+                    ContactState::Accepted | ContactState::Declined | ContactState::Blocked
+                )
+        });
+        if settled_canonical {
+            continue;
+        }
+        let rank = match entry.state {
+            ContactState::PendingIncoming if key == &canonical => 0,
+            ContactState::PendingIncoming => 1,
+            ContactState::PendingOutgoing if redeemed(key) || redeemed(&canonical) => {
+                if key == &canonical { 2 } else { 3 }
+            }
+            _ => continue,
+        };
+        match chosen.iter_mut().find(|(_, id, _)| id == &canonical) {
+            Some(slot) if rank < slot.0 => {
+                *slot = (rank, canonical, entry.clone());
+            }
+            Some(_) => {}
+            None => chosen.push((rank, canonical, entry.clone())),
+        }
+    }
+    chosen.sort_by_key(|(_, _, entry)| entry.updated_millis);
+    chosen
+        .into_iter()
+        .map(|(_, canonical, entry)| (canonical, entry))
+        .collect()
+}
+
+/// Pending requests for the contacts UI (Signal
 /// message-requests style), oldest first, EN/BN labels.
+/// Surfaces crossed redeemed `PendingOutgoing` and alias
+/// `PendingIncoming` too (see `pending_surface_entries`):
+/// those rows carry a real Accept/Decline and were
+/// invisible here, so the request looked lost.
 pub fn refresh_pending_contacts(app: &AppWindow, state: &AppState) {
-    let items: Vec<PendingContactItem> = state.contact_book.lock().map_or_default(|book| {
-        book.pending_incoming()
-            .into_iter()
-            .map(|entry| {
-                let name = entry
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| display_name_for(state, &entry.peer_id));
-                PendingContactItem {
-                    initial: SharedString::from(avatar_initial(&name)),
-                    avatar_index: avatar_index(&entry.peer_id),
-                    name: SharedString::from(name),
-                    peer_id: SharedString::from(entry.peer_id.clone()),
-                    greeting: SharedString::from(entry.greeting.clone().unwrap_or_default()),
-                    // slice11: fingerprint + safety in row.
-                    fingerprint: SharedString::from(
-                        state
-                            .expected_fingerprint(&entry.peer_id)
-                            .map_or_else(String::new, |fp| {
-                                let short: String = fp.chars().take(16).collect();
-                                format!("{short}…")
-                            }),
-                    ),
-                    safety_number: SharedString::from(
-                        crate::safety_number_for_peer(state, &entry.peer_id).unwrap_or_default(),
-                    ),
-                }
-            })
-            .collect()
-    });
+    let snapshot: Vec<(String, aether_messaging::contact::ContactEntry)> =
+        state.contact_book.lock().map_or_else(
+            |_| Vec::new(),
+            |book| {
+                book.keys()
+                    .into_iter()
+                    .filter_map(|key| book.get(&key).map(|entry| (key, entry.clone())))
+                    .collect()
+            },
+        );
+    let surfaces = pending_surface_entries(
+        &snapshot,
+        |key| state.session.canonical_identity(key),
+        |key| crate::ephemeral_room_app::room_redeemed_by(state, key),
+    );
+    let items: Vec<PendingContactItem> = surfaces
+        .into_iter()
+        .map(|(canonical, entry)| {
+            let name = entry
+                .display_name
+                .clone()
+                .unwrap_or_else(|| display_name_for(state, &canonical));
+            PendingContactItem {
+                initial: SharedString::from(avatar_initial(&name)),
+                avatar_index: avatar_index(&canonical),
+                name: SharedString::from(name),
+                peer_id: SharedString::from(canonical.clone()),
+                greeting: SharedString::from(entry.greeting.clone().unwrap_or_default()),
+                // slice11: fingerprint + safety in row.
+                fingerprint: SharedString::from(
+                    state
+                        .expected_fingerprint(&canonical)
+                        .map_or_else(String::new, |fp| {
+                            let short: String = fp.chars().take(16).collect();
+                            format!("{short}…")
+                        }),
+                ),
+                safety_number: SharedString::from(
+                    crate::safety_number_for_peer(state, &canonical).unwrap_or_default(),
+                ),
+            }
+        })
+        .collect();
     // slice11: collapse-banner hidden count from the
     // tested cap table, not a Slint-side literal.
     let hidden = crate::navigation_app::pending_cap(items.len(), false).1;
@@ -4260,6 +4364,63 @@ pub fn wire_presence_note(app: &AppWindow, state: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_surface_crossed_alias_dedupe_and_settled_guard() {
+        let entry = |peer: &str, state: ContactState, updated: u64| {
+            aether_messaging::contact::ContactEntry {
+                peer_id: peer.into(),
+                state,
+                request_id: Uuid::now_v7(),
+                conversation_id: Uuid::now_v7(),
+                display_name: None,
+                greeting: None,
+                updated_millis: updated,
+                peer_request_id: None,
+                peer_conversation_id: None,
+            }
+        };
+        let canonical_of = |key: &str| match key {
+            "dev-a" => "alice".to_string(),
+            "dev-b" => "bob".to_string(),
+            "dev-c" => "carol".to_string(),
+            other => other.to_string(),
+        };
+        let snapshot = vec![
+            // Crossed redeemed outgoing (canonical) surfaces.
+            (
+                "alice".into(),
+                entry("alice", ContactState::PendingOutgoing, 30),
+            ),
+            // Alias incoming surfaces under canonical bob.
+            (
+                "dev-b".into(),
+                entry("dev-b", ContactState::PendingIncoming, 10),
+            ),
+            // Settled canonical suppresses stale alias.
+            ("carol".into(), entry("carol", ContactState::Declined, 20)),
+            (
+                "dev-c".into(),
+                entry("dev-c", ContactState::PendingIncoming, 5),
+            ),
+            // Plain outgoing without redeem stays hidden.
+            (
+                "dave".into(),
+                entry("dave", ContactState::PendingOutgoing, 1),
+            ),
+            // Duplicate alias incoming for bob dedupes.
+            ("bob".into(), entry("bob", ContactState::PendingIncoming, 9)),
+        ];
+        let surfaces = pending_surface_entries(&snapshot, canonical_of, |key| key == "alice");
+        let ids: Vec<&str> = surfaces.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["bob", "alice"],
+            "oldest first, deduped, settled hidden"
+        );
+        // Canonical incoming preferred over alias for bob.
+        assert_eq!(surfaces[0].1.peer_id, "bob");
+    }
 
     #[test]
     fn contact_frame_targets_only_session_holding_devices() {
