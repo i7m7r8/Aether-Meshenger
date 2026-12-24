@@ -1570,11 +1570,23 @@ impl DhtDiscovery {
         // Stable socket port first (see `DHT_SOCKET_PORT`); if
         // another process holds it, fall back to the client's
         // default port choice instead of losing DHT entirely.
-        match build(Some(DHT_SOCKET_PORT)) {
-            Ok(client) => Ok(client),
-            Err(first) => build(None).map_err(|e| {
+        // mainline's constructor can panic instead of
+        // returning Err when the fixed port is taken
+        // (actor-thread Check race); treat that panic
+        // exactly like a bind error and fall back.
+        let fixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build(Some(DHT_SOCKET_PORT))
+        }));
+        match fixed {
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(first)) => build(None).map_err(|e| {
                 crate::P2pError::Transport(format!(
                     "DHT node failed to start: {e} (fixed port {DHT_SOCKET_PORT}: {first})"
+                ))
+            }),
+            Err(_) => build(None).map_err(|e| {
+                crate::P2pError::Transport(format!(
+                    "DHT node failed to start: {e} (fixed port {DHT_SOCKET_PORT}: bind panicked)"
                 ))
             }),
         }
@@ -1982,6 +1994,19 @@ impl DhtDiscovery {
                 diagnostics.last_publish_error = Some(reason.clone());
             }
         }
+    }
+
+    /// Stop the publish task and drop pending data.
+    /// The task holds a strong clone of this handle, so
+    /// without this the inner state (and the fixed DHT
+    /// socket port) leaks for the runtime's lifetime and
+    /// a rebind collides with its own predecessor.
+    pub fn shutdown(&self) {
+        if let Some(handle) = lock(&self.inner.publish_task).take() {
+            handle.abort();
+        }
+        *lock(&self.inner.pending_publish) = None;
+        self.inner.publish_notify.notify_waiters();
     }
 
     /// Publish our endpoint data to the DHT now. This starts (or

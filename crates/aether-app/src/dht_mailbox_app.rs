@@ -2254,7 +2254,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             state,
                             hit.manifest.message_id,
                             peer_may_use_mailbox(state, &hit.peer),
-                            now,
+                            now_millis(),
                         );
                     }
                 }
@@ -2318,7 +2318,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                     state,
                                     hit.manifest.message_id,
                                     peer_may_use_mailbox(state, &hit.peer),
-                                    now,
+                                    now_millis(),
                                 );
                             }
                         }
@@ -2331,7 +2331,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                 state,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
-                                now,
+                                now_millis(),
                             );
                         }
                         Some(Err(e)) => {
@@ -2340,7 +2340,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                 state,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
-                                now,
+                                now_millis(),
                             );
                         }
                         None => {
@@ -2352,7 +2352,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                 state,
                                 hit.manifest.message_id,
                                 peer_may_use_mailbox(state, &hit.peer),
-                                now,
+                                now_millis(),
                             );
                         }
                     }

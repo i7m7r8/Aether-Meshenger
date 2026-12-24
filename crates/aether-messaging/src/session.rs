@@ -1992,6 +1992,37 @@ impl MessagingSession {
             .ok_or_else(|| crate::MessagingError::Invalid(format!("unknown group {group_id}")))
     }
 
+    /// Replace the in-memory roster with the validated
+    /// metadata roster from an authorised key frame.
+    /// Without this a joiner's session roster stayed
+    /// `[me, sender]`, and their first add/remove
+    /// overwrote both persisted rosters with that
+    /// truncated list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the group is unknown or the
+    /// roster does not name the local peer.
+    pub fn set_group_members(&self, group_id: Uuid, members: Vec<String>) -> Result<()> {
+        if !members.iter().any(|m| m == &self.local_peer_id) {
+            return Err(crate::MessagingError::Invalid(
+                "group roster does not name the local peer".into(),
+            ));
+        }
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        let group = groups
+            .get_mut(&group_id)
+            .ok_or_else(|| crate::MessagingError::Invalid(format!("unknown group {group_id}")))?;
+        let mut deduped: Vec<String> = Vec::with_capacity(members.len());
+        for member in members {
+            if !deduped.contains(&member) {
+                deduped.push(member);
+            }
+        }
+        group.members = deduped;
+        Ok(())
+    }
+
     /// Current key epoch of a group, if a session is held.
     /// Lets the app refuse a replayed older group-key frame
     /// instead of silently downgrading the group key.

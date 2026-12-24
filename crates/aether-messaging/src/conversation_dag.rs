@@ -2523,6 +2523,7 @@ pub fn persist_new_commits<S: std::hash::BuildHasher>(
         return Ok(0);
     };
     let mut records = Vec::new();
+    let mut pending_ids = Vec::new();
     for commit in dag.linearized() {
         let id = commit.id();
         if already_persisted.contains(&id) {
@@ -2535,10 +2536,14 @@ pub fn persist_new_commits<S: std::hash::BuildHasher>(
             author: commit.author.clone(),
             payload_json: serde_json::to_string(commit).unwrap_or_default(),
         });
-        already_persisted.insert(id);
+        pending_ids.push(id);
     }
     let written = records.len();
+    // Mark persisted only after the write lands: marking
+    // first made a failed write claim durability forever,
+    // so those commits were never retried this process.
     store.put_dag_commits(&records)?;
+    already_persisted.extend(pending_ids);
     Ok(written)
 }
 

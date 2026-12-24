@@ -1126,12 +1126,25 @@ impl RendezvousDht {
         // `crate::RENDEZVOUS_SOCKET_PORT` — not 6881, not a
         // fresh ephemeral port every start); fall back to the
         // default port choice if it is taken.
-        let dht = match build(Some(crate::RENDEZVOUS_SOCKET_PORT)) {
-            Ok(dht) => dht,
-            Err(first) => build(None).map_err(|e| {
+        // Same mainline constructor panic race as the
+        // discovery DHT: fixed-port bind failure may
+        // panic instead of returning Err; fall back.
+        let fixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build(Some(crate::RENDEZVOUS_SOCKET_PORT))
+        }));
+        let dht = match fixed {
+            Ok(Ok(dht)) => dht,
+            Ok(Err(first)) => build(None).map_err(|e| {
                 crate::P2pError::Transport(format!(
                     "rendezvous DHT failed to start: {e} \
                      (fixed port {}: {first})",
+                    crate::RENDEZVOUS_SOCKET_PORT
+                ))
+            })?,
+            Err(_) => build(None).map_err(|e| {
+                crate::P2pError::Transport(format!(
+                    "rendezvous DHT failed to start: {e} \
+                     (fixed port {}: bind panicked)",
                     crate::RENDEZVOUS_SOCKET_PORT
                 ))
             })?,

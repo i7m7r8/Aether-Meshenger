@@ -3284,23 +3284,47 @@ async fn fetch_device_announcements(
     // attempted so deferred ones are not skipped.
     let announce_started = std::time::Instant::now();
     let mut attempted = 0usize;
+    // Commit cursor progress per completed device, not
+    // only after the loop: a phase-timeout cancel
+    // mid-window used to discard all progress and retry
+    // the same window every round, starving the tail.
+    let commit_cursor = |attempted: usize| {
+        if attempted > 0 {
+            let mut cursors = ANNOUNCE_CURSORS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cursor = cursors.entry(peer_id.to_string()).or_insert(0);
+            *cursor = start.wrapping_add(attempted);
+        }
+    };
     for device in eligible
         .iter()
         .cycle()
         .skip(start)
         .take(8.min(eligible.len()))
     {
-        if attempted > 0 && announce_started.elapsed() >= Duration::from_secs(8) {
+        commit_cursor(attempted);
+        // Aggregate budget is a real budget, not a
+        // start-gate: clamp each later device to the
+        // remaining slice (first device keeps the full
+        // grant so a slow DHT still makes progress).
+        let remaining = Duration::from_secs(8).saturating_sub(announce_started.elapsed());
+        if attempted > 0 && remaining < Duration::from_millis(500) {
             break;
         }
+        let total = if attempted == 0 {
+            Duration::from_secs(8)
+        } else {
+            remaining.min(Duration::from_secs(8))
+        };
         attempted += 1;
         match fetch_identity_record_slots(
             dht,
             &device.fingerprint,
             &device.device_id,
             now,
-            Duration::from_secs(4),
-            Duration::from_secs(8),
+            Duration::from_secs(4).min(total),
+            total,
         )
         .await
         {
@@ -3336,13 +3360,7 @@ async fn fetch_device_announcements(
             ),
         }
     }
-    if attempted > 0 {
-        let mut cursors = ANNOUNCE_CURSORS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cursor = cursors.entry(peer_id.to_string()).or_insert(0);
-        *cursor = cursor.wrapping_add(attempted);
-    }
+    commit_cursor(attempted);
 }
 
 /// Pure: a deposit whose suppression window elapsed with
@@ -4490,7 +4508,26 @@ async fn create_deposit(
     // propagated, or its slots may be squatted).
     let is_primary = device_id == peer_id;
     let mut adopted_endpoint: Option<String> = None;
-    let invite_bundle = held_verified_invite_bundle(fc, device_id, fingerprint, now);
+    let invite_bundle =
+        held_verified_invite_bundle(fc, device_id, fingerprint, now).or_else(|| {
+            // Lazy-seed from the persistent cache at point of
+            // use: the boot pass is one-shot-latched and
+            // pending-outgoing-only, so accepted-sessionless,
+            // late fingerprint healing, and re-added peers
+            // missed it and paid the DHT identity fetch the
+            // cache exists to skip.
+            let bundle =
+                crate::invite_qr::cached_invite_prekey_bundle(state, fingerprint, device_id, now)?;
+            note_verified_invite_bundle_in(
+                fc,
+                VerifiedInviteBundle {
+                    endpoint_id: device_id.to_string(),
+                    fingerprint: fingerprint.to_string(),
+                    bundle: bundle.clone(),
+                },
+            );
+            Some(bundle)
+        });
     let target = if let Some(bundle) = invite_bundle {
         if let Ok(mut attempts) = fc.create_attempts.lock() {
             attempts.insert(peer_id.to_string(), now_millis());
@@ -4550,6 +4587,22 @@ async fn create_deposit(
         let resolved = match fetched {
             Ok(IdentityRecordFetch::Found(record)) => {
                 if record.endpoint_id == device_id {
+                    // Seed the persistent cache from a fetched
+                    // signed-only bundle (QR invites carry no
+                    // pk1): next deposit/boot then skips the
+                    // identity fetch even if the record churns
+                    // out. Never persist one-time prekeys.
+                    if record.bundle.one_time_prekeys.is_empty() {
+                        crate::invite_qr::cache_invite_prekey_bundle(
+                            state,
+                            &crate::invite_qr::InvitePrekeyBundle {
+                                endpoint_id: device_id.to_string(),
+                                fingerprint: fingerprint.to_string(),
+                                bundle: record.bundle.clone(),
+                            },
+                            now_millis(),
+                        );
+                    }
                     Some(DepositSealTarget::Bundle(record.bundle))
                 } else {
                     // The record verifies against the invite

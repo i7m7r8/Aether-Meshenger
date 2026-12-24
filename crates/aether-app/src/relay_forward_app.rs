@@ -794,7 +794,9 @@ fn record_refusal(state: &AppState, peer_id: &str, refusal: RelayRefusal) {
                 .values()
                 .filter(|c| c.capability.relay.to_string() != peer_id)
                 .count();
-            (known, known)
+            // Ranked is unknown on this path; never
+            // fabricate ranked == known.
+            (known, 0)
         })
     });
     let retry_at =
@@ -832,11 +834,11 @@ pub fn relay_no_candidate_chip(state: &AppState, peer_id: &str, bn: bool) -> Opt
     }
     Some(if bn {
         format!(
-            "RELAY_NO_CANDIDATE — কোনো স্বেচ্ছাসেবী রিলে জানা নেই (জানা {known}, ranked {ranked}); খোঁজ চলছে"
+            "RELAY_NO_CANDIDATE — ব্যবহারযোগ্য স্বেচ্ছাসেবী রিলে ranked হয়নি (জানা {known}, ranked {ranked}); খোঁজ চলছে"
         )
     } else {
         format!(
-            "RELAY_NO_CANDIDATE — no volunteer relay known (known {known}, ranked {ranked}); discovering"
+            "RELAY_NO_CANDIDATE — no usable volunteer relay ranked (known {known}, ranked {ranked}); discovering"
         )
     })
 }

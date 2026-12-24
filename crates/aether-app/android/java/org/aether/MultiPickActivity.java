@@ -481,6 +481,10 @@ public class MultiPickActivity extends Activity {
             galleryMode = savedInstanceState.getBoolean("gallery", galleryMode);
             cameraMode = savedInstanceState.getBoolean("camera", cameraMode);
             capturePath = savedInstanceState.getString("capturePath", capturePath);
+            String savedCaptureUri = savedInstanceState.getString("captureUri", "");
+            if (!savedCaptureUri.isEmpty()) {
+                captureUri = Uri.parse(savedCaptureUri);
+            }
             pickGeneration = savedInstanceState.getLong("generation", pickGeneration);
         }
         if (!ACTIVE.get() || pickGeneration != GENERATION.get()) {
@@ -580,9 +584,11 @@ public class MultiPickActivity extends Activity {
             }
             startActivityForResult(intent, REQUEST_PICK);
         } catch (ActivityNotFoundException e) {
+            deleteCaptureFile();
             fail("no camera app is available on this device", pickGeneration);
             finish();
         } catch (IOException | RuntimeException e) {
+            deleteCaptureFile();
             fail("could not open the camera: " + e.getMessage(), pickGeneration);
             finish();
         }
@@ -741,6 +747,14 @@ public class MultiPickActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // Finishing with no result: explicit camera grants
+        // persist until revoked/reboot, so revoke and drop
+        // the orphan capture. A DONE capture must survive
+        // for Rust to take its path (grant already revoked
+        // in handleCameraResult).
+        if (isFinishing() && cameraMode && state == STATE_PENDING) {
+            deleteCaptureFile();
+        }
         if (current.get() == this) {
             current = new WeakReference<>(null);
         }
@@ -775,6 +789,7 @@ public class MultiPickActivity extends Activity {
         outState.putBoolean("gallery", galleryMode);
         outState.putBoolean("camera", cameraMode);
         outState.putString("capturePath", capturePath);
+        outState.putString("captureUri", captureUri == null ? "" : captureUri.toString());
         outState.putLong("generation", pickGeneration);
     }
 

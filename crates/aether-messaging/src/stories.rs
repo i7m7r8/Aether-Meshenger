@@ -206,8 +206,44 @@ impl StoryMedia {
     pub fn decoded(&self) -> Result<Vec<u8>> {
         validate_media(self)?;
         if let Some(path) = &self.local_path {
-            return std::fs::read(path)
-                .map_err(|e| MessagingError::Invalid(format!("story media file: {e}")));
+            // Chunked media size is unlimited on the wire,
+            // so this read must be capped itself: a peer's
+            // multi-GB chunked photo story was read whole
+            // into RAM on the UI thread before any decode
+            // cap applied. 128 MiB matches the viewer cap.
+            const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+            if self.size_bytes > MAX_DECODED_BYTES {
+                return Err(MessagingError::Invalid(
+                    "story media too large to decode inline".to_string(),
+                ));
+            }
+            use std::io::Read as _;
+            let file = std::fs::File::open(path)
+                .map_err(|e| MessagingError::Invalid(format!("story media file: {e}")))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_DECODED_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| MessagingError::Invalid(format!("story media file: {e}")))?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_DECODED_BYTES {
+                return Err(MessagingError::Invalid(
+                    "story media too large to decode inline".to_string(),
+                ));
+            }
+            if self.size_bytes != 0
+                && u64::try_from(bytes.len()).unwrap_or(u64::MAX) != self.size_bytes
+            {
+                return Err(MessagingError::Invalid(
+                    "story media size mismatch".to_string(),
+                ));
+            }
+            if !self.blake3_hex.is_empty()
+                && aether_crypto::hash::blake3_hex(&bytes) != self.blake3_hex
+            {
+                return Err(MessagingError::Invalid(
+                    "story media hash mismatch".to_string(),
+                ));
+            }
+            return Ok(bytes);
         }
         if self.chunked {
             return Err(MessagingError::Invalid(

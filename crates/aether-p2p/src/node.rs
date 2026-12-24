@@ -4210,6 +4210,11 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn shutdown(self) -> Result<()> {
+        // Break the DHT publish-task reference cycle first
+        // so the fixed DHT port is released for a rebind.
+        if let Some(dht) = &self.dht {
+            dht.shutdown();
+        }
         // slice2: pool drain closes manager links too.
         // Close pooled connections explicitly: dropping a
         // `Connection` handle sends no CONNECTION_CLOSE, so

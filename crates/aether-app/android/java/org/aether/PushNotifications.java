@@ -1423,6 +1423,7 @@ public class PushNotifications {
             }
             List<String> kept = new ArrayList<>();
             boolean removed = false;
+            long now = System.currentTimeMillis();
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                     new FileInputStream(file), StandardCharsets.UTF_8))) {
                 String line;
@@ -1430,6 +1431,21 @@ public class PushNotifications {
                     String[] parts = line.split("\t", 6);
                     if (!removed && parts.length >= 5 && id.equals(parts[4])) {
                         removed = true;
+                        continue;
+                    }
+                    // Prune expired/legacy/malformed lines on
+                    // every rewrite instead of carrying them
+                    // forever (legacy no-id lines replayed on
+                    // every launch indefinitely).
+                    if (parts.length < 5 || parts[4].isEmpty()) {
+                        continue;
+                    }
+                    try {
+                        long age = now - Long.parseLong(parts[3]);
+                        if (age > PENDING_ACTION_MAX_AGE_MILLIS || age < -5L * 60L * 1000L) {
+                            continue;
+                        }
+                    } catch (NumberFormatException e) {
                         continue;
                     }
                     kept.add(line);
@@ -1441,17 +1457,30 @@ public class PushNotifications {
             if (!removed) {
                 return false;
             }
-            try (FileOutputStream out = new FileOutputStream(file, false)) {
-                for (String line : kept) {
-                    out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-                }
-                out.getFD().sync();
-            } catch (Exception e) {
-                Log.w(TAG, "rewriting pending notification actions failed", e);
-                return false;
-            }
-            return true;
+            return rewritePendingActionsLocked(file, kept);
         }
+    }
+
+    /** Atomic rewrite: temp file + fsync + rename, so a
+     * crash mid-ack cannot truncate the whole queue. */
+    private static boolean rewritePendingActionsLocked(File file, List<String> kept) {
+        File tmp = new File(file.getParentFile(), PENDING_ACTIONS_FILE + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp, false)) {
+            for (String line : kept) {
+                out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+            out.getFD().sync();
+        } catch (Exception e) {
+            Log.w(TAG, "rewriting pending notification actions failed", e);
+            tmp.delete();
+            return false;
+        }
+        if (!tmp.renameTo(file)) {
+            Log.w(TAG, "renaming pending notification actions failed");
+            tmp.delete();
+            return false;
+        }
+        return true;
     }
 
     private static String[] consumePendingActionsLocked(Context context, boolean delete) {
@@ -1460,25 +1489,31 @@ public class PushNotifications {
             return new String[0];
         }
         List<String> actions = new ArrayList<>();
+        List<String> kept = new ArrayList<>();
+        boolean pruned = false;
         boolean readOk = false;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 new FileInputStream(file), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 String[] parts = line.split("\t", 6);
-                if (parts.length < 2) {
+                if (parts.length < 5 || parts[4].isEmpty()) {
+                    // Legacy/torn line: no id to ack, no
+                    // timestamp to expire — it replayed on
+                    // every launch forever. Prune it.
+                    pruned = true;
                     continue;
                 }
-                if (parts.length >= 4) {
-                    try {
-                        long queuedAt = Long.parseLong(parts[3]);
-                        long age = System.currentTimeMillis() - queuedAt;
-                        if (age > PENDING_ACTION_MAX_AGE_MILLIS) {
-                            continue;
-                        }
-                    } catch (NumberFormatException e) {
+                try {
+                    long queuedAt = Long.parseLong(parts[3]);
+                    long age = System.currentTimeMillis() - queuedAt;
+                    if (age > PENDING_ACTION_MAX_AGE_MILLIS || age < -5L * 60L * 1000L) {
+                        pruned = true;
                         continue;
                     }
+                } catch (NumberFormatException e) {
+                    pruned = true;
+                    continue;
                 }
                 String text = "";
                 if (parts.length >= 3 && !parts[2].isEmpty()) {
@@ -1489,11 +1524,12 @@ public class PushNotifications {
                     } catch (IllegalArgumentException e) {
                         // One malformed line must not lose
                         // every other queued action.
+                        pruned = true;
                         continue;
                     }
                 }
-                String id = parts.length >= 5 ? parts[4] : "";
-                actions.add(id + "\t" + parts[0] + "\t" + parts[1] + "\t" + text);
+                kept.add(line);
+                actions.add(parts[4] + "\t" + parts[0] + "\t" + parts[1] + "\t" + text);
             }
             readOk = true;
         } catch (Exception e) {
@@ -1504,6 +1540,9 @@ public class PushNotifications {
         // instead of silently dropping shade actions.
         if (delete && readOk && !file.delete()) {
             Log.w(TAG, "deleting pending notification actions failed");
+        }
+        if (!delete && readOk && pruned) {
+            rewritePendingActionsLocked(file, kept);
         }
         return actions.toArray(new String[0]);
     }

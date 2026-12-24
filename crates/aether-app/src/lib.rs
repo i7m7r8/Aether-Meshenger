@@ -2158,10 +2158,20 @@ fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
                 if started.elapsed() > std::time::Duration::from_millis(8) {
                     // Yield: requeue the rest, restoring
                     // the arrival id for the trailing drain.
+                    let mut mask = mask;
                     if let Some(conversation_id) = arrival {
                         if let Ok(mut guard) = UI_REFRESH_ARRIVAL.lock() {
                             if guard.is_none() {
                                 *guard = Some(conversation_id);
+                            } else if *guard != Some(conversation_id) {
+                                // A different conversation's
+                                // arrival claimed the slot
+                                // mid-drain: escalate this
+                                // conversation to a full
+                                // repaint instead of dropping
+                                // its patch silently.
+                                mask &= !ui_refresh::ARRIVAL;
+                                mask |= ui_refresh::CHATS | ui_refresh::MESSAGES;
                             }
                         }
                     }
@@ -2169,9 +2179,19 @@ fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
                     if previous == 0 {
                         let state = state.clone();
                         let weak = weak.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
+                        if slint::invoke_from_event_loop(move || {
                             drain_ui_refresh(&state, &weak);
-                        });
+                        })
+                        .is_err()
+                        {
+                            // No event loop: clear pending so
+                            // future posters are not wedged
+                            // behind bits nobody will drain.
+                            UI_REFRESH_PENDING.store(0, Ordering::Release);
+                            if let Ok(mut guard) = UI_REFRESH_ARRIVAL.lock() {
+                                *guard = None;
+                            }
+                        }
                     }
                     return;
                 }
@@ -2236,9 +2256,16 @@ fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     if UI_REFRESH_PENDING.load(Ordering::Acquire) != 0 {
         let state = state.clone();
         let weak = weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
+        if slint::invoke_from_event_loop(move || {
             drain_ui_refresh(&state, &weak);
-        });
+        })
+        .is_err()
+        {
+            UI_REFRESH_PENDING.store(0, Ordering::Release);
+            if let Ok(mut guard) = UI_REFRESH_ARRIVAL.lock() {
+                *guard = None;
+            }
+        }
     }
 }
 
@@ -9598,6 +9625,9 @@ fn handle_group_key_frame(
     };
     if let Err(e) = state.store.put_group_record(&group_record) {
         warn!("could not store group record: {e}");
+    }
+    if !keep_held_roles && let Err(e) = state.session.set_group_members(group_id, members.clone()) {
+        warn!("could not adopt group roster: {e}");
     }
     info!(
         "received group key for {} from {}",
